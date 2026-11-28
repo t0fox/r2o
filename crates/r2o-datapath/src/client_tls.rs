@@ -1,7 +1,7 @@
 use crate::r2o_route::R2oClientRoute;
 use r2k_core::control::{
     AppliedEvent, ClientTlsEvent, ClientTlsLevel as Level, ClientTlsPath, KEY_LEN, SHAPE_LEGACY,
-    SHAPE_MODERN, r2k_link_shape_tcp_base,
+    SHAPE_MODERN, client_tls_target_digest, r2k_link_shape_tcp_base,
 };
 use r2k_core::packet::{PacketView, TcpSegmentView};
 use std::collections::VecDeque;
@@ -33,11 +33,13 @@ pub(crate) struct ClientTls {
 }
 
 impl ClientTls {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture(
         &mut self,
         packet: &[u8],
         applied: &AppliedEvent,
         flow_generation: u64,
+        tcp_profile: u8,
         route: Option<R2oClientRoute>,
         route_generation: u64,
         now: Instant,
@@ -59,15 +61,24 @@ impl ClientTls {
         let tcp = ip.tcp_segment(packet)?;
         let payload = packet.get(tcp.payload.clone())?;
         let tls = r2k_core::tls::parse(payload);
+        let sni = payload.get(tls.sni_range?)?;
         if !tls.is_client_hello
             || tls.ech_offer
-            || tls.sni_range.is_none()
             || tls.extensions_truncated
             || tls.record_end != Some(payload.len())
             || tcp.flags & 0x17 != 0x10
         {
             return None;
         }
+        let shape = if tls.is_tls13 {
+            SHAPE_MODERN
+        } else {
+            SHAPE_LEGACY
+        };
+        let client_is_low = ip.src.bytes() == applied.key[1..17]
+            && tcp.source_port.to_be_bytes() == applied.key[33..35];
+        let target_digest =
+            client_tls_target_digest(sni, shape, tcp_profile, client_is_low).unwrap_or_default();
         let row = Flow {
             signal: ClientTlsSignal {
                 event: ClientTlsEvent {
@@ -77,6 +88,7 @@ impl ClientTls {
                     epoch: applied.binding.epoch,
                     level: Level::Applied,
                     path: ClientTlsPath::Unknown,
+                    target_digest,
                 },
                 route,
                 route_generation,
@@ -228,6 +240,7 @@ mod tests {
                     epoch: applied.binding.epoch,
                     level: Level::Applied,
                     path: ClientTlsPath::Unknown,
+                    target_digest: [0; 16],
                 },
                 route: None,
                 route_generation: 1,
@@ -305,13 +318,31 @@ mod tests {
         assert_eq!(event.level, Level::EncryptedRecord);
         let mut frame = Frame {
             kind: EVENT_R2O_CLIENT_TLS,
-            body: event.event_body().to_vec(),
+            body: event.event_body(&mut [0; ClientTlsEvent::MAX_LEN]).to_vec(),
         };
         assert_eq!(decode_client_tls(&frame), Ok(event));
+        let legacy_len = frame.body.len();
         frame.body[KEY_LEN + 33] = 2;
         assert!(decode_client_tls(&frame).is_err());
         frame.body.pop();
         assert!(decode_client_tls(&frame).is_err());
+        let alert = ClientTlsEvent {
+            level: Level::FatalAlert,
+            path: ClientTlsPath::Comparable([2; 16]),
+            target_digest: client_tls_target_digest(b"example.com", SHAPE_MODERN, 1, true).unwrap(),
+            ..event
+        };
+        frame.body = alert.event_body(&mut [0; ClientTlsEvent::MAX_LEN]).to_vec();
+        assert_eq!(frame.body.len(), legacy_len + 16);
+        assert_eq!(decode_client_tls(&frame), Ok(alert));
+        frame.body.truncate(legacy_len);
+        assert_eq!(
+            decode_client_tls(&frame),
+            Ok(ClientTlsEvent {
+                target_digest: [0; 16],
+                ..alert
+            })
+        );
         for _ in 0..CAPACITY * 2 {
             tracker.emit(row(&applied, now).signal);
         }

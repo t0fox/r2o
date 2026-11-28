@@ -215,9 +215,10 @@ impl Outcomes {
             Level::FatalAlert => match event.path {
                 Path::Unknown => "unknown-client-path",
                 Path::Different => "different-client-path",
-                Path::Comparable(path) => {
+                Path::Comparable(path) if event.target_digest != [0; 16] && target.is_some() => {
                     self.reconcile_client_alert(&applied, target, catalog, path, wall)
                 }
+                Path::Comparable(_) => "unbound-client-target",
             },
         };
         self.client.diagnostics.last = Some(ClientDiagnostic {
@@ -454,6 +455,7 @@ mod tests {
             epoch: applied.binding.epoch,
             level,
             path,
+            target_digest: [1; 16],
         }
     }
 

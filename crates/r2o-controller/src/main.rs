@@ -14014,6 +14014,32 @@ impl R2oTcpHelloCache {
         r2o_controller::discovery::DiscoveryTarget::from_event(hello)
     }
 
+    fn target_for_client_tls(
+        &self,
+        event: &control::ClientTlsEvent,
+        now: std::time::Instant,
+    ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
+        let (hello, seen) = self.entries.get(&event.key)?;
+        if event.target_digest == [0; 16]
+            || now.saturating_duration_since(*seen) > R2O_CLEAN_HANDSHAKE_TTL
+        {
+            return None;
+        }
+        let sni = hello.host.as_deref()?;
+        let shape = hello.shape?;
+        let profile = control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp);
+        // Named HELLO usually has no direction. The measured digest determines
+        // which endpoint to use, independently of the cached direction.
+        let client_is_low = [false, true].into_iter().find(|&side| {
+            control::client_tls_target_digest(sni, shape, profile, side)
+                == Some(event.target_digest)
+        })?;
+        r2o_controller::discovery::DiscoveryTarget::from_event(&HelloEvent {
+            tcp_client_is_low: Some(client_is_low),
+            ..hello.clone()
+        })
+    }
+
     /// Цель по ключу потока с формой из C SUSPECT: HELLO v22 не несёт форму.
     fn target_for_tcp_flow_with_shape(
         &self,
@@ -30862,7 +30888,7 @@ impl ControlClient {
                         let target = if event.level == control::ClientTlsLevel::FatalAlert
                             && matches!(event.path, control::ClientTlsPath::Comparable(_))
                         {
-                            tcp_hello_names.target_for_tcp_flow(&event.key, now)
+                            tcp_hello_names.target_for_client_tls(&event, now)
                         } else {
                             None
                         };
@@ -67879,6 +67905,289 @@ group_block_proven: false,
                 .is_some()
         );
 
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_tls_keeps_target_on_reused_tuple_with_delayed_stats() {
+        use super::control::{
+            self, AppliedEvent, BindingContext, ClientTlsEvent, ClientTlsLevel, ClientTlsPath,
+            EVENT_R2O_CLIENT_TLS,
+        };
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::discovery::outcomes::{
+            Completion, Observation, Persistence, ProbeScope, ResultKind, plan_key, target_key,
+        };
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "R2O_TEST_CLIENT_TLS_REUSED_TUPLE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for (case, reason) in [
+                ("lost-hello", "unbound-client-target"),
+                ("legacy-alert", "unbound-client-target"),
+                ("normal", "preference-withdrawn"),
+                ("late-stats", "preference-withdrawn"),
+                ("lost-applied", "unmatched-execution"),
+                ("loss-between", "observations-lost"),
+                ("old-execution", "unmatched-execution"),
+                ("late-server-hello", "later-server-hello"),
+                ("wrong-profile", "unbound-client-target"),
+            ] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::client_tls_keeps_target_on_reused_tuple_with_delayed_stats",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, case)
+                    .env("R2O_DEBUG_APPLIED", "1")
+                    .env_remove("R2O_CONTROLLER_DNS_FAMILY")
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success() && stderr.contains(&format!("reason={reason}")),
+                    "{case}\n{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    stderr
+                );
+                if case == "normal" {
+                    assert_eq!(stderr.matches("reason=preference-withdrawn").count(), 1);
+                    assert!(stderr.contains("reason=duplicate-or-weaker"));
+                }
+            }
+            return;
+        };
+
+        let work = std::env::temp_dir().join(format!("r2o-tls-tuple-{}", std::process::id()));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("catalog.json");
+        let plan_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let program = "r2o-plan 1 15\nid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nproto tcp tls\nsplit hello_middle +0\n";
+        let targets = ["example.com", "example.net"].map(|host| DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.2:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 1,
+        });
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![r2o_controller::catalog::Plan {
+                    id: plan_id.into(),
+                    text: program.into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+                bindings: targets
+                    .iter()
+                    .map(|target| Binding {
+                        kind: "name".into(),
+                        target: target.host.clone(),
+                        plan_id: plan_id.into(),
+                        enabled: true,
+                        level: 3,
+                        family: 4,
+                        shape: SHAPE_MODERN,
+                        tcp_profile: 1,
+                        transport: 6,
+                        port: 443,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let scope = ProbeScope {
+            path: [9; 16],
+            port: 443,
+            family: 4,
+            shape: SHAPE_MODERN,
+            profile: 1,
+        };
+        let now = Instant::now();
+        let wall = super::r2o_outcome_wall_time();
+        let (mut persistence, mut outcomes) = Persistence::load(&path, None, now);
+        Completion::new(Observation {
+            scope: Some(scope),
+            plan: plan_key(plan_id),
+            program: plan_key(program),
+            target: target_key(&targets[0]),
+            result: ResultKind::Application,
+            applied: true,
+            transport_established: true,
+            probes: 1,
+            elapsed: Duration::from_millis(200),
+        })
+        .commit(&mut outcomes, wall);
+        let score = outcomes
+            .ranking(scope, target_key(&targets[0]), wall)
+            .for_plan(plan_id, program);
+        assert!(score > 0);
+        persistence
+            .save(&std::sync::Mutex::new(outcomes), now, wall, true)
+            .unwrap();
+
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.write_all(&encode_greeting(65_535).unwrap()).unwrap();
+        let mut client = super::ControlClient::handshake(socket).unwrap();
+        let mut key = [0; control::KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 2]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 2]);
+        key[33..35].copy_from_slice(&45933u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443u16.to_be_bytes());
+        key[37] = 6;
+        let mut applied = AppliedEvent {
+            key,
+            plan_id: [0xbb; 16],
+            trial_id: [0; 16],
+            execution_id: 1,
+            binding: BindingContext {
+                generation: 2,
+                epoch: [3; 16],
+                kind: 1,
+                family: 4,
+                shape: control::r2k_link_shape_tcp_context(SHAPE_MODERN, 1),
+                temporary: false,
+            },
+        };
+        let hello = |host: &str| {
+            let mut body = key.to_vec();
+            body.push(host.len() as u8);
+            body.extend_from_slice(host.as_bytes());
+            body.push(SHAPE_MODERN);
+            body.extend_from_slice(&128u16.to_be_bytes());
+            control::append_tcp_hello_metadata(&mut body, Some(false), None);
+            body
+        };
+        let mut queue = |kind, body| {
+            client
+                .queue_async_frame(super::Frame { kind, body })
+                .unwrap();
+        };
+        queue(control::EVENT_HELLO, hello(&targets[0].host));
+        queue(control::EVENT_APPLIED, applied.event_body().unwrap());
+
+        // B reuses the tuple and the plan. HELLO B may be absent from the
+        // controller's queue even though the execution and alert arrived.
+        applied.execution_id = 2;
+        if !matches!(case.as_str(), "lost-hello" | "legacy-alert") {
+            queue(control::EVENT_HELLO, hello(&targets[1].host));
+        }
+        if case != "lost-applied" {
+            queue(control::EVENT_APPLIED, applied.event_body().unwrap());
+        }
+        let alert = ClientTlsEvent {
+            key,
+            execution_id: if case == "old-execution" { 1 } else { 2 },
+            generation: applied.binding.generation,
+            epoch: applied.binding.epoch,
+            level: ClientTlsLevel::FatalAlert,
+            path: ClientTlsPath::Comparable(scope.path),
+            target_digest: control::client_tls_target_digest(
+                targets[usize::from(case != "old-execution")]
+                    .host
+                    .as_bytes(),
+                SHAPE_MODERN,
+                if case == "wrong-profile" { 2 } else { 1 },
+                true,
+            )
+            .unwrap(),
+        };
+        let mut buffer = [0; ClientTlsEvent::MAX_LEN];
+        let mut body = alert.event_body(&mut buffer).to_vec();
+        if case == "legacy-alert" {
+            body.truncate(control::KEY_LEN + 50);
+        }
+        let mut stats = [0; control::KEY_LEN + 8];
+        stats[control::KEY_LEN + 3] = 1;
+        if case == "loss-between" {
+            // Only the old HELLO/APPLIED frames are in the command-side queue.
+            // Read STATS, then the alert, from the event socket.
+            peer.write_all(&control::encode_frame(control::EVENT_STATS, &stats).unwrap())
+                .unwrap();
+            peer.write_all(&control::encode_frame(EVENT_R2O_CLIENT_TLS, &body).unwrap())
+                .unwrap();
+        } else {
+            queue(EVENT_R2O_CLIENT_TLS, body.clone());
+            if case == "normal" {
+                queue(EVENT_R2O_CLIENT_TLS, body);
+            }
+            if case == "late-server-hello" {
+                let progress = ClientTlsEvent {
+                    level: ClientTlsLevel::ServerHello,
+                    path: ClientTlsPath::Unknown,
+                    ..alert
+                };
+                queue(
+                    EVENT_R2O_CLIENT_TLS,
+                    progress.event_body(&mut buffer).to_vec(),
+                );
+            }
+            if matches!(case.as_str(), "lost-hello" | "legacy-alert" | "late-stats") {
+                peer.write_all(&control::encode_frame(control::EVENT_STATS, &stats).unwrap())
+                    .unwrap();
+            }
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        client
+            .watch_events(
+                Some((catalog, path.clone(), None)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+                None,
+                true,
+                super::r2o_new_measurement_gate(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .dropped_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(matches!(
+                case.as_str(),
+                "lost-hello" | "legacy-alert" | "late-stats" | "loss-between"
+            ))
+        );
+        drop(client);
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        while let Ok(frame) = control::read_frame(&mut peer) {
+            assert!(
+                !matches!(
+                    frame.kind,
+                    control::COMMAND_ARM_SHAPE
+                        | control::COMMAND_SET_NAME_PROBE
+                        | control::COMMAND_SET_ADDR_PROBE
+                ),
+                "{case}: client evidence queued a network probe"
+            );
+        }
+
+        let (_, saved) = Persistence::load(&path, None, now);
+        for (i, target) in targets.iter().enumerate() {
+            let actual = saved
+                .ranking(scope, target_key(target), wall + 1)
+                .for_plan(plan_id, program);
+            let expected = if i == 1 && matches!(case.as_str(), "normal" | "late-stats") {
+                0
+            } else {
+                score
+            };
+            assert_eq!(
+                actual, expected,
+                "{case}: wrong preference for {}",
+                target.host
+            );
+        }
         std::fs::remove_dir_all(work).unwrap();
     }
 

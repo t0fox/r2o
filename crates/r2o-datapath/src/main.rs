@@ -4830,14 +4830,19 @@ mod app {
                 &mut udp_deferred_resends,
                 Instant::now(),
             );
-            use r2k_core::control::{ClientTlsLevel, ClientTlsPath, EVENT_R2O_CLIENT_TLS};
+            use r2k_core::control::{
+                ClientTlsEvent, ClientTlsLevel, ClientTlsPath, EVENT_R2O_CLIENT_TLS,
+            };
             while let Ok(mut signal) = client_paths.try_recv() {
                 client_path_pending = false;
                 if !client_route_watch_healthy || signal.route_generation != route_generation {
                     signal.event.path = ClientTlsPath::Unknown;
                 }
                 if let Some(peer) = control.as_mut() {
-                    let _ = peer.try_send_event(EVENT_R2O_CLIENT_TLS, &signal.event.event_body());
+                    let _ = peer.try_send_event(
+                        EVENT_R2O_CLIENT_TLS,
+                        signal.event.event_body(&mut [0; ClientTlsEvent::MAX_LEN]),
+                    );
                 }
             }
             while let Some(signal) = tcp_sessions.pop_client_tls() {
@@ -4859,7 +4864,10 @@ mod app {
                     next_client_lookup = now + Duration::from_secs(2);
                     continue;
                 }
-                let _ = peer.try_send_event(EVENT_R2O_CLIENT_TLS, &signal.event.event_body());
+                let _ = peer.try_send_event(
+                    EVENT_R2O_CLIENT_TLS,
+                    signal.event.event_body(&mut [0; ClientTlsEvent::MAX_LEN]),
+                );
             }
             if let Some(control) = control.as_mut() {
                 if control.is_connected() {

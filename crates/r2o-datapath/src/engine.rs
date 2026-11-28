@@ -881,6 +881,9 @@ impl TcpSessions {
                 packet,
                 applied,
                 session.raw_generation,
+                r2k_core::control::tcp_profile_from_has_timestamp(
+                    session.client_offered_tcp_timestamps,
+                ),
                 route,
                 route_generation,
                 now,

@@ -3778,32 +3778,67 @@ pub struct ClientTlsEvent {
     pub epoch: [u8; 16],
     pub level: ClientTlsLevel,
     pub path: ClientTlsPath,
+    /// Measured SNI, TLS form, SYN profile and client direction. Zero means absent.
+    pub target_digest: [u8; 16],
+}
+
+/// A compact equality check for the named target observed at execution.
+pub fn client_tls_target_digest(
+    sni: &[u8],
+    shape: u8,
+    tcp_profile: u8,
+    client_is_low: bool,
+) -> Option<[u8; 16]> {
+    use sha2::{Digest, Sha256};
+
+    if sni.is_empty()
+        || sni.len() > MAX_DNS_NAME_LEN
+        || !matches!(shape, SHAPE_LEGACY | SHAPE_MODERN)
+        || !matches!(tcp_profile, TCP_PROFILE_NO_TS | TCP_PROFILE_TS)
+    {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update([shape, tcp_profile, u8::from(client_is_low)]);
+    digest.update(sni);
+    Some(digest.finalize()[..16].try_into().unwrap())
 }
 
 impl ClientTlsEvent {
-    const LEN: usize = KEY_LEN + 50;
+    const LEGACY_LEN: usize = KEY_LEN + 50;
+    pub const MAX_LEN: usize = Self::LEGACY_LEN + 16;
 
-    pub fn event_body(self) -> [u8; Self::LEN] {
-        let mut out = [0; Self::LEN];
+    pub fn event_body(self, out: &mut [u8; Self::MAX_LEN]) -> &[u8] {
         out[..KEY_LEN].copy_from_slice(&self.key);
         out[KEY_LEN..KEY_LEN + 8].copy_from_slice(&self.execution_id.to_be_bytes());
         out[KEY_LEN + 8..KEY_LEN + 16].copy_from_slice(&self.generation.to_be_bytes());
         out[KEY_LEN + 16..KEY_LEN + 32].copy_from_slice(&self.epoch);
         out[KEY_LEN + 32] = self.level as u8;
+        let route = &mut out[KEY_LEN + 34..Self::LEGACY_LEN];
+        route.fill(0);
         out[KEY_LEN + 33] = match self.path {
             ClientTlsPath::Unknown => 0,
             ClientTlsPath::Different => 1,
             ClientTlsPath::Comparable(path) => {
-                out[KEY_LEN + 34..].copy_from_slice(&path);
+                route.copy_from_slice(&path);
                 2
             }
         };
-        out
+        if self.level == ClientTlsLevel::FatalAlert {
+            // Even without proof, older controllers must ignore this alert.
+            out[Self::LEGACY_LEN..].copy_from_slice(&self.target_digest);
+            out
+        } else {
+            &out[..Self::LEGACY_LEN]
+        }
     }
 }
 
 pub fn decode_client_tls(frame: &Frame) -> Result<ClientTlsEvent, &'static str> {
-    if frame.kind != EVENT_R2O_CLIENT_TLS || frame.body.len() != ClientTlsEvent::LEN {
+    let legacy = frame.body.len() == ClientTlsEvent::LEGACY_LEN;
+    if frame.kind != EVENT_R2O_CLIENT_TLS
+        || (!legacy && frame.body.len() != ClientTlsEvent::MAX_LEN)
+    {
         return Err("неверная длина наблюдения клиентского TLS");
     }
     let body = &frame.body;
@@ -3828,12 +3863,17 @@ pub fn decode_client_tls(frame: &Frame) -> Result<ClientTlsEvent, &'static str> 
         5 => ClientTlsLevel::ServerHello,
         _ => return Err("неизвестный уровень клиентского TLS"),
     };
+    if !legacy && level != ClientTlsLevel::FatalAlert {
+        return Err("отпечаток цели допустим только для отказа клиентского TLS");
+    }
     let path = match body[KEY_LEN + 33] {
         0 => ClientTlsPath::Unknown,
         1 => ClientTlsPath::Different,
-        2 if level == ClientTlsLevel::FatalAlert => {
-            ClientTlsPath::Comparable(body[KEY_LEN + 34..].try_into().unwrap())
-        }
+        2 if level == ClientTlsLevel::FatalAlert => ClientTlsPath::Comparable(
+            body[KEY_LEN + 34..ClientTlsEvent::LEGACY_LEN]
+                .try_into()
+                .unwrap(),
+        ),
         _ => return Err("неверный маршрут наблюдения клиентского TLS"),
     };
     Ok(ClientTlsEvent {
@@ -3843,6 +3883,11 @@ pub fn decode_client_tls(frame: &Frame) -> Result<ClientTlsEvent, &'static str> 
         epoch,
         level,
         path,
+        target_digest: if legacy {
+            [0; 16]
+        } else {
+            body[ClientTlsEvent::LEGACY_LEN..].try_into().unwrap()
+        },
     })
 }
 
