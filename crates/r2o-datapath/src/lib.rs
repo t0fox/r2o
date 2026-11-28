@@ -1,5 +1,7 @@
 pub mod capture;
 #[cfg(target_os = "linux")]
+pub mod client_tls;
+#[cfg(target_os = "linux")]
 pub mod conntrack;
 #[cfg(target_os = "linux")]
 pub mod control;

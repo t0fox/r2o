@@ -1698,11 +1698,15 @@ mod app {
         let mut route_monitor = new_route_monitor();
         let mut route_watch_notifications = 0_u64;
         let mut routes_log = R2oRoutesRefreshLog::default();
-        if let Err(error) = route_monitor.r2o_open_watch() {
-            eprintln!(
-                "r2o-datapath: уведомления rtnetlink недоступны ({error}); оставляю опрос раз в 30 секунд"
-            );
-        }
+        let watch_routes = match route_monitor.r2o_open_watch() {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "r2o-datapath: уведомления rtnetlink недоступны ({error}); оставляю опрос раз в 30 секунд"
+                );
+                false
+            }
+        };
         if (raw.is_some() || router_runtime && options.protocol_family == libc::AF_INET as u16)
             && let Err(error) = route_monitor.r2o_watch_platform()
         {
@@ -1713,10 +1717,15 @@ mod app {
         enum RouteRequest {
             Refresh(u64),
             Check(u64, R2oRouteCheck),
+            ClientTls(r2o_datapath::client_tls::ClientTlsSignal),
         }
         let (route_requests, route_request_rx) = std::sync::mpsc::sync_channel(16);
         let (send_route_snapshot, route_snapshots) = std::sync::mpsc::channel();
         let (send_route_check, route_checks) = std::sync::mpsc::sync_channel(16);
+        let (send_client_path, client_paths) = std::sync::mpsc::sync_channel(1);
+        let mut client_route_watch_healthy = watch_routes;
+        let mut client_path_pending = false;
+        let mut next_client_lookup = Instant::now();
         let mut worker_gate = route_gate.clone();
         std::thread::Builder::new()
             .name("r2o-rtnetlink".into())
@@ -1736,6 +1745,15 @@ mod app {
                         RouteRequest::Check(generation, query) => {
                             let result = monitor.r2o_check_effective_route(query);
                             if send_route_check.send((generation, query, result)).is_err() {
+                                break;
+                            }
+                        }
+                        RouteRequest::ClientTls(mut signal) => {
+                            if let Some(route) = signal.route {
+                                signal.event.path =
+                                    monitor.r2o_client_verifier_path(&worker_gate, route);
+                            }
+                            if send_client_path.send(signal).is_err() {
                                 break;
                             }
                         }
@@ -2502,6 +2520,7 @@ mod app {
                         }
                     }
                     Err(error) => {
+                        client_route_watch_healthy = false;
                         eprintln!("r2o-datapath: ошибка чтения уведомлений rtnetlink: {error}");
                     }
                 }
@@ -4167,6 +4186,41 @@ mod app {
                     if !controller_probe && let Some(event) = applied_candidate.as_ref() {
                         flow_journal
                             .record_plan_prepared(journal_timestamp(&journal_origin), event);
+                        if event.key[37] == 6
+                            && matches!(
+                                queue_hook,
+                                Some(
+                                    r2o_datapath::netlink::R2O_NF_INET_FORWARD
+                                        | r2o_datapath::netlink::R2O_NF_INET_POST_ROUTING
+                                )
+                            )
+                            && let Some(packet_bytes) = tx_original
+                        {
+                            let route = client_route_watch_healthy
+                                .then(|| {
+                                    r2o_datapath::r2o_route::R2oClientRoute::new(
+                                        packet_bytes,
+                                        R2oRoutePacket {
+                                            family: route_family,
+                                            outbound: true,
+                                            mark: queue_mark,
+                                            probe_mark: options.probe_mark,
+                                            datapath_mark: options.mark,
+                                            output_ifindex: queue_outdev,
+                                        },
+                                        packet.input_device,
+                                        &route_gate,
+                                    )
+                                })
+                                .flatten();
+                            tcp_sessions.capture_client_tls(
+                                packet_bytes,
+                                event,
+                                route,
+                                route_generation,
+                                now,
+                            );
+                        }
                     }
                     let mut execution_succeeded = false;
                     let mut response_delivered = false;
@@ -4776,6 +4830,37 @@ mod app {
                 &mut udp_deferred_resends,
                 Instant::now(),
             );
+            use r2k_core::control::{ClientTlsLevel, ClientTlsPath, EVENT_R2O_CLIENT_TLS};
+            while let Ok(mut signal) = client_paths.try_recv() {
+                client_path_pending = false;
+                if !client_route_watch_healthy || signal.route_generation != route_generation {
+                    signal.event.path = ClientTlsPath::Unknown;
+                }
+                if let Some(peer) = control.as_mut() {
+                    let _ = peer.try_send_event(EVENT_R2O_CLIENT_TLS, &signal.event.event_body());
+                }
+            }
+            while let Some(signal) = tcp_sessions.pop_client_tls() {
+                let Some(peer) = control.as_mut().filter(|peer| peer.is_connected()) else {
+                    continue;
+                };
+                let now = Instant::now();
+                if signal.event.level == ClientTlsLevel::FatalAlert
+                    && client_route_watch_healthy
+                    && signal.route.is_some()
+                    && signal.route_generation == route_generation
+                    && !client_path_pending
+                    && now >= next_client_lookup
+                    && route_requests
+                        .try_send(RouteRequest::ClientTls(signal))
+                        .is_ok()
+                {
+                    client_path_pending = true;
+                    next_client_lookup = now + Duration::from_secs(2);
+                    continue;
+                }
+                let _ = peer.try_send_event(EVENT_R2O_CLIENT_TLS, &signal.event.event_body());
+            }
             if let Some(control) = control.as_mut() {
                 if control.is_connected() {
                     send_journal_updates(control, &flow_journal, &mut journal_seen)?;
@@ -6463,6 +6548,7 @@ mod app {
         flow_journal.record_applied(at_ns, event);
         if event.key[37] == 6 {
             sessions.r2o_mark_plan_done_for_execution(&event.key, event.execution_id);
+            sessions.note_client_tls_applied(event);
         }
         let Some(control) = control.as_mut() else {
             return;

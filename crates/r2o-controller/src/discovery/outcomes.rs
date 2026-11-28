@@ -1,4 +1,7 @@
-//! Bounded records of local verifier outcomes. These records only rank candidates.
+//! Bounded evidence for ranking discovery candidates.
+
+mod client;
+pub use client::{ClientDiagnostics, applies_to_client_tls};
 
 use crate::catalog::{CatalogError, write_atomic};
 use serde::{Deserialize, Serialize};
@@ -47,6 +50,7 @@ pub struct Diagnostics {
     pub records: usize,
     pub evicted: u64,
     pub saves: u64,
+    pub client: ClientDiagnostics,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -60,6 +64,8 @@ struct Entry {
     average_probes: u8,
     rejected_at: u64,
     rejected_target: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_strike: Option<client::Strike>,
 }
 
 impl Entry {
@@ -71,6 +77,7 @@ impl Entry {
 #[derive(Default)]
 pub struct Outcomes {
     entries: Vec<Entry>,
+    client: client::ClientFlows,
     diagnostics: Diagnostics,
     dirty: bool,
 }
@@ -136,6 +143,10 @@ pub fn plan_key(id: &str) -> u64 {
     crate::r2o_fallback::tried_key(id)
 }
 
+pub fn target_key(target: &super::DiscoveryTarget) -> u64 {
+    plan_key(&target.host) ^ plan_key(&target.endpoint).rotate_left(19)
+}
+
 fn fresh(at: u64, now: u64) -> bool {
     at != 0 && at <= now && now - at <= MAX_AGE
 }
@@ -198,6 +209,7 @@ impl Outcomes {
                 average_probes: 0,
                 rejected_at: 0,
                 rejected_target: 0,
+                client_strike: None,
             });
         match observation.result {
             Application => {
@@ -247,7 +259,11 @@ impl Outcomes {
             }
             // A rejection only withdraws our extra preference for the same
             // target and local route. It never changes eligibility or catalog proof.
-            if entry.rejected_target == target && fresh(entry.rejected_at, now) {
+            if entry.rejected_target == target && fresh(entry.rejected_at, now)
+                || entry
+                    .client_strike
+                    .is_some_and(|strike| strike.affects(target, now))
+            {
                 continue;
             }
             let age = ((now - entry.success_at) / (24 * 60 * 60)) as u8;
@@ -274,6 +290,7 @@ impl Outcomes {
     pub fn diagnostics(&self) -> Diagnostics {
         Diagnostics {
             records: self.entries.len(),
+            client: self.client.diagnostics(),
             ..self.diagnostics
         }
     }

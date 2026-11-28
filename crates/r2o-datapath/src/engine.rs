@@ -137,6 +137,8 @@ struct TcpSession {
     direction_known: bool,
     controller_probe: bool,
     r2o_http_requests: r2k_core::httpup::R2oHttpRequestSequence,
+    #[cfg(target_os = "linux")]
+    client_tls_slot: u8,
     metrics: R2oTcpFlowMetrics,
     reverse_ttl: Option<u8>,
     client_offered_tcp_timestamps: Option<bool>,
@@ -219,6 +221,8 @@ impl TcpSession {
             direction_known,
             controller_probe: false,
             r2o_http_requests: r2k_core::httpup::R2oHttpRequestSequence::default(),
+            #[cfg(target_os = "linux")]
+            client_tls_slot: 0,
             metrics: R2oTcpFlowMetrics::default(),
             reverse_ttl: None,
             client_offered_tcp_timestamps: None,
@@ -478,6 +482,8 @@ pub struct TcpSessions {
     r2o_reply_hidden: u64,
     r2o_tcp_rst_dropped: u64,
     tcp_exchange_events: VecDeque<R2oTcpExchangeEvent>,
+    #[cfg(target_os = "linux")]
+    client_tls: crate::client_tls::ClientTls,
     tcp_rst_events: VecDeque<R2oTcpRstEvent>,
     tcp_repeat_events: VecDeque<R2oTcpRepeatEvent>,
     tcp_rst_cut_events: VecDeque<R2oTcpRstCutEvent>,
@@ -532,6 +538,8 @@ impl TcpSessions {
             r2o_reply_hidden: 0,
             r2o_tcp_rst_dropped: 0,
             tcp_exchange_events,
+            #[cfg(target_os = "linux")]
+            client_tls: Default::default(),
             tcp_rst_events,
             tcp_repeat_events,
             tcp_rst_cut_events,
@@ -847,6 +855,53 @@ impl TcpSessions {
         }
         session.no_plan_refused = true;
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn capture_client_tls(
+        &mut self,
+        packet: &[u8],
+        applied: &r2k_core::control::AppliedEvent,
+        route: Option<crate::r2o_route::R2oClientRoute>,
+        route_generation: u64,
+        now: Instant,
+    ) {
+        let Some(key) = TcpFlowKey::from_packet(packet) else {
+            return;
+        };
+        let Some(session) = self.flows.get_mut(&key) else {
+            return;
+        };
+        if session.controller_probe || session.execution_id != applied.execution_id {
+            return;
+        }
+        session.client_tls_slot = self
+            .client_tls
+            .capture(
+                packet,
+                applied,
+                session.raw_generation,
+                route,
+                route_generation,
+                now,
+            )
+            .unwrap_or(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn note_client_tls_applied(&mut self, applied: &r2k_core::control::AppliedEvent) {
+        if let Some(session) = self.session_from_wire(&applied.key)
+            && session.plan_done
+            && session.execution_id == applied.execution_id
+        {
+            let (slot, generation) = (session.client_tls_slot, session.raw_generation);
+            self.client_tls.applied(slot, generation, applied);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pop_client_tls(&mut self) -> Option<crate::client_tls::ClientTlsSignal> {
+        self.client_tls.pop()
     }
 
     pub fn take_tcp_exchange_events(&mut self) -> Vec<R2oTcpExchangeEvent> {
@@ -1731,6 +1786,18 @@ impl TcpSessions {
                 }
                 keep_fin_session = true;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if reverse && session.client_tls_slot != 0 && !controller_probe && !rst_dropped {
+            self.client_tls.observe(
+                session.client_tls_slot,
+                session.raw_generation,
+                session.execution_id,
+                key.wire_key(),
+                &tcp,
+                payload,
+                now,
+            );
         }
         if !controller_probe && let Some(event) = fin_retry_event {
             let already_queued = self

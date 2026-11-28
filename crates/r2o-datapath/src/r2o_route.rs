@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod effective;
 #[cfg(target_os = "linux")]
-pub use effective::{R2oEffectiveRoute, R2oRouteCheck};
+pub use effective::{R2oClientRoute, R2oEffectiveRoute, R2oRouteCheck, r2o_probe_route_key};
 
 pub const R2O_ROUTE_OTHER_DEV: u32 = u32::MAX;
 pub const R2O_ROUTE_OUTSIDE: u32 = u32::MAX - 1;

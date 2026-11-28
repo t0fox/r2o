@@ -307,3 +307,127 @@ fn parse_path(body: &[u8], destination: Address) -> Option<Lookup> {
         preferred_source,
     ))
 }
+
+/// Routing inputs captured at the execution of the client's ClientHello.
+#[derive(Clone, Copy, Debug)]
+pub struct R2oClientRoute {
+    query: R2oRouteCheck,
+    input: Option<u32>,
+}
+
+impl R2oClientRoute {
+    pub fn new(
+        packet: &[u8],
+        context: R2oRoutePacket,
+        input: Option<u32>,
+        gate: &R2oRouteGate,
+    ) -> Option<Self> {
+        // The main loop invalidates policy before its asynchronous refresh.
+        gate.r2o_context[usize::from(context.family == R2oRouteFamily::Ipv6)].as_ref()?;
+        Some(Self {
+            query: R2oRouteCheck::new(packet, context, 0)?,
+            input: input.filter(|index| *index != 0),
+        })
+    }
+}
+
+/// The same key is used by the local verifier and by comparable client evidence.
+pub fn r2o_probe_route_key(
+    mark: u32,
+    interface: &str,
+    gateway: Option<IpAddr>,
+    source: IpAddr,
+) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut path = Sha256::new();
+    path.update(mark.to_be_bytes());
+    path.update(interface.as_bytes());
+    path.update([0]);
+    path.update(source.to_string());
+    path.update([0]);
+    if let Some(gateway) = gateway {
+        path.update(gateway.to_string());
+    }
+    path.finalize()[..16].try_into().unwrap()
+}
+
+impl R2oRouteMonitor {
+    /// Observe once on explicit client evidence. This result never gates packet execution.
+    pub fn r2o_client_verifier_path(
+        &mut self,
+        gate: &R2oRouteGate,
+        context: R2oClientRoute,
+    ) -> r2k_core::control::ClientTlsPath {
+        use r2k_core::control::ClientTlsPath::*;
+        let q = context.query;
+        let ipv6 = q.destination.family() == 6;
+        let Some(rules) = &gate.r2o_context[usize::from(ipv6)] else {
+            return Unknown;
+        };
+        // The lookup has no L4/UID selectors. Without observed ingress it is
+        // meaningful only when policy cannot distinguish transit interfaces.
+        if rules
+            .iter()
+            .any(|rule| rule.opaque || rule.contextual && context.input.is_none())
+        {
+            return Unknown;
+        }
+        let multipath = if ipv6 {
+            "/proc/sys/net/ipv6/fib_multipath_hash_policy"
+        } else {
+            "/proc/sys/net/ipv4/fib_multipath_hash_policy"
+        };
+        if std::fs::read_to_string(multipath).is_ok_and(|value| value.trim() != "0") {
+            return Unknown;
+        }
+        let input = match context.input {
+            Some(input) => input,
+            None => match self.r2o_effective_lookup(q.source, None, None, 0, 0) {
+                Lookup::Route(lan, _) if lan.gateway.is_none() => lan.interface,
+                _ => return Unknown,
+            },
+        };
+        if input == q.output {
+            return Unknown;
+        }
+        let Lookup::Route(client, _) = self.r2o_effective_lookup(
+            q.destination,
+            Some(q.source),
+            Some(input),
+            q.client_mark,
+            q.tos,
+        ) else {
+            return Unknown;
+        };
+        if client.interface != q.output {
+            return Unknown;
+        }
+        let Lookup::Route(probe, Some(source)) =
+            self.r2o_effective_lookup(q.destination, None, None, q.probe_mark, 0)
+        else {
+            return Unknown;
+        };
+        if probe != client {
+            return Different;
+        }
+        for (mark, source) in [
+            (q.probe_mark, Some(source)),
+            (q.raw_mark, ipv6.then_some(q.source)),
+        ] {
+            match self.r2o_effective_lookup(q.destination, source, None, mark, 0) {
+                Lookup::Route(path, _) if path == client => {}
+                Lookup::Route(..) | Lookup::Local | Lookup::Unreachable => return Different,
+                Lookup::Unavailable => return Unknown,
+            }
+        }
+        let Some(interface) = r2o_interface_name(probe.interface) else {
+            return Unknown;
+        };
+        Comparable(r2o_probe_route_key(
+            q.probe_mark,
+            &interface,
+            probe.gateway.map(Into::into),
+            source.into(),
+        ))
+    }
+}

@@ -3748,6 +3748,104 @@ pub fn decode_r2o_tcp_early_rst(frame: &Frame) -> Result<R2oTcpEarlyRstEvent, &'
     })
 }
 
+/// A companion to APPLIED and the TCP exchange/recheck events. Its absence
+/// leaves client evidence unknown, including with v22 and older datapaths.
+pub const EVENT_R2O_CLIENT_TLS: u16 = 0x0026;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum ClientTlsLevel {
+    Applied,
+    Recheck,
+    Ack,
+    EncryptedRecord,
+    FatalAlert,
+    ServerHello,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientTlsPath {
+    Unknown,
+    Different,
+    Comparable([u8; 16]),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientTlsEvent {
+    pub key: [u8; KEY_LEN],
+    pub execution_id: u64,
+    pub generation: u64,
+    pub epoch: [u8; 16],
+    pub level: ClientTlsLevel,
+    pub path: ClientTlsPath,
+}
+
+impl ClientTlsEvent {
+    const LEN: usize = KEY_LEN + 50;
+
+    pub fn event_body(self) -> [u8; Self::LEN] {
+        let mut out = [0; Self::LEN];
+        out[..KEY_LEN].copy_from_slice(&self.key);
+        out[KEY_LEN..KEY_LEN + 8].copy_from_slice(&self.execution_id.to_be_bytes());
+        out[KEY_LEN + 8..KEY_LEN + 16].copy_from_slice(&self.generation.to_be_bytes());
+        out[KEY_LEN + 16..KEY_LEN + 32].copy_from_slice(&self.epoch);
+        out[KEY_LEN + 32] = self.level as u8;
+        out[KEY_LEN + 33] = match self.path {
+            ClientTlsPath::Unknown => 0,
+            ClientTlsPath::Different => 1,
+            ClientTlsPath::Comparable(path) => {
+                out[KEY_LEN + 34..].copy_from_slice(&path);
+                2
+            }
+        };
+        out
+    }
+}
+
+pub fn decode_client_tls(frame: &Frame) -> Result<ClientTlsEvent, &'static str> {
+    if frame.kind != EVENT_R2O_CLIENT_TLS || frame.body.len() != ClientTlsEvent::LEN {
+        return Err("неверная длина наблюдения клиентского TLS");
+    }
+    let body = &frame.body;
+    let key = body[..KEY_LEN].try_into().unwrap();
+    let execution_id = u64::from_be_bytes(body[KEY_LEN..KEY_LEN + 8].try_into().unwrap());
+    let generation = u64::from_be_bytes(body[KEY_LEN + 8..KEY_LEN + 16].try_into().unwrap());
+    let epoch = body[KEY_LEN + 16..KEY_LEN + 32].try_into().unwrap();
+    if !valid_flow_key(&key)
+        || key[37] != 6
+        || execution_id == 0
+        || generation == 0
+        || epoch == [0; 16]
+    {
+        return Err("неизвестное исполнение клиентского TLS");
+    }
+    let level = match body[KEY_LEN + 32] {
+        0 => ClientTlsLevel::Applied,
+        1 => ClientTlsLevel::Recheck,
+        2 => ClientTlsLevel::Ack,
+        3 => ClientTlsLevel::EncryptedRecord,
+        4 => ClientTlsLevel::FatalAlert,
+        5 => ClientTlsLevel::ServerHello,
+        _ => return Err("неизвестный уровень клиентского TLS"),
+    };
+    let path = match body[KEY_LEN + 33] {
+        0 => ClientTlsPath::Unknown,
+        1 => ClientTlsPath::Different,
+        2 if level == ClientTlsLevel::FatalAlert => {
+            ClientTlsPath::Comparable(body[KEY_LEN + 34..].try_into().unwrap())
+        }
+        _ => return Err("неверный маршрут наблюдения клиентского TLS"),
+    };
+    Ok(ClientTlsEvent {
+        key,
+        execution_id,
+        generation,
+        epoch,
+        level,
+        path,
+    })
+}
+
 pub fn decode_r2o_tcp_exchange(frame: &Frame) -> Result<R2oTcpExchangeEvent, &'static str> {
     if frame.kind != EVENT_R2O_TCP_EXCHANGE || frame.body.len() != KEY_LEN + 8 {
         return Err("неверная длина события TCP-обмена");

@@ -15,6 +15,7 @@ pub const NFQA_PACKET_HDR: u16 = 1;
 pub const NFQA_VERDICT_HDR: u16 = 2;
 pub const NFQA_MARK: u16 = 3;
 pub const NFQA_TIMESTAMP: u16 = 4;
+pub const NFQA_IFINDEX_INDEV: u16 = 5;
 pub const NFQA_IFINDEX_OUTDEV: u16 = 6;
 pub const NFQA_PAYLOAD: u16 = 10;
 pub const NFQA_CAP_LEN: u16 = 13;
@@ -122,6 +123,7 @@ pub struct QueuePacket<'a> {
     pub cap_len: Option<u32>,
     pub skb_info: Option<u32>,
     pub payload: Option<&'a [u8]>,
+    pub input_device: Option<u32>,
     pub output_device: Option<u32>,
     pub timestamp_ns: Option<u64>,
     pub truncated: bool,
@@ -169,6 +171,9 @@ impl<'a> QueuePacket<'a> {
                         packet.timestamp_ns =
                             Some(sec.checked_mul(1_000_000_000)?.checked_add(usec * 1_000)?);
                     }
+                }
+                NFQA_IFINDEX_INDEV if value.len() >= 4 => {
+                    packet.input_device = Some(u32::from_be_bytes(value[..4].try_into().ok()?));
                 }
                 NFQA_IFINDEX_OUTDEV if value.len() >= 4 => {
                     packet.output_device = Some(u32::from_be_bytes(value[..4].try_into().ok()?));

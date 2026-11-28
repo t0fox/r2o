@@ -10567,22 +10567,12 @@ fn r2o_local_probe_scope(
     target: &r2o_controller::discovery::DiscoveryTarget,
     mark: Option<u32>,
 ) -> Option<discovery_outcomes::ProbeScope> {
-    use sha2::{Digest, Sha256};
     let destination = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
     let mark = r2o_candidate_confirmation_mark(mark).unwrap_or(0x2d);
     let (interface, gateway, source) = r2o_datapath::r2o_route::R2oRouteMonitor::default()
         .r2o_local_probe_route(destination.ip(), mark)?;
-    let mut path = Sha256::new();
-    path.update(mark.to_be_bytes());
-    path.update(interface.as_bytes());
-    path.update([0]);
-    path.update(source.to_string());
-    path.update([0]);
-    if let Some(gateway) = gateway {
-        path.update(gateway.to_string());
-    }
     Some(discovery_outcomes::ProbeScope {
-        path: path.finalize()[..16].try_into().ok()?,
+        path: r2o_datapath::r2o_route::r2o_probe_route_key(mark, &interface, gateway, source),
         port: destination.port(),
         family: target.family,
         shape: target.shape,
@@ -18512,10 +18502,7 @@ impl DiscoveryWorker {
                     .flatten()
             };
             let probe_scope = begin_attempt();
-            let target_key = || {
-                r2o_controller::r2o_fallback::tried_key(&target.host)
-                    ^ r2o_controller::r2o_fallback::tried_key(&target.endpoint).rotate_left(19)
-            };
+            let target_key = || discovery_outcomes::target_key(&target);
             let plan_ranking = probe_scope.map(|scope| {
                 outcomes
                     .lock()
@@ -30480,6 +30467,21 @@ impl ControlClient {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .props_observe_applied(&applied);
                     }
+                    if discovery_outcomes::applies_to_client_tls(&applied)
+                        && let Some(outcomes) = outcome_stats.as_ref()
+                    {
+                        outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .client_applied(
+                                &applied,
+                                catalog_persistence
+                                    .as_ref()
+                                    .map_or(0, |state| state.generation),
+                                self.dropped_events.load(Ordering::Relaxed),
+                                std::time::Instant::now(),
+                            );
+                    }
                     self.remember_applied_event(applied.clone());
                     println!(
                         "исполнение подтверждено: plan={:02x?}, trial={:02x?}, execution={}, привязка известна={}",
@@ -30851,6 +30853,42 @@ impl ControlClient {
                     std::io::stdout().flush()?;
                     continue;
                 }
+                if frame.kind == control::EVENT_R2O_CLIENT_TLS {
+                    if let Ok(event) = control::decode_client_tls(&frame)
+                        && let (Some(outcomes), Some((_, catalog, _, _))) =
+                            (outcome_stats.as_ref(), discovery.as_ref())
+                    {
+                        let now = std::time::Instant::now();
+                        let target = if event.level == control::ClientTlsLevel::FatalAlert
+                            && matches!(event.path, control::ClientTlsPath::Comparable(_))
+                        {
+                            tcp_hello_names.target_for_tcp_flow(&event.key, now)
+                        } else {
+                            None
+                        };
+                        let reason = outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .client_evidence(
+                                event,
+                                target,
+                                catalog,
+                                catalog_persistence
+                                    .as_ref()
+                                    .map_or(0, |state| state.generation),
+                                self.dropped_events.load(Ordering::Relaxed),
+                                now,
+                                r2o_outcome_wall_time(),
+                            );
+                        if std::env::var_os("R2O_DEBUG_APPLIED").is_some() {
+                            eprintln!(
+                                "R2O_CLIENT_TLS execution={} generation={} level={:?} reason={reason}",
+                                event.execution_id, event.generation, event.level
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
@@ -30890,6 +30928,12 @@ impl ControlClient {
                 }
                 if hello.key[37] == 6 {
                     let now = std::time::Instant::now();
+                    if let Some(outcomes) = outcome_stats.as_ref() {
+                        outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .client_new_hello(&hello.key);
+                    }
                     tcp_hello_names.note(hello.clone(), now);
                     tcp_witness_names
                         .lock()
@@ -35334,6 +35378,7 @@ impl ControlClient {
                 | EVENT_R2O_TCP_REPEAT
                 | EVENT_R2O_TCP_RST_CUT
                 | EVENT_R2O_TCP_EXCHANGE
+                | control::EVENT_R2O_CLIENT_TLS
                 | r2k_core::raw_flow::EVENT_RAW_MEASURED
                 | r2k_core::raw_flow::EVENT_RAW_RESULT
                 | r2k_core::raw_flow::EVENT_RAW_UDP_REPEAT
