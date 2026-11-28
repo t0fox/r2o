@@ -296,6 +296,39 @@ impl Outcomes {
     }
 }
 
+/// Enforce the row limit while reading. A damaged snapshot must never grow the
+/// entry vector beyond the same limit used during normal operation.
+fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
+    use serde::Deserializer;
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct Entries;
+
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Vec<Entry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "at most {CAPACITY} Discovery outcomes")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = seq.next_element()? {
+                if entries.len() == CAPACITY {
+                    return Err(A::Error::invalid_length(CAPACITY + 1, &self));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let entries = decoder.deserialize_seq(Entries)?;
+    decoder.end()?;
+    Ok(entries)
+}
+
 pub struct Persistence {
     path: PathBuf,
     last_write: Instant,
@@ -316,8 +349,7 @@ impl Persistence {
                 .read_to_end(&mut bytes)
                 .is_ok()
                 && bytes.len() as u64 <= MAX_FILE_BYTES
-                && let Ok(mut entries) = serde_json::from_slice::<Vec<Entry>>(&bytes)
-                && entries.len() <= CAPACITY
+                && let Ok(mut entries) = decode_snapshot(&bytes)
             {
                 // Trust only one aggregate per key even after a manual file edit.
                 entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.recent()));
@@ -493,6 +525,29 @@ mod tests {
 
         Completion::new(app_b).commit(&mut outcomes, 54);
         assert!(rank(&outcomes, 2, 54) > 0);
+    }
+
+    #[test]
+    fn snapshot_decoder_stops_at_first_extra_row_and_requires_complete_json() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let row = serde_json::to_string(&outcomes.entries[0]).unwrap();
+        let full = vec![row.as_str(); CAPACITY].join(",");
+        assert_eq!(decode_snapshot(b"[]").unwrap().len(), 0);
+        assert_eq!(
+            decode_snapshot(format!("[{full}] ").as_bytes())
+                .unwrap()
+                .len(),
+            CAPACITY
+        );
+        assert!(decode_snapshot(format!("[{full}] null").as_bytes()).is_err());
+
+        // Invalid JSON after row 65 distinguishes early rejection from reading
+        // the entire snapshot and inspecting its length afterwards.
+        let oversized = format!("[{full},{row},!");
+        assert!(oversized.len() as u64 <= MAX_FILE_BYTES);
+        let error = decode_snapshot(oversized.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("invalid length 65"), "{error}");
     }
 
     #[test]
