@@ -1,7 +1,13 @@
 //! Bounded evidence for ranking discovery candidates.
 
 mod client;
+#[cfg(test)]
+mod recipe_tests;
+mod recipes;
+use crate::tcp_order::Recipe;
 pub use client::{ClientDiagnostics, applies_to_client_tls};
+use recipes::Slot;
+pub use recipes::{RecipeDiagnostics, RecipeRejection};
 
 use crate::catalog::{CatalogError, write_atomic};
 use serde::{Deserialize, Serialize};
@@ -14,7 +20,7 @@ const MAX_FILE_BYTES: u64 = 24 * 1024;
 const MAX_AGE: u64 = 7 * 24 * 60 * 60;
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ProbeScope {
     pub path: [u8; 16],
     pub port: u16,
@@ -51,6 +57,7 @@ pub struct Diagnostics {
     pub evicted: u64,
     pub saves: u64,
     pub client: ClientDiagnostics,
+    pub recipe: RecipeDiagnostics,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -66,9 +73,23 @@ struct Entry {
     rejected_target: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_strike: Option<client::Strike>,
+    #[serde(
+        default,
+        rename = "recipe_hint",
+        alias = "recipe",
+        skip_serializing_if = "Slot::empty"
+    )]
+    recipe: Slot,
 }
 
 impl Entry {
+    fn rejected_here(&self, target: u64, now: u64) -> bool {
+        self.rejected_target == target && fresh(self.rejected_at, now)
+            || self
+                .client_strike
+                .is_some_and(|strike| strike.affects(target, now))
+    }
+
     fn recent(&self) -> u64 {
         self.success_at.max(self.rejected_at)
     }
@@ -77,6 +98,7 @@ impl Entry {
 #[derive(Default)]
 pub struct Outcomes {
     entries: Vec<Entry>,
+    recipes: recipes::Index,
     client: client::ClientFlows,
     diagnostics: Diagnostics,
     dirty: bool,
@@ -98,16 +120,21 @@ pub struct Observation {
 /// A candidate (including its internal retries) has one terminal result.
 /// The worker hands it off once. IPC events never write directly into history.
 #[derive(Default)]
-pub struct Completion(Option<Observation>);
+pub struct Completion(Option<Observation>, Option<Recipe>);
 
 impl Completion {
     pub fn new(observation: Observation) -> Self {
-        Self(Some(observation))
+        Self(Some(observation), None)
+    }
+
+    pub fn with_recipe(mut self, recipe: Option<Recipe>) -> Self {
+        self.1 = recipe;
+        self
     }
 
     pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
         if let Some(observation) = self.0.take() {
-            outcomes.record(observation, now);
+            outcomes.record(observation, self.1.take(), now);
         }
     }
 }
@@ -152,7 +179,7 @@ fn fresh(at: u64, now: u64) -> bool {
 }
 
 impl Outcomes {
-    fn record(&mut self, observation: Observation, now: u64) {
+    fn record(&mut self, observation: Observation, recipe: Option<Recipe>, now: u64) {
         use ResultKind::*;
         let d = &mut self.diagnostics;
         let counter = match observation.result {
@@ -210,7 +237,18 @@ impl Outcomes {
                 rejected_at: 0,
                 rejected_target: 0,
                 client_strike: None,
+                recipe: Slot::Empty,
             });
+        let recipe =
+            recipe.filter(|_| observation.transport_established && recipes::compatible(scope));
+        if observation.result == Application {
+            entry.recipe = recipe.map_or(Slot::Empty, Slot::Valid);
+        } else if let Some(r) = recipe
+            && !matches!(entry.recipe, Slot::Valid(previous) if previous == r)
+        {
+            // This rejection must never borrow a prior unlabeled success.
+            entry.recipe = Slot::Veto(r);
+        }
         match observation.result {
             Application => {
                 let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
@@ -237,16 +275,22 @@ impl Outcomes {
             }
             _ => unreachable!(),
         }
-        if let Some(index) = found {
+        let index = if let Some(index) = found {
             self.entries[index] = entry;
+            index
         } else if self.entries.len() == CAPACITY {
             self.entries[eviction.0] = entry;
             d.evicted = d.evicted.saturating_add(1);
+            eviction.0
         } else {
-            if self.entries.is_empty() {
+            if self.entries.capacity() == 0 {
                 self.entries.reserve_exact(CAPACITY);
             }
             self.entries.push(entry);
+            self.entries.len() - 1
+        };
+        if self.recipes.update(&mut self.entries, index) {
+            d.recipe.evicted = d.recipe.evicted.saturating_add(1);
         }
         self.dirty = true;
     }
@@ -259,11 +303,7 @@ impl Outcomes {
             }
             // A rejection only withdraws our extra preference for the same
             // target and local route. It never changes eligibility or catalog proof.
-            if entry.rejected_target == target && fresh(entry.rejected_at, now)
-                || entry
-                    .client_strike
-                    .is_some_and(|strike| strike.affects(target, now))
-            {
+            if entry.rejected_here(target, now) {
                 continue;
             }
             let age = ((now - entry.success_at) / (24 * 60 * 60)) as u8;
@@ -291,6 +331,7 @@ impl Outcomes {
         Diagnostics {
             records: self.entries.len(),
             client: self.client.diagnostics(),
+            recipe: self.recipe_diagnostics(),
             ..self.diagnostics
         }
     }
@@ -316,6 +357,9 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
             while let Some(entry) = seq.next_element()? {
                 if entries.len() == CAPACITY {
                     return Err(A::Error::invalid_length(CAPACITY + 1, &self));
+                }
+                if entries.is_empty() {
+                    entries.reserve_exact(CAPACITY);
                 }
                 entries.push(entry);
             }
@@ -351,17 +395,44 @@ impl Persistence {
                 && bytes.len() as u64 <= MAX_FILE_BYTES
                 && let Ok(mut entries) = decode_snapshot(&bytes)
             {
-                // Trust only one aggregate per key even after a manual file edit.
-                entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.recent()));
-                for entry in entries {
-                    if !outcomes.entries.iter().any(|saved| {
-                        saved.plan == entry.plan
-                            && saved.program == entry.program
-                            && saved.scope == entry.scope
-                    }) {
-                        outcomes.entries.push(entry);
+                // Never lose an unreadable veto while preserving positive hints.
+                let invalid = entries
+                    .iter()
+                    .filter(|e| {
+                        matches!(e.recipe, Slot::PendingInvalid)
+                            || e.recipe.get().is_some() && !recipes::compatible(e.scope)
+                    })
+                    .count();
+                let excess =
+                    entries.iter().filter(|e| e.recipe.get().is_some()).count() > recipes::LIMIT;
+                outcomes.diagnostics.recipe.invalid_descriptors = invalid as u32;
+                outcomes.diagnostics.recipe.excess_snapshots = u32::from(excess);
+                entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.recent()));
+                let mut kept = 0;
+                let mut ambiguous = false;
+                for i in 0..entries.len() {
+                    let e = &entries[i];
+                    if let Some(other) = entries[..kept]
+                        .iter()
+                        .find(|v| (v.scope, v.plan, v.program) == (e.scope, e.plan, e.program))
+                    {
+                        ambiguous |= !e.recipe.empty() || !other.recipe.empty();
+                    } else {
+                        entries.swap(kept, i);
+                        kept += 1;
                     }
                 }
+                entries.truncate(kept);
+                outcomes.diagnostics.recipe.duplicate_snapshots = u32::from(ambiguous);
+                if invalid != 0 || excess || ambiguous {
+                    for e in &mut entries {
+                        e.recipe = Slot::Empty;
+                    }
+                }
+                outcomes.entries = entries;
+                outcomes.rebuild_recipe_index();
+            } else {
+                outcomes.diagnostics.recipe.invalid_snapshots = 1;
             }
         }
         (
@@ -388,10 +459,11 @@ impl Persistence {
             let mut outcomes = outcomes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !outcomes.dirty {
+            if !outcomes.dirty && !outcomes.has_expired_recipe(wall) {
                 return Ok(());
             }
             outcomes.entries.retain(|entry| fresh(entry.recent(), wall));
+            outcomes.rebuild_recipe_index();
             outcomes.dirty = false;
             outcomes.entries.clone()
         };
@@ -415,7 +487,7 @@ impl Persistence {
 mod tests {
     use super::*;
 
-    const SCOPE: ProbeScope = ProbeScope {
+    pub(super) const SCOPE: ProbeScope = ProbeScope {
         path: [7; 16],
         port: 443,
         family: 4,
@@ -423,7 +495,7 @@ mod tests {
         profile: 1,
     };
 
-    fn observation(result: ResultKind) -> Observation {
+    pub(super) fn observation(result: ResultKind) -> Observation {
         Observation {
             scope: Some(SCOPE),
             plan: plan_key("ready"),

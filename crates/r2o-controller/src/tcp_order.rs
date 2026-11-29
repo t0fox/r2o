@@ -1,7 +1,10 @@
+mod recipe;
 use crate::catalog::{Binding, Catalog};
 use crate::discovery::DiscoveryTarget;
 use r2k_core::control::{self, SHAPE_LEGACY, SHAPE_MODERN};
 use r2k_core::plan::{Plan, TCP_ORDER_EXEC, TCP_ORDER_MAX_PARTS};
+pub(crate) use recipe::compatible_profile;
+pub use recipe::{Order, Recipe};
 use std::fmt::Write;
 use std::net::SocketAddr;
 
@@ -13,13 +16,42 @@ pub fn valid_shape(shape: u8) -> bool {
         )
 }
 
-pub struct Experiment<'a> {
+fn measured_sni(
+    target: &DiscoveryTarget,
+    hello: &[u8],
+) -> Option<(std::ops::Range<usize>, SocketAddr)> {
+    if hello.len() > 16_384 {
+        return None;
+    }
+    let tls = r2k_core::tls::parse(hello);
+    let sni = r2k_core::tls::complete_sni(hello)?;
+    let endpoint = target.endpoint.parse::<SocketAddr>().ok()?;
+    if !matches!(
+        control::r2k_link_shape_tcp_base(target.shape),
+        SHAPE_LEGACY | SHAPE_MODERN
+    ) || tls.ech_offer
+        || tls.is_tls13 != (control::r2k_link_shape_tcp_base(target.shape) == SHAPE_MODERN)
+        || !hello[sni.clone()].eq_ignore_ascii_case(target.host.as_bytes())
+        || endpoint.is_ipv4() != (target.family == 4)
+    {
+        return None;
+    }
+    Some((sni, endpoint))
+}
+
+struct Layout<'a> {
     target: &'a DiscoveryTarget,
     hello: &'a [u8],
     sni: std::ops::Range<usize>,
-    cuts: Vec<usize>,
     segment: usize,
     pace: u32,
+}
+
+pub struct Experiment<'a> {
+    layout: Layout<'a>,
+    cuts: [usize; TCP_ORDER_MAX_PARTS - 1],
+    cut_count: usize,
+    split_anchor: u16,
 }
 
 impl<'a> Experiment<'a> {
@@ -29,20 +61,7 @@ impl<'a> Experiment<'a> {
         measured: &str,
         send_cap: usize,
     ) -> Option<Self> {
-        let tls = r2k_core::tls::parse(hello);
-        let sni = r2k_core::tls::complete_sni(hello)?;
-        let endpoint = target.endpoint.parse::<SocketAddr>().ok()?;
-        if !matches!(
-            control::r2k_link_shape_tcp_base(target.shape),
-            SHAPE_LEGACY | SHAPE_MODERN
-        ) || tls.ech_offer
-            || tls.is_tls13 != (control::r2k_link_shape_tcp_base(target.shape) == SHAPE_MODERN)
-            || !hello[sni.clone()].eq_ignore_ascii_case(target.host.as_bytes())
-            || endpoint.is_ipv4() != (target.family == 4)
-            || hello.len() > 16_384
-        {
-            return None;
-        }
+        let (sni, _) = measured_sni(target, hello)?;
         let base = Plan::parse(&crate::plan_text::compile_text(measured).ok()?).ok()?;
         if base.transport != 6
             || base.proto != 1
@@ -57,8 +76,10 @@ impl<'a> Experiment<'a> {
         {
             return None;
         }
-        let mut cuts = Vec::with_capacity(base.splits.len() + 1);
-        for split in &base.splits {
+        let mut storage = [0; TCP_ORDER_MAX_PARTS - 1];
+        let cut_count = base.splits.len();
+        let cuts = storage.get_mut(..cut_count)?;
+        for (slot, split) in cuts.iter_mut().zip(&base.splits) {
             let anchor = match split.anchor {
                 0 => 0,
                 1 => sni.start,
@@ -70,7 +91,7 @@ impl<'a> Experiment<'a> {
             if cut == 0 || cut >= hello.len() {
                 return None;
             }
-            cuts.push(cut);
+            *slot = cut;
         }
         cuts.sort_unstable();
         if cuts.windows(2).any(|pair| pair[0] == pair[1]) || cuts.len() >= TCP_ORDER_MAX_PARTS {
@@ -90,54 +111,75 @@ impl<'a> Experiment<'a> {
             advertised.min(base.segment_size as usize)
         };
         (segment > 0).then_some(Self {
-            target,
-            hello,
-            sni,
-            cuts,
-            segment,
-            pace: base.pace_us,
+            layout: Layout {
+                target,
+                hello,
+                sni,
+                segment,
+                pace: base.pace_us,
+            },
+            cuts: storage,
+            cut_count,
+            split_anchor: base.splits[0].anchor,
         })
     }
 
+    /// Structural parameters only. The caller supplies the outcome and its scope separately.
+    pub fn recipe(&self, order: Order) -> Option<Recipe> {
+        use recipe::Anchor::{End, Middle, Start};
+        if self.cut_count != 1 {
+            return None;
+        }
+        let cut = self.cuts[0];
+        let sni = &self.layout.sni;
+        // Convert a payload-relative measurement only when a portable descriptor is requested.
+        let anchor = match self.split_anchor {
+            0 => [Middle, Start, End]
+                .into_iter()
+                .min_by_key(|a| a.position(sni).abs_diff(cut))?,
+            1 => Start,
+            2 => End,
+            5 => Middle,
+            _ => return None,
+        };
+        let offset = i16::try_from(cut as isize - anchor.position(sni) as isize).ok()?;
+        Recipe::new(self.layout.pace, offset, anchor, order)
+    }
+
     pub fn control(&self, reverse: bool) -> Option<String> {
-        let mut order: Vec<_> = (1..=self.cuts.len() + 1).collect();
+        let cuts = &self.cuts[..self.cut_count];
+        let mut parts = [0; TCP_ORDER_MAX_PARTS];
+        let order = numbered_order(&mut parts, cuts.len());
         if reverse {
             order.reverse();
         }
-        self.text(&self.cuts, &order)
+        self.layout.text(cuts, order)
     }
 
     pub fn mixed(&self) -> Option<String> {
-        let mut cuts = self.cuts.clone();
-        if cuts.len() == 1 {
-            cuts.push(self.sni.end);
-        }
-        let mut order: Vec<_> = (1..=cuts.len() + 1).collect();
+        let pair = [self.cuts[0], self.layout.sni.end];
+        let cuts = if self.cut_count == 1 {
+            &pair[..]
+        } else {
+            &self.cuts[..self.cut_count]
+        };
+        let mut parts = [0; TCP_ORDER_MAX_PARTS];
+        let order = numbered_order(&mut parts, cuts.len());
         order.swap(cuts.len() - 1, cuts.len());
-        self.text(&cuts, &order)
+        self.layout.text(cuts, order)
     }
+}
 
+fn numbered_order(storage: &mut [usize; TCP_ORDER_MAX_PARTS], cuts: usize) -> &mut [usize] {
+    let order = &mut storage[..=cuts];
+    for (i, part) in order.iter_mut().enumerate() {
+        *part = i + 1;
+    }
+    order
+}
+
+impl Layout<'_> {
     fn text(&self, cuts: &[usize], order: &[usize]) -> Option<String> {
-        let mut text = format!(
-            "r2o-plan 1 {TCP_ORDER_EXEC}\nid 00000000000000000000000000000000\nproto tcp tls\nwire tcp-template-v1\ninput tls-sni\ninput {} {} {}\nsegment {}\nscope {} {}\n",
-            self.hello.len(),
-            self.sni.start,
-            self.sni.len(),
-            self.segment,
-            self.target.endpoint,
-            self.target.host
-        );
-        for cut in cuts {
-            writeln!(text, "split payload_start +{cut}").ok()?;
-        }
-        write!(text, "order {}", order[0]).ok()?;
-        for part in &order[1..] {
-            write!(text, ",{part}").ok()?;
-        }
-        text.push('\n');
-        if self.pace != 0 {
-            writeln!(text, "pace {}", self.pace).ok()?;
-        }
         // Check the entire physical batch before the verifier reserves a socket.
         let count = cuts
             .iter()
@@ -149,7 +191,33 @@ impl<'a> Experiment<'a> {
                 Some(length.div_ceil(self.segment))
             })
             .sum::<usize>();
-        (count <= r2k_core::plan::WIRE_BATCH_MAX).then_some(text)
+        if count > r2k_core::plan::WIRE_BATCH_MAX {
+            return None;
+        }
+        let mut text = String::with_capacity(
+            256 + self.target.host.len() + self.target.endpoint.len() + cuts.len() * 32,
+        );
+        write!(text,
+            "r2o-plan 1 {TCP_ORDER_EXEC}\nid 00000000000000000000000000000000\nproto tcp tls\nwire tcp-template-v1\ninput tls-sni\ninput {} {} {}\nsegment {}\nscope {} {}\n",
+            self.hello.len(),
+            self.sni.start,
+            self.sni.len(),
+            self.segment,
+            self.target.endpoint,
+            self.target.host
+        ).ok()?;
+        for cut in cuts {
+            writeln!(text, "split payload_start +{cut}").ok()?;
+        }
+        write!(text, "order {}", order[0]).ok()?;
+        for part in &order[1..] {
+            write!(text, ",{part}").ok()?;
+        }
+        text.push('\n');
+        if self.pace != 0 {
+            writeln!(text, "pace {}", self.pace).ok()?;
+        }
+        Some(text)
     }
 }
 
@@ -289,6 +357,11 @@ mod tests {
         };
         let experiment = Experiment::from_measured(&target, &hello, &seed, 1500).unwrap();
         let text = experiment.mixed().unwrap();
+        let recipe = experiment.recipe(Order::Mixed).unwrap();
+        assert_eq!(
+            recipe.materialize(&target, &hello, 1500).as_deref(),
+            Some(text.as_str())
+        );
         let wire = crate::plan_text::compile_text(&text).unwrap();
         assert_eq!(
             u16::from_be_bytes(wire[6..8].try_into().unwrap()),

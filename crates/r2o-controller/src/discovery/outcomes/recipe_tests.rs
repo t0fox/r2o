@@ -1,0 +1,319 @@
+use super::tests::{SCOPE, observation};
+use super::*;
+use crate::catalog::{BoxRecord, Catalog};
+use std::{fs, sync::Mutex};
+
+fn recipe(pace: u16) -> Recipe {
+    serde_json::from_str(&format!(
+        r#"{{"pace":{pace},"offset":0,"anchor":"middle","order":"mixed"}}"#
+    ))
+    .unwrap()
+}
+
+fn record(h: &mut Outcomes, plan: u64, r: Option<Recipe>, kind: ResultKind, wall: u64) {
+    let mut c = Completion::new(Observation {
+        plan,
+        ..observation(kind)
+    })
+    .with_recipe(r);
+    c.commit(h, wall);
+    c.commit(h, wall);
+}
+
+#[test]
+fn recipe_selection_reads_each_index_once_and_applies_late_vetoes() {
+    let mut h = Outcomes::default();
+    let a = recipe(1);
+    let b = recipe(2);
+    for plan in 1..=64 {
+        record(&mut h, plan, None, ResultKind::Application, 100);
+    }
+    record(&mut h, 1, Some(a), ResultKind::Application, 110);
+    record(&mut h, 2, Some(b), ResultKind::Application, 109);
+    // A negative occurrence in another row vetoes the identical descriptor.
+    record(&mut h, 65, Some(a), ResultKind::Rejected, 111);
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 1, 112), Ok(b));
+    assert_eq!(h.diagnostics().recipe.last_rows, 3);
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 2, 112), Ok(a));
+    assert_eq!(
+        h.preferred_recipe(None, 1, 112),
+        Err(RecipeRejection::UnknownRoute)
+    );
+    assert_eq!(h.diagnostics().recipe.last_rows, 0);
+    assert_eq!(h.diagnostics().recipe.rejections.unknown_route, 1);
+    for other in [
+        ProbeScope { family: 6, ..SCOPE },
+        ProbeScope {
+            profile: 2,
+            ..SCOPE
+        },
+        ProbeScope {
+            path: [4; 16],
+            ..SCOPE
+        },
+        ProbeScope {
+            port: 8443,
+            ..SCOPE
+        },
+        ProbeScope { shape: 2, ..SCOPE },
+    ] {
+        assert_eq!(
+            h.preferred_recipe(Some(other), 1, 112),
+            Err(RecipeRejection::IncompatibleScope)
+        );
+    }
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 2, 110 + MAX_AGE), Ok(a));
+    assert_eq!(
+        h.preferred_recipe(Some(SCOPE), 2, 111 + MAX_AGE),
+        Err(RecipeRejection::NoFreshSuccess)
+    );
+    assert_eq!(
+        h.preferred_recipe(Some(SCOPE), 2, 50),
+        Err(RecipeRejection::NoFreshSuccess)
+    );
+    for i in 1..=256 {
+        record(
+            &mut h,
+            200 + i,
+            Some(recipe(i as u16)),
+            ResultKind::Application,
+            200 + i,
+        );
+    }
+    assert_eq!(h.entries.len(), CAPACITY);
+    assert_eq!(h.entries.capacity(), CAPACITY);
+    assert_eq!(h.diagnostics().recipe.records, 8);
+    assert!(h.diagnostics().recipe.evicted > 0);
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 1, 456), Ok(recipe(256)));
+    assert_eq!(h.diagnostics().recipe.last_rows, 8);
+}
+#[test]
+fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
+    let mut h = Outcomes::default();
+    let scope = ProbeScope {
+        path: [255; 16],
+        port: u16::MAX,
+        family: 6,
+        shape: 11,
+        profile: 2,
+    };
+    let r: Recipe =
+        serde_json::from_str(r#"{"pace":60000,"anchor":"middle","order":"reverse","offset":-252}"#)
+            .unwrap();
+    for i in 0..CAPACITY {
+        Completion::new(Observation {
+            plan: u64::MAX - i as u64,
+            program: u64::MAX,
+            scope: Some(scope),
+            ..observation(ResultKind::Application)
+        })
+        .with_recipe((i < 8).then_some(r))
+        .commit(&mut h, u64::MAX);
+        let e = &mut h.entries[i];
+        if i < 8 {
+            e.recipe = Slot::Veto(r);
+        }
+        e.average_ms = u16::MAX;
+        e.average_probes = u8::MAX;
+        e.successes = u16::MAX;
+        e.rejected_at = u64::MAX;
+        e.rejected_target = u64::MAX;
+        if i < 16 {
+            e.client_strike = Some(
+                serde_json::from_str(
+                    r#"{"target":18446744073709551615,"at":18446744073709551615}"#,
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let bytes = serde_json::to_vec(&h.entries).unwrap();
+    assert!(bytes.len() <= MAX_FILE_BYTES as usize);
+    let restored = decode_snapshot(&bytes).unwrap();
+    assert_eq!(restored.len(), CAPACITY);
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    eprintln!(
+        "entry={} descriptor={} index={} diagnostics={} full_snapshot={}",
+        std::mem::size_of::<Entry>(),
+        std::mem::size_of::<Recipe>(),
+        std::mem::size_of::<recipes::Index>(),
+        std::mem::size_of::<RecipeDiagnostics>(),
+        bytes.len()
+    );
+}
+
+#[test]
+fn unrelated_successes_and_lower_evidence_cannot_create_or_refresh_a_recipe() {
+    let mut h = Outcomes::default();
+    let r = recipe(42);
+    for k in [
+        ResultKind::Handshake,
+        ResultKind::Unknown,
+        ResultKind::LocalError,
+        ResultKind::Cancelled,
+    ] {
+        record(&mut h, 1, Some(r), k, 10);
+    }
+    let app = observation(ResultKind::Application);
+    for o in [
+        Observation {
+            applied: false,
+            ..app
+        },
+        Observation {
+            transport_established: false,
+            ..app
+        },
+        Observation { probes: 0, ..app },
+        Observation { scope: None, ..app },
+        Observation {
+            scope: Some(ProbeScope {
+                profile: 0,
+                ..SCOPE
+            }),
+            ..app
+        },
+    ] {
+        Completion::new(o).with_recipe(Some(r)).commit(&mut h, 11);
+    }
+    assert!(!h.has_recipes());
+    record(&mut h, 1, None, ResultKind::Application, 20);
+    record(&mut h, 1, Some(r), ResultKind::Rejected, 21);
+    assert_eq!(
+        h.preferred_recipe(Some(SCOPE), 2, 22),
+        Err(RecipeRejection::NoFreshSuccess)
+    );
+    record(&mut h, 2, Some(r), ResultKind::Application, 23);
+    assert_eq!(
+        h.preferred_recipe(Some(SCOPE), 1, 24),
+        Err(RecipeRejection::NegativeEvidence)
+    );
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 2, 24), Ok(r));
+    record(&mut h, 2, None, ResultKind::Application, 25);
+    assert_eq!(
+        h.preferred_recipe(Some(SCOPE), 2, 25),
+        Err(RecipeRejection::NoFreshSuccess)
+    );
+}
+
+#[test]
+fn recipe_restart_corruption_and_explicit_catalog_rollback() {
+    let dir = std::env::temp_dir().join(format!("r2o-recipe-persistence-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("catalog.json");
+    let catalog = Catalog {
+        boxes: vec![BoxRecord {
+            id: "retained-box".into(),
+            ..BoxRecord::default()
+        }],
+        ..Catalog::default()
+    };
+    catalog.save_atomic(&path, 10).unwrap();
+    let catalog_bytes = fs::read(&path).unwrap();
+    let now = Instant::now();
+    let (mut disk, mut h) = Persistence::load(&path, None, now);
+    let r = recipe(42);
+    record(&mut h, 1, Some(r), ResultKind::Application, 10);
+    record(&mut h, 2, None, ResultKind::Application, 11);
+    let h = Mutex::new(h);
+    disk.save(&h, now, 11, true).unwrap();
+    let bytes = fs::read(&disk.path).unwrap();
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rows[0]["recipe_hint"], format!("{:016x}", r.id()));
+    assert!(rows[1].get("recipe_hint").is_none());
+    assert_eq!(
+        Persistence::load(&path, None, now)
+            .1
+            .preferred_recipe(Some(SCOPE), 1, 12),
+        Ok(r)
+    );
+
+    // Existing snapshots predate the portable ID. A missing optional hint is ordinary history.
+    let hint = rows[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("recipe_hint")
+        .unwrap();
+    rows[0]["recipe"] = serde_json::json!({"anchor":"middle","pace":42,"order":"mixed","offset":0});
+    let load = |rows: &[serde_json::Value]| {
+        fs::write(&disk.path, serde_json::to_vec(rows).unwrap()).unwrap();
+        Persistence::load(&path, None, now).1
+    };
+    assert_eq!(load(&rows).preferred_recipe(Some(SCOPE), 1, 12), Ok(r));
+    rows[0].as_object_mut().unwrap().remove("recipe");
+    assert_eq!(load(&rows).diagnostics().records, 2);
+    assert!(!load(&rows).has_recipes());
+    rows[0]["recipe_hint"] = hint.clone();
+    for bad in [
+        serde_json::json!({"offset":0,"order":"mixed","anchor":"middle"}),
+        serde_json::json!("ff0203000000002a"),
+        serde_json::json!({"veto":"invalid"}),
+    ] {
+        rows[1]["recipe_hint"] = bad;
+        let mut bad = load(&rows);
+        assert_eq!(bad.diagnostics().records, 2);
+        assert_eq!(bad.diagnostics().recipe.invalid_descriptors, 1);
+        assert_eq!(
+            bad.preferred_recipe(Some(SCOPE), 1, 12),
+            Err(RecipeRejection::Empty)
+        );
+    }
+    rows[1]["recipe_hint"] = hint.clone();
+    rows[1]["scope"]["port"] = 0.into();
+    assert_eq!(load(&rows).diagnostics().recipe.invalid_descriptors, 1);
+    let duplicates = [rows[0].clone(), rows[0].clone()];
+    assert_eq!(
+        load(&duplicates).diagnostics().recipe.duplicate_snapshots,
+        1
+    );
+    let mut excess = vec![rows[0].clone(); 9];
+    for (i, row) in excess.iter_mut().enumerate() {
+        row["plan"] = (i as u64).into();
+    }
+    let too_many = load(&excess);
+    assert_eq!(too_many.diagnostics().records, 9);
+    assert_eq!(too_many.diagnostics().recipe.excess_snapshots, 1);
+    assert!(!too_many.has_recipes());
+    for malformed in [
+        b"[{".to_vec(),
+        vec![b' '; MAX_FILE_BYTES as usize + 1],
+        serde_json::to_vec(&vec![rows[0].clone(); 65]).unwrap(),
+    ] {
+        fs::write(&disk.path, malformed).unwrap();
+        let bad = Persistence::load(&path, None, now).1;
+        assert_eq!(bad.diagnostics().records, 0);
+        assert_eq!(bad.diagnostics().recipe.invalid_snapshots, 1);
+    }
+    fs::write(&disk.path, &bytes).unwrap();
+    assert!(
+        write_atomic(&disk.path, 8, 8, true, |w| {
+            w.write_all(b"longer-than-eight")
+                .map_err(|e| CatalogError::new(e.to_string()))
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(&disk.path).unwrap(), bytes);
+
+    // A failed flush leaves the dirty state eligible for a retry.
+    record(&mut h.lock().unwrap(), 3, None, ResultKind::Application, 12);
+    let saved_path = disk.path.clone();
+    disk.path = dir.join("absent/failed");
+    assert!(disk.save(&h, now, 12, true).is_err());
+    disk.path = saved_path;
+    disk.save(&h, now, 12, true).unwrap();
+    assert_eq!(
+        Persistence::load(&path, None, now).1.diagnostics().records,
+        3
+    );
+    fs::write(&disk.path, bytes).unwrap();
+    let (mut disk, mut before) = Persistence::load(&path, None, now);
+    assert_eq!(before.diagnostics().records, 2);
+    assert_eq!(before.preferred_recipe(Some(SCOPE), 1, 12), Ok(r));
+    let before = Mutex::new(before);
+    disk.save(&before, now + SAVE_INTERVAL, MAX_AGE + 20, false)
+        .unwrap();
+    assert!(!before.lock().unwrap().has_recipes());
+    assert_eq!(fs::read(&disk.path).unwrap(), b"[]");
+    assert_eq!(fs::read(&path).unwrap(), catalog_bytes);
+    fs::remove_dir_all(dir).unwrap();
+}

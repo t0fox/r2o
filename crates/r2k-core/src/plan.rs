@@ -167,6 +167,17 @@ pub struct TcpOrder {
 }
 
 impl TcpOrder {
+    pub fn valid_scope(endpoint: SocketAddr, host: &str) -> bool {
+        !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+            && endpoint.port() != 0
+            && !endpoint.ip().is_unspecified()
+            && !endpoint.ip().is_multicast()
+    }
+
     pub fn record(&self) -> Vec<u8> {
         let mut bytes = vec![self.segments.len() as u8];
         bytes.extend_from_slice(&self.segments);
@@ -205,20 +216,13 @@ impl TcpOrder {
         };
         let port = read_u16(tail, 0).ok()?;
         let host = std::str::from_utf8(tail.get(2..)?).ok()?;
-        if host.is_empty()
-            || host.len() > 253
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-            || port == 0
-            || ip.is_unspecified()
-            || ip.is_multicast()
-        {
+        let endpoint = SocketAddr::new(ip, port);
+        if !Self::valid_scope(endpoint, host) {
             return None;
         }
         Some(Self {
             segments: segments.to_vec(),
-            endpoint: SocketAddr::new(ip, port),
+            endpoint,
             host: host.into(),
         })
     }
