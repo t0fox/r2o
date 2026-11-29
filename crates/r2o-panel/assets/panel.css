@@ -1473,8 +1473,15 @@ main { min-width: 0; }
 /* ─── Опыт Discovery ─── */
 
 .recipe-panel { margin-top: 14px; padding: 14px; container-type: inline-size; }
-.recipe-header { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.recipe-header h3 { margin: 0; font-size: 1rem; font-weight: 750; }
+.recipe-header { display: flex; align-items: center; gap: 10px; list-style: none; cursor: pointer; }
+.recipe-header::-webkit-details-marker { display: none; }
+.recipe-heading { flex: 1; font-size: 1rem; font-weight: 750; }
+.recipe-chevron {
+  width: 22px; height: 22px; fill: none; stroke: var(--ink-2); stroke-width: 1.6;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.recipe-panel[open] > .recipe-header { margin-bottom: 12px; }
+.recipe-panel[open] .recipe-chevron { transform: rotate(180deg); }
 .recipe-glyph {
   display: grid; place-items: center; flex: none; width: 36px; height: 36px;
   border: 1px solid var(--bronze-line); border-radius: 9px;

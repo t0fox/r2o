@@ -465,6 +465,8 @@ esac
   await waitFor(() => evaluate("document.querySelectorAll('#status-panel .metric-card').length === 6"), "единая сводка Discovery");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   await evaluate(`document.querySelector('a[href="#boxes"]').click()`);
+  assert.equal(await evaluate("document.querySelector('#discovery-recipes').open"), false);
+  await evaluate(`document.querySelector('a[href="#recipes-heading"]').click()`);
   await waitFor(() => evaluate("document.querySelectorAll('.experience-family-table tbody tr').length === 3"),
     "панель показывает семейства даже при пустой истории");
   const familyCells = await evaluate(`[...document.querySelectorAll('.experience-family-table tbody tr')]
@@ -475,6 +477,10 @@ esac
   assert.match(familyCells[1][2], /Рецепт возможен/);
   assert.match(familyCells[1][3], /Проб пока нет/);
   assert.match(familyCells[2][2], /Отдельный учёт протокола/);
+  await evaluate("document.querySelector('#recipes-heading').focus()");
+  await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
+  await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor(() => evaluate("!document.querySelector('#discovery-recipes').open"), "заголовок сворачивает опыт с клавиатуры");
   await evaluate(`document.querySelector('a[href="#now"]').click()`);
   assert.deepEqual(await evaluate(`(() => {
     const cards = [...document.querySelectorAll('#status-panel .metric-card')];

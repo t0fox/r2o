@@ -287,11 +287,12 @@
           </header>
           <div id="boxes-body" class="box-list"></div>
         </section>
-        <section class="recipe-panel card" id="discovery-recipes" aria-labelledby="recipes-heading">
-          <header class="recipe-header">
+        <details class="recipe-panel card" id="discovery-recipes">
+          <summary class="recipe-header" id="recipes-heading">
             <span class="recipe-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-diagnostics"/></svg></span>
-            <h3 id="recipes-heading" tabindex="-1">Опыт Discovery</h3>
-          </header>
+            <span class="recipe-heading">Опыт Discovery</span>
+            <svg class="recipe-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
+          </summary>
           <p class="empty" id="recipes-summary" role="status">Получаем данные от контроллера…</p>
           <div id="recipes-list" hidden>
             <div class="experience-tabs catalog-overview-metrics" id="experience-tabs" role="tablist" aria-label="Сохранённый опыт Discovery">
@@ -316,7 +317,7 @@
             </div>
           </div>
           <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
-        </section>
+        </details>
       </section>
 
       <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-kicker="Сервисы" aria-labelledby="telegram-title">

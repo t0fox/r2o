@@ -836,11 +836,16 @@
       self.renderCatalog(true);
       input.focus();
     });
+    var experience = this.$("discovery-recipes");
+    if (experience) {
+      experience.addEventListener("toggle", function () { self.renderRecipes(self.m); });
+    }
     this.$("context-bar").addEventListener("click", function (event) {
       var link = event.target.closest("[data-catalog-jump]");
       if (!link) return;
       event.preventDefault();
       var target = doc.querySelector(link.hash);
+      if (experience && target.id === "recipes-heading") experience.open = true;
       target.focus({ preventScroll: true });
       target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
     });
@@ -3668,7 +3673,7 @@
   App.prototype.renderRecipes = function (m) {
     var doc = this.doc, self = this;
     var root = this.$("discovery-recipes");
-    if (!root) return;
+    if (!root || !root.open) return;
     var r = m && m.k ? m.k.recipes : null;
     var rows = list(r && r.rows);
     var history = list(r && r.history);
