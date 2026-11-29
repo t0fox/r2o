@@ -3,6 +3,7 @@ set -eu
 
 scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$scripts/nfq-test-ready.sh"
+. "$scripts/qemu-platform/measure-discovery.sh"
 : "${R2OD_BIN:?path to r2o-datapath}"
 : "${R2O_ORDER_TEST_BIN:?path to the compiled controller test binary}"
 router=r2o-order-r-$$
@@ -204,11 +205,14 @@ path.write_text(json.dumps(rows))
 PY
     fi
     start_datapath "$1"
+    started=$(discovery_clock_cs)
     run_phase "$1"
     stop_datapath
     start_datapath "$1-lan"
     run_phase install
     run_phase lan-request "$lan"
+    printf 'FOLLOWUP_LAN_PASS mode=%s ready_events=%s elapsed_cs=%s\n' \
+        "$1" "${R2O_ORDER_TEST_READY_EVENTS:-0}" "$(($(discovery_clock_cs) - started))"
     stop_datapath
 }
 if [ "$case_order" = recipe-first ]; then

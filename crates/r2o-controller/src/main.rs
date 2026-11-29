@@ -32711,41 +32711,51 @@ impl ControlClient {
                     || control::dns_endpoint_transport(event.binding.shape).is_some())
         };
         let mut events = Vec::new();
-        let pending = std::mem::take(&mut self.pending_applied_events);
-        for event in pending {
+        for _ in 0..self.pending_applied_events.len() {
+            let Some(event) = self.pending_applied_events.pop_front() else {
+                break;
+            };
             if matches(&event) {
                 events.push(event);
             } else {
-                self.remember_applied_event(event);
+                self.pending_applied_events.push_back(event);
             }
         }
-        let mut poll_ready_socket = timeout.is_zero();
-        loop {
-            let queued = self.pending_events.len();
-            for _ in 0..queued {
-                let Some(frame) = self.pending_events.pop_front() else {
-                    break;
-                };
-                if frame.kind == EVENT_APPLIED {
-                    if let Ok(event) = decode_applied(&frame) {
-                        if matches(&event) {
-                            events.push(event);
-                        } else {
-                            self.remember_applied_event(event);
-                        }
+        for _ in 0..self.pending_events.len() {
+            let Some(frame) = self.pending_events.pop_front() else {
+                break;
+            };
+            if frame.kind == EVENT_APPLIED {
+                if let Ok(event) = decode_applied(&frame) {
+                    if matches(&event) {
+                        events.push(event);
+                    } else {
+                        self.remember_applied_event(event);
                     }
-                } else {
-                    self.pending_events.push_back(frame);
                 }
+            } else {
+                self.pending_events.push_back(frame);
             }
+        }
+
+        let nonblocking = timeout.is_zero();
+        let mut ready_budget = CONTROL_EVENT_BATCH_LIMIT;
+        loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() && !std::mem::take(&mut poll_ready_socket) {
+            if nonblocking {
+                // Keep ready frames ahead of APPLIED in the same command. Otherwise each
+                // unrelated frame costs a separate worker poll and its sleep interval.
+                if ready_budget == 0 || self.pending_events.len() >= MAX_PENDING_EVENTS {
+                    return Ok(events);
+                }
+                ready_budget -= 1;
+            } else if remaining.is_zero() {
                 return Ok(events);
             }
             let wait = remaining.min(std::time::Duration::from_millis(100));
             let frame = match self.input.read(&mut self.socket, wait)? {
                 ControlRead::Frame(frame) => frame,
-                ControlRead::Pending if timeout.is_zero() => return Ok(events),
+                ControlRead::Pending if nonblocking => return Ok(events),
                 ControlRead::Pending => continue,
                 ControlRead::Closed => {
                     return Err("соединение с датапатом закрыто во время проверки APPLIED".into());
@@ -32761,6 +32771,9 @@ impl ControlClient {
                 }
             } else {
                 self.queue_async_frame(frame)?;
+            }
+            if nonblocking && !events.is_empty() {
+                return Ok(events);
             }
         }
     }
@@ -63166,6 +63179,80 @@ group_block_proven: false,
         assert_eq!(events[0].trial_id, [2; 16]);
         assert_eq!(client.pending_applied_events.len(), 1);
         assert_eq!(client.pending_applied_events[0].trial_id, [1; 16]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ready_applied_collection_passes_other_frames_without_losing_them() {
+        use r2k_core::control::{self, EVENT_CLIENT_SHAPE};
+        use std::time::Duration;
+
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: VecDeque::new(),
+            pending_applied_events: VecDeque::new(),
+            dropped_events: Default::default(),
+            http_search_started: std::collections::HashMap::new(),
+            http_acknowledged_bindings: std::collections::HashMap::new(),
+        };
+        let event = control::AppliedEvent {
+            key: super::r2o_ask_flow_key(
+                "192.0.2.25".parse().unwrap(),
+                41200,
+                "198.51.100.30:443".parse().unwrap(),
+            ),
+            plan_id: [3; 16],
+            trial_id: [1; 16],
+            execution_id: 1,
+            binding: control::BindingContext {
+                generation: 1,
+                kind: 1,
+                family: 4,
+                shape: SHAPE_MODERN,
+                temporary: true,
+                epoch: [1; 16],
+            },
+        };
+        for sequence in 1..=2 {
+            control::write_frame(&mut peer, EVENT_CLIENT_SHAPE, &[sequence as u8]).unwrap();
+            let other = control::AppliedEvent {
+                execution_id: sequence,
+                ..event.clone()
+            };
+            control::write_frame(&mut peer, EVENT_APPLIED, &other.event_body().unwrap()).unwrap();
+        }
+        let expected = control::AppliedEvent {
+            trial_id: [2; 16],
+            ..event
+        };
+        control::write_frame(&mut peer, EVENT_APPLIED, &expected.event_body().unwrap()).unwrap();
+
+        let batch = client
+            .collect_applied_events([2; 16], Duration::ZERO)
+            .unwrap();
+        assert_eq!(batch, vec![expected]);
+        let other = client
+            .collect_applied_events([1; 16], Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            other
+                .iter()
+                .map(|event| event.execution_id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            client
+                .pending_events
+                .iter()
+                .map(|frame| frame.body[0])
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
     }
 
     #[cfg(unix)]

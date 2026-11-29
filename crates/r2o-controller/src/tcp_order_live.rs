@@ -148,12 +148,52 @@ fn tcp_order_nfq_lifecycle() {
     let lookup_route = || r2o_local_probe_scope(&target, mark);
     let begin = || routes.sample(lookup_route);
     let outcomes = std::sync::Mutex::new(outcomes);
+    let ready_events = std::env::var("R2O_ORDER_TEST_READY_EVENTS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    assert!(ready_events <= 16);
     let (text, fetch, mut client) = std::thread::scope(|scope| {
         let catalog_path = &path;
         let service = scope.spawn(move || {
             let mut client = ControlClient::connect(socket).unwrap();
             let mut catalog = Catalog::default();
+            let mut last_trial = None;
             while let Ok(command) = receiver.recv() {
+                if ready_events != 0
+                    && let HttpSearchCommand::CollectApplied { trial_id, .. } = &command
+                    && last_trial != Some(*trial_id)
+                {
+                    last_trial = Some(*trial_id);
+                    // Ready IPC frames for unrelated trials, without additional network traffic.
+                    let mut other_trial = *trial_id;
+                    other_trial[0] ^= 1;
+                    let key = r2o_ask_flow_key(
+                        "192.0.2.25".parse().unwrap(),
+                        41200,
+                        "198.51.100.30:443".parse().unwrap(),
+                    );
+                    for sequence in 1..=ready_events {
+                        let event = control::AppliedEvent {
+                            key,
+                            plan_id: [0xfe; 16],
+                            trial_id: other_trial,
+                            execution_id: sequence as u64,
+                            binding: control::BindingContext {
+                                generation: 1,
+                                kind: 1,
+                                family: 4,
+                                shape: SHAPE_MODERN,
+                                temporary: true,
+                                epoch: [1; 16],
+                            },
+                        };
+                        let frame =
+                            encode_frame(control::EVENT_APPLIED, &event.event_body().unwrap())
+                                .unwrap();
+                        client.input.0.extend_from_slice(&frame);
+                    }
+                }
                 client
                     .service_http_search_command(command, &mut catalog, catalog_path, None)
                     .unwrap();
