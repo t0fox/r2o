@@ -19866,6 +19866,7 @@ group_block_proven: false,
             }
             let mut owned_fallback_queue = None;
             let mut primary_from_owned_fallback = false;
+            let mut primary_queue_arm = None;
             if outcome.plan_text.is_none()
                 && r2o_discovery_trial_time_available(runner_started.elapsed())
             {
@@ -19881,9 +19882,15 @@ group_block_proven: false,
                     .filter(|text| {
                         !discovery_tried.contains(&r2o_controller::r2o_fallback::tried_key(text))
                     });
-                if let Some(candidate) = seed.or_else(|| queue.next(plan_shape, send_cap)) {
+                let next = seed.map(|text| (None, text)).or_else(|| {
+                    queue
+                        .next_candidate(plan_shape, send_cap)
+                        .map(|(arm, text)| (Some(arm), text))
+                });
+                if let Some((arm, candidate)) = next {
                     outcome.plan_text = Some(candidate);
                     primary_from_owned_fallback = true;
+                    primary_queue_arm = arm;
                     owned_fallback_queue = Some(queue);
                     outcome.detail.push_str(
                         "; замер владеет поиском без выразимого плана — продолжаю запасной перебор",
@@ -19984,17 +19991,29 @@ group_block_proven: false,
                 }
             }
             probe_counts.candidates = probe_counts.candidates.saturating_add(candidate_attempts);
-            let primary_recipe = (learn_tls && !primary_from_owned_fallback)
-                .then(|| {
-                    r2o_recipe_from_measured(
-                        &target,
-                        client_hello.as_deref(),
-                        plan_text,
-                        runner_send_cap.load(Ordering::Relaxed),
-                        r2o_controller::tcp_order::Order::Forward,
-                    )
-                })
-                .flatten();
+            let queue_recipe = |arm: Option<u8>, text: &str, has_scope: bool| {
+                if !learn_tls || !has_scope {
+                    return None;
+                }
+                r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(
+                    arm?,
+                    PlanFamily::classify(text),
+                )
+                .map(r2o_controller::tcp_order::Recipe::from_generated)
+            };
+            let primary_recipe = if primary_from_owned_fallback {
+                queue_recipe(primary_queue_arm, plan_text, route_before.is_some())
+            } else if learn_tls {
+                r2o_recipe_from_measured(
+                    &target,
+                    client_hello.as_deref(),
+                    plan_text,
+                    runner_send_cap.load(Ordering::Relaxed),
+                    r2o_controller::tcp_order::Order::Forward,
+                )
+            } else {
+                None
+            };
             if let Some(id) = r2o_catalog_plan_id(plan_text) {
                 record_attempt(
                     &id,
@@ -20424,16 +20443,8 @@ group_block_proven: false,
                     );
                     let progress_base = probe_counts.total();
                     let route_before = recipe_route.unwrap_or_else(begin_attempt);
-                    let recipe = preferred_recipe.or_else(|| {
-                        if !learn_tls || route_before.is_none() {
-                            return None;
-                        }
-                        r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(
-                            arm?,
-                            PlanFamily::classify(&candidate),
-                        )
-                        .map(r2o_controller::tcp_order::Recipe::from_generated)
-                    });
+                    let recipe = preferred_recipe
+                        .or_else(|| queue_recipe(arm, &candidate, route_before.is_some()));
                     let attempt_started = std::time::Instant::now();
                     let R2oCandidateTrial {
                         result,

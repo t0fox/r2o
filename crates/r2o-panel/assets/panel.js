@@ -2604,6 +2604,8 @@
 
   function computedRecipeState(r) {
     if (list(r && r.rows).length) return "available";
+    var d = (r && r.diagnostics) || {};
+    if (num(d.recipe_load_errors)) return "invalid_history";
     var families = list(r && r.families);
     if (!families.length) return str(r && r.recipe_state);
     var plans = 0, history = 0;
@@ -2615,7 +2617,6 @@
     });
     if (!plans) return "no_supported_plans";
     if (!history) return "no_supported_history";
-    var d = (r && r.diagnostics) || {};
     var skipped = d.recipe_skipped || {};
     if (num(skipped.missing_client_hello)) return "missing_client_hello";
     if (num(skipped.invalid_descriptor)) return "invalid_descriptor";
@@ -2630,10 +2631,11 @@
     var rejection = str(d.recipe_last_rejection);
     var reasons = {
       available: "Рецепт сохранён; перед применением он проверяется на новом потоке.",
-      no_supported_plans: "В каталоге нет планов измеренного разреза или TCP-order — переносимый рецепт не из чего строить.",
-      no_supported_history: "Планы для рецепта есть, но в истории нет их успешного применения.",
+      invalid_history: "Часть истории или дескрипторов не удалось восстановить из файла.",
+      no_supported_plans: "В каталоге нет планов семейств с переносимыми рецептами.",
+      no_supported_history: "В истории пока нет записей семейств с переносимыми рецептами.",
       missing_client_hello: "Успех был, но ClientHello не получен — дескриптор не построен.",
-      invalid_descriptor: "Успех был, но дескриптор разреза не построен.",
+      invalid_descriptor: "Успех был, но совместимый дескриптор не построен.",
       inapplicable_scope: "Успех был, но область наблюдения не подошла для переноса.",
       selection_rejected: "Рецепт есть, но не выбран: " + (RECIPE_REJECTIONS[rejection] || rejection || "причина не указана") + ".",
       waiting_for_success: "Подходящий успех ещё не дал дескриптор в текущем сеансе.",

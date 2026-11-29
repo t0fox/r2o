@@ -350,6 +350,7 @@ pub struct Diagnostics {
     pub records: usize,
     pub evicted: u64,
     pub saves: u64,
+    pub save_errors: u64,
     pub families: PlanFamilyCounts,
     pub last_family: PlanFamily,
     pub last_found_family: Option<PlanFamily>,
@@ -700,10 +701,15 @@ impl Outcomes {
                 return None;
             }
             if let Some(recipe) = recipe {
-                return (!observation
+                if !observation
                     .scope
-                    .is_some_and(|scope| recipes::compatible_descriptor(scope, recipe)))
-                .then_some(RecipeSkip::InapplicableScope);
+                    .is_some_and(|scope| recipes::compatible_descriptor(scope, recipe))
+                {
+                    return Some(RecipeSkip::InapplicableScope);
+                }
+                return (!observation.evidence.transport_established
+                    || !matches_recipe_model(recipe, family, plan_model))
+                .then_some(RecipeSkip::InvalidDescriptor);
             }
             Some(if family.supports_recipe() {
                 RecipeSkip::InvalidDescriptor
@@ -765,9 +771,7 @@ impl Outcomes {
         let recipe = recipe.filter(|&recipe| {
             observation.evidence.transport_established
                 && recipes::compatible_descriptor(scope, recipe)
-                && recipe
-                    .generated()
-                    .is_none_or(|descriptor| descriptor.family() == family)
+                && matches_recipe_model(recipe, family, plan_model)
                 && (recipe.generated().is_none()
                     || entry
                         .recipe
@@ -775,11 +779,21 @@ impl Outcomes {
                         .is_none_or(|existing| existing.generated().is_some()))
         });
         if result == Application {
-            // Новый успех без ClientHello/дескриптора не отменяет уже
-            // подтверждённый рецепт того же плана и области. Иначе поздняя
-            // проверка без метаданных стирала бы накопленный опыт.
             if let Some(r) = recipe {
                 entry.recipe = Slot::Valid(r);
+            } else if let Slot::Valid(previous) = entry.recipe
+                && !fresh(entry.success_at, now)
+            {
+                // Успех без дескриптора сохраняет свежий рецепт. Просроченный
+                // рецепт нельзя подтвердить заново без его собственных данных.
+                entry.recipe = if (entry.rejected_target != observation.target
+                    && fresh(entry.rejected_at, now))
+                    || entry.client_strike.is_some_and(|strike| strike.fresh(now))
+                {
+                    Slot::Veto(previous)
+                } else {
+                    Slot::Empty
+                };
             }
         } else if let Some(r) = recipe
             && !matches!(entry.recipe, Slot::Valid(previous) if previous == r)
@@ -917,6 +931,13 @@ impl Outcomes {
 const MODELS_PREFIX: &str = "1:";
 const COST_PREFIX: &str = "1:";
 
+fn matches_recipe_model(recipe: Recipe, family: PlanFamily, tag: u16) -> bool {
+    recipe.generated().is_none_or(|descriptor| {
+        descriptor.family() == family
+            && super::plan_model::decode_tag(tag).is_some_and(|model| model.family == family)
+    })
+}
+
 /// Массив истории с необязательными полями первой строки. `pm` хранит теги
 /// семейств, `cf` хранит дробные части стоимости. Старые читатели видят
 /// прежний массив с целочисленными оценками.
@@ -1030,15 +1051,15 @@ fn encode_generated(entries: &[Entry]) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(&bytes[..used]))
 }
 
-fn apply_generated(entries: &mut [Entry], encoded: &str) {
+fn apply_generated(entries: &mut [Entry], encoded: &str) -> bool {
     const RECORD_SIZE: usize = 9;
     let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE + 2];
     let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(encoded, &mut bytes)
     else {
-        return;
+        return false;
     };
     if used > recipes::LIMIT * RECORD_SIZE || used % RECORD_SIZE != 0 {
-        return;
+        return false;
     }
     let mut updated = [(0_u8, Slot::Empty); recipes::LIMIT];
     let mut seen = 0_u64;
@@ -1051,20 +1072,19 @@ fn apply_generated(entries: &mut [Entry], encoded: &str) {
             .get(usize::from(index))
             .filter(|entry| entry.recipe.empty())
         else {
-            return;
+            return false;
         };
         let Some(decoded) = super::generated_recipe::GeneratedRecipe::from_id(u64::from_le_bytes(
             chunk[1..].try_into().unwrap(),
         )) else {
-            return;
+            return false;
         };
         let recipe = Recipe::from_generated(decoded);
         if seen & (1_u64 << index) != 0
             || !recipes::compatible_descriptor(entry.scope, recipe)
-            || super::plan_model::decode_tag(entry.plan_model)
-                .is_none_or(|model| model.family != decoded.family())
+            || !matches_recipe_model(recipe, decoded.family(), entry.plan_model)
         {
-            return;
+            return false;
         }
         seen |= 1_u64 << index;
         *output = (
@@ -1079,6 +1099,7 @@ fn apply_generated(entries: &mut [Entry], encoded: &str) {
     for &(row, slot) in &updated[..used / RECORD_SIZE] {
         entries[usize::from(row)].recipe = slot;
     }
+    true
 }
 
 fn encode_models(entries: &[Entry]) -> Option<String> {
@@ -1139,14 +1160,14 @@ fn apply_cost_fractions(entries: &mut [Entry], encoded: &str) {
 }
 
 /// Ограничивает число строк при чтении, включая повреждённые снимки.
-fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
+fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
     use serde::Deserializer;
     use serde::de::{Error, SeqAccess, Visitor};
 
     struct Entries;
 
     impl<'de> Visitor<'de> for Entries {
-        type Value = Vec<Entry>;
+        type Value = (Vec<Entry>, bool);
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(formatter, "at most {CAPACITY} Discovery outcomes")
@@ -1172,17 +1193,16 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
             {
                 apply_models(&mut entries, &models);
             }
-            if let Some(raw) = metadata.gr
-                && let Ok(encoded) = serde_json::from_str::<&str>(raw.get())
-            {
-                apply_generated(&mut entries, encoded);
-            }
+            let invalid_generated = metadata.gr.is_some_and(|raw| {
+                !serde_json::from_str::<&str>(raw.get())
+                    .is_ok_and(|encoded| apply_generated(&mut entries, encoded))
+            });
             if let Some(raw) = metadata.cf
                 && let Ok(fractions) = serde_json::from_str::<String>(raw.get())
             {
                 apply_cost_fractions(&mut entries, &fractions);
             }
-            Ok(entries)
+            Ok((entries, invalid_generated))
         }
     }
 
@@ -1212,7 +1232,7 @@ impl Persistence {
                 .read_to_end(&mut bytes)
                 .is_ok()
                 && bytes.len() as u64 <= MAX_FILE_BYTES
-                && let Ok(mut entries) = decode_snapshot(&bytes)
+                && let Ok((mut entries, invalid_generated)) = decode_snapshot(&bytes)
             {
                 // При неоднозначном запрете не восстанавливаем положительные подсказки.
                 let invalid = entries
@@ -1226,7 +1246,8 @@ impl Persistence {
                     .count();
                 let excess =
                     entries.iter().filter(|e| e.recipe.get().is_some()).count() > recipes::LIMIT;
-                outcomes.diagnostics.recipe.invalid_descriptors = invalid as u32;
+                outcomes.diagnostics.recipe.invalid_descriptors =
+                    invalid as u32 + u32::from(invalid_generated);
                 outcomes.diagnostics.recipe.excess_snapshots = u32::from(excess);
                 entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.recent()));
                 let mut kept = 0;
@@ -1251,7 +1272,7 @@ impl Persistence {
                         e.recipe = Slot::Empty;
                     }
                 }
-                outcomes.dirty = duplicates != 0 || invalid != 0 || excess;
+                outcomes.dirty = duplicates != 0 || invalid != 0 || invalid_generated || excess;
                 outcomes.entries = entries;
                 outcomes.rebuild_recipe_index();
             } else {
@@ -1304,6 +1325,7 @@ impl Persistence {
         if result.is_ok() {
             outcomes.diagnostics.saves = outcomes.diagnostics.saves.saturating_add(1);
         } else {
+            outcomes.diagnostics.save_errors = outcomes.diagnostics.save_errors.saturating_add(1);
             outcomes.dirty = true;
         }
         result
@@ -1350,19 +1372,19 @@ mod tests {
             .with_plan_model(tag)
             .commit(&mut outcomes, 50);
         let old = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
-        assert_eq!(decode_snapshot(&old).unwrap()[0].cost_fraction, 0);
+        assert_eq!(decode_snapshot(&old).unwrap().0[0].cost_fraction, 0);
         Completion::new(changed).commit(&mut outcomes, 51);
         assert_eq!(outcomes.entries[0].average_probes, 2);
         let bytes = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
-        assert_ne!(decode_snapshot(&bytes).unwrap()[0].cost_fraction, 0);
+        assert_ne!(decode_snapshot(&bytes).unwrap().0[0].cost_fraction, 0);
         let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         damaged[0]["cf"] = serde_json::Value::Bool(true);
-        let recovered = decode_snapshot(&serde_json::to_vec(&damaged).unwrap()).unwrap();
+        let (recovered, _) = decode_snapshot(&serde_json::to_vec(&damaged).unwrap()).unwrap();
         assert_eq!(
             (recovered[0].plan_model, recovered[0].cost_fraction),
             (tag, 0)
         );
-        outcomes.entries = decode_snapshot(&bytes).unwrap();
+        outcomes.entries = decode_snapshot(&bytes).unwrap().0;
         Completion::new(changed).commit(&mut outcomes, 52);
         Completion::new(changed).commit(&mut outcomes, 53);
         let before = outcomes.entries[0];
@@ -1614,7 +1636,7 @@ mod tests {
             !old.contains("\"pm\""),
             "empty sidecar must stay hidden: {old}"
         );
-        assert_eq!(decode_snapshot(old.as_bytes()).unwrap()[0].plan_model, 0);
+        assert_eq!(decode_snapshot(old.as_bytes()).unwrap().0[0].plan_model, 0);
 
         Completion::new(observation(ResultKind::Application))
             .with_plan_model(tag)
@@ -1629,7 +1651,10 @@ mod tests {
         assert_eq!(outcomes.entries[0].plan_model, tag);
         let new = serde_json::to_string(&Snapshot::new(&outcomes.entries)).unwrap();
         assert!(new.contains(&format!("\"pm\":\"{MODELS_PREFIX}")), "{new}");
-        assert_eq!(decode_snapshot(new.as_bytes()).unwrap()[0].plan_model, tag);
+        assert_eq!(
+            decode_snapshot(new.as_bytes()).unwrap().0[0].plan_model,
+            tag
+        );
 
         // Старый читатель не знает поле pm и должен по-прежнему разобрать
         // строку, просто без компактного тега.
@@ -1811,10 +1836,11 @@ mod tests {
         Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
         let row = serde_json::to_string(&outcomes.entries[0]).unwrap();
         let full = vec![row.as_str(); CAPACITY].join(",");
-        assert_eq!(decode_snapshot(b"[]").unwrap().len(), 0);
+        assert_eq!(decode_snapshot(b"[]").unwrap().0.len(), 0);
         assert_eq!(
             decode_snapshot(format!("[{full}] ").as_bytes())
                 .unwrap()
+                .0
                 .len(),
             CAPACITY
         );

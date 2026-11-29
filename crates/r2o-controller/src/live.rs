@@ -1009,6 +1009,12 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
         .collect::<Vec<_>>();
     let recipe_state = if !rows.is_empty() {
         "available"
+    } else if diagnostics.recipe.invalid_snapshots != 0
+        || diagnostics.recipe.invalid_descriptors != 0
+        || diagnostics.recipe.excess_snapshots != 0
+        || diagnostics.recipe.duplicate_snapshots != 0
+    {
+        "invalid_history"
     } else if supported_plans == 0 {
         "no_supported_plans"
     } else if supported_history == 0 {
@@ -1142,6 +1148,12 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
         "last_found_family": d.last_found_family,
         "recipe_lookups": d.recipe.lookups,
         "recipe_selected": d.recipe.selected,
+        "recipe_load_errors": u64::from(d.recipe.invalid_snapshots)
+            + u64::from(d.recipe.invalid_descriptors)
+            + u64::from(d.recipe.excess_snapshots)
+            + u64::from(d.recipe.duplicate_snapshots),
+        "history_saves": d.saves,
+        "history_save_errors": d.save_errors,
         "recipe_last_rows": d.recipe.last_rows,
         "recipe_last_candidates": d.recipe.last_candidates,
         "recipe_last_applicable": d.recipe.last_applicable,

@@ -1658,6 +1658,9 @@ fn merge_live_recipe_diagnostics(
         "changed_first",
         "recipe_lookups",
         "recipe_selected",
+        "recipe_load_errors",
+        "history_saves",
+        "history_save_errors",
     ] {
         let sum = current
             .get(key)

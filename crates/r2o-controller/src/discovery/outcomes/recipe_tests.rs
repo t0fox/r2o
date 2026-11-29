@@ -166,7 +166,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
     Snapshot::new(&h.entries).persist(&path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     assert!(bytes.len() <= MAX_FILE_BYTES as usize);
-    let restored = decode_snapshot(&bytes).unwrap();
+    let (restored, _) = decode_snapshot(&bytes).unwrap();
     assert_eq!(restored.len(), CAPACITY);
     assert_eq!(restored[0].plan_model, u16::MAX);
     assert!(restored.iter().all(|entry| entry.cost_fraction == 0
@@ -184,7 +184,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
     Snapshot::new(&h.entries).persist(&path).unwrap();
     let ordinary = std::fs::read(&path).unwrap();
     assert!(ordinary.len() <= MAX_FILE_BYTES as usize);
-    let restored = decode_snapshot(&ordinary).unwrap();
+    let (restored, _) = decode_snapshot(&ordinary).unwrap();
     assert!(
         restored
             .iter()
@@ -366,6 +366,7 @@ fn recipe_restart_corruption_and_explicit_catalog_rollback() {
     let saved_path = disk.path.clone();
     disk.path = dir.join("absent/failed");
     assert!(disk.save(&h, now, 12, true).is_err());
+    assert_eq!(h.lock().unwrap().diagnostics().save_errors, 1);
     disk.path = saved_path;
     disk.save(&h, now, 12, true).unwrap();
     assert_eq!(
@@ -477,5 +478,101 @@ fn generated_recipe_survives_restart_and_reuses_the_existing_queue() {
         attempts += 1;
         assert!(attempts < 106);
     }
+
+    let mut damaged: serde_json::Value = serde_json::from_str(&file).unwrap();
+    damaged[0]["gr"] = serde_json::json!("invalid");
+    std::fs::write(&persistence.path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+    let (mut persistence, mut restored) = Persistence::load(&catalog, None, now);
+    assert_eq!(restored.diagnostics().records, 2);
+    assert_eq!(restored.diagnostics().recipe.invalid_descriptors, 1);
+    assert!(!restored.has_generated_recipes());
+    assert_eq!(
+        restored.preferred_recipe(Some(SCOPE), 11, 101),
+        Ok(recipe(12))
+    );
+    persistence
+        .save(&Mutex::new(restored), now + SAVE_INTERVAL, 101, false)
+        .unwrap();
+    let cleaned = std::fs::read_to_string(&persistence.path).unwrap();
+    assert!(!cleaned.contains("\"gr\""));
+
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn stale_recipe_does_not_borrow_an_unlabeled_success_after_recent_rejection() {
+    let mut outcomes = Outcomes::default();
+    let descriptor = recipe(42);
+    let later = MAX_AGE + 12;
+    record(
+        &mut outcomes,
+        1,
+        Some(descriptor),
+        ResultKind::Application,
+        10,
+    );
+    record(
+        &mut outcomes,
+        1,
+        Some(descriptor),
+        ResultKind::Rejected,
+        later - 3,
+    );
+    assert_eq!(
+        outcomes.preferred_recipe(Some(SCOPE), 1, later),
+        Err(RecipeRejection::NoFreshSuccess)
+    );
+    record(&mut outcomes, 1, None, ResultKind::Application, later);
+    assert!(!outcomes.has_recipes());
+    assert_eq!(outcomes.history_snapshots(later)[0].successes, 1);
+    record(
+        &mut outcomes,
+        1,
+        Some(descriptor),
+        ResultKind::Application,
+        later + 1,
+    );
+    assert_eq!(
+        outcomes.preferred_recipe(Some(SCOPE), 1, later + 1),
+        Ok(descriptor)
+    );
+}
+
+#[test]
+fn recipe_eviction_and_expiry_preserve_other_fresh_history_after_reload() {
+    let directory =
+        std::env::temp_dir().join(format!("r2o-recipe-eviction-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let catalog = directory.join("catalog.json");
+    let now = Instant::now();
+    let (mut persistence, mut outcomes) = Persistence::load(&catalog, None, now);
+    for index in 0..=recipes::LIMIT as u64 {
+        record(
+            &mut outcomes,
+            index + 1,
+            Some(recipe(index as u16 + 1)),
+            ResultKind::Application,
+            10 + index,
+        );
+    }
+    assert_eq!(outcomes.diagnostics().recipe.evicted, 1);
+    assert_eq!(outcomes.diagnostics().records, recipes::LIMIT + 1);
+    persistence
+        .save(&Mutex::new(outcomes), now, 18, true)
+        .unwrap();
+    let (mut persistence, restored) = Persistence::load(&catalog, None, now);
+    let rows = restored.recipe_snapshots(18);
+    assert_eq!(rows.len(), recipes::LIMIT);
+    assert!(!rows.iter().any(|row| row.recipe == recipe(1)));
+    let after_ttl = MAX_AGE + 12;
+    persistence
+        .save(&Mutex::new(restored), now + SAVE_INTERVAL, after_ttl, false)
+        .unwrap();
+    let (_, restored) = Persistence::load(&catalog, None, now);
+    assert_eq!(
+        restored.recipe_snapshots(after_ttl).len(),
+        recipes::LIMIT - 1
+    );
+    assert_eq!(restored.diagnostics().records, recipes::LIMIT - 1);
+    fs::remove_dir_all(directory).unwrap();
 }
