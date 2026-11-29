@@ -3461,7 +3461,7 @@
   /* ─── Рецепты Discovery ─── */
 
   App.prototype.renderRecipes = function (m) {
-    var doc = this.doc;
+    var doc = this.doc, self = this;
     var root = this.$("discovery-recipes");
     if (!root) return;
     var r = m && m.k ? m.k.recipes : null;
