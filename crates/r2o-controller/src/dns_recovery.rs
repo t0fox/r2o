@@ -1024,8 +1024,13 @@ impl Recovery {
         }) {
             return;
         }
-        if let (Some(outcomes), Ok(Some((_, _, proof)))) = (outcomes, &outcome.result) {
-            super::r2o_note_session_result(outcomes, super::PlanFamily::Dns, proof.evidence, 0);
+        if let Some(outcomes) = outcomes {
+            let evidence = match &outcome.result {
+                Ok(Some((_, _, proof))) => proof.evidence,
+                Ok(None) => super::Evidence::new(super::ResultKind::Unknown, false, false),
+                Err(_) => super::Evidence::new(super::ResultKind::LocalError, false, false),
+            };
+            super::r2o_note_session_result(outcomes, super::PlanFamily::Dns, evidence, 0);
         }
         let proof = outcome.result.ok().flatten().and_then(|(text, _, _)| {
             let plan = PreparedCandidate::new(&text).ok()?;

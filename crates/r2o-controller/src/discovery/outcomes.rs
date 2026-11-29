@@ -465,26 +465,32 @@ impl Completion {
         id: &str,
         text: &str,
         target: &super::DiscoveryTarget,
+        catalog_shape: u8,
     ) -> Self {
         if observation.history_scope().is_none() {
             return Self::new(observation).with_family(PlanFamily::classify(text));
         }
         let model = super::plan_model::PlanModel::compact(text);
-        let canonical = super::canonical_plan_text(text).ok();
-        observation.program = plan_key(canonical.as_deref().unwrap_or(text));
-        observation.plan = if id == "00000000000000000000000000000000" {
-            canonical.as_deref().map_or_else(
-                || plan_key(text),
-                |program| plan_key(&super::stable_plan_id(target.family, target.shape, program)),
-            )
+        let legacy = plan_key(text);
+        (observation.plan, observation.program) = if id == "00000000000000000000000000000000" {
+            super::canonical_plan_text(text).map_or((legacy, legacy), |program| {
+                (
+                    plan_key(&super::stable_plan_id(
+                        target.family,
+                        catalog_shape,
+                        &program,
+                    )),
+                    plan_key(&program),
+                )
+            })
         } else {
-            plan_key(id)
+            (plan_key(id), canonical_program_key(text).unwrap_or(legacy))
         };
         observation.target = target_key(target);
         Self {
             observation: Some(observation),
             family: model.family,
-            legacy_program: Some(plan_key(text)),
+            legacy_program: (legacy != observation.program).then_some(legacy),
             plan_model: model.tag(),
             ..Self::default()
         }
@@ -575,8 +581,13 @@ pub fn plan_key(id: &str) -> u64 {
 /// подставляет после подтверждения. Канонический текст с нулевым id
 /// используется и при записи, и при поиске опыта для сохранённого плана.
 pub fn program_key(text: &str) -> u64 {
-    super::canonical_plan_text(text)
-        .map_or_else(|_| plan_key(text), |canonical| plan_key(&canonical))
+    canonical_program_key(text).unwrap_or_else(|| plan_key(text))
+}
+
+fn canonical_program_key(text: &str) -> Option<u64> {
+    let mut hash = crate::r2o_fallback::TriedHash::new();
+    super::visit_canonical_plan(text, |part| hash.write(part)).ok()?;
+    Some(hash.finish())
 }
 
 pub fn target_key(target: &super::DiscoveryTarget) -> u64 {
@@ -1208,6 +1219,27 @@ mod tests {
             plan_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             plan_key("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn streamed_program_keys_match_persisted_keys() {
+        let lf = "r2o-plan 1 5\nid abcd0123456789efabcd0123456789ef\nproto tcp tls\n# r2o-plan";
+        for text in [
+            lf.into(),
+            format!("{lf}\n\n"),
+            format!("\n{}\r\n", lf.replace('\n', "\r\n")),
+            lf.replacen("r2o-plan", "d2k-plan", 1),
+            format!("{lf}\nid 00000000000000000000000000000000"),
+            "id invalid\nproto tcp tls".into(),
+            "proto tcp tls\n".into(),
+        ] {
+            let saved = super::super::canonical_plan_text(&text);
+            assert_eq!(
+                program_key(&text),
+                plan_key(saved.as_deref().unwrap_or(&text)),
+                "{text:?}",
+            );
+        }
     }
 
     #[test]

@@ -224,6 +224,7 @@ fn tcp_order_nfq_lifecycle() {
                 &id,
                 text,
                 &target,
+                control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile()),
             )
             .with_recipe(recipe)
             .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());

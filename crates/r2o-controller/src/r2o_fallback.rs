@@ -50,18 +50,46 @@ impl ProbeCounts {
 
 /// C `fnv1a` (`core/sched.c:3574-3581`): полный FNV-1a 64 по тексту плана.
 pub fn tried_key(text: &str) -> u64 {
-    fn hash_bytes(hash: u64, bytes: &[u8]) -> u64 {
-        bytes.iter().fold(hash, |hash, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211)
-        })
+    let mut hash = TriedHash::new();
+    hash.write(text);
+    hash.finish()
+}
+
+pub(crate) struct TriedHash {
+    hash: u64,
+    replaced_header: bool,
+}
+
+impl TriedHash {
+    pub(crate) fn new() -> Self {
+        Self {
+            hash: 1_469_598_103_934_665_603,
+            replaced_header: false,
+        }
     }
 
-    let offset = 1_469_598_103_934_665_603;
-    if let Some((prefix, suffix)) = text.split_once("r2o-plan") {
-        let hash = hash_bytes(offset, prefix.as_bytes());
-        hash_bytes(hash_bytes(hash, b"d2k-plan"), suffix.as_bytes())
-    } else {
-        hash_bytes(offset, text.as_bytes())
+    /// Accept complete lines or the whole text so the header cannot straddle writes.
+    pub(crate) fn write(&mut self, text: &str) {
+        if !self.replaced_header
+            && let Some((prefix, suffix)) = text.split_once("r2o-plan")
+        {
+            self.write_bytes(prefix.as_bytes());
+            self.write_bytes(b"d2k-plan");
+            self.write_bytes(suffix.as_bytes());
+            self.replaced_header = true;
+        } else {
+            self.write_bytes(text.as_bytes());
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
+        }
+    }
+
+    pub(crate) fn finish(self) -> u64 {
+        self.hash
     }
 }
 

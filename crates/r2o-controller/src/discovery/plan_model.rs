@@ -84,6 +84,22 @@ impl PlanModel {
         Self::parse(text, true)
     }
 
+    pub(crate) fn from_catalog_text(text: &str, proto: &str) -> Self {
+        let mut model = Self::from_text(text);
+        model.family = Self::catalog_protocol_family(proto).unwrap_or(model.family);
+        model
+    }
+
+    pub(crate) fn catalog_family(text: &str, proto: &str) -> PlanFamily {
+        Self::catalog_protocol_family(proto).unwrap_or_else(|| PlanFamily::classify(text))
+    }
+
+    fn catalog_protocol_family(proto: &str) -> Option<PlanFamily> {
+        // DNS address plans retain the TCP split or UDP fragment program.
+        // The catalog protocol describes the measured use of that program.
+        (proto == "dns").then_some(PlanFamily::Dns)
+    }
+
     /// Allocation-free tag for the terminal discovery event path. Only the
     /// family and composition fields that fit the versioned history tag are
     /// collected here.

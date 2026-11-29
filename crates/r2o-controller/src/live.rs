@@ -549,8 +549,11 @@ pub fn snapshot_with_areas_and_dns(
             if let Some(plan) = plan.as_object_mut() {
                 // C `write_live` не пишет added/внутренние поля.
                 plan.remove("added");
-                let model = PlanModel::from_text(
+                let model = PlanModel::from_catalog_text(
                     plan.get("text").and_then(Value::as_str).unwrap_or_default(),
+                    plan.get("proto")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
                 );
                 plan.insert(
                     "model".into(),
@@ -737,14 +740,37 @@ struct RecipeFamilyStats {
 /// не сериализует полный отчёт и не создаёт второй рейтинг. Модель плана
 /// выводится из `Plan.text` только для чтения; исполняемый текст и payload в
 /// JSON не копируются.
-pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
-    let snapshots = outcomes.recipe_snapshots(now);
-    let history_snapshots = outcomes.history_snapshots(now);
+pub struct ExperienceSnapshot {
+    recipes: Vec<crate::discovery::outcomes::RecipeSnapshot>,
+    history: Vec<crate::discovery::outcomes::HistorySnapshot>,
+    diagnostics: crate::discovery::outcomes::Diagnostics,
+}
+
+impl ExperienceSnapshot {
+    pub fn capture(outcomes: &Outcomes, now: u64) -> Self {
+        Self {
+            recipes: outcomes.recipe_snapshots(now),
+            history: outcomes.history_snapshots(now),
+            diagnostics: outcomes.diagnostics(),
+        }
+    }
+
+    pub fn into_json(self, catalog: &Catalog) -> Value {
+        recipes_json(catalog, self)
+    }
+}
+
+fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
+    let ExperienceSnapshot {
+        recipes: snapshots,
+        history: history_snapshots,
+        diagnostics,
+    } = snapshot;
     let mut plans = HashMap::new();
     let mut families = BTreeMap::<&'static str, RecipeFamilyStats>::new();
     for record in &catalog.boxes {
         for plan in &record.plans {
-            let family = PlanFamily::classify(&plan.text);
+            let family = PlanModel::catalog_family(&plan.text, &plan.proto);
             plans.insert(
                 plan_key(&plan.id),
                 PanelPlan {
@@ -946,7 +972,6 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         .fold((0, 0), |(plans, history), stats| {
             (plans + stats.plans, history + stats.history)
         });
-    let diagnostics = outcomes.diagnostics();
     let empty_family = RecipeFamilyStats::default();
     let family_rows = PlanFamily::ALL
         .into_iter()
@@ -1597,6 +1622,70 @@ mod tests {
     use super::*;
     use crate::catalog::{Binding, BoxRecord, DomainState, Fingerprint, Plan, Signal};
 
+    fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
+        ExperienceSnapshot::capture(outcomes, now).into_json(catalog)
+    }
+
+    #[test]
+    fn saved_dns_programs_match_their_protocol_family() {
+        let mut catalog = Catalog::default();
+        let mut outcomes = Outcomes::default();
+        let query_len = crate::dns_health::dns_query_message(0).len();
+        for (transport, address) in [(6, "192.0.2.2:53"), (17, "192.0.2.3:53")] {
+            let length = if transport == 6 {
+                query_len + 2
+            } else {
+                query_len
+            };
+            let text = if transport == 6 {
+                format!(
+                    "r2o-plan 1 1\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +{}\norder forward\n",
+                    length / 2
+                )
+            } else {
+                "r2o-plan 1 7\nid 00000000000000000000000000000000\nproto udp quic\nipfrag 1\n"
+                    .into()
+            };
+            let endpoint = r2k_core::dns_config::PlainDnsEndpoint {
+                address: address.parse().unwrap(),
+                transport,
+            };
+            crate::discovery::add_confirmed_dns_endpoint(
+                &mut catalog,
+                endpoint,
+                &text,
+                length as u16,
+                50,
+            )
+            .unwrap();
+            let (_, saved) = crate::discovery::confirmed_dns_endpoint(&catalog, endpoint).unwrap();
+            let model = PlanModel::from_catalog_text(&saved.text, &saved.proto);
+            assert_eq!(model.family, PlanFamily::Dns);
+            assert_eq!(model.transport, transport);
+            outcomes.record_session(
+                PlanFamily::Dns,
+                crate::discovery::outcomes::Evidence::new(
+                    crate::discovery::outcomes::ResultKind::ProtocolResponse,
+                    true,
+                    transport == 6,
+                ),
+                0,
+            );
+        }
+        let status = recipes_snapshot(&catalog, &outcomes, 51);
+        let dns = status["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == "dns")
+            .unwrap();
+        assert_eq!(dns["plans"], 2);
+        assert_eq!(dns["bindings"], 2);
+        assert_eq!(dns["outcomes"]["protocol_response"], 2);
+        assert!(outcomes.history_snapshots(51).is_empty());
+        assert!(outcomes.recipe_snapshots(51).is_empty());
+    }
+
     /// C/Rust differential: C-стенд вызывает production `level_name`
     /// из sched.c; Rust — production `live::level_name`.
     #[test]
@@ -1714,7 +1803,7 @@ mod tests {
         .with_plan_model(PlanModel::tag_from_text(plan_text))
         .commit(&mut outcomes, now);
 
-        let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
+        let live = recipes_snapshot(&catalog, &outcomes, now + 1);
         assert_eq!(live["schema"], 2);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["history_records"], 1);
@@ -1779,7 +1868,7 @@ mod tests {
         changed.boxes[0].plans[0]
             .text
             .push_str("payload-pad64 2 172 15\n");
-        let changed = super::recipes_snapshot(&changed, &outcomes, now + 1);
+        let changed = recipes_snapshot(&changed, &outcomes, now + 1);
         assert_eq!(changed["rows"][0]["state"], "plan_changed");
         assert_eq!(changed["rows"][0]["family"], "measured_split");
         assert_eq!(changed["history"][0]["state"], "plan_changed");
@@ -1787,7 +1876,7 @@ mod tests {
         assert_eq!(changed["history"][0]["family_source"], "tag");
         assert_eq!(changed["fresh_recipes"], 0);
 
-        let no_history = super::recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
+        let no_history = recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
         assert_eq!(no_history["supported_plans"], 1);
         assert_eq!(no_history["supported_history"], 0);
         assert_eq!(no_history["recipe_state"], "no_supported_history");
@@ -1849,7 +1938,7 @@ mod tests {
         .with_plan_model(PlanModel::tag_from_text(quic))
         .commit(&mut outcomes, now);
 
-        let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
+        let live = recipes_snapshot(&catalog, &outcomes, now + 1);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["saved_plans"], 1);
         assert_eq!(live["supported_plans"], 0);
@@ -1882,7 +1971,7 @@ mod tests {
         assert_eq!(saved_family["history"], 0);
         assert_eq!(saved_family["plans_without_history"], 1);
 
-        let empty = super::recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
+        let empty = recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
         assert_eq!(empty["state"], "ok");
         assert_eq!(empty["history_records"], 0);
         assert_eq!(empty["saved_plans"], 1);

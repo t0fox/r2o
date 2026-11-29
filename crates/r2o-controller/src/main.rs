@@ -7797,7 +7797,7 @@ struct HttpSearchOutcome {
     result: Result<(), String>,
     disposition: HttpSearchDisposition,
     diagnostic_event: Option<serde_json::Value>,
-    evidence: Option<Evidence>,
+    evidence: Evidence,
     revoke_owned_binding: Option<HttpSearchOwnedBinding>,
 }
 
@@ -7812,7 +7812,7 @@ struct HttpSearchDiagnosticTerminal {
 struct HttpSearchCompletion {
     disposition: HttpSearchDisposition,
     diagnostic: Option<HttpSearchDiagnosticTerminal>,
-    evidence: Option<Evidence>,
+    evidence: Evidence,
     creates_record: bool,
     revoke_owned_binding: Option<HttpSearchOwnedBinding>,
 }
@@ -7827,17 +7827,17 @@ impl HttpSearchCompletion {
         Self {
             disposition,
             diagnostic: Some(HttpSearchDiagnosticTerminal { outcome, reason }),
-            evidence: None,
+            evidence: Evidence::new(ResultKind::Unknown, false, false),
             creates_record: true,
             revoke_owned_binding: None,
         }
     }
 
-    fn quiet(disposition: HttpSearchDisposition) -> Self {
+    fn cancelled() -> Self {
         Self {
-            disposition,
+            disposition: HttpSearchDisposition::Inconclusive,
             diagnostic: None,
-            evidence: None,
+            evidence: Evidence::new(ResultKind::Cancelled, false, false),
             creates_record: false,
             revoke_owned_binding: None,
         }
@@ -7849,18 +7849,21 @@ struct HttpSearchFailure {
     message: String,
     diagnostic: HttpSearchDiagnosticTerminal,
     creates_record: bool,
+    evidence: Evidence,
 }
 
 #[cfg(unix)]
 impl HttpSearchFailure {
     fn local_abort(reason: &'static str, message: impl Into<String>) -> Self {
+        let plan_confirmed = reason == "plan-install-failed";
         Self {
             message: message.into(),
             diagnostic: HttpSearchDiagnosticTerminal {
                 outcome: "local-abort",
                 reason,
             },
-            creates_record: reason == "plan-install-failed",
+            creates_record: plan_confirmed,
+            evidence: Evidence::new(ResultKind::LocalError, plan_confirmed, plan_confirmed),
         }
     }
 }
@@ -8008,7 +8011,21 @@ impl StunClientTrial {
 enum StunDiagnosticVerdict {
     Direct,
     Candidate,
-    Unconfirmed,
+    MissingExecution,
+    NoAnswer,
+    Cancelled,
+}
+
+#[cfg(unix)]
+impl StunDiagnosticVerdict {
+    fn evidence(&self) -> Evidence {
+        let result = match self {
+            Self::Direct | Self::Candidate | Self::MissingExecution => ResultKind::ProtocolResponse,
+            Self::NoAnswer => ResultKind::Unknown,
+            Self::Cancelled => ResultKind::Cancelled,
+        };
+        Evidence::new(result, matches!(self, Self::Candidate), false)
+    }
 }
 
 #[cfg(unix)]
@@ -8032,14 +8049,17 @@ fn run_address_stun_discovery(
 
     let (socket, marked) = r2o_quic_http3_udp_socket_fresh(job.server, Some(job.measure_mark))
         .map_err(|error| error.source)?;
-    if !marked || cancel.load(Ordering::Relaxed) {
-        return Err("прямой STUN-зонд отменён или не получил SO_MARK".into());
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(StunDiagnosticVerdict::Cancelled);
+    }
+    if !marked {
+        return Err("не удалось установить SO_MARK прямого STUN-зонда".into());
     }
     if probe_stun_on(&socket, Duration::from_secs(3))?.is_some() {
         return Ok(StunDiagnosticVerdict::Direct);
     }
     if !job.permit.r2o_yield_if_contended_with_cancel(cancel) || cancel.load(Ordering::Relaxed) {
-        return Err("STUN-испытание отменено".into());
+        return Ok(StunDiagnosticVerdict::Cancelled);
     }
     // Сохраняем подтверждённый прямой датаграммой кортеж conntrack для IP-фрагментов.
     r2o_quic_http3_set_socket_mark(&socket, job.probe_mark)?;
@@ -8058,11 +8078,12 @@ fn run_address_stun_discovery(
     if !ack.ok || ack.trial_id != Some(trial.id) {
         return Err("STUN-кандидат не получил точный ACK установки".into());
     }
-    let verified = (|| -> Result<bool, Box<dyn Error>> {
-        if cancel.load(Ordering::Relaxed)
-            || probe_stun_on(&socket, Duration::from_secs(3))?.is_none()
-        {
-            return Ok(false);
+    let verdict = (|| -> Result<StunDiagnosticVerdict, Box<dyn Error>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(StunDiagnosticVerdict::Cancelled);
+        }
+        if probe_stun_on(&socket, Duration::from_secs(3))?.is_none() {
+            return Ok(StunDiagnosticVerdict::NoAnswer);
         }
         let events = r2o_collect_controller_applied_events_until(
             commands,
@@ -8070,7 +8091,11 @@ fn run_address_stun_discovery(
             CONTROL_ACK_TIMEOUT,
             |event| trial.matches(event),
         )?;
-        Ok(events.iter().any(|event| trial.matches(event)))
+        Ok(if events.iter().any(|event| trial.matches(event)) {
+            StunDiagnosticVerdict::Candidate
+        } else {
+            StunDiagnosticVerdict::MissingExecution
+        })
     })();
     ask_http_controller_until(commands, CONTROL_ACK_TIMEOUT, |deadline, reply| {
         HttpSearchCommand::R2oDeleteAddrProbe {
@@ -8079,11 +8104,7 @@ fn run_address_stun_discovery(
             reply,
         }
     })?;
-    Ok(if verified? {
-        StunDiagnosticVerdict::Candidate
-    } else {
-        StunDiagnosticVerdict::Unconfirmed
-    })
+    verdict
 }
 
 #[cfg(unix)]
@@ -8887,7 +8908,14 @@ fn r2o_http_failed_completion(
     } else {
         ("failed", "no-server-response")
     };
-    HttpSearchCompletion::terminal(disposition, outcome, reason)
+    let mut completion = HttpSearchCompletion::terminal(disposition, outcome, reason);
+    let result = if outcome == "failed" {
+        ResultKind::Rejected
+    } else {
+        ResultKind::Unknown
+    };
+    completion.evidence = Evidence::new(result, any_judged_trial, any_judged_trial);
+    completion
 }
 
 #[cfg(unix)]
@@ -12140,7 +12168,7 @@ impl HttpSearchWorker {
                             Some(failure.diagnostic),
                             failure.creates_record,
                             None,
-                            None,
+                            failure.evidence,
                         ),
                     }
                 };
@@ -18741,6 +18769,7 @@ impl DiscoveryWorker {
                     id,
                     text,
                     &target,
+                    r2o_plan_wire_shape(target.shape, client_has_tcp_timestamps),
                 );
                 let family = completion.family();
                 let recipe = recipe.or_else(|| {
@@ -28174,14 +28203,16 @@ impl ControlClient {
                             .and_then(|mut value| {
                                 value["recipes"] = match outcome_stats.as_ref() {
                                     Some(outcomes) => {
-                                        let outcomes = outcomes
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        r2o_controller::live::recipes_snapshot(
-                                            catalog,
-                                            &outcomes,
-                                            r2o_outcome_wall_time(),
-                                        )
+                                        let snapshot = {
+                                            let outcomes = outcomes
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            r2o_controller::live::ExperienceSnapshot::capture(
+                                                &outcomes,
+                                                r2o_outcome_wall_time(),
+                                            )
+                                        };
+                                        snapshot.into_json(catalog)
                                     }
                                     None => r2o_controller::live::recipes_disabled(),
                                 };
@@ -28945,10 +28976,8 @@ impl ControlClient {
                 }
                 if let Some(outcome) = http_search.as_ref().and_then(HttpSearchWorker::try_outcome)
                 {
-                    if let (Some(outcomes), Some(evidence)) =
-                        (outcome_stats.as_ref(), outcome.evidence)
-                    {
-                        r2o_note_session_result(outcomes, PlanFamily::Http, evidence, 0);
+                    if let Some(outcomes) = outcome_stats.as_ref() {
+                        r2o_note_session_result(outcomes, PlanFamily::Http, outcome.evidence, 0);
                     }
                     if let (Some(diagnostics), Some(event)) =
                         (diagnostics.as_mut(), outcome.diagnostic_event)
@@ -29095,13 +29124,26 @@ impl ControlClient {
                         }
                     };
                     let server = outcome.server;
+                    if let Some(outcomes) = outcome_stats.as_ref() {
+                        let evidence = outcome.result.as_ref().map_or_else(
+                            |_| Evidence::new(ResultKind::LocalError, false, false),
+                            StunDiagnosticVerdict::evidence,
+                        );
+                        r2o_note_session_result(outcomes, PlanFamily::Voice, evidence, 0);
+                    }
                     match outcome.result {
                         Ok(StunDiagnosticVerdict::Direct) => {
                             println!("STUN {server}: прямой зонд получил свой Binding Response")
                         }
-                        Ok(StunDiagnosticVerdict::Unconfirmed) => println!(
+                        Ok(
+                            StunDiagnosticVerdict::MissingExecution
+                            | StunDiagnosticVerdict::NoAnswer,
+                        ) => println!(
                             "STUN {server}: нет пары Binding Response и точного APPLIED для зонда"
                         ),
+                        Ok(StunDiagnosticVerdict::Cancelled) => {
+                            println!("STUN {server}: диагностика отменена")
+                        }
                         Ok(StunDiagnosticVerdict::Candidate) if stun_trials.len() < 8 => {
                             match self.install_stun_client_trial(outcome.client, server) {
                                 Ok(trial) => {
@@ -29864,6 +29906,14 @@ impl ControlClient {
                         let trial = stun_trials
                             .remove(&proof.trial_id)
                             .expect("найдена STUN-проба");
+                        if let Some(outcomes) = outcome_stats.as_ref() {
+                            r2o_note_session_result(
+                                outcomes,
+                                PlanFamily::Voice,
+                                Evidence::new(ResultKind::ProtocolResponse, true, false),
+                                0,
+                            );
+                        }
                         if let Some((_, catalog, path, _)) = discovery.as_mut()
                             && let Err(error) = self.confirm_stun_endpoint(
                                 trial.server,
@@ -37205,9 +37255,7 @@ fn run_http_search_task(
     records: &std::sync::Mutex<HttpSearchRecordCache>,
 ) -> Result<HttpSearchCompletion, HttpSearchFailure> {
     if cancel.load(Ordering::Relaxed) {
-        return Ok(HttpSearchCompletion::quiet(
-            HttpSearchDisposition::Inconclusive,
-        ));
+        return Ok(HttpSearchCompletion::cancelled());
     }
     let HttpSearchTask {
         target,
@@ -37320,9 +37368,7 @@ fn run_http_search_task(
     let mut any_complete_server_trial = false;
     for key in candidates {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(HttpSearchCompletion::quiet(
-                HttpSearchDisposition::Inconclusive,
-            ));
+            return Ok(HttpSearchCompletion::cancelled());
         }
         let program = candidate_program(&key).ok_or_else(|| {
             HttpSearchFailure::local_abort(
@@ -37341,9 +37387,7 @@ fn run_http_search_task(
         let mut history = HttpCandidateHistory::default();
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(HttpSearchCompletion::quiet(
-                    HttpSearchDisposition::Inconclusive,
-                ));
+                return Ok(HttpSearchCompletion::cancelled());
             }
             let trial = run_http_trial_task(
                 &target,
@@ -37397,7 +37441,7 @@ fn run_http_search_task(
                         "probe-confirmed",
                         "probe-confirmed-live-unknown",
                     );
-                    completion.evidence = Some(Evidence::new(ResultKind::Application, true, true));
+                    completion.evidence = Evidence::new(ResultKind::Application, true, true);
                     return Ok(completion);
                 }
                 HttpCandidateProgress::Repeat => {
@@ -37995,13 +38039,23 @@ mod tests {
             elapsed: std::time::Duration::from_millis(25),
         };
         let mut outcomes = Outcomes::default();
-        let mut completion = Completion::for_candidate(observation, id, &text, &target);
+        let catalog_target = DiscoveryTarget {
+            shape: super::r2o_plan_wire_shape(target.shape, Some(false)),
+            ..target.clone()
+        };
+        assert_ne!(catalog_target.shape, scope.shape);
+        let mut completion =
+            Completion::for_candidate(observation, id, &text, &target, catalog_target.shape);
         assert_eq!(completion.family(), PlanFamily::Composite);
         completion.commit(&mut outcomes, 100);
         let mut catalog = Catalog::default();
-        let plan_id =
-            r2o_controller::discovery::add_measured_binding(&mut catalog, &target, &text, 100)
-                .expect("save pad64 plan");
+        let plan_id = r2o_controller::discovery::add_measured_binding(
+            &mut catalog,
+            &catalog_target,
+            &text,
+            100,
+        )
+        .expect("save pad64 plan");
         let saved = catalog
             .boxes
             .iter()
@@ -38015,7 +38069,7 @@ mod tests {
         assert_eq!(history[0].program, program_key(&saved.text));
 
         let second_text = format!("{text}pace 75\n");
-        Completion::for_candidate(observation, id, &second_text, &target)
+        Completion::for_candidate(observation, id, &second_text, &target, catalog_target.shape)
             .commit(&mut outcomes, 101);
         let history = outcomes.history_snapshots(101);
         assert_eq!(history.len(), 2);
@@ -60991,6 +61045,18 @@ group_block_proven: false,
         assert!(super::r2o_http_trial_is_judged(Some(Answer::Real), 2, true));
         let completion = super::r2o_http_failed_completion(false, 0, false);
         assert_eq!(completion.disposition, HttpSearchDisposition::Inconclusive);
+        assert_eq!(
+            completion.evidence,
+            super::Evidence::new(super::ResultKind::Unknown, false, false),
+        );
+        assert_eq!(
+            super::r2o_http_failed_completion(true, 0, false).evidence,
+            super::Evidence::new(super::ResultKind::Rejected, true, true),
+        );
+        assert_eq!(
+            super::r2o_http_failed_completion(true, 1, false).evidence,
+            super::Evidence::new(super::ResultKind::Unknown, true, true),
+        );
         let diagnostic = completion.diagnostic.unwrap();
         assert_eq!(diagnostic.outcome, "inconclusive");
         assert_eq!(diagnostic.reason, "no-executed-trial");

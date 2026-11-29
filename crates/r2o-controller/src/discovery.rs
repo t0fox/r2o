@@ -2619,29 +2619,36 @@ fn valid_plan_id(id: &str) -> bool {
 }
 
 pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
-    let mut found = false;
     let mut canonical = String::with_capacity(text.len());
+    visit_canonical_plan(text, |part| canonical.push_str(part))?;
+    Ok(canonical)
+}
+
+// Emit complete lines and their newline separators. Both the persisted
+// program and its history key must use the same normalization.
+fn visit_canonical_plan(text: &str, mut write: impl FnMut(&str)) -> Result<(), &'static str> {
+    let mut found = false;
     for (index, line) in text.lines().enumerate() {
         if index != 0 {
-            canonical.push('\n');
+            write("\n");
         }
         if let Some(value) = line.strip_prefix("id ") {
             if found || !valid_plan_id(value) {
-                return Err("measured plan must have one 32-digit hex id".into());
+                return Err("measured plan must have one 32-digit hex id");
             }
             found = true;
-            canonical.push_str(ZERO_ID_DIRECTIVE);
+            write(ZERO_ID_DIRECTIVE);
         } else {
-            canonical.push_str(line);
+            write(line);
         }
     }
     if !found {
-        return Err("measured plan is missing its id directive".into());
+        return Err("measured plan is missing its id directive");
     }
     if text.ends_with('\n') {
-        canonical.push('\n');
+        write("\n");
     }
-    Ok(canonical)
+    Ok(())
 }
 
 fn matches_canonical_plan_text(text: &str, canonical: &str) -> bool {
