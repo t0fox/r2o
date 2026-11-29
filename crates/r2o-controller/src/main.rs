@@ -61,7 +61,7 @@ use r2o_controller::http_search::{
 use r2o_controller::https_probe::{
     HttpsPortalOutcome, HttpsProbeWorker, target_from_http_response, target_from_portal,
 };
-use r2o_controller::plan_text::compile_text;
+use r2o_controller::plan_text::{CompiledPlan, compile_plan, compile_text};
 use r2o_controller::r2o_late_rx::{R2oLateRxCache, R2oLateRxInput};
 #[cfg(unix)]
 use r2o_controller::r2o_quic_deny::R2oQuicDenyCache;
@@ -2626,10 +2626,12 @@ fn r2o_install_http_plans(client: &mut ControlClient, catalog_path: &Path) {
         let Some(text) = candidate_text(&record.key, Some(&id)) else {
             continue;
         };
-        let Some((bytes, _plan)) = r2o_catalog_compile_plan(&text, &plan_id) else {
+        let Some(compiled) = r2o_catalog_compile_plan(&text, &plan_id) else {
             continue;
         };
-        let Ok(command) = encode_set_name(&record.host, SHAPE_HTTP, record.family, &bytes) else {
+        let Ok(command) =
+            encode_set_name(&record.host, SHAPE_HTTP, record.family, compiled.records())
+        else {
             continue;
         };
         if client.send_set_name(&command).is_err() {
@@ -4412,17 +4414,19 @@ fn catalog_commands_with_send_cap(
                     continue;
                 };
                 plan_compilations += 1;
-                let Some((bytes, plan)) = r2o_catalog_compile_plan(&saved.text, &saved.id) else {
+                let Some(compiled) = r2o_catalog_compile_plan(&saved.text, &saved.id) else {
                     skipped += 1;
                     continue;
                 };
-                let command = r2o_controller::tcp_order::catalog_key(binding, &plan)
+                let plan = compiled.plan();
+                let command = r2o_controller::tcp_order::catalog_key(binding, plan)
                     .filter(|_| {
                         r2o_control_wire() == control::WireProfile::V48
                             && (send_cap == 0 || plan.max_emit() <= send_cap)
                     })
                     .and_then(|key| {
-                        encode_set_name(&key, binding.shape, binding.family, &bytes).ok()
+                        encode_set_name(&key, binding.shape, binding.family, compiled.records())
+                            .ok()
                     });
                 if let Some(command) = command {
                     commands.push((binding.target.clone(), command));
@@ -4633,12 +4637,12 @@ fn catalog_commands_with_send_cap(
                 continue;
             };
             plan_compilations += 1;
-            let bytes = compile_text(&saved_plan.text)
+            let compiled = compile_plan(&saved_plan.text)
                 .map_err(|error| format!("план области {}: {error}", group.suffix))?;
-            let plan = Plan::parse(&bytes)?;
+            let plan = compiled.plan();
             if !binding_shape_transport(group.key.shape, group.key.transport)
-                || !shape_matches_plan(group.key.shape, &plan)
-                || r2o_datapath::engine::validate_runtime_plan(&plan).is_err()
+                || !shape_matches_plan(group.key.shape, plan)
+                || r2o_datapath::engine::validate_runtime_plan(plan).is_err()
             {
                 skipped += 1;
                 continue;
@@ -4647,7 +4651,7 @@ fn catalog_commands_with_send_cap(
             if !seen_suffixes.insert(wire_key) {
                 continue;
             }
-            let wire_bytes = r2o_plan_records_for_wire(&bytes)
+            let wire_bytes = r2o_compiled_plan_for_wire(compiled)
                 .map_err(|error| format!("SET_SUFFIX для {}: {error}", group.suffix))?;
             let command = encode_set_suffix(
                 &group.suffix,
@@ -4793,37 +4797,23 @@ fn r2o_catalog_prepare_binding_plan(
     let guarded = arm_rst
         .then(|| r2o_plan_arm_rst_guard_cap(&saved_plan.text, 4096))
         .flatten();
-    let (bytes, plan) = r2o_catalog_compile_plan(
+    let compiled = r2o_catalog_compile_plan(
         guarded.as_deref().unwrap_or(&saved_plan.text),
         &saved_plan.id,
     )?;
-    let wire_records = if r2o_control_wire() == control::WireProfile::V22 {
-        r2o_plan_records_for_wire(&bytes).ok()
-    } else {
-        Some(bytes)
-    };
+    let max_emit = compiled.plan().max_emit();
+    let wire_records = r2o_compiled_plan_for_wire(compiled).ok();
     Some(PreparedCatalogBindingPlan {
-        max_emit: plan.max_emit(),
+        max_emit,
         wire_records,
     })
 }
 
 #[cfg(unix)]
-fn r2o_catalog_compile_plan(text: &str, plan_id: &str) -> Option<(Vec<u8>, Plan)> {
-    let bytes = match compile_text(text) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("каталог: план {plan_id} не собирается: {error}");
-            return None;
-        }
-    };
-    match Plan::parse(&bytes) {
-        Ok(plan) => Some((bytes, plan)),
-        Err(error) => {
-            eprintln!("каталог: план {plan_id} не разбирается runtime: {error}");
-            None
-        }
-    }
+fn r2o_catalog_compile_plan(text: &str, plan_id: &str) -> Option<CompiledPlan> {
+    compile_plan(text)
+        .inspect_err(|error| eprintln!("каталог: план {plan_id} не собирается: {error}"))
+        .ok()
 }
 
 #[cfg(unix)]
@@ -5759,15 +5749,13 @@ fn r2o_discovery_volume_known_plans(
             if tried.contains(&r2o_controller::r2o_fallback::tried_key(&plan.text)) {
                 continue;
             }
-            let Ok(bytes) = compile_text(&plan.text) else {
+            let Ok(compiled) = compile_plan(&plan.text) else {
                 continue;
             };
-            let Ok(runtime_plan) = Plan::parse(&bytes) else {
-                continue;
-            };
+            let runtime_plan = compiled.plan();
             if runtime_plan.transport != 6
                 || runtime_plan.proto != 1
-                || r2o_datapath::engine::validate_runtime_plan(&runtime_plan).is_err()
+                || r2o_datapath::engine::validate_runtime_plan(runtime_plan).is_err()
             {
                 continue;
             }
@@ -5852,10 +5840,10 @@ fn matching_domain_group<'a>(
         .iter()
         .flat_map(|box_record| &box_record.plans)
         .find(|plan| plan.id == group.plan_id && plan.enabled)?;
-    let bytes = compile_text(&saved_plan.text).ok()?;
-    let plan = Plan::parse(&bytes).ok()?;
-    if !shape_matches_plan(group.key.shape, &plan)
-        || r2o_datapath::engine::validate_runtime_plan(&plan).is_err()
+    let compiled = compile_plan(&saved_plan.text).ok()?;
+    let plan = compiled.plan();
+    if !shape_matches_plan(group.key.shape, plan)
+        || r2o_datapath::engine::validate_runtime_plan(plan).is_err()
     {
         return None;
     }
@@ -7996,7 +7984,7 @@ impl StunClientTrial {
 
     fn set(&self) -> Result<Vec<u8>, Box<dyn Error>> {
         let text = r2o_controller::discovery::plan_text_for_trial(STUN_ADDRESS_PLAN, self.id)?;
-        let records = r2o_plan_records_for_wire(&compile_text(&text)?)?;
+        let records = r2o_compiled_plan_for_wire(compile_plan(&text)?)?;
         Ok(encode_set_addr_probe(
             self.client,
             self.server,
@@ -8232,7 +8220,7 @@ fn run_plain_dns_discovery(
     }
     let plan = plain_dns_address_plan(17, plain_dns_wire_length(17));
     let text = r2o_controller::discovery::plan_text_for_trial(&plan, trial_id)?;
-    let records = r2o_plan_records_for_wire(&compile_text(&text)?)?;
+    let records = r2o_compiled_plan_for_wire(compile_plan(&text)?)?;
     let set = control::encode_set_dns_probe(
         local,
         job.server,
@@ -8328,7 +8316,7 @@ fn run_plain_dns_tcp_discovery(
     let frame = dns_query_frame(id);
     let plan = plain_dns_address_plan(6, frame.len() as u16);
     let text = r2o_controller::discovery::plan_text_for_trial(&plan, trial_id)?;
-    let records = r2o_plan_records_for_wire(&compile_text(&text)?)?;
+    let records = r2o_compiled_plan_for_wire(compile_plan(&text)?)?;
     let set =
         control::encode_set_dns_tcp_probe(local, job.server, 12_000, &records, trial_id, &frame)?;
     let delete = control::encode_delete_dns_tcp_probe(local, job.server, trial_id)?;
@@ -9058,27 +9046,28 @@ impl PreparedCandidate {
 
     fn prepare(plan_text: &str, shape: Option<u8>) -> Result<Self, String> {
         let started_at = std::time::Instant::now();
-        let records = compile_text(plan_text).map_err(|error| error.to_string())?;
-        let plan = Plan::parse(&records).map_err(|error| error.to_string())?;
-        if shape.is_some_and(|shape| !shape_matches_plan(shape, &plan)) {
+        let compiled = compile_plan(plan_text)?;
+        let plan = compiled.plan();
+        if shape.is_some_and(|shape| !shape_matches_plan(shape, plan)) {
             return Err("форма семейного плана несовместима с потоком".into());
         }
         let profile = r2o_control_wire();
         if shape.is_some() || profile == control::WireProfile::V48 {
-            r2o_datapath::engine::validate_runtime_plan(&plan).map_err(str::to_owned)?;
+            r2o_datapath::engine::validate_runtime_plan(plan).map_err(str::to_owned)?;
         }
-        let wire_records = match profile {
-            control::WireProfile::V22 => r2o_plan_records_for_profile(profile, &records)?,
-            control::WireProfile::V48 => records,
-        };
+        let plan_id = plan.id;
+        let order_input = plan
+            .tcp_order
+            .as_ref()
+            .map(|_| (plan.input_len as usize, plan.input_sni_off as usize));
+        let wire_records = compiled
+            .into_wire(profile == control::WireProfile::V22)
+            .map_err(|error| format!("R2OP→D2KP: {error}"))?;
         Ok(Self {
-            plan_id: plan.id,
+            plan_id,
             wire_records,
             preparation_elapsed: started_at.elapsed(),
-            order_input: plan
-                .tcp_order
-                .as_ref()
-                .map(|_| (plan.input_len as usize, plan.input_sni_off as usize)),
+            order_input,
         })
     }
 }
@@ -11777,6 +11766,12 @@ fn r2o_plan_wire_shape(shape: u8, has_timestamp: Option<bool>) -> u8 {
         shape,
         r2k_core::control::tcp_profile_from_has_timestamp(has_timestamp),
     )
+}
+
+fn r2o_compiled_plan_for_wire(compiled: CompiledPlan) -> Result<Vec<u8>, String> {
+    compiled
+        .into_wire(r2o_control_wire() == control::WireProfile::V22)
+        .map_err(|error| format!("R2OP→D2KP: {error}"))
 }
 
 /// План для внешнего провода: v22 C-датапат принимает только `D2KP`.
@@ -18206,12 +18201,10 @@ fn r2o_voice_applied_flow_matches(
     if event.trial_id != trial.trial_id || key[0] != 4 || key[37] != 17 {
         return false;
     }
-    let Ok(plan_bytes) = compile_text(&trial.plan_text) else {
+    let Ok(compiled) = compile_plan(&trial.plan_text) else {
         return false;
     };
-    let Ok(plan) = Plan::parse(&plan_bytes) else {
-        return false;
-    };
+    let plan = compiled.plan();
     if plan.transport != 17 || plan.proto != PROTO_VOICE || event.plan_id != plan.id {
         return false;
     }
@@ -26892,15 +26885,14 @@ impl ControlClient {
         &self,
         trial: &R2oVoiceTrialContext,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
-        let plan_records = compile_text(&trial.plan_text)?;
-        let plan = Plan::parse(&plan_records)?;
-        r2o_datapath::engine::validate_runtime_plan(&plan)
+        let compiled = compile_plan(&trial.plan_text)?;
+        r2o_datapath::engine::validate_runtime_plan(compiled.plan())
             .map_err(|error| format!("исполнитель r2o-datapath отверг voice-план: {error}"))?;
         Ok(encode_set_voice_addr_probe(
             trial.target.client,
             trial.target.server,
             VOICE_ADDR_PROBE_LEASE_MAX_MS,
-            &plan_records,
+            compiled.records(),
             trial.trial_id,
         )?)
     }
@@ -27121,7 +27113,7 @@ impl ControlClient {
             .find(|plan| plan.id == id)
             .ok_or("сохранённый STUN-план отсутствует")?
             .text;
-        let records = r2o_plan_records_for_wire(&compile_text(text)?)?;
+        let records = r2o_compiled_plan_for_wire(compile_plan(text)?)?;
         let token = random_id()?;
         let set = control::encode_set_endpoint_bound(server, SHAPE_VOICE, &records, token)?;
         let receipt = self.exchange_command(&set, control::COMMAND_SET_ENDPOINT_BOUND);
@@ -27162,9 +27154,9 @@ impl ControlClient {
         text: &str,
         query_len: u16,
     ) -> Result<PlainDnsRoute, Box<dyn Error>> {
-        let compiled = compile_text(text)?;
-        let plan = r2k_core::plan::Plan::parse(&compiled)?;
-        let records = r2o_plan_records_for_wire(&compiled)?;
+        let compiled = compile_plan(text)?;
+        let plan_id = compiled.plan().id;
+        let records = r2o_compiled_plan_for_wire(compiled)?;
         let token = random_id()?;
         let shape =
             control::dns_endpoint_shape(endpoint.transport).ok_or("неизвестный транспорт DNS")?;
@@ -27193,10 +27185,7 @@ impl ControlClient {
                 .ok_or_else(|| "нет точного ACK постоянной DNS-привязки".into())
         });
         match binding {
-            Ok(binding) => Ok(PlainDnsRoute {
-                plan_id: plan.id,
-                binding,
-            }),
+            Ok(binding) => Ok(PlainDnsRoute { plan_id, binding }),
             Err(error) => {
                 if let Err(cleanup) = self.remove_plain_dns_route(endpoint) {
                     eprintln!("{endpoint}: не удалось откатить установку: {cleanup}");
@@ -33410,10 +33399,6 @@ impl ControlClient {
 
         let trial_id = random_id()?;
         let plan_id = trial_id;
-        let plan_id_text = plan_id
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
         let udplen = candidate
             .directives
             .lines()
@@ -33425,6 +33410,10 @@ impl ControlClient {
             // (C `d2k_quic_compose_plan`/`arm_plan/split_plan_text`).
             r2o_controller::discovery::plan_text_for_trial(text, plan_id)?
         } else {
+            let plan_id_text = plan_id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             r2o_quic_plan_text_from_state(&R2oQuicPlanState {
                 kind: Some(candidate.kind),
                 directives: &candidate.directives,
@@ -33435,9 +33424,9 @@ impl ControlClient {
                 frag_survives: true,
             })?
         };
-        let plan_records = compile_text(&plan_text)?;
-        let wire_records = r2o_plan_records_for_wire(&plan_records)?;
-        let plan = Plan::parse(&plan_records)?;
+        let (wire_records, plan) = compile_plan(&plan_text)?
+            .into_wire_parts(r2o_control_wire() == control::WireProfile::V22)
+            .map_err(|error| format!("R2OP→D2KP: {error}"))?;
         r2o_datapath::engine::validate_runtime_plan(&plan).map_err(|error| {
             format!(
                 "исполнитель r2o-datapath отверг QUIC-кандидат «{}»: {error}",
@@ -33476,7 +33465,7 @@ impl ControlClient {
         let mut trial_result = (|| {
             let mut applied = false;
             let mut outcome = QuicDiscoveryTrialOutcome {
-                plan_text: plan_text.clone(),
+                plan_text,
                 data: None,
                 filter: R2oQuicFilterResult {
                     decision: R2oQuicFilterDecision::Unknown,
@@ -34948,11 +34937,10 @@ impl ControlClient {
             .collect::<String>();
         let plan_text =
             format!("r2o-plan 1 11\nid {plan_id}\nproto udp quic\nquicdeny 1\norder forward\n");
-        let records = compile_text(&plan_text)?;
-        let wire_records = r2o_plan_records_for_wire(&records)?;
-        let plan = Plan::parse(&records)?;
-        r2o_datapath::engine::validate_runtime_plan(&plan)
+        let compiled = compile_plan(&plan_text)?;
+        r2o_datapath::engine::validate_runtime_plan(compiled.plan())
             .map_err(|error| format!("datapath отверг запрет QUIC: {error}"))?;
+        let wire_records = r2o_compiled_plan_for_wire(compiled)?;
         let command = encode_set_name(host, SHAPE_QUIC, family, &wire_records)?;
         self.send_command(&command, COMMAND_SET_NAME)?;
         if marked > 0
@@ -35126,8 +35114,7 @@ impl ControlClient {
             .flat_map(|record| &record.plans)
             .find(|saved| saved.id == saved_plan_id && saved.enabled)
             .ok_or("сохранённый QUIC-план исчез из каталога")?;
-        let saved_records = compile_text(&saved_plan.text)?;
-        let wire_records = r2o_plan_records_for_wire(&saved_records)?;
+        let wire_records = r2o_compiled_plan_for_wire(compile_plan(&saved_plan.text)?)?;
         let (command, command_kind) = if endpoint_binding {
             (
                 control::encode_set_endpoint(server, SHAPE_QUIC, &wire_records)?,
@@ -35392,11 +35379,12 @@ impl ControlClient {
             .flat_map(|record| &record.plans)
             .find(|plan| plan.id == plan_id && plan.enabled)
             .ok_or("HTTP-план не найден после добавления в каталог")?;
-        let bytes = compile_text(&saved.text)?;
-        let runtime_plan = Plan::parse(&bytes)?;
-        r2o_datapath::engine::validate_runtime_plan(&runtime_plan)
+        let compiled = compile_plan(&saved.text)?;
+        let runtime_plan = compiled.plan();
+        r2o_datapath::engine::validate_runtime_plan(runtime_plan)
             .map_err(|error| format!("план HTTP не принят runtime r2o-datapath: {error}"))?;
-        let wire_bytes = r2o_plan_records_for_wire(&bytes)?;
+        let runtime_id = runtime_plan.id;
+        let wire_bytes = r2o_compiled_plan_for_wire(compiled)?;
         let trial_id = random_id()?;
         let command = encode_set_name_bound(
             &target.host,
@@ -35410,7 +35398,7 @@ impl ControlClient {
             &command,
             &target.host,
             target.family,
-            runtime_plan.id,
+            runtime_id,
             trial_id,
         ) {
             return match persist_catalog_update(
@@ -35768,9 +35756,8 @@ impl ControlClient {
             .flat_map(|box_record| &box_record.plans)
             .find(|plan| plan.id == plan_id && plan.enabled)
             .ok_or("сохранённый план исчез из каталога")?;
-        let bytes = compile_text(&plan_text.text)?;
-        let runtime_plan = Plan::parse(&bytes)?;
-        r2o_datapath::engine::validate_runtime_plan(&runtime_plan)
+        let compiled = compile_plan(&plan_text.text)?;
+        r2o_datapath::engine::validate_runtime_plan(compiled.plan())
             .map_err(|error| format!("исполнитель r2o-datapath отверг план: {error}"))?;
         let compiled = catalog_commands_with_send_cap(
             &mut updated,
@@ -37505,10 +37492,9 @@ fn run_http_trial_task(
             format!("неизвестный HTTP-кандидат: {key}"),
         )
     })?;
-    let records = compile_text(&plan_text).map_err(|error| {
-        HttpSearchFailure::local_abort("probe-build-or-socket", error.to_string())
-    })?;
-    let wire_records = r2o_plan_records_for_wire(&records)
+    let compiled = compile_plan(&plan_text)
+        .map_err(|error| HttpSearchFailure::local_abort("probe-build-or-socket", error))?;
+    let wire_records = r2o_compiled_plan_for_wire(compiled)
         .map_err(|error| HttpSearchFailure::local_abort("probe-build-or-socket", error))?;
     let command = encode_set_name_probe(
         &target.host,

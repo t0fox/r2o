@@ -385,9 +385,8 @@ pub fn compose_plan_texts(
     }
 
     for text in &plans {
-        let records = crate::plan_text::compile_text(text)?;
-        let plan = Plan::parse(&records).map_err(|error| error.to_string())?;
-        r2o_datapath::engine::validate_runtime_plan(&plan)
+        let compiled = crate::plan_text::compile_plan(text)?;
+        r2o_datapath::engine::validate_runtime_plan(compiled.plan())
             .map_err(|error| format!("составленный план не подходит runtime: {error}"))?;
     }
     Ok(plans)
@@ -505,8 +504,7 @@ pub fn question_plan(
         .collect::<String>();
     let id_line = format!("id {plan_id_hex}");
     text = text.replacen("id 00000000000000000000000000000000", &id_line, 1);
-    let bytes = crate::plan_text::compile_text(&text)?;
-    let plan = Plan::parse(&bytes).map_err(|error| error.to_string())?;
+    let (_, plan) = crate::plan_text::compile_plan(&text)?.into_parts();
     if plan.id != plan_id {
         return Err("собранный вопрос содержит чужой идентификатор плана".into());
     }

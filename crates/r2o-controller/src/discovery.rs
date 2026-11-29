@@ -1605,12 +1605,12 @@ fn has_usable_binding_with_input(
                 .iter()
                 .find(|plan| plan.id == binding.plan_id && plan.enabled)
                 .is_some_and(|saved| {
-                    crate::plan_text::compile_text(&saved.text)
+                    crate::plan_text::compile_plan(&saved.text)
                         .ok()
-                        .and_then(|bytes| RuntimePlan::parse(&bytes).ok())
-                        .is_some_and(|plan| {
-                            usable_runtime_plan(&plan, target.shape)
-                                && r2o_datapath::engine::validate_runtime_plan(&plan).is_ok()
+                        .is_some_and(|compiled| {
+                            let plan = compiled.plan();
+                            usable_runtime_plan(plan, target.shape)
+                                && r2o_datapath::engine::validate_runtime_plan(plan).is_ok()
                         })
                 })
         })
@@ -2141,18 +2141,18 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
                                 && binding.shape == target.shape
                                 && binding.plan_id == plan.id
                         }))
-                    && canonical_plan_text(&plan.text).ok().as_deref() == Some(&canonical_text)
+                    && matches_canonical_plan_text(&plan.text, &canonical_text)
             })
         })
         .map(|plan| plan.id.clone())
         .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text));
     let plan_text = text_with_id(&canonical_text, &plan_id)?;
-    let bytes = crate::plan_text::compile_text(&plan_text)?;
-    let plan = RuntimePlan::parse(&bytes).map_err(|error| error.to_string())?;
-    if !usable_runtime_plan(&plan, target.shape) {
+    let compiled = crate::plan_text::compile_plan(&plan_text)?;
+    let plan = compiled.plan();
+    if !usable_runtime_plan(plan, target.shape) {
         return Err("measured plan does not match the target TCP shape".into());
     }
-    r2o_datapath::engine::validate_runtime_plan(&plan)
+    r2o_datapath::engine::validate_runtime_plan(plan)
         .map_err(|error| format!("r2o-datapath runtime rejected measured plan: {error}"))?;
 
     let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, preferred_box_id);
@@ -2280,12 +2280,12 @@ pub fn add_confirmed_stun_endpoint_binding(
     let canonical = canonical_plan_text(source_text)?;
     let plan_id = stable_plan_id(family, shape, &canonical);
     let plan_text = text_with_id(&canonical, &plan_id)?;
-    let bytes = crate::plan_text::compile_text(&plan_text)?;
-    let plan = RuntimePlan::parse(&bytes).map_err(|error| error.to_string())?;
+    let compiled = crate::plan_text::compile_plan(&plan_text)?;
+    let plan = compiled.plan();
     if plan.transport != 17 || plan.proto != r2k_core::plan::PROTO_VOICE || plan.ipfrag != 1 {
         return Err("адресный STUN-план требует UDP voice с ipfrag 1".into());
     }
-    r2o_datapath::engine::validate_runtime_plan(&plan)?;
+    r2o_datapath::engine::validate_runtime_plan(plan)?;
     bind_confirmed(
         catalog,
         &format!("auto-{plan_id}"),
@@ -2385,12 +2385,12 @@ pub fn add_confirmed_dns_endpoint(
     let canonical = canonical_plan_text(source_text)?;
     let plan_id = stable_plan_id(family, shape, &canonical);
     let plan_text = text_with_id(&canonical, &plan_id)?;
-    let bytes = crate::plan_text::compile_text(&plan_text)?;
-    let plan = RuntimePlan::parse(&bytes).map_err(|error| error.to_string())?;
+    let compiled = crate::plan_text::compile_plan(&plan_text)?;
+    let plan = compiled.plan();
     let compatible = if endpoint.transport == 6 {
-        r2o_datapath::engine::is_dns_tcp_split_plan(&plan, usize::from(query_len))
+        r2o_datapath::engine::is_dns_tcp_split_plan(plan, usize::from(query_len))
     } else {
-        r2o_datapath::engine::is_dns_udp_fragment_plan(&plan)
+        r2o_datapath::engine::is_dns_udp_fragment_plan(plan)
     };
     if now < 0
         || !r2k_core::dns_probe::is_dns_probe_wire_length(
@@ -2479,12 +2479,12 @@ fn add_confirmed_quic_binding(
     let canonical = canonical_plan_text(source_text)?;
     let plan_id = stable_plan_id(family, SHAPE_QUIC, &canonical);
     let plan_text = text_with_id(&canonical, &plan_id)?;
-    let bytes = crate::plan_text::compile_text(&plan_text)?;
-    let plan = RuntimePlan::parse(&bytes).map_err(|error| error.to_string())?;
+    let compiled = crate::plan_text::compile_plan(&plan_text)?;
+    let plan = compiled.plan();
     if !plan.r2k_is_quic_address_plan() {
         return Err("подтверждённый QUIC-кандидат имеет неподдерживаемую форму".into());
     }
-    r2o_datapath::engine::validate_runtime_plan(&plan)
+    r2o_datapath::engine::validate_runtime_plan(plan)
         .map_err(|error| format!("r2o-datapath отверг подтверждённый QUIC-план: {error}"))?;
 
     let box_index = if let Some(index) = catalog
@@ -2572,14 +2572,11 @@ fn has_usable_quic_binding(catalog: &Catalog, endpoint: std::net::SocketAddr) ->
                     .plans
                     .iter()
                     .find(|saved| saved.enabled && saved.id == binding.plan_id)
-                    .and_then(|saved| {
-                        crate::plan_text::compile_text(&saved.text)
-                            .ok()
-                            .and_then(|bytes| RuntimePlan::parse(&bytes).ok())
-                    })
-                    .is_some_and(|plan| {
+                    .and_then(|saved| crate::plan_text::compile_plan(&saved.text).ok())
+                    .is_some_and(|compiled| {
+                        let plan = compiled.plan();
                         plan.r2k_is_quic_address_plan()
-                            && r2o_datapath::engine::validate_runtime_plan(&plan).is_ok()
+                            && r2o_datapath::engine::validate_runtime_plan(plan).is_ok()
                     })
         })
     })
@@ -2615,8 +2612,13 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
         }
 }
 
+const ZERO_ID_DIRECTIVE: &str = "id 00000000000000000000000000000000";
+
+fn valid_plan_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
-    const ZERO_ID: &str = "00000000000000000000000000000000";
     let mut found = false;
     let mut canonical = String::with_capacity(text.len());
     for (index, line) in text.lines().enumerate() {
@@ -2624,12 +2626,11 @@ pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
             canonical.push('\n');
         }
         if let Some(value) = line.strip_prefix("id ") {
-            if found || value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if found || !valid_plan_id(value) {
                 return Err("measured plan must have one 32-digit hex id".into());
             }
             found = true;
-            canonical.push_str("id ");
-            canonical.push_str(ZERO_ID);
+            canonical.push_str(ZERO_ID_DIRECTIVE);
         } else {
             canonical.push_str(line);
         }
@@ -2643,61 +2644,97 @@ pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
-pub(crate) fn text_with_id(canonical: &str, id: &str) -> Result<String, String> {
-    const ZERO_ID_DIRECTIVE: &str = "id 00000000000000000000000000000000";
-    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("catalog plan id is invalid".into());
+fn matches_canonical_plan_text(text: &str, canonical: &str) -> bool {
+    if text.ends_with('\n') != canonical.ends_with('\n') {
+        return false;
     }
+    let mut expected = canonical.split_terminator('\n');
+    let mut found = false;
+    for line in text.lines() {
+        let Some(other) = expected.next() else {
+            return false;
+        };
+        if let Some(id) = line.strip_prefix("id ") {
+            if found || !valid_plan_id(id) || other != ZERO_ID_DIRECTIVE {
+                return false;
+            }
+            found = true;
+        } else if line != other {
+            return false;
+        }
+    }
+    found && expected.next().is_none()
+}
+
+fn zero_id_offset(canonical: &str) -> Result<usize, String> {
     let Some((before, after)) = canonical.split_once(ZERO_ID_DIRECTIVE) else {
         return Err("canonical plan id directive is missing".into());
     };
     if after.contains(ZERO_ID_DIRECTIVE) {
         return Err("measured plan has multiple id directives".into());
     }
-    Ok(format!("{before}id {id}{after}"))
+    Ok(before.len() + "id ".len())
 }
+
+pub(crate) fn text_with_id(canonical: &str, id: &str) -> Result<String, String> {
+    if !valid_plan_id(id) {
+        return Err("catalog plan id is invalid".into());
+    }
+    let offset = zero_id_offset(canonical)?;
+    Ok(format!(
+        "{}{id}{}",
+        &canonical[..offset],
+        &canonical[offset + id.len()..]
+    ))
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// C `plan_ident` (`core/sched.c:3598-3605`): `plan-%08x` от младших 32 бит
-/// FNV-1a текста плана; на провод уходят ASCII-байты строки, добитые нулями
-/// до 16. Текст хешируется в каноническом виде (id из нулей).
+/// FNV-1a текста плана; на провод уходят ASCII-байты строки, добитые нулями до 16.
 pub fn plan_ident(text: &str) -> Result<(String, [u8; 16]), String> {
     let canonical = canonical_plan_text(text)?;
-    Ok(canonical_plan_ident(&canonical))
+    let wire = canonical_plan_ident(&canonical);
+    let name = std::str::from_utf8(&wire[..13])
+        .expect("ASCII plan identifier")
+        .to_owned();
+    Ok((name, wire))
 }
 
-fn canonical_plan_ident(canonical: &str) -> (String, [u8; 16]) {
+fn canonical_plan_ident(canonical: &str) -> [u8; 16] {
     let mut hash = 1_469_598_103_934_665_603_u64;
     for byte in canonical.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
     }
-    let name = format!("plan-{:08x}", (hash & 0xffff_ffff) as u32);
-    let mut wire = [0_u8; 16];
-    let bytes = name.as_bytes();
-    let length = bytes.len().min(wire.len());
-    wire[..length].copy_from_slice(&bytes[..length]);
-    (name, wire)
+    let mut wire = *b"plan-00000000\0\0\0";
+    for (digit, shift) in wire[5..13].iter_mut().zip((0..32).step_by(4).rev()) {
+        *digit = HEX_DIGITS[((hash >> shift) & 0xf) as usize];
+    }
+    wire
 }
 
 /// Prepare the existing trial text and wire identifier from one canonical program.
 pub fn identified_trial_plan(text: &str) -> Result<(String, [u8; 16]), String> {
     let canonical = canonical_plan_text(text)?;
-    let (_, ident) = canonical_plan_ident(&canonical);
-    Ok((canonical_text_for_trial(&canonical, ident)?, ident))
+    let ident = canonical_plan_ident(&canonical);
+    Ok((canonical_text_for_trial(canonical, ident)?, ident))
 }
 
 /// Подставить отдельный идентификатор для временной проверки измеренного плана.
 pub fn plan_text_for_trial(text: &str, id: [u8; 16]) -> Result<String, String> {
-    let canonical = canonical_plan_text(text)?;
-    canonical_text_for_trial(&canonical, id)
+    canonical_text_for_trial(canonical_plan_text(text)?, id)
 }
 
-fn canonical_text_for_trial(canonical: &str, id: [u8; 16]) -> Result<String, String> {
-    use std::fmt::Write as _;
-    let mut encoded = String::with_capacity(32);
-    for byte in id {
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+fn canonical_text_for_trial(mut canonical: String, id: [u8; 16]) -> Result<String, String> {
+    let mut encoded = [0_u8; 32];
+    for (pair, byte) in encoded.chunks_exact_mut(2).zip(id) {
+        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
+        pair[1] = HEX_DIGITS[usize::from(byte & 0xf)];
     }
-    text_with_id(canonical, &encoded)
+    let offset = zero_id_offset(&canonical)?;
+    let id = std::str::from_utf8(&encoded).expect("ASCII plan identifier");
+    canonical.replace_range(offset..offset + id.len(), id);
+    Ok(canonical)
 }
 
 /// Стабильный id, который получит план после сохранения. Нужен бинарнику,
@@ -4897,6 +4934,32 @@ mod tests {
             "C обновляет только packets RX-объёма"
         );
         assert_eq!(catalog.boxes[2].fingerprint.signals[0].seen, 3);
+    }
+
+    #[test]
+    fn canonical_plan_comparison_matches_the_saved_form() {
+        let common = "d2k-plan 1 5\nid 0123456789ABCDEF0123456789abcdef\nproto tcp tls\n";
+        let cases = [
+            common.to_string(),
+            common.replace('\n', "\r\n"),
+            common.replace('\n', "\r\r\n"),
+            common.trim_end().to_string(),
+            common.replace("id ", " id "),
+            format!("{common}id 0123456789ABCDEF0123456789abcdef\n"),
+            common.replace("0123456789ABCDEF", "Z123456789ABCDEF"),
+        ];
+        for text in &cases {
+            for other in &cases {
+                let Ok(canonical) = super::canonical_plan_text(other) else {
+                    continue;
+                };
+                assert_eq!(
+                    super::matches_canonical_plan_text(text, &canonical),
+                    super::canonical_plan_text(text).as_deref() == Ok(canonical.as_str()),
+                    "{text:?} against {other:?}"
+                );
+            }
+        }
     }
 
     #[test]

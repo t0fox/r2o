@@ -283,18 +283,24 @@ impl Plan {
     /// Тело не меняется; для legacy D2KP заменяется только magic.
     pub fn to_wire(bytes: &[u8], legacy: bool) -> Result<Vec<u8>, PlanError> {
         let plan = Self::parse_wire(bytes)?;
-        if legacy && plan.tcp_order.is_some() {
+        let magic = plan.wire_magic(legacy)?;
+        let mut converted = bytes.to_vec();
+        converted[..PLAN_MAGIC.len()].copy_from_slice(&magic);
+        Ok(converted)
+    }
+
+    /// Маркер для уже разобранного плана с учётом возможностей исполнителя.
+    pub fn wire_magic(&self, legacy: bool) -> Result<[u8; 4], PlanError> {
+        if legacy && self.tcp_order.is_some() {
             return Err(PlanError::new(
                 "перестановка TCP не поддерживается legacy-исполнителем",
             ));
         }
-        let mut converted = bytes.to_vec();
-        converted[..PLAN_MAGIC.len()].copy_from_slice(if legacy {
-            &LEGACY_PLAN_MAGIC
+        Ok(if legacy {
+            LEGACY_PLAN_MAGIC
         } else {
-            &PLAN_MAGIC
-        });
-        Ok(converted)
+            PLAN_MAGIC
+        })
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, PlanError> {

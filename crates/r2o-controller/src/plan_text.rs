@@ -1,4 +1,4 @@
-use r2k_core::plan::{PLAN_MAGIC, Plan, REC_TCP_ORDER, TcpOrder};
+use r2k_core::plan::{PLAN_MAGIC, Plan, PlanError, REC_TCP_ORDER, TcpOrder};
 
 const REC_ID: u16 = 0x0001;
 const REC_PROTO: u16 = 0x0002;
@@ -70,10 +70,45 @@ struct ParsedPlan {
     qdeny: u8,
 }
 
+/// Результат компиляции и проверки тем же парсером, который использует datapath.
+pub struct CompiledPlan {
+    records: Vec<u8>,
+    plan: Plan,
+}
+
+impl CompiledPlan {
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    pub fn records(&self) -> &[u8] {
+        &self.records
+    }
+
+    pub fn into_parts(self) -> (Vec<u8>, Plan) {
+        (self.records, self.plan)
+    }
+
+    /// Для D2KP меняется только magic уже проверенного контейнера.
+    pub fn into_wire(self, legacy: bool) -> Result<Vec<u8>, PlanError> {
+        self.into_wire_parts(legacy).map(|(records, _)| records)
+    }
+
+    pub fn into_wire_parts(mut self, legacy: bool) -> Result<(Vec<u8>, Plan), PlanError> {
+        if legacy {
+            self.records[..PLAN_MAGIC.len()].copy_from_slice(&self.plan.wire_magic(true)?);
+        }
+        Ok(self.into_parts())
+    }
+}
+
 /// Скомпилировать текст `r2o-plan` в канонический формат R2OP для передачи.
-/// Неизвестные директивы отклоняются; полученные байты повторно проверяются
-/// тем же парсером R2OP, который использует datapath.
 pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
+    compile_plan(text).map(|compiled| compiled.records)
+}
+
+/// Подготовить R2OP и вернуть уже разобранный план для preflight.
+pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
     if text.as_bytes().contains(&0) {
         return Err("plan text contains NUL".into());
     }
@@ -87,18 +122,21 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields: Vec<_> = line
-            .split([' ', '\t'])
-            .filter(|field| !field.is_empty())
-            .collect();
-        if fields.len() > MAX_DIRECTIVES {
-            return Err(format!("line {line_number}: more than 8 fields"));
+        let mut tokens = [""; MAX_DIRECTIVES];
+        let mut count = 0;
+        for field in line.split([' ', '\t']).filter(|field| !field.is_empty()) {
+            let Some(slot) = tokens.get_mut(count) else {
+                return Err(format!("line {line_number}: more than 8 fields"));
+            };
+            *slot = field;
+            count += 1;
         }
+        let fields = &tokens[..count];
         let parse_error = |message: &str| format!("line {line_number}: {message}");
         match fields[0] {
             "r2o-plan" | "d2k-plan" => {
                 require_fields(
-                    &fields,
+                    fields,
                     3,
                     line_number,
                     "plan header expects schema and minexec",
@@ -112,17 +150,21 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 plan.header_seen = true;
             }
             "id" => {
-                require_fields(&fields, 2, line_number, "id expects one hex word")?;
-                let bytes =
-                    hex(fields[1]).map_err(|_| parse_error("id must be 16 bytes of hex"))?;
-                if bytes.len() != 16 {
-                    return Err(parse_error("id must be 16 bytes of hex"));
+                require_fields(fields, 2, line_number, "id expects one hex word")?;
+                let raw = fields[1].as_bytes();
+                let invalid_id = || parse_error("id must be 16 bytes of hex");
+                if raw.len() != 2 * plan.id.len() {
+                    return Err(invalid_id());
                 }
-                plan.id.copy_from_slice(&bytes);
+                for (byte, pair) in plan.id.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    let high = hex_nibble(pair[0]).ok_or_else(invalid_id)?;
+                    let low = hex_nibble(pair[1]).ok_or_else(invalid_id)?;
+                    *byte = (high << 4) | low;
+                }
             }
             "proto" => {
                 require_fields(
-                    &fields,
+                    fields,
                     3,
                     line_number,
                     "proto expects transport and protocol",
@@ -185,7 +227,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
             }
             "payload-slice" => {
                 require_fields(
-                    &fields,
+                    fields,
                     5,
                     line_number,
                     "payload-slice expects id source offset length",
@@ -221,7 +263,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 plan.payloads.push((id, source_bytes[offset..end].to_vec()));
             }
             "wire" => {
-                require_fields(&fields, 2, line_number, "wire expects one profile")?;
+                require_fields(fields, 2, line_number, "wire expects one profile")?;
                 plan.wire_profile = match fields[1] {
                     "detect-tcp-v1" => 1,
                     "tcp-template-v1" => 2,
@@ -242,7 +284,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                     }
                 } else {
                     require_fields(
-                        &fields,
+                        fields,
                         4,
                         line_number,
                         "input expects length, SNI offset, and SNI length",
@@ -268,7 +310,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
             }
             "settle" | "segment" => {
                 require_fields(
-                    &fields,
+                    fields,
                     2,
                     line_number,
                     "settle/segment expects one positive number",
@@ -441,12 +483,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 }
             }
             "split" => {
-                require_fields(
-                    &fields,
-                    3,
-                    line_number,
-                    "split expects an anchor and offset",
-                )?;
+                require_fields(fields, 3, line_number, "split expects an anchor and offset")?;
                 if plan.splits.len() >= MAX_SPLITS {
                     return Err(parse_error("too many splits"));
                 }
@@ -461,12 +498,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 plan.splits.push(value);
             }
             "oob" => {
-                require_fields(
-                    &fields,
-                    3,
-                    line_number,
-                    "oob expects an anchor and one byte",
-                )?;
+                require_fields(fields, 3, line_number, "oob expects an anchor and one byte")?;
                 if plan.oob.is_some() {
                     return Err(parse_error("duplicate oob directive"));
                 }
@@ -533,7 +565,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
             }
             "seqovl" => {
                 require_fields(
-                    &fields,
+                    fields,
                     3,
                     line_number,
                     "seqovl expects payload= and poison=",
@@ -553,7 +585,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 plan.seqovls.push(value);
             }
             "order" => {
-                require_fields(&fields, 2, line_number, "order expects one value")?;
+                require_fields(fields, 2, line_number, "order expects one value")?;
                 if plan.order_seen && (plan.permutation.is_some() || fields[1].contains(',')) {
                     return Err(parse_error("duplicate TCP order"));
                 }
@@ -577,7 +609,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 };
             }
             "scope" => {
-                require_fields(&fields, 3, line_number, "scope expects endpoint and SNI")?;
+                require_fields(fields, 3, line_number, "scope expects endpoint and SNI")?;
                 let endpoint: std::net::SocketAddr = fields[1]
                     .parse()
                     .map_err(|_| parse_error("invalid TCP order endpoint"))?;
@@ -593,7 +625,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
             }
             "pace" | "delay" => {
                 require_fields(
-                    &fields,
+                    fields,
                     2,
                     line_number,
                     "pace/delay expects one positive number",
@@ -611,12 +643,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 }
             }
             "ipfrag" | "quicsplit" | "quicdeny" => {
-                require_fields(
-                    &fields,
-                    2,
-                    line_number,
-                    "directive expects one numeric form",
-                )?;
+                require_fields(fields, 2, line_number, "directive expects one numeric form")?;
                 match fields[0] {
                     "ipfrag" => {
                         let value = number(fields[1], 4)
@@ -642,12 +669,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 }
             }
             "udplen" => {
-                require_fields(
-                    &fields,
-                    2,
-                    line_number,
-                    "udplen expects one positive number",
-                )?;
+                require_fields(fields, 2, line_number, "udplen expects one positive number")?;
                 let value = number(fields[1], u16::MAX as u64)
                     .map_err(|_| parse_error("udplen must be 1..65535"))?
                     as u16;
@@ -657,7 +679,7 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
                 plan.udplen = value;
             }
             "guard" => {
-                require_fields(&fields, 2, line_number, "guard expects one value")?;
+                require_fields(fields, 2, line_number, "guard expects one value")?;
                 if fields[1] != "rst_alien" {
                     return Err(parse_error("unknown guard"));
                 }
@@ -670,125 +692,126 @@ pub fn compile_text(text: &str) -> Result<Vec<u8>, String> {
     if !plan.header_seen {
         return Err("missing r2o-plan or d2k-plan header".into());
     }
-    let mut records = Vec::<(u16, Vec<u8>)>::new();
-    records.push((REC_ID, plan.id.to_vec()));
-    records.push((REC_PROTO, vec![plan.transport, plan.proto]));
-    records.extend(plan.payloads.into_iter().map(|(id, bytes)| {
-        let mut value = Vec::with_capacity(bytes.len() + 2);
-        push_u16(&mut value, id);
-        value.extend_from_slice(&bytes);
-        (REC_PAYLOAD, value)
-    }));
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend_from_slice(&PLAN_MAGIC);
+    push_u16(&mut bytes, plan.schema);
+    push_u16(&mut bytes, plan.minexec);
+    push_u16(&mut bytes, 0);
+    let count_offset = bytes.len();
+    push_u16(&mut bytes, 0);
+
+    let mut record_count = 0;
+    let mut record = |kind, parts: &[&[u8]]| -> Result<(), String> {
+        let length: usize = parts.iter().map(|part| part.len()).sum();
+        let length = u16::try_from(length).map_err(|_| "plan record exceeds 65535 bytes")?;
+        push_u16(&mut bytes, kind);
+        push_u16(&mut bytes, length);
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        record_count += 1;
+        Ok(())
+    };
+    record(REC_ID, &[&plan.id])?;
+    record(REC_PROTO, &[&[plan.transport, plan.proto]])?;
+    for (id, payload) in plan.payloads {
+        record(REC_PAYLOAD, &[&id.to_be_bytes(), &payload])?;
+    }
     let mut autottls = plan.autottls;
     let mut poison_fields = plan.poison_fields;
     let mut poison_tcp = plan.poison_tcp;
     for poison in plan.poisons {
-        let poison_id: [u8; 2] = poison
-            .get(..2)
-            .ok_or("invalid poison record")?
-            .try_into()
-            .map_err(|_| "invalid poison record")?;
-        records.push((REC_POISON, poison));
-        if let Some(index) = poison_fields
-            .iter()
-            .position(|fields| fields.get(..2) == Some(poison_id.as_slice()))
-        {
-            records.push((REC_POISON_FIELDS, poison_fields.remove(index)));
-        }
-        if let Some(index) = poison_tcp
-            .iter()
-            .position(|fields| fields.get(..2) == Some(poison_id.as_slice()))
-        {
-            records.push((REC_POISON_TCP, poison_tcp.remove(index)));
-        }
-        if let Some(index) = autottls
-            .iter()
-            .position(|autottl| autottl.get(..2) == Some(poison_id.as_slice()))
-        {
-            records.push((REC_AUTOTTL, autottls.remove(index)));
+        let poison_id = poison.get(..2).ok_or("invalid poison record")?;
+        record(REC_POISON, &[&poison])?;
+        for (kind, records) in [
+            (REC_POISON_FIELDS, &mut poison_fields),
+            (REC_POISON_TCP, &mut poison_tcp),
+            (REC_AUTOTTL, &mut autottls),
+        ] {
+            if let Some(index) = records
+                .iter()
+                .position(|value| value.get(..2) == Some(poison_id))
+            {
+                record(kind, &[&records.remove(index)])?;
+            }
         }
     }
-    records.extend(plan.splits.into_iter().map(|value| (REC_SPLIT, value)));
-    records.extend(plan.fakes.into_iter().map(|value| (REC_FAKE, value)));
-    records.extend(plan.seqovls.into_iter().map(|value| (REC_SEQOVL, value)));
-    records.push((REC_ORDER, vec![plan.order]));
+    for (kind, records) in [
+        (REC_SPLIT, plan.splits),
+        (REC_FAKE, plan.fakes),
+        (REC_SEQOVL, plan.seqovls),
+    ] {
+        for value in records {
+            record(kind, &[&value])?;
+        }
+    }
+    record(REC_ORDER, &[&[plan.order]])?;
     match (plan.permutation, plan.order_scope) {
         (Some(segments), Some((endpoint, host))) => {
-            records.push((
-                REC_TCP_ORDER,
-                TcpOrder {
-                    segments,
-                    endpoint,
-                    host,
-                }
-                .record(),
-            ));
+            let order = TcpOrder {
+                segments,
+                endpoint,
+                host,
+            };
+            record(REC_TCP_ORDER, &[&order.record()])?;
         }
         (None, None) => {}
         _ => return Err("TCP permutation and endpoint scope are required together".into()),
     }
     if plan.pace_us != 0 {
-        records.push((REC_PACE, plan.pace_us.to_be_bytes().to_vec()));
+        record(REC_PACE, &[&plan.pace_us.to_be_bytes()])?;
     }
     if let Some(input) = plan.input {
-        records.push((REC_INPUT, input));
+        record(REC_INPUT, &[&input])?;
     }
     if plan.settle_us != 0 {
-        records.push((REC_SETTLE, plan.settle_us.to_be_bytes().to_vec()));
+        record(REC_SETTLE, &[&plan.settle_us.to_be_bytes()])?;
     }
     if plan.segment_size != 0 {
-        records.push((REC_SEGMENT, plan.segment_size.to_be_bytes().to_vec()));
+        record(REC_SEGMENT, &[&plan.segment_size.to_be_bytes()])?;
     }
     if plan.input_tls {
-        records.push((REC_INPUT_TLS, Vec::new()));
+        record(REC_INPUT_TLS, &[])?;
     }
     if let Some(flags) = plan.input_tcp_flags {
-        records.push((REC_INPUT_TCP_FLAGS, flags.to_be_bytes().to_vec()));
+        record(REC_INPUT_TCP_FLAGS, &[&flags.to_be_bytes()])?;
     }
     if plan.delay_us != 0 {
-        records.push((REC_DELAY, plan.delay_us.to_be_bytes().to_vec()));
+        record(REC_DELAY, &[&plan.delay_us.to_be_bytes()])?;
     }
     if plan.wire_profile != 0 {
-        records.push((REC_WIRE, vec![plan.wire_profile]));
+        record(REC_WIRE, &[&[plan.wire_profile]])?;
     }
     if plan.ipfrag != 0 {
-        records.push((REC_IPFRAG, vec![plan.ipfrag]));
+        record(REC_IPFRAG, &[&[plan.ipfrag]])?;
     }
     if plan.udplen != 0 {
-        records.push((REC_UDPLEN, plan.udplen.to_be_bytes().to_vec()));
+        record(REC_UDPLEN, &[&plan.udplen.to_be_bytes()])?;
     }
     if plan.qsplit != 0 {
-        records.push((REC_QSPLIT, vec![plan.qsplit]));
+        record(REC_QSPLIT, &[&[plan.qsplit]])?;
     }
     if plan.qdeny != 0 {
-        records.push((REC_QDENY, vec![plan.qdeny]));
+        record(REC_QDENY, &[&[plan.qdeny]])?;
     }
     if let Some(oob) = plan.oob {
-        records.push((REC_OOB, oob));
+        record(REC_OOB, &[&oob])?;
     }
     if plan.guards != 0 {
-        records.push((REC_GUARD, vec![plan.guards]));
+        record(REC_GUARD, &[&[plan.guards]])?;
     }
 
-    let record_count = u16::try_from(records.len()).map_err(|_| "too many plan records")?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&PLAN_MAGIC);
-    push_u16(&mut bytes, plan.schema);
-    push_u16(&mut bytes, plan.minexec);
-    push_u16(&mut bytes, 0);
-    push_u16(&mut bytes, record_count);
-    for (kind, value) in records {
-        let value_len =
-            u16::try_from(value.len()).map_err(|_| "plan record exceeds 65535 bytes")?;
-        push_u16(&mut bytes, kind);
-        push_u16(&mut bytes, value_len);
-        bytes.extend_from_slice(&value);
-    }
+    let record_count = u16::try_from(record_count).map_err(|_| "too many plan records")?;
+    bytes[count_offset..count_offset + 2].copy_from_slice(&record_count.to_be_bytes());
     if bytes.len() > MAX_PLAN_BYTES {
         return Err(format!("compiled plan exceeds {MAX_PLAN_BYTES} bytes"));
     }
-    Plan::parse(&bytes).map_err(|error| format!("compiled R2OP plan rejected: {error}"))?;
-    Ok(bytes)
+    let plan =
+        Plan::parse(&bytes).map_err(|error| format!("compiled R2OP plan rejected: {error}"))?;
+    Ok(CompiledPlan {
+        records: bytes,
+        plan,
+    })
 }
 
 fn require_fields(

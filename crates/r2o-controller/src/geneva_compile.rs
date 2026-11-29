@@ -238,10 +238,9 @@ fn compile_strategy(
     plan_id: [u8; 16],
 ) -> Result<Vec<u8>, GenevaCompileError> {
     let text = compile_text(strategy, payload, flags, plan_id)?;
-    let bytes = crate::plan_text::compile_text(&text)
-        .map_err(|error| GenevaCompileError::new(format!("R2OP: {error}")))?;
-    let plan = r2k_core::plan::Plan::parse(&bytes)
-        .map_err(|error| GenevaCompileError::new(format!("R2OP: {error}")))?;
+    let (bytes, plan) = crate::plan_text::compile_plan(&text)
+        .map_err(|error| GenevaCompileError::new(format!("R2OP: {error}")))?
+        .into_parts();
     r2o_datapath::engine::validate_runtime_plan(&plan)
         .map_err(|error| GenevaCompileError::new(format!("runtime: {error}")))?;
     Ok(bytes)
