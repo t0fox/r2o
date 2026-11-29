@@ -9351,6 +9351,31 @@ fn r2o_family_recovery_failure_action(
 }
 
 #[cfg(unix)]
+fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> bool {
+    fetch.tls.is_some()
+        && fetch
+            .ech_accepted
+            .is_none_or(|accepted| accepted && fetch.peer_name_ok == Some(true))
+        && fetch.complete
+        && fetch.application_verified
+        && (fetch.status == 101 || (200..600).contains(&fetch.status))
+        && !fetch.cloudflare_challenge
+        && !matches!(
+            fetch.http_outcome,
+            r2o_controller::fetch::R2oFetchHttpOutcome::Blocked
+                | r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
+        )
+}
+
+#[cfg(unix)]
+fn r2o_named_https_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool {
+    fetch.peer_name_ok == Some(true)
+        && fetch.dns_probe.is_none()
+        && !fetch.r2o_volume_observation.local_limit
+        && r2o_verified_http_response(fetch)
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_decision(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     applied: bool,
@@ -9359,20 +9384,7 @@ fn r2o_family_recovery_decision(
         if fetch.dns_probe.is_some() {
             return fetch.verified_dns_reply();
         }
-        fetch.handshake_verified
-            || (fetch.tls.is_some()
-                && fetch
-                    .ech_accepted
-                    .is_none_or(|accepted| accepted && fetch.peer_name_ok == Some(true))
-                && fetch.complete
-                && fetch.application_verified
-                && (fetch.status == 101 || (200..600).contains(&fetch.status))
-                && !fetch.cloudflare_challenge
-                && !matches!(
-                    fetch.http_outcome,
-                    r2o_controller::fetch::R2oFetchHttpOutcome::Blocked
-                        | r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
-                ))
+        fetch.handshake_verified || r2o_verified_http_response(fetch)
     });
     if response_complete && applied {
         R2oFamilyRecoveryDecision::Verified
@@ -9569,7 +9581,7 @@ fn r2o_confirm_discovery_outcome(
         .plan_text
         .as_deref()
         .is_some_and(|text| text.lines().any(|line| line.starts_with("scope ")));
-    if scoped_order && (!applied || !r2o_tcp_order_https_verified(&result)) {
+    if scoped_order && (!applied || !result.as_ref().is_ok_and(r2o_named_https_verified)) {
         outcome.plan_text = None;
         outcome.retry_after = Some(R2O_DISCOVERY_FAILURE_RETRY);
         r2o_confirmed_proof_forget(&outcome.target);
@@ -10611,14 +10623,17 @@ fn r2o_discovery_attempt_result(
     if r2o_own_plan_failed(result, evidence) {
         return Rejected;
     }
-    if r2o_family_recovery_decision(result, applied) != R2oFamilyRecoveryDecision::Verified {
-        return Unknown;
-    }
     match result.as_ref() {
-        Ok(fetch) if fetch.dns_probe.is_none() && fetch.application_verified && fetch.complete => {
+        Ok(fetch) if evidence.transport_established && r2o_named_https_verified(fetch) => {
             Application
         }
-        Ok(fetch) if fetch.handshake_verified => Handshake,
+        Ok(fetch)
+            if fetch.handshake_verified
+                && r2o_family_recovery_decision(result, applied)
+                    == R2oFamilyRecoveryDecision::Verified =>
+        {
+            Handshake
+        }
         _ => Unknown,
     }
 }
@@ -11394,20 +11409,6 @@ fn r2o_discovery_measured_fallback_allowed(
 }
 
 #[cfg(unix)]
-fn r2o_tcp_order_https_verified(
-    result: &Result<r2o_controller::fetch::FetchResult, String>,
-) -> bool {
-    result.as_ref().is_ok_and(|fetch| {
-        fetch.tls.is_some()
-            && fetch.peer_name_ok == Some(true)
-            && fetch.complete
-            && fetch.application_verified
-            && fetch.dns_probe.is_none()
-            && !fetch.r2o_volume_observation.local_limit
-    }) && r2o_family_recovery_decision(result, true) == R2oFamilyRecoveryDecision::Verified
-}
-
-#[cfg(unix)]
 fn r2o_tcp_order_peer_failure(result: &Result<r2o_controller::fetch::FetchResult, String>) -> bool {
     match result {
         Err(error) => error.starts_with(r2o_controller::fetch::TCP_ORDER_PEER_FAILURE),
@@ -11479,7 +11480,7 @@ fn r2o_run_tcp_order_experiment(
             && dropped_events.load(Ordering::Relaxed) == before
             && !cancel.load(Ordering::Relaxed)
             && std::time::Instant::now() < deadline;
-        if correlated && r2o_tcp_order_https_verified(&result) {
+        if correlated && result.as_ref().is_ok_and(r2o_named_https_verified) {
             println!(
                 "TCP order {} {}: {name} applied and HTTPS verified",
                 target.host, destination
@@ -56582,6 +56583,58 @@ mod tests {
             budget_note: None,
             r2o_resources: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_https_outcome_requires_matching_peer_and_applied_connection() {
+        use super::discovery_outcomes::ResultKind::*;
+
+        let connected = super::R2oCandidateTrialEvidence {
+            transport_established: true,
+            ..Default::default()
+        };
+        for (name, applied, established, expected) in [
+            (Some(true), true, true, Application),
+            (Some(false), true, true, Unknown),
+            (None, true, true, Unknown),
+            (Some(true), false, true, Unknown),
+            (Some(true), true, false, Unknown),
+        ] {
+            let mut fetch = r2o_test_fetch_result();
+            fetch.peer_name_ok = name;
+            let evidence = super::R2oCandidateTrialEvidence {
+                transport_established: established,
+                ..connected
+            };
+            assert_eq!(
+                super::r2o_discovery_attempt_result(&Ok(fetch), applied, evidence, true),
+                expected,
+            );
+        }
+
+        let mut fetch = r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.handshake_verified = true;
+        fetch.cloudflare_challenge = true;
+        assert!(!super::r2o_named_https_verified(&fetch));
+        let result = Ok(fetch);
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&result, true, connected, true),
+            Handshake
+        );
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&result, true, connected, false),
+            Cancelled
+        );
+        let dropped = super::R2oCandidateTrialEvidence {
+            dropped_after: 1,
+            ..connected
+        };
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&result, true, dropped, true),
+            LocalError
+        );
     }
 
     #[cfg(unix)]

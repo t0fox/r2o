@@ -85,7 +85,10 @@ fn tcp_order_nfq_lifecycle() {
             sni.start,
             r2o_controller::fetch::R2oFetchEncoding::Identity,
         );
-        assert!(r2o_tcp_order_https_verified(&result), "{result:?}");
+        assert!(
+            result.as_ref().is_ok_and(r2o_named_https_verified),
+            "{result:?}"
+        );
         println!("TCP order: confirmed HTTPS with restored permanent plan");
         return;
     }
@@ -159,7 +162,7 @@ fn tcp_order_nfq_lifecycle() {
     handshake_only.application_verified = false;
     handshake_only.complete = false;
     handshake_only.handshake_verified = true;
-    assert!(!r2o_tcp_order_https_verified(&Ok(handshake_only)));
+    assert!(!r2o_named_https_verified(&handshake_only));
     let outcome = r2o_confirm_discovery_outcome(outcome, Ok(fetch), true);
     let mut confirmed = false;
     client
