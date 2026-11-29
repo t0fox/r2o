@@ -2464,10 +2464,10 @@
   var RECIPE_FAMILIES = {
     measured_split: "измеренный разрез",
     tcp_order: "порядок TCP",
-    fallback_pad64: "fallback pad64",
-    fallback_fake: "fallback fake",
-    fallback_seqovl: "fallback seqovl",
-    fallback_mixed: "смешанный fallback",
+    pad64: "pad64",
+    fake: "fake",
+    seqovl: "seqovl",
+    composite: "composite",
     raw: "RAW",
     quic: "QUIC",
     http: "HTTP",
@@ -2476,7 +2476,6 @@
     other: "другое",
     unknown: "не определено"
   };
-  var RECIPE_SUPPORT = { measured_split: true, tcp_order: true };
   var RECIPE_MODEL_FLAGS = [
     [1, "разрез"], [2, "pad64"], [4, "fake"], [8, "seqovl"], [16, "порядок"],
     [32, "QUIC split"], [64, "QUIC deny"], [128, "slice"], [256, "scope"],
@@ -2552,30 +2551,16 @@
   /* Сохранённые планы и привязки берутся из того же live-снимка, что и
      коробки. История и рецепты только дополняют их; отсутствие рецепта не
      скрывает конфигурацию и не расширяет область привязки. */
-  function discoveryFamilySummary(m, history, rows) {
-    var buckets = {};
+  function discoveryPlanSummary(m, history) {
     var plans = [];
     var planById = {};
-    function bucket(name) {
-      name = str(name) || "unknown";
-      if (!buckets[name]) {
-        buckets[name] = {
-          plans: 0, planIds: [], byPlan: {}, bindings: 0, echBindings: 0,
-          history: 0, orphans: 0, modeled: 0, recipes: {}, freshRecipes: {}
-        };
-      }
-      return buckets[name];
-    }
+    var bindingCount = 0;
     list(m && m.boxes).forEach(function (box) {
       var bindings = list(box && box.bindings);
       list(box && box.plans).forEach(function (plan) {
         var model = plan && plan.model;
         var name = str(model && model.family) || str(plan && plan.family) || "unknown";
-        var b = bucket(name);
         var id = str(plan && plan.id);
-        b.plans++;
-        b.planIds.push(id);
-        b.byPlan[id] = 0;
         var own = bindings.filter(function (bd) {
           return bd && bd.plan_id === id && bd.enabled !== false;
         });
@@ -2585,8 +2570,7 @@
           var confirmed = parseTime(bd.confirmed);
           if (confirmed && confirmed > lastConfirmedAt) lastConfirmedAt = confirmed;
         });
-        b.bindings += own.length;
-        b.echBindings += ech;
+        bindingCount += own.length;
         var entry = {
           box: box, plan: plan, family: name, bindings: own.length, echBindings: ech,
           lastConfirmedAt: lastConfirmedAt, history: 0, lastState: "", lastAt: 0
@@ -2596,15 +2580,7 @@
       });
     });
     history.forEach(function (row) {
-      var name = str(row && row.family) || "unknown";
-      var b = bucket(name);
-      b.history++;
-      if (str(row && row.plan_state) === "missing") b.orphans++;
-      if (num(row && row.plan_model)) b.modeled++;
-      var id = str(row && row.plan_id);
-      if (!id) return;
-      if (b.byPlan[id] !== undefined) b.byPlan[id]++;
-      var saved = planById[id];
+      var saved = planById[str(row && row.plan_id)];
       if (saved) {
         saved.history++;
         var at = num(row.confirmed_at) || 0;
@@ -2614,38 +2590,7 @@
         }
       }
     });
-    rows.forEach(function (row) {
-      var name = str(row && row.family) || str(row && row.plan_family) || "unknown";
-      var b = bucket(name);
-      var id = str(row && row.id);
-      if (id) {
-        b.recipes[id] = true;
-        if (str(row.state) === "confirmed") b.freshRecipes[id] = true;
-      }
-    });
-    var families = Object.keys(buckets).map(function (name) {
-      var b = buckets[name];
-      b.plansWithoutHistory = b.planIds.filter(function (id) { return !b.byPlan[id]; }).length;
-      return {
-        family: name,
-        plans: b.plans,
-        plansWithoutHistory: b.plansWithoutHistory,
-        bindings: b.bindings,
-        echBindings: b.echBindings,
-        history: b.history,
-        orphans: b.orphans,
-        modeled: b.modeled,
-        recipes: Object.keys(b.recipes).length,
-        freshRecipes: Object.keys(b.freshRecipes).length
-      };
-    }).sort(function (a, b) {
-      if (b.plans !== a.plans) return b.plans - a.plans;
-      if (b.history !== a.history) return b.history - a.history;
-      return a.family < b.family ? -1 : a.family > b.family ? 1 : 0;
-    });
-    var bindings = 0, echBindings = 0;
-    families.forEach(function (f) { bindings += f.bindings; echBindings += f.echBindings; });
-    return { families: families, plans: plans, bindings: bindings, echBindings: echBindings };
+    return { plans: plans, bindings: bindingCount };
   }
 
   function computedRecipeState(r) {
@@ -2654,7 +2599,7 @@
     if (!families.length) return str(r && r.recipe_state);
     var plans = 0, history = 0;
     families.forEach(function (f) {
-      if (f.family === "measured_split" || f.family === "tcp_order") {
+      if (f.recipe_supported === true) {
         plans += num(f.plans) || 0;
         history += num(f.history) || 0;
       }
@@ -2719,21 +2664,45 @@
     return el(doc, "p", "experience-usage", bits.join(" · ") + " (с начала работы контроллера).");
   }
 
-  function experienceFamiliesNode(doc, summary) {
-    var wrap = el(doc, "div", "experience-families");
-    wrap.appendChild(el(doc, "span", "experience-label", "Семейства планов"));
-    summary.families.forEach(function (f) {
-      var parts = [];
-      if (f.plans) parts.push(count(f.plans, "план", "плана", "планов"));
-      if (f.history) parts.push(count(f.history, "запись", "записи", "записей"));
-      if (!parts.length) parts.push("0");
-      var item = tag(doc, recipeFamilyLabel(f.family) + " · " + parts.join(" · "), f.family === "unknown" ? "warn" : "");
-      item.title = count(f.plans, "план", "плана", "планов") + ", " +
-        count(f.history, "запись", "записи", "записей") + ", " +
-        count(f.bindings, "привязка", "привязки", "привязок");
-      wrap.appendChild(item);
+  function experienceFamiliesNode(doc, families) {
+    var columns = ["c-family", "c-saved", "c-coverage", "c-outcomes"];
+    var table = experienceTable(doc, "experience-family-table", columns,
+      ["Семейство", "Каталог и история", "Поддержка опыта", "Текущий сеанс"]);
+    families.forEach(function (f) {
+      var saved = [count(f.plans, "план", "плана", "планов"),
+        count(f.bindings, "привязка", "привязки", "привязок"),
+        count(f.history, "запись истории", "записи истории", "записей истории")];
+      var coverage = {
+        scoped_tcp: f.history_ranking ? "История TCP влияет на порядок проб" : "История TCP с точной областью",
+        runtime_only: "Исходы текущего сеанса",
+        separate_protocol: "Отдельный учёт протокола"
+      }[f.history_source] || "Семейство не определено";
+      var observed = f.outcomes;
+      var result = [f.history_source === "separate_protocol" ? "См. учёт протокола" : "Проб пока нет"];
+      if (observed) {
+        result = [count(observed.events, "исход", "исхода", "исходов") + " · " +
+          count(observed.probes, "проба", "пробы", "проб")];
+        var raw = f.family === "raw";
+        var labels = { applied: "применение", transport_established: raw ? "TCP ACK" : "транспорт",
+          protocol_response: f.family === "quic" ? "QUIC-ответ" : "ответ протокола",
+          application: "полный обмен", transport_rejected: "отказ транспорта", rejected: "отказ",
+          unknown: "неопределённо", local_error: "локальная ошибка", cancelled: "отменено" };
+        var details = Object.keys(labels).filter(function (key) { return labels[key] && observed[key]; })
+          .map(function (key) { return labels[key] + " " + observed[key]; });
+        if (details.length) result.push(details.join(" · "));
+      }
+      var row = el(doc, "tr");
+      var cells = [[recipeFamilyLabel(f.family)], [saved.join(" · "),
+        count(f.recipe_rows, "строка рецепта", "строки рецептов", "строк рецептов")],
+        [coverage, f.recipe_supported === true ? "Рецепт возможен для совместимого плана" : "Рецепты не строятся"], result];
+      cells.forEach(function (parts, index) {
+        var cell = el(doc, "td", columns[index], parts[0]);
+        if (parts[1]) cell.appendChild(el(doc, "small", "", parts[1]));
+        row.appendChild(cell);
+      });
+      table.append(row);
     });
-    return wrap;
+    return table.wrap;
   }
 
   function experienceReasonNode(doc, text) {
@@ -3704,11 +3673,12 @@
     var rows = list(r && r.rows);
     var history = list(r && r.history);
     var declared = str(r && r.state);
-    var summaryData = discoveryFamilySummary(m, history, rows);
+    var families = list(r && r.families);
+    var summaryData = discoveryPlanSummary(m, history);
     var state;
     if (!m || !m.linked) state = "unavailable";
     else if (!r || typeof r !== "object") state = "incompatible";
-    else if (r.schema !== undefined && num(r.schema) !== 1) state = "incompatible";
+    else if (num(r.schema) !== 2) state = "incompatible";
     else if (declared === "disabled" || declared === "unavailable") state = declared;
     else state = (rows.length || history.length || summaryData.plans.length) ? "ok" : "empty";
 
@@ -3758,9 +3728,9 @@
     }
     function empty(text) { return el(doc, "p", "empty", text); }
 
-    pane("plans", savedPlans, [planKey, summaryData.families], function () {
-      if (!savedPlans) return [empty("Сохранённых планов пока нет.")];
-      return [experiencePlansNode(doc, summaryData, self), experienceFamiliesNode(doc, summaryData)];
+    pane("plans", savedPlans, [planKey, families], function () {
+      var plans = savedPlans ? experiencePlansNode(doc, summaryData, self) : empty("Сохранённых планов пока нет.");
+      return [plans, experienceFamiliesNode(doc, families)];
     });
     pane("history", historyTotal, [history, historyTotal, rows, planKey,
       d.ranked_searches, d.changed_first, d.recipe_lookups, d.recipe_selected, minute], function () {

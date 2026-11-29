@@ -9,14 +9,32 @@ fn tcp_order_nfq_lifecycle() {
     let dir = PathBuf::from(std::env::var_os("R2O_ORDER_TEST_DIR").unwrap());
     let socket = dir.join("dp.sock");
     let path = dir.join("catalog.json");
+    if mode == "install" {
+        apply_catalog(socket, path).unwrap();
+        return;
+    }
+    let new_target = matches!(
+        mode.as_str(),
+        "prepare-new" | "recipe" | "without-recipe" | "lan-request"
+    );
+    let (host, endpoint, hello_file, ranges_file) = if new_target {
+        (
+            "followup.example.net",
+            "198.51.100.3:18443",
+            "hello-new",
+            "ranges-new",
+        )
+    } else {
+        ("order.example.com", "198.51.100.2:18443", "hello", "ranges")
+    };
     let target = r2o_controller::discovery::DiscoveryTarget {
-        host: "order.example.com".into(),
-        endpoint: "198.51.100.2:18443".into(),
+        host: host.into(),
+        endpoint: endpoint.into(),
         family: 4,
         shape: SHAPE_MODERN,
         tcp_profile: control::TCP_PROFILE_TS,
     };
-    if mode == "prepare" {
+    if matches!(mode.as_str(), "prepare" | "prepare-new") {
         for _ in 0..16 {
             let mut tls = r2o_controller::r2o_tls::r2o_tls_client_connection(
                 &target.host,
@@ -29,9 +47,9 @@ fn tcp_order_nfq_lifecycle() {
             tls.write_tls(&mut hello).unwrap();
             let sni = r2k_core::tls::complete_sni(&hello).unwrap();
             if sni.end < hello.len() {
-                std::fs::write(dir.join("hello"), hello).unwrap();
+                std::fs::write(dir.join(hello_file), hello).unwrap();
                 std::fs::write(
-                    dir.join("ranges"),
+                    dir.join(ranges_file),
                     format!("{} {}\n", sni.start + 1, sni.end),
                 )
                 .unwrap();
@@ -40,34 +58,40 @@ fn tcp_order_nfq_lifecycle() {
         }
         panic!("fixture could not prepare a measurable ClientHello");
     }
-    let hello = std::fs::read(dir.join("hello")).unwrap();
+    let hello = std::fs::read(dir.join(hello_file)).unwrap();
     let sni = r2k_core::tls::complete_sni(&hello).unwrap();
-    if mode == "reuse" {
-        let catalog = Catalog::load(&path).unwrap();
-        let saved = catalog
-            .boxes
-            .iter()
-            .find(|record| record.bindings.iter().any(|b| b.kind == "tcpord"))
-            .unwrap();
-        assert_eq!(saved.bindings[0].port, 18443);
-        assert!(saved.plans[0].text.contains("order 1,3,2"));
-        if let Some(legacy) = std::env::var_os("R2O_ORDER_TEST_LEGACY") {
-            let output = std::process::Command::new(legacy)
-                .args(["--mark-recheck", "absent.example", "4", "1"])
-                .arg(&path)
-                .output()
+    if matches!(mode.as_str(), "reuse" | "lan-request") {
+        if mode == "reuse" {
+            let catalog = Catalog::load(&path).unwrap();
+            let saved = catalog
+                .boxes
+                .iter()
+                .find(|record| record.bindings.iter().any(|b| b.kind == "tcpord"))
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(Catalog::load(&path).unwrap(), catalog);
-            println!("TCP order: previous controller read and rewrote the catalog");
+            assert_eq!(saved.bindings[0].port, 18443);
+            assert!(saved.plans[0].text.contains("order 1,3,2"));
+            if let Some(legacy) = std::env::var_os("R2O_ORDER_TEST_LEGACY") {
+                let output = std::process::Command::new(legacy)
+                    .args(["--mark-recheck", "absent.example", "4", "1"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(Catalog::load(&path).unwrap(), catalog);
+                println!("TCP order: previous controller read and rewrote the catalog");
+            }
+            apply_catalog(socket, path).unwrap();
         }
-        apply_catalog(socket, path).unwrap();
+        let began = Instant::now();
         let destination: std::net::SocketAddr = target.endpoint.parse().unwrap();
         let stream = TcpStream::connect_timeout(&destination, Duration::from_secs(3)).unwrap();
+        if mode == "lan-request" {
+            assert_eq!(stream.local_addr().unwrap().ip().to_string(), "203.0.113.2");
+        }
         let options = r2o_controller::fetch::FetchOptions {
             name: target.host,
             ip: Some(destination.ip()),
@@ -86,10 +110,15 @@ fn tcp_order_nfq_lifecycle() {
             r2o_controller::fetch::R2oFetchEncoding::Identity,
         );
         assert!(
-            result.as_ref().is_ok_and(r2o_named_https_verified),
+            result
+                .as_ref()
+                .is_ok_and(|fetch| { r2o_named_https_verified(fetch) && fetch.body_bytes == 9 }),
             "{result:?}"
         );
-        println!("TCP order: confirmed HTTPS with restored permanent plan");
+        println!(
+            "TCP order: {mode}, complete named HTTPS in {} ms",
+            began.elapsed().as_millis()
+        );
         return;
     }
     let cut = sni.start + 1;
@@ -100,8 +129,25 @@ fn tcp_order_nfq_lifecycle() {
         r2o_controller::tcp_order::Experiment::from_measured(&target, &hello, &measured, 1500)
             .unwrap();
     let (commands, receiver) = mpsc::sync_channel(4);
+    let mark = Some(291);
+    let (mut persistence, outcomes) =
+        discovery_outcomes::Persistence::load(&path, None, Instant::now());
+    if new_target {
+        let catalog = Catalog::load(&path).unwrap();
+        assert!(
+            catalog
+                .boxes
+                .iter()
+                .all(|record| { record.bindings.iter().all(|b| b.target != target.host) })
+        );
+        assert_eq!(outcomes.diagnostics().records, 1);
+    }
     let mut probes = 0;
     let started = Instant::now();
+    let routes = R2oDiscoveryRouteChecks::default();
+    let lookup_route = || r2o_local_probe_scope(&target, mark);
+    let begin = || routes.sample(lookup_route);
+    let outcomes = std::sync::Mutex::new(outcomes);
     let (text, fetch, mut client) = std::thread::scope(|scope| {
         let catalog_path = &path;
         let service = scope.spawn(move || {
@@ -114,21 +160,109 @@ fn tcp_order_nfq_lifecycle() {
             }
             client
         });
-        let begin = || -> Option<discovery_outcomes::ProbeScope> { None };
-        let record = |_: &str,
-                      _: &Result<r2o_controller::fetch::FetchResult, String>,
-                      _: bool,
-                      _: R2oCandidateTrialEvidence,
-                      _: usize,
-                      _: Instant,
-                      _: Option<discovery_outcomes::ProbeScope>,
-                      _: Option<r2o_controller::tcp_order::Recipe>| {};
+        let record = |text: &str,
+                      fetch: &Result<r2o_controller::fetch::FetchResult, String>,
+                      applied: bool,
+                      evidence: R2oCandidateTrialEvidence,
+                      probes: usize,
+                      started: Instant,
+                      route: Option<discovery_outcomes::ProbeScope>,
+                      recipe: Option<r2o_controller::tcp_order::Recipe>| {
+            let result = r2o_discovery_attempt_result(fetch, applied, evidence, true);
+            let scope = routes.confirm(route, lookup_route);
+            let id = r2o_catalog_plan_id(text).unwrap();
+            discovery_outcomes::Completion::for_candidate(
+                discovery_outcomes::Observation {
+                    scope,
+                    plan: 0,
+                    program: 0,
+                    target: 0,
+                    result,
+                    applied,
+                    transport_established: evidence.transport_established,
+                    probes,
+                    elapsed: started.elapsed(),
+                },
+                &id,
+                text,
+                &target,
+            )
+            .with_recipe(recipe)
+            .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
+        };
+        let saved_recipe = new_target
+            .then(|| r2o_preferred_discovery_recipe(&outcomes, &target, &hello, 1500, &[], begin))
+            .flatten();
+        if mode == "recipe" {
+            let (recipe, text, route) = saved_recipe.expect("persisted compatible recipe");
+            let R2oCandidateTrial {
+                result: fetch,
+                applied,
+                probes: attempts,
+                evidence,
+            } = r2o_run_discovery_candidate_trial_with_progress(
+                &target,
+                &text,
+                "/",
+                mark,
+                mark,
+                &commands,
+                Some(&hello),
+                Some(true),
+                false,
+                None,
+                &std::sync::Mutex::new(r2o_controller::r2o_resource::R2oResourceMemory::default()),
+                2,
+                None,
+                r2o_controller::fetch::r2o_d2o_verification_encoding("/"),
+                false,
+                R2oCandidateTrialPolicy::until(
+                    &AtomicBool::new(false),
+                    started + Duration::from_secs(28),
+                )
+                .single(),
+                false,
+                None,
+                &mut |_, _, _, _| {},
+            );
+            assert_eq!(
+                r2o_discovery_attempt_result(&fetch, applied, evidence, true),
+                discovery_outcomes::ResultKind::Application,
+                "{fetch:?}"
+            );
+            probes = attempts;
+            record(
+                &text,
+                &fetch,
+                applied,
+                evidence,
+                probes,
+                started,
+                Some(route),
+                Some(recipe),
+            );
+            drop(commands);
+            return (text, fetch.unwrap(), service.join().unwrap());
+        }
+        if mode == "without-recipe" {
+            assert!(saved_recipe.is_none());
+            assert_eq!(
+                outcomes
+                    .lock()
+                    .unwrap()
+                    .diagnostics()
+                    .recipe
+                    .rejections
+                    .empty,
+                1
+            );
+        }
         let mut tried = Vec::new();
         let result = r2o_run_tcp_order_experiment(
             &target,
             &experiment,
             "/",
-            Some(291),
+            mark,
             &commands,
             true,
             &AtomicBool::new(false),
@@ -145,16 +279,32 @@ fn tcp_order_nfq_lifecycle() {
         let (text, fetch, _recipe) = result.expect("exact executed plan and full HTTPS proof");
         (text, fetch, client)
     });
+    if new_target {
+        assert_eq!(probes, if mode == "recipe" { 2 } else { 3 });
+        let diagnostics = outcomes.lock().unwrap().diagnostics();
+        let selected = u32::from(mode == "recipe");
+        assert_eq!(diagnostics.recipe.selected, selected);
+        println!(
+            "TCP order: {mode}, {probes} probes, complete named HTTPS in {} ms",
+            started.elapsed().as_millis()
+        );
+    }
     if mode == "direct" {
         assert_eq!(probes, 1);
         assert!(text.contains("order 1,2"));
         return;
     }
-    assert_eq!(probes, 3);
+    if !new_target {
+        assert_eq!(probes, 3);
+    }
     assert!(text.contains("order 1,3,2"));
-    let mut catalog = Catalog::default();
+    let mut catalog = if new_target {
+        Catalog::load(&path).unwrap()
+    } else {
+        Catalog::default()
+    };
     let outcome = DiscoveryOutcome {
-        target,
+        target: target.clone(),
         plan_text: Some(text),
         detail: String::new(),
         queue_expired: false,
@@ -177,7 +327,13 @@ fn tcp_order_nfq_lifecycle() {
     handshake_only.complete = false;
     handshake_only.handshake_verified = true;
     assert!(!r2o_named_https_verified(&handshake_only));
-    let outcome = r2o_confirm_discovery_outcome(outcome, Ok(fetch), true);
+    assert_eq!(fetch.body_bytes, 9);
+    let outcome = r2o_confirm_discovery_outcome_checked(
+        outcome,
+        Ok(fetch),
+        true,
+        &std::sync::Mutex::new(R2oDiscoverySearches::default()),
+    );
     let mut confirmed = false;
     client
         .apply_confirmed_discovery_outcome(
@@ -194,8 +350,27 @@ fn tcp_order_nfq_lifecycle() {
         .unwrap();
     assert!(confirmed);
     assert_eq!(Catalog::load(&path).unwrap(), catalog);
+    assert!(catalog.boxes.iter().any(|record| {
+        record.bindings.iter().any(|binding| {
+            binding.kind == "tcpord"
+                && binding.target == target.host
+                && binding.port == 18443
+                && binding.family == target.family
+                && binding.transport == 6
+                && binding.tcp_profile == target.tcp_profile()
+                && binding.verified_by == R2O_D2K_VERBY_PROBE
+                && record.plans.iter().any(|p| {
+                    p.id == binding.plan_id
+                        && p.text.contains(&format!("scope {endpoint} {host}\n"))
+                })
+        })
+    }));
+    assert!(outcomes.lock().unwrap().has_recipes());
+    persistence
+        .save(&outcomes, Instant::now(), r2o_outcome_wall_time(), true)
+        .unwrap();
     println!(
-        "TCP order: saved after {} ms and {probes} probes",
+        "TCP order: exact binding saved for {host} in {} ms",
         started.elapsed().as_millis()
     );
 }

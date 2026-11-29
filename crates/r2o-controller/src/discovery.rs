@@ -2618,22 +2618,25 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
 pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
     const ZERO_ID: &str = "00000000000000000000000000000000";
     let mut found = false;
-    let mut lines = Vec::new();
-    for line in text.lines() {
+    let mut canonical = String::with_capacity(text.len());
+    for (index, line) in text.lines().enumerate() {
+        if index != 0 {
+            canonical.push('\n');
+        }
         if let Some(value) = line.strip_prefix("id ") {
             if found || value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err("measured plan must have one 32-digit hex id".into());
             }
             found = true;
-            lines.push(format!("id {ZERO_ID}"));
+            canonical.push_str("id ");
+            canonical.push_str(ZERO_ID);
         } else {
-            lines.push(line.to_owned());
+            canonical.push_str(line);
         }
     }
     if !found {
         return Err("measured plan is missing its id directive".into());
     }
-    let mut canonical = lines.join("\n");
     if text.ends_with('\n') {
         canonical.push('\n');
     }
@@ -2641,18 +2644,17 @@ pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
 }
 
 pub(crate) fn text_with_id(canonical: &str, id: &str) -> Result<String, String> {
-    const ZERO_ID: &str = "00000000000000000000000000000000";
+    const ZERO_ID_DIRECTIVE: &str = "id 00000000000000000000000000000000";
     if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("catalog plan id is invalid".into());
     }
-    let replacement = format!("id {id}");
-    let Some((before, after)) = canonical.split_once(&format!("id {ZERO_ID}")) else {
+    let Some((before, after)) = canonical.split_once(ZERO_ID_DIRECTIVE) else {
         return Err("canonical plan id directive is missing".into());
     };
-    if after.contains(&format!("id {ZERO_ID}")) {
+    if after.contains(ZERO_ID_DIRECTIVE) {
         return Err("measured plan has multiple id directives".into());
     }
-    Ok(format!("{before}{replacement}{after}"))
+    Ok(format!("{before}id {id}{after}"))
 }
 
 /// C `plan_ident` (`core/sched.c:3598-3605`): `plan-%08x` от младших 32 бит
@@ -2660,6 +2662,10 @@ pub(crate) fn text_with_id(canonical: &str, id: &str) -> Result<String, String> 
 /// до 16. Текст хешируется в каноническом виде (id из нулей).
 pub fn plan_ident(text: &str) -> Result<(String, [u8; 16]), String> {
     let canonical = canonical_plan_text(text)?;
+    Ok(canonical_plan_ident(&canonical))
+}
+
+fn canonical_plan_ident(canonical: &str) -> (String, [u8; 16]) {
     let mut hash = 1_469_598_103_934_665_603_u64;
     for byte in canonical.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(1_099_511_628_211);
@@ -2669,17 +2675,29 @@ pub fn plan_ident(text: &str) -> Result<(String, [u8; 16]), String> {
     let bytes = name.as_bytes();
     let length = bytes.len().min(wire.len());
     wire[..length].copy_from_slice(&bytes[..length]);
-    Ok((name, wire))
+    (name, wire)
+}
+
+/// Prepare the existing trial text and wire identifier from one canonical program.
+pub fn identified_trial_plan(text: &str) -> Result<(String, [u8; 16]), String> {
+    let canonical = canonical_plan_text(text)?;
+    let (_, ident) = canonical_plan_ident(&canonical);
+    Ok((canonical_text_for_trial(&canonical, ident)?, ident))
 }
 
 /// Подставить отдельный идентификатор для временной проверки измеренного плана.
 pub fn plan_text_for_trial(text: &str, id: [u8; 16]) -> Result<String, String> {
     let canonical = canonical_plan_text(text)?;
-    let id = id
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    text_with_id(&canonical, &id)
+    canonical_text_for_trial(&canonical, id)
+}
+
+fn canonical_text_for_trial(canonical: &str, id: [u8; 16]) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(32);
+    for byte in id {
+        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    text_with_id(canonical, &encoded)
 }
 
 /// Стабильный id, который получит план после сохранения. Нужен бинарнику,
@@ -2695,10 +2713,9 @@ pub(crate) fn stable_plan_id(family: u8, shape: u8, text: &str) -> String {
             (value ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         })
     }
-    let mut input = vec![family, shape];
-    input.extend_from_slice(text.as_bytes());
-    let first = hash(0xcbf29ce484222325, input.iter().copied());
-    let second = hash(0x84222325cbf29ce4, input.iter().rev().copied());
+    let bytes = [family, shape].into_iter().chain(text.bytes());
+    let first = hash(0xcbf29ce484222325, bytes.clone());
+    let second = hash(0x84222325cbf29ce4, bytes.rev());
     format!("{first:016x}{second:016x}")
 }
 
@@ -4897,6 +4914,12 @@ mod tests {
         );
         let stamped = super::plan_text_for_trial(text, wire).unwrap();
         assert!(stamped.contains("id 706c616e2d3664636439643931000000"));
+        for same_program in [text.to_owned(), stamped.clone(), text.replace('\n', "\r\n")] {
+            assert_eq!(
+                super::identified_trial_plan(&same_program).unwrap(),
+                (stamped.clone(), wire)
+            );
+        }
     }
 
     #[test]

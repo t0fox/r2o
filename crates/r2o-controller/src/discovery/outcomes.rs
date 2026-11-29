@@ -11,7 +11,7 @@ pub use recipes::{RecipeDiagnostics, RecipeRejection};
 
 use crate::catalog::{CatalogError, write_atomic};
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -44,28 +44,68 @@ pub enum ResultKind {
     Cancelled,
 }
 
-/// Семейства существующих планов используют общую ограниченную историю
-/// результатов. Переносимый рецепт — лишь производная и не является условием
-/// успешного нахождения плана.
+/// Семейство описывает состав или протокол плана. Числовые значения хранятся
+/// в компактных тегах PlanModel.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum PlanFamily {
     #[default]
-    Other,
-    MeasuredSplit,
-    TcpOrder,
-    FallbackPad64,
-    FallbackFake,
-    FallbackSeqovl,
-    FallbackMixed,
-    Raw,
-    Quic,
-    Http,
-    Dns,
-    Voice,
+    Other = 1,
+    MeasuredSplit = 2,
+    TcpOrder = 3,
+    Pad64 = 4,
+    Fake = 5,
+    Seqovl = 6,
+    Composite = 7,
+    Raw = 8,
+    Quic = 9,
+    Http = 10,
+    Dns = 11,
+    Voice = 12,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FamilyHistory {
+    ScopedTcp,
+    RuntimeOnly,
+    SeparateProtocol,
 }
 
 impl PlanFamily {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::Other,
+        Self::MeasuredSplit,
+        Self::TcpOrder,
+        Self::Pad64,
+        Self::Fake,
+        Self::Seqovl,
+        Self::Composite,
+        Self::Raw,
+        Self::Quic,
+        Self::Http,
+        Self::Dns,
+        Self::Voice,
+    ];
+
+    pub(crate) fn from_code(code: u16) -> Option<Self> {
+        Self::ALL.get(usize::from(code.checked_sub(1)?)).copied()
+    }
+
+    pub(crate) fn history(self) -> FamilyHistory {
+        match self {
+            Self::Raw | Self::Quic => FamilyHistory::RuntimeOnly,
+            Self::Http | Self::Dns | Self::Voice => FamilyHistory::SeparateProtocol,
+            _ => FamilyHistory::ScopedTcp,
+        }
+    }
+
+    pub(crate) fn history_ranks_plans(self) -> bool {
+        // TCP-order uses an exact tcpord binding and its own recipe path.
+        self.history() == FamilyHistory::ScopedTcp && self != Self::TcpOrder
+    }
+
     pub fn classify(text: &str) -> Self {
         let mut proto = "";
         let mut wire = "";
@@ -116,10 +156,10 @@ impl PlanFamily {
             return Self::TcpOrder;
         }
         match (pad64, fake, seqovl) {
-            (true, true, _) | (true, _, true) | (false, true, true) => Self::FallbackMixed,
-            (true, false, false) => Self::FallbackPad64,
-            (false, true, false) => Self::FallbackFake,
-            (false, false, true) => Self::FallbackSeqovl,
+            (true, true, _) | (true, _, true) | (false, true, true) => Self::Composite,
+            (true, false, false) => Self::Pad64,
+            (false, true, false) => Self::Fake,
+            (false, false, true) => Self::Seqovl,
             (false, false, false) if split => Self::MeasuredSplit,
             _ => Self::Other,
         }
@@ -139,10 +179,10 @@ impl PlanFamily {
             Self::Other => "other",
             Self::MeasuredSplit => "measured_split",
             Self::TcpOrder => "tcp_order",
-            Self::FallbackPad64 => "fallback_pad64",
-            Self::FallbackFake => "fallback_fake",
-            Self::FallbackSeqovl => "fallback_seqovl",
-            Self::FallbackMixed => "fallback_mixed",
+            Self::Pad64 => "pad64",
+            Self::Fake => "fake",
+            Self::Seqovl => "seqovl",
+            Self::Composite => "composite",
             Self::Raw => "raw",
             Self::Quic => "quic",
             Self::Http => "http",
@@ -163,38 +203,65 @@ pub enum RecipeSkip {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct PlanFamilyCounts {
-    pub other: u64,
-    pub measured_split: u64,
-    pub tcp_order: u64,
-    pub fallback_pad64: u64,
-    pub fallback_fake: u64,
-    pub fallback_seqovl: u64,
-    pub fallback_mixed: u64,
-    pub raw: u64,
-    pub quic: u64,
-    pub http: u64,
-    pub dns: u64,
-    pub voice: u64,
+pub struct FamilyOutcomes {
+    pub events: u32,
+    pub applied: u32,
+    pub transport_established: u32,
+    pub application: u32,
+    pub protocol_response: u32,
+    pub transport_rejected: u32,
+    pub rejected: u32,
+    pub unknown: u32,
+    pub local_error: u32,
+    pub cancelled: u32,
+    pub probes: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanFamilyCounts([FamilyOutcomes; PlanFamily::ALL.len()]);
+
 impl PlanFamilyCounts {
-    fn add(&mut self, family: PlanFamily) {
-        let counter = match family {
-            PlanFamily::Other => &mut self.other,
-            PlanFamily::MeasuredSplit => &mut self.measured_split,
-            PlanFamily::TcpOrder => &mut self.tcp_order,
-            PlanFamily::FallbackPad64 => &mut self.fallback_pad64,
-            PlanFamily::FallbackFake => &mut self.fallback_fake,
-            PlanFamily::FallbackSeqovl => &mut self.fallback_seqovl,
-            PlanFamily::FallbackMixed => &mut self.fallback_mixed,
-            PlanFamily::Raw => &mut self.raw,
-            PlanFamily::Quic => &mut self.quic,
-            PlanFamily::Http => &mut self.http,
-            PlanFamily::Dns => &mut self.dns,
-            PlanFamily::Voice => &mut self.voice,
+    pub(crate) fn get(&self, family: PlanFamily) -> &FamilyOutcomes {
+        &self.0[family as usize - 1]
+    }
+
+    fn record(&mut self, family: PlanFamily, observation: &Observation) {
+        let counts = &mut self.0[family as usize - 1];
+        counts.events = counts.events.saturating_add(1);
+        counts.applied = counts
+            .applied
+            .saturating_add(u32::from(observation.applied));
+        counts.transport_established = counts
+            .transport_established
+            .saturating_add(u32::from(observation.transport_established));
+        counts.probes = counts
+            .probes
+            .saturating_add(observation.probes.min(u32::MAX as usize) as u32);
+        let counter = match observation.result {
+            ResultKind::Application => &mut counts.application,
+            // RAW reports a TCP ACK through the common transport flag.
+            ResultKind::Handshake if family == PlanFamily::Raw => return,
+            ResultKind::Handshake => &mut counts.protocol_response,
+            ResultKind::TransportRejected => &mut counts.transport_rejected,
+            ResultKind::Rejected => &mut counts.rejected,
+            ResultKind::Unknown => &mut counts.unknown,
+            ResultKind::LocalError => &mut counts.local_error,
+            ResultKind::Cancelled => &mut counts.cancelled,
         };
         *counter = counter.saturating_add(1);
+    }
+}
+
+impl Serialize for PlanFamilyCounts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for family in PlanFamily::ALL {
+            let counts = self.get(family);
+            if counts.events != 0 {
+                map.serialize_entry(family.name(), counts)?;
+            }
+        }
+        map.end()
     }
 }
 
@@ -343,60 +410,109 @@ pub struct Observation {
     pub elapsed: Duration,
 }
 
+impl Observation {
+    fn history_scope(&self) -> Option<ProbeScope> {
+        self.scope.filter(|_| {
+            self.applied
+                && self.probes != 0
+                && matches!(self.result, ResultKind::Application | ResultKind::Rejected)
+        })
+    }
+}
+
 /// A candidate (including its internal retries) has one terminal result.
 /// The worker hands it off once. IPC events never write directly into history.
 #[derive(Default)]
-pub struct Completion(
-    Option<Observation>,
-    Option<Recipe>,
-    PlanFamily,
-    Option<RecipeSkip>,
-    Option<u64>,
-    u16,
-);
+pub struct Completion {
+    observation: Option<Observation>,
+    recipe: Option<Recipe>,
+    family: PlanFamily,
+    recipe_skip: Option<RecipeSkip>,
+    legacy_program: Option<u64>,
+    plan_model: u16,
+}
 
 impl Completion {
     pub fn new(observation: Observation) -> Self {
-        Self(Some(observation), None, PlanFamily::Other, None, None, 0)
+        Self {
+            observation: Some(observation),
+            ..Self::default()
+        }
+    }
+
+    /// Use the same canonical program for attribution to the catalog and for
+    /// matching persisted history. Session-only outcomes need no history key.
+    pub fn for_candidate(
+        mut observation: Observation,
+        id: &str,
+        text: &str,
+        target: &super::DiscoveryTarget,
+    ) -> Self {
+        if observation.history_scope().is_none() {
+            return Self::new(observation).with_family(PlanFamily::classify(text));
+        }
+        let model = super::plan_model::PlanModel::compact(text);
+        let canonical = super::canonical_plan_text(text).ok();
+        observation.program = plan_key(canonical.as_deref().unwrap_or(text));
+        observation.plan = if id == "00000000000000000000000000000000" {
+            canonical.as_deref().map_or_else(
+                || plan_key(text),
+                |program| plan_key(&super::stable_plan_id(target.family, target.shape, program)),
+            )
+        } else {
+            plan_key(id)
+        };
+        observation.target = target_key(target);
+        Self {
+            observation: Some(observation),
+            family: model.family,
+            legacy_program: Some(plan_key(text)),
+            plan_model: model.tag(),
+            ..Self::default()
+        }
+    }
+
+    pub fn family(&self) -> PlanFamily {
+        self.family
     }
 
     pub fn with_recipe(mut self, recipe: Option<Recipe>) -> Self {
-        self.1 = recipe;
+        self.recipe = recipe;
         self
     }
 
     pub fn with_family(mut self, family: PlanFamily) -> Self {
-        self.2 = family;
+        self.family = family;
         self
     }
 
     pub fn with_recipe_skip(mut self, reason: Option<RecipeSkip>) -> Self {
-        self.3 = reason;
+        self.recipe_skip = reason;
         self
     }
 
     /// Хеш программы до перехода на канонический текст. Позволяет найти и
     /// обновить строку, записанную прежней версией, без второй истории.
     pub fn with_program_legacy(mut self, program: Option<u64>) -> Self {
-        self.4 = program;
+        self.legacy_program = program;
         self
     }
 
     /// Компактный versioned-тег семейства и состава плана для истории.
     pub fn with_plan_model(mut self, model: u16) -> Self {
-        self.5 = model;
+        self.plan_model = model;
         self
     }
 
     pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
-        if let Some(observation) = self.0.take() {
+        if let Some(observation) = self.observation.take() {
             outcomes.record(
                 observation,
-                self.1.take(),
-                self.2,
-                self.3.take(),
-                self.4.take(),
-                self.5,
+                self.recipe.take(),
+                self.family,
+                self.recipe_skip.take(),
+                self.legacy_program.take(),
+                self.plan_model,
                 now,
             );
         }
@@ -441,8 +557,8 @@ pub fn plan_key(id: &str) -> u64 {
 /// подставляет после подтверждения. Канонический текст с нулевым id
 /// используется и при записи, и при поиске опыта для сохранённого плана.
 pub fn program_key(text: &str) -> u64 {
-    let canonical = super::canonical_plan_text(text).unwrap_or_else(|_| text.to_owned());
-    plan_key(&canonical)
+    super::canonical_plan_text(text)
+        .map_or_else(|_| plan_key(text), |canonical| plan_key(&canonical))
 }
 
 pub fn target_key(target: &super::DiscoveryTarget) -> u64 {
@@ -484,16 +600,21 @@ impl Outcomes {
         d.unknown_path = d
             .unknown_path
             .saturating_add(u64::from(observation.scope.is_none()));
-        d.families.add(family);
+        d.families.record(family, &observation);
         d.last_family = family;
         d.last_result = Some(observation.result);
         let recipe_skip = recipe_skip.or_else(|| {
-            (observation.result == Application && recipe.is_none()).then(|| {
-                if family.supports_recipe() {
-                    RecipeSkip::InvalidDescriptor
-                } else {
-                    RecipeSkip::UnsupportedFamily
-                }
+            if observation.result != Application {
+                return None;
+            }
+            if recipe.is_some() {
+                return (!observation.scope.is_some_and(recipes::compatible))
+                    .then_some(RecipeSkip::InapplicableScope);
+            }
+            Some(if family.supports_recipe() {
+                RecipeSkip::InvalidDescriptor
+            } else {
+                RecipeSkip::UnsupportedFamily
             })
         });
         if let Some(reason) = recipe_skip {
@@ -505,12 +626,7 @@ impl Outcomes {
             d.last_found_recipe_skip = recipe_skip;
         }
 
-        let Some(scope) = observation.scope.filter(|_| {
-            observation.applied
-                && observation.probes != 0
-                && now != 0
-                && matches!(observation.result, Application | Rejected)
-        }) else {
+        let Some(scope) = observation.history_scope().filter(|_| now != 0) else {
             return;
         };
         let mut eviction = (0, (true, u64::MAX));
@@ -997,23 +1113,23 @@ mod tests {
             PlanFamily::classify(
                 "r2o-plan 1 5\nproto tcp tls\npayload-pad64 2 172 15\nseqovl payload=2 poison=0\norder forward\n"
             ),
-            PlanFamily::FallbackMixed
+            PlanFamily::Composite
         );
         assert!(PlanFamily::MeasuredSplit.supports_recipe());
         assert!(PlanFamily::TcpOrder.supports_recipe());
-        assert!(!PlanFamily::FallbackMixed.supports_recipe());
+        assert!(!PlanFamily::Composite.supports_recipe());
 
         let mut outcomes = Outcomes::default();
         Completion::new(Observation {
-            plan: plan_key("fallback"),
-            program: plan_key("fallback program"),
+            plan: plan_key("pad64"),
+            program: plan_key("pad64 program"),
             ..observation(ResultKind::Application)
         })
-        .with_family(PlanFamily::FallbackPad64)
+        .with_family(PlanFamily::Pad64)
         .commit(&mut outcomes, 50);
         let d = outcomes.diagnostics();
-        assert_eq!(d.families.fallback_pad64, 1);
-        assert_eq!(d.last_family, PlanFamily::FallbackPad64);
+        assert_eq!(d.families.get(PlanFamily::Pad64).application, 1);
+        assert_eq!(d.last_family, PlanFamily::Pad64);
         assert_eq!(d.last_result, Some(ResultKind::Application));
         assert_eq!(d.last_recipe_skip, Some(RecipeSkip::UnsupportedFamily));
 
@@ -1025,8 +1141,23 @@ mod tests {
         .with_family(PlanFamily::MeasuredSplit)
         .commit(&mut outcomes, 51);
         let d = outcomes.diagnostics();
-        assert_eq!(d.families.measured_split, 1);
+        assert_eq!(d.families.get(PlanFamily::MeasuredSplit).application, 1);
         assert_eq!(d.last_recipe_skip, Some(RecipeSkip::InvalidDescriptor));
+
+        for family in [PlanFamily::Raw, PlanFamily::Quic] {
+            Completion::new(Observation {
+                applied: false,
+                ..observation(ResultKind::Handshake)
+            })
+            .with_family(family)
+            .commit(&mut outcomes, 52);
+        }
+        let d = serde_json::to_value(outcomes.diagnostics()).unwrap();
+        assert_eq!(d["families"]["raw"]["transport_established"], 1);
+        assert_eq!(d["families"]["raw"]["protocol_response"], 0);
+        assert_eq!(d["families"]["quic"]["protocol_response"], 1);
+        assert_eq!(d["families"]["quic"]["application"], 0);
+        assert!(d["families"].get("dns").is_none());
     }
 
     #[test]
@@ -1038,6 +1169,34 @@ mod tests {
             plan_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             plan_key("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
+    }
+
+    #[test]
+    fn successful_descriptor_without_compatible_scope_is_counted_as_skipped() {
+        let recipe = serde_json::from_str("\"0102010000000000\"").unwrap();
+        let mut outcomes = Outcomes::default();
+        for scope in [
+            None,
+            Some(ProbeScope {
+                profile: 0,
+                ..SCOPE
+            }),
+        ] {
+            Completion::new(Observation {
+                scope,
+                ..observation(ResultKind::Application)
+            })
+            .with_family(PlanFamily::MeasuredSplit)
+            .with_recipe(Some(recipe))
+            .commit(&mut outcomes, 50);
+        }
+        let d = outcomes.diagnostics();
+        assert_eq!(d.recipe_skipped.inapplicable_scope, 2);
+        assert_eq!(
+            d.last_found_recipe_skip,
+            Some(RecipeSkip::InapplicableScope)
+        );
+        assert!(!outcomes.has_recipes());
     }
 
     #[test]

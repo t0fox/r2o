@@ -20,6 +20,7 @@ const captureDir = process.env.R2O_CAPTURE_DIR;
 let panel;
 let chrome;
 let socket;
+let liveHeartbeat;
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -174,6 +175,14 @@ async function main() {
     catalog_at: new Date().toISOString(),
     boxes: [],
     groups: [],
+    recipes: { schema: 2, state: "empty", rows: [], history: [], families: [
+      { family: "composite", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
+        history_source: "scoped_tcp", history_ranking: true, outcomes: { events: 1, probes: 3, application: 1 } },
+      { family: "tcp_order", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: true,
+        history_source: "scoped_tcp", history_ranking: false, outcomes: null },
+      { family: "dns", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
+        history_source: "separate_protocol", outcomes: null },
+    ] },
     dns_source_status: "known",
     dns_services: [
       { protocol: "dot", host: "dns.example", port: 853, resolved_ip: "192.0.2.8", state: "direct_ok", checked_at: new Date().toISOString(), answer_rtt_ms: 17, availability: "available", usage_observed: false, dns_answer_confirmed: true, status_reason: "DoT: получен корректный DNS-ответ" },
@@ -344,6 +353,11 @@ esac
     ...updateState, checked_utc: Math.floor(Date.now() / 1000), ...state,
   }));
   writeUpdate({});
+  // Контроллер обновляет снимок, даже когда его содержимое не меняется.
+  liveHeartbeat = setInterval(() => {
+    const now = new Date();
+    fs.utimesSync(livePath, now, now);
+  }, 4000);
   panel = spawn(panelBinary, [
     "serve",
     "--listen", `localhost:${port}`,
@@ -450,6 +464,18 @@ esac
   await waitFor(() => evaluate("!!document.querySelector('#engine-state small')"), "состояние движка в верхней панели");
   await waitFor(() => evaluate("document.querySelectorAll('#status-panel .metric-card').length === 6"), "единая сводка Discovery");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`document.querySelector('a[href="#boxes"]').click()`);
+  await waitFor(() => evaluate("document.querySelectorAll('.experience-family-table tbody tr').length === 3"),
+    "панель показывает семейства даже при пустой истории");
+  const familyCells = await evaluate(`[...document.querySelectorAll('.experience-family-table tbody tr')]
+    .map(row => [...row.cells].map(cell => cell.textContent))`);
+  assert.equal(familyCells[0][0], "composite");
+  assert.match(familyCells[0][2], /История TCP влияет на порядок проб/);
+  assert.match(familyCells[0][3], /полный обмен 1/);
+  assert.match(familyCells[1][2], /Рецепт возможен/);
+  assert.match(familyCells[1][3], /Проб пока нет/);
+  assert.match(familyCells[2][2], /Отдельный учёт протокола/);
+  await evaluate(`document.querySelector('a[href="#now"]').click()`);
   assert.deepEqual(await evaluate(`(() => {
     const cards = [...document.querySelectorAll('#status-panel .metric-card')];
     return [new Set(cards.map(card => card.offsetTop)).size,
@@ -1601,6 +1627,7 @@ main()
     process.exitCode = 1;
   })
   .finally(async () => {
+    clearInterval(liveHeartbeat);
     socket?.close();
     for (const child of [chrome, panel]) {
       if (!child?.pid || child.exitCode !== null || child.signalCode !== null) continue;

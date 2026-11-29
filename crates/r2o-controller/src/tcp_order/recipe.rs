@@ -183,6 +183,15 @@ impl Recipe {
         hello: &[u8],
         send_cap: usize,
     ) -> Option<String> {
+        Self::materializer(target, hello, send_cap)?(self)
+    }
+
+    /// Reuse the current ClientHello and send cap when checking several recipes.
+    pub fn materializer<'a>(
+        target: &'a DiscoveryTarget,
+        hello: &'a [u8],
+        send_cap: usize,
+    ) -> Option<impl Fn(Self) -> Option<String> + 'a> {
         if !compatible_profile(target.shape, target.tcp_profile())
             || !matches!(target.family, 4 | 6)
         {
@@ -190,13 +199,6 @@ impl Recipe {
         }
         let (sni, endpoint) = measured_sni(target, hello)?;
         if !r2k_core::plan::TcpOrder::valid_scope(endpoint, &target.host) {
-            return None;
-        }
-        let cut = self
-            .anchor
-            .position(&sni)
-            .checked_add_signed(isize::from(self.offset))?;
-        if cut <= sni.start || cut >= sni.end {
             return None;
         }
         let segment = if send_cap == 0 {
@@ -207,20 +209,29 @@ impl Recipe {
         if !(1..=usize::from(u16::MAX)).contains(&segment) {
             return None;
         }
-        let cuts = [cut, sni.end];
-        let layout = Layout {
-            target,
-            hello,
-            sni,
-            segment,
-            pace: u32::from(self.pace),
-        };
-        match self.order {
-            Order::Forward => layout.text(&cuts[..1], &[1, 2]),
-            Order::Reverse => layout.text(&cuts[..1], &[2, 1]),
-            Order::Mixed if cuts[1] < hello.len() => layout.text(&cuts, &[1, 3, 2]),
-            Order::Mixed => None,
-        }
+        Some(move |recipe: Self| {
+            let cut = recipe
+                .anchor
+                .position(&sni)
+                .checked_add_signed(isize::from(recipe.offset))?;
+            if cut <= sni.start || cut >= sni.end {
+                return None;
+            }
+            let cuts = [cut, sni.end];
+            let layout = Layout {
+                target,
+                hello,
+                sni: sni.clone(),
+                segment,
+                pace: u32::from(recipe.pace),
+            };
+            match recipe.order {
+                Order::Forward => layout.text(&cuts[..1], &[1, 2]),
+                Order::Reverse => layout.text(&cuts[..1], &[2, 1]),
+                Order::Mixed if cuts[1] < hello.len() => layout.text(&cuts, &[1, 3, 2]),
+                Order::Mixed => None,
+            }
+        })
     }
 }
 

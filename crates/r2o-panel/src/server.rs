@@ -1550,10 +1550,29 @@ fn merge_recipe_families(
                     "history_known",
                     "history_orphan",
                     "history_modeled",
+                    "recipe_rows",
                 ] {
                     let first = existing.get(field).and_then(Value::as_u64).unwrap_or(0);
                     let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
                     existing[field] = Value::from(first.saturating_add(second));
+                }
+                if let Some(incoming) = row.get("outcomes").and_then(Value::as_object) {
+                    if let Some(current) =
+                        existing.get_mut("outcomes").and_then(Value::as_object_mut)
+                    {
+                        for (field, count) in incoming {
+                            if let Some(count) = count.as_u64() {
+                                let previous =
+                                    current.get(field).and_then(Value::as_u64).unwrap_or(0);
+                                current.insert(
+                                    field.clone(),
+                                    Value::from(previous.saturating_add(count)),
+                                );
+                            }
+                        }
+                    } else {
+                        existing["outcomes"] = Value::Object(incoming.clone());
+                    }
                 }
             } else if families.len() < 16 {
                 families.push(row.clone());
@@ -1567,7 +1586,12 @@ fn merge_recipe_families(
     });
     let represented = families
         .iter()
-        .filter(|row| row.get("family").and_then(Value::as_str) != Some("unknown"))
+        .filter(|row| {
+            row.get("family").and_then(Value::as_str) != Some("unknown")
+                && ["plans", "history", "recipe_rows"]
+                    .iter()
+                    .any(|field| row.get(field).and_then(Value::as_u64).unwrap_or(0) > 0)
+        })
         .count();
     primary.insert("families".into(), Value::Array(families));
     primary.insert("represented_families".into(), Value::from(represented));
@@ -3410,7 +3434,7 @@ mod differential_tests {
                         "plan_hash": "1111111111111111",
                         "program_hash": "2222222222222222",
                         "plan_id": "plan-1",
-                        "family": "fallback_mixed",
+                        "family": "composite",
                         "plan_model": 7,
                         "state": "confirmed",
                         "confirmed_at": 100,
@@ -3428,7 +3452,10 @@ mod differential_tests {
                     }
                 ],
                 "families": [
-                    {"family": "fallback_mixed", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0}
+                    {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
+                        "outcomes": {"events": 1, "probes": 4, "application": 1}, "recipe_supported": false},
+                    {"family": "quic", "plans": 0, "history": 0, "outcomes": null},
+                    {"family": "voice", "plans": 0, "history": 0, "outcomes": null}
                 ]
             }
         });
@@ -3450,7 +3477,7 @@ mod differential_tests {
                         "plan_hash": "1111111111111111",
                         "program_hash": "2222222222222222",
                         "plan_id": "plan-1",
-                        "family": "fallback_mixed",
+                        "family": "composite",
                         "plan_model": 7,
                         "state": "confirmed",
                         "confirmed_at": 150,
@@ -3468,8 +3495,11 @@ mod differential_tests {
                     }
                 ],
                 "families": [
-                    {"family": "fallback_mixed", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0},
-                    {"family": "quic", "plans": 0, "bindings": 0, "history": 1, "history_orphan": 1}
+                    {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
+                        "outcomes": {"events": 1, "probes": 2, "local_error": 1}, "recipe_supported": false},
+                    {"family": "quic", "plans": 0, "bindings": 0, "history": 1, "history_orphan": 1,
+                        "outcomes": {"events": 1, "protocol_response": 1}},
+                    {"family": "voice", "plans": 0, "history": 0, "outcomes": null}
                 ]
             }
         });
@@ -3487,15 +3517,20 @@ mod differential_tests {
         assert_eq!(recipes["supported_plans"], 1);
         assert_eq!(recipes["supported_history"], 3);
         assert_eq!(recipes["represented_families"], 2);
-        let mixed = recipes["families"]
+        let composite = recipes["families"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["family"] == "fallback_mixed")
+            .find(|row| row["family"] == "composite")
             .unwrap();
-        assert_eq!(mixed["plans"], 1);
-        assert_eq!(mixed["bindings"], 2);
-        assert_eq!(mixed["history"], 2);
+        assert_eq!(composite["plans"], 1);
+        assert_eq!(composite["bindings"], 2);
+        assert_eq!(composite["history"], 2);
+        assert_eq!(composite["recipe_supported"], false);
+        assert_eq!(
+            composite["outcomes"],
+            json!({"events": 2, "probes": 6, "application": 1, "local_error": 1})
+        );
         let quic = recipes["families"]
             .as_array()
             .unwrap()
@@ -3504,6 +3539,7 @@ mod differential_tests {
             .unwrap();
         assert_eq!(quic["plans"], 0);
         assert_eq!(quic["history"], 1);
+        assert_eq!(quic["outcomes"]["protocol_response"], 1);
         assert_eq!(quic["history_orphan"], 1);
 
         let mut saved_only = json!({

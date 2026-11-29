@@ -712,6 +712,12 @@ struct PanelPlan<'a> {
     family: PlanFamily,
 }
 
+impl PanelPlan<'_> {
+    fn matches_program(&self, program: u64) -> bool {
+        program_key(self.text) == program || plan_key(self.text) == program
+    }
+}
+
 #[derive(Default)]
 struct RecipeFamilyStats {
     plans: usize,
@@ -722,6 +728,7 @@ struct RecipeFamilyStats {
     history_known: usize,
     history_orphan: usize,
     history_modeled: usize,
+    recipe_rows: usize,
 }
 
 /// Компактная сводка существующих планов, семейств и ограниченной истории.
@@ -787,18 +794,18 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         .into_iter()
         .map(|snapshot| {
             let plan = plans.get(&snapshot.plan);
-            let family = plan
+            let matching_plan = plan.filter(|plan| plan.matches_program(snapshot.program));
+            let family = matching_plan
                 .map(|plan| plan.family)
                 .or_else(|| decode_tag(snapshot.plan_model).map(|model| model.family));
             let family_name = family.map(PlanFamily::name);
+            families
+                .entry(family_name.unwrap_or("unknown"))
+                .or_default()
+                .recipe_rows += 1;
             let state = match plan {
                 None => "plan_missing",
-                Some(plan)
-                    if program_key(plan.text) != snapshot.program
-                        && plan_key(plan.text) != snapshot.program =>
-                {
-                    "plan_changed"
-                }
+                Some(_) if matching_plan.is_none() => "plan_changed",
                 Some(plan) if !plan.enabled => "disabled",
                 Some(_) if snapshot.vetoed => "vetoed",
                 Some(_) if !snapshot.fresh => "stale",
@@ -818,10 +825,7 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
                 "plan_family": family,
                 "family": family_name,
                 "plan_enabled": plan.map(|plan| plan.enabled),
-                "program_match": plan.is_some_and(|plan| {
-                    program_key(plan.text) == snapshot.program
-                        || plan_key(plan.text) == snapshot.program
-                }),
+                "program_match": matching_plan.is_some(),
                 "scope": history_scope_json(&snapshot.scope),
                 "confirmed_at": (snapshot.success_at != 0).then_some(snapshot.success_at),
                 "last_reject_at": (snapshot.rejected_at != 0).then_some(snapshot.rejected_at),
@@ -846,10 +850,8 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         .map(|snapshot| {
             let plan = plans.get(&snapshot.plan);
             let known = plan.is_some();
-            let program_match = plan.is_some_and(|plan| {
-                program_key(plan.text) == snapshot.program
-                    || plan_key(plan.text) == snapshot.program
-            });
+            let matching_plan = plan.filter(|plan| plan.matches_program(snapshot.program));
+            let program_match = matching_plan.is_some();
             if known {
                 known_plan_records = known_plan_records.saturating_add(1);
             } else {
@@ -858,9 +860,11 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
             if snapshot.plan_model != 0 {
                 modeled_records = modeled_records.saturating_add(1);
             }
-            *plan_history.entry(snapshot.plan).or_insert(0_usize) += 1;
+            if program_match {
+                *plan_history.entry(snapshot.plan).or_insert(0_usize) += 1;
+            }
             let decoded = decode_tag(snapshot.plan_model);
-            let family = plan
+            let family = matching_plan
                 .map(|plan| plan.family)
                 .or_else(|| decoded.map(|model| model.family));
             let family_name = family.map(PlanFamily::name);
@@ -900,7 +904,7 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
                 "plan_proto": plan.map(|plan| plan.proto),
                 "plan_family": family,
                 "family": family_name,
-                "family_source": if known {
+                "family_source": if program_match {
                     Some("plan")
                 } else if decoded.is_some() {
                     Some("tag")
@@ -935,21 +939,31 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
 
     let saved_plans = families.values().map(|stats| stats.plans).sum::<usize>();
     let represented_families = families.keys().filter(|name| **name != "unknown").count();
-    let supported_plans = ["measured_split", "tcp_order"]
-        .iter()
-        .filter_map(|name| families.get(name))
-        .map(|stats| stats.plans)
-        .sum::<usize>();
-    let supported_history = ["measured_split", "tcp_order"]
-        .iter()
-        .filter_map(|name| families.get(name))
-        .map(|stats| stats.history)
-        .sum::<usize>();
-    let family_rows = families
-        .iter()
-        .map(|(name, stats)| {
+    let (supported_plans, supported_history) = PlanFamily::ALL
+        .into_iter()
+        .filter(|family| family.supports_recipe())
+        .filter_map(|family| families.get(family.name()))
+        .fold((0, 0), |(plans, history), stats| {
+            (plans + stats.plans, history + stats.history)
+        });
+    let diagnostics = outcomes.diagnostics();
+    let empty_family = RecipeFamilyStats::default();
+    let family_rows = PlanFamily::ALL
+        .into_iter()
+        .map(Some)
+        .chain(families.contains_key("unknown").then_some(None))
+        .map(|family| {
+            let name = family.map_or("unknown", PlanFamily::name);
+            let stats = families.get(name).unwrap_or(&empty_family);
+            let observed = family
+                .map(|family| diagnostics.families.get(family))
+                .filter(|counts| counts.events != 0);
             json!({
                 "family": name,
+                "history_source": family.map(PlanFamily::history),
+                "history_ranking": family.map(PlanFamily::history_ranks_plans),
+                "recipe_supported": family.map(PlanFamily::supports_recipe),
+                "outcomes": observed,
                 "plans": stats.plans,
                 "plans_without_history": stats.plans_without_history,
                 "bindings": stats.bindings,
@@ -958,10 +972,10 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
                 "history_known": stats.history_known,
                 "history_orphan": stats.history_orphan,
                 "history_modeled": stats.history_modeled,
+                "recipe_rows": stats.recipe_rows,
             })
         })
         .collect::<Vec<_>>();
-    let diagnostics = outcomes.diagnostics();
     let recipe_state = if !rows.is_empty() {
         "available"
     } else if supported_plans == 0 {
@@ -985,7 +999,7 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         "ok"
     };
     json!({
-        "schema": 1,
+        "schema": 2,
         "state": state,
         "history_records": diagnostics.records,
         "known_plan_records": known_plan_records,
@@ -1030,7 +1044,7 @@ pub fn recipes_disabled() -> Value {
 
 fn recipes_without_rows(state: &str) -> Value {
     json!({
-        "schema": 1,
+        "schema": 2,
         "state": state,
         "history_records": 0,
         "known_plan_records": 0,
@@ -1696,11 +1710,12 @@ mod tests {
             elapsed: Duration::from_millis(70),
         })
         .with_recipe(Some(recipe))
+        .with_family(PlanFamily::MeasuredSplit)
         .with_plan_model(PlanModel::tag_from_text(plan_text))
         .commit(&mut outcomes, now);
 
         let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
-        assert_eq!(live["schema"], 1);
+        assert_eq!(live["schema"], 2);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["history_records"], 1);
         assert_eq!(live["saved_plans"], 1);
@@ -1713,13 +1728,35 @@ mod tests {
         assert_eq!(live["recipe_state"], "available");
         assert_eq!(live["unique_recipes"], 1);
         assert_eq!(live["fresh_recipes"], 1);
-        assert_eq!(live["families"][0]["family"], "measured_split");
-        assert_eq!(live["families"][0]["plans"], 1);
-        assert_eq!(live["families"][0]["bindings"], 2);
-        assert_eq!(live["families"][0]["ech_bindings"], 1);
-        assert_eq!(live["families"][0]["history"], 1);
-        assert_eq!(live["families"][0]["history_modeled"], 1);
-        assert_eq!(live["families"][0]["plans_without_history"], 0);
+        let families = live["families"].as_array().unwrap();
+        assert_eq!(families.len(), PlanFamily::ALL.len());
+        let family = |name: &str| families.iter().find(|row| row["family"] == name).unwrap();
+        let split = family("measured_split");
+        assert_eq!(split["plans"], 1);
+        assert_eq!(split["bindings"], 2);
+        assert_eq!(split["ech_bindings"], 1);
+        assert_eq!(split["history"], 1);
+        assert_eq!(split["history_modeled"], 1);
+        assert_eq!(split["plans_without_history"], 0);
+        assert_eq!(split["history_source"], "scoped_tcp");
+        assert_eq!(split["history_ranking"], true);
+        assert_eq!(split["recipe_supported"], true);
+        assert_eq!(split["recipe_rows"], 1);
+        assert_eq!(split["outcomes"]["events"], 1);
+        assert_eq!(split["outcomes"]["applied"], 1);
+        assert_eq!(split["outcomes"]["transport_established"], 1);
+        assert_eq!(split["outcomes"]["application"], 1);
+        assert_eq!(split["outcomes"]["probes"], 2);
+        assert_eq!(family("tcp_order")["history_ranking"], false);
+        assert_eq!(family("tcp_order")["recipe_supported"], true);
+        for name in ["raw", "quic"] {
+            assert_eq!(family(name)["history_source"], "runtime_only");
+            assert_eq!(family(name)["recipe_supported"], false);
+        }
+        for name in ["http", "dns", "voice"] {
+            assert_eq!(family(name)["history_source"], "separate_protocol");
+            assert!(family(name)["outcomes"].is_null());
+        }
         assert_eq!(live["rows"][0]["plan_id"], "plan-1");
         assert_eq!(live["rows"][0]["family"], "measured_split");
         assert_eq!(live["rows"][0]["state"], "confirmed");
@@ -1739,10 +1776,15 @@ mod tests {
         assert_eq!(live["diagnostics"]["events"], 1);
 
         let mut changed = catalog.clone();
-        changed.boxes[0].plans[0].text.push_str("segment 1400\n");
+        changed.boxes[0].plans[0]
+            .text
+            .push_str("payload-pad64 2 172 15\n");
         let changed = super::recipes_snapshot(&changed, &outcomes, now + 1);
         assert_eq!(changed["rows"][0]["state"], "plan_changed");
+        assert_eq!(changed["rows"][0]["family"], "measured_split");
         assert_eq!(changed["history"][0]["state"], "plan_changed");
+        assert_eq!(changed["history"][0]["family"], "measured_split");
+        assert_eq!(changed["history"][0]["family_source"], "tag");
         assert_eq!(changed["fresh_recipes"], 0);
 
         let no_history = super::recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
@@ -1833,7 +1875,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["family"] == "fallback_mixed")
+            .find(|row| row["family"] == "composite")
             .unwrap();
         assert_eq!(saved_family["plans"], 1);
         assert_eq!(saved_family["bindings"], 1);
@@ -1844,9 +1886,16 @@ mod tests {
         assert_eq!(empty["state"], "ok");
         assert_eq!(empty["history_records"], 0);
         assert_eq!(empty["saved_plans"], 1);
-        assert_eq!(empty["families"][0]["family"], "fallback_mixed");
-        assert_eq!(empty["families"][0]["plans"], 1);
-        assert_eq!(empty["families"][0]["plans_without_history"], 1);
+        let stored = empty["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == "composite")
+            .unwrap();
+        assert_eq!(stored["plans"], 1);
+        assert_eq!(stored["plans_without_history"], 1);
+        assert_eq!(stored["recipe_supported"], false);
+        assert!(stored["outcomes"].is_null());
     }
 
     #[test]

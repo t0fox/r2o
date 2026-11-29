@@ -9,7 +9,7 @@
 use super::outcomes::PlanFamily;
 use serde::Serialize;
 
-pub const SCHEMA: u8 = 1;
+pub const SCHEMA: u8 = 2;
 const TAG_VERSION: u16 = 1;
 
 pub const FLAG_SPLIT: u16 = 1 << 0;
@@ -88,13 +88,17 @@ impl PlanModel {
     /// family and composition fields that fit the versioned history tag are
     /// collected here.
     pub fn tag_from_text(text: &str) -> u16 {
-        Self::parse(text, false).tag()
+        Self::compact(text).tag()
+    }
+
+    pub(super) fn compact(text: &str) -> Self {
+        Self::parse(text, false)
     }
 
     /// Compact history tag. The full model remains available while the plan
     /// exists; this tag keeps the family and composition after a plan is gone.
     pub fn tag(&self) -> u16 {
-        let family = family_code(self.family);
+        let family = self.family as u16;
         let flags = u16::from(self.pad64_count > 0)
             | (u16::from(self.fake_count > 0 || self.poison_count > 0) << 1)
             | (u16::from(self.seqovl_count > 0) << 2)
@@ -227,7 +231,7 @@ pub fn decode_tag(tag: u16) -> Option<DecodedModel> {
     if version != TAG_VERSION {
         return None;
     }
-    let family = family_from_code(tag & 0x0f)?;
+    let family = PlanFamily::from_code(tag & 0x0f)?;
     let encoded_flags = (tag >> 9) & 0x7f;
     let mut flags = 0;
     if encoded_flags & 1 != 0 {
@@ -294,41 +298,6 @@ fn parse_seqovl<'a>(parts: impl Iterator<Item = &'a str>) -> SeqOvlModel {
     seqovl
 }
 
-fn family_code(family: PlanFamily) -> u16 {
-    match family {
-        PlanFamily::Other => 1,
-        PlanFamily::MeasuredSplit => 2,
-        PlanFamily::TcpOrder => 3,
-        PlanFamily::FallbackPad64 => 4,
-        PlanFamily::FallbackFake => 5,
-        PlanFamily::FallbackSeqovl => 6,
-        PlanFamily::FallbackMixed => 7,
-        PlanFamily::Raw => 8,
-        PlanFamily::Quic => 9,
-        PlanFamily::Http => 10,
-        PlanFamily::Dns => 11,
-        PlanFamily::Voice => 12,
-    }
-}
-
-fn family_from_code(code: u16) -> Option<PlanFamily> {
-    Some(match code {
-        1 => PlanFamily::Other,
-        2 => PlanFamily::MeasuredSplit,
-        3 => PlanFamily::TcpOrder,
-        4 => PlanFamily::FallbackPad64,
-        5 => PlanFamily::FallbackFake,
-        6 => PlanFamily::FallbackSeqovl,
-        7 => PlanFamily::FallbackMixed,
-        8 => PlanFamily::Raw,
-        9 => PlanFamily::Quic,
-        10 => PlanFamily::Http,
-        11 => PlanFamily::Dns,
-        12 => PlanFamily::Voice,
-        _ => return None,
-    })
-}
-
 fn parse_u8(value: Option<&str>) -> u8 {
     value
         .and_then(|value| value.parse::<u8>().ok())
@@ -365,32 +334,32 @@ mod tests {
             ),
             (
                 "r2o-plan 1 5\nproto tcp tls\npayload-pad64 2 172 15\norder forward\n",
-                PlanFamily::FallbackPad64,
+                PlanFamily::Pad64,
                 6,
             ),
             (
                 "r2o-plan 1 5\nproto tcp tls\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
-                PlanFamily::FallbackFake,
+                PlanFamily::Fake,
                 6,
             ),
             (
                 "r2o-plan 1 5\nproto tcp tls\npoison 1 badsum\n",
-                PlanFamily::FallbackFake,
+                PlanFamily::Fake,
                 6,
             ),
             (
                 "r2o-plan 1 5\nproto tcp tls\nseqovl payload=1 poison=0\n",
-                PlanFamily::FallbackSeqovl,
+                PlanFamily::Seqovl,
                 6,
             ),
             (
                 "r2o-plan 1 5\nproto tcp tls\npayload-pad64 2 172 15\nseqovl payload=2 poison=0\norder forward\n",
-                PlanFamily::FallbackMixed,
+                PlanFamily::Composite,
                 6,
             ),
             (
                 "r2o-plan 1 5\nproto tcp tls\nfake payload=1 poison=1\nseqovl payload=2 poison=0\n",
-                PlanFamily::FallbackMixed,
+                PlanFamily::Composite,
                 6,
             ),
             (

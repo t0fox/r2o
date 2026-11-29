@@ -9972,10 +9972,9 @@ fn r2o_family_recovery_sibling_trial(
                 fetch.r2o_volume_observation.replay_proof = fetch.handshake_verified;
             }
         } else if let Some(client_hello) = client_hello {
-            let mut wire_target = target.clone();
-            wire_target.shape = r2o_plan_wire_shape(target.shape, has_timestamp);
             match r2o_discovery_client_shape_trial(
-                &wire_target,
+                target,
+                r2o_plan_wire_shape(target.shape, has_timestamp),
                 prepared,
                 client_hello,
                 confirm_mark,
@@ -10405,11 +10404,7 @@ fn r2o_run_discovery_candidate_trial(
     probe_budget_remaining: usize,
     packet_budget: Option<u32>,
     policy: R2oCandidateTrialPolicy<'_>,
-) -> (
-    Result<r2o_controller::fetch::FetchResult, String>,
-    bool,
-    usize,
-) {
+) -> R2oCandidateTrial {
     r2o_run_discovery_candidate_trial_with_encoding(
         target,
         source_text,
@@ -10444,12 +10439,8 @@ fn r2o_run_discovery_candidate_trial_with_encoding(
     packet_budget: Option<u32>,
     request_encoding: r2o_controller::fetch::R2oFetchEncoding,
     policy: R2oCandidateTrialPolicy<'_>,
-) -> (
-    Result<r2o_controller::fetch::FetchResult, String>,
-    bool,
-    usize,
-) {
-    let (result, applied, attempts) = r2o_run_discovery_candidate_trial_with_retries(
+) -> R2oCandidateTrial {
+    r2o_run_discovery_candidate_trial_with_retries(
         target,
         source_text,
         probe_path,
@@ -10464,8 +10455,7 @@ fn r2o_run_discovery_candidate_trial_with_encoding(
         packet_budget,
         request_encoding,
         policy.single(),
-    );
-    (result, applied, attempts)
+    )
 }
 
 #[cfg(unix)]
@@ -10484,12 +10474,8 @@ fn r2o_run_discovery_candidate_trial_with_retries(
     packet_budget: Option<u32>,
     request_encoding: r2o_controller::fetch::R2oFetchEncoding,
     policy: R2oCandidateTrialPolicy<'_>,
-) -> (
-    Result<r2o_controller::fetch::FetchResult, String>,
-    bool,
-    usize,
-) {
-    let (result, applied, attempts, _) = r2o_run_discovery_candidate_trial_with_progress(
+) -> R2oCandidateTrial {
+    r2o_run_discovery_candidate_trial_with_progress(
         target,
         source_text,
         probe_path,
@@ -10509,8 +10495,7 @@ fn r2o_run_discovery_candidate_trial_with_retries(
         true,
         None,
         &mut |_, _, _, _| {},
-    );
-    (result, applied, attempts)
+    )
 }
 
 #[cfg(unix)]
@@ -10526,6 +10511,14 @@ struct R2oCandidateTrialEvidence {
 }
 
 #[cfg(unix)]
+struct R2oCandidateTrial {
+    result: Result<r2o_controller::fetch::FetchResult, String>,
+    applied: bool,
+    probes: usize,
+    evidence: R2oCandidateTrialEvidence,
+}
+
+#[cfg(unix)]
 use r2o_controller::discovery::outcomes as discovery_outcomes;
 
 #[cfg(unix)]
@@ -10534,27 +10527,6 @@ fn r2o_outcome_wall_time() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-/// Временные планы (TCP-order, fallback, ECH-лестница, измеренный кандидат)
-/// часто используют нулевой id. Не смешиваем их в одну строку опыта: для
-/// нулевого id берём тот же стабильный id, который `stable_plan_id` запишет
-/// в каталог после подтверждения. Тогда исход связывается с конкретным
-/// сохранённым планом, а не с общей заглушкой.
-#[cfg(unix)]
-fn r2o_outcome_plan_key(
-    id: &str,
-    text: &str,
-    target: &r2o_controller::discovery::DiscoveryTarget,
-) -> u64 {
-    if id.len() == 32 && id.bytes().all(|byte| byte == b'0') {
-        let stable =
-            r2o_controller::discovery::stable_plan_id_for_text(target.family, target.shape, text)
-                .unwrap_or_else(|_| text.to_owned());
-        discovery_outcomes::plan_key(&stable)
-    } else {
-        discovery_outcomes::plan_key(id)
-    }
 }
 
 // One sample for ranking, then at most four pairs around candidate trials.
@@ -10622,43 +10594,27 @@ fn r2o_local_probe_scope(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn r2o_note_family_result(
+fn r2o_note_session_result(
     outcomes: &std::sync::Mutex<discovery_outcomes::Outcomes>,
     family: discovery_outcomes::PlanFamily,
     result: discovery_outcomes::ResultKind,
-    plan: &str,
-    target: Option<&r2o_controller::discovery::DiscoveryTarget>,
-    probes: usize,
-    elapsed: std::time::Duration,
-    applied: bool,
     transport_established: bool,
 ) {
-    // Семейства без точной TCP-области (QUIC/RAW) не создают постоянную
-    // строку истории, но их исполнение и транспортный уровень должны быть
-    // видны в общей диагностике отдельно от прикладного обмена.
-    let plan_id = r2o_catalog_plan_id(plan)
-        .filter(|id| id.bytes().any(|byte| byte != b'0'))
-        .or_else(|| {
-            let target = target?;
-            r2o_controller::discovery::stable_plan_id_for_text(target.family, target.shape, plan)
-                .ok()
-        })
-        .unwrap_or_else(|| plan.to_owned());
-    let mut completion = discovery_outcomes::Completion::new(discovery_outcomes::Observation {
+    // RAW and QUIC correlate evidence in their own workers. Their results have
+    // no TCP history scope; building a catalog key here would throw it away.
+    discovery_outcomes::Completion::new(discovery_outcomes::Observation {
         scope: None,
-        plan: discovery_outcomes::plan_key(&plan_id),
-        program: discovery_outcomes::program_key(plan),
-        target: target.map(discovery_outcomes::target_key).unwrap_or(0),
+        plan: 0,
+        program: 0,
+        target: 0,
         result,
-        applied,
+        applied: false,
         transport_established,
-        probes,
-        elapsed,
+        probes: 1,
+        elapsed: std::time::Duration::ZERO,
     })
     .with_family(family)
-    .with_program_legacy(Some(discovery_outcomes::plan_key(plan)));
-    completion.commit(
+    .commit(
         &mut outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -10964,9 +10920,7 @@ fn r2o_prepare_discovery_candidate(
 ) -> Result<PreparedCandidate, String> {
     // C `plan_ident`: id временного/каталожного кандидата — `plan-%08x` от
     // FNV-1a текста, на провод уходят ASCII-байты, добитые нулями.
-    let (_plan_name, plan_id) = r2o_controller::discovery::plan_ident(source_text)
-        .map_err(|error| format!("{R2O_PLAN_UNTRANSLATABLE}: {error}"))?;
-    let plan_text = r2o_controller::discovery::plan_text_for_trial(source_text, plan_id)
+    let (plan_text, _) = r2o_controller::discovery::identified_trial_plan(source_text)
         .map_err(|error| format!("{R2O_PLAN_UNTRANSLATABLE}: {error}"))?;
     // C `install_next`: защита добавляется только к проводной копии, каталог
     // сохраняет исходный текст и его plan_ident.
@@ -11001,34 +10955,29 @@ fn r2o_run_discovery_candidate_trial_with_progress(
     measured_arm: bool,
     dropped_events: Option<&AtomicUsize>,
     progress: &mut dyn FnMut(usize, usize, &str, &str),
-) -> (
-    Result<r2o_controller::fetch::FetchResult, String>,
-    bool,
-    usize,
-    R2oCandidateTrialEvidence,
-) {
+) -> R2oCandidateTrial {
     if !policy.active() {
-        return (
-            Err("проверка кандидата Discovery отменена или истёк срок поиска".into()),
-            false,
-            0,
-            Default::default(),
-        );
+        return R2oCandidateTrial {
+            result: Err("проверка кандидата Discovery отменена или истёк срок поиска".into()),
+            applied: false,
+            probes: 0,
+            evidence: R2oCandidateTrialEvidence::default(),
+        };
     }
     let ech_snapshot_is_trial_proof =
         r2o_is_ech_shape(target.shape) && ech_config.is_none() && client_hello.is_some();
     let proof_probe_reserve = usize::from(client_hello.is_some() && !ech_snapshot_is_trial_proof);
     let exchange_budget = probe_budget_remaining.saturating_sub(proof_probe_reserve);
     let Some(max_retries) = r2o_discovery_candidate_retry_count(exchange_budget) else {
-        return (
-            Err(
+        return R2oCandidateTrial {
+            result: Err(
                 "бюджета зондов Discovery недостаточно для проверки и подтверждения кандидата"
                     .into(),
             ),
-            false,
-            0,
-            Default::default(),
-        );
+            applied: false,
+            probes: 0,
+            evidence: R2oCandidateTrialEvidence::default(),
+        };
     };
     let arm_retry_limit = if measured_arm { max_retries } else { 0 };
     let max_retries = if policy.retries {
@@ -11042,26 +10991,26 @@ fn r2o_run_discovery_candidate_trial_with_progress(
     let candidate = match r2o_prepare_discovery_candidate(target, source_text) {
         Ok(value) => value,
         Err(error) => {
-            return (
-                Err(error),
-                false,
-                1,
-                R2oCandidateTrialEvidence {
+            return R2oCandidateTrial {
+                result: Err(error),
+                applied: false,
+                probes: 1,
+                evidence: R2oCandidateTrialEvidence {
                     preparation_error: true,
                     ..Default::default()
                 },
-            );
+            };
         }
     };
     let destination = match target.endpoint.parse::<std::net::SocketAddr>() {
         Ok(destination) => destination,
         Err(error) => {
-            return (
-                Err(format!("адрес Discovery-пробы недопустим: {error}")),
-                false,
-                0,
-                Default::default(),
-            );
+            return R2oCandidateTrial {
+                result: Err(format!("адрес Discovery-пробы недопустим: {error}")),
+                applied: false,
+                probes: 0,
+                evidence: R2oCandidateTrialEvidence::default(),
+            };
         }
     };
     println!(
@@ -11070,12 +11019,12 @@ fn r2o_run_discovery_candidate_trial_with_progress(
         candidate.preparation_elapsed.as_micros()
     );
     if r2o_is_ech_shape(target.shape) && ech_config.is_none() && client_hello.is_none() {
-        return (
-            Err("кандидат ECH нельзя подтвердить без совместимой TLS-конфигурации".into()),
-            false,
-            0,
-            Default::default(),
-        );
+        return R2oCandidateTrial {
+            result: Err("кандидат ECH нельзя подтвердить без совместимой TLS-конфигурации".into()),
+            applied: false,
+            probes: 0,
+            evidence: R2oCandidateTrialEvidence::default(),
+        };
     }
     let attempts = std::cell::Cell::new(0_usize);
     let mut bare_retries = 0;
@@ -11222,10 +11171,23 @@ fn r2o_run_discovery_candidate_trial_with_progress(
             "проверяется ClientHello из живого потока",
         );
         if !policy.active() || attempts.get() >= probe_budget_remaining {
-            return (result, false, attempts.get(), evidence);
+            return R2oCandidateTrial {
+                result,
+                applied: false,
+                probes: attempts.get(),
+                evidence,
+            };
         }
+        // Датапат принимает TCP-order только с точной формой TCP, как и
+        // при первой пробе, которая установила соединение и получила HTTPS.
+        let wire_shape = if candidate.order_input.is_some() {
+            r2o_plan_wire_shape(target.shape, has_timestamp)
+        } else {
+            target.shape
+        };
         let snapshot_applied = r2o_discovery_client_shape_trial(
             target,
+            wire_shape,
             &candidate,
             client_hello,
             confirm_mark,
@@ -11248,14 +11210,19 @@ fn r2o_run_discovery_candidate_trial_with_progress(
                 "план не прошёл проверку ClientHello из живого потока"
             },
         );
-        return (
+        return R2oCandidateTrial {
             result,
-            applied && snapshot_applied,
-            attempts.get(),
+            applied: applied && snapshot_applied,
+            probes: attempts.get(),
             evidence,
-        );
+        };
     }
-    (result, applied, attempts.get(), evidence)
+    R2oCandidateTrial {
+        result,
+        applied,
+        probes: attempts.get(),
+        evidence,
+    }
 }
 
 #[cfg(unix)]
@@ -11502,6 +11469,46 @@ fn r2o_recipe_from_measured(
     let hello = hello?;
     r2o_controller::tcp_order::Experiment::from_measured(target, hello, text, send_cap)?
         .recipe(order)
+}
+
+#[cfg(unix)]
+fn r2o_preferred_discovery_recipe(
+    outcomes: &std::sync::Mutex<discovery_outcomes::Outcomes>,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    hello: &[u8],
+    send_cap: usize,
+    tried: &[u64],
+    sample_route: impl FnOnce() -> Option<discovery_outcomes::ProbeScope>,
+) -> Option<(
+    r2o_controller::tcp_order::Recipe,
+    String,
+    discovery_outcomes::ProbeScope,
+)> {
+    let has_recipes = outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .has_recipes();
+    let scope = has_recipes.then(sample_route).flatten();
+    let materializer = std::cell::OnceCell::new();
+    let (recipe, text) = outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .preferred_recipe_with(
+            scope,
+            discovery_outcomes::target_key(target),
+            r2o_outcome_wall_time(),
+            |recipe| {
+                let materialize = materializer
+                    .get_or_init(|| {
+                        r2o_controller::tcp_order::Recipe::materializer(target, hello, send_cap)
+                    })
+                    .as_ref()?;
+                let text = materialize(recipe)?;
+                (!tried.contains(&r2o_controller::r2o_fallback::tried_key(&text))).then_some(text)
+            },
+        )
+        .ok()?;
+    Some((recipe, text, scope?))
 }
 
 #[cfg(unix)]
@@ -11772,6 +11779,7 @@ fn r2o_plan_records_for_profile(
 #[cfg(unix)]
 fn r2o_discovery_client_shape_trial(
     target: &r2o_controller::discovery::DiscoveryTarget,
+    wire_shape: u8,
     candidate: &PreparedCandidate,
     client_hello: &[u8],
     confirm_mark: Option<u32>,
@@ -11793,7 +11801,7 @@ fn r2o_discovery_client_shape_trial(
     let trial_id = random_id().map_err(|error| error.to_string())?;
     let command = encode_set_name_probe(
         &probe_key,
-        target.shape,
+        wire_shape,
         target.family,
         local_port,
         &candidate.wire_records,
@@ -11805,7 +11813,7 @@ fn r2o_discovery_client_shape_trial(
         remaining(CONTROL_ACK_TIMEOUT),
         |deadline, reply| HttpSearchCommand::InstallProbe {
             host: probe_key.clone(),
-            shape: target.shape,
+            shape: wire_shape,
             family: target.family,
             port: local_port,
             command,
@@ -11821,7 +11829,7 @@ fn r2o_discovery_client_shape_trial(
     {
         let _ = ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
             host: probe_key.clone(),
-            shape: target.shape,
+            shape: wire_shape,
             family: target.family,
             port: local_port,
             trial_id,
@@ -11834,7 +11842,7 @@ fn r2o_discovery_client_shape_trial(
     if ack.as_ref().is_some_and(|ack| !ack.ok) {
         ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
             host: probe_key.clone(),
-            shape: target.shape,
+            shape: wire_shape,
             family: target.family,
             port: local_port,
             trial_id,
@@ -11882,7 +11890,7 @@ fn r2o_discovery_client_shape_trial(
     let delete_result =
         ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
             host: probe_key.clone(),
-            shape: target.shape,
+            shape: wire_shape,
             family: target.family,
             port: local_port,
             trial_id,
@@ -18705,14 +18713,23 @@ impl DiscoveryWorker {
                 } else {
                     route_before
                 };
-                let family = discovery_outcomes::PlanFamily::classify(text);
-                let plan_model = matches!(
-                    kind,
-                    discovery_outcomes::ResultKind::Application
-                        | discovery_outcomes::ResultKind::Rejected
-                )
-                .then(|| r2o_controller::discovery::plan_model::PlanModel::tag_from_text(text))
-                .unwrap_or(0);
+                let completion = discovery_outcomes::Completion::for_candidate(
+                    discovery_outcomes::Observation {
+                        scope,
+                        plan: 0,
+                        program: 0,
+                        target: 0,
+                        result: kind,
+                        applied,
+                        transport_established: evidence.transport_established,
+                        probes,
+                        elapsed,
+                    },
+                    id,
+                    text,
+                    &target,
+                );
+                let family = completion.family();
                 let recipe = recipe.or_else(|| {
                     (kind == discovery_outcomes::ResultKind::Application
                         && learn_tls
@@ -18741,29 +18758,15 @@ impl DiscoveryWorker {
                         discovery_outcomes::RecipeSkip::InvalidDescriptor
                     }
                 });
-                let mut observation =
-                    discovery_outcomes::Completion::new(discovery_outcomes::Observation {
-                        scope,
-                        plan: r2o_outcome_plan_key(id, text, &target),
-                        program: discovery_outcomes::program_key(text),
-                        target: target_key(),
-                        result: kind,
-                        applied,
-                        transport_established: evidence.transport_established,
-                        probes,
-                        elapsed,
-                    })
+                completion
                     .with_recipe(recipe)
-                    .with_family(family)
                     .with_recipe_skip(recipe_skip)
-                    .with_plan_model(plan_model)
-                    .with_program_legacy(Some(discovery_outcomes::plan_key(text)));
-                observation.commit(
-                    &mut outcomes
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    r2o_outcome_wall_time(),
-                );
+                    .commit(
+                        &mut outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        r2o_outcome_wall_time(),
+                    );
                 scope
             };
             let persisted_ech_tried = runner_ech_rx_cursor
@@ -19019,37 +19022,38 @@ impl DiscoveryWorker {
                                 };
                             let route_before = begin_attempt();
                             let attempt_started = std::time::Instant::now();
-                            let (result, applied, attempts, candidate_evidence) =
-                                r2o_run_discovery_candidate_trial_with_progress(
+                            let R2oCandidateTrial {
+                                result,
+                                applied,
+                                probes: attempts,
+                                evidence: candidate_evidence,
+                            } = r2o_run_discovery_candidate_trial_with_progress(
+                                &target,
+                                text,
+                                &probe_path,
+                                mark,
+                                confirm_mark,
+                                &commands,
+                                client_hello.as_deref(),
+                                client_has_tcp_timestamps,
+                                r2o_discovery_client_alpn_verification_allowed(
                                     &target,
-                                    text,
-                                    &probe_path,
-                                    mark,
-                                    confirm_mark,
-                                    &commands,
                                     client_hello.as_deref(),
-                                    client_has_tcp_timestamps,
-                                    r2o_discovery_client_alpn_verification_allowed(
-                                        &target,
-                                        client_hello.as_deref(),
-                                        &probe_path,
-                                        base.blocked,
-                                        own_cached_volume_cut,
-                                    ),
-                                    ech_config.as_ref(),
-                                    &runner_resource_memory,
-                                    probe_cap
-                                        .saturating_sub(base_probes.saturating_add(own_probes)),
-                                    None,
-                                    r2o_controller::fetch::r2o_d2o_verification_encoding(
-                                        &probe_path,
-                                    ),
-                                    target.shape == SHAPE_MODERN && ech_config.is_none(),
-                                    trial_policy,
-                                    false,
-                                    Some(&dropped_events),
-                                    &mut candidate_progress,
-                                );
+                                    &probe_path,
+                                    base.blocked,
+                                    own_cached_volume_cut,
+                                ),
+                                ech_config.as_ref(),
+                                &runner_resource_memory,
+                                probe_cap.saturating_sub(base_probes.saturating_add(own_probes)),
+                                None,
+                                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                                target.shape == SHAPE_MODERN && ech_config.is_none(),
+                                trial_policy,
+                                false,
+                                Some(&dropped_events),
+                                &mut candidate_progress,
+                            );
                             own_probes = own_probes.saturating_add(attempts);
                             let result_scope = record_attempt(
                                 &candidate.plan.id,
@@ -19232,23 +19236,27 @@ group_block_proven: false,
                         );
                         let route_before = begin_attempt();
                         let attempt_started = std::time::Instant::now();
-                        let (result, applied, attempts) =
-                            r2o_run_discovery_candidate_trial_with_retries(
-                                &target,
-                                &candidate,
-                                &probe_path,
-                                mark,
-                                confirm_mark,
-                                &commands,
-                                client_hello.as_deref(),
-                                client_has_tcp_timestamps,
-                                None,
-                                &runner_resource_memory,
-                                2,
-                                None,
-                                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
-                                trial_policy,
-                            );
+                        let R2oCandidateTrial {
+                            result,
+                            applied,
+                            probes: attempts,
+                            evidence,
+                        } = r2o_run_discovery_candidate_trial_with_retries(
+                            &target,
+                            &candidate,
+                            &probe_path,
+                            mark,
+                            confirm_mark,
+                            &commands,
+                            client_hello.as_deref(),
+                            client_has_tcp_timestamps,
+                            None,
+                            &runner_resource_memory,
+                            2,
+                            None,
+                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                            trial_policy,
+                        );
                         let id = r2o_catalog_plan_id(&candidate)
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
                         record_attempt(
@@ -19256,10 +19264,7 @@ group_block_proven: false,
                             &candidate,
                             &result,
                             applied,
-                            R2oCandidateTrialEvidence {
-                                transport_established: applied,
-                                ..Default::default()
-                            },
+                            evidence,
                             attempts,
                             attempt_started,
                             route_before,
@@ -19436,38 +19441,42 @@ group_block_proven: false,
                         let mut progress = |_: usize, _: usize, _: &str, _: &str| {};
                         let route_before = begin_attempt();
                         let attempt_started = std::time::Instant::now();
-                        let (result, applied, attempts, evidence) =
-                            r2o_run_discovery_candidate_trial_with_progress(
+                        let R2oCandidateTrial {
+                            result,
+                            applied,
+                            probes: attempts,
+                            evidence,
+                        } = r2o_run_discovery_candidate_trial_with_progress(
+                            &target,
+                            plan,
+                            &probe_path,
+                            mark,
+                            confirm_mark,
+                            &commands,
+                            client_hello.as_deref(),
+                            client_has_tcp_timestamps,
+                            r2o_discovery_client_alpn_verification_allowed(
                                 &target,
-                                plan,
-                                &probe_path,
-                                mark,
-                                confirm_mark,
-                                &commands,
                                 client_hello.as_deref(),
-                                client_has_tcp_timestamps,
-                                r2o_discovery_client_alpn_verification_allowed(
-                                    &target,
-                                    client_hello.as_deref(),
-                                    &probe_path,
-                                    client_alpn_handshake_blocked,
-                                    false,
-                                ),
-                                ech_config.as_ref(),
-                                &runner_resource_memory,
-                                r2o_discovery_remaining_probes(
-                                    &full_counts,
-                                    search_probe_cap,
-                                    ordinary_tls,
-                                ),
-                                None,
-                                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                                &probe_path,
+                                client_alpn_handshake_blocked,
                                 false,
-                                trial_policy,
-                                false,
-                                Some(&dropped_events),
-                                &mut progress,
-                            );
+                            ),
+                            ech_config.as_ref(),
+                            &runner_resource_memory,
+                            r2o_discovery_remaining_probes(
+                                &full_counts,
+                                search_probe_cap,
+                                ordinary_tls,
+                            ),
+                            None,
+                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                            false,
+                            trial_policy,
+                            false,
+                            Some(&dropped_events),
+                            &mut progress,
+                        );
                         full_counts.candidates = full_counts.candidates.saturating_add(attempts);
                         if let Some(id) = r2o_catalog_plan_id(plan) {
                             record_attempt(
@@ -19596,36 +19605,40 @@ group_block_proven: false,
                         };
                     let route_before = begin_attempt();
                     let attempt_started = std::time::Instant::now();
-                    let (result, applied, attempts, candidate_evidence) =
-                        r2o_run_discovery_candidate_trial_with_progress(
+                    let R2oCandidateTrial {
+                        result,
+                        applied,
+                        probes: attempts,
+                        evidence: candidate_evidence,
+                    } = r2o_run_discovery_candidate_trial_with_progress(
+                        &target,
+                        &candidate.text,
+                        &known_probe_path,
+                        mark,
+                        confirm_mark,
+                        &commands,
+                        client_hello.as_deref(),
+                        client_has_tcp_timestamps,
+                        r2o_discovery_client_alpn_verification_allowed(
                             &target,
-                            &candidate.text,
-                            &known_probe_path,
-                            mark,
-                            confirm_mark,
-                            &commands,
                             client_hello.as_deref(),
-                            client_has_tcp_timestamps,
-                            r2o_discovery_client_alpn_verification_allowed(
-                                &target,
-                                client_hello.as_deref(),
-                                &known_probe_path,
-                                client_alpn_handshake_blocked,
-                                outcome.volume_recovery || cached_volume_cut,
-                            ),
-                            ech_config.as_ref(),
-                            &runner_resource_memory,
-                            search_probe_cap.saturating_sub(
-                                classify_probes.saturating_add(discovery_candidate_probes),
-                            ),
-                            None,
-                            r2o_controller::fetch::r2o_d2o_verification_encoding(&known_probe_path),
-                            false,
-                            trial_policy,
-                            false,
-                            Some(&dropped_events),
-                            &mut candidate_progress,
-                        );
+                            &known_probe_path,
+                            client_alpn_handshake_blocked,
+                            outcome.volume_recovery || cached_volume_cut,
+                        ),
+                        ech_config.as_ref(),
+                        &runner_resource_memory,
+                        search_probe_cap.saturating_sub(
+                            classify_probes.saturating_add(discovery_candidate_probes),
+                        ),
+                        None,
+                        r2o_controller::fetch::r2o_d2o_verification_encoding(&known_probe_path),
+                        false,
+                        trial_policy,
+                        false,
+                        Some(&dropped_events),
+                        &mut candidate_progress,
+                    );
                     discovery_candidate_probes =
                         discovery_candidate_probes.saturating_add(attempts);
                     if let Some(id) = r2o_catalog_plan_id(&candidate.text) {
@@ -19710,6 +19723,7 @@ group_block_proven: false,
                 |text: &str,
                  result: &Result<r2o_controller::fetch::FetchResult, String>,
                  applied: bool,
+                 evidence: R2oCandidateTrialEvidence,
                  probes: usize,
                  started: std::time::Instant| {
                     if probes == 0 {
@@ -19717,13 +19731,6 @@ group_block_proven: false,
                     }
                     let id = r2o_catalog_plan_id(text)
                         .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
-                    let evidence = R2oCandidateTrialEvidence {
-                        transport_established: applied || result.is_ok(),
-                        local_limit: result
-                            .as_ref()
-                            .is_ok_and(|fetch| fetch.r2o_volume_observation.local_limit),
-                        ..Default::default()
-                    };
                     record_attempt(
                         &id,
                         text,
@@ -19869,34 +19876,38 @@ group_block_proven: false,
             };
             let route_before = begin_attempt();
             let attempt_started = std::time::Instant::now();
-            let (result, applied, candidate_attempts, candidate_evidence) =
-                r2o_run_discovery_candidate_trial_with_progress(
+            let R2oCandidateTrial {
+                result,
+                applied,
+                probes: candidate_attempts,
+                evidence: candidate_evidence,
+            } = r2o_run_discovery_candidate_trial_with_progress(
+                &target,
+                plan_text,
+                &probe_path,
+                mark,
+                confirm_mark,
+                &commands,
+                client_hello.as_deref(),
+                client_has_tcp_timestamps,
+                r2o_discovery_client_alpn_verification_allowed(
                     &target,
-                    plan_text,
-                    &probe_path,
-                    mark,
-                    confirm_mark,
-                    &commands,
                     client_hello.as_deref(),
-                    client_has_tcp_timestamps,
-                    r2o_discovery_client_alpn_verification_allowed(
-                        &target,
-                        client_hello.as_deref(),
-                        &probe_path,
-                        client_alpn_handshake_blocked,
-                        outcome.volume_recovery || cached_volume_cut,
-                    ),
-                    ech_config.as_ref(),
-                    &runner_resource_memory,
-                    r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
-                    None,
-                    r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
-                    false,
-                    trial_policy,
-                    measured_arm_candidate && !primary_from_owned_fallback,
-                    Some(&dropped_events),
-                    &mut candidate_progress,
-                );
+                    &probe_path,
+                    client_alpn_handshake_blocked,
+                    outcome.volume_recovery || cached_volume_cut,
+                ),
+                ech_config.as_ref(),
+                &runner_resource_memory,
+                r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                None,
+                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                false,
+                trial_policy,
+                measured_arm_candidate && !primary_from_owned_fallback,
+                Some(&dropped_events),
+                &mut candidate_progress,
+            );
             if candidate_attempts > 0 {
                 let tried = r2o_controller::r2o_fallback::tried_key(plan_text);
                 if !discovery_tried.contains(&tried) {
@@ -19996,26 +20007,18 @@ group_block_proven: false,
                         && r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls)
                             >= 1 + usize::from(client_hello.is_some())
                     {
-                        let tried = &discovery_tried;
-                        outcomes
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .preferred_recipe_with(
-                                probe_scope,
-                                target_key(),
-                                r2o_outcome_wall_time(),
-                                |recipe| {
-                                    let text = recipe.materialize(&target, hello, send_cap)?;
-                                    (!tried
-                                        .contains(&r2o_controller::r2o_fallback::tried_key(&text)))
-                                    .then_some(text)
-                                },
-                            )
-                            .ok()
+                        r2o_preferred_discovery_recipe(
+                            &outcomes,
+                            &target,
+                            hello,
+                            send_cap,
+                            &discovery_tried,
+                            begin_attempt,
+                        )
                     } else {
                         None
                     };
-                    if let Some((recipe, recipe_text)) = preferred_recipe {
+                    if let Some((recipe, recipe_text, recipe_route)) = preferred_recipe {
                         runner_searches
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -20048,40 +20051,39 @@ group_block_proven: false,
                                         &format!("проверка рецепта {attempt}/{total}: {result}"),
                                     );
                             };
-                        let route_before = begin_attempt();
                         let attempt_started = std::time::Instant::now();
-                        let (recipe_result, recipe_applied, recipe_attempts, recipe_evidence) =
-                            r2o_run_discovery_candidate_trial_with_progress(
+                        let R2oCandidateTrial {
+                            result: recipe_result,
+                            applied: recipe_applied,
+                            probes: recipe_attempts,
+                            evidence: recipe_evidence,
+                        } = r2o_run_discovery_candidate_trial_with_progress(
+                            &target,
+                            &recipe_text,
+                            &probe_path,
+                            mark,
+                            confirm_mark,
+                            &commands,
+                            client_hello.as_deref(),
+                            client_has_tcp_timestamps,
+                            r2o_discovery_client_alpn_verification_allowed(
                                 &target,
-                                &recipe_text,
-                                &probe_path,
-                                mark,
-                                confirm_mark,
-                                &commands,
                                 client_hello.as_deref(),
-                                client_has_tcp_timestamps,
-                                r2o_discovery_client_alpn_verification_allowed(
-                                    &target,
-                                    client_hello.as_deref(),
-                                    &probe_path,
-                                    client_alpn_handshake_blocked,
-                                    outcome.volume_recovery || cached_volume_cut,
-                                ),
-                                ech_config.as_ref(),
-                                &runner_resource_memory,
-                                r2o_discovery_remaining_probes(
-                                    &probe_counts,
-                                    probe_cap,
-                                    ordinary_tls,
-                                ),
-                                None,
-                                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
-                                false,
-                                trial_policy.single(),
-                                false,
-                                Some(&dropped_events),
-                                &mut recipe_progress,
-                            );
+                                &probe_path,
+                                client_alpn_handshake_blocked,
+                                outcome.volume_recovery || cached_volume_cut,
+                            ),
+                            ech_config.as_ref(),
+                            &runner_resource_memory,
+                            r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                            None,
+                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                            false,
+                            trial_policy.single(),
+                            false,
+                            Some(&dropped_events),
+                            &mut recipe_progress,
+                        );
                         probe_counts.candidates =
                             probe_counts.candidates.saturating_add(recipe_attempts);
                         if recipe_attempts > 0 {
@@ -20097,14 +20099,17 @@ group_block_proven: false,
                                 recipe_evidence,
                                 recipe_attempts,
                                 attempt_started,
-                                route_before,
+                                Some(recipe_route),
                                 Some(recipe),
                                 true,
                             );
                         }
-                        let recipe_verified = !recipe_evidence.layered_rx_handled
-                            && r2o_family_recovery_decision(&recipe_result, recipe_applied)
-                                == R2oFamilyRecoveryDecision::Verified;
+                        let recipe_verified = r2o_discovery_attempt_result(
+                            &recipe_result,
+                            recipe_applied,
+                            recipe_evidence,
+                            trial_policy.active(),
+                        ) == discovery_outcomes::ResultKind::Application;
                         runner_searches
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -20315,44 +20320,48 @@ group_block_proven: false,
                     let progress_base = probe_counts.total();
                     let route_before = begin_attempt();
                     let attempt_started = std::time::Instant::now();
-                    let (result, applied, attempts, candidate_evidence) =
-                        r2o_run_discovery_candidate_trial_with_progress(
+                    let R2oCandidateTrial {
+                        result,
+                        applied,
+                        probes: attempts,
+                        evidence: candidate_evidence,
+                    } = r2o_run_discovery_candidate_trial_with_progress(
+                        &target,
+                        &candidate,
+                        &probe_path,
+                        mark,
+                        confirm_mark,
+                        &commands,
+                        client_hello.as_deref(),
+                        client_has_tcp_timestamps,
+                        r2o_discovery_client_alpn_verification_allowed(
                             &target,
-                            &candidate,
-                            &probe_path,
-                            mark,
-                            confirm_mark,
-                            &commands,
                             client_hello.as_deref(),
-                            client_has_tcp_timestamps,
-                            r2o_discovery_client_alpn_verification_allowed(
-                                &target,
-                                client_hello.as_deref(),
-                                &probe_path,
-                                client_alpn_handshake_blocked,
-                                outcome.volume_recovery || cached_volume_cut,
-                            ),
-                            None,
-                            &runner_resource_memory,
-                            r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
-                            None,
-                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
-                            false,
-                            trial_policy,
-                            false,
-                            Some(&dropped_events),
-                            &mut |attempt, _, application, result| {
-                                runner_searches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .update_candidate_progress(
-                                        &target,
-                                        progress_base.saturating_add(attempt),
-                                        application,
-                                        result,
-                                    );
-                            },
-                        );
+                            &probe_path,
+                            client_alpn_handshake_blocked,
+                            outcome.volume_recovery || cached_volume_cut,
+                        ),
+                        None,
+                        &runner_resource_memory,
+                        r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                        None,
+                        r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                        false,
+                        trial_policy,
+                        false,
+                        Some(&dropped_events),
+                        &mut |attempt, _, application, result| {
+                            runner_searches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .update_candidate_progress(
+                                    &target,
+                                    progress_base.saturating_add(attempt),
+                                    application,
+                                    result,
+                                );
+                        },
+                    );
                     probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
                     if let Some(id) = r2o_catalog_plan_id(&candidate) {
                         record_attempt(
@@ -20464,7 +20473,12 @@ group_block_proven: false,
                             );
                         }
                         let attempt_started = std::time::Instant::now();
-                        let (result, applied, attempts) = r2o_run_discovery_candidate_trial(
+                        let R2oCandidateTrial {
+                            result,
+                            applied,
+                            probes: attempts,
+                            evidence,
+                        } = r2o_run_discovery_candidate_trial(
                             &target,
                             retry_plan,
                             &probe_path,
@@ -20486,10 +20500,7 @@ group_block_proven: false,
                             retry_plan,
                             &result,
                             applied,
-                            R2oCandidateTrialEvidence {
-                                transport_established: applied,
-                                ..Default::default()
-                            },
+                            evidence,
                             attempts,
                             attempt_started,
                             None,
@@ -20605,21 +20616,18 @@ group_block_proven: false,
                     record_attempt(
                         &id,
                         &candidate,
-                        &trial.0,
-                        trial.1,
-                        R2oCandidateTrialEvidence {
-                            transport_established: trial.1,
-                            ..Default::default()
-                        },
-                        trial.2,
+                        &trial.result,
+                        trial.applied,
+                        trial.evidence,
+                        trial.probes,
                         attempt_started,
                         None,
                         None,
                         false,
                     );
-                    probes_used = probes_used.saturating_add(trial.2);
-                    result = trial.0;
-                    applied = trial.1;
+                    probes_used = probes_used.saturating_add(trial.probes);
+                    result = trial.result;
+                    applied = trial.applied;
                     let verified = r2o_family_recovery_decision(&result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
                     let (application, last_result) =
@@ -20754,7 +20762,15 @@ group_block_proven: false,
                         "проверяется на пробном потоке",
                         "ожидается точное подтверждение datapath",
                     );
-                    let (first_result, first_applied, attempts) = r2o_run_discovery_candidate_trial(
+                    let attempt_started = std::time::Instant::now();
+                    let candidate_id = r2o_catalog_plan_id(&candidate)
+                        .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                    let R2oCandidateTrial {
+                        result: first_result,
+                        applied: first_applied,
+                        probes: attempts,
+                        evidence,
+                    } = r2o_run_discovery_candidate_trial(
                         &target,
                         &candidate,
                         &probe_path,
@@ -20768,6 +20784,18 @@ group_block_proven: false,
                         probe_cap.saturating_sub(probes_used),
                         None,
                         trial_policy,
+                    );
+                    record_attempt(
+                        &candidate_id,
+                        &candidate,
+                        &first_result,
+                        first_applied,
+                        evidence,
+                        attempts,
+                        attempt_started,
+                        None,
+                        None,
+                        false,
                     );
                     probes_used = probes_used.saturating_add(attempts);
                     let (next_config, (candidate_result, candidate_applied), newly_rejected) =
@@ -20806,7 +20834,13 @@ group_block_proven: false,
                                         false,
                                     );
                                 }
-                                let (result, applied, attempts) = r2o_run_discovery_candidate_trial(
+                                let attempt_started = std::time::Instant::now();
+                                let R2oCandidateTrial {
+                                    result,
+                                    applied,
+                                    probes: attempts,
+                                    evidence,
+                                } = r2o_run_discovery_candidate_trial(
                                     &target,
                                     retry_plan,
                                     &probe_path,
@@ -20820,6 +20854,22 @@ group_block_proven: false,
                                     probe_cap.saturating_sub(probes_used),
                                     None,
                                     trial_policy,
+                                );
+                                let retry_id =
+                                    r2o_catalog_plan_id(retry_plan).unwrap_or_else(|| {
+                                        "00000000000000000000000000000000".to_owned()
+                                    });
+                                record_attempt(
+                                    &retry_id,
+                                    retry_plan,
+                                    &result,
+                                    applied,
+                                    evidence,
+                                    attempts,
+                                    attempt_started,
+                                    None,
+                                    None,
+                                    false,
                                 );
                                 probes_used = probes_used.saturating_add(attempts);
                                 (result, applied)
@@ -24533,6 +24583,7 @@ type R2oVolumeAttemptRecorder<'a> = dyn FnMut(
         &str,
         &Result<r2o_controller::fetch::FetchResult, String>,
         bool,
+        R2oCandidateTrialEvidence,
         usize,
         std::time::Instant,
     ) + 'a;
@@ -24715,7 +24766,12 @@ fn r2o_discovery_volume_recovery(
             "ожидается точное подтверждение datapath",
         );
         let attempt_started = std::time::Instant::now();
-        let (result, applied, attempts) = r2o_run_discovery_candidate_trial_with_encoding(
+        let R2oCandidateTrial {
+            result,
+            applied,
+            probes: attempts,
+            evidence,
+        } = r2o_run_discovery_candidate_trial_with_encoding(
             target,
             candidate,
             &candidate_probe_path,
@@ -24731,7 +24787,14 @@ fn r2o_discovery_volume_recovery(
             candidate_request_encoding,
             trial_policy,
         );
-        record_attempt(candidate, &result, applied, attempts, attempt_started);
+        record_attempt(
+            candidate,
+            &result,
+            applied,
+            evidence,
+            attempts,
+            attempt_started,
+        );
         probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
         let verified =
             r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified;
@@ -24820,7 +24883,12 @@ fn r2o_discovery_volume_recovery(
             "ожидается точное подтверждение datapath",
         );
         let attempt_started = std::time::Instant::now();
-        let (result, applied, attempts) = r2o_run_discovery_candidate_trial_with_retries(
+        let R2oCandidateTrial {
+            result,
+            applied,
+            probes: attempts,
+            evidence,
+        } = r2o_run_discovery_candidate_trial_with_retries(
             target,
             candidate,
             &candidate_probe_path,
@@ -24836,7 +24904,14 @@ fn r2o_discovery_volume_recovery(
             candidate_request_encoding,
             trial_policy,
         );
-        record_attempt(candidate, &result, applied, attempts, attempt_started);
+        record_attempt(
+            candidate,
+            &result,
+            applied,
+            evidence,
+            attempts,
+            attempt_started,
+        );
         probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
         let verified =
             r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified;
@@ -24987,7 +25062,12 @@ fn r2o_discovery_volume_recovery(
             "ожидается точное подтверждение datapath",
         );
         let attempt_started = std::time::Instant::now();
-        let (result, applied, attempts) = r2o_run_discovery_candidate_trial_with_encoding(
+        let R2oCandidateTrial {
+            result,
+            applied,
+            probes: attempts,
+            evidence,
+        } = r2o_run_discovery_candidate_trial_with_encoding(
             target,
             &candidate,
             &candidate_probe_path,
@@ -25003,7 +25083,14 @@ fn r2o_discovery_volume_recovery(
             candidate_request_encoding,
             trial_policy,
         );
-        record_attempt(&candidate, &result, applied, attempts, attempt_started);
+        record_attempt(
+            &candidate,
+            &result,
+            applied,
+            evidence,
+            attempts,
+            attempt_started,
+        );
         probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
         // C `verify_confirm` (`sched.c:9593-9605`). Гейт объёмной лестницы
         // решает судьбу кандидата ДО отчёта о входе: неизмеримый бюджет
@@ -29074,44 +29161,20 @@ impl ControlClient {
                                     )?;
                                 }
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    let target = r2o_controller::discovery::DiscoveryTarget {
-                                        host: outcome.host.clone(),
-                                        endpoint: outcome.server.to_string(),
-                                        family,
-                                        shape: SHAPE_QUIC,
-                                        tcp_profile: 0,
-                                    };
-                                    r2o_note_family_result(
+                                    r2o_note_session_result(
                                         outcomes,
                                         discovery_outcomes::PlanFamily::Quic,
                                         discovery_outcomes::ResultKind::Handshake,
-                                        &plan_text,
-                                        Some(&target),
-                                        1,
-                                        std::time::Duration::ZERO,
-                                        false,
                                         true,
                                     );
                                 }
                             }
                             Ok(None) if outcome.stall_cut => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    let target = r2o_controller::discovery::DiscoveryTarget {
-                                        host: outcome.host.clone(),
-                                        endpoint: outcome.server.to_string(),
-                                        family,
-                                        shape: SHAPE_QUIC,
-                                        tcp_profile: 0,
-                                    };
-                                    r2o_note_family_result(
+                                    r2o_note_session_result(
                                         outcomes,
                                         discovery_outcomes::PlanFamily::Quic,
                                         discovery_outcomes::ResultKind::TransportRejected,
-                                        "",
-                                        Some(&target),
-                                        1,
-                                        std::time::Duration::ZERO,
-                                        false,
                                         false,
                                     );
                                 }
@@ -29136,46 +29199,22 @@ impl ControlClient {
                             }
                             Ok(None) => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    let target = r2o_controller::discovery::DiscoveryTarget {
-                                        host: outcome.host.clone(),
-                                        endpoint: outcome.server.to_string(),
-                                        family,
-                                        shape: SHAPE_QUIC,
-                                        tcp_profile: 0,
-                                    };
                                     // Проба выполнена, но ни прикладного ответа,
                                     // ни подтверждённого транспортного обрыва нет.
-                                    r2o_note_family_result(
+                                    r2o_note_session_result(
                                         outcomes,
                                         discovery_outcomes::PlanFamily::Quic,
                                         discovery_outcomes::ResultKind::Unknown,
-                                        "",
-                                        Some(&target),
-                                        1,
-                                        std::time::Duration::ZERO,
-                                        false,
                                         false,
                                     );
                                 }
                             }
                             Err(error) => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    let target = r2o_controller::discovery::DiscoveryTarget {
-                                        host: outcome.host.clone(),
-                                        endpoint: outcome.server.to_string(),
-                                        family,
-                                        shape: SHAPE_QUIC,
-                                        tcp_profile: 0,
-                                    };
-                                    r2o_note_family_result(
+                                    r2o_note_session_result(
                                         outcomes,
                                         discovery_outcomes::PlanFamily::Quic,
                                         discovery_outcomes::ResultKind::LocalError,
-                                        "",
-                                        Some(&target),
-                                        1,
-                                        std::time::Duration::ZERO,
-                                        false,
                                         false,
                                     );
                                 }
@@ -31345,28 +31384,10 @@ impl ControlClient {
                                     sample.measurement
                                 );
                                 if let Some(outcomes) = outcome_stats.as_ref() {
-                                    let endpoint = trial.sample.server();
-                                    let target = r2o_controller::discovery::DiscoveryTarget {
-                                        host: endpoint.ip().to_string(),
-                                        endpoint: endpoint.to_string(),
-                                        family: trial.sample.key[0],
-                                        shape: r2k_core::raw_flow::SHAPE_RAW_TCP,
-                                        tcp_profile: trial.sample.profile.tcp,
-                                    };
-                                    let plan: String = trial
-                                        .plan
-                                        .iter()
-                                        .map(|byte| format!("{byte:02x}"))
-                                        .collect();
-                                    r2o_note_family_result(
+                                    r2o_note_session_result(
                                         outcomes,
                                         discovery_outcomes::PlanFamily::Raw,
                                         discovery_outcomes::ResultKind::LocalError,
-                                        &plan,
-                                        Some(&target),
-                                        1,
-                                        std::time::Duration::ZERO,
-                                        false,
                                         false,
                                     );
                                 }
@@ -31376,30 +31397,11 @@ impl ControlClient {
                         && let Some(confirmed) = trials.report(report, now)
                     {
                         let sample = confirmed.trial.sample;
-                        let endpoint = sample.server();
-                        let target = r2o_controller::discovery::DiscoveryTarget {
-                            host: endpoint.ip().to_string(),
-                            endpoint: endpoint.to_string(),
-                            family: sample.key[0],
-                            shape: r2k_core::raw_flow::SHAPE_RAW_TCP,
-                            tcp_profile: sample.profile.tcp,
-                        };
-                        let plan: String = confirmed
-                            .trial
-                            .plan
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect();
                         if let Some(outcomes) = outcome_stats.as_ref() {
-                            r2o_note_family_result(
+                            r2o_note_session_result(
                                 outcomes,
                                 discovery_outcomes::PlanFamily::Raw,
                                 discovery_outcomes::ResultKind::Handshake,
-                                &plan,
-                                Some(&target),
-                                1,
-                                std::time::Duration::ZERO,
-                                false,
                                 true,
                             );
                         }
@@ -37909,100 +37911,141 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ephemeral_fallback_outcome_links_to_saved_stable_plan() {
+    fn temporary_plan_outcome_links_to_saved_program_and_scope() {
         use r2o_controller::catalog::Catalog;
         use r2o_controller::discovery::DiscoveryTarget;
-        use r2o_controller::discovery::outcomes::{plan_key, program_key};
+        use r2o_controller::discovery::outcomes::{
+            Completion, Observation, Outcomes, PlanFamily, ProbeScope, ResultKind, plan_key,
+            program_key,
+        };
 
         let target = DiscoveryTarget {
-            host: "fallback.example.com".into(),
+            host: "candidate.example.com".into(),
             endpoint: "198.51.100.9:443".into(),
             family: 4,
             shape: r2k_core::control::SHAPE_MODERN,
             tcp_profile: 1,
         };
-        let text = r2o_controller::r2o_fallback::r2o_pad64_seed(target.shape, 1492)
-            .expect("fallback plan");
-        let outcome_key =
-            super::r2o_outcome_plan_key("00000000000000000000000000000000", &text, &target);
+        let text =
+            r2o_controller::r2o_fallback::r2o_pad64_seed(target.shape, 1492).expect("pad64 plan");
+        let id = "00000000000000000000000000000000";
+        let scope = ProbeScope {
+            path: [1; 16],
+            port: 443,
+            family: target.family,
+            shape: target.shape,
+            profile: target.tcp_profile(),
+        };
+        let observation = Observation {
+            scope: Some(scope),
+            plan: 0,
+            program: 0,
+            target: 0,
+            result: ResultKind::Application,
+            applied: true,
+            transport_established: true,
+            probes: 1,
+            elapsed: std::time::Duration::from_millis(25),
+        };
+        let mut outcomes = Outcomes::default();
+        let mut completion = Completion::for_candidate(observation, id, &text, &target);
+        assert_eq!(completion.family(), PlanFamily::Composite);
+        completion.commit(&mut outcomes, 100);
         let mut catalog = Catalog::default();
         let plan_id =
             r2o_controller::discovery::add_measured_binding(&mut catalog, &target, &text, 100)
-                .expect("save fallback plan");
+                .expect("save pad64 plan");
         let saved = catalog
             .boxes
             .iter()
             .flat_map(|box_record| &box_record.plans)
             .find(|plan| plan.id == plan_id)
             .expect("saved plan");
-        assert_eq!(outcome_key, plan_key(&plan_id));
-        assert_eq!(program_key(&text), program_key(&saved.text));
+        let history = outcomes.history_snapshots(100);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].scope, scope);
+        assert_eq!(history[0].plan, plan_key(&plan_id));
+        assert_eq!(history[0].program, program_key(&saved.text));
+
+        let second_text = format!("{text}pace 75\n");
+        Completion::for_candidate(observation, id, &second_text, &target)
+            .commit(&mut outcomes, 101);
+        let history = outcomes.history_snapshots(101);
+        assert_eq!(history.len(), 2);
+        assert_ne!(history[0].plan, history[1].plan);
+        assert_ne!(history[0].program, history[1].program);
     }
 
     #[cfg(unix)]
     #[test]
-    fn temporary_zero_plan_ids_do_not_collapse_distinct_programs() {
+    fn candidate_preparation_error_reaches_history_reporting_as_local_error() {
         use r2o_controller::discovery::DiscoveryTarget;
-        use r2o_controller::discovery::outcomes::plan_key;
+        use r2o_controller::discovery::outcomes::ResultKind;
+        use r2o_controller::fetch::R2oFetchEncoding;
+        use std::sync::{Mutex, atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
 
-        let zero = "00000000000000000000000000000000";
-        let first = "r2o-plan 1 5\nid 00000000000000000000000000000000\norder forward\n";
-        let second = "r2o-plan 1 5\nid 00000000000000000000000000000000\norder reverse\n";
         let target = DiscoveryTarget {
-            host: "order.example".into(),
-            endpoint: "198.51.100.8:443".into(),
+            host: "invalid-plan.example".into(),
+            endpoint: "127.0.0.1:443".into(),
             family: 4,
             shape: r2k_core::control::SHAPE_MODERN,
             tcp_profile: 1,
         };
-        assert_ne!(
-            super::r2o_outcome_plan_key(zero, first, &target),
-            super::r2o_outcome_plan_key(zero, second, &target)
+        let (commands, received) = mpsc::sync_channel(1);
+        let cancel = AtomicBool::new(false);
+        let policy =
+            super::R2oCandidateTrialPolicy::until(&cancel, Instant::now() + Duration::from_secs(4));
+        let trial = super::r2o_run_discovery_candidate_trial_with_retries(
+            &target,
+            "r2o-plan 1 5\n",
+            "/",
+            None,
+            None,
+            &commands,
+            None,
+            None,
+            None,
+            &Mutex::new(Default::default()),
+            2,
+            None,
+            R2oFetchEncoding::Identity,
+            policy,
         );
-        let stable =
-            r2o_controller::discovery::stable_plan_id_for_text(target.family, target.shape, first)
-                .unwrap();
+        assert_eq!(trial.probes, 1);
+        assert!(!trial.applied && !trial.evidence.transport_established);
+        assert_eq!(received.try_recv().err(), Some(mpsc::TryRecvError::Empty));
+        let formerly_reported = super::R2oCandidateTrialEvidence {
+            transport_established: trial.applied,
+            ..Default::default()
+        };
         assert_eq!(
-            super::r2o_outcome_plan_key(zero, first, &target),
-            plan_key(&stable)
+            super::r2o_discovery_attempt_result(
+                &trial.result,
+                trial.applied,
+                formerly_reported,
+                true
+            ),
+            ResultKind::Unknown
+        );
+        assert_eq!(
+            super::r2o_discovery_attempt_result(&trial.result, trial.applied, trial.evidence, true),
+            ResultKind::LocalError
         );
     }
 
     #[cfg(unix)]
     #[test]
     fn special_family_notes_keep_transport_and_result_levels_separate() {
-        use r2o_controller::discovery::DiscoveryTarget;
         use r2o_controller::discovery::outcomes::{Outcomes, PlanFamily, ResultKind};
         use std::sync::Mutex;
 
         let outcomes = Mutex::new(Outcomes::default());
-        let target = DiscoveryTarget {
-            host: "quic.example".into(),
-            endpoint: "198.51.100.7:443".into(),
-            family: 4,
-            shape: r2k_core::control::SHAPE_QUIC,
-            tcp_profile: 0,
-        };
-        super::r2o_note_family_result(
-            &outcomes,
-            PlanFamily::Quic,
-            ResultKind::Handshake,
-            "r2o-plan 1 1\nproto udp quic\n",
-            Some(&target),
-            1,
-            std::time::Duration::ZERO,
-            false,
-            true,
-        );
-        super::r2o_note_family_result(
+        super::r2o_note_session_result(&outcomes, PlanFamily::Quic, ResultKind::Handshake, true);
+        super::r2o_note_session_result(
             &outcomes,
             PlanFamily::Quic,
             ResultKind::TransportRejected,
-            "r2o-plan 1 1\nproto udp quic\n",
-            Some(&target),
-            1,
-            std::time::Duration::ZERO,
-            false,
             false,
         );
         let diagnostics = outcomes
@@ -56127,7 +56170,12 @@ mod tests {
             shape: SHAPE_MODERN,
         };
         let mut progress = |_: usize, _: usize, _: &str, _: &str| {};
-        let (result, applied, attempts, _) = super::r2o_run_discovery_candidate_trial_with_progress(
+        let super::R2oCandidateTrial {
+            result,
+            applied,
+            probes: attempts,
+            evidence: _,
+        } = super::r2o_run_discovery_candidate_trial_with_progress(
             &target,
             "not a plan\n",
             "/",
@@ -57180,7 +57228,12 @@ mod tests {
             });
             let resource_memory = std::sync::Mutex::new(Default::default());
             let encoding = r2o_controller::fetch::R2oFetchEncoding::Identity;
-            let (result, applied, attempts) = if retry {
+            let super::R2oCandidateTrial {
+                result,
+                applied,
+                probes: attempts,
+                ..
+            } = if retry {
                 super::r2o_run_discovery_candidate_trial_with_retries(
                     &target,
                     PLAN,
@@ -58126,7 +58179,7 @@ mod tests {
                 raw,
                 false,
                 false,
-                &mut |_, _, _, _, _| {},
+                &mut |_, _, _, _, _, _| {},
                 &mut ladder_unmeasurable,
             ));
             drop(commands);

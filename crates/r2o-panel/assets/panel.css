@@ -1366,7 +1366,7 @@ main { min-width: 0; }
 .family-variant-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .family-variant-title { color: var(--ink-2); font-size: .68rem; font-weight: 650; }
 .family-variant-head .tag { max-width: 100%; font-size: .56rem; white-space: normal; overflow-wrap: anywhere; }
-.family-ctx .tag, .experience-families .tag { white-space: normal; overflow-wrap: anywhere; }
+.family-ctx .tag { white-space: normal; overflow-wrap: anywhere; }
 .family-variant-state { margin-left: auto; color: var(--ink-4); font-family: var(--mono); font-size: .57rem; }
 .family-variant .family-grid { padding: 8px 0 0; gap: 18px; }
 .family-single .family-grid { padding: 16px; }
@@ -1516,8 +1516,6 @@ main { min-width: 0; }
 .experience-reason, .experience-usage {
   margin-block: 8px; color: var(--ink-2); font-size: .78rem; line-height: 1.5;
 }
-.experience-families { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
-.experience-label { color: var(--ink-2); font-size: .76rem; }
 .experience-id {
   display: block; margin-top: 3px; color: var(--ink-2); font-size: .69rem; overflow-wrap: anywhere;
 }
@@ -1546,6 +1544,10 @@ main { min-width: 0; }
 .experience-plans .c-bindings { width: 13%; }
 .experience-plans .c-history { width: 16%; }
 .experience-plans .c-state { width: 15%; }
+.experience-family-table .c-family { width: 17%; }
+.experience-family-table .c-saved { width: 25%; }
+.experience-family-table .c-coverage { width: 28%; }
+.experience-family-table .c-outcomes { width: 30%; }
 .experience-history .c-plan { width: 25%; }
 .experience-history .c-result { width: 20%; }
 .experience-history .c-scope { width: 27%; }
