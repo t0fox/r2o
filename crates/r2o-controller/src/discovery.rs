@@ -2614,7 +2614,7 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
         }
 }
 
-fn canonical_plan_text(text: &str) -> Result<String, String> {
+pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
     const ZERO_ID: &str = "00000000000000000000000000000000";
     let mut found = false;
     let mut lines = Vec::new();
@@ -2679,6 +2679,13 @@ pub fn plan_text_for_trial(text: &str, id: [u8; 16]) -> Result<String, String> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     text_with_id(&canonical, &id)
+}
+
+/// Стабильный id, который получит план после сохранения. Нужен бинарнику,
+/// чтобы записать исход до создания записи каталога тем же идентификатором.
+pub fn stable_plan_id_for_text(family: u8, shape: u8, text: &str) -> Result<String, String> {
+    let canonical = canonical_plan_text(text)?;
+    Ok(stable_plan_id(family, shape, &canonical))
 }
 
 pub(crate) fn stable_plan_id(family: u8, shape: u8, text: &str) -> String {

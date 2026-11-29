@@ -179,6 +179,7 @@ fn unrelated_successes_and_lower_evidence_cannot_create_or_refresh_a_recipe() {
     let r = recipe(42);
     for k in [
         ResultKind::Handshake,
+        ResultKind::TransportRejected,
         ResultKind::Unknown,
         ResultKind::LocalError,
         ResultKind::Cancelled,

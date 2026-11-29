@@ -297,11 +297,12 @@ impl Outcomes {
             profile: target.tcp_profile(),
         };
         let key = plan_key(&plan.id);
-        let program = plan_key(&plan.text);
+        let program = super::program_key(&plan.text);
+        let legacy = plan_key(&plan.text);
         let Some(index) = self.entries.iter().position(|entry| {
             entry.scope == scope
                 && entry.plan == key
-                && entry.program == program
+                && (entry.program == program || entry.program == legacy)
                 && fresh(entry.success_at, wall)
         }) else {
             return "no-comparable-local-success";
@@ -435,7 +436,7 @@ mod tests {
         Completion::new(Observation {
             scope: Some(scope),
             plan: plan_key(&id),
-            program: plan_key(TEXT),
+            program: super::super::program_key(TEXT),
             target: super::super::target_key(&target),
             result: ResultKind::Application,
             applied: true,

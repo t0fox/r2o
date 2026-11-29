@@ -2425,6 +2425,7 @@
   var RECIPE_RESULTS = {
     application: "полный прикладной обмен",
     handshake: "транспортное подтверждение",
+    transport_rejected: "транспортный отказ",
     rejected: "доказанный отказ",
     unknown: "неопределённый исход",
     local_error: "локальная ошибка",
@@ -3259,13 +3260,14 @@
     [
       ["application", "полный обмен"],
       ["handshake", "транспорт"],
+      ["transport_rejected", "транспортный отказ"],
       ["rejected", "доказанный отказ"],
       ["unknown", "неопределённо"],
       ["local_error", "локальная ошибка"],
       ["cancelled", "отменено"]
     ].forEach(function (item) {
       var n = num(d[item[0]]);
-      if (n) resultTags.push(tag(doc, item[1] + ": " + n, item[0] === "application" ? "ok" : item[0] === "rejected" || item[0] === "local_error" ? "warn" : "mute"));
+      if (n) resultTags.push(tag(doc, item[1] + ": " + n, item[0] === "application" ? "ok" : item[0] === "rejected" || item[0] === "local_error" || item[0] === "transport_rejected" ? "warn" : "mute"));
     });
     if (resultTags.length) {
       var resultWrap = el(doc, "div", "recipe-reasons");

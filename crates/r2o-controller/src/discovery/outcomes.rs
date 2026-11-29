@@ -34,6 +34,9 @@ pub struct ProbeScope {
 pub enum ResultKind {
     Application,
     Handshake,
+    /// Транспортный уровень явно отверг продолжение, но прикладной
+    /// подтверждённый отказ не получен. Не участвует в ранжировании.
+    TransportRejected,
     Rejected,
     Unknown,
     LocalError,
@@ -122,7 +125,10 @@ impl PlanFamily {
     }
 
     pub fn supports_recipe(self) -> bool {
-        matches!(self, Self::MeasuredSplit)
+        // TCP-order может нести один разрез и тогда даёт переносимый
+        // дескриптор; многоразрезный вариант честно попадёт в
+        // InvalidDescriptor, а не в «семейство не поддерживает рецепт».
+        matches!(self, Self::MeasuredSplit | Self::TcpOrder)
     }
 }
 
@@ -213,6 +219,7 @@ pub struct RecipeSnapshot {
 pub struct Diagnostics {
     pub application: u64,
     pub handshake: u64,
+    pub transport_rejected: u64,
     pub rejected: u64,
     pub unknown: u64,
     pub local_error: u64,
@@ -302,11 +309,12 @@ pub struct Completion(
     Option<Recipe>,
     PlanFamily,
     Option<RecipeSkip>,
+    Option<u64>,
 );
 
 impl Completion {
     pub fn new(observation: Observation) -> Self {
-        Self(Some(observation), None, PlanFamily::Other, None)
+        Self(Some(observation), None, PlanFamily::Other, None, None)
     }
 
     pub fn with_recipe(mut self, recipe: Option<Recipe>) -> Self {
@@ -324,9 +332,23 @@ impl Completion {
         self
     }
 
+    /// Хеш программы до перехода на канонический текст. Позволяет найти и
+    /// обновить строку, записанную прежней версией, без второй истории.
+    pub fn with_program_legacy(mut self, program: Option<u64>) -> Self {
+        self.4 = program;
+        self
+    }
+
     pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
         if let Some(observation) = self.0.take() {
-            outcomes.record(observation, self.1.take(), self.2, self.3.take(), now);
+            outcomes.record(
+                observation,
+                self.1.take(),
+                self.2,
+                self.3.take(),
+                self.4.take(),
+                now,
+            );
         }
     }
 }
@@ -345,12 +367,15 @@ impl Ranking {
         if matching.first().is_none_or(|entry| entry.0 != key) {
             return 0;
         }
-        let program = plan_key(text);
+        let program = program_key(text);
+        let legacy = plan_key(text);
         matching
             .iter()
             .take_while(|entry| entry.0 == key)
-            .find(|entry| entry.1 == program)
-            .map_or(0, |entry| entry.2)
+            .filter(|entry| entry.1 == program || entry.1 == legacy)
+            .map(|entry| entry.2)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -360,6 +385,14 @@ impl Ranking {
 
 pub fn plan_key(id: &str) -> u64 {
     crate::r2o_fallback::tried_key(id)
+}
+
+/// Идентичность программы не должна зависеть от id, который каталог
+/// подставляет после подтверждения. Канонический текст с нулевым id
+/// используется и при записи, и при поиске опыта для сохранённого плана.
+pub fn program_key(text: &str) -> u64 {
+    let canonical = super::canonical_plan_text(text).unwrap_or_else(|_| text.to_owned());
+    plan_key(&canonical)
 }
 
 pub fn target_key(target: &super::DiscoveryTarget) -> u64 {
@@ -377,6 +410,7 @@ impl Outcomes {
         recipe: Option<Recipe>,
         family: PlanFamily,
         recipe_skip: Option<RecipeSkip>,
+        legacy_program: Option<u64>,
         now: u64,
     ) {
         use ResultKind::*;
@@ -384,6 +418,7 @@ impl Outcomes {
         let counter = match observation.result {
             Application => &mut d.application,
             Handshake => &mut d.handshake,
+            TransportRejected => &mut d.transport_rejected,
             Rejected => &mut d.rejected,
             Unknown => &mut d.unknown,
             LocalError => &mut d.local_error,
@@ -432,7 +467,7 @@ impl Outcomes {
         for (index, entry) in self.entries.iter().enumerate() {
             if entry.scope == scope
                 && entry.plan == observation.plan
-                && entry.program == observation.program
+                && (entry.program == observation.program || legacy_program == Some(entry.program))
             {
                 found = Some(index);
                 break;
@@ -458,10 +493,18 @@ impl Outcomes {
                 client_strike: None,
                 recipe: Slot::Empty,
             });
+        // Старая строка с хешем «сырого» текста мигрирует на канонический
+        // program при следующем терминальном событии.
+        entry.program = observation.program;
         let recipe =
             recipe.filter(|_| observation.transport_established && recipes::compatible(scope));
         if observation.result == Application {
-            entry.recipe = recipe.map_or(Slot::Empty, Slot::Valid);
+            // Новый успех без ClientHello/дескриптора не отменяет уже
+            // подтверждённый рецепт того же плана и области. Иначе поздняя
+            // проверка без метаданных стирала бы накопленный опыт.
+            if let Some(r) = recipe {
+                entry.recipe = Slot::Valid(r);
+            }
         } else if let Some(r) = recipe
             && !matches!(entry.recipe, Slot::Valid(previous) if previous == r)
         {
@@ -783,6 +826,9 @@ mod tests {
             ),
             PlanFamily::FallbackMixed
         );
+        assert!(PlanFamily::MeasuredSplit.supports_recipe());
+        assert!(PlanFamily::TcpOrder.supports_recipe());
+        assert!(!PlanFamily::FallbackMixed.supports_recipe());
 
         let mut outcomes = Outcomes::default();
         Completion::new(Observation {
@@ -811,6 +857,67 @@ mod tests {
     }
 
     #[test]
+    fn program_identity_ignores_the_catalog_plan_id() {
+        let first = "r2o-plan 1 5\nid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nproto tcp tls\nsplit payload_start +10\n";
+        let second = "r2o-plan 1 5\nid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nproto tcp tls\nsplit payload_start +10\n";
+        assert_eq!(program_key(first), program_key(second));
+        assert_ne!(
+            plan_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            plan_key("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+    }
+
+    #[test]
+    fn legacy_program_hash_is_migrated_without_a_second_row() {
+        let text = "r2o-plan 1 5\nid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nproto tcp tls\nsplit payload_start +10\n";
+        let canonical = program_key(text);
+        let legacy = plan_key(text);
+        assert_ne!(canonical, legacy);
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            program: legacy,
+            ..observation(ResultKind::Application)
+        })
+        .commit(&mut outcomes, 50);
+        Completion::new(Observation {
+            program: canonical,
+            ..observation(ResultKind::Application)
+        })
+        .with_program_legacy(Some(legacy))
+        .commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries.len(), 1);
+        assert_eq!(outcomes.entries[0].program, canonical);
+        assert_eq!(outcomes.entries[0].successes, 2);
+        assert!(outcomes.ranking(SCOPE, 1, 52).for_plan("ready", text) > 0);
+    }
+
+    #[test]
+    fn a_later_application_without_recipe_keeps_the_existing_descriptor() {
+        let mut outcomes = Outcomes::default();
+        let recipe: Recipe = serde_json::from_str("\"010203ffff00ea60\"").unwrap();
+        Completion::new(observation(ResultKind::Application))
+            .with_recipe(Some(recipe))
+            .commit(&mut outcomes, 50);
+        // Тот же план и область, но ClientHello/дескриптор в этот раз
+        // недоступны: успех обязан сохранить ранее подтверждённый рецепт.
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 51);
+
+        assert_eq!(outcomes.diagnostics().recipe.records, 1);
+        assert_eq!(outcomes.preferred_recipe(Some(SCOPE), 1, 52), Ok(recipe));
+    }
+
+    #[test]
+    fn transport_rejection_is_not_an_application_rejection_or_history_row() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::TransportRejected)).commit(&mut outcomes, 50);
+        let diagnostics = outcomes.diagnostics();
+        assert_eq!(diagnostics.transport_rejected, 1);
+        assert_eq!(diagnostics.rejected, 0);
+        assert_eq!(diagnostics.records, 0);
+        assert_eq!(diagnostics.last_result, Some(ResultKind::TransportRejected));
+    }
+
+    #[test]
     fn only_terminal_authenticated_outcomes_can_supply_a_preference() {
         let mut outcomes = Outcomes::default();
         for result in [
@@ -818,6 +925,7 @@ mod tests {
             ResultKind::LocalError,
             ResultKind::Unknown,
             ResultKind::Handshake,
+            ResultKind::TransportRejected,
         ] {
             Completion::new(observation(result)).commit(&mut outcomes, 50);
         }
@@ -1015,7 +1123,7 @@ mod tests {
             let plan = &entry.plans[0];
             Completion::new(Observation {
                 plan: plan_key(&plan.id),
-                program: plan_key(&plan.text),
+                program: program_key(&plan.text),
                 ..observation(ResultKind::Application)
             })
             .commit(&mut outcomes, 100);

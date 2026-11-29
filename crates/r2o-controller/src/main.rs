@@ -10536,6 +10536,27 @@ fn r2o_outcome_wall_time() -> u64 {
         .as_secs()
 }
 
+/// Временные планы (TCP-order, fallback, ECH-лестница, измеренный кандидат)
+/// часто используют нулевой id. Не смешиваем их в одну строку опыта: для
+/// нулевого id берём тот же стабильный id, который `stable_plan_id` запишет
+/// в каталог после подтверждения. Тогда исход связывается с конкретным
+/// сохранённым планом, а не с общей заглушкой.
+#[cfg(unix)]
+fn r2o_outcome_plan_key(
+    id: &str,
+    text: &str,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> u64 {
+    if id.len() == 32 && id.bytes().all(|byte| byte == b'0') {
+        let stable =
+            r2o_controller::discovery::stable_plan_id_for_text(target.family, target.shape, text)
+                .unwrap_or_else(|_| text.to_owned());
+        discovery_outcomes::plan_key(&stable)
+    } else {
+        discovery_outcomes::plan_key(id)
+    }
+}
+
 // One sample for ranking, then at most four pairs around candidate trials.
 const R2O_DISCOVERY_ROUTE_LOOKUPS: u8 = 9;
 
@@ -10601,6 +10622,7 @@ fn r2o_local_probe_scope(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn r2o_note_family_result(
     outcomes: &std::sync::Mutex<discovery_outcomes::Outcomes>,
     family: discovery_outcomes::PlanFamily,
@@ -10609,19 +10631,33 @@ fn r2o_note_family_result(
     target: Option<&r2o_controller::discovery::DiscoveryTarget>,
     probes: usize,
     elapsed: std::time::Duration,
+    applied: bool,
+    transport_established: bool,
 ) {
+    // Семейства без точной TCP-области (QUIC/RAW) не создают постоянную
+    // строку истории, но их исполнение и транспортный уровень должны быть
+    // видны в общей диагностике отдельно от прикладного обмена.
+    let plan_id = r2o_catalog_plan_id(plan)
+        .filter(|id| id.bytes().any(|byte| byte != b'0'))
+        .or_else(|| {
+            let target = target?;
+            r2o_controller::discovery::stable_plan_id_for_text(target.family, target.shape, plan)
+                .ok()
+        })
+        .unwrap_or_else(|| plan.to_owned());
     let mut completion = discovery_outcomes::Completion::new(discovery_outcomes::Observation {
         scope: None,
-        plan: discovery_outcomes::plan_key(plan),
-        program: discovery_outcomes::plan_key(plan),
+        plan: discovery_outcomes::plan_key(&plan_id),
+        program: discovery_outcomes::program_key(plan),
         target: target.map(discovery_outcomes::target_key).unwrap_or(0),
         result,
-        applied: false,
-        transport_established: false,
+        applied,
+        transport_established,
         probes,
         elapsed,
     })
-    .with_family(family);
+    .with_family(family)
+    .with_program_legacy(Some(discovery_outcomes::plan_key(plan)));
     completion.commit(
         &mut outcomes
             .lock()
@@ -18670,6 +18706,21 @@ impl DiscoveryWorker {
                     route_before
                 };
                 let family = discovery_outcomes::PlanFamily::classify(text);
+                let recipe = recipe.or_else(|| {
+                    (kind == discovery_outcomes::ResultKind::Application
+                        && learn_tls
+                        && family == discovery_outcomes::PlanFamily::MeasuredSplit)
+                        .then(|| {
+                            r2o_recipe_from_measured(
+                                &target,
+                                client_hello.as_deref(),
+                                text,
+                                runner_send_cap.load(Ordering::Relaxed),
+                                r2o_controller::tcp_order::Order::Forward,
+                            )
+                        })
+                        .flatten()
+                });
                 let recipe_skip = (kind == discovery_outcomes::ResultKind::Application
                     && recipe.is_none())
                 .then(|| {
@@ -18686,8 +18737,8 @@ impl DiscoveryWorker {
                 let mut observation =
                     discovery_outcomes::Completion::new(discovery_outcomes::Observation {
                         scope,
-                        plan: discovery_outcomes::plan_key(id),
-                        program: discovery_outcomes::plan_key(text),
+                        plan: r2o_outcome_plan_key(id, text, &target),
+                        program: discovery_outcomes::program_key(text),
                         target: target_key(),
                         result: kind,
                         applied,
@@ -18697,7 +18748,8 @@ impl DiscoveryWorker {
                     })
                     .with_recipe(recipe)
                     .with_family(family)
-                    .with_recipe_skip(recipe_skip);
+                    .with_recipe_skip(recipe_skip)
+                    .with_program_legacy(Some(discovery_outcomes::plan_key(text)));
                 observation.commit(
                     &mut outcomes
                         .lock()
@@ -19409,7 +19461,7 @@ group_block_proven: false,
                                 &mut progress,
                             );
                         full_counts.candidates = full_counts.candidates.saturating_add(attempts);
-                        if learn_tls && let Some(id) = r2o_catalog_plan_id(plan) {
+                        if let Some(id) = r2o_catalog_plan_id(plan) {
                             record_attempt(
                                 &id,
                                 plan,
@@ -19568,7 +19620,7 @@ group_block_proven: false,
                         );
                     discovery_candidate_probes =
                         discovery_candidate_probes.saturating_add(attempts);
-                    if learn_tls && let Some(id) = r2o_catalog_plan_id(&candidate.text) {
+                    if let Some(id) = r2o_catalog_plan_id(&candidate.text) {
                         record_attempt(
                             &id,
                             &candidate.text,
@@ -19674,7 +19726,7 @@ group_block_proven: false,
                         started,
                         probe_scope,
                         None,
-                        false,
+                        true,
                     );
                 };
             let volume_recovered = r2o_discovery_volume_recovery(
@@ -19855,7 +19907,7 @@ group_block_proven: false,
                     )
                 })
                 .flatten();
-            if learn_tls && let Some(id) = r2o_catalog_plan_id(plan_text) {
+            if let Some(id) = r2o_catalog_plan_id(plan_text) {
                 record_attempt(
                     &id,
                     plan_text,
@@ -20294,7 +20346,7 @@ group_block_proven: false,
                             },
                         );
                     probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
-                    if learn_tls && let Some(id) = r2o_catalog_plan_id(&candidate) {
+                    if let Some(id) = r2o_catalog_plan_id(&candidate) {
                         record_attempt(
                             &id,
                             &candidate,
@@ -29029,6 +29081,8 @@ impl ControlClient {
                                         Some(&target),
                                         1,
                                         std::time::Duration::ZERO,
+                                        false,
+                                        true,
                                     );
                                 }
                             }
@@ -29044,11 +29098,13 @@ impl ControlClient {
                                     r2o_note_family_result(
                                         outcomes,
                                         discovery_outcomes::PlanFamily::Quic,
-                                        discovery_outcomes::ResultKind::Rejected,
+                                        discovery_outcomes::ResultKind::TransportRejected,
                                         "",
                                         Some(&target),
                                         1,
                                         std::time::Duration::ZERO,
+                                        false,
+                                        false,
                                     );
                                 }
                                 if outcome.host.parse::<std::net::IpAddr>().is_ok() {
@@ -29070,7 +29126,30 @@ impl ControlClient {
                                     }
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if let Some(outcomes) = outcome_stats.as_ref() {
+                                    let target = r2o_controller::discovery::DiscoveryTarget {
+                                        host: outcome.host.clone(),
+                                        endpoint: outcome.server.to_string(),
+                                        family,
+                                        shape: SHAPE_QUIC,
+                                        tcp_profile: 0,
+                                    };
+                                    // Проба выполнена, но ни прикладного ответа,
+                                    // ни подтверждённого транспортного обрыва нет.
+                                    r2o_note_family_result(
+                                        outcomes,
+                                        discovery_outcomes::PlanFamily::Quic,
+                                        discovery_outcomes::ResultKind::Unknown,
+                                        "",
+                                        Some(&target),
+                                        1,
+                                        std::time::Duration::ZERO,
+                                        false,
+                                        false,
+                                    );
+                                }
+                            }
                             Err(error) => {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     let target = r2o_controller::discovery::DiscoveryTarget {
@@ -29088,6 +29167,8 @@ impl ControlClient {
                                         Some(&target),
                                         1,
                                         std::time::Duration::ZERO,
+                                        false,
+                                        false,
                                     );
                                 }
                                 eprintln!("QUIC-испытание не завершено: {error}");
@@ -31277,6 +31358,8 @@ impl ControlClient {
                                         Some(&target),
                                         1,
                                         std::time::Duration::ZERO,
+                                        false,
+                                        false,
                                     );
                                 }
                             }
@@ -31308,6 +31391,8 @@ impl ControlClient {
                                 Some(&target),
                                 1,
                                 std::time::Duration::ZERO,
+                                false,
+                                true,
                             );
                         }
                         let saved = (|| -> Result<(), Box<dyn Error>> {
@@ -37812,6 +37897,115 @@ mod tests {
     #[cfg(unix)]
     fn dns_tasks() -> Vec<r2o_controller::live::DnsTask> {
         vec![r2o_controller::live::DnsTask::default(); super::R2O_DNS_TASK_CAPACITY]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_fallback_outcome_links_to_saved_stable_plan() {
+        use r2o_controller::catalog::Catalog;
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::discovery::outcomes::{plan_key, program_key};
+
+        let target = DiscoveryTarget {
+            host: "fallback.example.com".into(),
+            endpoint: "198.51.100.9:443".into(),
+            family: 4,
+            shape: r2k_core::control::SHAPE_MODERN,
+            tcp_profile: 1,
+        };
+        let text = r2o_controller::r2o_fallback::r2o_pad64_seed(target.shape, 1492)
+            .expect("fallback plan");
+        let outcome_key =
+            super::r2o_outcome_plan_key("00000000000000000000000000000000", &text, &target);
+        let mut catalog = Catalog::default();
+        let plan_id =
+            r2o_controller::discovery::add_measured_binding(&mut catalog, &target, &text, 100)
+                .expect("save fallback plan");
+        let saved = catalog
+            .boxes
+            .iter()
+            .flat_map(|box_record| &box_record.plans)
+            .find(|plan| plan.id == plan_id)
+            .expect("saved plan");
+        assert_eq!(outcome_key, plan_key(&plan_id));
+        assert_eq!(program_key(&text), program_key(&saved.text));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_zero_plan_ids_do_not_collapse_distinct_programs() {
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::discovery::outcomes::plan_key;
+
+        let zero = "00000000000000000000000000000000";
+        let first = "r2o-plan 1 5\nid 00000000000000000000000000000000\norder forward\n";
+        let second = "r2o-plan 1 5\nid 00000000000000000000000000000000\norder reverse\n";
+        let target = DiscoveryTarget {
+            host: "order.example".into(),
+            endpoint: "198.51.100.8:443".into(),
+            family: 4,
+            shape: r2k_core::control::SHAPE_MODERN,
+            tcp_profile: 1,
+        };
+        assert_ne!(
+            super::r2o_outcome_plan_key(zero, first, &target),
+            super::r2o_outcome_plan_key(zero, second, &target)
+        );
+        let stable =
+            r2o_controller::discovery::stable_plan_id_for_text(target.family, target.shape, first)
+                .unwrap();
+        assert_eq!(
+            super::r2o_outcome_plan_key(zero, first, &target),
+            plan_key(&stable)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_family_notes_keep_transport_and_result_levels_separate() {
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_controller::discovery::outcomes::{Outcomes, PlanFamily, ResultKind};
+        use std::sync::Mutex;
+
+        let outcomes = Mutex::new(Outcomes::default());
+        let target = DiscoveryTarget {
+            host: "quic.example".into(),
+            endpoint: "198.51.100.7:443".into(),
+            family: 4,
+            shape: r2k_core::control::SHAPE_QUIC,
+            tcp_profile: 0,
+        };
+        super::r2o_note_family_result(
+            &outcomes,
+            PlanFamily::Quic,
+            ResultKind::Handshake,
+            "r2o-plan 1 1\nproto udp quic\n",
+            Some(&target),
+            1,
+            std::time::Duration::ZERO,
+            false,
+            true,
+        );
+        super::r2o_note_family_result(
+            &outcomes,
+            PlanFamily::Quic,
+            ResultKind::TransportRejected,
+            "r2o-plan 1 1\nproto udp quic\n",
+            Some(&target),
+            1,
+            std::time::Duration::ZERO,
+            false,
+            false,
+        );
+        let diagnostics = outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .diagnostics();
+        assert_eq!(diagnostics.handshake, 1);
+        assert_eq!(diagnostics.transport_established, 1);
+        assert_eq!(diagnostics.transport_rejected, 1);
+        assert_eq!(diagnostics.rejected, 0);
+        assert_eq!(diagnostics.records, 0);
     }
 
     #[cfg(unix)]
@@ -68601,7 +68795,8 @@ group_block_proven: false,
         };
         use r2o_controller::discovery::DiscoveryTarget;
         use r2o_controller::discovery::outcomes::{
-            Completion, Observation, Persistence, ProbeScope, ResultKind, plan_key, target_key,
+            Completion, Observation, Persistence, ProbeScope, ResultKind, plan_key, program_key,
+            target_key,
         };
         use std::time::{Duration, Instant};
 
@@ -68697,7 +68892,7 @@ group_block_proven: false,
         Completion::new(Observation {
             scope: Some(scope),
             plan: plan_key(plan_id),
-            program: plan_key(program),
+            program: program_key(program),
             target: target_key(&targets[0]),
             result: ResultKind::Application,
             applied: true,

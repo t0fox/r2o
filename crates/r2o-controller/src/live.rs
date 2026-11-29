@@ -1,5 +1,5 @@
 use crate::catalog::{Catalog, CatalogError, DomainGroup, DomainObservation};
-use crate::discovery::outcomes::{Diagnostics, Outcomes, PlanFamily, plan_key};
+use crate::discovery::outcomes::{Diagnostics, Outcomes, PlanFamily, plan_key, program_key};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -735,7 +735,12 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
             let plan = plans.get(&snapshot.plan);
             let state = match plan {
                 None => "plan_missing",
-                Some(plan) if plan_key(plan.text) != snapshot.program => "plan_changed",
+                Some(plan)
+                    if program_key(plan.text) != snapshot.program
+                        && plan_key(plan.text) != snapshot.program =>
+                {
+                    "plan_changed"
+                }
                 Some(plan) if !plan.enabled => "disabled",
                 Some(_) if snapshot.vetoed => "vetoed",
                 Some(_) if !snapshot.fresh => "stale",
@@ -752,7 +757,10 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
                 "plan_proto": plan.map(|plan| plan.proto),
                 "plan_family": plan.map(|plan| PlanFamily::classify(plan.text)),
                 "plan_enabled": plan.map(|plan| plan.enabled),
-                "program_match": plan.is_some_and(|plan| plan_key(plan.text) == snapshot.program),
+                "program_match": plan.is_some_and(|plan| {
+                    program_key(plan.text) == snapshot.program
+                        || plan_key(plan.text) == snapshot.program
+                }),
                 "scope": {
                     "route": route_hex(&snapshot.scope.path),
                     "port": snapshot.scope.port,
@@ -817,6 +825,7 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
     let events = [
         d.application,
         d.handshake,
+        d.transport_rejected,
         d.rejected,
         d.unknown,
         d.local_error,
@@ -828,6 +837,7 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
         "events": events,
         "application": d.application,
         "handshake": d.handshake,
+        "transport_rejected": d.transport_rejected,
         "rejected": d.rejected,
         "unknown": d.unknown,
         "local_error": d.local_error,

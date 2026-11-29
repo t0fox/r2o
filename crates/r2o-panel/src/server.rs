@@ -1465,6 +1465,7 @@ fn merge_live_recipe_diagnostics(
         "events",
         "application",
         "handshake",
+        "transport_rejected",
         "rejected",
         "unknown",
         "local_error",
