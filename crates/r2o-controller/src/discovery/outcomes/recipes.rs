@@ -73,7 +73,10 @@ pub struct RecipeDiagnostics {
     pub duplicate_snapshots: u32,
     pub evicted: u32,
     pub lookups: u32,
+    pub selected: u32,
     pub last_rows: u8,
+    pub last_candidates: u8,
+    pub last_applicable: u8,
     pub last_ns: u64,
     pub last_rejection: Option<RecipeRejection>,
     pub rejections: RejectionCounts,
@@ -86,6 +89,7 @@ pub struct RejectionCounts {
     pub incompatible_scope: u32,
     pub no_fresh_success: u32,
     pub negative_evidence: u32,
+    pub inapplicable: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -96,6 +100,7 @@ pub enum RecipeRejection {
     IncompatibleScope,
     NoFreshSuccess,
     NegativeEvidence,
+    Inapplicable,
 }
 
 #[derive(Default)]
@@ -156,17 +161,34 @@ impl Outcomes {
         target: u64,
         now: u64,
     ) -> Result<Recipe, RecipeRejection> {
+        self.preferred_recipe_with(scope, target, now, Some)
+            .map(|(recipe, _)| recipe)
+    }
+
+    /// Select the best fresh recipe that also materializes through `apply`.
+    /// Duplicate `(scope, recipe.id)` rows share one applicability check, while
+    /// every target-specific veto still blocks that recipe.
+    pub fn preferred_recipe_with<T>(
+        &mut self,
+        scope: Option<ProbeScope>,
+        target: u64,
+        now: u64,
+        mut apply: impl FnMut(Recipe) -> Option<T>,
+    ) -> Result<(Recipe, T), RecipeRejection> {
         let started = Instant::now();
         let d = &mut self.diagnostics.recipe;
         d.lookups = d.lookups.saturating_add(1);
         d.last_rows = 0;
+        d.last_candidates = 0;
+        d.last_applicable = 0;
         let result = (|| {
             if self.recipes.len == 0 {
                 return Err(RecipeRejection::Empty);
             }
             let scope = scope.ok_or(RecipeRejection::UnknownRoute)?;
+            type Rank = (u16, u64, Reverse<u8>, Reverse<u16>, u64);
             let mut blocked = [None; LIMIT];
-            let mut eligible = [None; LIMIT];
+            let mut eligible: [Option<(Rank, Recipe)>; LIMIT] = [None; LIMIT];
             let mut blocked_count = 0;
             let mut eligible_count = 0;
             let mut matched_scope = false;
@@ -180,7 +202,7 @@ impl Outcomes {
                 let Some(r) = e.recipe.get() else {
                     continue;
                 };
-                if e.rejected_here(target, now) {
+                if e.rejected_here(target, now) && !blocked[..blocked_count].contains(&Some(r)) {
                     blocked[blocked_count] = Some(r);
                     blocked_count += 1;
                 }
@@ -195,24 +217,55 @@ impl Outcomes {
                         Reverse(e.average_ms),
                         r.id(),
                     );
-                    eligible[eligible_count] = Some((rank, r));
-                    eligible_count += 1;
+                    if let Some(index) = eligible[..eligible_count]
+                        .iter()
+                        .position(|slot| slot.is_some_and(|(_, existing)| existing.id() == r.id()))
+                    {
+                        if eligible[index].is_some_and(|(existing, _)| rank > existing) {
+                            eligible[index] = Some((rank, r));
+                        }
+                    } else if eligible_count < LIMIT {
+                        eligible[eligible_count] = Some((rank, r));
+                        eligible_count += 1;
+                    }
                 }
             }
+            d.last_candidates = eligible_count as u8;
             if !matched_scope {
                 return Err(RecipeRejection::IncompatibleScope);
             }
             if eligible_count == 0 {
                 return Err(RecipeRejection::NoFreshSuccess);
             }
-            eligible[..eligible_count]
-                .iter()
-                .copied()
-                .flatten()
-                .filter(|(_, r)| !blocked[..blocked_count].contains(&Some(*r)))
-                .max_by_key(|(rank, _)| *rank)
-                .map(|(_, r)| r)
-                .ok_or(RecipeRejection::NegativeEvidence)
+            let mut blocked_only = true;
+            loop {
+                let mut best = None;
+                for index in 0..eligible_count {
+                    let Some((rank, recipe)) = eligible[index] else {
+                        continue;
+                    };
+                    if blocked[..blocked_count].contains(&Some(recipe)) {
+                        continue;
+                    }
+                    blocked_only = false;
+                    if best.is_none_or(|(_, best_rank, _)| rank > best_rank) {
+                        best = Some((index, rank, recipe));
+                    }
+                }
+                let Some((index, _, recipe)) = best else {
+                    return Err(if blocked_only {
+                        RecipeRejection::NegativeEvidence
+                    } else {
+                        RecipeRejection::Inapplicable
+                    });
+                };
+                eligible[index] = None;
+                if let Some(value) = apply(recipe) {
+                    d.last_applicable = 1;
+                    d.selected = d.selected.saturating_add(1);
+                    return Ok((recipe, value));
+                }
+            }
         })();
         d.last_rejection = result.as_ref().err().copied();
         if let Err(reason) = result {
@@ -223,6 +276,7 @@ impl Outcomes {
                 RecipeRejection::IncompatibleScope => &mut counts.incompatible_scope,
                 RecipeRejection::NoFreshSuccess => &mut counts.no_fresh_success,
                 RecipeRejection::NegativeEvidence => &mut counts.negative_evidence,
+                RecipeRejection::Inapplicable => &mut counts.inapplicable,
             };
             *counter = counter.saturating_add(1);
         }

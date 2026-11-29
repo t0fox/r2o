@@ -114,6 +114,16 @@ fn tcp_order_nfq_lifecycle() {
             }
             client
         });
+        let begin = || -> Option<discovery_outcomes::ProbeScope> { None };
+        let record = |_: &str,
+                      _: &Result<r2o_controller::fetch::FetchResult, String>,
+                      _: bool,
+                      _: R2oCandidateTrialEvidence,
+                      _: usize,
+                      _: Instant,
+                      _: Option<discovery_outcomes::ProbeScope>,
+                      _: Option<r2o_controller::tcp_order::Recipe>| {};
+        let mut tried = Vec::new();
         let result = r2o_run_tcp_order_experiment(
             &target,
             &experiment,
@@ -124,11 +134,15 @@ fn tcp_order_nfq_lifecycle() {
             &AtomicBool::new(false),
             &AtomicUsize::new(0),
             started + Duration::from_secs(28),
+            &begin,
+            &record,
+            &mut tried,
+            3,
             &mut probes,
         );
         drop(commands);
         let client = service.join().unwrap();
-        let (text, fetch) = result.expect("exact executed plan and full HTTPS proof");
+        let (text, fetch, _recipe) = result.expect("exact executed plan and full HTTPS proof");
         (text, fetch, client)
     });
     if mode == "direct" {

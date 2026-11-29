@@ -88,6 +88,37 @@ fn recipe_selection_reads_each_index_once_and_applies_late_vetoes() {
     assert_eq!(h.diagnostics().recipe.last_rows, 8);
 }
 #[test]
+fn applicable_selection_skips_incompatible_late_vetoed_and_repeated_rows() {
+    let mut h = Outcomes::default();
+    let a = recipe(1);
+    let b = recipe(2);
+    record(&mut h, 1, Some(a), ResultKind::Application, 100);
+    record(&mut h, 1, Some(a), ResultKind::Application, 101);
+    record(&mut h, 2, Some(b), ResultKind::Application, 102);
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 1, 110), Ok(a));
+    assert_eq!(
+        h.preferred_recipe_with(Some(SCOPE), 1, 110, |r| (r == b).then_some(9)),
+        Ok((b, 9))
+    );
+    assert_eq!(h.diagnostics().recipe.last_candidates, 2);
+    assert_eq!(h.diagnostics().recipe.selected, 1);
+
+    record(&mut h, 1, Some(a), ResultKind::Rejected, 111);
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 1, 112), Ok(b));
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 2, 112), Ok(a));
+
+    let mut none = Outcomes::default();
+    record(&mut none, 1, Some(a), ResultKind::Application, 100);
+    assert_eq!(
+        none.preferred_recipe_with(Some(SCOPE), 1, 101, |_| None::<()>),
+        Err(RecipeRejection::Inapplicable)
+    );
+    assert_eq!(none.diagnostics().recipe.last_candidates, 1);
+    assert_eq!(none.diagnostics().recipe.last_applicable, 0);
+    assert_eq!(none.diagnostics().recipe.rejections.inapplicable, 1);
+}
+
+#[test]
 fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
     let mut h = Outcomes::default();
     let scope = ProbeScope {

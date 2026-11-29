@@ -11423,8 +11423,36 @@ fn r2o_tcp_order_peer_failure(result: &Result<r2o_controller::fetch::FetchResult
     }
 }
 
-/// Two strict controls share the measured partition; only observed failures
-/// of both authorize one further permutation in this Discovery episode.
+/// Строит переносимый рецепт из измеренного плана для текущего ClientHello.
+/// Исходный план должен содержать один разрез и не содержать готовый порядок.
+#[cfg(unix)]
+fn r2o_recipe_from_measured(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    hello: Option<&[u8]>,
+    text: &str,
+    send_cap: usize,
+    order: r2o_controller::tcp_order::Order,
+) -> Option<r2o_controller::tcp_order::Recipe> {
+    let hello = hello?;
+    r2o_controller::tcp_order::Experiment::from_measured(target, hello, text, send_cap)?
+        .recipe(order)
+}
+
+#[cfg(unix)]
+type R2oOrderAttemptRecorder<'a> = dyn Fn(
+        &str,
+        &Result<r2o_controller::fetch::FetchResult, String>,
+        bool,
+        R2oCandidateTrialEvidence,
+        usize,
+        std::time::Instant,
+        Option<discovery_outcomes::ProbeScope>,
+        Option<r2o_controller::tcp_order::Recipe>,
+    ) + 'a;
+
+/// Два строгих контроля используют тот же измеренный разрез; только
+/// наблюдённый отказ обоих разрешает ещё одну перестановку в этом поиске.
+/// Каждая исполненная попытка отдельно передаётся в существующий учёт исходов.
 #[cfg(unix)]
 fn r2o_run_tcp_order_experiment(
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -11436,11 +11464,27 @@ fn r2o_run_tcp_order_experiment(
     cancel: &AtomicBool,
     dropped_events: &AtomicUsize,
     deadline: std::time::Instant,
+    begin_attempt: &dyn Fn() -> Option<discovery_outcomes::ProbeScope>,
+    record_attempt: &R2oOrderAttemptRecorder<'_>,
+    tried: &mut Vec<u64>,
+    max_probes: usize,
     probes: &mut usize,
-) -> Option<(String, r2o_controller::fetch::FetchResult)> {
+) -> Option<(
+    String,
+    r2o_controller::fetch::FetchResult,
+    Option<r2o_controller::tcp_order::Recipe>,
+)> {
+    use r2o_controller::tcp_order::Order;
     let destination = target.endpoint.parse().ok()?;
     let encoding = r2o_controller::fetch::r2o_d2o_verification_encoding(probe_path);
-    for (index, name) in ["forward", "reverse", "mixed"].into_iter().enumerate() {
+    for (index, name, order) in [
+        (0, "forward", Order::Forward),
+        (1, "reverse", Order::Reverse),
+        (2, "mixed", Order::Mixed),
+    ] {
+        if *probes >= max_probes {
+            continue;
+        }
         let now = std::time::Instant::now();
         if cancel.load(Ordering::Relaxed)
             || deadline.saturating_duration_since(now) < std::time::Duration::from_secs(10)
@@ -11452,13 +11496,24 @@ fn r2o_run_tcp_order_experiment(
         } else {
             experiment.control(index == 1)?
         };
+        // Одинаковый текст уже проверялся в этом поиске: не тратим пробу повторно.
+        let key = r2o_controller::r2o_fallback::tried_key(&text);
+        if tried.contains(&key) {
+            println!(
+                "TCP order {} {}: {name} already measured in this search",
+                target.host, destination
+            );
+            continue;
+        }
         *probes += 1;
         let candidate = r2o_prepare_discovery_candidate(target, &text).ok()?;
         println!(
             "TCP order {} {}: built {name}, plan={:02x?}",
             target.host, destination, candidate.plan_id
         );
-        let before = dropped_events.load(Ordering::Relaxed);
+        let route_before = begin_attempt();
+        let started = std::time::Instant::now();
+        let before = dropped_events.load(Ordering::Relaxed) as u32;
         let (result, applied, established) = r2o_family_recovery_sibling_trial_with_ech_state(
             target,
             destination,
@@ -11475,9 +11530,30 @@ fn r2o_run_tcp_order_experiment(
             encoding,
             Some(deadline),
         );
+        let dropped_after = dropped_events.load(Ordering::Relaxed) as u32;
+        let recipe = experiment.recipe(order);
+        tried.push(key);
+        record_attempt(
+            &text,
+            &result,
+            applied,
+            R2oCandidateTrialEvidence {
+                transport_established: established,
+                local_limit: result
+                    .as_ref()
+                    .is_ok_and(|fetch| fetch.r2o_volume_observation.local_limit),
+                dropped_before: before,
+                dropped_after,
+                ..Default::default()
+            },
+            1,
+            started,
+            route_before,
+            recipe,
+        );
         let correlated = applied
             && established
-            && dropped_events.load(Ordering::Relaxed) == before
+            && dropped_after == before
             && !cancel.load(Ordering::Relaxed)
             && std::time::Instant::now() < deadline;
         if correlated && result.as_ref().is_ok_and(r2o_named_https_verified) {
@@ -11485,7 +11561,7 @@ fn r2o_run_tcp_order_experiment(
                 "TCP order {} {}: {name} applied and HTTPS verified",
                 target.host, destination
             );
-            return result.ok().map(|fetch| (text, fetch));
+            return result.ok().map(|fetch| (text, fetch, recipe));
         }
         if !correlated || !r2o_tcp_order_peer_failure(&result) {
             println!(
@@ -18544,7 +18620,8 @@ impl DiscoveryWorker {
                  evidence: R2oCandidateTrialEvidence,
                  probes: usize,
                  started: std::time::Instant,
-                 route_before: Option<discovery_outcomes::ProbeScope>| {
+                 route_before: Option<discovery_outcomes::ProbeScope>,
+                 recipe: Option<r2o_controller::tcp_order::Recipe>| {
                     if !learn_tls || probes == 0 {
                         return None;
                     }
@@ -18572,7 +18649,8 @@ impl DiscoveryWorker {
                             transport_established: evidence.transport_established,
                             probes,
                             elapsed,
-                        });
+                        })
+                        .with_recipe(recipe);
                     observation.commit(
                         &mut outcomes
                             .lock()
@@ -18875,6 +18953,7 @@ impl DiscoveryWorker {
                                 attempts,
                                 attempt_started,
                                 route_before,
+                                None,
                             );
                             if applied && attempts > 0 {
                                 own_tried.push(candidate.key);
@@ -19273,6 +19352,7 @@ group_block_proven: false,
                                 attempts,
                                 attempt_started,
                                 route_before,
+                                None,
                             );
                         }
                         if r2o_family_recovery_decision(&result, applied)
@@ -19430,6 +19510,7 @@ group_block_proven: false,
                             attempts,
                             attempt_started,
                             route_before,
+                            None,
                         );
                     }
                     let verified = r2o_family_recovery_decision(&result, applied)
@@ -19662,6 +19743,17 @@ group_block_proven: false,
                 }
             }
             probe_counts.candidates = probe_counts.candidates.saturating_add(candidate_attempts);
+            let primary_recipe = (learn_tls && !primary_from_owned_fallback)
+                .then(|| {
+                    r2o_recipe_from_measured(
+                        &target,
+                        client_hello.as_deref(),
+                        plan_text,
+                        runner_send_cap.load(Ordering::Relaxed),
+                        r2o_controller::tcp_order::Order::Forward,
+                    )
+                })
+                .flatten();
             if learn_tls && let Some(id) = r2o_catalog_plan_id(plan_text) {
                 record_attempt(
                     &id,
@@ -19672,6 +19764,7 @@ group_block_proven: false,
                     candidate_attempts,
                     attempt_started,
                     route_before,
+                    primary_recipe,
                 );
             }
             let mut probes_used = probe_counts.candidates;
@@ -19731,56 +19824,257 @@ group_block_proven: false,
                     && candidate_evidence.dropped_before == candidate_evidence.dropped_after
                     && candidate_evidence.transport_established
                     && r2o_control_wire() == control::WireProfile::V48
-                    && r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls) >= 3
                     && let (Some(hello), Some(has_timestamp)) =
                         (client_hello.as_deref(), client_has_tcp_timestamps)
-                    && let Some(experiment) = r2o_controller::tcp_order::Experiment::from_measured(
-                        &target,
-                        hello,
-                        plan_text,
-                        runner_send_cap.load(Ordering::Relaxed),
-                    )
                 {
-                    let mut order_probes = 0;
-                    let ordered = r2o_run_tcp_order_experiment(
-                        &target,
-                        &experiment,
-                        &probe_path,
-                        confirm_mark,
-                        &commands,
-                        has_timestamp,
-                        &cancel,
-                        &dropped_events,
-                        runner_started + R2O_DISCOVERY_TASK_LIFETIME,
-                        &mut order_probes,
-                    );
-                    if r2o_controller::diagnostics::memory_active() {
-                        let mut searches = runner_searches
+                    let send_cap = runner_send_cap.load(Ordering::Relaxed);
+                    // Подсказка допускается отдельно от трёх холодных
+                    // контролей: нужен только остаток на её собственную попытку.
+                    let preferred_recipe = if learn_tls
+                        && r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls)
+                            >= 1 + usize::from(client_hello.is_some())
+                    {
+                        let tried = &discovery_tried;
+                        outcomes
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        searches.tcp_order_experiments =
-                            searches.tcp_order_experiments.saturating_add(1);
-                        searches.tcp_order_probes = searches
-                            .tcp_order_probes
-                            .saturating_add(order_probes as u64);
-                        searches.tcp_order_confirmations = searches
-                            .tcp_order_confirmations
-                            .saturating_add(u64::from(ordered.is_some()));
-                    }
-                    probe_counts.candidates += order_probes;
-                    if let Some((text, fetch)) = ordered {
-                        outcome.plan_text = Some(text);
-                        outcome.group_block_proven = false;
-                        outcome.retry_after = None;
-                        outcome
-                            .detail
-                            .push_str("; порядок TCP подтверждён полным HTTPS-обменом");
-                        return r2o_confirm_discovery_outcome_checked(
-                            outcome,
-                            Ok(fetch),
-                            true,
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .preferred_recipe_with(
+                                probe_scope,
+                                target_key(),
+                                r2o_outcome_wall_time(),
+                                |recipe| {
+                                    let text = recipe.materialize(&target, hello, send_cap)?;
+                                    (!tried
+                                        .contains(&r2o_controller::r2o_fallback::tried_key(&text)))
+                                    .then_some(text)
+                                },
+                            )
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some((recipe, recipe_text)) = preferred_recipe {
+                        runner_searches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update(
+                                &target,
+                                "проверяем рецепт синтеза",
+                                1,
+                                probe_counts.total(),
+                                &r2o_discovery_plan_candidate(&recipe_text),
+                                "переносимый рецепт из истории исходов",
+                            );
+                        r2o_discovery_record_plan_progress(
                             &runner_searches,
+                            &target,
+                            &recipe_text,
+                            "рецепт синтеза",
+                            "проверяется на пробном потоке",
+                            "границы SNI и объём отправки пересчитаны для текущего потока",
                         );
+                        let progress_base = probe_counts.total();
+                        let mut recipe_progress =
+                            |attempt: usize, total: usize, application: &str, result: &str| {
+                                runner_searches
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .update_candidate_progress(
+                                        &target,
+                                        progress_base.saturating_add(attempt),
+                                        application,
+                                        &format!("проверка рецепта {attempt}/{total}: {result}"),
+                                    );
+                            };
+                        let route_before = begin_attempt();
+                        let attempt_started = std::time::Instant::now();
+                        let (recipe_result, recipe_applied, recipe_attempts, recipe_evidence) =
+                            r2o_run_discovery_candidate_trial_with_progress(
+                                &target,
+                                &recipe_text,
+                                &probe_path,
+                                mark,
+                                confirm_mark,
+                                &commands,
+                                client_hello.as_deref(),
+                                client_has_tcp_timestamps,
+                                r2o_discovery_client_alpn_verification_allowed(
+                                    &target,
+                                    client_hello.as_deref(),
+                                    &probe_path,
+                                    client_alpn_handshake_blocked,
+                                    outcome.volume_recovery || cached_volume_cut,
+                                ),
+                                ech_config.as_ref(),
+                                &runner_resource_memory,
+                                r2o_discovery_remaining_probes(
+                                    &probe_counts,
+                                    probe_cap,
+                                    ordinary_tls,
+                                ),
+                                None,
+                                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                                false,
+                                trial_policy.single(),
+                                false,
+                                Some(&dropped_events),
+                                &mut recipe_progress,
+                            );
+                        probe_counts.candidates =
+                            probe_counts.candidates.saturating_add(recipe_attempts);
+                        if recipe_attempts > 0 {
+                            discovery_tried
+                                .push(r2o_controller::r2o_fallback::tried_key(&recipe_text));
+                        }
+                        if learn_tls && let Some(id) = r2o_catalog_plan_id(&recipe_text) {
+                            record_attempt(
+                                &id,
+                                &recipe_text,
+                                &recipe_result,
+                                recipe_applied,
+                                recipe_evidence,
+                                recipe_attempts,
+                                attempt_started,
+                                route_before,
+                                Some(recipe),
+                            );
+                        }
+                        let recipe_verified = !recipe_evidence.layered_rx_handled
+                            && r2o_family_recovery_decision(&recipe_result, recipe_applied)
+                                == R2oFamilyRecoveryDecision::Verified;
+                        runner_searches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update_candidate_verify(
+                                &target,
+                                &recipe_result,
+                                recipe_applied,
+                                recipe_verified,
+                                recipe_evidence.transport_established,
+                            );
+                        let (application, last_result) = r2o_discovery_plan_result(
+                            &recipe_result,
+                            recipe_applied,
+                            recipe_verified,
+                        );
+                        r2o_discovery_record_plan_progress(
+                            &runner_searches,
+                            &target,
+                            &recipe_text,
+                            "рецепт синтеза",
+                            &application,
+                            &last_result,
+                        );
+                        if recipe_verified {
+                            outcome.plan_text = Some(recipe_text);
+                            outcome.group_block_proven = false;
+                            outcome.retry_after = None;
+                            outcome.detail.push_str(
+                                "; рецепт синтеза подтверждён полным HTTPS-обменом и точным APPLIED",
+                            );
+                            return r2o_confirm_discovery_outcome_checked(
+                                outcome,
+                                recipe_result,
+                                recipe_applied,
+                                &runner_searches,
+                            );
+                        }
+                        if recipe_result.as_ref().is_ok_and(|fetch| {
+                            fetch.cloudflare_challenge
+                                || fetch.http_outcome
+                                    == r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
+                        }) {
+                            outcome.plan_text = Some(recipe_text);
+                            let mut outcome = r2o_confirm_discovery_outcome_checked(
+                                outcome,
+                                recipe_result,
+                                recipe_applied,
+                                &runner_searches,
+                            );
+                            outcome.retry_after = Some(R2O_DISCOVERY_CHALLENGE_RETRY);
+                            return outcome;
+                        }
+                    }
+                    if r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls) >= 3
+                        && let Some(experiment) =
+                            r2o_controller::tcp_order::Experiment::from_measured(
+                                &target, hello, plan_text, send_cap,
+                            )
+                    {
+                        let mut order_probes = 0;
+                        let record_order_attempt = |text: &str,
+                                                    result: &Result<
+                            r2o_controller::fetch::FetchResult,
+                            String,
+                        >,
+                                                    applied: bool,
+                                                    evidence: R2oCandidateTrialEvidence,
+                                                    probes: usize,
+                                                    started: std::time::Instant,
+                                                    route_before: Option<
+                            discovery_outcomes::ProbeScope,
+                        >,
+                                                    recipe: Option<
+                            r2o_controller::tcp_order::Recipe,
+                        >| {
+                            if let Some(id) = r2o_catalog_plan_id(text) {
+                                record_attempt(
+                                    &id,
+                                    text,
+                                    result,
+                                    applied,
+                                    evidence,
+                                    probes,
+                                    started,
+                                    route_before,
+                                    recipe,
+                                );
+                            }
+                        };
+                        let ordered = r2o_run_tcp_order_experiment(
+                            &target,
+                            &experiment,
+                            &probe_path,
+                            confirm_mark,
+                            &commands,
+                            has_timestamp,
+                            &cancel,
+                            &dropped_events,
+                            runner_started + R2O_DISCOVERY_TASK_LIFETIME,
+                            &begin_attempt,
+                            &record_order_attempt,
+                            &mut discovery_tried,
+                            r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                            &mut order_probes,
+                        );
+                        if r2o_controller::diagnostics::memory_active() {
+                            let mut searches = runner_searches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            searches.tcp_order_experiments =
+                                searches.tcp_order_experiments.saturating_add(1);
+                            searches.tcp_order_probes = searches
+                                .tcp_order_probes
+                                .saturating_add(order_probes as u64);
+                            searches.tcp_order_confirmations = searches
+                                .tcp_order_confirmations
+                                .saturating_add(u64::from(ordered.is_some()));
+                        }
+                        probe_counts.candidates += order_probes;
+                        if let Some((text, fetch, _recipe)) = ordered {
+                            outcome.plan_text = Some(text);
+                            outcome.group_block_proven = false;
+                            outcome.retry_after = None;
+                            outcome
+                                .detail
+                                .push_str("; порядок TCP подтверждён полным HTTPS-обменом");
+                            return r2o_confirm_discovery_outcome_checked(
+                                outcome,
+                                Ok(fetch),
+                                true,
+                                &runner_searches,
+                            );
+                        }
                     }
                 }
                 let primary_untranslatable = r2o_discovery_plan_untranslatable(&result);
@@ -19906,6 +20200,7 @@ group_block_proven: false,
                             attempts,
                             attempt_started,
                             route_before,
+                            None,
                         );
                     }
                     let verified = r2o_family_recovery_decision(&result, applied)
@@ -54220,6 +54515,65 @@ mod tests {
         if let Ok(path) = std::env::var("R2O_MEASURED_SPLIT_DIFF_OUTPUT") {
             std::fs::write(path, output).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measured_recipe_remeasures_a_new_name_and_send_cap() {
+        use r2k_core::control::SHAPE_MODERN;
+        use r2o_controller::tcp_order::Order;
+
+        let target = |host: &str| r2o_controller::discovery::DiscoveryTarget {
+            host: host.into(),
+            endpoint: "198.51.100.44:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 1,
+        };
+        let first = target("recipe-first.example");
+        let first_hello = r2o_controller::hello::modern_client_hello(&first.host).unwrap();
+        let first_sni = r2k_core::tls::complete_sni(&first_hello).unwrap();
+        let cut = first_sni.start + 1;
+        let measured = super::r2o_discovery_measured_split_plan(
+            super::Verdict::Prefix,
+            true,
+            Some(cut),
+            first_hello.len(),
+            60_000,
+            1500,
+        )
+        .unwrap();
+        let recipe = super::r2o_recipe_from_measured(
+            &first,
+            Some(&first_hello),
+            &measured,
+            1500,
+            Order::Forward,
+        )
+        .unwrap();
+
+        let second = target("recipe-second-with-a-longer-name.example");
+        let second_hello = r2o_controller::hello::modern_client_hello(&second.host).unwrap();
+        let second_sni = r2k_core::tls::complete_sni(&second_hello).unwrap();
+        let text = recipe.materialize(&second, &second_hello, 1500).unwrap();
+        let plan =
+            r2k_core::plan::Plan::parse(&r2o_controller::plan_text::compile_text(&text).unwrap())
+                .unwrap();
+        assert_eq!(plan.splits[0].offset as usize, second_sni.start + 1);
+        assert_eq!(plan.tcp_order.as_ref().unwrap().segments, [1, 2]);
+        assert_eq!(plan.segment_size, 1400);
+        assert_eq!(plan.tcp_order.as_ref().unwrap().host, second.host);
+        assert!(
+            super::r2o_recipe_from_measured(
+                &second,
+                Some(&second_hello),
+                &measured,
+                1500,
+                Order::Forward,
+            )
+            .is_none(),
+            "измерение с другим SNI не должно становиться рецептом для этой цели"
+        );
     }
 
     #[cfg(unix)]
