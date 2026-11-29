@@ -1,12 +1,13 @@
-//! Compact, versioned view of an existing executable plan.
+//! Компактное представление существующего исполняемого плана.
 //!
-//! The plan text remains the source of truth. This module extracts only the
-//! metadata needed to identify the family and composite directives; it never
-//! copies payload bytes, creates another executable plan or changes catalog
-//! serialization. The same model is derived on demand for a saved `Plan`, while
-//! a 16-bit tag can outlive the plan in the bounded outcomes history.
+//! Текст плана остаётся источником исполняемой конфигурации. Подробная
+//! модель описывает состав плана без копирования полезной нагрузки.
+//! В ограниченной истории остаётся 16-битный тег.
 
 use super::outcomes::PlanFamily;
+use crate::plan_text::{
+    MAX_DIRECTIVES, MAX_FAKES, MAX_LINE_BYTES, MAX_PAYLOADS, MAX_POISONS, MAX_SPLITS, anchor,
+};
 use serde::Serialize;
 
 pub const SCHEMA: u8 = 2;
@@ -54,7 +55,7 @@ pub struct SeqOvlModel {
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct PlanModel {
+pub struct PlanModel<'a> {
     pub schema: u8,
     pub family: PlanFamily,
     pub transport: u8,
@@ -65,8 +66,16 @@ pub struct PlanModel {
     pub poison_count: u8,
     pub seqovl_count: u8,
     pub segment: u16,
-    pub pace_us: u16,
-    pub settle_us: u16,
+    pub pace_us: u32,
+    pub settle_us: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragment_mode: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_length: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<PlanScope<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,16 +84,44 @@ pub struct PlanModel {
     pub fake: Option<FakeModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seqovl: Option<SeqOvlModel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<PlanComponent<'a>>,
 }
 
-impl PlanModel {
-    /// Full view used by `/api/status` and tests. It never leaves the process
-    /// as part of the catalog and is derived from the existing plan text.
-    pub fn from_text(text: &str) -> Self {
-        Self::parse(text, true)
+#[derive(Clone, Debug, Serialize)]
+pub struct PlanScope<'a> {
+    pub endpoint: &'a str,
+    pub host: &'a str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanComponent<'a> {
+    Split {
+        anchor: &'a str,
+        offset: i16,
+    },
+    Pad64(Pad64Model),
+    Fake(FakeModel),
+    Poison {
+        id: u16,
+        options: Vec<&'a str>,
+    },
+    PayloadSlice {
+        id: u16,
+        source: u16,
+        offset: u32,
+        length: u16,
+    },
+}
+
+impl<'a> PlanModel<'a> {
+    /// Подробное описание сохранённого плана для `/api/status`.
+    pub fn from_text(text: &'a str) -> Self {
+        Self::parse::<true>(text)
     }
 
-    pub(crate) fn from_catalog_text(text: &str, proto: &str) -> Self {
+    pub(crate) fn from_catalog_text(text: &'a str, proto: &str) -> Self {
         let mut model = Self::from_text(text);
         model.family = Self::catalog_protocol_family(proto).unwrap_or(model.family);
         model
@@ -95,24 +132,21 @@ impl PlanModel {
     }
 
     fn catalog_protocol_family(proto: &str) -> Option<PlanFamily> {
-        // DNS address plans retain the TCP split or UDP fragment program.
-        // The catalog protocol describes the measured use of that program.
+        // Протокол каталога описывает назначение адресного плана DNS.
+        // Его текст сохраняет разрез TCP или фрагментацию UDP.
         (proto == "dns").then_some(PlanFamily::Dns)
     }
 
-    /// Allocation-free tag for the terminal discovery event path. Only the
-    /// family and composition fields that fit the versioned history tag are
-    /// collected here.
-    pub fn tag_from_text(text: &str) -> u16 {
+    /// Тег семейства и состава для истории без выделения памяти.
+    pub fn tag_from_text(text: &'a str) -> u16 {
         Self::compact(text).tag()
     }
 
-    pub(super) fn compact(text: &str) -> Self {
-        Self::parse(text, false)
+    pub(super) fn compact(text: &'a str) -> Self {
+        Self::parse::<false>(text)
     }
 
-    /// Compact history tag. The full model remains available while the plan
-    /// exists; this tag keeps the family and composition after a plan is gone.
+    /// Тег сохраняет семейство и признаки состава после удаления плана.
     pub fn tag(&self) -> u16 {
         let family = self.family as u16;
         let flags = u16::from(self.pad64_count > 0)
@@ -128,14 +162,16 @@ impl PlanModel {
             | ((flags & 0x7f) << 9)
     }
 
-    fn parse(text: &str, detailed: bool) -> Self {
+    fn parse<const DETAILED: bool>(text: &'a str) -> Self {
         let mut model = Self {
             schema: SCHEMA,
             family: PlanFamily::classify(text),
             transport: 6,
             ..Self::default()
         };
+        let mut payloads = 0_u8;
         for raw in text.lines() {
+            let details = DETAILED && raw.len() <= MAX_LINE_BYTES;
             let mut parts = raw.split_whitespace();
             let Some(head) = parts.next() else {
                 continue;
@@ -147,59 +183,119 @@ impl PlanModel {
                     }
                 }
                 "segment" => model.segment = parse_u16(parts.next()),
-                "pace" | "delay" => model.pace_us = parse_u16(parts.next()),
-                "settle" => model.settle_us = parse_u16(parts.next()),
+                "pace" => model.pace_us = parse_u32(parts.next()),
+                "settle" => model.settle_us = parse_u32(parts.next()),
+                "delay" if details => model.delay_us = parts.next().and_then(|v| v.parse().ok()),
                 "split" => {
                     model.split_count = model.split_count.saturating_add(1);
                     model.flags |= FLAG_SPLIT;
+                    if details
+                        && usize::from(model.split_count) <= MAX_SPLITS
+                        && let Some(point) = parts.next()
+                        && anchor(point).is_some()
+                        && let Some(offset) =
+                            parts.next().and_then(|value| value.parse::<i16>().ok())
+                    {
+                        model.components.push(PlanComponent::Split {
+                            anchor: point,
+                            offset,
+                        });
+                    }
                 }
                 "order" => {
                     model.flags |= FLAG_ORDER;
-                    if detailed {
-                        let order = parts.collect::<Vec<_>>().join(" ");
-                        if !order.is_empty() {
-                            let mut order = order;
-                            order.truncate(32);
-                            model.order = Some(order);
-                        }
+                    if details && let Some(order) = parts.next() {
+                        let end = order.floor_char_boundary(order.len().min(32));
+                        model.order = Some(order[..end].to_owned());
                     }
                 }
+                "payload" if details => payloads = payloads.saturating_add(1),
                 "payload-pad64" | "payload-pad" => {
                     model.pad64_count = model.pad64_count.saturating_add(1);
                     model.flags |= FLAG_PAD64;
-                    if detailed && model.pad64.is_none() {
-                        model.pad64 = Some(Pad64Model {
+                    if details {
+                        payloads = payloads.saturating_add(1);
+                    }
+                    if details && usize::from(payloads) <= MAX_PAYLOADS {
+                        let pad = Pad64Model {
                             block: parse_u16(parts.next()),
                             length: parse_u16(parts.next()),
                             fill: parse_u8(parts.next()),
                             prefix: parts.next().is_some(),
-                        });
+                        };
+                        if model.pad64.is_none() {
+                            model.pad64 = Some(pad);
+                        } else {
+                            model.components.push(PlanComponent::Pad64(pad));
+                        }
                     }
                 }
                 "fake" => {
                     model.fake_count = model.fake_count.saturating_add(1);
                     model.flags |= FLAG_FAKE;
-                    if detailed && model.fake.is_none() {
-                        model.fake = Some(parse_fake(parts));
+                    if details && usize::from(model.fake_count) <= MAX_FAKES {
+                        let fake = parse_fake(parts);
+                        if model.fake.is_none() {
+                            model.fake = Some(fake);
+                        } else {
+                            model.components.push(PlanComponent::Fake(fake));
+                        }
                     }
                 }
                 "poison" => {
                     model.poison_count = model.poison_count.saturating_add(1);
                     model.flags |= FLAG_POISON;
+                    if details
+                        && usize::from(model.poison_count) <= MAX_POISONS
+                        && let Some(id) = parts.next().and_then(|value| value.parse::<u16>().ok())
+                    {
+                        model.components.push(PlanComponent::Poison {
+                            id,
+                            options: parts.take(MAX_DIRECTIVES - 2).collect(),
+                        });
+                    }
                 }
                 "seqovl" => {
                     model.seqovl_count = model.seqovl_count.saturating_add(1);
                     model.flags |= FLAG_SEQOVL;
-                    if detailed && model.seqovl.is_none() {
+                    if details && model.seqovl.is_none() {
                         model.seqovl = Some(parse_seqovl(parts));
                     }
                 }
-                "payload-slice" => model.flags |= FLAG_PAYLOAD_SLICE,
-                "scope" => model.flags |= FLAG_SCOPED,
+                "payload-slice" => {
+                    model.flags |= FLAG_PAYLOAD_SLICE;
+                    if details {
+                        payloads = payloads.saturating_add(1);
+                        if usize::from(payloads) <= MAX_PAYLOADS {
+                            model.components.push(PlanComponent::PayloadSlice {
+                                id: parse_u16(parts.next()),
+                                source: parse_u16(parts.next()),
+                                offset: parse_u32(parts.next()),
+                                length: parse_u16(parts.next()),
+                            });
+                        }
+                    }
+                }
+                "scope" => {
+                    model.flags |= FLAG_SCOPED;
+                    if details && let (Some(endpoint), Some(host)) = (parts.next(), parts.next()) {
+                        model.scope = Some(PlanScope { endpoint, host });
+                    }
+                }
                 "guard" => model.flags |= FLAG_GUARD,
                 "oob" => model.flags |= FLAG_OOB,
-                "ipfrag" => model.flags |= FLAG_IPFRAG,
-                "udplen" => model.flags |= FLAG_UDPLEN,
+                "ipfrag" => {
+                    model.flags |= FLAG_IPFRAG;
+                    if details {
+                        model.fragment_mode = parts.next().and_then(|v| v.parse().ok());
+                    }
+                }
+                "udplen" => {
+                    model.flags |= FLAG_UDPLEN;
+                    if details {
+                        model.udp_length = parts.next().and_then(|v| v.parse().ok());
+                    }
+                }
                 "quicsplit" => model.flags |= FLAG_QUIC_SPLIT,
                 "quicdeny" => model.flags |= FLAG_QUIC_DENY,
                 _ => {}
@@ -228,8 +324,7 @@ impl PlanModel {
     }
 }
 
-/// Partial history metadata decoded from a tag. It is never used to rank or
-/// apply a plan; it only prevents family/composition from becoming unknown.
+/// Неполное описание из тега истории для диагностики.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct DecodedModel {
     pub schema: u8,
@@ -249,7 +344,8 @@ pub fn decode_tag(tag: u16) -> Option<DecodedModel> {
     }
     let family = PlanFamily::from_code(tag & 0x0f)?;
     let encoded_flags = (tag >> 9) & 0x7f;
-    let mut flags = 0;
+    let split_count = ((tag >> 6) & 0x07) as u8;
+    let mut flags = if split_count == 0 { 0 } else { FLAG_SPLIT };
     if encoded_flags & 1 != 0 {
         flags |= FLAG_PAD64;
     }
@@ -275,7 +371,7 @@ pub fn decode_tag(tag: u16) -> Option<DecodedModel> {
         schema: SCHEMA,
         family,
         flags,
-        split_count: ((tag >> 6) & 0x07) as u8,
+        split_count,
         partial: true,
     })
 }
@@ -323,6 +419,12 @@ fn parse_u8(value: Option<&str>) -> u8 {
 fn parse_u16(value: Option<&str>) -> u16 {
     value
         .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_u32(value: Option<&str>) -> u32 {
+    value
+        .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(0)
 }
 
@@ -446,5 +548,67 @@ mod tests {
             "r2o-plan 1 5\nproto tcp tls\nsplit payload_start +10\nsplit payload_start +20\n",
         );
         assert!(repeated.flags & FLAG_COMPOSITE != 0);
+    }
+
+    #[test]
+    fn composite_keeps_repeated_parameters_and_linked_references() {
+        let text = concat!(
+            "r2o-plan 1 15\nid 0123456789abcdef0123456789abcdef\nproto tcp tls\n",
+            "payload-pad64 1 64 15\npayload-pad64 2 32 7\npayload-slice 3 1 2 8\n",
+            "poison 1 badsum\npoison 2 ttl=3\n",
+            "fake payload=1 poison=1 repeats=1 gap_us=50 place=before\n",
+            "fake payload=2 poison=2 repeats=2 gap_us=1000 place=after\n",
+            "seqovl payload=3 poison=1\n",
+            "split hello_middle -4\nsplit sni_end +5\norder reverse\n",
+            "pace 70000\ndelay 80000\nsettle 90000\n",
+        );
+        let model = PlanModel::from_text(text);
+        assert_eq!(model.family, PlanFamily::Composite);
+        assert_eq!(model.tag(), PlanModel::tag_from_text(text));
+        let saved = serde_json::to_value(&model).unwrap();
+        assert_eq!(saved["pad64"]["block"], 1);
+        assert_eq!(saved["fake"]["payload"], 1);
+        assert_eq!(saved["seqovl"]["payload"], 3);
+        assert_eq!(saved["seqovl"]["poison"], 1);
+        assert_eq!(saved["pace_us"], 70000);
+        assert_eq!(saved["delay_us"], 80000);
+        assert_eq!(saved["settle_us"], 90000);
+        assert_eq!(
+            saved["components"],
+            serde_json::json!([
+                {"kind":"pad64","block":2,"length":32,"fill":7,"prefix":false},
+                {"kind":"payload_slice","id":3,"source":1,"offset":2,"length":8},
+                {"kind":"poison","id":1,"options":["badsum"]},
+                {"kind":"poison","id":2,"options":["ttl=3"]},
+                {"kind":"fake","payload":2,"poison":2,"repeats":2,"gap_us":1000,"place":"after","tls_mod":""},
+                {"kind":"split","anchor":"hello_middle","offset":-4},
+                {"kind":"split","anchor":"sni_end","offset":5},
+            ])
+        );
+        let compiled = crate::plan_text::compile_plan(text).unwrap();
+        let plan = compiled.plan();
+        assert_eq!(plan.splits.len(), 2);
+        assert_eq!(plan.fakes.len(), 2);
+        assert_eq!(plan.seq_overlays.len(), 1);
+    }
+
+    #[test]
+    fn quic_and_scoped_models_keep_parameters_without_changing_the_tag() {
+        let quic = "proto udp quic\nquicsplit 1\nipfrag 2\nudplen 1400\n";
+        let model = PlanModel::from_text(quic);
+        assert_eq!(model.family, PlanFamily::Quic);
+        assert_eq!(model.transport, 17);
+        assert_eq!(model.fragment_mode, Some(2));
+        assert_eq!(model.udp_length, Some(1400));
+        assert_eq!(model.tag(), PlanModel::tag_from_text(quic));
+        let scoped = PlanModel::from_text("proto tcp tls\nscope [2001:db8::1]:443 example.org\n");
+        let scope = scoped.scope.unwrap();
+        assert_eq!(scope.endpoint, "[2001:db8::1]:443");
+        assert_eq!(scope.host, "example.org");
+        let legacy = decode_tag(PlanModel::tag_from_text(
+            "proto tcp tls\nsplit sni_end +2\n",
+        ))
+        .unwrap();
+        assert_ne!(legacy.flags & FLAG_SPLIT, 0);
     }
 }

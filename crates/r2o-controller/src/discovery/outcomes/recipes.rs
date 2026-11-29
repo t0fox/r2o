@@ -306,12 +306,6 @@ impl Outcomes {
             ..self.diagnostics.recipe
         }
     }
-    pub(super) fn has_expired_recipe(&self, wall: u64) -> bool {
-        self.recipes
-            .rows()
-            .iter()
-            .any(|&i| !fresh(self.entries[usize::from(i)].recent(), wall))
-    }
     pub(super) fn rebuild_recipe_index(&mut self) {
         self.recipes = Index::default();
         for (i, e) in self.entries.iter().enumerate() {

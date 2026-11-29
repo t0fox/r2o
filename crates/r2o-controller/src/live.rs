@@ -555,10 +555,8 @@ pub fn snapshot_with_areas_and_dns(
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
                 );
-                plan.insert(
-                    "model".into(),
-                    serde_json::to_value(model).unwrap_or(Value::Null),
-                );
+                let model = serde_json::to_value(model).unwrap_or(Value::Null);
+                plan.insert("model".into(), model);
                 plan.insert("human".into(), Value::String(String::new()));
             }
         }
@@ -939,7 +937,10 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                 },
                 "plan_enabled": plan.map(|plan| plan.enabled),
                 "program_match": program_match,
-                "bindings": plan_bindings.get(&snapshot.plan).copied().unwrap_or(0),
+                "bindings": matching_plan
+                    .and_then(|_| plan_bindings.get(&snapshot.plan))
+                    .copied()
+                    .unwrap_or(0),
                 "plan_state": if known { "known" } else { "missing" },
                 "plan_model": snapshot.plan_model,
                 "model": partial_model,
@@ -1901,6 +1902,7 @@ mod tests {
         assert_eq!(live["history"][0]["plan_state"], "known");
         assert_eq!(live["history"][0]["family"], "measured_split");
         assert_eq!(live["history"][0]["family_source"], "plan");
+        assert_eq!(live["history"][0]["bindings"], 2);
         assert_ne!(live["history"][0]["plan_model"], 0);
         assert_eq!(live["history"][0]["model"]["family"], "measured_split");
         assert_eq!(live["diagnostics"]["application"], 1);
@@ -1917,6 +1919,7 @@ mod tests {
         assert_eq!(changed["history"][0]["state"], "plan_changed");
         assert_eq!(changed["history"][0]["family"], "measured_split");
         assert_eq!(changed["history"][0]["family_source"], "tag");
+        assert_eq!(changed["history"][0]["bindings"], 0);
         assert_eq!(changed["fresh_recipes"], 0);
 
         let no_history = recipes_snapshot(&catalog, &Outcomes::default(), now + 1);

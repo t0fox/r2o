@@ -1104,7 +1104,7 @@ impl Persistence {
                 && bytes.len() as u64 <= MAX_FILE_BYTES
                 && let Ok(mut entries) = decode_snapshot(&bytes)
             {
-                // Never lose an unreadable veto while preserving positive hints.
+                // При неоднозначном запрете не восстанавливаем положительные подсказки.
                 let invalid = entries
                     .iter()
                     .filter(|e| {
@@ -1131,6 +1131,7 @@ impl Persistence {
                         kept += 1;
                     }
                 }
+                let duplicates = entries.len() - kept;
                 entries.truncate(kept);
                 outcomes.diagnostics.recipe.duplicate_snapshots = u32::from(ambiguous);
                 if invalid != 0 || excess || ambiguous {
@@ -1138,6 +1139,7 @@ impl Persistence {
                         e.recipe = Slot::Empty;
                     }
                 }
+                outcomes.dirty = duplicates != 0 || invalid != 0 || excess;
                 outcomes.entries = entries;
                 outcomes.rebuild_recipe_index();
             } else {
@@ -1168,11 +1170,18 @@ impl Persistence {
             let mut outcomes = outcomes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !outcomes.dirty && !outcomes.has_expired_recipe(wall) {
+            let previous_len = outcomes.entries.len();
+            outcomes.entries.retain(|entry| {
+                let recent = entry.recent();
+                recent != 0 && wall.saturating_sub(recent) <= MAX_AGE
+            });
+            let removed = outcomes.entries.len() != previous_len;
+            if removed {
+                outcomes.rebuild_recipe_index();
+            }
+            if !removed && !outcomes.dirty {
                 return Ok(());
             }
-            outcomes.entries.retain(|entry| fresh(entry.recent(), wall));
-            outcomes.rebuild_recipe_index();
             outcomes.dirty = false;
             outcomes.entries.clone()
         };
@@ -1749,6 +1758,79 @@ mod tests {
         assert!(rolled_back.entries.is_empty());
         assert!(CAPACITY * std::mem::size_of::<Entry>() < 8192);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_history_without_recipes_expires_with_one_bounded_write() {
+        let dir = std::env::temp_dir().join(format!("r2o-outcomes-idle-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let catalog = dir.join("catalog.json");
+        let now = Instant::now();
+        let start = 100;
+        let (mut persistence, mut outcomes) = Persistence::load(&catalog, None, now);
+        let success = observation(ResultKind::Application);
+        Completion::new(success)
+            .with_family(PlanFamily::Composite)
+            .commit(&mut outcomes, start);
+        let outcomes = std::sync::Mutex::new(outcomes);
+        persistence.save(&outcomes, now, start, true).unwrap();
+
+        let (mut persistence, restored) = Persistence::load(&catalog, None, now);
+        assert!(restored.recipe_snapshots(start).is_empty());
+        let restored = std::sync::Mutex::new(restored);
+        let boundary = start + MAX_AGE;
+        persistence
+            .save(&restored, now + SAVE_INTERVAL, boundary, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().records, 1);
+        assert_eq!(restored.lock().unwrap().diagnostics().saves, 0);
+
+        persistence
+            .save(&restored, now + SAVE_INTERVAL * 2, boundary + 1, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().records, 0);
+        assert_eq!(std::fs::read(&persistence.path).unwrap(), b"[]");
+        persistence
+            .save(&restored, now + SAVE_INTERVAL * 3, boundary + 2, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().saves, 1);
+        let (_, restored) = Persistence::load(&catalog, None, now);
+        assert_eq!(restored.diagnostics().records, 0);
+        std::fs::remove_file(&persistence.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_rows_are_rewritten_once_and_future_history_stays_inactive() {
+        let dir =
+            std::env::temp_dir().join(format!("r2o-outcomes-normalized-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let catalog = dir.join("catalog.json");
+        let now = Instant::now();
+        let (persistence, mut outcomes) = Persistence::load(&catalog, None, now);
+        let success = observation(ResultKind::Application);
+        Completion::new(success).commit(&mut outcomes, 100);
+        let previous = outcomes.entries[0];
+        Completion::new(success).commit(&mut outcomes, 101);
+        Snapshot::new(&[previous, outcomes.entries[0]])
+            .persist(&persistence.path)
+            .unwrap();
+
+        let (mut persistence, restored) = Persistence::load(&catalog, None, now);
+        assert_eq!(restored.history_snapshots(100).len(), 1);
+        assert_eq!(restored.history_snapshots(100)[0].successes, 2);
+        assert!(restored.ranking(SCOPE, success.target, 100).is_empty());
+        let restored = std::sync::Mutex::new(restored);
+        persistence
+            .save(&restored, now + SAVE_INTERVAL, 99, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().saves, 1);
+        let (_, reloaded) = Persistence::load(&catalog, None, now);
+        assert_eq!(reloaded.diagnostics().records, 1);
+        assert!(!reloaded.ranking(SCOPE, success.target, 101).is_empty());
+        assert!(!reloaded.dirty);
+        std::fs::remove_file(&persistence.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

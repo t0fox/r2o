@@ -26,12 +26,13 @@ const REC_QSPLIT: u16 = 0x010f;
 const REC_QDENY: u16 = 0x0110;
 const REC_AUTOTTL: u16 = 0x0111;
 
-const MAX_DIRECTIVES: usize = 8;
+pub(crate) const MAX_DIRECTIVES: usize = 8;
+pub(crate) const MAX_LINE_BYTES: usize = 8191;
 const MAX_PLAN_BYTES: usize = 65_000;
-const MAX_PAYLOADS: usize = 8;
-const MAX_POISONS: usize = 8;
-const MAX_SPLITS: usize = 8;
-const MAX_FAKES: usize = 8;
+pub(crate) const MAX_PAYLOADS: usize = 8;
+pub(crate) const MAX_POISONS: usize = 8;
+pub(crate) const MAX_SPLITS: usize = 8;
+pub(crate) const MAX_FAKES: usize = 8;
 const MAX_SEQOVLS: usize = 4;
 
 #[derive(Default)]
@@ -115,7 +116,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
     let mut plan = ParsedPlan::default();
     for (index, raw_line) in text.lines().enumerate() {
         let line_number = index + 1;
-        if raw_line.len() >= 8192 {
+        if raw_line.len() > MAX_LINE_BYTES {
             return Err(format!("line {line_number} exceeds 8191 bytes"));
         }
         let line = raw_line.trim_matches([' ', '\t', '\r']);
@@ -925,7 +926,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn anchor(value: &str) -> Option<u16> {
+pub(crate) fn anchor(value: &str) -> Option<u16> {
     match value {
         "payload_start" => Some(0),
         "sni_start" => Some(1),
