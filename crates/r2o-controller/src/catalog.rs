@@ -1,8 +1,10 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::hash::Hash;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -236,7 +238,7 @@ pub fn binding_shape_fits(stored: u8, observed: u8) -> bool {
     stored == 0 || observed == 0 || stored == observed
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(default)]
 pub struct GroupKey {
     pub transport: u8,
@@ -375,7 +377,7 @@ impl Catalog {
                 &base.boxes,
                 &local.boxes,
                 &latest.boxes,
-                |record| record.id.clone(),
+                |record| record.id.as_str(),
                 merge_box_record,
             ),
             domain_state: merge_optional(
@@ -545,7 +547,7 @@ impl Catalog {
         pretty: bool,
     ) -> Result<(), CatalogError> {
         self.validate()?;
-        format_timestamp(updated)?;
+        timestamp_date(updated)?;
         let mut rebuilt_domain_state = self.domain_state.clone();
         if let Some(state) = &mut rebuilt_domain_state {
             state.restore()?;
@@ -710,8 +712,8 @@ impl Catalog {
                     "box {box_index}: fingerprint has more than {MAX_SIGNALS} signals"
                 )));
             }
-            format_timestamp(box_record.created)?;
-            format_timestamp(box_record.updated)?;
+            timestamp_date(box_record.created)?;
+            timestamp_date(box_record.updated)?;
             for signal in &box_record.fingerprint.signals {
                 validate_string(&signal.kind, 23, "signal.kind")?;
             }
@@ -719,7 +721,7 @@ impl Catalog {
                 validate_string(&plan.id, 39, "plan.id")?;
                 validate_string(&plan.proto, 7, "plan.proto")?;
                 validate_string(&plan.text, usize::MAX, "plan.text")?;
-                format_timestamp(plan.added)?;
+                timestamp_date(plan.added)?;
             }
             for binding in &box_record.bindings {
                 validate_string(&binding.kind, 7, "binding.kind")?;
@@ -727,7 +729,7 @@ impl Catalog {
                 validate_string(&binding.plan_id, 39, "binding.plan_id")?;
                 validate_string(&binding.probe_path, 511, "binding.probe_path")?;
                 validate_string(&binding.ech_origin, 255, "binding.ech_origin")?;
-                format_timestamp(binding.confirmed)?;
+                timestamp_date(binding.confirmed)?;
                 if !matches!(binding.family, 4 | 6) {
                     return Err(CatalogError::new(format!(
                         "box {box_index}: binding.family must be 4 or 6"
@@ -746,7 +748,7 @@ impl Catalog {
                     )));
                 }
                 if let Some(recheck_since) = binding.recheck_since {
-                    format_timestamp(recheck_since)?;
+                    timestamp_date(recheck_since)?;
                 }
             }
         }
@@ -766,16 +768,16 @@ impl Catalog {
                 validate_string(&observation.name, 255, "domain_observation.name")?;
                 validate_string(&observation.plan_id, 39, "domain_observation.plan_id")?;
                 validate_group_key(&observation.key)?;
-                format_timestamp(observation.at)?;
+                timestamp_date(observation.at)?;
             }
             if let Some(disabled_at) = groups.disabled_at {
-                format_timestamp(disabled_at)?;
+                timestamp_date(disabled_at)?;
             }
         }
         if let Some(network) = &self.network_whitelist {
             validate_string(&network.name, 255, "network_whitelist.name")?;
             if let Some(confirmed_at) = network.confirmed_at {
-                format_timestamp(confirmed_at)?;
+                timestamp_date(confirmed_at)?;
             }
         }
         Ok(())
@@ -891,52 +893,37 @@ fn merge_optional<T: Clone + PartialEq>(
     }
 }
 
-fn merge_entries<T, K>(
-    base: &[T],
-    local: &[T],
-    latest: &[T],
-    key: impl Fn(&T) -> K,
+fn merge_entries<'a, T, K>(
+    base: &'a [T],
+    local: &'a [T],
+    latest: &'a [T],
+    key: impl Fn(&'a T) -> K,
     merge: impl Fn(Option<&T>, &T, &T) -> T,
 ) -> Vec<T>
 where
     T: Clone + PartialEq,
-    K: Clone + PartialEq,
+    K: Eq + Hash,
 {
-    let mut keys = Vec::new();
-    for record in base.iter().chain(local).chain(latest) {
-        let record_key = key(record);
-        if !keys.contains(&record_key) {
-            keys.push(record_key);
+    let capacity = base.len().max(local.len()).max(latest.len());
+    let mut index = HashMap::with_capacity(capacity);
+    let mut rows = Vec::with_capacity(capacity);
+    for (snapshot, records) in [base, local, latest].into_iter().enumerate() {
+        for record in records {
+            let row = *index.entry(key(record)).or_insert_with(|| {
+                let next = rows.len();
+                rows.push([None; 3]);
+                next
+            });
+            // Как и при последовательном поиске, берём первую строку снимка.
+            rows[row][snapshot].get_or_insert(record);
         }
     }
-
-    let mut merged = Vec::with_capacity(keys.len());
-    for record_key in keys {
-        let base_record = base.iter().find(|record| key(record) == record_key);
-        let local_record = local.iter().find(|record| key(record) == record_key);
-        let latest_record = latest.iter().find(|record| key(record) == record_key);
-        let selected = match (base_record, local_record, latest_record) {
-            (None, None, None) => None,
-            (None, Some(local), Some(latest)) if local != latest => {
-                Some(merge(None, local, latest))
-            }
-            (None, Some(local), _) => Some(local.clone()),
-            (None, None, Some(latest)) => Some(latest.clone()),
-            (Some(_), None, None) => None,
-            (Some(base), None, Some(latest)) if base == latest => None,
-            (Some(_), None, Some(_)) => None,
-            (Some(base), Some(local), None) if base == local => None,
-            (Some(_), Some(_), None) => None,
-            (Some(base), Some(local), Some(latest)) if local == base => Some(latest.clone()),
-            (Some(base), Some(local), Some(latest)) if latest == base || local == latest => {
-                Some(local.clone())
-            }
-            (Some(base), Some(local), Some(latest)) => Some(merge(Some(base), local, latest)),
-        };
-        if let Some(record) = selected {
-            merged.push(record);
-        }
-    }
+    drop(index);
+    let mut merged = Vec::with_capacity(rows.len());
+    merged.extend(
+        rows.into_iter()
+            .filter_map(|[base, local, latest]| merge_optional(base, local, latest, &merge)),
+    );
     merged
 }
 
@@ -971,7 +958,7 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
         &latest.fingerprint.signals,
         |signal| {
             (
-                signal.kind.clone(),
+                signal.kind.as_str(),
                 signal.ttl,
                 signal.ttl_delta,
                 signal.tos,
@@ -994,7 +981,7 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
         base_plans,
         &local.plans,
         &latest.plans,
-        |plan| plan.id.clone(),
+        |plan| plan.id.as_str(),
         merge_plan,
     );
     let base_bindings = base.map_or(&[][..], |base| base.bindings.as_slice());
@@ -1056,19 +1043,17 @@ fn merge_plan(base: Option<&Plan>, local: &Plan, latest: &Plan) -> Plan {
     }
 }
 
-fn binding_merge_key(
-    binding: &Binding,
-) -> (String, String, String, u8, u8, u8, u16, String, String) {
+fn binding_merge_key(binding: &Binding) -> (&str, &str, &str, u8, u8, u8, u16, &str, &str) {
     (
-        binding.kind.clone(),
-        binding.target.clone(),
-        binding.plan_id.clone(),
+        binding.kind.as_str(),
+        binding.target.as_str(),
+        binding.plan_id.as_str(),
         binding.transport,
         binding.family,
         binding.shape,
         binding.port,
-        binding.probe_path.clone(),
-        binding.ech_origin.clone(),
+        binding.probe_path.as_str(),
+        binding.ech_origin.as_str(),
     )
 }
 
@@ -1146,11 +1131,11 @@ fn merge_optional_timestamp(
     }
 }
 
-fn domain_observation_key(observation: &DomainObservation) -> (String, String, GroupKey) {
+fn domain_observation_key(observation: &DomainObservation) -> (&str, &str, &GroupKey) {
     (
-        observation.name.clone(),
-        observation.plan_id.clone(),
-        observation.key.clone(),
+        observation.name.as_str(),
+        observation.plan_id.as_str(),
+        &observation.key,
     )
 }
 
@@ -1366,11 +1351,48 @@ fn parse_timestamp(value: &str) -> Result<i64, String> {
     Ok(parsed.unix_timestamp())
 }
 
-fn format_timestamp(value: i64) -> Result<String, CatalogError> {
+fn timestamp_date(value: i64) -> Result<OffsetDateTime, CatalogError> {
     let date = OffsetDateTime::from_unix_timestamp(value)
         .map_err(|error| CatalogError::new(format!("invalid Unix timestamp {value}: {error}")))?;
-    date.format(&Rfc3339)
-        .map_err(|error| CatalogError::new(format!("format Unix timestamp {value}: {error}")))
+    if !(0..=9999).contains(&date.year()) {
+        let error = time::error::Format::InvalidComponent("year");
+        return Err(CatalogError::new(format!(
+            "format Unix timestamp {value}: {error}"
+        )));
+    }
+    Ok(date)
+}
+
+fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
+    // Целые секунды UTC занимают ровно 20 байт, включая суффикс Z.
+    let length = timestamp_date(value)?
+        .format_into(&mut buffer.as_mut_slice(), &Rfc3339)
+        .map_err(|error| CatalogError::new(format!("format Unix timestamp {value}: {error}")))?;
+    std::str::from_utf8(&buffer[..length]).map_err(|error| CatalogError::new(error.to_string()))
+}
+
+struct Timestamp(i64);
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, Visitor};
+
+        struct TimestampVisitor;
+
+        impl Visitor<'_> for TimestampVisitor {
+            type Value = Timestamp;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a UTC RFC3339 timestamp")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Timestamp, E> {
+                parse_timestamp(value).map(Timestamp).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(TimestampVisitor)
+    }
 }
 
 mod timestamp {
@@ -1380,15 +1402,15 @@ mod timestamp {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        parse_timestamp(&value).map_err(serde::de::Error::custom)
+        Timestamp::deserialize(deserializer).map(|timestamp| timestamp.0)
     }
 
     pub fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let value = format_timestamp(*value).map_err(serde::ser::Error::custom)?;
+        let mut buffer = [0; 20];
+        let value = format_timestamp(*value, &mut buffer).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&value)
     }
 }
@@ -1400,9 +1422,8 @@ mod optional_timestamp {
     where
         D: Deserializer<'de>,
     {
-        Option::<String>::deserialize(deserializer)?
-            .map(|value| parse_timestamp(&value).map_err(serde::de::Error::custom))
-            .transpose()
+        Option::<Timestamp>::deserialize(deserializer)
+            .map(|value| value.map(|timestamp| timestamp.0))
     }
 
     pub fn serialize<S>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
@@ -1411,8 +1432,10 @@ mod optional_timestamp {
     {
         match value {
             Some(value) => {
-                let value = format_timestamp(*value).map_err(serde::ser::Error::custom)?;
-                serializer.serialize_some(&value)
+                let mut buffer = [0; 20];
+                let value =
+                    format_timestamp(*value, &mut buffer).map_err(serde::ser::Error::custom)?;
+                serializer.serialize_some(value)
             }
             None => serializer.serialize_none(),
         }

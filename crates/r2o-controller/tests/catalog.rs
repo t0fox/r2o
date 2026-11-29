@@ -8,6 +8,46 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn concurrent_merge_keeps_first_duplicate_and_stable_order() {
+    let binding = |target: &str, successes| Binding {
+        kind: "name".into(),
+        target: target.into(),
+        plan_id: "test-plan".into(),
+        family: 4,
+        successes,
+        ..Binding::default()
+    };
+    let catalog = |bindings| Catalog {
+        boxes: vec![BoxRecord {
+            id: "site".into(),
+            bindings,
+            ..BoxRecord::default()
+        }],
+        ..Catalog::default()
+    };
+    let base = catalog(vec![binding("delete.test", 1), binding("keep.test", 1)]);
+    let local = catalog(vec![
+        binding("keep.test", 2),
+        binding("keep.test", 99),
+        binding("local.test", 1),
+    ]);
+    let latest = catalog(vec![
+        binding("delete.test", 3),
+        binding("keep.test", 1),
+        binding("latest.test", 1),
+    ]);
+    let merged = Catalog::merge_concurrent_changes(&base, &local, &latest).unwrap();
+    assert_eq!(
+        merged.boxes[0].bindings,
+        [
+            binding("keep.test", 2),
+            binding("local.test", 1),
+            binding("latest.test", 1),
+        ]
+    );
+}
+
+#[test]
 fn catalog_survives_a_save_by_the_pre_raw_controller() {
     // Actual 24f2c1ac `--mark-recheck absent.invalid 4 1` output from a
     // catalog with a RAW entry and ordinary address bindings. Set
