@@ -1492,6 +1492,18 @@ main { min-width: 0; }
 }
 .recipe-table .r-when { color: var(--ink-3); white-space: nowrap; }
 .recipe-table .r-when small { display: block; color: var(--ink-4); font-family: var(--mono); font-size: .56rem; }
+.recipe-table .r-family, .recipe-table .r-result { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.recipe-table .r-result small { color: var(--ink-4); font-family: var(--mono); font-size: .57rem; }
+.recipe-table .r-bindings, .recipe-table .r-history { white-space: nowrap; }
+.recipe-table .r-history b { margin-right: 4px; color: var(--ink-2); }
+.recipe-section { margin-top: 14px; }
+.recipe-section:first-child { margin-top: 4px; }
+.recipe-families { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 6px; margin-bottom: 8px; }
+.recipe-family { padding: 8px 9px; border: 1px solid var(--line-soft); border-radius: 8px; background: rgba(255,255,255,.018); }
+.recipe-family-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; margin-bottom: 5px; }
+.recipe-family-head b { color: var(--ink-2); font-size: .7rem; font-weight: 650; overflow-wrap: anywhere; }
+.recipe-family-facts, .recipe-model-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.recipe-family-facts .tag, .recipe-model-tags .tag { font-size: .56rem; }
 .recipe-link {
   align-self: flex-start; max-width: 100%; padding: 0; border: 0; background: none;
   color: var(--bronze); font: inherit; font-family: var(--mono); font-size: .6rem;

@@ -1348,6 +1348,7 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
 }
 
 const PANEL_RECIPES_MAX: usize = 16;
+const PANEL_HISTORY_MAX: usize = 64;
 
 fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     let Some(extra_recipes) = extra.get("recipes").filter(|value| value.is_object()) else {
@@ -1397,6 +1398,34 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
         }
     }
     rows.truncate(PANEL_RECIPES_MAX);
+
+    let has_history =
+        primary_recipes.contains_key("history") || extra_recipes.contains_key("history");
+    let mut history_rows = primary_recipes
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(incoming) = extra_recipes.get("history").and_then(Value::as_array) {
+        for row in incoming {
+            if let Some(existing) = history_rows
+                .iter_mut()
+                .find(|current| history_row_key(current) == history_row_key(row))
+            {
+                let current_at = existing["confirmed_at"].as_u64().unwrap_or(0);
+                let next_at = row["confirmed_at"].as_u64().unwrap_or(0);
+                if next_at > current_at
+                    || (next_at == current_at && row["state"].as_str() == Some("confirmed"))
+                {
+                    *existing = row.clone();
+                }
+            } else if history_rows.len() < PANEL_HISTORY_MAX {
+                history_rows.push(row.clone());
+            }
+        }
+    }
+    history_rows.truncate(PANEL_HISTORY_MAX);
+
     let history = primary_recipes
         .get("history_records")
         .and_then(Value::as_u64)
@@ -1407,6 +1436,15 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         );
+    let known = merge_recipe_count(primary_recipes, extra_recipes, "known_plan_records", true);
+    let orphans = merge_recipe_count(primary_recipes, extra_recipes, "orphan_records", true);
+    let modeled = merge_recipe_count(primary_recipes, extra_recipes, "modeled_records", true);
+    let saved_plans = merge_recipe_count(primary_recipes, extra_recipes, "saved_plans", false);
+    let saved_bindings =
+        merge_recipe_count(primary_recipes, extra_recipes, "saved_bindings", false);
+    let active_bindings =
+        merge_recipe_count(primary_recipes, extra_recipes, "active_bindings", false);
+    let ech_bindings = merge_recipe_count(primary_recipes, extra_recipes, "ech_bindings", false);
     let unique = rows
         .iter()
         .filter_map(|row| row["id"].as_str())
@@ -1418,13 +1456,30 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
         .filter_map(|row| row["id"].as_str())
         .collect::<HashSet<_>>()
         .len();
-    let state = if rows.is_empty() { "empty" } else { "ok" };
+    let state = if rows.is_empty() && history == 0 && saved_plans == 0 {
+        "empty"
+    } else {
+        "ok"
+    };
     primary_recipes.insert("state".into(), Value::from(state));
     primary_recipes.insert("history_records".into(), Value::from(history));
+    primary_recipes.insert("known_plan_records".into(), Value::from(known));
+    primary_recipes.insert("orphan_records".into(), Value::from(orphans));
+    primary_recipes.insert("modeled_records".into(), Value::from(modeled));
+    primary_recipes.insert("saved_plans".into(), Value::from(saved_plans));
+    primary_recipes.insert("saved_bindings".into(), Value::from(saved_bindings));
+    primary_recipes.insert("active_bindings".into(), Value::from(active_bindings));
+    primary_recipes.insert("ech_bindings".into(), Value::from(ech_bindings));
     primary_recipes.insert("recipe_rows".into(), Value::from(rows.len()));
     primary_recipes.insert("unique_recipes".into(), Value::from(unique));
     primary_recipes.insert("fresh_recipes".into(), Value::from(fresh));
     primary_recipes.insert("rows".into(), Value::Array(rows));
+    if has_history {
+        let truncated = history_rows.len() < history as usize;
+        primary_recipes.insert("history".into(), Value::Array(history_rows));
+        primary_recipes.insert("history_truncated".into(), Value::from(truncated));
+    }
+    merge_recipe_families(primary_recipes, extra_recipes);
     let has_diagnostics = primary_recipes
         .get("diagnostics")
         .is_some_and(|value| !value.is_null());
@@ -1440,6 +1495,100 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     } else if let Some(incoming) = extra_recipes.get("diagnostics") {
         primary_recipes.insert("diagnostics".into(), incoming.clone());
     }
+}
+
+fn merge_recipe_count(
+    primary: &serde_json::Map<String, Value>,
+    extra: &serde_json::Map<String, Value>,
+    field: &str,
+    sum: bool,
+) -> u64 {
+    let first = primary.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let second = extra.get(field).and_then(Value::as_u64).unwrap_or(0);
+    if sum {
+        first.saturating_add(second)
+    } else {
+        first.max(second)
+    }
+}
+
+fn merge_recipe_families(
+    primary: &mut serde_json::Map<String, Value>,
+    extra: &serde_json::Map<String, Value>,
+) {
+    if !primary.contains_key("families") && !extra.contains_key("families") {
+        return;
+    }
+    let mut families = primary
+        .get("families")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(incoming) = extra.get("families").and_then(Value::as_array) {
+        for row in incoming {
+            let name = row
+                .get("family")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(existing) = families
+                .iter_mut()
+                .find(|current| current.get("family").and_then(Value::as_str) == Some(name))
+            {
+                for field in ["plans", "plans_without_history", "bindings", "ech_bindings"] {
+                    let first = existing.get(field).and_then(Value::as_u64).unwrap_or(0);
+                    let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
+                    existing[field] = Value::from(first.max(second));
+                }
+                for field in [
+                    "history",
+                    "history_known",
+                    "history_orphan",
+                    "history_modeled",
+                ] {
+                    let first = existing.get(field).and_then(Value::as_u64).unwrap_or(0);
+                    let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
+                    existing[field] = Value::from(first.saturating_add(second));
+                }
+            } else if families.len() < 16 {
+                families.push(row.clone());
+            }
+        }
+    }
+    families.sort_by(|left, right| {
+        left.get("family")
+            .and_then(Value::as_str)
+            .cmp(&right.get("family").and_then(Value::as_str))
+    });
+    let represented = families
+        .iter()
+        .filter(|row| row.get("family").and_then(Value::as_str) != Some("unknown"))
+        .count();
+    primary.insert("families".into(), Value::Array(families));
+    primary.insert("represented_families".into(), Value::from(represented));
+}
+
+fn history_row_key(row: &Value) -> String {
+    let value = |field: &str| row.get(field).and_then(Value::as_str).unwrap_or_default();
+    let scope = row.get("scope").and_then(Value::as_object);
+    let scope_value = |field: &str| {
+        scope
+            .and_then(|scope| scope.get(field))
+            .map(|value| match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        value("plan_hash"),
+        value("program_hash"),
+        scope_value("route"),
+        scope_value("port"),
+        scope_value("family"),
+        scope_value("shape"),
+        scope_value("profile")
+    )
 }
 
 fn recipe_panel_state(value: &Value) -> &str {
@@ -3220,6 +3369,135 @@ mod differential_tests {
             recipes["diagnostics"]["recipe_skipped"]["unsupported_family"],
             2
         );
+    }
+
+    #[test]
+    fn live_recipe_merge_keeps_saved_plans_and_history_rows_without_double_counting() {
+        let mut primary = json!({
+            "recipes": {
+                "schema": 1,
+                "state": "ok",
+                "history_records": 2,
+                "saved_plans": 1,
+                "saved_bindings": 2,
+                "active_bindings": 2,
+                "ech_bindings": 0,
+                "represented_families": 1,
+                "rows": [],
+                "history": [
+                    {
+                        "plan_hash": "1111111111111111",
+                        "program_hash": "2222222222222222",
+                        "plan_id": "plan-1",
+                        "family": "fallback_mixed",
+                        "plan_model": 7,
+                        "state": "confirmed",
+                        "confirmed_at": 100,
+                        "scope": {"family": 4, "port": 443, "shape": 1, "profile": 2, "route": "aa"}
+                    },
+                    {
+                        "plan_hash": "3333333333333333",
+                        "program_hash": "4444444444444444",
+                        "plan_id": null,
+                        "family": null,
+                        "plan_model": 0,
+                        "state": "plan_missing",
+                        "confirmed_at": 50,
+                        "scope": {"family": 4, "port": 443, "shape": 1, "profile": 2, "route": "bb"}
+                    }
+                ],
+                "families": [
+                    {"family": "fallback_mixed", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0}
+                ]
+            }
+        });
+        let extra = json!({
+            "recipes": {
+                "schema": 1,
+                "state": "ok",
+                "history_records": 2,
+                "saved_plans": 1,
+                "saved_bindings": 2,
+                "active_bindings": 2,
+                "ech_bindings": 1,
+                "represented_families": 1,
+                "rows": [],
+                "history": [
+                    {
+                        "plan_hash": "1111111111111111",
+                        "program_hash": "2222222222222222",
+                        "plan_id": "plan-1",
+                        "family": "fallback_mixed",
+                        "plan_model": 7,
+                        "state": "confirmed",
+                        "confirmed_at": 150,
+                        "scope": {"family": 4, "port": 443, "shape": 1, "profile": 2, "route": "aa"}
+                    },
+                    {
+                        "plan_hash": "5555555555555555",
+                        "program_hash": "6666666666666666",
+                        "plan_id": null,
+                        "family": "quic",
+                        "plan_model": 9,
+                        "state": "plan_missing",
+                        "confirmed_at": 70,
+                        "scope": {"family": 6, "port": 443, "shape": 3, "profile": 0, "route": "cc"}
+                    }
+                ],
+                "families": [
+                    {"family": "fallback_mixed", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0},
+                    {"family": "quic", "plans": 0, "bindings": 0, "history": 1, "history_orphan": 1}
+                ]
+            }
+        });
+
+        merge_live_recipes(&mut primary, &extra);
+
+        let recipes = &primary["recipes"];
+        assert_eq!(recipes["state"], "ok");
+        assert_eq!(recipes["history_records"], 4);
+        assert_eq!(recipes["history"].as_array().unwrap().len(), 3);
+        assert_eq!(recipes["history"][0]["confirmed_at"], 150);
+        assert_eq!(recipes["saved_plans"], 1);
+        assert_eq!(recipes["active_bindings"], 2);
+        assert_eq!(recipes["ech_bindings"], 1);
+        assert_eq!(recipes["represented_families"], 2);
+        let mixed = recipes["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == "fallback_mixed")
+            .unwrap();
+        assert_eq!(mixed["plans"], 1);
+        assert_eq!(mixed["bindings"], 2);
+        assert_eq!(mixed["history"], 2);
+        let quic = recipes["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == "quic")
+            .unwrap();
+        assert_eq!(quic["plans"], 0);
+        assert_eq!(quic["history"], 1);
+        assert_eq!(quic["history_orphan"], 1);
+
+        let mut saved_only = json!({
+            "recipes": {
+                "schema": 1,
+                "state": "empty",
+                "history_records": 0,
+                "saved_plans": 2,
+                "active_bindings": 3,
+                "rows": [],
+                "history": []
+            }
+        });
+        merge_live_recipes(
+            &mut saved_only,
+            &json!({"recipes": {"schema": 1, "state": "empty", "history_records": 0, "saved_plans": 2, "rows": [], "history": []}}),
+        );
+        assert_eq!(saved_only["recipes"]["state"], "ok");
+        assert_eq!(saved_only["recipes"]["saved_plans"], 2);
     }
 
     #[test]

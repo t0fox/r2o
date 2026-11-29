@@ -18706,6 +18706,13 @@ impl DiscoveryWorker {
                     route_before
                 };
                 let family = discovery_outcomes::PlanFamily::classify(text);
+                let plan_model = matches!(
+                    kind,
+                    discovery_outcomes::ResultKind::Application
+                        | discovery_outcomes::ResultKind::Rejected
+                )
+                .then(|| r2o_controller::discovery::plan_model::PlanModel::tag_from_text(text))
+                .unwrap_or(0);
                 let recipe = recipe.or_else(|| {
                     (kind == discovery_outcomes::ResultKind::Application
                         && learn_tls
@@ -18749,6 +18756,7 @@ impl DiscoveryWorker {
                     .with_recipe(recipe)
                     .with_family(family)
                     .with_recipe_skip(recipe_skip)
+                    .with_plan_model(plan_model)
                     .with_program_legacy(Some(discovery_outcomes::plan_key(text)));
                 observation.commit(
                     &mut outcomes

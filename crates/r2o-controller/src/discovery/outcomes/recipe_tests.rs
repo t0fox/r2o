@@ -147,6 +147,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
         e.average_ms = u16::MAX;
         e.average_probes = u8::MAX;
         e.successes = u16::MAX;
+        e.plan_model = u16::MAX;
         e.rejected_at = u64::MAX;
         e.rejected_target = u64::MAX;
         if i < 16 {
@@ -158,11 +159,15 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
             );
         }
     }
-    let bytes = serde_json::to_vec(&h.entries).unwrap();
+    let bytes = serde_json::to_vec(&Snapshot::new(&h.entries)).unwrap();
     assert!(bytes.len() <= MAX_FILE_BYTES as usize);
     let restored = decode_snapshot(&bytes).unwrap();
     assert_eq!(restored.len(), CAPACITY);
-    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    assert_eq!(restored[0].plan_model, u16::MAX);
+    assert_eq!(
+        serde_json::to_vec(&Snapshot::new(&restored)).unwrap(),
+        bytes
+    );
     eprintln!(
         "entry={} descriptor={} index={} diagnostics={} full_snapshot={}",
         std::mem::size_of::<Entry>(),

@@ -10,6 +10,7 @@ use recipes::Slot;
 pub use recipes::{RecipeDiagnostics, RecipeRejection};
 
 use crate::catalog::{CatalogError, write_atomic};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -115,9 +116,9 @@ impl PlanFamily {
             return Self::TcpOrder;
         }
         match (pad64, fake, seqovl) {
-            (true, true, _) | (true, _, true) => Self::FallbackMixed,
+            (true, true, _) | (true, _, true) | (false, true, true) => Self::FallbackMixed,
             (true, false, false) => Self::FallbackPad64,
-            (false, true, _) => Self::FallbackFake,
+            (false, true, false) => Self::FallbackFake,
             (false, false, true) => Self::FallbackSeqovl,
             (false, false, false) if split => Self::MeasuredSplit,
             _ => Self::Other,
@@ -129,6 +130,25 @@ impl PlanFamily {
         // дескриптор; многоразрезный вариант честно попадёт в
         // InvalidDescriptor, а не в «семейство не поддерживает рецепт».
         matches!(self, Self::MeasuredSplit | Self::TcpOrder)
+    }
+
+    /// Стабильное имя для сводок `/api/status`. Совпадает с serde-именем и
+    /// не создаёт отдельный словарь семейств в панели.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::MeasuredSplit => "measured_split",
+            Self::TcpOrder => "tcp_order",
+            Self::FallbackPad64 => "fallback_pad64",
+            Self::FallbackFake => "fallback_fake",
+            Self::FallbackSeqovl => "fallback_seqovl",
+            Self::FallbackMixed => "fallback_mixed",
+            Self::Raw => "raw",
+            Self::Quic => "quic",
+            Self::Http => "http",
+            Self::Dns => "dns",
+            Self::Voice => "voice",
+        }
     }
 }
 
@@ -198,6 +218,25 @@ impl RecipeSkipCounts {
     }
 }
 
+/// Одна сохранённая строка истории. Полная модель плана остаётся в каталоге;
+/// здесь хранится только компактный тег на случай отсутствия плана.
+#[derive(Clone, Copy, Debug)]
+pub struct HistorySnapshot {
+    pub plan: u64,
+    pub program: u64,
+    pub scope: ProbeScope,
+    pub successes: u16,
+    pub success_at: u64,
+    pub rejected_at: u64,
+    pub fresh: bool,
+    pub rejection_fresh: bool,
+    pub average_ms: u16,
+    pub average_probes: u8,
+    pub recipe: Option<Recipe>,
+    pub vetoed: bool,
+    pub plan_model: u16,
+}
+
 /// Одна строка ограниченного индекса рецептов. Это представление только для
 /// чтения: оно не создаёт вторую историю и не меняет формат outcomes.
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +244,7 @@ pub struct RecipeSnapshot {
     pub recipe: Recipe,
     pub plan: u64,
     pub program: u64,
+    pub plan_model: u16,
     pub scope: ProbeScope,
     pub successes: u16,
     pub success_at: u64,
@@ -253,6 +293,8 @@ struct Entry {
     success_at: u64,
     average_ms: u16,
     average_probes: u8,
+    #[serde(skip)]
+    plan_model: u16,
     rejected_at: u64,
     rejected_target: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,11 +352,12 @@ pub struct Completion(
     PlanFamily,
     Option<RecipeSkip>,
     Option<u64>,
+    u16,
 );
 
 impl Completion {
     pub fn new(observation: Observation) -> Self {
-        Self(Some(observation), None, PlanFamily::Other, None, None)
+        Self(Some(observation), None, PlanFamily::Other, None, None, 0)
     }
 
     pub fn with_recipe(mut self, recipe: Option<Recipe>) -> Self {
@@ -339,6 +382,12 @@ impl Completion {
         self
     }
 
+    /// Компактный versioned-тег семейства и состава плана для истории.
+    pub fn with_plan_model(mut self, model: u16) -> Self {
+        self.5 = model;
+        self
+    }
+
     pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
         if let Some(observation) = self.0.take() {
             outcomes.record(
@@ -347,6 +396,7 @@ impl Completion {
                 self.2,
                 self.3.take(),
                 self.4.take(),
+                self.5,
                 now,
             );
         }
@@ -411,6 +461,7 @@ impl Outcomes {
         family: PlanFamily,
         recipe_skip: Option<RecipeSkip>,
         legacy_program: Option<u64>,
+        plan_model: u16,
         now: u64,
     ) {
         use ResultKind::*;
@@ -488,6 +539,7 @@ impl Outcomes {
                 success_at: 0,
                 average_ms: 0,
                 average_probes: 0,
+                plan_model: 0,
                 rejected_at: 0,
                 rejected_target: 0,
                 client_strike: None,
@@ -496,6 +548,9 @@ impl Outcomes {
         // Старая строка с хешем «сырого» текста мигрирует на канонический
         // program при следующем терминальном событии.
         entry.program = observation.program;
+        if plan_model != 0 {
+            entry.plan_model = plan_model;
+        }
         let recipe =
             recipe.filter(|_| observation.transport_established && recipes::compatible(scope));
         if observation.result == Application {
@@ -610,6 +665,7 @@ impl Outcomes {
                     recipe: entry.recipe.get()?,
                     plan: entry.plan,
                     program: entry.program,
+                    plan_model: entry.plan_model,
                     scope: entry.scope,
                     successes: entry.successes,
                     success_at: entry.success_at,
@@ -621,6 +677,108 @@ impl Outcomes {
                 })
             })
             .collect()
+    }
+
+    /// Все сохранённые строки истории, включая записи без рецепта и без
+    /// текущего плана. Порядок остаётся ограниченным существующим capacity.
+    pub fn history_snapshots(&self, now: u64) -> Vec<HistorySnapshot> {
+        self.entries
+            .iter()
+            .map(|entry| HistorySnapshot {
+                plan: entry.plan,
+                program: entry.program,
+                scope: entry.scope,
+                successes: entry.successes,
+                success_at: entry.success_at,
+                rejected_at: entry.rejected_at,
+                fresh: fresh(entry.success_at, now),
+                rejection_fresh: fresh(entry.rejected_at, now),
+                average_ms: entry.average_ms,
+                average_probes: entry.average_probes,
+                recipe: entry.recipe.get(),
+                vetoed: matches!(entry.recipe, Slot::Veto(_)),
+                plan_model: entry.plan_model,
+            })
+            .collect()
+    }
+}
+
+const MODELS_PREFIX: &str = "1:";
+
+/// Сериализует существующий массив `Entry`, добавляя компактный versioned-тег
+/// семейств в необязательное поле `pm` первой строки. Старые читатели
+/// игнорируют неизвестное поле и по-прежнему видят массив `Entry`.
+struct Snapshot<'a> {
+    entries: &'a [Entry],
+    models: Option<String>,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(entries: &'a [Entry]) -> Self {
+        Self {
+            entries,
+            models: encode_models(entries),
+        }
+    }
+}
+
+impl Serialize for Snapshot<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.entries.len()))?;
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index == 0 && self.models.is_some() {
+                sequence.serialize_element(&SnapshotEntry {
+                    entry,
+                    pm: self.models.as_deref(),
+                })?;
+            } else {
+                sequence.serialize_element(entry)?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SnapshotEntry<'a> {
+    #[serde(flatten)]
+    entry: &'a Entry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pm: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct WireModels {
+    #[serde(default)]
+    pm: Option<String>,
+}
+
+fn encode_models(entries: &[Entry]) -> Option<String> {
+    if !entries.iter().any(|entry| entry.plan_model != 0) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(entries.len() * 2);
+    for entry in entries {
+        bytes.extend_from_slice(&entry.plan_model.to_le_bytes());
+    }
+    let mut text = String::from(MODELS_PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut text);
+    Some(text)
+}
+
+fn apply_models(entries: &mut [Entry], encoded: &str) {
+    let Some(data) = encoded.strip_prefix(MODELS_PREFIX) else {
+        return;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return;
+    };
+    if bytes.len() != entries.len() * 2 {
+        return;
+    }
+    for (entry, chunk) in entries.iter_mut().zip(bytes.chunks_exact(2)) {
+        entry.plan_model = u16::from_le_bytes([chunk[0], chunk[1]]);
     }
 }
 
@@ -640,15 +798,24 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            use serde_json::value::RawValue;
             let mut entries = Vec::new();
-            while let Some(entry) = seq.next_element()? {
+            let mut models = None;
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 if entries.len() == CAPACITY {
                     return Err(A::Error::invalid_length(CAPACITY + 1, &self));
                 }
+                let entry: Entry = serde_json::from_str(raw.get()).map_err(A::Error::custom)?;
                 if entries.is_empty() {
+                    models = serde_json::from_str::<WireModels>(raw.get())
+                        .ok()
+                        .and_then(|wire| wire.pm);
                     entries.reserve_exact(CAPACITY);
                 }
                 entries.push(entry);
+            }
+            if let Some(models) = models {
+                apply_models(&mut entries, &models);
             }
             Ok(entries)
         }
@@ -755,7 +922,7 @@ impl Persistence {
             outcomes.entries.clone()
         };
         let result = write_atomic(&self.path, 1024, MAX_FILE_BYTES, true, |writer| {
-            serde_json::to_writer(writer, &entries)
+            serde_json::to_writer(writer, &Snapshot::new(&entries))
                 .map_err(|error| CatalogError::new(format!("write Discovery outcomes: {error}")))
         });
         let mut outcomes = outcomes
@@ -889,6 +1056,73 @@ mod tests {
         assert_eq!(outcomes.entries[0].program, canonical);
         assert_eq!(outcomes.entries[0].successes, 2);
         assert!(outcomes.ranking(SCOPE, 1, 52).for_plan("ready", text) > 0);
+    }
+
+    #[test]
+    fn plan_model_tag_is_optional_and_survives_older_rows_without_migration() {
+        use crate::discovery::plan_model::PlanModel;
+
+        let text =
+            "r2o-plan 1 5\nproto tcp tls\npayload-pad64 1 3128 15\nfake payload=1 poison=1\n";
+        let tag = PlanModel::tag_from_text(text);
+        assert_ne!(tag, 0);
+
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let old = serde_json::to_string(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert!(
+            !old.contains("plan_model"),
+            "zero tag must stay hidden: {old}"
+        );
+        assert!(
+            !old.contains("\"pm\""),
+            "empty sidecar must stay hidden: {old}"
+        );
+        assert_eq!(decode_snapshot(old.as_bytes()).unwrap()[0].plan_model, 0);
+
+        Completion::new(observation(ResultKind::Application))
+            .with_plan_model(tag)
+            .commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries.len(), 1);
+        assert_eq!(outcomes.entries[0].plan_model, tag);
+        assert_eq!(outcomes.history_snapshots(51)[0].plan_model, tag);
+
+        // Терминальное событие без тега не должно стирать уже записанный
+        // компактный признак семейства.
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 52);
+        assert_eq!(outcomes.entries[0].plan_model, tag);
+        let new = serde_json::to_string(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert!(new.contains(&format!("\"pm\":\"{MODELS_PREFIX}")), "{new}");
+        assert_eq!(decode_snapshot(new.as_bytes()).unwrap()[0].plan_model, tag);
+    }
+
+    #[test]
+    fn history_snapshots_include_rows_without_recipes_or_current_plans() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            plan: plan_key("removed"),
+            program: plan_key("removed program"),
+            ..observation(ResultKind::Application)
+        })
+        .with_plan_model(crate::discovery::plan_model::PlanModel::tag_from_text(
+            "r2o-plan 1 10\nproto udp quic\nquicsplit 1\n",
+        ))
+        .commit(&mut outcomes, 50);
+        Completion::new(observation(ResultKind::Rejected)).commit(&mut outcomes, 51);
+
+        let snapshots = outcomes.history_snapshots(52);
+        assert_eq!(snapshots.len(), 2);
+        assert!(
+            snapshots
+                .iter()
+                .any(|snapshot| snapshot.plan == plan_key("removed")
+                    && snapshot.plan_model != 0
+                    && snapshot.recipe.is_none())
+        );
+        assert!(snapshots.iter().any(|snapshot| snapshot.successes == 0
+            && snapshot.rejection_fresh
+            && snapshot.recipe.is_none()));
+        assert_eq!(outcomes.diagnostics().recipe.records, 0);
     }
 
     #[test]
@@ -1045,6 +1279,7 @@ mod tests {
                 plan,
                 ..observation
             })
+            .with_plan_model(plan as u16)
             .commit(&mut outcomes, plan);
         }
         assert_eq!(outcomes.entries.len(), CAPACITY);
@@ -1060,6 +1295,7 @@ mod tests {
         assert!(std::fs::metadata(&persistence.path).unwrap().len() <= MAX_FILE_BYTES);
         let (_, restored) = Persistence::load(&path, Some(false), now);
         assert_eq!(restored.entries.len(), CAPACITY);
+        assert!(restored.entries.iter().all(|entry| entry.plan_model != 0));
         let (_, ipv6) = Persistence::load(&path, Some(true), now);
         assert!(ipv6.entries.is_empty());
         std::fs::remove_file(&persistence.path).unwrap();

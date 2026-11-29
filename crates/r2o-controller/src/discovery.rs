@@ -1,6 +1,7 @@
 //! Разбор событий и постоянное хранение измеренных результатов TCP-поиска.
 
 pub mod outcomes;
+pub mod plan_model;
 
 use r2k_core::control::{
     HelloEvent, HttpPortalEvent, HttpResponseEvent, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS,

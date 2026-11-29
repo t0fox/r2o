@@ -1,7 +1,8 @@
-use crate::catalog::{Catalog, CatalogError, DomainGroup, DomainObservation};
+use crate::catalog::{Binding, Catalog, CatalogError, DomainGroup, DomainObservation};
 use crate::discovery::outcomes::{Diagnostics, Outcomes, PlanFamily, plan_key, program_key};
+use crate::discovery::plan_model::{PlanModel, decode_tag};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -548,6 +549,13 @@ pub fn snapshot_with_areas_and_dns(
             if let Some(plan) = plan.as_object_mut() {
                 // C `write_live` не пишет added/внутренние поля.
                 plan.remove("added");
+                let model = PlanModel::from_text(
+                    plan.get("text").and_then(Value::as_str).unwrap_or_default(),
+                );
+                plan.insert(
+                    "model".into(),
+                    serde_json::to_value(model).unwrap_or(Value::Null),
+                );
                 plan.insert("human".into(), Value::String(String::new()));
             }
         }
@@ -701,28 +709,74 @@ struct PanelPlan<'a> {
     text: &'a str,
     proto: &'a str,
     enabled: bool,
+    family: PlanFamily,
 }
 
-/// Компактная сводка ограниченного индекса рецептов для `/api/status`.
+#[derive(Default)]
+struct RecipeFamilyStats {
+    plans: usize,
+    plans_without_history: usize,
+    bindings: usize,
+    ech_bindings: usize,
+    history: usize,
+    history_known: usize,
+    history_orphan: usize,
+    history_modeled: usize,
+}
+
+/// Компактная сводка существующих планов, семейств и ограниченной истории.
 ///
 /// Читает уже загруженные `Catalog` и `Outcomes`; не открывает outcomes с диска,
-/// не сериализует полный отчёт и не создаёт второй рейтинг. Строк не больше
-/// восьми на семейство, поэтому JSON остаётся небольшим.
+/// не сериализует полный отчёт и не создаёт второй рейтинг. Модель плана
+/// выводится из `Plan.text` только для чтения; исполняемый текст и payload в
+/// JSON не копируются.
 pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
     let snapshots = outcomes.recipe_snapshots(now);
+    let history_snapshots = outcomes.history_snapshots(now);
     let mut plans = HashMap::new();
-    if !snapshots.is_empty() {
-        for record in &catalog.boxes {
-            for plan in &record.plans {
-                plans.insert(
-                    plan_key(&plan.id),
-                    PanelPlan {
-                        id: &plan.id,
-                        text: &plan.text,
-                        proto: &plan.proto,
-                        enabled: plan.enabled,
-                    },
-                );
+    let mut families = BTreeMap::<&'static str, RecipeFamilyStats>::new();
+    for record in &catalog.boxes {
+        for plan in &record.plans {
+            let family = PlanFamily::classify(&plan.text);
+            plans.insert(
+                plan_key(&plan.id),
+                PanelPlan {
+                    id: &plan.id,
+                    text: &plan.text,
+                    proto: &plan.proto,
+                    enabled: plan.enabled,
+                    family,
+                },
+            );
+            let stats = families.entry(family.name()).or_default();
+            stats.plans = stats.plans.saturating_add(1);
+        }
+    }
+
+    let mut total_bindings = 0_usize;
+    let mut active_bindings = 0_usize;
+    let mut ech_bindings = 0_usize;
+    let mut plan_bindings = HashMap::new();
+    for record in &catalog.boxes {
+        for binding in &record.bindings {
+            total_bindings = total_bindings.saturating_add(1);
+            if !binding.enabled {
+                continue;
+            }
+            active_bindings = active_bindings.saturating_add(1);
+            let ech = is_ech_binding(binding);
+            if ech {
+                ech_bindings = ech_bindings.saturating_add(1);
+            }
+            let key = plan_key(&binding.plan_id);
+            let Some(plan) = plans.get(&key) else {
+                continue;
+            };
+            *plan_bindings.entry(key).or_insert(0_usize) += 1;
+            let stats = families.entry(plan.family.name()).or_default();
+            stats.bindings = stats.bindings.saturating_add(1);
+            if ech {
+                stats.ech_bindings = stats.ech_bindings.saturating_add(1);
             }
         }
     }
@@ -733,6 +787,10 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         .into_iter()
         .map(|snapshot| {
             let plan = plans.get(&snapshot.plan);
+            let family = plan
+                .map(|plan| plan.family)
+                .or_else(|| decode_tag(snapshot.plan_model).map(|model| model.family));
+            let family_name = family.map(PlanFamily::name);
             let state = match plan {
                 None => "plan_missing",
                 Some(plan)
@@ -753,21 +811,18 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
             }
             json!({
                 "id": id,
+                "plan_hash": format!("{:016x}", snapshot.plan),
+                "program_hash": format!("{:016x}", snapshot.program),
                 "plan_id": plan.map(|plan| plan.id),
                 "plan_proto": plan.map(|plan| plan.proto),
-                "plan_family": plan.map(|plan| PlanFamily::classify(plan.text)),
+                "plan_family": family,
+                "family": family_name,
                 "plan_enabled": plan.map(|plan| plan.enabled),
                 "program_match": plan.is_some_and(|plan| {
                     program_key(plan.text) == snapshot.program
                         || plan_key(plan.text) == snapshot.program
                 }),
-                "scope": {
-                    "route": route_hex(&snapshot.scope.path),
-                    "port": snapshot.scope.port,
-                    "family": snapshot.scope.family,
-                    "shape": snapshot.scope.shape,
-                    "profile": snapshot.scope.profile,
-                },
+                "scope": history_scope_json(&snapshot.scope),
                 "confirmed_at": (snapshot.success_at != 0).then_some(snapshot.success_at),
                 "last_reject_at": (snapshot.rejected_at != 0).then_some(snapshot.rejected_at),
                 "successes": snapshot.successes,
@@ -781,17 +836,160 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
             })
         })
         .collect::<Vec<_>>();
+
+    let mut orphan_records = 0_usize;
+    let mut known_plan_records = 0_usize;
+    let mut modeled_records = 0_usize;
+    let mut plan_history = HashMap::new();
+    let history = history_snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let plan = plans.get(&snapshot.plan);
+            let known = plan.is_some();
+            let program_match = plan.is_some_and(|plan| {
+                program_key(plan.text) == snapshot.program
+                    || plan_key(plan.text) == snapshot.program
+            });
+            if known {
+                known_plan_records = known_plan_records.saturating_add(1);
+            } else {
+                orphan_records = orphan_records.saturating_add(1);
+            }
+            if snapshot.plan_model != 0 {
+                modeled_records = modeled_records.saturating_add(1);
+            }
+            *plan_history.entry(snapshot.plan).or_insert(0_usize) += 1;
+            let decoded = decode_tag(snapshot.plan_model);
+            let family = plan
+                .map(|plan| plan.family)
+                .or_else(|| decoded.map(|model| model.family));
+            let family_name = family.map(PlanFamily::name);
+            let stats = families
+                .entry(family_name.unwrap_or("unknown"))
+                .or_default();
+            stats.history = stats.history.saturating_add(1);
+            if known {
+                stats.history_known = stats.history_known.saturating_add(1);
+            } else {
+                stats.history_orphan = stats.history_orphan.saturating_add(1);
+            }
+            if snapshot.plan_model != 0 {
+                stats.history_modeled = stats.history_modeled.saturating_add(1);
+            }
+            let state = if !known {
+                "plan_missing"
+            } else if !program_match {
+                "plan_changed"
+            } else if plan.is_some_and(|plan| !plan.enabled) {
+                "disabled"
+            } else if snapshot.rejected_at > snapshot.success_at && snapshot.rejection_fresh {
+                "rejected"
+            } else if snapshot.fresh {
+                "confirmed"
+            } else {
+                "stale"
+            };
+            let partial_model = decoded.and_then(|model| serde_json::to_value(model).ok());
+            let recipe = snapshot
+                .recipe
+                .map(|recipe| format!("{:016x}", recipe.id()));
+            json!({
+                "plan_hash": format!("{:016x}", snapshot.plan),
+                "program_hash": format!("{:016x}", snapshot.program),
+                "plan_id": plan.map(|plan| plan.id),
+                "plan_proto": plan.map(|plan| plan.proto),
+                "plan_family": family,
+                "family": family_name,
+                "family_source": if known {
+                    Some("plan")
+                } else if decoded.is_some() {
+                    Some("tag")
+                } else {
+                    None
+                },
+                "plan_enabled": plan.map(|plan| plan.enabled),
+                "program_match": program_match,
+                "bindings": plan_bindings.get(&snapshot.plan).copied().unwrap_or(0),
+                "plan_state": if known { "known" } else { "missing" },
+                "plan_model": snapshot.plan_model,
+                "model": partial_model,
+                "scope": history_scope_json(&snapshot.scope),
+                "successes": snapshot.successes,
+                "confirmed_at": (snapshot.success_at != 0).then_some(snapshot.success_at),
+                "last_reject_at": (snapshot.rejected_at != 0).then_some(snapshot.rejected_at),
+                "average_ms": snapshot.average_ms,
+                "average_probes": snapshot.average_probes,
+                "recipe": recipe,
+                "recipe_vetoed": snapshot.vetoed,
+                "state": state,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for (key, plan) in &plans {
+        if plan_history.get(key).copied().unwrap_or(0) == 0 {
+            let stats = families.entry(plan.family.name()).or_default();
+            stats.plans_without_history = stats.plans_without_history.saturating_add(1);
+        }
+    }
+
+    let saved_plans = families.values().map(|stats| stats.plans).sum::<usize>();
+    let represented_families = families.keys().filter(|name| **name != "unknown").count();
+    let family_rows = families
+        .iter()
+        .map(|(name, stats)| {
+            json!({
+                "family": name,
+                "plans": stats.plans,
+                "plans_without_history": stats.plans_without_history,
+                "bindings": stats.bindings,
+                "ech_bindings": stats.ech_bindings,
+                "history": stats.history,
+                "history_known": stats.history_known,
+                "history_orphan": stats.history_orphan,
+                "history_modeled": stats.history_modeled,
+            })
+        })
+        .collect::<Vec<_>>();
     let diagnostics = outcomes.diagnostics();
-    let state = if rows.is_empty() { "empty" } else { "ok" };
+    let state = if history.is_empty() && rows.is_empty() && plans.is_empty() {
+        "empty"
+    } else {
+        "ok"
+    };
     json!({
         "schema": 1,
         "state": state,
         "history_records": diagnostics.records,
+        "known_plan_records": known_plan_records,
+        "orphan_records": orphan_records,
+        "modeled_records": modeled_records,
+        "saved_plans": saved_plans,
+        "saved_bindings": total_bindings,
+        "active_bindings": active_bindings,
+        "ech_bindings": ech_bindings,
+        "represented_families": represented_families,
         "recipe_rows": rows.len(),
         "unique_recipes": unique.len(),
         "fresh_recipes": fresh.len(),
+        "families": family_rows,
         "rows": rows,
+        "history": history,
         "diagnostics": panel_diagnostics(&diagnostics),
+    })
+}
+
+fn is_ech_binding(binding: &Binding) -> bool {
+    !binding.ech_origin.is_empty() || crate::discovery::is_ech_shape(binding.shape)
+}
+
+fn history_scope_json(scope: &crate::discovery::outcomes::ProbeScope) -> Value {
+    json!({
+        "route": route_hex(&scope.path),
+        "port": scope.port,
+        "family": scope.family,
+        "shape": scope.shape,
+        "profile": scope.profile,
     })
 }
 
@@ -805,10 +1003,20 @@ fn recipes_without_rows(state: &str) -> Value {
         "schema": 1,
         "state": state,
         "history_records": 0,
+        "known_plan_records": 0,
+        "orphan_records": 0,
+        "modeled_records": 0,
+        "saved_plans": 0,
+        "saved_bindings": 0,
+        "active_bindings": 0,
+        "ech_bindings": 0,
+        "represented_families": 0,
         "recipe_rows": 0,
         "unique_recipes": 0,
         "fresh_recipes": 0,
+        "families": [],
         "rows": [],
+        "history": [],
         "diagnostics": Value::Null,
     })
 }
@@ -1395,6 +1603,32 @@ mod tests {
                     enabled: true,
                     ..Plan::default()
                 }],
+                bindings: vec![
+                    Binding {
+                        kind: "name".into(),
+                        target: "a.example.com".into(),
+                        plan_id: "plan-1".into(),
+                        level: 3,
+                        enabled: true,
+                        transport: 6,
+                        family: 4,
+                        shape: 1,
+                        tcp_profile: 2,
+                        ..Binding::default()
+                    },
+                    Binding {
+                        kind: "addr".into(),
+                        target: "b.example.com".into(),
+                        plan_id: "plan-1".into(),
+                        level: 3,
+                        enabled: true,
+                        transport: 6,
+                        family: 4,
+                        shape: 6,
+                        ech_origin: "witness.example".into(),
+                        ..Binding::default()
+                    },
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -1422,15 +1656,29 @@ mod tests {
             elapsed: Duration::from_millis(70),
         })
         .with_recipe(Some(recipe))
+        .with_plan_model(PlanModel::tag_from_text(plan_text))
         .commit(&mut outcomes, now);
 
         let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
         assert_eq!(live["schema"], 1);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["history_records"], 1);
+        assert_eq!(live["saved_plans"], 1);
+        assert_eq!(live["saved_bindings"], 2);
+        assert_eq!(live["active_bindings"], 2);
+        assert_eq!(live["ech_bindings"], 1);
+        assert_eq!(live["represented_families"], 1);
         assert_eq!(live["unique_recipes"], 1);
         assert_eq!(live["fresh_recipes"], 1);
+        assert_eq!(live["families"][0]["family"], "measured_split");
+        assert_eq!(live["families"][0]["plans"], 1);
+        assert_eq!(live["families"][0]["bindings"], 2);
+        assert_eq!(live["families"][0]["ech_bindings"], 1);
+        assert_eq!(live["families"][0]["history"], 1);
+        assert_eq!(live["families"][0]["history_modeled"], 1);
+        assert_eq!(live["families"][0]["plans_without_history"], 0);
         assert_eq!(live["rows"][0]["plan_id"], "plan-1");
+        assert_eq!(live["rows"][0]["family"], "measured_split");
         assert_eq!(live["rows"][0]["state"], "confirmed");
         assert_eq!(live["rows"][0]["scope"]["family"], 4);
         assert_eq!(live["rows"][0]["scope"]["port"], 443);
@@ -1438,6 +1686,11 @@ mod tests {
             live["rows"][0]["scope"]["route"].as_str().unwrap().len(),
             32
         );
+        assert_eq!(live["history"][0]["plan_state"], "known");
+        assert_eq!(live["history"][0]["family"], "measured_split");
+        assert_eq!(live["history"][0]["family_source"], "plan");
+        assert_ne!(live["history"][0]["plan_model"], 0);
+        assert_eq!(live["history"][0]["model"]["family"], "measured_split");
         assert_eq!(live["diagnostics"]["application"], 1);
         assert_eq!(live["diagnostics"]["transport_established"], 1);
         assert_eq!(live["diagnostics"]["events"], 1);
@@ -1446,7 +1699,103 @@ mod tests {
         changed.boxes[0].plans[0].text.push_str("segment 1400\n");
         let changed = super::recipes_snapshot(&changed, &outcomes, now + 1);
         assert_eq!(changed["rows"][0]["state"], "plan_changed");
+        assert_eq!(changed["history"][0]["state"], "plan_changed");
         assert_eq!(changed["fresh_recipes"], 0);
+    }
+
+    #[test]
+    fn saved_plans_and_orphan_history_are_visible_without_a_recipe() {
+        use crate::discovery::outcomes::{Completion, Observation, ProbeScope, ResultKind};
+        use std::time::Duration;
+
+        let plan_text =
+            "r2o-plan 1 5\nproto tcp tls\npayload-pad64 1 3128 15\nfake payload=1 poison=1\n";
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![Plan {
+                    id: "plan-1".into(),
+                    proto: "tls".into(),
+                    text: plan_text.into(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: "a.example.com".into(),
+                    plan_id: "plan-1".into(),
+                    level: 3,
+                    enabled: true,
+                    transport: 6,
+                    family: 4,
+                    shape: 1,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let scope = ProbeScope {
+            path: [8; 16],
+            port: 443,
+            family: 6,
+            shape: 1,
+            profile: 2,
+        };
+        let now = 1_700_000_000;
+        let mut outcomes = Outcomes::default();
+        let quic = "r2o-plan 1 10\nproto udp quic\nquicsplit 1\n";
+        Completion::new(Observation {
+            scope: Some(scope),
+            plan: plan_key("plan-removed"),
+            program: plan_key(quic),
+            target: 2,
+            result: ResultKind::Application,
+            applied: true,
+            transport_established: true,
+            probes: 3,
+            elapsed: Duration::from_millis(90),
+        })
+        .with_plan_model(PlanModel::tag_from_text(quic))
+        .commit(&mut outcomes, now);
+
+        let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
+        assert_eq!(live["state"], "ok");
+        assert_eq!(live["saved_plans"], 1);
+        assert_eq!(live["orphan_records"], 1);
+        assert_eq!(live["modeled_records"], 1);
+        assert_eq!(live["history"][0]["plan_state"], "missing");
+        assert_eq!(live["history"][0]["family"], "quic");
+        assert_eq!(live["history"][0]["family_source"], "tag");
+        assert_eq!(live["history"][0]["model"]["family"], "quic");
+        assert_eq!(live["history"][0]["bindings"], 0);
+        let quic_family = live["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == "quic")
+            .unwrap();
+        assert_eq!(quic_family["plans"], 0);
+        assert_eq!(quic_family["history"], 1);
+        assert_eq!(quic_family["history_orphan"], 1);
+        let saved_family = live["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == "fallback_mixed")
+            .unwrap();
+        assert_eq!(saved_family["plans"], 1);
+        assert_eq!(saved_family["bindings"], 1);
+        assert_eq!(saved_family["history"], 0);
+        assert_eq!(saved_family["plans_without_history"], 1);
+
+        let empty = super::recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
+        assert_eq!(empty["state"], "ok");
+        assert_eq!(empty["history_records"], 0);
+        assert_eq!(empty["saved_plans"], 1);
+        assert_eq!(empty["families"][0]["family"], "fallback_mixed");
+        assert_eq!(empty["families"][0]["plans"], 1);
+        assert_eq!(empty["families"][0]["plans_without_history"], 1);
     }
 
     #[test]
