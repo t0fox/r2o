@@ -29,7 +29,8 @@ pub struct ProbeScope {
     pub profile: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ResultKind {
     Application,
     Handshake,
@@ -37,6 +38,158 @@ pub enum ResultKind {
     Unknown,
     LocalError,
     Cancelled,
+}
+
+/// Семейства существующих планов используют общую ограниченную историю
+/// результатов. Переносимый рецепт — лишь производная и не является условием
+/// успешного нахождения плана.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanFamily {
+    #[default]
+    Other,
+    MeasuredSplit,
+    TcpOrder,
+    FallbackPad64,
+    FallbackFake,
+    FallbackSeqovl,
+    FallbackMixed,
+    Raw,
+    Quic,
+    Http,
+    Dns,
+    Voice,
+}
+
+impl PlanFamily {
+    pub fn classify(text: &str) -> Self {
+        let mut proto = "";
+        let mut wire = "";
+        let mut pad64 = false;
+        let mut fake = false;
+        let mut seqovl = false;
+        let mut scoped_order = false;
+        let mut split = false;
+        let mut quicsplit = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if let Some(value) = line.strip_prefix("proto ") {
+                proto = value.trim();
+            } else if let Some(value) = line.strip_prefix("wire ") {
+                wire = value.trim();
+            } else if line.starts_with("payload-pad64 ") {
+                pad64 = true;
+            } else if line.starts_with("fake ") || line.starts_with("poison ") {
+                fake = true;
+            } else if line.starts_with("seqovl ") {
+                seqovl = true;
+            } else if line.starts_with("split payload_start ") {
+                split = true;
+            } else if line.starts_with("quicsplit ") {
+                quicsplit = true;
+            } else if line.starts_with("scope ") {
+                scoped_order = true;
+            } else if line.starts_with("order ") && line.contains(',') {
+                scoped_order = true;
+            }
+        }
+        if proto.contains("quic") || quicsplit {
+            return Self::Quic;
+        }
+        if proto.contains("http") || wire.contains("http") {
+            return Self::Http;
+        }
+        if proto.contains("dns") {
+            return Self::Dns;
+        }
+        if proto.contains("voice") {
+            return Self::Voice;
+        }
+        if proto == "tcp unknown" || wire.starts_with("raw") {
+            return Self::Raw;
+        }
+        if scoped_order {
+            return Self::TcpOrder;
+        }
+        match (pad64, fake, seqovl) {
+            (true, true, _) | (true, _, true) => Self::FallbackMixed,
+            (true, false, false) => Self::FallbackPad64,
+            (false, true, _) => Self::FallbackFake,
+            (false, false, true) => Self::FallbackSeqovl,
+            (false, false, false) if split => Self::MeasuredSplit,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn supports_recipe(self) -> bool {
+        matches!(self, Self::MeasuredSplit)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeSkip {
+    #[default]
+    UnsupportedFamily,
+    MissingClientHello,
+    InvalidDescriptor,
+    InapplicableScope,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct PlanFamilyCounts {
+    pub other: u64,
+    pub measured_split: u64,
+    pub tcp_order: u64,
+    pub fallback_pad64: u64,
+    pub fallback_fake: u64,
+    pub fallback_seqovl: u64,
+    pub fallback_mixed: u64,
+    pub raw: u64,
+    pub quic: u64,
+    pub http: u64,
+    pub dns: u64,
+    pub voice: u64,
+}
+
+impl PlanFamilyCounts {
+    fn add(&mut self, family: PlanFamily) {
+        let counter = match family {
+            PlanFamily::Other => &mut self.other,
+            PlanFamily::MeasuredSplit => &mut self.measured_split,
+            PlanFamily::TcpOrder => &mut self.tcp_order,
+            PlanFamily::FallbackPad64 => &mut self.fallback_pad64,
+            PlanFamily::FallbackFake => &mut self.fallback_fake,
+            PlanFamily::FallbackSeqovl => &mut self.fallback_seqovl,
+            PlanFamily::FallbackMixed => &mut self.fallback_mixed,
+            PlanFamily::Raw => &mut self.raw,
+            PlanFamily::Quic => &mut self.quic,
+            PlanFamily::Http => &mut self.http,
+            PlanFamily::Dns => &mut self.dns,
+            PlanFamily::Voice => &mut self.voice,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct RecipeSkipCounts {
+    pub unsupported_family: u64,
+    pub missing_client_hello: u64,
+    pub invalid_descriptor: u64,
+    pub inapplicable_scope: u64,
+}
+
+impl RecipeSkipCounts {
+    fn add(&mut self, reason: RecipeSkip) {
+        let counter = match reason {
+            RecipeSkip::UnsupportedFamily => &mut self.unsupported_family,
+            RecipeSkip::MissingClientHello => &mut self.missing_client_hello,
+            RecipeSkip::InvalidDescriptor => &mut self.invalid_descriptor,
+            RecipeSkip::InapplicableScope => &mut self.inapplicable_scope,
+        };
+        *counter = counter.saturating_add(1);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -56,6 +209,13 @@ pub struct Diagnostics {
     pub records: usize,
     pub evicted: u64,
     pub saves: u64,
+    pub families: PlanFamilyCounts,
+    pub last_family: PlanFamily,
+    pub last_found_family: Option<PlanFamily>,
+    pub last_result: Option<ResultKind>,
+    pub recipe_skipped: RecipeSkipCounts,
+    pub last_recipe_skip: Option<RecipeSkip>,
+    pub last_found_recipe_skip: Option<RecipeSkip>,
     pub client: ClientDiagnostics,
     pub recipe: RecipeDiagnostics,
 }
@@ -120,11 +280,16 @@ pub struct Observation {
 /// A candidate (including its internal retries) has one terminal result.
 /// The worker hands it off once. IPC events never write directly into history.
 #[derive(Default)]
-pub struct Completion(Option<Observation>, Option<Recipe>);
+pub struct Completion(
+    Option<Observation>,
+    Option<Recipe>,
+    PlanFamily,
+    Option<RecipeSkip>,
+);
 
 impl Completion {
     pub fn new(observation: Observation) -> Self {
-        Self(Some(observation), None)
+        Self(Some(observation), None, PlanFamily::Other, None)
     }
 
     pub fn with_recipe(mut self, recipe: Option<Recipe>) -> Self {
@@ -132,9 +297,19 @@ impl Completion {
         self
     }
 
+    pub fn with_family(mut self, family: PlanFamily) -> Self {
+        self.2 = family;
+        self
+    }
+
+    pub fn with_recipe_skip(mut self, reason: Option<RecipeSkip>) -> Self {
+        self.3 = reason;
+        self
+    }
+
     pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
         if let Some(observation) = self.0.take() {
-            outcomes.record(observation, self.1.take(), now);
+            outcomes.record(observation, self.1.take(), self.2, self.3.take(), now);
         }
     }
 }
@@ -179,7 +354,14 @@ fn fresh(at: u64, now: u64) -> bool {
 }
 
 impl Outcomes {
-    fn record(&mut self, observation: Observation, recipe: Option<Recipe>, now: u64) {
+    fn record(
+        &mut self,
+        observation: Observation,
+        recipe: Option<Recipe>,
+        family: PlanFamily,
+        recipe_skip: Option<RecipeSkip>,
+        now: u64,
+    ) {
         use ResultKind::*;
         let d = &mut self.diagnostics;
         let counter = match observation.result {
@@ -199,6 +381,26 @@ impl Outcomes {
         d.unknown_path = d
             .unknown_path
             .saturating_add(u64::from(observation.scope.is_none()));
+        d.families.add(family);
+        d.last_family = family;
+        d.last_result = Some(observation.result);
+        let recipe_skip = recipe_skip.or_else(|| {
+            (observation.result == Application && recipe.is_none()).then(|| {
+                if family.supports_recipe() {
+                    RecipeSkip::InvalidDescriptor
+                } else {
+                    RecipeSkip::UnsupportedFamily
+                }
+            })
+        });
+        if let Some(reason) = recipe_skip {
+            d.recipe_skipped.add(reason);
+        }
+        d.last_recipe_skip = recipe_skip;
+        if observation.result == Application {
+            d.last_found_family = Some(family);
+            d.last_found_recipe_skip = recipe_skip;
+        }
 
         let Some(scope) = observation.scope.filter(|_| {
             observation.applied
@@ -507,6 +709,63 @@ mod tests {
             probes: 2,
             elapsed: Duration::from_millis(70),
         }
+    }
+
+    #[test]
+    fn plan_families_and_missing_recipe_reasons_are_diagnosed() {
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\nsplit payload_start +10\norder forward\n"
+            ),
+            PlanFamily::MeasuredSplit
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\nscope 198.51.100.1:443 example.com\nsplit payload_start +10\norder 1,3,2\n"
+            ),
+            PlanFamily::TcpOrder
+        );
+        assert_eq!(
+            PlanFamily::classify("r2o-plan 1 1\nproto udp quic\nquicsplit -10\n"),
+            PlanFamily::Quic
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 1\nproto tcp unknown\nsplit payload_start +10\norder forward\n"
+            ),
+            PlanFamily::Raw
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\npayload-pad64 2 172 15\nseqovl payload=2 poison=0\norder forward\n"
+            ),
+            PlanFamily::FallbackMixed
+        );
+
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            plan: plan_key("fallback"),
+            program: plan_key("fallback program"),
+            ..observation(ResultKind::Application)
+        })
+        .with_family(PlanFamily::FallbackPad64)
+        .commit(&mut outcomes, 50);
+        let d = outcomes.diagnostics();
+        assert_eq!(d.families.fallback_pad64, 1);
+        assert_eq!(d.last_family, PlanFamily::FallbackPad64);
+        assert_eq!(d.last_result, Some(ResultKind::Application));
+        assert_eq!(d.last_recipe_skip, Some(RecipeSkip::UnsupportedFamily));
+
+        Completion::new(Observation {
+            plan: plan_key("measured"),
+            program: plan_key("measured program"),
+            ..observation(ResultKind::Application)
+        })
+        .with_family(PlanFamily::MeasuredSplit)
+        .commit(&mut outcomes, 51);
+        let d = outcomes.diagnostics();
+        assert_eq!(d.families.measured_split, 1);
+        assert_eq!(d.last_recipe_skip, Some(RecipeSkip::InvalidDescriptor));
     }
 
     #[test]
