@@ -2,7 +2,7 @@ use crate::capture::{CAPTURE_WINDOW, CaptureResult, CaptureStats, CaptureTable};
 use r2k_core::control::{
     KEY_LEN, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent, R2oTcpStallEvent,
 };
-use r2k_core::packet::PacketView;
+use r2k_core::packet::{PacketView, TcpSegmentView};
 use r2k_core::plan::{
     EmitKind, GUARD_RST_ALIEN, OriginalFate, POISON_IPID_ZERO, PROTO_HTTP, PROTO_VOICE,
     PacketInput, Plan,
@@ -565,17 +565,17 @@ impl TcpSessions {
     /// предела таблицы. Такой пакет обязан пройти БЕЗ плана: исполнение без
     /// записи потока применило бы план повторно к тому же соединению.
     fn r2o_tcp_flow_refused_for_packet(&self, packet: &[u8]) -> bool {
-        TcpFlowKey::from_packet(packet).is_some_and(|key| !self.flows.contains_key(&key))
-            && self.flows.len() >= self.flow_capacity.limit()
+        self.flows.len() >= self.flow_capacity.limit()
+            && TcpFlowKey::from_packet(packet).is_some_and(|key| !self.flows.contains_key(&key))
     }
 
     /// C `d2k_session_observe_tcp`: обработать отпущенный сегмент только для
     /// наблюдения — без выбора/применения плана и без вердикта.
     pub fn r2o_observe_tcp_packet(&mut self, packet: &[u8]) {
-        if !PacketView::parse(packet).is_some_and(|view| view.protocol == 6) {
-            return;
+        if let Some(view) = PacketView::parse(packet).filter(|view| view.protocol == 6) {
+            let _ =
+                decide_with_session_view(self, &Plan::default(), packet, &view, false, 0, false);
         }
-        let _ = decide_with_session(self, &Plan::default(), packet);
     }
 
     /// C `d2k_session_applied`: число применений плана к TCP-пакетам.
@@ -1301,6 +1301,7 @@ impl TcpSessions {
         self.track_packet_mode(packet, now, false)
     }
 
+    #[cfg(test)]
     fn track_packet_mode(
         &mut self,
         packet: &[u8],
@@ -1308,10 +1309,18 @@ impl TcpSessions {
         controller_probe: bool,
     ) -> Option<TrackedTcpPacket> {
         let view = PacketView::parse(packet)?;
-        if view.protocol != 6 {
-            return None;
-        }
         let tcp = view.tcp_segment(packet)?;
+        self.track_tcp_packet(packet, &view, &tcp, now, controller_probe)
+    }
+
+    fn track_tcp_packet(
+        &mut self,
+        packet: &[u8],
+        view: &PacketView,
+        tcp: &TcpSegmentView,
+        now: Instant,
+        controller_probe: bool,
+    ) -> Option<TrackedTcpPacket> {
         let source = TcpEndpoint {
             address: view.src,
             port: tcp.source_port,
@@ -1988,24 +1997,52 @@ fn decide_with_session_mode(
     tcp_segment_cap: usize,
     dns_tcp: bool,
 ) -> PacketDecision {
-    let now = Instant::now();
-    let Some(tracked) = sessions.track_packet_mode(packet, now, controller_probe) else {
+    let Some(view) = PacketView::parse(packet) else {
+        return PacketDecision::Accept;
+    };
+    decide_with_session_view(
+        sessions,
+        plan,
+        packet,
+        &view,
+        controller_probe,
+        tcp_segment_cap,
+        dns_tcp,
+    )
+}
+
+fn decide_with_session_view(
+    sessions: &mut TcpSessions,
+    plan: &Plan,
+    packet: &[u8],
+    view: &PacketView,
+    controller_probe: bool,
+    tcp_segment_cap: usize,
+    dns_tcp: bool,
+) -> PacketDecision {
+    let tcp = view.tcp_segment(packet);
+    let tracked = tcp.as_ref().and_then(|tcp| {
+        sessions.track_tcp_packet(packet, view, tcp, Instant::now(), controller_probe)
+    });
+    let Some(tracked) = tracked else {
         if dns_tcp {
             return PacketDecision::Accept;
         }
-        let is_tcp = PacketView::parse(packet).is_some_and(|view| view.protocol == 6);
+        if view.protocol != 6 {
+            return decide_udp_packet(plan, packet, view, false);
+        }
         // C `session_packet`: отказ таблицы — окончательный ответ «пропустить
         // без плана», а не повод исполнить план вне состояния потока.
-        if is_tcp && sessions.r2o_tcp_flow_refused_for_packet(packet) {
+        if sessions.r2o_tcp_flow_refused_for_packet(packet) {
             return PacketDecision::Accept;
         }
-        if is_tcp && plan.transport == 6 && plan.proto == PROTO_HTTP {
+        if plan.transport == 6 && plan.proto == PROTO_HTTP {
             return PacketDecision::Accept;
         }
-        return if is_tcp && plan.guards & GUARD_RST_ALIEN != 0 {
+        return if plan.guards & GUARD_RST_ALIEN != 0 {
             PacketDecision::Accept
         } else {
-            decide_packet_with_segment_cap(plan, packet, tcp_segment_cap, 0, false)
+            decide_tcp(plan, packet, view, tcp.as_ref(), tcp_segment_cap, 0, false)
         };
     };
     let key = tracked.key;
@@ -2013,7 +2050,6 @@ fn decide_with_session_mode(
     let flags = tracked.flags;
     let keep_fin_session = tracked.keep_fin_session;
 
-    let view = PacketView::parse(packet).expect("tracked TCP packet remains parseable");
     let rst = flags & 0x04 != 0;
     let fin = flags & 0x01 != 0;
     if rst
@@ -2041,8 +2077,8 @@ fn decide_with_session_mode(
         return PacketDecision::Accept;
     }
 
-    let http_observation = view
-        .tcp_segment(packet)
+    let http_observation = tcp
+        .as_ref()
         .filter(|tcp| !reverse && tcp.destination_port == 80)
         .and_then(|tcp| {
             let payload = packet.get(tcp.payload.clone())?;
@@ -2122,7 +2158,7 @@ fn decide_with_session_mode(
             || !execution_state.is_some_and(|session| {
                 session.controller_probe
                     && session.reverse_syn_ack_seen
-                    && view.tcp_segment(packet).is_some_and(|tcp| {
+                    && tcp.as_ref().is_some_and(|tcp| {
                         tcp.flags & 0x17 == 0x10 && session.capture_anchor == Some(tcp.sequence)
                     })
             }))
@@ -2134,9 +2170,11 @@ fn decide_with_session_mode(
     let decision = if !r2o_http_plan_allowed {
         PacketDecision::Accept
     } else {
-        decide_packet_with_segment_cap(
+        decide_tcp(
             plan,
             packet,
+            view,
+            tcp.as_ref(),
             tcp_segment_cap,
             execution_state
                 .and_then(|session| session.reverse_ttl)
@@ -2149,7 +2187,7 @@ fn decide_with_session_mode(
         PacketDecision::Drop | PacketDecision::Replace(_) | PacketDecision::Transmit { .. }
     ) || (r2o_http_plan_allowed
         && plan.guards & GUARD_RST_ALIEN != 0
-        && guard_plan_applies_without_emissions(plan, packet, tcp_segment_cap));
+        && guard_plan_applies_without_emissions(plan, packet, view, tcp.as_ref(), tcp_segment_cap));
     if applied
         && !reverse
         && !rst
@@ -2176,12 +2214,11 @@ fn decide_with_session_mode(
 fn guard_plan_applies_without_emissions(
     plan: &Plan,
     packet: &[u8],
+    view: &PacketView,
+    tcp: Option<&TcpSegmentView>,
     tcp_segment_cap: usize,
 ) -> bool {
-    let Some(view) = PacketView::parse(packet).filter(|view| view.protocol == 6) else {
-        return false;
-    };
-    let Some(input) = tcp_plan_input(plan, packet, &view, tcp_segment_cap, 0, false) else {
+    let Some(input) = tcp_plan_input(plan, packet, view, tcp, tcp_segment_cap, 0, false) else {
         return false;
     };
     plan.apply(&input)
@@ -2198,6 +2235,7 @@ fn tcp_plan_input<'a>(
     plan: &Plan,
     packet: &'a [u8],
     view: &PacketView,
+    tcp: Option<&TcpSegmentView>,
     tcp_segment_cap: usize,
     reference_ttl: u8,
     dns_tcp: bool,
@@ -2205,7 +2243,7 @@ fn tcp_plan_input<'a>(
     if !plan_fits_transport(Some(plan), 6) || !matches!(plan.proto, 1 | PROTO_HTTP) {
         return None;
     }
-    let tcp = view.tcp_segment(packet)?;
+    let tcp = tcp?;
     let payload = packet
         .get(tcp.payload.clone())
         .filter(|bytes| !bytes.is_empty())?;
@@ -2428,11 +2466,21 @@ fn decide_packet_with_segment_cap(
             plan,
             packet,
             &view,
+            view.tcp_segment(packet).as_ref(),
             tcp_segment_cap,
             reference_ttl,
             owned_dns_probe,
         );
     }
+    decide_udp_packet(plan, packet, &view, owned_dns_probe)
+}
+
+fn decide_udp_packet(
+    plan: &Plan,
+    packet: &[u8],
+    view: &PacketView,
+    owned_dns_probe: bool,
+) -> PacketDecision {
     if view.protocol != 17 {
         return PacketDecision::Accept;
     }
@@ -2450,7 +2498,7 @@ fn decide_packet_with_segment_cap(
     }
 
     if plan.transport == 17 && plan.proto == PROTO_VOICE {
-        return decide_voice(plan, packet, &view, payload);
+        return decide_voice(plan, packet, view, payload);
     }
 
     if plan.qdeny != 0 {
@@ -2779,6 +2827,7 @@ fn decide_tcp(
     plan: &Plan,
     packet: &[u8],
     view: &PacketView,
+    tcp: Option<&TcpSegmentView>,
     tcp_segment_cap: usize,
     reference_ttl: u8,
     dns_tcp: bool,
@@ -2790,8 +2839,15 @@ fn decide_tcp(
             note: "план объявлен для другого транспорта",
         };
     }
-    let Some(input) = tcp_plan_input(plan, packet, view, tcp_segment_cap, reference_ttl, dns_tcp)
-    else {
+    let Some(input) = tcp_plan_input(
+        plan,
+        packet,
+        view,
+        tcp,
+        tcp_segment_cap,
+        reference_ttl,
+        dns_tcp,
+    ) else {
         if plan.tcp_order.is_some() {
             return PacketDecision::FlowUnfit { plan_id: plan.id };
         }
@@ -2801,7 +2857,7 @@ fn decide_tcp(
     if plan.wire_profile == r2k_core::plan::WIRE_TCP_TEMPLATE
         && plan.poison_used() & r2k_core::plan::POISON_TCPTS_BACK != 0
         && !input.is_http
-        && let Some(tcp) = view.tcp_segment(packet)
+        && let Some(tcp) = tcp
         && !crate::capture::tcp_timestamp_option_present(
             packet.get(tcp.options.clone()).unwrap_or_default(),
         )
@@ -3867,8 +3923,16 @@ mod tests {
         let http_packet = ipv4_tcp_packet(client, server, 0x18, 64, 3001, http);
         let http_view = PacketView::parse(&http_packet).unwrap();
         assert!(
-            tcp_plan_input(&http_plan, &http_packet, &http_view, 0, 0, false)
-                .is_some_and(|input| input.is_http)
+            tcp_plan_input(
+                &http_plan,
+                &http_packet,
+                &http_view,
+                http_view.tcp_segment(&http_packet).as_ref(),
+                0,
+                0,
+                false,
+            )
+            .is_some_and(|input| input.is_http)
         );
         assert!(!matches!(
             decide(&http_plan, &http_packet),
