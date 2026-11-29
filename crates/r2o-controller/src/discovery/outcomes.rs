@@ -168,10 +168,16 @@ impl PlanFamily {
     }
 
     pub fn supports_recipe(self) -> bool {
-        // TCP-order может нести один разрез и тогда даёт переносимый
-        // дескриптор; многоразрезный вариант честно попадёт в
-        // InvalidDescriptor, а не в «семейство не поддерживает рецепт».
-        matches!(self, Self::MeasuredSplit | Self::TcpOrder)
+        // Поддержка семейства означает, что часть его вариантов имеет генератор.
+        matches!(
+            self,
+            Self::MeasuredSplit
+                | Self::TcpOrder
+                | Self::Fake
+                | Self::Seqovl
+                | Self::Composite
+                | Self::Other
+        )
     }
 
     /// Стабильное имя для сводок `/api/status`. Совпадает с serde-именем и
@@ -376,7 +382,7 @@ struct Entry {
         default,
         rename = "recipe_hint",
         alias = "recipe",
-        skip_serializing_if = "Slot::empty"
+        skip_serializing_if = "Slot::absent_from_legacy"
     )]
     recipe: Slot,
 }
@@ -693,9 +699,11 @@ impl Outcomes {
             if result != Application {
                 return None;
             }
-            if recipe.is_some() {
-                return (!observation.scope.is_some_and(recipes::compatible))
-                    .then_some(RecipeSkip::InapplicableScope);
+            if let Some(recipe) = recipe {
+                return (!observation
+                    .scope
+                    .is_some_and(|scope| recipes::compatible_descriptor(scope, recipe)))
+                .then_some(RecipeSkip::InapplicableScope);
             }
             Some(if family.supports_recipe() {
                 RecipeSkip::InvalidDescriptor
@@ -754,8 +762,18 @@ impl Outcomes {
         if plan_model != 0 {
             entry.plan_model = plan_model;
         }
-        let recipe = recipe
-            .filter(|_| observation.evidence.transport_established && recipes::compatible(scope));
+        let recipe = recipe.filter(|&recipe| {
+            observation.evidence.transport_established
+                && recipes::compatible_descriptor(scope, recipe)
+                && recipe
+                    .generated()
+                    .is_none_or(|descriptor| descriptor.family() == family)
+                && (recipe.generated().is_none()
+                    || entry
+                        .recipe
+                        .get()
+                        .is_none_or(|existing| existing.generated().is_some()))
+        });
         if result == Application {
             // Новый успех без ClientHello/дескриптора не отменяет уже
             // подтверждённый рецепт того же плана и области. Иначе поздняя
@@ -906,6 +924,7 @@ struct Snapshot<'a> {
     entries: &'a [Entry],
     models: Option<String>,
     cost_fractions: Option<String>,
+    generated: Option<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -914,6 +933,7 @@ impl<'a> Snapshot<'a> {
             entries,
             models: encode_models(entries),
             cost_fractions: encode_cost_fractions(entries),
+            generated: encode_generated(entries),
         }
     }
 
@@ -944,11 +964,16 @@ impl Serialize for Snapshot<'_> {
         use serde::ser::SerializeSeq;
         let mut sequence = serializer.serialize_seq(Some(self.entries.len()))?;
         for (index, entry) in self.entries.iter().enumerate() {
-            if index == 0 && (self.models.is_some() || self.cost_fractions.is_some()) {
+            if index == 0
+                && (self.models.is_some()
+                    || self.cost_fractions.is_some()
+                    || self.generated.is_some())
+            {
                 sequence.serialize_element(&SnapshotEntry {
                     entry,
                     pm: self.models.as_deref(),
                     cf: self.cost_fractions.as_deref(),
+                    gr: self.generated.as_deref(),
                 })?;
             } else {
                 sequence.serialize_element(entry)?;
@@ -966,6 +991,8 @@ struct SnapshotEntry<'a> {
     pm: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cf: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gr: Option<&'a str>,
 }
 
 #[derive(Default, Deserialize)]
@@ -974,6 +1001,84 @@ struct WireMetadata<'a> {
     pm: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     cf: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    gr: Option<&'a serde_json::value::RawValue>,
+}
+
+fn encode_generated(entries: &[Entry]) -> Option<String> {
+    const RECORD_SIZE: usize = 9;
+    let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE];
+    let mut used = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(recipe) = entry
+            .recipe
+            .get()
+            .filter(|recipe| recipe.generated().is_some())
+        else {
+            continue;
+        };
+        if used == bytes.len() {
+            return None;
+        }
+        bytes[used] = index as u8 | (u8::from(matches!(entry.recipe, Slot::Veto(_))) << 7);
+        bytes[used + 1..used + RECORD_SIZE].copy_from_slice(&recipe.id().to_le_bytes());
+        used += RECORD_SIZE;
+    }
+    if used == 0 {
+        return None;
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(&bytes[..used]))
+}
+
+fn apply_generated(entries: &mut [Entry], encoded: &str) {
+    const RECORD_SIZE: usize = 9;
+    let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE + 2];
+    let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(encoded, &mut bytes)
+    else {
+        return;
+    };
+    if used > recipes::LIMIT * RECORD_SIZE || used % RECORD_SIZE != 0 {
+        return;
+    }
+    let mut updated = [(0_u8, Slot::Empty); recipes::LIMIT];
+    let mut seen = 0_u64;
+    for (output, chunk) in updated
+        .iter_mut()
+        .zip(bytes[..used].chunks_exact(RECORD_SIZE))
+    {
+        let index = chunk[0] & 0x7f;
+        let Some(entry) = entries
+            .get(usize::from(index))
+            .filter(|entry| entry.recipe.empty())
+        else {
+            return;
+        };
+        let Some(decoded) = super::generated_recipe::GeneratedRecipe::from_id(u64::from_le_bytes(
+            chunk[1..].try_into().unwrap(),
+        )) else {
+            return;
+        };
+        let recipe = Recipe::from_generated(decoded);
+        if seen & (1_u64 << index) != 0
+            || !recipes::compatible_descriptor(entry.scope, recipe)
+            || super::plan_model::decode_tag(entry.plan_model)
+                .is_none_or(|model| model.family != decoded.family())
+        {
+            return;
+        }
+        seen |= 1_u64 << index;
+        *output = (
+            index,
+            if chunk[0] & 0x80 != 0 {
+                Slot::Veto(recipe)
+            } else {
+                Slot::Valid(recipe)
+            },
+        );
+    }
+    for &(row, slot) in &updated[..used / RECORD_SIZE] {
+        entries[usize::from(row)].recipe = slot;
+    }
 }
 
 fn encode_models(entries: &[Entry]) -> Option<String> {
@@ -1067,6 +1172,11 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
             {
                 apply_models(&mut entries, &models);
             }
+            if let Some(raw) = metadata.gr
+                && let Ok(encoded) = serde_json::from_str::<&str>(raw.get())
+            {
+                apply_generated(&mut entries, encoded);
+            }
             if let Some(raw) = metadata.cf
                 && let Ok(fractions) = serde_json::from_str::<String>(raw.get())
             {
@@ -1109,7 +1219,9 @@ impl Persistence {
                     .iter()
                     .filter(|e| {
                         matches!(e.recipe, Slot::PendingInvalid)
-                            || e.recipe.get().is_some() && !recipes::compatible(e.scope)
+                            || e.recipe.get().is_some_and(|recipe| {
+                                !recipes::compatible_descriptor(e.scope, recipe)
+                            })
                     })
                     .count();
                 let excess =
@@ -1348,7 +1460,7 @@ mod tests {
         );
         assert!(PlanFamily::MeasuredSplit.supports_recipe());
         assert!(PlanFamily::TcpOrder.supports_recipe());
-        assert!(!PlanFamily::Composite.supports_recipe());
+        assert!(PlanFamily::Composite.supports_recipe());
 
         let mut outcomes = Outcomes::default();
         Completion::new(Observation {

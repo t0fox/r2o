@@ -11523,7 +11523,7 @@ fn r2o_preferred_discovery_recipe(
     let has_recipes = outcomes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .has_recipes();
+        .has_measured_recipes();
     let scope = has_recipes.then(sample_route).flatten();
     let materializer = std::cell::OnceCell::new();
     let (recipe, text) = outcomes
@@ -14516,7 +14516,9 @@ impl R2oDiagnosticPhase {
             "проверяем свои планы"
             | "проверяем сохранённые планы коробок"
             | "проверяем готовое узнанной коробки" => 2,
-            "проверяем выведенный план" => 3,
+            "проверяем выведенный план" | "проверяем рецепт синтеза" => {
+                3
+            }
             _ => 4,
         };
         let ms = now.saturating_duration_since(self.since).as_millis();
@@ -14721,6 +14723,24 @@ impl R2oDiscoverySearches {
         }
         let added_probes = probes.saturating_sub(search.probes);
         self.probes_used = self.probes_used.saturating_add(added_probes as u64);
+        if !candidate.is_empty()
+            && matches!(
+                phase,
+                "проверяем выведенный план"
+                    | "проверяем рецепт синтеза"
+                    | "проверяем свои планы"
+                    | "проверяем сохранённые планы коробок"
+                    | "проверяем готовое узнанной коробки"
+            )
+            && (search.phase != phase
+                || search.attempts != attempts
+                || search.candidate != candidate)
+        {
+            search.plan.clear();
+            search.application.clear();
+            search.last_result.clear();
+            search.verify = R2oDiscoveryVerify::default();
+        }
         search.target = target.clone();
         search.phase = phase;
         search.attempts = attempts;
@@ -16067,7 +16087,9 @@ fn r2o_discovery_report_path(source: &str) -> &'static str {
         | "готовый план узнанной коробки"
         | "план узнанной коробки" => "own-plan",
         "ladder" | "ECH RX-лестница" | "объёмная лестница" => "ladder",
-        "fallback" | "запасной перебор" => "fallback",
+        "fallback" | "запасной перебор" | "перебор вариантов" | "рецепт перебора из истории" => {
+            "fallback"
+        }
         "property" | "выведен из замера" | "свойства коробки" => {
             "property"
         }
@@ -16092,7 +16114,12 @@ fn discovery_report_path_matches_c_candidate_path() {
     for source in ["ladder", "ECH RX-лестница", "объёмная лестница"] {
         assert_eq!(r2o_discovery_report_path(source), "ladder", "{source}");
     }
-    for source in ["fallback", "запасной перебор"] {
+    for source in [
+        "fallback",
+        "запасной перебор",
+        "перебор вариантов",
+        "рецепт перебора из истории",
+    ] {
         assert_eq!(r2o_discovery_report_path(source), "fallback", "{source}");
     }
     for source in ["property", "выведен из замера", "свойства коробки"]
@@ -20326,6 +20353,12 @@ group_block_proven: false,
                 });
                 let mut last_trial = (result, applied);
                 let mut index = 0;
+                let mut lookup_recipe = learn_tls
+                    && client_hello.is_some()
+                    && outcomes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .has_generated_recipes();
                 loop {
                     if cancel.load(Ordering::Relaxed)
                         || !r2o_discovery_trial_time_available(runner_started.elapsed())
@@ -20334,33 +20367,73 @@ group_block_proven: false,
                     {
                         break;
                     }
-                    let Some(candidate) =
-                        fallback_queue.next(target.shape, runner_send_cap.load(Ordering::Relaxed))
-                    else {
+                    let send_cap = runner_send_cap.load(Ordering::Relaxed);
+                    let recipe_route = std::mem::take(&mut lookup_recipe).then(begin_attempt);
+                    let preferred = recipe_route.flatten().and_then(|scope| {
+                        outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .preferred_generated_with(
+                                Some(scope),
+                                target_key(),
+                                r2o_outcome_wall_time(),
+                                |recipe| {
+                                    fallback_queue.prefer(
+                                        recipe.generated()?,
+                                        target.shape,
+                                        send_cap,
+                                    )
+                                },
+                            )
+                            .ok()
+                    });
+                    let (preferred_recipe, arm, candidate) = if let Some((recipe, text)) = preferred
+                    {
+                        (Some(recipe), None, text)
+                    } else if let Some((arm, text)) =
+                        fallback_queue.next_candidate(target.shape, send_cap)
+                    {
+                        (None, Some(arm), text)
+                    } else {
                         break;
                     };
                     index += 1;
+                    let (phase, candidate_source) = if preferred_recipe.is_some() {
+                        ("проверяем рецепт синтеза", "рецепт перебора из истории")
+                    } else {
+                        ("проверяем выведенный план", "перебор вариантов")
+                    };
                     runner_searches
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .update(
                             &target,
-                            "проверяем выведенный план",
+                            phase,
                             index + 1,
                             probe_counts.total(),
                             &r2o_discovery_plan_candidate(&candidate),
-                            "запасной перебор",
+                            candidate_source,
                         );
                     r2o_discovery_record_plan_progress(
                         &runner_searches,
                         &target,
                         &candidate,
-                        "запасной перебор",
+                        candidate_source,
                         "проверяется на пробном потоке",
                         "ожидается точное подтверждение datapath",
                     );
                     let progress_base = probe_counts.total();
-                    let route_before = begin_attempt();
+                    let route_before = recipe_route.unwrap_or_else(begin_attempt);
+                    let recipe = preferred_recipe.or_else(|| {
+                        if !learn_tls || route_before.is_none() {
+                            return None;
+                        }
+                        r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(
+                            arm?,
+                            PlanFamily::classify(&candidate),
+                        )
+                        .map(r2o_controller::tcp_order::Recipe::from_generated)
+                    });
                     let attempt_started = std::time::Instant::now();
                     let R2oCandidateTrial {
                         result,
@@ -20415,7 +20488,7 @@ group_block_proven: false,
                             attempts,
                             attempt_started,
                             route_before,
-                            None,
+                            recipe,
                             true,
                         );
                     }
@@ -20437,7 +20510,7 @@ group_block_proven: false,
                         &runner_searches,
                         &target,
                         &candidate,
-                        "запасной перебор",
+                        candidate_source,
                         &application,
                         &last_result,
                     );
@@ -20445,7 +20518,7 @@ group_block_proven: false,
                         outcome.plan_text = Some(candidate);
                         outcome.retry_after = None;
                         outcome.detail.push_str(
-                            "; запасной кандидат прошёл прикладную проверку и получил точный APPLIED",
+                            "; кандидат прошёл прикладную проверку и получил точный APPLIED",
                         );
                         return outcome;
                     }
@@ -47242,6 +47315,53 @@ mod tests {
         if let Ok(path) = std::env::var("R2O_LIVE_SEARCHES_DIFF_OUTPUT") {
             std::fs::write(path, serde_json::to_string(&live).unwrap()).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_discovery_candidate_clears_previous_execution_evidence() {
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "example.com".into(),
+            endpoint: "192.0.2.1:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let mut searches = super::R2oDiscoverySearches::default();
+        let key = super::r2o_discovery_task_key(&target);
+        searches.update(
+            &target,
+            "проверяем выведенный план",
+            1,
+            1,
+            "план A",
+            "перебор вариантов",
+        );
+        searches.update_candidate_progress(&target, 2, "точный APPLIED получен", "ответа нет");
+        searches.update_candidate_verify(&target, &Err("ответа нет".into()), true, false, true);
+        searches.update(
+            &target,
+            "проверяем выведенный план",
+            1,
+            2,
+            "план A",
+            "перебор вариантов",
+        );
+        assert!(searches.entries[&key].verify.applied);
+
+        searches.update(
+            &target,
+            "проверяем рецепт синтеза",
+            2,
+            2,
+            "план B",
+            "рецепт перебора из истории",
+        );
+        let search = &searches.entries[&key];
+        assert!(!search.verify.applied);
+        assert!(search.application.is_empty());
+        assert!(search.last_result.is_empty());
+        assert_eq!(search.probes, 2);
     }
 
     #[cfg(unix)]

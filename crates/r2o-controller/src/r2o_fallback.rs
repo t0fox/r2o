@@ -96,7 +96,7 @@ impl TriedHash {
 pub struct FallbackQueue {
     next: usize,
     tried: Vec<u64>,
-    pending: VecDeque<String>,
+    pending: VecDeque<(u8, String)>,
 }
 
 impl FallbackQueue {
@@ -127,6 +127,10 @@ impl FallbackQueue {
     }
 
     pub fn next(&mut self, shape: u8, send_cap: usize) -> Option<String> {
+        self.next_candidate(shape, send_cap).map(|(_, text)| text)
+    }
+
+    pub fn next_candidate(&mut self, shape: u8, send_cap: usize) -> Option<(u8, String)> {
         // refill_from_fallback snapshots send_cap for each SCHED_MAX_PLANS batch.
         if self.pending.is_empty() {
             while self.pending.len() < 8 && self.next < 53 {
@@ -140,10 +144,36 @@ impl FallbackQueue {
                     continue;
                 }
                 self.tried.push(key);
-                self.pending.push_back(text);
+                self.pending.push_back((index as u8, text));
             }
         }
         self.pending.pop_front()
+    }
+
+    pub fn prefer(
+        &mut self,
+        recipe: crate::discovery::generated_recipe::GeneratedRecipe,
+        shape: u8,
+        send_cap: usize,
+    ) -> Option<String> {
+        use crate::discovery::generated_recipe::GeneratedRecipe;
+        let GeneratedRecipe::TcpQueue { index, .. } = recipe else {
+            return None;
+        };
+        let candidate = recipe.materialize_tls(shape, send_cap)?;
+        let key = tried_key(&candidate);
+        if self.tried.contains(&key) {
+            let position = self
+                .pending
+                .iter()
+                .position(|(_, queued)| tried_key(queued) == key)?;
+            return self.pending.remove(position).map(|(_, queued)| queued);
+        }
+        if usize::from(index) < self.next {
+            return None;
+        }
+        self.tried.push(key);
+        Some(candidate)
     }
 }
 

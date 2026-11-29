@@ -1,5 +1,6 @@
 //! Portable parameters of a single measured split inside the server name.
 use super::{DiscoveryTarget, Layout, measured_sni};
+use crate::discovery::generated_recipe::GeneratedRecipe;
 use serde::de::{Error, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -59,7 +60,10 @@ impl TryFrom<Descriptor> for Recipe {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Recipe {
+pub struct Recipe(u64);
+
+#[derive(Clone, Copy)]
+struct Measured {
     pace: u16,
     offset: i16,
     anchor: Anchor,
@@ -89,22 +93,17 @@ impl<'de> Deserialize<'de> for Recipe {
                     return Err(bad());
                 }
                 let id = u64::from_str_radix(s, 16).map_err(|_| bad())?;
-                let anchor = match (id >> 48) as u8 {
-                    1 => Anchor::Start,
-                    2 => Anchor::Middle,
-                    3 => Anchor::End,
-                    _ => return Err(bad()),
-                };
-                let order = match (id >> 40) as u8 {
-                    1 => Order::Forward,
-                    2 => Order::Reverse,
-                    3 => Order::Mixed,
-                    _ => return Err(bad()),
-                };
-                // Re-encoding also validates the version and all reserved bits.
-                Recipe::new(u32::from(id as u16), (id >> 24) as i16, anchor, order)
-                    .filter(|r| r.id() == id)
-                    .ok_or_else(bad)
+                let r = Recipe(id);
+                let measured = r.measured().ok_or_else(bad)?;
+                // Повторная упаковка проверяет резервные биты и допустимость параметров.
+                Recipe::new(
+                    u32::from(measured.pace),
+                    measured.offset,
+                    measured.anchor,
+                    measured.order,
+                )
+                .filter(|decoded| *decoded == r)
+                .ok_or_else(bad)
             }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Recipe, A::Error> {
                 Descriptor::deserialize(MapAccessDeserializer::new(map))?
@@ -135,46 +134,75 @@ impl Recipe {
         {
             return None;
         }
-        Some(Self {
-            pace: pace as u16,
-            offset,
+        Some(Self(
+            (u64::from(VERSION) << 56)
+                | ((anchor as u64) << 48)
+                | ((order as u64) << 40)
+                | (u64::from(offset as u16) << 24)
+                | u64::from(pace),
+        ))
+    }
+
+    pub fn id(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_generated(recipe: GeneratedRecipe) -> Self {
+        Self(recipe.id())
+    }
+
+    pub fn generated(self) -> Option<GeneratedRecipe> {
+        GeneratedRecipe::from_id(self.0)
+    }
+
+    fn measured(self) -> Option<Measured> {
+        if (self.0 >> 56) as u8 != VERSION {
+            return None;
+        }
+        let anchor = match (self.0 >> 48) as u8 {
+            1 => Anchor::Start,
+            2 => Anchor::Middle,
+            3 => Anchor::End,
+            _ => return None,
+        };
+        let order = match (self.0 >> 40) as u8 {
+            1 => Order::Forward,
+            2 => Order::Reverse,
+            3 => Order::Mixed,
+            _ => return None,
+        };
+        Some(Measured {
+            pace: self.0 as u16,
+            offset: (self.0 >> 24) as i16,
             anchor,
             order,
         })
     }
 
-    pub fn id(self) -> u64 {
-        (u64::from(VERSION) << 56)
-            | ((self.anchor as u64) << 48)
-            | ((self.order as u64) << 40)
-            | (u64::from(self.offset as u16) << 24)
-            | u64::from(self.pace)
-    }
-
     /// Параметры только для компактного чтения в панели. Они не участвуют
     /// в выборе и не меняют материализацию рецепта.
-    pub fn pace_us(self) -> u16 {
-        self.pace
+    pub fn pace_us(self) -> Option<u16> {
+        self.measured().map(|fields| fields.pace)
     }
 
-    pub fn offset(self) -> i16 {
-        self.offset
+    pub fn offset(self) -> Option<i16> {
+        self.measured().map(|fields| fields.offset)
     }
 
-    pub fn anchor_name(self) -> &'static str {
-        match self.anchor {
+    pub fn anchor_name(self) -> Option<&'static str> {
+        Some(match self.measured()?.anchor {
             Anchor::Start => "start",
             Anchor::Middle => "middle",
             Anchor::End => "end",
-        }
+        })
     }
 
-    pub fn order_name(self) -> &'static str {
-        match self.order {
+    pub fn order_name(self) -> Option<&'static str> {
+        Some(match self.measured()?.order {
             Order::Forward => "forward",
             Order::Reverse => "reverse",
             Order::Mixed => "mixed",
-        }
+        })
     }
 
     pub fn materialize(
@@ -210,6 +238,7 @@ impl Recipe {
             return None;
         }
         Some(move |recipe: Self| {
+            let recipe = recipe.measured()?;
             let cut = recipe
                 .anchor
                 .position(&sni)
@@ -248,7 +277,7 @@ mod tests {
         let wire = serde_json::to_string(&r).unwrap();
         assert_eq!(wire, r#""010203ffff00ea60""#);
         assert_eq!(serde_json::from_str::<Recipe>(&wire).unwrap(), r);
-        assert_eq!(std::mem::size_of::<Recipe>(), 6);
+        assert_eq!(std::mem::size_of::<Recipe>(), 8);
         for bad in [
             wire.to_uppercase(),
             wire.replace("0102", "0202"),

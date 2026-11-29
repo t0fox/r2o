@@ -30,7 +30,7 @@
     { label: "Распознаём", phases: ["распознаём поведение"] },
     { label: "Свойства", phases: ["спрашиваем коробку о свойствах"] },
     { label: "Планы", phases: ["выводим планы"] },
-    { label: "Проверка", phases: ["проверяем готовое узнанной коробки", "проверяем выведенный план", "проверяем свои планы"] },
+    { label: "Проверка", phases: ["проверяем готовое узнанной коробки", "проверяем выведенный план", "проверяем свои планы", "проверяем рецепт синтеза"] },
     { label: "Подтверждено", phases: ["подтверждено, смотрим живой трафик"] }
   ];
   var VOICE_TRACK = [
@@ -2516,6 +2516,8 @@
     return n > 0 ? "+" + n : String(n);
   }
   function recipeDescription(row) {
+    var variant = num(row.queue_variant);
+    if (num(row.descriptor_version) === 2 && variant !== null) return "Вариант перебора №" + (variant + 1);
     var parts = [recipeAnchor(row.anchor) + " " + signedOffset(row.offset), recipeOrder(row.order)];
     if (num(row.pace_us) !== null) parts.push(num(row.pace_us) ? num(row.pace_us) + " мкс" : "без паузы");
     return parts.join(" · ");
@@ -3072,7 +3074,33 @@
   };
 
   function searchText(value) {
-    return str(value).replace(/(запасной перебор) d2o\b/gi, "$1").replace(/\bd2o\b/gi, "R2O");
+    return str(value).replace(/запасной перебор(?: d2o\b)?/gi, function (text) {
+      return text.charAt(0) === "З" ? "Перебор вариантов" : "перебор вариантов";
+    }).replace(/\b(?:d2o|d2k)\b/gi, "R2O");
+  }
+
+  function searchSource(value) {
+    var text = searchText(value);
+    if (text === "рецепт перебора из истории" || text === "переносимый рецепт из истории исходов") return "Рецепт из истории";
+    if (text === "свой план каталога" || text === "готовый план узнанной коробки") return "План каталога";
+    if (text === "выведен из замера") return "План по замеру";
+    if (text === "перебор вариантов") return "Перебор вариантов";
+    return text;
+  }
+
+  var SEARCH_PLAN_METHODS = {
+    split: "Разрез", "payload-pad64": "Заполнение", "payload-pad": "Заполнение", seqovl: "Наложение TCP",
+    fake: "Ложные пакеты", quicsplit: "Разрез QUIC", quicdeny: "Ограничение QUIC",
+    ipfrag: "Фрагментация IP", udplen: "Изменение длины UDP", oob: "Внеполосные данные TCP"
+  };
+
+  function searchPlanMethods(summary) {
+    var methods = new Set();
+    summary.split(" · ").forEach(function (directive) {
+      var op = directive.trim().split(/\s+/, 1)[0];
+      if (Object.hasOwn(SEARCH_PLAN_METHODS, op)) methods.add(SEARCH_PLAN_METHODS[op]);
+    });
+    return Array.from(methods).slice(0, 3).join(" · ");
   }
 
   function updateSearchMark(doc, row, parts, track, state) {
@@ -3082,8 +3110,8 @@
     parts.markKey = key;
     row.dataset.callState = state;
     row.style.setProperty("--call-progress", state === "saved" ? 1 : track ? track.at / track.steps.length : 0);
-    parts.visual.__code.textContent = track ? (track.voice ? "голос" :
-      String(track.at + 1).padStart(2, "0") + "/" + String(track.steps.length).padStart(2, "0")) : "—";
+    parts.visual.__code.hidden = !track || !track.voice;
+    parts.visual.__code.textContent = track && track.voice ? "голос" : "";
     var glyph = parts.visual.__glyph;
     glyph.setAttribute("d", SEARCH_MARKS[state]);
     var running = state === "queued" || state === "running";
@@ -3111,7 +3139,8 @@
   App.prototype.updateSearch = function (li, s) {
     var doc = this.doc, p = li.__parts;
     p.target.textContent = targetLabel(s.target);
-    var metaKey = JSON.stringify([s.shape, s.transport, s.family, s.ip, s.port, s.source, s.attempts, s.probes]);
+    var source = searchSource(s.source);
+    var metaKey = JSON.stringify([s.shape, s.transport, s.family, s.ip, s.port, source]);
     if (p.meta.__r2oKey !== metaKey) {
       p.meta.__r2oKey = metaKey;
       var addr = s.ip ? (s.family === 6 ? "[" + s.ip + "]" : s.ip) + (s.port ? ":" + s.port : "") : "";
@@ -3120,7 +3149,7 @@
         tag(doc, shapeLabel(s.shape, s.transport)),
         tag(doc, familyLabel(s.family)),
         addr ? el(doc, "span", "mono", addr) : null,
-        s.source ? el(doc, "span", "", searchText(s.source)) : null);
+        source ? el(doc, "span", "", source) : null);
     }
     var phase = searchText(s.phase) || "этап не указан";
     var since = parseTime(s.since);
@@ -3132,15 +3161,16 @@
     li.__finished = parseTime(s.completed_at);
     li.__resultAt = searchResultTime(s);
     var counters = [];
-    if (num(s.attempts)) counters.push(count(s.attempts, "план", "плана", "планов"));
+    if (num(s.attempts)) counters.push(count(s.attempts, "кандидат", "кандидата", "кандидатов"));
     if (num(s.probes)) counters.push(count(s.probes, "зонд", "зонда", "зондов"));
     li.__counters = counters.join(" · ");
     this.updateClock(li);
 
     var savedResult = s.outcome === "saved", partialResult = s.outcome === "partial", failedResult = s.outcome === "closed";
     var verifiedLevel = s.verified ? num(s.verify_level) : null;
-    var phaseText = savedResult ? (verifiedLevel === 3 ? "Обход проверен" : "План сохранён") :
+    var phaseText = savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
       partialResult ? "Проверено частично" : failedResult ? "Обход не подтверждён" :
+      phase === "проверяем рецепт синтеза" ? "Проверяем рецепт" :
       phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
     if (p.phase.textContent !== phaseText) {
       if (p.phase.textContent && Motion.on()) {
@@ -3153,8 +3183,10 @@
       }
     }
     var exactApplied = s.probe_applied === true;
-    var savedId = str(s.plan_id) || (exactApplied ? str(s.applied_plan_id) : "");
-    var candidate = str(s.plan) || str(s.candidate) || savedId;
+    var savedId = str(s.plan_id);
+    var appliedId = exactApplied ? str(s.applied_plan_id) : "";
+    var planId = savedId || appliedId;
+    var candidate = str(s.plan) || str(s.candidate) || planId;
     li.dataset.outcome = str(s.outcome);
     var application = searchText(s.application);
     var lastResult = searchText(s.last_result);
@@ -3169,21 +3201,19 @@
     ].filter(function (fact) { return !!fact[1]; });
     p.plan.hidden = !candidate && !findings.length;
     if (!p.plan.hidden) {
-      var planId = savedId;
       var owner = planId && list(this.m && this.m.boxes).find(function (box) {
         return list(box.plans).some(function (entry) { return entry.id === planId; });
       });
       var saved = owner && owner.plans.find(function (entry) { return entry.id === planId; });
-      var applied = savedResult || partialResult || exactApplied;
       var raw = saved ? str(saved.text) : candidate === planId ? "" : candidate;
       var methods = raw.includes("\n") ? describePlan(raw) : [];
-      var gist = methods.length ? methods.slice(0, 2).join(" ") : saved && saved.human ||
+      var gist = methods.length ? methods.slice(0, 2).join(" ") : saved && saved.human || searchPlanMethods(raw) ||
         (candidate ? "Состав плана и параметры проверки" : "Подробности проверки");
       var label = savedResult ? "Сохранено" : partialResult ? "Частичный обход" :
-        exactApplied ? "Применён в проверке" : !candidate ? "Проверка" : s.completed_at ? "Кандидат" : "Проверяем";
-      p.plan.dataset.label = applied && !partialResult ? "Применено" : label;
+        exactApplied ? "Исполнен на пробе" : !candidate ? "Проверка" : s.completed_at ? "Кандидат" : "Проверяем";
+      p.plan.dataset.label = label;
       if (p.planSummary.textContent !== gist) p.planSummary.textContent = gist;
-      var planKey = JSON.stringify([candidate, planId, label, s.transport, saved, owner && owner.id, findings]);
+      var planKey = JSON.stringify([candidate, planId, savedId, label, s.transport, saved, owner && owner.id, findings]);
       if (p.planBody.__key !== planKey) {
         p.planBody.__key = planKey;
         p.planBody.replaceChildren();
@@ -3195,7 +3225,8 @@
         if (candidate) {
           var facts = el(doc, "dl", "candidate-facts");
           function fact(label, value) { add(facts, el(doc, "dt", "", label), el(doc, "dd", "", value)); }
-          if (planId) fact("План каталога", planId);
+          if (savedId) fact("План каталога", savedId);
+          else if (appliedId) fact("План пробы", appliedId);
           fact("Транспорт", saved && saved.proto ? str(saved.proto).toUpperCase() : shapeLabel(s.shape, s.transport));
           if (owner) fact("Коробка", str(owner.id));
           p.planBody.appendChild(facts);
@@ -3224,12 +3255,12 @@
     var stageKey = tr ? (tr.voice ? "voice" : String(tr.at)) : "idle";
     li.setAttribute("data-stage", stageKey);
     li.setAttribute("data-voice", String(!!tr && tr.voice));
-    var done = savedResult || (!s.outcome && !!tr && !tr.voice && tr.at === TRACK.length - 1);
+    var done = savedResult || (!s.outcome && phase === TRACK[TRACK.length - 1].phases[0]);
     var state = done ? "saved" : partialResult ? "partial" : failedResult ? "failed" : stageKey === "0" ? "queued" : "running";
     updateSearchMark(doc, li, p, tr, state);
     li.setAttribute("data-done", String(done));
     if (p.trackNote) {
-      var noteText = tr ? tr.steps[tr.at].label + " · этап " + (tr.at + 1) + " из " + tr.steps.length : "этап не распознан";
+      var noteText = tr ? tr.steps[tr.at].label : "этап не распознан";
       if (p.trackNote.textContent !== noteText) p.trackNote.textContent = noteText;
     }
     if (!tr) { p.track.hidden = true; return; }

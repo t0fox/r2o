@@ -413,3 +413,170 @@ fn tcp_order_nfq_lifecycle() {
         started.elapsed().as_millis()
     );
 }
+
+#[test]
+#[ignore = "отдельная топология Linux с NFQUEUE"]
+fn generated_tcp_queue_nfq() {
+    use r2o_controller::discovery::generated_recipe::GeneratedRecipe;
+    use r2o_controller::r2o_fallback::FallbackQueue;
+
+    let mode = std::env::var("R2O_ORDER_TEST_PHASE").unwrap();
+    if mode == "prepare" || mode == "prepare-new" {
+        tcp_order_nfq_lifecycle();
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("R2O_ORDER_TEST_DIR").unwrap());
+    let catalog = dir.join("catalog.json");
+    let socket = dir.join("dp.sock");
+    let adjacent = mode != "learn";
+    let (host, endpoint, hello_file) = if adjacent {
+        ("followup.example.net", "198.51.100.3:18443", "hello-new")
+    } else {
+        ("order.example.com", "198.51.100.2:18443", "hello")
+    };
+    let target = r2o_controller::discovery::DiscoveryTarget {
+        host: host.into(),
+        endpoint: endpoint.into(),
+        family: 4,
+        shape: SHAPE_MODERN,
+        tcp_profile: control::TCP_PROFILE_TS,
+    };
+    let hello = std::fs::read(dir.join(hello_file)).unwrap();
+    let mark = Some(291);
+    let composite = std::env::var("R2O_GENERATED_TEST_KIND").as_deref() == Ok("composite");
+    let send_cap = if composite { 4096 } else { 1500 };
+    let (mut persistence, outcomes) =
+        discovery_outcomes::Persistence::load(&catalog, None, Instant::now());
+    let outcomes = std::sync::Mutex::new(outcomes);
+    let routes = R2oDiscoveryRouteChecks::default();
+    let lookup = || r2o_local_probe_scope(&target, mark);
+    let started = Instant::now();
+    let cancelled = AtomicBool::new(false);
+    let memory = std::sync::Mutex::new(r2o_controller::r2o_resource::R2oResourceMemory::default());
+    let (commands, receiver) = mpsc::sync_channel(4);
+    let succeeded = std::thread::scope(|scope| {
+        let catalog_path = &catalog;
+        let service = scope.spawn(move || {
+            let mut client = ControlClient::connect(socket).unwrap();
+            let mut local = Catalog::default();
+            while let Ok(command) = receiver.recv() {
+                client
+                    .service_http_search_command(command, &mut local, catalog_path, None)
+                    .unwrap();
+            }
+        });
+        let excluded = if composite {
+            // В этой фазе стенда ранние варианты уже исключены предыдущими пробами.
+            (4..17)
+                .filter_map(|arm| r2o_controller::r2o_fallback::plan(arm, target.shape, send_cap))
+                .map(|text| r2o_controller::r2o_fallback::tried_key(&text))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut cold = FallbackQueue::new_owned_search_with_tried(&excluded);
+        let mut attempts = 0;
+        let mut actual_probes = 0;
+        let mut selected = false;
+        let mut completion = None;
+        for _ in 0..4 {
+            let route = routes.sample(lookup);
+            assert!(route.is_some());
+            let preferred = if mode == "generated" && attempts == 0 {
+                outcomes
+                    .lock()
+                    .unwrap()
+                    .preferred_generated_with(
+                        route,
+                        discovery_outcomes::target_key(&target),
+                        r2o_outcome_wall_time(),
+                        |recipe| cold.prefer(recipe.generated()?, target.shape, send_cap),
+                    )
+                    .ok()
+            } else {
+                None
+            };
+            let (recipe, text) = if let Some((recipe, text)) = preferred {
+                selected = true;
+                (Some(recipe), text)
+            } else {
+                let (index, text) = cold.next_candidate(target.shape, send_cap).unwrap();
+                let family = PlanFamily::classify(&text);
+                let recipe = GeneratedRecipe::tcp_queue(index, family)
+                    .map(r2o_controller::tcp_order::Recipe::from_generated);
+                (recipe, text)
+            };
+            attempts += 1;
+            let attempt_started = Instant::now();
+            let R2oCandidateTrial {
+                result,
+                applied,
+                probes,
+                evidence,
+            } = r2o_run_discovery_candidate_trial_with_progress(
+                &target,
+                &text,
+                "/",
+                mark,
+                mark,
+                &commands,
+                Some(&hello),
+                Some(true),
+                false,
+                None,
+                &memory,
+                2,
+                None,
+                r2o_controller::fetch::R2oFetchEncoding::Identity,
+                false,
+                R2oCandidateTrialPolicy::until(&cancelled, started + Duration::from_secs(20))
+                    .single(),
+                false,
+                None,
+                &mut |_, _, _, _| {},
+            );
+            actual_probes += probes;
+            let result_kind = r2o_discovery_attempt_result(&result, applied, evidence, true);
+            let scope = routes.confirm(route, lookup);
+            let id = r2o_catalog_plan_id(&text).unwrap();
+            println!(
+                "trial={attempts} family={} result={result_kind:?} applied={applied} probes={probes}",
+                PlanFamily::classify(&text).name()
+            );
+            discovery_outcomes::Completion::for_candidate(
+                discovery_outcomes::Observation {
+                    scope,
+                    plan: 0,
+                    program: 0,
+                    target: 0,
+                    evidence: Evidence::new(result_kind, applied, evidence.transport_established),
+                    probes,
+                    elapsed: attempt_started.elapsed(),
+                },
+                &id,
+                &text,
+                &target,
+                control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile()),
+            )
+            .with_recipe(recipe)
+            .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
+            if result_kind == discovery_outcomes::ResultKind::Application {
+                assert_eq!(result.unwrap().body_bytes, 9);
+                completion = Some((attempts, actual_probes, selected));
+                break;
+            }
+        }
+        drop(commands);
+        service.join().unwrap();
+        completion
+    });
+    let (attempts, probes, selected) = succeeded.expect("собственный подтверждённый ответ HTTPS");
+    assert_eq!(mode == "generated", selected);
+    println!(
+        "GENERATED_HTTPS mode={mode} candidates={attempts} probes={probes} milliseconds={}",
+        started.elapsed().as_millis()
+    );
+    persistence
+        .save(&outcomes, Instant::now(), r2o_outcome_wall_time(), true)
+        .unwrap();
+}

@@ -2862,7 +2862,7 @@ body[data-stale="true"] .lamp::after { opacity: 0; }
 .search-plan-details { min-width: 0; border-color: var(--line); }
 .search-plan-details summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 9px 12px; color: var(--ink); font: inherit; font-size: .82rem; font-weight: 650; }
 .search-plan-details summary::before { content: attr(data-mark); font: 600 .72rem var(--mono); }
-.search-plan-details[data-label="Применено"] summary::before { color: var(--ok); }
+.search-plan-details[data-label="Сохранено"] summary::before { color: var(--ok); }
 .search-plan-details summary::after { content: ""; width: 6px; height: 6px; border: solid var(--ink-3); border-width: 0 1px 1px 0; transform: rotate(45deg); grid-column: 2; grid-row: 1 / span 2; }
 .search-plan-details[open] summary::after { transform: rotate(225deg); }
 .search-plan-summary { grid-column: 1; white-space: normal; overflow-wrap: anywhere; }
@@ -2888,8 +2888,8 @@ body[data-stale="true"] .lamp::after { opacity: 0; }
 .plan-explanation li::marker { color: var(--bronze); }
 .plan-proof { margin: 8px 0 0; color: var(--ok); font-size: .75rem; }
 .search-plan-body .plan-explanation { margin-top: 9px; padding: 8px 0 0; }
-.search-plan-details[data-label="Применено"] { background: var(--ok-wash); border-color: var(--ok-line); }
-.search-plan-details[data-label="Применено"] .search-plan-body { background: var(--surface-deep); }
+.search-plan-details[data-label="Сохранено"] { background: var(--ok-wash); border-color: var(--ok-line); }
+.search-plan-details[data-label="Сохранено"] .search-plan-body { background: var(--surface-deep); }
 .search[data-call-state="partial"] .search-phase { color: var(--amber); }
 .metric-label, .family-stat, .tg-stat-label, .upd-meta, .diag-stat-strip dt { font: 500 .77rem/1.4 var(--sans); letter-spacing: 0; text-transform: none; color: var(--ink-2); }
 .tg-flow-caption { font: 400 .76rem/1.4 var(--sans); }
@@ -2911,7 +2911,7 @@ body[data-stale="true"] .lamp::after { opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .status-mark-arc { transition: stroke-dashoffset .42s var(--ease); }
   .search-call-fill { transition: transform .42s var(--ease); }
-  .search-plan-details[data-label="Применено"] { animation: result-arrives .36s var(--ease) both; }
+  .search-plan-details[data-label="Сохранено"] { animation: result-arrives .36s var(--ease) both; }
   @keyframes result-arrives { from { transform: translateY(3px); opacity: .65; } to { transform: none; opacity: 1; } }
 }
 .tg-hero { padding: 16px 18px; border-radius: 12px; }

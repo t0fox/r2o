@@ -1,5 +1,6 @@
 //! Разбор событий и постоянное хранение измеренных результатов TCP-поиска.
 
+pub mod generated_recipe;
 pub mod outcomes;
 pub mod plan_model;
 

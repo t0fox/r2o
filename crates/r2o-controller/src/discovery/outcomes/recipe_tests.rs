@@ -384,3 +384,98 @@ fn recipe_restart_corruption_and_explicit_catalog_rollback() {
     assert_eq!(fs::read(&path).unwrap(), catalog_bytes);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn generated_recipe_survives_restart_and_reuses_the_existing_queue() {
+    use crate::discovery::generated_recipe::GeneratedRecipe;
+    use crate::r2o_fallback::FallbackQueue;
+
+    let mut cold = FallbackQueue::new_owned_search();
+    let (mut attempts, (arm, text)) = (0..53)
+        .find_map(|i| {
+            let (arm, text) = cold.next_candidate(SCOPE.shape, 1500)?;
+            (i > 5 && PlanFamily::classify(&text) == PlanFamily::Fake)
+                .then_some((i + 1, (arm, text)))
+        })
+        .unwrap();
+    assert!(attempts > 6);
+    let generated = GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake).unwrap();
+    let recipe_generated = Recipe::from_generated(generated);
+    let now = Instant::now();
+    let directory =
+        std::env::temp_dir().join(format!("r2o-generated-recipe-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let catalog = directory.join("catalog.json");
+    let (mut persistence, mut outcomes) = Persistence::load(&catalog, None, now);
+    record(
+        &mut outcomes,
+        1,
+        Some(recipe(12)),
+        ResultKind::Application,
+        100,
+    );
+    let observe_generated = |outcomes: &mut Outcomes, result: ResultKind, family| {
+        Completion::new(Observation {
+            plan: 2,
+            program: plan_key(&text),
+            ..observation(result)
+        })
+        .with_family(family)
+        .with_plan_model(crate::discovery::plan_model::PlanModel::tag_from_text(
+            &text,
+        ))
+        .with_recipe(Some(recipe_generated))
+        .commit(outcomes, 100);
+    };
+    observe_generated(&mut outcomes, ResultKind::Unknown, PlanFamily::Fake);
+    observe_generated(&mut outcomes, ResultKind::Application, PlanFamily::Seqovl);
+    assert!(
+        outcomes
+            .preferred_generated_with(Some(SCOPE), 11, 100, Some)
+            .is_err()
+    );
+    observe_generated(&mut outcomes, ResultKind::Application, PlanFamily::Fake);
+    let outcomes = std::sync::Mutex::new(outcomes);
+    persistence.save(&outcomes, now, 100, true).unwrap();
+    let file = std::fs::read_to_string(directory.join("catalog.outcomes.json")).unwrap();
+    assert!(file.contains("\"gr\""));
+    assert_eq!(file.matches("\"recipe_hint\"").count(), 1);
+    let (_, mut restored) = Persistence::load(&catalog, None, now);
+    assert_eq!(
+        restored.preferred_recipe(Some(SCOPE), 11, 101),
+        Ok(recipe(12))
+    );
+
+    let mut next = FallbackQueue::new_owned_search();
+    assert!(
+        restored
+            .preferred_generated_with(
+                Some(ProbeScope {
+                    port: 8443,
+                    ..SCOPE
+                }),
+                11,
+                101,
+                |recipe| next.prefer(recipe.generated()?, SCOPE.shape, 1280),
+            )
+            .is_err()
+    );
+    let (selected, rebuilt) = restored
+        .preferred_generated_with(Some(SCOPE), 11, 101, |recipe| {
+            next.prefer(recipe.generated()?, SCOPE.shape, 1280)
+        })
+        .unwrap();
+    assert_eq!(selected, recipe_generated);
+    assert_eq!(
+        rebuilt,
+        crate::r2o_fallback::plan(usize::from(arm), SCOPE.shape, 1280).unwrap()
+    );
+    assert!(next.prefer(generated, SCOPE.shape, 1280).is_none());
+    println!("cold_candidates={} repeated_candidates=1", attempts);
+    while let Some((_, candidate)) = next.next_candidate(SCOPE.shape, 1280) {
+        assert_ne!(candidate, rebuilt);
+        attempts += 1;
+        assert!(attempts < 106);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

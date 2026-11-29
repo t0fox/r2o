@@ -20,6 +20,13 @@ impl Slot {
     pub(super) fn empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
+    pub(super) fn absent_from_legacy(&self) -> bool {
+        self.empty()
+            || self
+                .get()
+                .is_some_and(|recipe| recipe.generated().is_some())
+    }
+
     pub(super) fn get(self) -> Option<Recipe> {
         match self {
             Self::Valid(r) | Self::Veto(r) => Some(r),
@@ -55,6 +62,14 @@ impl<'de> Deserialize<'de> for Slot {
             },
         })
     }
+}
+
+pub(super) fn compatible_descriptor(s: ProbeScope, recipe: Recipe) -> bool {
+    compatible(s)
+        && !matches!(
+            recipe.generated(),
+            Some(crate::discovery::generated_recipe::GeneratedRecipe::Quic(_))
+        )
 }
 
 pub(super) fn compatible(s: ProbeScope) -> bool {
@@ -154,22 +169,37 @@ impl Outcomes {
         self.recipes.len != 0
     }
 
-    /// Inspect each indexed row once. A later veto also blocks an earlier candidate.
-    /// This diagnostic form does not increment the counter of recipes actually
-    /// selected for a probe; use `preferred_recipe_with` for that.
+    pub fn has_measured_recipes(&self) -> bool {
+        self.recipes.rows().iter().any(|&index| {
+            self.entries[usize::from(index)]
+                .recipe
+                .get()
+                .is_some_and(|recipe| recipe.generated().is_none())
+        })
+    }
+
+    pub fn has_generated_recipes(&self) -> bool {
+        self.recipes.rows().iter().any(|&index| {
+            self.entries[usize::from(index)]
+                .recipe
+                .get()
+                .is_some_and(|recipe| recipe.generated().is_some())
+        })
+    }
+
+    /// Чтение измеренного рецепта без увеличения счётчика назначенных проб.
     pub fn preferred_recipe(
         &mut self,
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
     ) -> Result<Recipe, RecipeRejection> {
-        self.preferred_recipe_inner(scope, target, now, Some, false)
+        self.preferred_recipe_inner(scope, target, now, Some, false, false)
             .map(|(recipe, _)| recipe)
     }
 
-    /// Select the best fresh recipe that also materializes through `apply`.
-    /// Duplicate `(scope, recipe.id)` rows share one applicability check, while
-    /// every target-specific veto still blocks that recipe.
+    /// Выбрать свежий измеренный рецепт, для которого `apply` подготовил план.
+    /// Повторные строки проверяются один раз, запрет учитывается по цели.
     pub fn preferred_recipe_with<T>(
         &mut self,
         scope: Option<ProbeScope>,
@@ -177,7 +207,17 @@ impl Outcomes {
         now: u64,
         apply: impl FnMut(Recipe) -> Option<T>,
     ) -> Result<(Recipe, T), RecipeRejection> {
-        self.preferred_recipe_inner(scope, target, now, apply, true)
+        self.preferred_recipe_inner(scope, target, now, apply, true, false)
+    }
+
+    pub fn preferred_generated_with<T>(
+        &mut self,
+        scope: Option<ProbeScope>,
+        target: u64,
+        now: u64,
+        apply: impl FnMut(Recipe) -> Option<T>,
+    ) -> Result<(Recipe, T), RecipeRejection> {
+        self.preferred_recipe_inner(scope, target, now, apply, true, true)
     }
 
     fn preferred_recipe_inner<T>(
@@ -187,6 +227,7 @@ impl Outcomes {
         now: u64,
         mut apply: impl FnMut(Recipe) -> Option<T>,
         count_selected: bool,
+        generated: bool,
     ) -> Result<(Recipe, T), RecipeRejection> {
         let started = Instant::now();
         let d = &mut self.diagnostics.recipe;
@@ -211,10 +252,14 @@ impl Outcomes {
                 if e.scope != scope {
                     continue;
                 }
-                matched_scope = true;
-                let Some(r) = e.recipe.get() else {
+                let Some(r) = e
+                    .recipe
+                    .get()
+                    .filter(|r| r.generated().is_some() == generated)
+                else {
                     continue;
                 };
+                matched_scope = true;
                 if e.rejected_here(target, now) && !blocked[..blocked_count].contains(&Some(r)) {
                     blocked[blocked_count] = Some(r);
                     blocked_count += 1;

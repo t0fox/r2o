@@ -972,8 +972,25 @@ esac
   await waitFor(() => evaluate("[...document.querySelectorAll('.search-call .search-question')].some((row) => !row.hidden && row.textContent.includes('Что проверяем: split'))"), "автоматическое обновление вопроса и числа зондов");
   const closed = liveState.searches.find((search) => search.target === "failed.example");
   Object.assign(closed, {
+    phase: "проверяем рецепт синтеза", source: "рецепт перебора из истории",
+    probe_applied: true, verified: false, applied_plan_id: "trial-test", plan_id: "",
+    plan: "segment 1400 · payload-pad64 2 77… · seqovl payload=2 poison=0",
+  });
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await waitFor(() => evaluate(`(() => {
+    const row = [...document.querySelectorAll('.search')].find(item => item.querySelector('.search-target')?.textContent === 'failed.example');
+    const details = row.querySelector('.search-plan-details');
+    return row.dataset.callState === 'running' && row.dataset.stage === '5'
+      && row.querySelector('.search-phase').textContent === 'Проверяем рецепт'
+      && row.querySelector('.search-meta').textContent.includes('Рецепт из истории')
+      && row.querySelector('.search-stage-code').hidden
+      && details.dataset.label === 'Исполнен на пробе' && !details.open
+      && details.querySelector('.search-plan-summary').textContent === 'Заполнение · Наложение TCP'
+      && details.querySelector('.candidate-facts').textContent.includes('План пробы');
+  })()`), "рецепт выбран, исполнение пробы не завершает поиск");
+  Object.assign(closed, {
     phase: "подбор завершился без сохранения плана", outcome: "closed", completed_at: new Date().toISOString(),
-    candidate: "", probe_applied: false,
+    candidate: "", plan: "", probe_applied: false,
     last_result: "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)"
   });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
@@ -1009,7 +1026,8 @@ esac
     const details = row.querySelector('.search-plan-details');
     const proof = details.querySelector('.search-findings').textContent;
     return !details.open && proof.includes('Применён для проверки') && proof.includes('Сервис ответил на проверку')
-      && proof.includes('полный HTTPS-ответ') && !row.querySelector('.search-proof');
+      && proof.includes('полный HTTPS-ответ') && !row.querySelector('.search-proof')
+      && row.querySelector('.search-meta').textContent.includes('Перебор вариантов');
   })()`), true, "подтверждение, уровень и подробный ответ помещены в карточку плана");
   assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved] summary').textContent.includes('Разделяет TLS-приветствие')"), true);
   assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved]').textContent.toLowerCase().includes('d2o')"), false, "старые снимки отображаются без имени донора");

@@ -860,6 +860,11 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                 "offset": snapshot.recipe.offset(),
                 "order": snapshot.recipe.order_name(),
                 "pace_us": snapshot.recipe.pace_us(),
+                "descriptor_version": (snapshot.recipe.id() >> 56) as u8,
+                "queue_variant": match snapshot.recipe.generated() {
+                    Some(crate::discovery::generated_recipe::GeneratedRecipe::TcpQueue { index, .. }) => Some(index),
+                    _ => None,
+                },
                 "state": state,
             })
         })
@@ -1987,9 +1992,9 @@ mod tests {
         let live = recipes_snapshot(&catalog, &outcomes, now + 1);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["saved_plans"], 1);
-        assert_eq!(live["supported_plans"], 0);
+        assert_eq!(live["supported_plans"], 1);
         assert_eq!(live["supported_history"], 0);
-        assert_eq!(live["recipe_state"], "no_supported_plans");
+        assert_eq!(live["recipe_state"], "no_supported_history");
         assert_eq!(live["orphan_records"], 1);
         assert_eq!(live["modeled_records"], 1);
         assert_eq!(live["history"][0]["plan_state"], "missing");
@@ -2029,7 +2034,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored["plans"], 1);
         assert_eq!(stored["plans_without_history"], 1);
-        assert_eq!(stored["recipe_supported"], false);
+        assert_eq!(stored["recipe_supported"], true);
         assert!(stored["outcomes"].is_null());
     }
 
