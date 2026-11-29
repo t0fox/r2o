@@ -167,30 +167,55 @@
     }).join(" · ");
   }
 
+  function planMicros(value) {
+    var n = Number(value);
+    if (!isFinite(n)) return str(value) + " мкс";
+    return n >= 1000 ? (n / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 3 }) + " мс" : n + " мкс";
+  }
+
   function describePlan(text) {
     var anchors = { sni_middle: "середины имени сервера (SNI)", sni_start: "начала имени сервера",
       sni_end: "конца имени сервера", hello_middle: "середины приветствия", record_end: "конца записи", payload_start: "начала данных" };
+    var place = { "place=before": "перед разрезом", "place=between": "между сегментами", "place=after": "после разреза" };
     return str(text).split(/\r?\n/).map(function (line) {
       var parts = line.trim().split(/\s+/), op = parts[0], a = parts[1], b = parts[2];
       switch (op) {
         case "": case "r2o-plan": case "d2k-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
         case "segment": return "Размер TCP-сегмента — " + a + " байт.";
-        case "split": return a === "sni_middle" && Number(b) === 0 ? "Разделяет TLS-приветствие в середине имени сервера (SNI)." :
-          "Разделяет данные относительно " + (anchors[a] || a) + " со смещением " + b + " байт.";
-        case "payload-pad64": case "payload-pad": return "Готовит блок №" + a + " длиной " + b + " байт.";
-        case "seqovl": return "Отправляет TCP-сегменты с перекрытием: часть их позиций в потоке совпадает.";
-        case "fake": return "Добавляет ложный пакет в поток.";
-        case "poison": return parts.includes("badsum") ? "Профиль №" + a + " задаёт неверную контрольную сумму пакета." : "Профиль №" + a + " меняет поля заголовка пакета.";
-        case "payload-slice": return "Берёт фрагмент блока №" + b + " для дополнительных данных.";
+        case "settle": return "Время ожидания перед продолжением — " + planMicros(a) + ".";
+        case "pace": case "delay": return (op === "pace" ? "Пауза между отправками" : "Задержка отправки") + " — " + planMicros(a) + ".";
+        case "split":
+          if (a === "sni_middle" && Number(b) === 0) return "Разделяет TLS-приветствие в середине имени сервера (SNI).";
+          return "Разделяет данные относительно " + (anchors[a] || a) + " со смещением " + b + " байт.";
+        case "payload-pad64": case "payload-pad":
+          var fill = parts[3];
+          var padded = "Создаёт блок №" + a + " длиной " + b + " байт";
+          if (fill !== undefined) padded += ", заполнитель " + fill;
+          if (parts[4]) padded += ", " + (op === "payload-pad64" ? "base64" : "hex") + "-префикс";
+          return padded + ".";
+        case "seqovl":
+          return "Отправляет TCP-сегменты с перекрытием последовательности; полезная нагрузка №" + (parts[1] || "?").replace("payload=", "") + ".";
+        case "fake":
+          var fake = "Добавляет ложный сегмент из блока №" + (parts[1] || "?").replace("payload=", "");
+          if (parts[3]) fake += ", повторов " + parts[3].replace("repeats=", "");
+          if (parts[5] && place[parts[5]]) fake += ", " + place[parts[5]];
+          return fake + ".";
+        case "poison":
+          var flags = parts.slice(2).filter(function (value) { return value.indexOf("=") < 0; });
+          var known = { badsum: "неверная контрольная сумма", tcpts: "сдвиг TCP timestamp", ipidzero: "нулевой IP ID", md5: "подмена MD5", tsup: "timestamp вверх" };
+          var names = flags.map(function (value) { return known[value] || value; });
+          return "Профиль ложного пакета №" + a + (names.length ? ": " + names.join(", ") : "") + ".";
+        case "payload-slice": return "Берёт фрагмент блока №" + b + ": смещение " + parts[3] + ", длина " + parts[4] + ".";
         case "oob": return "Добавляет внеполосные данные TCP.";
         case "ipfrag": return "Разбивает IP-пакет на фрагменты.";
         case "quicsplit": return "Разделяет начальные данные QUIC.";
         case "quicdeny": return "Блокирует попытку соединения по QUIC.";
         case "udplen": return "Меняет длину UDP-пакета.";
         case "guard": if (a === "rst_alien") return "Включает защиту от посторонних пакетов сброса TCP."; break;
-        case "order": if (a === "forward" || a === "reverse") return "Отправляет сегменты в " + (a === "forward" ? "прямом" : "обратном") + " порядке."; break;
-        case "pace": case "delay": case "settle":
-          if (/^\d+$/.test(a)) return ({ pace: "Пауза между отправками", delay: "Задержка отправки", settle: "Время ожидания" })[op] + " — " + (Number(a) / 1000).toLocaleString("ru-RU") + " мс.";
+        case "scope": return "Ограничивает план точным адресом и именем из строки scope.";
+        case "order":
+          if (a === "forward" || a === "reverse") return "Отправляет сегменты в " + (a === "forward" ? "прямом" : "обратном") + " порядке.";
+          if (a) return "Отправляет сегменты в порядке " + a + ".";
           break;
       }
       return "Дополнительная директива «" + op + "». Параметры указаны в исходном плане.";
@@ -573,7 +598,7 @@
           }
         }));
       }
-      var parts = [].slice.call(screen.querySelectorAll(".screen-head, .status-panel, .overview-metric, .metric-card, .card, .family-card, .box-card, .diag-card, .tg-proxy, .release-hero, .diag-history"));
+      var parts = [].slice.call(screen.querySelectorAll(".screen-head, .status-panel, .overview-metric, .metric-card, .card, .family-card, .recipe-panel, .box-card, .diag-card, .tg-proxy, .release-hero, .diag-history"));
       if (screen.id === "now") parts = [].slice.call(screen.querySelectorAll(".status-panel, .workload-card, .overview-side > *"));
       g.killTweensOf(screen);
       g.killTweensOf(parts);
@@ -858,6 +883,7 @@
         self.failed = true;
         self.renderEngineStatus(self.m);
         if (self.m) self.renderNow(self.m);
+        self.renderRecipes(self.m);
         self.renderDnsProtection(self.m);
         self.renderMetaProtection(self.m);
         var staleBefore = bodyAttribute(self.doc, "data-stale");
@@ -1342,6 +1368,7 @@
     this.renderMast(m);
     this.renderNotice();
     this.renderNow(m);
+    this.renderRecipes(m);
     this.renderCatalog(false);
     this.renderTelegram(m);
     this.renderDnsProtection(m);
@@ -2385,6 +2412,78 @@
     ["Истекло время ожидания ответа", "Ответ не пришёл вовремя"]
   ]);
 
+  /* Рецепты Discovery: только фактически переданные контроллером строки.
+     Ни одна подпись здесь не означает гарантию работы на новом потоке. */
+  var RECIPE_STATES = {
+    confirmed: ["свежее подтверждение", "ok"],
+    stale: ["история истекла", "mute"],
+    vetoed: ["отклонён", "bad"],
+    plan_missing: ["план не найден", "warn"],
+    plan_changed: ["текст плана изменён", "warn"],
+    disabled: ["план выключен", "mute"]
+  };
+  var RECIPE_RESULTS = {
+    application: "полный прикладной обмен",
+    handshake: "транспортное подтверждение",
+    rejected: "доказанный отказ",
+    unknown: "неопределённый исход",
+    local_error: "локальная ошибка",
+    cancelled: "отменено"
+  };
+  var RECIPE_FAMILIES = {
+    measured_split: "измеренный разрез",
+    tcp_order: "порядок TCP",
+    fallback_pad64: "fallback pad64",
+    fallback_fake: "fallback fake",
+    fallback_seqovl: "fallback seqovl",
+    fallback_mixed: "смешанный fallback",
+    raw: "RAW",
+    quic: "QUIC",
+    http: "HTTP",
+    dns: "DNS",
+    voice: "голос",
+    other: "другое"
+  };
+  var RECIPE_SKIPS = {
+    unsupported_family: "семейство плана не даёт рецепт",
+    missing_client_hello: "нет ClientHello",
+    invalid_descriptor: "дескриптор не построен",
+    inapplicable_scope: "область не подходит"
+  };
+  var RECIPE_REJECTIONS = {
+    empty: "нет сохранённых рецептов",
+    unknown_route: "маршрут не измерен",
+    incompatible_scope: "несовместимая область",
+    no_fresh_success: "нет свежего успеха",
+    negative_evidence: "есть свежий отказ",
+    inapplicable: "не удалось применить"
+  };
+
+  function recipeAnchor(anchor) {
+    return { start: "начало SNI", middle: "середина SNI", end: "конец SNI" }[str(anchor)] || str(anchor) || "разрез";
+  }
+  function recipeOrder(order) {
+    return { forward: "прямой порядок", reverse: "обратный порядок", mixed: "смешанный порядок" }[str(order)] || str(order) || "порядок не указан";
+  }
+  function signedOffset(value) {
+    var n = num(value);
+    if (n === null) return "±?";
+    return n > 0 ? "+" + n : String(n);
+  }
+  function recipeDescription(row) {
+    var parts = [recipeAnchor(row.anchor) + " " + signedOffset(row.offset), recipeOrder(row.order)];
+    if (num(row.pace_us) !== null) parts.push(num(row.pace_us) ? num(row.pace_us) + " мкс" : "без паузы");
+    return parts.join(" · ");
+  }
+  function reasonTags(doc, values, labels) {
+    var out = [];
+    Object.keys(labels).forEach(function (key) {
+      var n = num(values && values[key]);
+      if (n) out.push(tag(doc, labels[key] + ": " + n, "mute"));
+    });
+    return out;
+  }
+
   function searchVisual(doc) {
     var wrap = el(doc, "div", "search-visual");
     wrap.setAttribute("aria-hidden", "true");
@@ -2920,6 +3019,316 @@
     }
   };
 
+  /* ─── Рецепты Discovery ─── */
+
+  App.prototype.renderRecipes = function (m) {
+    var doc = this.doc, self = this;
+    var root = this.$("discovery-recipes");
+    if (!root) return;
+    var r = m && m.k ? m.k.recipes : null;
+    var rows = list(r && r.rows);
+    var declared = str(r && r.state);
+    var state;
+    if (!m || !m.linked) state = "unavailable";
+    else if (!r || typeof r !== "object") state = "incompatible";
+    else if (r.schema !== undefined && num(r.schema) !== 1) state = "incompatible";
+    else if (declared === "disabled" || declared === "unavailable") state = declared;
+    else state = rows.length ? "ok" : "empty";
+
+    var history = num(r && r.history_records);
+    if (history === null) history = 0;
+    var unique = {};
+    var fresh = {};
+    rows.forEach(function (row) {
+      var id = str(row && row.id);
+      if (!id) return;
+      unique[id] = true;
+      if (str(row.state) === "confirmed") fresh[id] = true;
+    });
+    var uniqueCount = num(r && r.unique_recipes);
+    var freshCount = num(r && r.fresh_recipes);
+    if (uniqueCount === null) uniqueCount = Object.keys(unique).length;
+    if (freshCount === null) freshCount = Object.keys(fresh).length;
+
+    var summary = this.$("recipes-summary");
+    if (summary) {
+      var text;
+      if (state === "unavailable") {
+        text = "Нет данных от контроллера: сохранённая история рецептов сейчас недоступна.";
+      } else if (state === "incompatible") {
+        text = "Контроллер не передаёт сводку рецептов — вероятно, установлена старая версия. История на диске не удаляется.";
+      } else if (state === "disabled") {
+        text = "Discovery не активен; сохранённые рецепты не читаются.";
+      } else if (state === "empty") {
+        text = history
+          ? count(history, "запись", "записи", "записей") + " истории без переносимого рецепта."
+          : "История рецептов пуста. Рецепт появится после подтверждённого измеренного разреза.";
+      } else {
+        text = count(history, "запись", "записи", "записей") + " истории · " +
+          count(uniqueCount, "уникальный рецепт", "уникальных рецепта", "уникальных рецептов") + " · " +
+          count(freshCount, "свежее подтверждение", "свежих подтверждения", "свежих подтверждений") + ".";
+      }
+      if (summary.textContent !== text) summary.textContent = text;
+    }
+
+    var counts = this.$("recipes-counts");
+    if (counts) {
+      var countsKey = JSON.stringify([state, history, uniqueCount, freshCount]);
+      if (counts.__r2oKey !== countsKey) {
+        counts.__r2oKey = countsKey;
+        counts.replaceChildren();
+        if (state === "ok" || state === "empty") {
+          [
+            [history, "записей"],
+            [uniqueCount, "рецептов"],
+            [freshCount, "свежих"]
+          ].forEach(function (item) {
+            var chip = el(doc, "span", "meta-chip");
+            add(chip, el(doc, "b", "", String(item[0])), " " + item[1]);
+            counts.appendChild(chip);
+          });
+        }
+      }
+    }
+
+    var listNode = this.$("recipes-list");
+    if (!listNode) return;
+    var listKey = JSON.stringify([state, r && r.schema, rows, Math.floor(this.serverNow() / 60000)]);
+    section(listNode, listKey, function () {
+      if (state === "unavailable" || state === "incompatible" || state === "disabled") {
+        var unavailable = el(doc, "p", "recipe-empty");
+        add(unavailable, el(doc, "b", "", "Сохранённые рецепты не показаны. "),
+          state === "incompatible"
+            ? "Контроллер этой версии не передаёт их в /api/status; это не означает, что история удалена."
+            : "Нет достоверного снимка от контроллера. Обновите страницу после восстановления связи.");
+        return [unavailable];
+      }
+      if (!rows.length) {
+        var empty = el(doc, "p", "recipe-empty");
+        add(empty, el(doc, "b", "", "Уникальных рецептов нет. "),
+          history
+            ? "История хранит " + count(history, "запись", "записи", "записей") + ", но ни одна не содержит переносимого дескриптора."
+            : "Рецепт появится после подтверждённого измеренного разреза; пустая история не считается ошибкой.");
+        return [empty];
+      }
+      var sorted = rows.slice().sort(function (a, b) {
+        return (num(b && b.confirmed_at) || 0) - (num(a && a.confirmed_at) || 0);
+      });
+      var wrap = el(doc, "div", "recipe-table-wrap");
+      var table = el(doc, "table", "recipe-table");
+      var cg = el(doc, "colgroup");
+      ["r-id", "r-scope", "r-plan", "r-when", "r-state"].forEach(function (c) { cg.appendChild(el(doc, "col", c)); });
+      table.appendChild(cg);
+      var thead = el(doc, "thead"), hr = el(doc, "tr");
+      ["Рецепт", "Область", "План", "Подтверждён", "Состояние"].forEach(function (h) {
+        hr.appendChild(el(doc, "th", "", h));
+      });
+      thead.appendChild(hr);
+      var tb = el(doc, "tbody");
+      sorted.forEach(function (row) {
+        var scope = row.scope || {};
+        var tr = el(doc, "tr");
+
+        var id = el(doc, "td", "r-id");
+        id.appendChild(el(doc, "code", "", str(row.id) || "—"));
+        id.appendChild(el(doc, "small", "", recipeDescription(row)));
+        tr.appendChild(id);
+
+        var area = el(doc, "td", "r-scope");
+        add(area, tag(doc, shapeLabel(scope.shape, 6)), tag(doc, familyLabel(scope.family)));
+        if (num(scope.port) !== null) area.appendChild(tag(doc, "порт " + scope.port));
+        if (scope.profile === 1 || scope.profile === 2) area.appendChild(tag(doc, scope.profile === 2 ? "TCP TS" : "TCP без TS"));
+        var route = el(doc, "small", "", "маршрут " + (str(scope.route).slice(0, 12) || "не указан") +
+          (str(scope.route).length > 12 ? "…" : ""));
+        route.title = str(scope.route) || "маршрут не передан";
+        area.appendChild(route);
+        tr.appendChild(area);
+
+        var plan = el(doc, "td", "r-plan");
+        var planId = str(row.plan_id);
+        if (planId) {
+          var owner = null;
+          list(m.boxes).some(function (box) {
+            if (list(box.plans).some(function (entry) { return entry.id === planId; })) {
+              owner = box;
+              return true;
+            }
+            return false;
+          });
+          if (owner) {
+            var open = el(doc, "button", "recipe-link", planId);
+            open.type = "button";
+            open.title = "Показать коробку с этим планом";
+            open.addEventListener("click", function () { self.showBox(owner.id); });
+            plan.appendChild(open);
+          } else {
+            plan.appendChild(el(doc, "code", "", planId));
+          }
+          var facts = [str(row.plan_proto).toUpperCase(), RECIPE_FAMILIES[str(row.plan_family)] || ""].filter(Boolean);
+          if (facts.length) plan.appendChild(el(doc, "small", "", facts.join(" · ")));
+          if (row.program_match === false) plan.appendChild(tag(doc, "текст изменён", "warn"));
+          if (row.plan_enabled === false) plan.appendChild(tag(doc, "выключен", "mute"));
+        } else {
+          plan.appendChild(el(doc, "span", "box-dates", "план не найден в каталоге"));
+        }
+        tr.appendChild(plan);
+
+        var at = num(row.confirmed_at);
+        var when = el(doc, "td", "r-when", at ? ago(self.serverNow() - at * 1000) : "—");
+        if (at) {
+          when.title = localTime(at * 1000);
+          when.appendChild(el(doc, "small", "", localTime(at * 1000)));
+        }
+        tr.appendChild(when);
+
+        var info = RECIPE_STATES[str(row.state)] || [str(row.state) || "состояние не указано", ""];
+        var status = el(doc, "td", "r-state");
+        status.appendChild(tag(doc, info[0], info[1]));
+        var rejectAt = num(row.last_reject_at);
+        if (rejectAt && (!at || rejectAt > at)) {
+          var rejection = tag(doc, "есть отказ", "warn");
+          rejection.title = "Отказ " + localTime(rejectAt * 1000) + " для одной из целей; другие цели не блокируются.";
+          status.appendChild(rejection);
+        }
+        var successes = num(row.successes) || 0;
+        if (successes) status.appendChild(el(doc, "small", "", count(successes, "успех", "успеха", "успехов")));
+        tr.appendChild(status);
+        tb.appendChild(tr);
+      });
+      add(table, thead, tb);
+      wrap.appendChild(table);
+      return [wrap];
+    });
+    this.renderRecipeDiagnostics(m, r, state);
+  };
+
+  App.prototype.renderRecipeDiagnostics = function (m, r, state) {
+    var doc = this.doc, self = this;
+    var node = this.$("recipes-diagnostics");
+    if (!node) return;
+    var d = r && r.diagnostics;
+    if (state === "unavailable" || state === "incompatible" || state === "disabled" || !d || typeof d !== "object") {
+      node.hidden = true;
+      node.__r2oKey = null;
+      node.replaceChildren();
+      return;
+    }
+    var history = num(r.history_records);
+    if (history === null) history = 0;
+    var events = list(m && m.searches).filter(function (s) {
+      return s && (s.completed_at || s.outcome);
+    }).sort(function (a, b) {
+      return (parseTime(b.completed_at) || 0) - (parseTime(a.completed_at) || 0);
+    }).slice(0, 4);
+    var eventsKey = events.map(function (s) {
+      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.last_result, s.application, s.probe_applied, s.verified];
+    });
+    var key = JSON.stringify([d, history, eventsKey, Math.floor(self.serverNow() / 60000)]);
+    if (node.__r2oKey === key) {
+      node.hidden = false;
+      return;
+    }
+    node.__r2oKey = key;
+    node.hidden = false;
+    var parts = [];
+    parts.push(el(doc, "h4", "", "События проверок"));
+    var total = num(d.events) || 0;
+    var fact = el(doc, "p", "recipe-fact");
+    if (total) {
+      add(fact, el(doc, "b", "", String(total)), " " + plural(total, "завершённая проверка", "завершённые проверки", "завершённых проверок") + " с начала работы контроллера.");
+    } else {
+      fact.textContent = "С начала работы контроллера завершённых проверок ещё нет.";
+    }
+    parts.push(fact);
+
+    var levels = el(doc, "div", "recipe-levels");
+    [
+      ["Сохранено записей", history, "Строки истории, а не число уникальных рецептов."],
+      ["План исполнен", num(d.applied) || 0, "Попытки, в которых план был применён."],
+      ["Транспорт подтверждён", num(d.transport_established) || 0, "Транспортное подтверждение, не ответ приложения."],
+      ["Полный прикладной обмен", num(d.application) || 0, "Подтверждённый ответ приложения."]
+    ].forEach(function (item) {
+      var cell = el(doc, "div", "recipe-level");
+      cell.title = item[2];
+      add(cell, el(doc, "b", "", String(item[1])), el(doc, "span", "", item[0]));
+      levels.appendChild(cell);
+    });
+    parts.push(levels);
+
+    var resultTags = [];
+    [
+      ["application", "полный обмен"],
+      ["handshake", "транспорт"],
+      ["rejected", "доказанный отказ"],
+      ["unknown", "неопределённо"],
+      ["local_error", "локальная ошибка"],
+      ["cancelled", "отменено"]
+    ].forEach(function (item) {
+      var n = num(d[item[0]]);
+      if (n) resultTags.push(tag(doc, item[1] + ": " + n, item[0] === "application" ? "ok" : item[0] === "rejected" || item[0] === "local_error" ? "warn" : "mute"));
+    });
+    if (resultTags.length) {
+      var resultWrap = el(doc, "div", "recipe-reasons");
+      resultTags.forEach(function (item) { resultWrap.appendChild(item); });
+      parts.push(resultWrap);
+    }
+
+    if (str(d.last_result)) {
+      var last = el(doc, "p", "recipe-fact");
+      add(last, el(doc, "b", "", "Последний результат в сводке: "),
+        RECIPE_RESULTS[str(d.last_result)] || str(d.last_result));
+      if (str(d.last_family)) last.appendChild(doc.createTextNode(" · " + (RECIPE_FAMILIES[str(d.last_family)] || str(d.last_family))));
+      parts.push(last);
+    }
+    if (num(d.recipe_selected)) {
+      parts.push(el(doc, "p", "recipe-fact", "Рецепт выбран при поиске: " + d.recipe_selected + " раз."));
+    }
+    if (str(d.recipe_last_rejection)) {
+      var rejected = el(doc, "p", "recipe-fact");
+      add(rejected, el(doc, "b", "", "Последний отказ от рецепта: "),
+        RECIPE_REJECTIONS[str(d.recipe_last_rejection)] || str(d.recipe_last_rejection));
+      parts.push(rejected);
+    }
+    var skipTags = reasonTags(doc, d.recipe_skipped, RECIPE_SKIPS);
+    if (skipTags.length) {
+      parts.push(el(doc, "p", "recipe-fact", "Почему рецепт не построен"));
+      var skipWrap = el(doc, "div", "recipe-reasons");
+      skipTags.forEach(function (item) { skipWrap.appendChild(item); });
+      parts.push(skipWrap);
+    }
+    var rejectTags = reasonTags(doc, d.recipe_rejections, RECIPE_REJECTIONS);
+    if (rejectTags.length) {
+      parts.push(el(doc, "p", "recipe-fact", "Почему сохранённый рецепт не выбран"));
+      var rejectWrap = el(doc, "div", "recipe-reasons");
+      rejectTags.forEach(function (item) { rejectWrap.appendChild(item); });
+      parts.push(rejectWrap);
+    }
+
+    parts.push(el(doc, "h4", "recipe-table-title", "Последние завершения"));
+    if (!events.length) {
+      parts.push(el(doc, "p", "recipe-empty", "В текущем окне панели завершённых проверок нет. Счётчики выше относятся ко всему сеансу контроллера."));
+    } else {
+      var ul = el(doc, "ul", "recipe-events");
+      events.forEach(function (s) {
+        var li = el(doc, "li");
+        li.appendChild(el(doc, "span", "r-target", targetLabel(s.target)));
+        li.appendChild(tag(doc, familyLabel(s.family)));
+        li.appendChild(tag(doc, shapeLabel(s.shape, s.transport)));
+        var result = searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
+        var outcome = str(s.outcome);
+        var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" : outcome === "closed" ? "без сохранения" : result;
+        li.appendChild(el(doc, "span", "", label));
+        var at = parseTime(s.completed_at);
+        var time = el(doc, "span", "r-time", at ? ago(self.serverNow() - at) : "");
+        if (at) time.title = localTime(at);
+        li.appendChild(time);
+        ul.appendChild(li);
+      });
+      parts.push(ul);
+    }
+    node.replaceChildren.apply(node, parts);
+  };
+
   function svgEl(doc, tag, attrs, cls) {
     var n = doc.createElementNS(SVG, tag);
     for (var k in attrs) n.setAttribute(k, attrs[k]);
@@ -3005,9 +3414,13 @@
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
       var sum = el(doc, "summary");
+      var methods = describePlan(p.text);
+      var gist = methods.length
+        ? methods[0] + (methods.length > 1 ? " · ещё " + count(methods.length - 1, "шаг", "шага", "шагов") : "")
+        : str(p.human) || planGist(p.text) || str(p.id);
       add(sum,
         tag(doc, str(p.proto).toUpperCase() || "—"),
-        el(doc, "span", "plan-gist", str(p.human) || planGist(p.text) || str(p.id)),
+        el(doc, "span", "plan-gist", gist),
         el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
       var planText = str(p.text).replace(/d2k-plan/g, "r2o-plan");
       var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);

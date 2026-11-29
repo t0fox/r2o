@@ -28016,6 +28016,19 @@ impl ControlClient {
                                 &dns_services.tasks,
                             )
                             .and_then(|mut value| {
+                                value["recipes"] = match outcome_stats.as_ref() {
+                                    Some(outcomes) => {
+                                        let outcomes = outcomes
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        r2o_controller::live::recipes_snapshot(
+                                            catalog,
+                                            &outcomes,
+                                            r2o_outcome_wall_time(),
+                                        )
+                                    }
+                                    None => r2o_controller::live::recipes_disabled(),
+                                };
                                 value["dns_source_status"] = serde_json::json!(dns_source_status);
                                 writer.publish(value)
                             });

@@ -192,6 +192,23 @@ impl RecipeSkipCounts {
     }
 }
 
+/// Одна строка ограниченного индекса рецептов. Это представление только для
+/// чтения: оно не создаёт вторую историю и не меняет формат outcomes.
+#[derive(Clone, Copy, Debug)]
+pub struct RecipeSnapshot {
+    pub recipe: Recipe,
+    pub plan: u64,
+    pub program: u64,
+    pub scope: ProbeScope,
+    pub successes: u16,
+    pub success_at: u64,
+    pub rejected_at: u64,
+    pub average_ms: u16,
+    pub average_probes: u8,
+    pub fresh: bool,
+    pub vetoed: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Diagnostics {
     pub application: u64,
@@ -536,6 +553,31 @@ impl Outcomes {
             recipe: self.recipe_diagnostics(),
             ..self.diagnostics
         }
+    }
+
+    /// Ограниченный снимок индекса рецептов для панели. Порядок и число строк
+    /// совпадают с существующим `recipes::Index`; исходные `Entry` не копируются.
+    pub fn recipe_snapshots(&self, now: u64) -> Vec<RecipeSnapshot> {
+        self.recipes
+            .rows()
+            .iter()
+            .filter_map(|&row| {
+                let entry = self.entries.get(usize::from(row))?;
+                Some(RecipeSnapshot {
+                    recipe: entry.recipe.get()?,
+                    plan: entry.plan,
+                    program: entry.program,
+                    scope: entry.scope,
+                    successes: entry.successes,
+                    success_at: entry.success_at,
+                    rejected_at: entry.rejected_at,
+                    average_ms: entry.average_ms,
+                    average_probes: entry.average_probes,
+                    fresh: fresh(entry.success_at, now),
+                    vetoed: matches!(entry.recipe, Slot::Veto(_)),
+                })
+            })
+            .collect()
     }
 }
 

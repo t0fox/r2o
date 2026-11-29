@@ -1,6 +1,8 @@
 use crate::catalog::{Catalog, CatalogError, DomainGroup, DomainObservation};
+use crate::discovery::outcomes::{Diagnostics, Outcomes, PlanFamily, plan_key};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -694,6 +696,167 @@ pub fn snapshot_with_areas_and_dns(
     }))
 }
 
+struct PanelPlan<'a> {
+    id: &'a str,
+    text: &'a str,
+    proto: &'a str,
+    enabled: bool,
+}
+
+/// Компактная сводка ограниченного индекса рецептов для `/api/status`.
+///
+/// Читает уже загруженные `Catalog` и `Outcomes`; не открывает outcomes с диска,
+/// не сериализует полный отчёт и не создаёт второй рейтинг. Строк не больше
+/// восьми на семейство, поэтому JSON остаётся небольшим.
+pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
+    let snapshots = outcomes.recipe_snapshots(now);
+    let mut plans = HashMap::new();
+    if !snapshots.is_empty() {
+        for record in &catalog.boxes {
+            for plan in &record.plans {
+                plans.insert(
+                    plan_key(&plan.id),
+                    PanelPlan {
+                        id: &plan.id,
+                        text: &plan.text,
+                        proto: &plan.proto,
+                        enabled: plan.enabled,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut unique = HashSet::new();
+    let mut fresh = HashSet::new();
+    let rows = snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let plan = plans.get(&snapshot.plan);
+            let state = match plan {
+                None => "plan_missing",
+                Some(plan) if plan_key(plan.text) != snapshot.program => "plan_changed",
+                Some(plan) if !plan.enabled => "disabled",
+                Some(_) if snapshot.vetoed => "vetoed",
+                Some(_) if !snapshot.fresh => "stale",
+                Some(_) => "confirmed",
+            };
+            let id = format!("{:016x}", snapshot.recipe.id());
+            unique.insert(id.clone());
+            if state == "confirmed" {
+                fresh.insert(id.clone());
+            }
+            json!({
+                "id": id,
+                "plan_id": plan.map(|plan| plan.id),
+                "plan_proto": plan.map(|plan| plan.proto),
+                "plan_family": plan.map(|plan| PlanFamily::classify(plan.text)),
+                "plan_enabled": plan.map(|plan| plan.enabled),
+                "program_match": plan.is_some_and(|plan| plan_key(plan.text) == snapshot.program),
+                "scope": {
+                    "route": route_hex(&snapshot.scope.path),
+                    "port": snapshot.scope.port,
+                    "family": snapshot.scope.family,
+                    "shape": snapshot.scope.shape,
+                    "profile": snapshot.scope.profile,
+                },
+                "confirmed_at": (snapshot.success_at != 0).then_some(snapshot.success_at),
+                "last_reject_at": (snapshot.rejected_at != 0).then_some(snapshot.rejected_at),
+                "successes": snapshot.successes,
+                "average_ms": snapshot.average_ms,
+                "average_probes": snapshot.average_probes,
+                "anchor": snapshot.recipe.anchor_name(),
+                "offset": snapshot.recipe.offset(),
+                "order": snapshot.recipe.order_name(),
+                "pace_us": snapshot.recipe.pace_us(),
+                "state": state,
+            })
+        })
+        .collect::<Vec<_>>();
+    let diagnostics = outcomes.diagnostics();
+    let state = if rows.is_empty() { "empty" } else { "ok" };
+    json!({
+        "schema": 1,
+        "state": state,
+        "history_records": diagnostics.records,
+        "recipe_rows": rows.len(),
+        "unique_recipes": unique.len(),
+        "fresh_recipes": fresh.len(),
+        "rows": rows,
+        "diagnostics": panel_diagnostics(&diagnostics),
+    })
+}
+
+/// Discovery отключён в этом процессе: истории нет, но это не ошибка панели.
+pub fn recipes_disabled() -> Value {
+    recipes_without_rows("disabled")
+}
+
+fn recipes_without_rows(state: &str) -> Value {
+    json!({
+        "schema": 1,
+        "state": state,
+        "history_records": 0,
+        "recipe_rows": 0,
+        "unique_recipes": 0,
+        "fresh_recipes": 0,
+        "rows": [],
+        "diagnostics": Value::Null,
+    })
+}
+
+fn route_hex(path: &[u8; 16]) -> String {
+    let mut text = String::with_capacity(path.len() * 2);
+    for byte in path {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn panel_diagnostics(d: &Diagnostics) -> Value {
+    let events = [
+        d.application,
+        d.handshake,
+        d.rejected,
+        d.unknown,
+        d.local_error,
+        d.cancelled,
+    ]
+    .into_iter()
+    .fold(0_u64, |sum, value| sum.saturating_add(value));
+    json!({
+        "events": events,
+        "application": d.application,
+        "handshake": d.handshake,
+        "rejected": d.rejected,
+        "unknown": d.unknown,
+        "local_error": d.local_error,
+        "cancelled": d.cancelled,
+        "applied": d.applied,
+        "transport_established": d.transport_established,
+        "probes": d.charged_probes,
+        "last_result": d.last_result,
+        "last_family": d.last_family,
+        "recipe_selected": d.recipe.selected,
+        "recipe_last_rejection": d.recipe.last_rejection,
+        "recipe_rejections": {
+            "empty": d.recipe.rejections.empty,
+            "unknown_route": d.recipe.rejections.unknown_route,
+            "incompatible_scope": d.recipe.rejections.incompatible_scope,
+            "no_fresh_success": d.recipe.rejections.no_fresh_success,
+            "negative_evidence": d.recipe.rejections.negative_evidence,
+            "inapplicable": d.recipe.rejections.inapplicable,
+        },
+        "recipe_skipped": {
+            "unsupported_family": d.recipe_skipped.unsupported_family,
+            "missing_client_hello": d.recipe_skipped.missing_client_hello,
+            "invalid_descriptor": d.recipe_skipped.invalid_descriptor,
+            "inapplicable_scope": d.recipe_skipped.inapplicable_scope,
+        },
+        "last_recipe_skip": d.last_recipe_skip,
+    })
+}
+
 /// C `write_live_dns_services` (`core/sched.c:6652-6745`). Task-ячейка имеет
 /// приоритет над health-полями: если для endpoint нашлась не-FREE/не-DNS_HEALTH
 /// задача, tcp/tls/http берутся из её ver-результата, а candidate/bypass — из
@@ -1204,6 +1367,76 @@ mod tests {
         }
         std::fs::write(path, &output).unwrap();
         print!("{output}");
+    }
+
+    #[test]
+    fn recipe_summary_reads_the_existing_bounded_index_without_a_second_history() {
+        use crate::discovery::outcomes::{Completion, Observation, ProbeScope, ResultKind};
+        use std::time::Duration;
+
+        let plan_text = "r2o-plan 1 5\nid plan-1\nproto tcp tls\nsplit sni_middle +0\n";
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![Plan {
+                    id: "plan-1".into(),
+                    proto: "tls".into(),
+                    text: plan_text.into(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let recipe: crate::tcp_order::Recipe =
+            serde_json::from_str("\"010203ffff00ea60\"").unwrap();
+        let scope = ProbeScope {
+            path: [7; 16],
+            port: 443,
+            family: 4,
+            shape: 1,
+            profile: 2,
+        };
+        let now = 1_700_000_000;
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            scope: Some(scope),
+            plan: plan_key("plan-1"),
+            program: plan_key(plan_text),
+            target: 1,
+            result: ResultKind::Application,
+            applied: true,
+            transport_established: true,
+            probes: 2,
+            elapsed: Duration::from_millis(70),
+        })
+        .with_recipe(Some(recipe))
+        .commit(&mut outcomes, now);
+
+        let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
+        assert_eq!(live["schema"], 1);
+        assert_eq!(live["state"], "ok");
+        assert_eq!(live["history_records"], 1);
+        assert_eq!(live["unique_recipes"], 1);
+        assert_eq!(live["fresh_recipes"], 1);
+        assert_eq!(live["rows"][0]["plan_id"], "plan-1");
+        assert_eq!(live["rows"][0]["state"], "confirmed");
+        assert_eq!(live["rows"][0]["scope"]["family"], 4);
+        assert_eq!(live["rows"][0]["scope"]["port"], 443);
+        assert_eq!(
+            live["rows"][0]["scope"]["route"].as_str().unwrap().len(),
+            32
+        );
+        assert_eq!(live["diagnostics"]["application"], 1);
+        assert_eq!(live["diagnostics"]["transport_established"], 1);
+        assert_eq!(live["diagnostics"]["events"], 1);
+
+        let mut changed = catalog.clone();
+        changed.boxes[0].plans[0].text.push_str("segment 1400\n");
+        let changed = super::recipes_snapshot(&changed, &outcomes, now + 1);
+        assert_eq!(changed["rows"][0]["state"], "plan_changed");
+        assert_eq!(changed["fresh_recipes"], 0);
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub(super) struct Index {
 }
 
 impl Index {
-    fn rows(&self) -> &[u8] {
+    pub(super) fn rows(&self) -> &[u8] {
         &self.rows[..usize::from(self.len)]
     }
     pub(super) fn update(&mut self, entries: &mut [Entry], row: usize) -> bool {

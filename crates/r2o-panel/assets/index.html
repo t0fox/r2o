@@ -273,6 +273,25 @@
           </div>
           <div class="screen-head-meta" id="boxes-meta"></div>
         </header>
+        <details class="recipe-panel" id="discovery-recipes">
+          <summary class="recipe-summary">
+            <span class="recipe-glyph" aria-hidden="true">R</span>
+            <span class="recipe-main">
+              <span class="eyebrow">Discovery</span>
+              <span class="recipe-title">Рецепты Discovery</span>
+              <span class="recipe-summary-text" id="recipes-summary">Проверяем сохранённые рецепты…</span>
+            </span>
+            <span class="recipe-counts" id="recipes-counts"></span>
+            <svg class="recipe-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+          </summary>
+          <div class="recipe-body">
+            <div class="recipe-body-inner">
+              <p class="recipe-note">Рецепт переносит структуру измеренного разреза, но не подтверждает работу сам по себе. Новый поток получает собственную проверку, а сохранённая запись остаётся историческим наблюдением.</p>
+              <div id="recipes-list"></div>
+              <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
+            </div>
+          </div>
+        </details>
         <div id="boxes-body" class="box-list"></div>
       </section>
 

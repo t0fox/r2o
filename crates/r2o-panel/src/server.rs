@@ -1153,6 +1153,7 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
         }
     }
     merge_live_dns(primary, extra);
+    merge_live_recipes(primary, extra);
 
     for key in ["probes_used", "client_unfit"] {
         add_live_counter(primary, extra, key);
@@ -1342,6 +1343,170 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
                 }
                 merge_dns_connections(current, row);
             }
+        }
+    }
+}
+
+const PANEL_RECIPES_MAX: usize = 16;
+
+fn merge_live_recipes(primary: &mut Value, extra: &Value) {
+    let Some(extra_recipes) = extra.get("recipes").filter(|value| value.is_object()) else {
+        return;
+    };
+    if primary.get("recipes").and_then(Value::as_object).is_none() {
+        primary["recipes"] = extra_recipes.clone();
+        return;
+    }
+    let usable = |value: &str| matches!(value, "ok" | "empty");
+    let primary_state = recipe_panel_state(&primary["recipes"]);
+    let extra_state = recipe_panel_state(extra_recipes);
+    if !usable(primary_state) && usable(extra_state) {
+        primary["recipes"] = extra_recipes.clone();
+        return;
+    }
+    if !usable(extra_state) {
+        return;
+    }
+    let Some(primary_recipes) = primary.get_mut("recipes").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(extra_recipes) = extra_recipes.as_object() else {
+        return;
+    };
+    let mut rows = primary_recipes
+        .get("rows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(incoming) = extra_recipes.get("rows").and_then(Value::as_array) {
+        for row in incoming {
+            if let Some(existing) = rows
+                .iter_mut()
+                .find(|current| recipe_row_key(current) == recipe_row_key(row))
+            {
+                let current_at = existing["confirmed_at"].as_u64().unwrap_or(0);
+                let next_at = row["confirmed_at"].as_u64().unwrap_or(0);
+                if next_at > current_at
+                    || (next_at == current_at && row["state"].as_str() == Some("confirmed"))
+                {
+                    *existing = row.clone();
+                }
+            } else if rows.len() < PANEL_RECIPES_MAX {
+                rows.push(row.clone());
+            }
+        }
+    }
+    rows.truncate(PANEL_RECIPES_MAX);
+    let history = primary_recipes
+        .get("history_records")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(
+            extra_recipes
+                .get("history_records")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    let unique = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let fresh = rows
+        .iter()
+        .filter(|row| row["state"].as_str() == Some("confirmed"))
+        .filter_map(|row| row["id"].as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let state = if rows.is_empty() { "empty" } else { "ok" };
+    primary_recipes.insert("state".into(), Value::from(state));
+    primary_recipes.insert("history_records".into(), Value::from(history));
+    primary_recipes.insert("recipe_rows".into(), Value::from(rows.len()));
+    primary_recipes.insert("unique_recipes".into(), Value::from(unique));
+    primary_recipes.insert("fresh_recipes".into(), Value::from(fresh));
+    primary_recipes.insert("rows".into(), Value::Array(rows));
+    let has_diagnostics = primary_recipes
+        .get("diagnostics")
+        .is_some_and(|value| !value.is_null());
+    if has_diagnostics {
+        if let (Some(current), Some(incoming)) = (
+            primary_recipes
+                .get_mut("diagnostics")
+                .and_then(Value::as_object_mut),
+            extra_recipes.get("diagnostics").and_then(Value::as_object),
+        ) {
+            merge_live_recipe_diagnostics(current, incoming);
+        }
+    } else if let Some(incoming) = extra_recipes.get("diagnostics") {
+        primary_recipes.insert("diagnostics".into(), incoming.clone());
+    }
+}
+
+fn recipe_panel_state(value: &Value) -> &str {
+    value
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn recipe_row_key(row: &Value) -> String {
+    let scope = &row["scope"];
+    format!(
+        "{}:{}:{}:{}:{}:{}",
+        row["id"], scope["family"], scope["port"], scope["shape"], scope["profile"], scope["route"]
+    )
+}
+
+fn merge_live_recipe_diagnostics(
+    current: &mut serde_json::Map<String, Value>,
+    incoming: &serde_json::Map<String, Value>,
+) {
+    for key in [
+        "events",
+        "application",
+        "handshake",
+        "rejected",
+        "unknown",
+        "local_error",
+        "cancelled",
+        "applied",
+        "transport_established",
+        "probes",
+        "recipe_selected",
+    ] {
+        let sum = current
+            .get(key)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(incoming.get(key).and_then(Value::as_u64).unwrap_or(0));
+        current.insert(key.into(), Value::from(sum));
+    }
+    for group in ["recipe_rejections", "recipe_skipped"] {
+        let (Some(current), Some(incoming)) = (
+            current.get_mut(group).and_then(Value::as_object_mut),
+            incoming.get(group).and_then(Value::as_object),
+        ) else {
+            continue;
+        };
+        for (key, value) in incoming {
+            let sum = current
+                .get(key)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(value.as_u64().unwrap_or(0));
+            current.insert(key.clone(), Value::from(sum));
+        }
+    }
+    for key in [
+        "last_result",
+        "last_family",
+        "recipe_last_rejection",
+        "last_recipe_skip",
+    ] {
+        if current.get(key).is_none_or(Value::is_null)
+            && let Some(value) = incoming.get(key)
+        {
+            current.insert(key.into(), value.clone());
         }
     }
 }
@@ -2966,6 +3131,94 @@ mod differential_tests {
             "slow client must hit the absolute deadline"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn live_recipe_merge_keeps_history_and_unique_recipe_counts_separate() {
+        let mut primary = json!({
+            "recipes": {
+                "schema": 1,
+                "state": "ok",
+                "history_records": 5,
+                "recipe_rows": 1,
+                "unique_recipes": 1,
+                "fresh_recipes": 1,
+                "rows": [{
+                    "id": "010203ffff00ea60",
+                    "state": "confirmed",
+                    "confirmed_at": 100,
+                    "scope": {"family": 4, "port": 443, "shape": 1, "profile": 2, "route": "aa"}
+                }],
+                "diagnostics": {
+                    "events": 2,
+                    "application": 1,
+                    "handshake": 0,
+                    "rejected": 0,
+                    "unknown": 0,
+                    "local_error": 0,
+                    "cancelled": 0,
+                    "applied": 1,
+                    "transport_established": 1,
+                    "probes": 2,
+                    "recipe_selected": 0,
+                    "recipe_rejections": {"empty": 0},
+                    "recipe_skipped": {"unsupported_family": 0}
+                }
+            }
+        });
+        let extra = json!({
+            "recipes": {
+                "schema": 1,
+                "state": "ok",
+                "history_records": 4,
+                "rows": [
+                    {
+                        "id": "010203ffff00ea60",
+                        "state": "stale",
+                        "confirmed_at": 50,
+                        "scope": {"family": 6, "port": 443, "shape": 1, "profile": 2, "route": "bb"}
+                    },
+                    {
+                        "id": "010204ffff00ea60",
+                        "state": "confirmed",
+                        "confirmed_at": 200,
+                        "scope": {"family": 6, "port": 443, "shape": 1, "profile": 2, "route": "cc"}
+                    }
+                ],
+                "diagnostics": {
+                    "events": 3,
+                    "application": 1,
+                    "handshake": 1,
+                    "rejected": 1,
+                    "unknown": 0,
+                    "local_error": 0,
+                    "cancelled": 0,
+                    "applied": 2,
+                    "transport_established": 2,
+                    "probes": 4,
+                    "recipe_selected": 1,
+                    "recipe_rejections": {"empty": 1},
+                    "recipe_skipped": {"unsupported_family": 2}
+                }
+            }
+        });
+
+        merge_live_recipes(&mut primary, &extra);
+
+        let recipes = &primary["recipes"];
+        assert_eq!(recipes["state"], "ok");
+        assert_eq!(recipes["history_records"], 9);
+        assert_eq!(recipes["recipe_rows"], 3);
+        assert_eq!(recipes["unique_recipes"], 2);
+        assert_eq!(recipes["fresh_recipes"], 2);
+        assert_eq!(recipes["diagnostics"]["events"], 5);
+        assert_eq!(recipes["diagnostics"]["application"], 2);
+        assert_eq!(recipes["diagnostics"]["recipe_selected"], 1);
+        assert_eq!(recipes["diagnostics"]["recipe_rejections"]["empty"], 1);
+        assert_eq!(
+            recipes["diagnostics"]["recipe_skipped"]["unsupported_family"],
+            2
+        );
     }
 
     #[test]

@@ -151,6 +151,32 @@ impl Recipe {
             | u64::from(self.pace)
     }
 
+    /// Параметры только для компактного чтения в панели. Они не участвуют
+    /// в выборе и не меняют материализацию рецепта.
+    pub fn pace_us(self) -> u16 {
+        self.pace
+    }
+
+    pub fn offset(self) -> i16 {
+        self.offset
+    }
+
+    pub fn anchor_name(self) -> &'static str {
+        match self.anchor {
+            Anchor::Start => "start",
+            Anchor::Middle => "middle",
+            Anchor::End => "end",
+        }
+    }
+
+    pub fn order_name(self) -> &'static str {
+        match self.order {
+            Order::Forward => "forward",
+            Order::Reverse => "reverse",
+            Order::Mixed => "mixed",
+        }
+    }
+
     pub fn materialize(
         self,
         target: &DiscoveryTarget,
