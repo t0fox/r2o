@@ -1644,6 +1644,8 @@ fn merge_live_recipe_diagnostics(
         "events",
         "application",
         "handshake",
+        "transport_ack",
+        "protocol_response",
         "transport_rejected",
         "rejected",
         "unknown",
@@ -3337,6 +3339,7 @@ mod differential_tests {
                     "events": 2,
                     "application": 1,
                     "handshake": 0,
+                    "transport_ack": 1,
                     "rejected": 0,
                     "unknown": 0,
                     "local_error": 0,
@@ -3373,9 +3376,10 @@ mod differential_tests {
                     }
                 ],
                 "diagnostics": {
-                    "events": 3,
+                    "events": 4,
                     "application": 1,
                     "handshake": 1,
+                    "protocol_response": 1,
                     "rejected": 1,
                     "unknown": 0,
                     "local_error": 0,
@@ -3401,8 +3405,10 @@ mod differential_tests {
         assert_eq!(recipes["recipe_rows"], 3);
         assert_eq!(recipes["unique_recipes"], 2);
         assert_eq!(recipes["fresh_recipes"], 2);
-        assert_eq!(recipes["diagnostics"]["events"], 5);
+        assert_eq!(recipes["diagnostics"]["events"], 6);
         assert_eq!(recipes["diagnostics"]["application"], 2);
+        assert_eq!(recipes["diagnostics"]["transport_ack"], 1);
+        assert_eq!(recipes["diagnostics"]["protocol_response"], 1);
         assert_eq!(recipes["diagnostics"]["recipe_selected"], 1);
         assert_eq!(recipes["diagnostics"]["ranked_searches"], 3);
         assert_eq!(recipes["diagnostics"]["changed_first"], 1);

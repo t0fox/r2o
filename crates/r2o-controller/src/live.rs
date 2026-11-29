@@ -1105,6 +1105,8 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
     let events = [
         d.application,
         d.handshake,
+        d.transport_ack,
+        d.protocol_response,
         d.transport_rejected,
         d.rejected,
         d.unknown,
@@ -1117,6 +1119,8 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
         "events": events,
         "application": d.application,
         "handshake": d.handshake,
+        "transport_ack": d.transport_ack,
+        "protocol_response": d.protocol_response,
         "transport_rejected": d.transport_rejected,
         "rejected": d.rejected,
         "unknown": d.unknown,
@@ -1624,6 +1628,45 @@ mod tests {
 
     fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
         ExperienceSnapshot::capture(outcomes, now).into_json(catalog)
+    }
+
+    #[test]
+    fn terminal_totals_cover_all_families_and_keep_proof_levels_separate() {
+        use crate::discovery::outcomes::{Evidence, ResultKind};
+
+        let mut outcomes = Outcomes::default();
+        let kinds = [
+            ("application", ResultKind::Application),
+            ("handshake", ResultKind::Handshake),
+            ("transport_ack", ResultKind::TransportAck),
+            ("protocol_response", ResultKind::ProtocolResponse),
+            ("transport_rejected", ResultKind::TransportRejected),
+            ("rejected", ResultKind::Rejected),
+            ("unknown", ResultKind::Unknown),
+            ("local_error", ResultKind::LocalError),
+            ("cancelled", ResultKind::Cancelled),
+        ];
+        for family in PlanFamily::ALL {
+            for (_, kind) in kinds {
+                outcomes.record_session(family, Evidence::new(kind, false, false), 1);
+            }
+        }
+        let live = recipes_snapshot(&Catalog::default(), &outcomes, 50);
+        let families = live["families"].as_array().unwrap();
+        assert_eq!(families.len(), PlanFamily::ALL.len());
+        assert_eq!(
+            live["diagnostics"]["events"],
+            PlanFamily::ALL.len() * kinds.len()
+        );
+        for (key, _) in kinds {
+            assert_eq!(live["diagnostics"][key], PlanFamily::ALL.len());
+            for row in families {
+                assert_eq!(row["outcomes"]["events"], kinds.len());
+                assert_eq!(row["outcomes"][key], 1);
+            }
+        }
+        assert_eq!(live["history_records"], 0);
+        assert_eq!(live["recipe_rows"], 0);
     }
 
     #[test]

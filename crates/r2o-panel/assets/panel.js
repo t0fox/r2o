@@ -2459,7 +2459,9 @@
   };
   var RECIPE_RESULTS = {
     application: "полный прикладной обмен",
-    handshake: "транспортное подтверждение",
+    handshake: "рукопожатие",
+    transport_ack: "TCP ACK",
+    protocol_response: "ответ протокола",
     transport_rejected: "транспортный отказ",
     rejected: "доказанный отказ",
     unknown: "неопределённый исход",
@@ -2687,8 +2689,8 @@
       if (observed) {
         result = [count(observed.events, "исход", "исхода", "исходов") + " · " +
           count(observed.probes, "проба", "пробы", "проб")];
-        var raw = f.family === "raw";
-        var labels = { applied: "применение", transport_established: raw ? "TCP ACK" : "транспорт",
+        var labels = { applied: "применение", transport_established: "транспорт",
+          transport_ack: "TCP ACK", handshake: "рукопожатие",
           protocol_response: f.family === "quic" ? "QUIC-ответ" : "ответ протокола",
           application: "полный обмен", transport_rejected: "отказ транспорта", rejected: "отказ",
           unknown: "неопределённо", local_error: "локальная ошибка", cancelled: "отменено" };
@@ -3819,7 +3821,9 @@
       var resultTags = [];
       [
         ["application", "полный обмен"],
-        ["handshake", "транспорт"],
+        ["handshake", "рукопожатие"],
+        ["transport_ack", "TCP ACK"],
+        ["protocol_response", "ответ протокола"],
         ["transport_rejected", "транспортный отказ"],
         ["rejected", "доказанный отказ"],
         ["unknown", "неопределённо"],

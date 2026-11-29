@@ -28,7 +28,10 @@ struct CatalogFileWriter<W> {
 impl<W: Write> Write for CatalogFileWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other("catalog file exceeds 64 MiB"));
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "serialized file exceeds its size limit",
+            ));
         }
         let written = self.inner.write(bytes)?;
         self.remaining -= written as u64;

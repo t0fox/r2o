@@ -146,6 +146,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
         }
         e.average_ms = u16::MAX;
         e.average_probes = u8::MAX;
+        e.cost_fraction = u8::MAX;
         e.successes = u16::MAX;
         e.plan_model = u16::MAX;
         e.rejected_at = u64::MAX;
@@ -159,15 +160,39 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
             );
         }
     }
-    let bytes = serde_json::to_vec(&Snapshot::new(&h.entries)).unwrap();
+    let dir = std::env::temp_dir().join(format!("r2o-outcome-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("catalog.outcomes.json");
+    Snapshot::new(&h.entries).persist(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
     assert!(bytes.len() <= MAX_FILE_BYTES as usize);
     let restored = decode_snapshot(&bytes).unwrap();
     assert_eq!(restored.len(), CAPACITY);
     assert_eq!(restored[0].plan_model, u16::MAX);
+    assert!(restored.iter().all(|entry| entry.cost_fraction == 0
+        && entry.average_ms == u16::MAX
+        && entry.average_probes == u8::MAX));
     assert_eq!(
         serde_json::to_vec(&Snapshot::new(&restored)).unwrap(),
         bytes
     );
+    for (i, entry) in h.entries.iter_mut().enumerate() {
+        entry.success_at = 1_800_000_000;
+        entry.rejected_at = 1_800_000_000;
+        entry.cost_fraction = (i + 1) as u8;
+    }
+    Snapshot::new(&h.entries).persist(&path).unwrap();
+    let ordinary = std::fs::read(&path).unwrap();
+    assert!(ordinary.len() <= MAX_FILE_BYTES as usize);
+    let restored = decode_snapshot(&ordinary).unwrap();
+    assert!(
+        restored
+            .iter()
+            .enumerate()
+            .all(|(i, entry)| entry.cost_fraction == (i + 1) as u8)
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
     eprintln!(
         "entry={} descriptor={} index={} diagnostics={} full_snapshot={}",
         std::mem::size_of::<Entry>(),

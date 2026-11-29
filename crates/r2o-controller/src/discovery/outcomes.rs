@@ -210,6 +210,8 @@ pub struct FamilyOutcomes {
     pub applied: u32,
     pub transport_established: u32,
     pub application: u32,
+    pub handshake: u32,
+    pub transport_ack: u32,
     pub protocol_response: u32,
     pub transport_rejected: u32,
     pub rejected: u32,
@@ -239,8 +241,9 @@ impl PlanFamilyCounts {
             .saturating_add(probes.min(u32::MAX as usize) as u32);
         let counter = match evidence.result {
             ResultKind::Application => &mut counts.application,
-            ResultKind::TransportAck => return,
-            ResultKind::Handshake | ResultKind::ProtocolResponse => &mut counts.protocol_response,
+            ResultKind::Handshake => &mut counts.handshake,
+            ResultKind::TransportAck => &mut counts.transport_ack,
+            ResultKind::ProtocolResponse => &mut counts.protocol_response,
             ResultKind::TransportRejected => &mut counts.transport_rejected,
             ResultKind::Rejected => &mut counts.rejected,
             ResultKind::Unknown => &mut counts.unknown,
@@ -325,6 +328,8 @@ pub struct RecipeSnapshot {
 pub struct Diagnostics {
     pub application: u64,
     pub handshake: u64,
+    pub transport_ack: u64,
+    pub protocol_response: u64,
     pub transport_rejected: u64,
     pub rejected: u64,
     pub unknown: u64,
@@ -360,6 +365,8 @@ struct Entry {
     average_ms: u16,
     average_probes: u8,
     #[serde(skip)]
+    cost_fraction: u8,
+    #[serde(skip)]
     plan_model: u16,
     rejected_at: u64,
     rejected_target: u64,
@@ -385,6 +392,35 @@ impl Entry {
     fn recent(&self) -> u64 {
         self.success_at.max(self.rejected_at)
     }
+
+    fn record_cost(&mut self, ms: u16, probes: u8, now: u64) {
+        if fresh(self.success_at, now) {
+            let (ms, time_fraction) = blend_cost(self.average_ms, ms, self.cost_fraction >> 4);
+            let (probes, probe_fraction) = blend_cost(
+                u16::from(self.average_probes),
+                u16::from(probes),
+                self.cost_fraction,
+            );
+            self.average_ms = ms;
+            self.average_probes = probes as u8;
+            self.cost_fraction = (time_fraction << 4) | probe_fraction;
+            self.successes = self.successes.saturating_add(1);
+        } else {
+            self.average_ms = ms;
+            self.average_probes = probes;
+            self.cost_fraction = 0;
+            self.successes = 1;
+        }
+    }
+}
+
+// Между успешными наблюдениями сохраняются четыре дробных бита.
+// В целых полях остаётся округлённая стоимость для селектора и старых читателей.
+fn blend_cost(average: u16, sample: u16, fraction: u8) -> (u16, u8) {
+    let offset = i32::from(((fraction << 4) as i8) >> 4);
+    let previous = (i32::from(average) * 16 + offset).max(0);
+    let weighted = (previous * 3 + i32::from(sample) * 16 + 2) / 4;
+    (((weighted + 8) / 16) as u16, (weighted & 15) as u8)
 }
 
 #[derive(Default)]
@@ -558,14 +594,20 @@ impl Ranking {
             return 0;
         }
         let program = program_key(text);
-        let legacy = plan_key(text);
-        matching
-            .iter()
-            .take_while(|entry| entry.0 == key)
-            .filter(|entry| entry.1 == program || entry.1 == legacy)
-            .map(|entry| entry.2)
-            .max()
-            .unwrap_or(0)
+        let mut legacy = None;
+        matching.iter().take_while(|entry| entry.0 == key).fold(
+            0,
+            |best, &(_, entry_program, rank)| {
+                if rank > best
+                    && (entry_program == program
+                        || entry_program == *legacy.get_or_insert_with(|| plan_key(text)))
+                {
+                    rank
+                } else {
+                    best
+                }
+            },
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -609,18 +651,17 @@ impl Outcomes {
         use ResultKind::*;
         let d = &mut self.diagnostics;
         let counter = match evidence.result {
-            Application => Some(&mut d.application),
-            Handshake => Some(&mut d.handshake),
-            TransportAck | ProtocolResponse => None,
-            TransportRejected => Some(&mut d.transport_rejected),
-            Rejected => Some(&mut d.rejected),
-            Unknown => Some(&mut d.unknown),
-            LocalError => Some(&mut d.local_error),
-            Cancelled => Some(&mut d.cancelled),
+            Application => &mut d.application,
+            Handshake => &mut d.handshake,
+            TransportAck => &mut d.transport_ack,
+            ProtocolResponse => &mut d.protocol_response,
+            TransportRejected => &mut d.transport_rejected,
+            Rejected => &mut d.rejected,
+            Unknown => &mut d.unknown,
+            LocalError => &mut d.local_error,
+            Cancelled => &mut d.cancelled,
         };
-        if let Some(counter) = counter {
-            *counter = counter.saturating_add(1);
-        }
+        *counter = counter.saturating_add(1);
         d.applied = d.applied.saturating_add(u64::from(evidence.applied));
         d.transport_established = d
             .transport_established
@@ -700,6 +741,7 @@ impl Outcomes {
                 success_at: 0,
                 average_ms: 0,
                 average_probes: 0,
+                cost_fraction: 0,
                 plan_model: 0,
                 rejected_at: 0,
                 rejected_target: 0,
@@ -731,17 +773,7 @@ impl Outcomes {
             Application => {
                 let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
                 let probes = observation.probes.min(u8::MAX.into()) as u8;
-                if fresh(entry.success_at, now) {
-                    entry.average_ms =
-                        ((u32::from(entry.average_ms) * 3 + u32::from(ms)) / 4) as u16;
-                    entry.average_probes =
-                        ((u16::from(entry.average_probes) * 3 + u16::from(probes)) / 4) as u8;
-                    entry.successes = entry.successes.saturating_add(1);
-                } else {
-                    entry.average_ms = ms;
-                    entry.average_probes = probes;
-                    entry.successes = 1;
-                }
+                entry.record_cost(ms, probes, now);
                 entry.success_at = now;
                 if entry.rejected_target == observation.target {
                     entry.rejected_at = 0;
@@ -865,13 +897,15 @@ impl Outcomes {
 }
 
 const MODELS_PREFIX: &str = "1:";
+const COST_PREFIX: &str = "1:";
 
-/// Сериализует существующий массив `Entry`, добавляя компактный versioned-тег
-/// семейств в необязательное поле `pm` первой строки. Старые читатели
-/// игнорируют неизвестное поле и по-прежнему видят массив `Entry`.
+/// Массив истории с необязательными полями первой строки. `pm` хранит теги
+/// семейств, `cf` хранит дробные части стоимости. Старые читатели видят
+/// прежний массив с целочисленными оценками.
 struct Snapshot<'a> {
     entries: &'a [Entry],
     models: Option<String>,
+    cost_fractions: Option<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -879,6 +913,28 @@ impl<'a> Snapshot<'a> {
         Self {
             entries,
             models: encode_models(entries),
+            cost_fractions: encode_cost_fractions(entries),
+        }
+    }
+
+    fn persist(mut self, path: &Path) -> Result<(), CatalogError> {
+        let write = |snapshot: &Self| {
+            let mut limit_reached = false;
+            let result = write_atomic(path, 1024, MAX_FILE_BYTES, true, |writer| {
+                serde_json::to_writer(writer, snapshot).map_err(|error| {
+                    limit_reached = error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge);
+                    CatalogError::new(format!("write Discovery outcomes: {error}"))
+                })
+            });
+            (result, limit_reached)
+        };
+
+        let (result, limit_reached) = write(&self);
+        // При заполненном файле приоритет имеют строки истории и целые оценки.
+        if limit_reached && self.cost_fractions.take().is_some() {
+            write(&self).0
+        } else {
+            result
         }
     }
 }
@@ -888,10 +944,11 @@ impl Serialize for Snapshot<'_> {
         use serde::ser::SerializeSeq;
         let mut sequence = serializer.serialize_seq(Some(self.entries.len()))?;
         for (index, entry) in self.entries.iter().enumerate() {
-            if index == 0 && self.models.is_some() {
+            if index == 0 && (self.models.is_some() || self.cost_fractions.is_some()) {
                 sequence.serialize_element(&SnapshotEntry {
                     entry,
                     pm: self.models.as_deref(),
+                    cf: self.cost_fractions.as_deref(),
                 })?;
             } else {
                 sequence.serialize_element(entry)?;
@@ -907,12 +964,16 @@ struct SnapshotEntry<'a> {
     entry: &'a Entry,
     #[serde(skip_serializing_if = "Option::is_none")]
     pm: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cf: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
-struct WireModels {
-    #[serde(default)]
-    pm: Option<String>,
+#[derive(Default, Deserialize)]
+struct WireMetadata<'a> {
+    #[serde(borrow)]
+    pm: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    cf: Option<&'a serde_json::value::RawValue>,
 }
 
 fn encode_models(entries: &[Entry]) -> Option<String> {
@@ -943,8 +1004,36 @@ fn apply_models(entries: &mut [Entry], encoded: &str) {
     }
 }
 
-/// Enforce the row limit while reading. A damaged snapshot must never grow the
-/// entry vector beyond the same limit used during normal operation.
+fn encode_cost_fractions(entries: &[Entry]) -> Option<String> {
+    let used = entries.iter().rposition(|entry| entry.cost_fraction != 0)? + 1;
+    let mut fractions = [0_u8; CAPACITY];
+    for (fraction, entry) in fractions.iter_mut().zip(&entries[..used]) {
+        *fraction = entry.cost_fraction;
+    }
+    let mut text = String::with_capacity(COST_PREFIX.len() + used.div_ceil(3) * 4);
+    text.push_str(COST_PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(&fractions[..used], &mut text);
+    Some(text)
+}
+
+fn apply_cost_fractions(entries: &mut [Entry], encoded: &str) {
+    let Some(data) = encoded.strip_prefix(COST_PREFIX) else {
+        return;
+    };
+    let mut fractions = [0_u8; CAPACITY + 2];
+    let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(data, &mut fractions)
+    else {
+        return;
+    };
+    if used > entries.len() {
+        return;
+    }
+    for (entry, fraction) in entries.iter_mut().zip(fractions[..used].iter().copied()) {
+        entry.cost_fraction = fraction;
+    }
+}
+
+/// Ограничивает число строк при чтении, включая повреждённые снимки.
 fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
     use serde::Deserializer;
     use serde::de::{Error, SeqAccess, Visitor};
@@ -961,22 +1050,27 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<Entry>> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             use serde_json::value::RawValue;
             let mut entries = Vec::new();
-            let mut models = None;
+            let mut metadata = WireMetadata::default();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 if entries.len() == CAPACITY {
                     return Err(A::Error::invalid_length(CAPACITY + 1, &self));
                 }
                 let entry: Entry = serde_json::from_str(raw.get()).map_err(A::Error::custom)?;
                 if entries.is_empty() {
-                    models = serde_json::from_str::<WireModels>(raw.get())
-                        .ok()
-                        .and_then(|wire| wire.pm);
+                    metadata = serde_json::from_str(raw.get()).unwrap_or_default();
                     entries.reserve_exact(CAPACITY);
                 }
                 entries.push(entry);
             }
-            if let Some(models) = models {
+            if let Some(raw) = metadata.pm
+                && let Ok(models) = serde_json::from_str::<String>(raw.get())
+            {
                 apply_models(&mut entries, &models);
+            }
+            if let Some(raw) = metadata.cf
+                && let Ok(fractions) = serde_json::from_str::<String>(raw.get())
+            {
+                apply_cost_fractions(&mut entries, &fractions);
             }
             Ok(entries)
         }
@@ -1082,10 +1176,7 @@ impl Persistence {
             outcomes.dirty = false;
             outcomes.entries.clone()
         };
-        let result = write_atomic(&self.path, 1024, MAX_FILE_BYTES, true, |writer| {
-            serde_json::to_writer(writer, &Snapshot::new(&entries))
-                .map_err(|error| CatalogError::new(format!("write Discovery outcomes: {error}")))
-        });
+        let result = Snapshot::new(&entries).persist(&self.path);
         let mut outcomes = outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1120,6 +1211,94 @@ mod tests {
             probes: 2,
             elapsed: Duration::from_millis(70),
         }
+    }
+
+    #[test]
+    fn successful_cost_keeps_fraction_across_reload_and_ignores_other_outcomes() {
+        let mut outcomes = Outcomes::default();
+        let initial = observation(ResultKind::Application);
+        let changed = Observation {
+            probes: 3,
+            elapsed: Duration::from_millis(73),
+            ..initial
+        };
+        let tag = super::super::plan_model::PlanModel::tag_from_text(
+            "proto tcp tls\nsplit hello_middle +0\n",
+        );
+        Completion::new(initial)
+            .with_plan_model(tag)
+            .commit(&mut outcomes, 50);
+        let old = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert_eq!(decode_snapshot(&old).unwrap()[0].cost_fraction, 0);
+        Completion::new(changed).commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries[0].average_probes, 2);
+        let bytes = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert_ne!(decode_snapshot(&bytes).unwrap()[0].cost_fraction, 0);
+        let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        damaged[0]["cf"] = serde_json::Value::Bool(true);
+        let recovered = decode_snapshot(&serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert_eq!(
+            (recovered[0].plan_model, recovered[0].cost_fraction),
+            (tag, 0)
+        );
+        outcomes.entries = decode_snapshot(&bytes).unwrap();
+        Completion::new(changed).commit(&mut outcomes, 52);
+        Completion::new(changed).commit(&mut outcomes, 53);
+        let before = outcomes.entries[0];
+        assert_eq!((before.average_probes, before.average_ms), (3, 72));
+        for kind in [
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
+            ResultKind::Handshake,
+            ResultKind::Rejected,
+            ResultKind::TransportRejected,
+            ResultKind::Unknown,
+            ResultKind::LocalError,
+            ResultKind::Cancelled,
+        ] {
+            Completion::new(Observation {
+                evidence: Evidence::new(kind, true, true),
+                probes: 255,
+                elapsed: Duration::from_secs(65),
+                ..initial
+            })
+            .commit(&mut outcomes, 54);
+        }
+        let after = outcomes.entries[0];
+        assert_eq!(after.average_probes, before.average_probes);
+        assert_eq!(after.average_ms, before.average_ms);
+        assert_eq!(after.cost_fraction, before.cost_fraction);
+        assert_eq!((after.successes, after.success_at), (4, 53));
+        assert_eq!(after.rejected_at, 54);
+        assert!(outcomes.ranking(SCOPE, initial.target, 54).is_empty());
+        assert!(!outcomes.ranking(SCOPE, initial.target + 1, 54).is_empty());
+
+        Completion::new(initial).commit(&mut outcomes, 54 + MAX_AGE);
+        let fresh = outcomes.entries[0];
+        assert_eq!(
+            (fresh.successes, fresh.average_probes, fresh.average_ms),
+            (1, 2, 70)
+        );
+        assert_eq!(fresh.cost_fraction, 0);
+    }
+
+    #[test]
+    fn ranking_considers_canonical_and_raw_keys_in_either_order() {
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let text = "r2o-plan 1 1\nid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nproto tcp tls\n";
+        let plan = plan_key(id);
+        let canonical = program_key(text);
+        let raw = plan_key(text);
+        assert_ne!(canonical, raw);
+        let mut entries = vec![(plan, canonical, 50), (plan, raw, 60), (plan, !raw, 90)];
+        for _ in 0..2 {
+            assert_eq!(Ranking(entries.clone()).for_plan(id, text), 60);
+            entries.reverse();
+        }
+        assert_eq!(
+            Ranking(vec![(plan, canonical, 60), (plan, raw, 50)]).for_plan(id, text),
+            60
+        );
     }
 
     #[test]
