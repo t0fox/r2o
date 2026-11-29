@@ -1661,6 +1661,7 @@ dependencies = [
  "hpke",
  "http",
  "libc",
+ "memchr",
  "proptest",
  "quinn",
  "r2k-core",

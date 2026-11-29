@@ -4265,8 +4265,31 @@ fn r2o_catalog_addr_binding_shape(binding: &Binding) -> u8 {
 }
 
 #[cfg(unix)]
-fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<String, Vec<(usize, usize)>> {
-    let mut by_name = HashMap::<String, Vec<(usize, usize)>>::new();
+enum CatalogBindingPositions {
+    Single((usize, usize)),
+    Multiple(Vec<(usize, usize)>),
+}
+
+#[cfg(unix)]
+impl CatalogBindingPositions {
+    fn push(&mut self, position: (usize, usize)) {
+        match self {
+            Self::Single(first) => *self = Self::Multiple(vec![*first, position]),
+            Self::Multiple(positions) => positions.push(position),
+        }
+    }
+
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Single(position) => std::slice::from_ref(position),
+            Self::Multiple(positions) => positions,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<&str, CatalogBindingPositions> {
+    let mut by_name = HashMap::<&str, CatalogBindingPositions>::new();
     for (box_index, box_record) in catalog.boxes.iter().enumerate() {
         let mut first_plan_enabled = HashMap::new();
         for plan in &box_record.plans {
@@ -4284,11 +4307,10 @@ fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<String, Vec<(usi
                 continue;
             }
             let position = (box_index, binding_index);
-            if let Some(bindings) = by_name.get_mut(binding.target.as_str()) {
-                bindings.push(position);
-            } else {
-                by_name.insert(binding.target.clone(), vec![position]);
-            }
+            by_name
+                .entry(binding.target.as_str())
+                .and_modify(|bindings| bindings.push(position))
+                .or_insert(CatalogBindingPositions::Single(position));
         }
     }
     by_name
@@ -4297,7 +4319,7 @@ fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<String, Vec<(usi
 #[cfg(unix)]
 fn r2o_newer_name_binding(
     catalog: &Catalog,
-    by_name: &HashMap<String, Vec<(usize, usize)>>,
+    by_name: &HashMap<&str, CatalogBindingPositions>,
     unfit: &HashMap<(usize, usize), std::time::Instant>,
     binding: &Binding,
 ) -> bool {
@@ -4314,22 +4336,25 @@ fn r2o_newer_name_binding(
     by_name
         .get(binding.target.as_str())
         .is_some_and(|positions| {
-            positions.iter().any(|&(box_index, binding_index)| {
-                let other = &catalog.boxes[box_index].bindings[binding_index];
-                other
-                    .recheck_since
-                    .is_none_or(|recheck_since| recheck_since == 0)
-                    && other.kind == binding.kind
-                    && other.port == binding.port
-                    && r2o_catalog_binding_beats(other, binding)
-                    && r2o_catalog_binding_transport(other)
-                        == r2o_catalog_binding_transport(binding)
-                    && r2o_catalog_binding_family(other) == r2o_catalog_binding_family(binding)
-                    && other.shape == binding.shape
-                    && (r2o_catalog_binding_transport(other) != 6
-                        || other.tcp_profile == binding.tcp_profile)
-                    && !unfit.contains_key(&(box_index, binding_index))
-            })
+            positions
+                .as_slice()
+                .iter()
+                .any(|&(box_index, binding_index)| {
+                    let other = &catalog.boxes[box_index].bindings[binding_index];
+                    other
+                        .recheck_since
+                        .is_none_or(|recheck_since| recheck_since == 0)
+                        && other.kind == binding.kind
+                        && other.port == binding.port
+                        && r2o_catalog_binding_beats(other, binding)
+                        && r2o_catalog_binding_transport(other)
+                            == r2o_catalog_binding_transport(binding)
+                        && r2o_catalog_binding_family(other) == r2o_catalog_binding_family(binding)
+                        && other.shape == binding.shape
+                        && (r2o_catalog_binding_transport(other) != 6
+                            || other.tcp_profile == binding.tcp_profile)
+                        && !unfit.contains_key(&(box_index, binding_index))
+                })
         })
 }
 

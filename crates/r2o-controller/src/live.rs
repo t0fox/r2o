@@ -711,6 +711,8 @@ struct PanelPlan<'a> {
     proto: &'a str,
     enabled: bool,
     family: PlanFamily,
+    active_bindings: usize,
+    has_history: bool,
 }
 
 impl PanelPlan<'_> {
@@ -764,7 +766,8 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
         history: history_snapshots,
         diagnostics,
     } = snapshot;
-    let mut plans = HashMap::new();
+    let mut plans =
+        HashMap::with_capacity(catalog.boxes.iter().map(|record| record.plans.len()).sum());
     let mut families = BTreeMap::<&'static str, RecipeFamilyStats>::new();
     for record in &catalog.boxes {
         for plan in &record.plans {
@@ -777,6 +780,8 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                     proto: &plan.proto,
                     enabled: plan.enabled,
                     family,
+                    active_bindings: 0,
+                    has_history: false,
                 },
             );
             let stats = families.entry(family.name()).or_default();
@@ -787,7 +792,6 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
     let mut total_bindings = 0_usize;
     let mut active_bindings = 0_usize;
     let mut ech_bindings = 0_usize;
-    let mut plan_bindings = HashMap::new();
     for record in &catalog.boxes {
         for binding in &record.bindings {
             total_bindings = total_bindings.saturating_add(1);
@@ -800,10 +804,10 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                 ech_bindings = ech_bindings.saturating_add(1);
             }
             let key = plan_key(&binding.plan_id);
-            let Some(plan) = plans.get(&key) else {
+            let Some(plan) = plans.get_mut(&key) else {
                 continue;
             };
-            *plan_bindings.entry(key).or_insert(0_usize) += 1;
+            plan.active_bindings += 1;
             let stats = families.entry(plan.family.name()).or_default();
             stats.bindings = stats.bindings.saturating_add(1);
             if ech {
@@ -873,14 +877,18 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
     let mut orphan_records = 0_usize;
     let mut known_plan_records = 0_usize;
     let mut modeled_records = 0_usize;
-    let mut plan_history = HashMap::new();
     let history = history_snapshots
         .into_iter()
         .map(|snapshot| {
-            let plan = plans.get(&snapshot.plan);
+            let mut plan = plans.get_mut(&snapshot.plan);
             let known = plan.is_some();
-            let matching_plan = plan.filter(|plan| plan.matches_program(snapshot.program));
-            let program_match = matching_plan.is_some();
+            let program_match = plan.as_deref_mut().is_some_and(|plan| {
+                let matches = plan.matches_program(snapshot.program);
+                plan.has_history |= matches;
+                matches
+            });
+            let plan = plan.as_deref();
+            let matching_plan = plan.filter(|_| program_match);
             if known {
                 known_plan_records = known_plan_records.saturating_add(1);
             } else {
@@ -888,9 +896,6 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
             }
             if snapshot.plan_model != 0 {
                 modeled_records = modeled_records.saturating_add(1);
-            }
-            if program_match {
-                *plan_history.entry(snapshot.plan).or_insert(0_usize) += 1;
             }
             let decoded = decode_tag(snapshot.plan_model);
             let family = matching_plan
@@ -942,10 +947,7 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                 },
                 "plan_enabled": plan.map(|plan| plan.enabled),
                 "program_match": program_match,
-                "bindings": matching_plan
-                    .and_then(|_| plan_bindings.get(&snapshot.plan))
-                    .copied()
-                    .unwrap_or(0),
+                "bindings": matching_plan.map_or(0, |plan| plan.active_bindings),
                 "plan_state": if known { "known" } else { "missing" },
                 "plan_model": snapshot.plan_model,
                 "model": partial_model,
@@ -962,8 +964,8 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
         })
         .collect::<Vec<_>>();
 
-    for (key, plan) in &plans {
-        if plan_history.get(key).copied().unwrap_or(0) == 0 {
+    for plan in plans.values() {
+        if !plan.has_history {
             let stats = families.entry(plan.family.name()).or_default();
             stats.plans_without_history = stats.plans_without_history.saturating_add(1);
         }

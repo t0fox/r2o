@@ -336,6 +336,9 @@ fn json_core_limits_match_c() {
     );
     assert!(Catalog::parse(over.as_bytes()).is_err());
 
+    let quoted = format!(r#"{{"boxes":[],"unknown":"\\\"{}"}}"#, "[".repeat(128));
+    assert!(Catalog::parse(quoted.as_bytes()).is_ok());
+
     // Обрезка, мусорный escape, неверная UTF-8 — ошибки парсера.
     for bad in [
         br#"{"boxes":["#.as_slice(),

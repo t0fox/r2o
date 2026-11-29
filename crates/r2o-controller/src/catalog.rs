@@ -1310,21 +1310,24 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn check_json_depth(input: &[u8]) -> Result<(), CatalogError> {
-    let (mut depth, mut in_string, mut escaped) = (0_usize, false, false);
-    for byte in input {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match *byte {
-            b'"' => in_string = true,
+fn check_json_depth(mut input: &[u8]) -> Result<(), CatalogError> {
+    let mut depth = 0_usize;
+    while let Some((&byte, rest)) = input.split_first() {
+        input = rest;
+        match byte {
+            b'"' => loop {
+                let Some(index) = memchr::memchr2(b'"', b'\\', input) else {
+                    return Ok(());
+                };
+                let quote = input[index] == b'"';
+                let Some(rest) = input.get(index + if quote { 1 } else { 2 }..) else {
+                    return Ok(());
+                };
+                input = rest;
+                if quote {
+                    break;
+                }
+            },
             b'{' | b'[' => {
                 depth += 1;
                 if depth > MAX_JSON_DEPTH {

@@ -12,6 +12,7 @@ r2o-panel = { path = "../r2o-panel" }
 r2o-telegram = { path = "../r2o-telegram" }
 base64 = "0.22"
 libc = "0.2"
+memchr = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 hpke = { version = "0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
 x509-parser = { version = "0.18.1", default-features = false }
