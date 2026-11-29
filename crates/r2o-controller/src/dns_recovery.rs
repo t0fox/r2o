@@ -1004,6 +1004,7 @@ impl Recovery {
         client: &mut ControlClient,
         state: &mut R2oDnsServices,
         outcome: R2oQuicDiscoveryOutcome,
+        outcomes: Option<&std::sync::Mutex<super::discovery_outcomes::Outcomes>>,
         now: Instant,
     ) {
         let Some(dns) = outcome.dns else {
@@ -1022,6 +1023,9 @@ impl Recovery {
                     .eq_ignore_ascii_case(&outcome.host)
         }) {
             return;
+        }
+        if let (Some(outcomes), Ok(Some((_, _, proof)))) = (outcomes, &outcome.result) {
+            super::r2o_note_session_result(outcomes, super::PlanFamily::Dns, proof.evidence, 0);
         }
         let proof = outcome.result.ok().flatten().and_then(|(text, _, _)| {
             let plan = PreparedCandidate::new(&text).ok()?;

@@ -194,11 +194,17 @@ fn unrelated_successes_and_lower_evidence_cannot_create_a_recipe() {
     let app = observation(ResultKind::Application);
     for o in [
         Observation {
-            applied: false,
+            evidence: Evidence {
+                applied: false,
+                ..app.evidence
+            },
             ..app
         },
         Observation {
-            transport_established: false,
+            evidence: Evidence {
+                transport_established: false,
+                ..app.evidence
+            },
             ..app
         },
         Observation { probes: 0, ..app },

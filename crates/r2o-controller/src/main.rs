@@ -7809,6 +7809,7 @@ struct HttpSearchOutcome {
     result: Result<(), String>,
     disposition: HttpSearchDisposition,
     diagnostic_event: Option<serde_json::Value>,
+    evidence: Option<Evidence>,
     revoke_owned_binding: Option<HttpSearchOwnedBinding>,
 }
 
@@ -7823,6 +7824,7 @@ struct HttpSearchDiagnosticTerminal {
 struct HttpSearchCompletion {
     disposition: HttpSearchDisposition,
     diagnostic: Option<HttpSearchDiagnosticTerminal>,
+    evidence: Option<Evidence>,
     creates_record: bool,
     revoke_owned_binding: Option<HttpSearchOwnedBinding>,
 }
@@ -7837,6 +7839,7 @@ impl HttpSearchCompletion {
         Self {
             disposition,
             diagnostic: Some(HttpSearchDiagnosticTerminal { outcome, reason }),
+            evidence: None,
             creates_record: true,
             revoke_owned_binding: None,
         }
@@ -7846,6 +7849,7 @@ impl HttpSearchCompletion {
         Self {
             disposition,
             diagnostic: None,
+            evidence: None,
             creates_record: false,
             revoke_owned_binding: None,
         }
@@ -7918,10 +7922,26 @@ struct R2oQuicDiscoveryTask {
 /// зондом-повтором (`QuicReplayProbe`), поэтому повтор — свойство зонда, а
 /// уровень рукопожатия приходит из принятого `r2o_quic_data_proof_confirmed`.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct R2oQuicConfirmProof {
     replay_proof: bool,
-    handshake_level: bool,
+    evidence: Evidence,
+}
+
+#[cfg(unix)]
+impl R2oQuicConfirmProof {
+    /// The caller has already checked the HTTP/3 verdict and exact APPLIED.
+    fn confirmed_http3(data: &r2o_controller::r2o_quic_http3::R2oQuicHttp3Result) -> Self {
+        let result = if data.complete {
+            ResultKind::Application
+        } else {
+            ResultKind::ProtocolResponse
+        };
+        Self {
+            replay_proof: true,
+            evidence: Evidence::new(result, true, data.handshake_confirmed),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -8133,6 +8153,19 @@ enum PlainDnsVerdict {
     RouteVerified,
     RouteTimeout,
     RouteNotApplied,
+}
+
+#[cfg(unix)]
+impl PlainDnsVerdict {
+    fn evidence(self, transport: u8) -> Evidence {
+        let (result, applied) = match self {
+            Self::Confirmed | Self::RouteVerified => (ResultKind::ProtocolResponse, true),
+            Self::Direct | Self::MissingExecution => (ResultKind::ProtocolResponse, false),
+            Self::RouteTimeout => (ResultKind::Unknown, true),
+            Self::Rejected | Self::NoAnswer | Self::RouteNotApplied => (ResultKind::Unknown, false),
+        };
+        Evidence::new(result, applied, transport == 6)
+    }
 }
 
 #[cfg(unix)]
@@ -10519,7 +10552,9 @@ struct R2oCandidateTrial {
 }
 
 #[cfg(unix)]
-use r2o_controller::discovery::outcomes as discovery_outcomes;
+use r2o_controller::discovery::outcomes::{
+    self as discovery_outcomes, Evidence, PlanFamily, ResultKind,
+};
 
 #[cfg(unix)]
 fn r2o_outcome_wall_time() -> u64 {
@@ -10596,30 +10631,14 @@ fn r2o_local_probe_scope(
 #[cfg(unix)]
 fn r2o_note_session_result(
     outcomes: &std::sync::Mutex<discovery_outcomes::Outcomes>,
-    family: discovery_outcomes::PlanFamily,
-    result: discovery_outcomes::ResultKind,
-    transport_established: bool,
+    family: PlanFamily,
+    evidence: Evidence,
+    probes: usize,
 ) {
-    // RAW and QUIC correlate evidence in their own workers. Their results have
-    // no TCP history scope; building a catalog key here would throw it away.
-    discovery_outcomes::Completion::new(discovery_outcomes::Observation {
-        scope: None,
-        plan: 0,
-        program: 0,
-        target: 0,
-        result,
-        applied: false,
-        transport_established,
-        probes: 1,
-        elapsed: std::time::Duration::ZERO,
-    })
-    .with_family(family)
-    .commit(
-        &mut outcomes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        r2o_outcome_wall_time(),
-    );
+    outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record_session(family, evidence, probes);
 }
 
 #[cfg(unix)]
@@ -12105,7 +12124,7 @@ impl HttpSearchWorker {
                 };
                 diagnostic_seq = diagnostic_seq.wrapping_add(1);
                 let diagnostic_started = std::time::Instant::now();
-                let (result, disposition, terminal, creates_record, revoke_owned_binding) = {
+                let (result, disposition, terminal, creates_record, revoke_owned_binding, evidence) = {
                     match run_http_search_task(
                         task,
                         &worker_command_sender,
@@ -12118,12 +12137,14 @@ impl HttpSearchWorker {
                             completion.diagnostic,
                             completion.creates_record,
                             completion.revoke_owned_binding,
+                            completion.evidence,
                         ),
                         Err(failure) => (
                             Err(failure.message),
                             HttpSearchDisposition::Inconclusive,
                             Some(failure.diagnostic),
                             failure.creates_record,
+                            None,
                             None,
                         ),
                     }
@@ -12152,6 +12173,7 @@ impl HttpSearchWorker {
                         result,
                         disposition,
                         diagnostic_event,
+                        evidence,
                         revoke_owned_binding,
                     })
                     .is_err()
@@ -18719,9 +18741,7 @@ impl DiscoveryWorker {
                         plan: 0,
                         program: 0,
                         target: 0,
-                        result: kind,
-                        applied,
-                        transport_established: evidence.transport_established,
+                        evidence: Evidence::new(kind, applied, evidence.transport_established),
                         probes,
                         elapsed,
                     },
@@ -28936,6 +28956,11 @@ impl ControlClient {
                 }
                 if let Some(outcome) = http_search.as_ref().and_then(HttpSearchWorker::try_outcome)
                 {
+                    if let (Some(outcomes), Some(evidence)) =
+                        (outcome_stats.as_ref(), outcome.evidence)
+                    {
+                        r2o_note_session_result(outcomes, PlanFamily::Http, evidence, 0);
+                    }
                     if let (Some(diagnostics), Some(event)) =
                         (diagnostics.as_mut(), outcome.diagnostic_event)
                     {
@@ -28977,6 +29002,15 @@ impl ControlClient {
                     let outcome = match outcome {
                         AddressDiscoveryOutcome::Stun(outcome) => outcome,
                         AddressDiscoveryOutcome::PlainDns(server, transport, result) => {
+                            if let (Some(outcomes), Ok(verdict)) = (outcome_stats.as_ref(), &result)
+                            {
+                                r2o_note_session_result(
+                                    outcomes,
+                                    PlanFamily::Dns,
+                                    verdict.evidence(transport),
+                                    0,
+                                );
+                            }
                             let target = PlainDnsEndpoint {
                                 address: server,
                                 transport,
@@ -29107,7 +29141,13 @@ impl ControlClient {
                 {
                     if outcome.dns.is_some() {
                         if let Some(recovery) = dns_recovery.as_mut() {
-                            recovery.finish_quic(self, &mut dns_services, outcome, now);
+                            recovery.finish_quic(
+                                self,
+                                &mut dns_services,
+                                outcome,
+                                outcome_stats.as_deref(),
+                                now,
+                            );
                         }
                         continue;
                     }
@@ -29163,9 +29203,9 @@ impl ControlClient {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     r2o_note_session_result(
                                         outcomes,
-                                        discovery_outcomes::PlanFamily::Quic,
-                                        discovery_outcomes::ResultKind::Handshake,
-                                        true,
+                                        PlanFamily::Quic,
+                                        proof.evidence,
+                                        0,
                                     );
                                 }
                             }
@@ -29173,9 +29213,9 @@ impl ControlClient {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     r2o_note_session_result(
                                         outcomes,
-                                        discovery_outcomes::PlanFamily::Quic,
-                                        discovery_outcomes::ResultKind::TransportRejected,
-                                        false,
+                                        PlanFamily::Quic,
+                                        Evidence::new(ResultKind::TransportRejected, false, false),
+                                        0,
                                     );
                                 }
                                 if outcome.host.parse::<std::net::IpAddr>().is_ok() {
@@ -29203,9 +29243,9 @@ impl ControlClient {
                                     // ни подтверждённого транспортного обрыва нет.
                                     r2o_note_session_result(
                                         outcomes,
-                                        discovery_outcomes::PlanFamily::Quic,
-                                        discovery_outcomes::ResultKind::Unknown,
-                                        false,
+                                        PlanFamily::Quic,
+                                        Evidence::new(ResultKind::Unknown, false, false),
+                                        0,
                                     );
                                 }
                             }
@@ -29213,9 +29253,9 @@ impl ControlClient {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     r2o_note_session_result(
                                         outcomes,
-                                        discovery_outcomes::PlanFamily::Quic,
-                                        discovery_outcomes::ResultKind::LocalError,
-                                        false,
+                                        PlanFamily::Quic,
+                                        Evidence::new(ResultKind::LocalError, false, false),
+                                        0,
                                     );
                                 }
                                 eprintln!("QUIC-испытание не завершено: {error}");
@@ -29729,6 +29769,18 @@ impl ControlClient {
                                 std::io::stdout().flush()?;
                                 continue;
                             };
+                            if let Some(outcomes) = outcome_stats.as_ref() {
+                                let applied = trial
+                                    .voice_flow_key
+                                    .as_ref()
+                                    .is_some_and(|key| r2o_flow_keys_match(key, &proof.key));
+                                r2o_note_session_result(
+                                    outcomes,
+                                    PlanFamily::Voice,
+                                    Evidence::new(ResultKind::ProtocolResponse, applied, false),
+                                    0,
+                                );
+                            }
                             let mut confirmed_trial = trial.clone();
                             confirmed_trial.response_confirmed = true;
                             let terminal_outcome = match self.confirm_r2o_voice_trial(
@@ -31386,9 +31438,9 @@ impl ControlClient {
                                 if let Some(outcomes) = outcome_stats.as_ref() {
                                     r2o_note_session_result(
                                         outcomes,
-                                        discovery_outcomes::PlanFamily::Raw,
-                                        discovery_outcomes::ResultKind::LocalError,
-                                        false,
+                                        PlanFamily::Raw,
+                                        Evidence::new(ResultKind::LocalError, false, false),
+                                        1,
                                     );
                                 }
                             }
@@ -31400,9 +31452,9 @@ impl ControlClient {
                         if let Some(outcomes) = outcome_stats.as_ref() {
                             r2o_note_session_result(
                                 outcomes,
-                                discovery_outcomes::PlanFamily::Raw,
-                                discovery_outcomes::ResultKind::Handshake,
-                                true,
+                                PlanFamily::Raw,
+                                Evidence::new(ResultKind::TransportAck, true, true),
+                                1,
                             );
                         }
                         let saved = (|| -> Result<(), Box<dyn Error>> {
@@ -34021,7 +34073,11 @@ impl ControlClient {
                         R2oQuicConfirmProof {
                             // QUIC DNS подтверждается DNS-ответом и точным APPLIED.
                             replay_proof: outcome.dns_reply,
-                            handshake_level: outcome.dns_reply,
+                            evidence: Evidence::new(
+                                ResultKind::ProtocolResponse,
+                                outcome.applied,
+                                outcome.dns_reply,
+                            ),
                         },
                     )));
                 }
@@ -34553,11 +34609,7 @@ impl ControlClient {
             selected_plan = Some((
                 outcome.plan_text,
                 candidate.name,
-                R2oQuicConfirmProof {
-                    // `QuicReplayProbe` всегда повторяет Initial клиента.
-                    replay_proof: true,
-                    handshake_level: data.handshake_confirmed,
-                },
+                R2oQuicConfirmProof::confirmed_http3(data),
             ));
             break;
         }
@@ -34678,11 +34730,7 @@ impl ControlClient {
                     selected_plan = Some((
                         outcome.plan_text,
                         candidate.name,
-                        R2oQuicConfirmProof {
-                            // `QuicReplayProbe` всегда повторяет Initial клиента.
-                            replay_proof: true,
-                            handshake_level: data.handshake_confirmed,
-                        },
+                        R2oQuicConfirmProof::confirmed_http3(data),
                     ));
                     break;
                 }
@@ -34828,11 +34876,7 @@ impl ControlClient {
                     selected_plan = Some((
                         outcome.plan_text,
                         candidate.name,
-                        R2oQuicConfirmProof {
-                            // `QuicReplayProbe` всегда повторяет Initial клиента.
-                            replay_proof: true,
-                            handshake_level: data.handshake_confirmed,
-                        },
+                        R2oQuicConfirmProof::confirmed_http3(data),
                     ));
                     break;
                 }
@@ -34982,7 +35026,11 @@ impl ControlClient {
         // рукопожатия. R2O ставит QUIC-план из этого пути, поэтому гейт
         // стоит здесь, до записи каталога.
         let quic_ech = r2o_quic_snapshot_has_ech(snapshot);
-        if !r2o_quic_ech_confirm_allowed(quic_ech, proof.replay_proof, proof.handshake_level) {
+        if !r2o_quic_ech_confirm_allowed(
+            quic_ech,
+            proof.replay_proof,
+            proof.evidence.transport_established,
+        ) {
             println!(
                 "QUIC-план {plan_text:.60}… для {host} не подтверждён: ECH требует повтора пачки клиента на уровне рукопожатия"
             );
@@ -37357,11 +37405,13 @@ fn run_http_search_task(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .record_key(&target, &key);
-                    return Ok(HttpSearchCompletion::terminal(
+                    let mut completion = HttpSearchCompletion::terminal(
                         HttpSearchDisposition::Recheck,
                         "probe-confirmed",
                         "probe-confirmed-live-unknown",
-                    ));
+                    );
+                    completion.evidence = Some(Evidence::new(ResultKind::Application, true, true));
+                    return Ok(completion);
                 }
                 HttpCandidateProgress::Repeat => {
                     if trial.answer == Some(Answer::Cut) {
@@ -37954,9 +38004,7 @@ mod tests {
             plan: 0,
             program: 0,
             target: 0,
-            result: ResultKind::Application,
-            applied: true,
-            transport_established: true,
+            evidence: super::Evidence::new(ResultKind::Application, true, true),
             probes: 1,
             elapsed: std::time::Duration::from_millis(25),
         };
@@ -38049,27 +38097,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn special_family_notes_keep_transport_and_result_levels_separate() {
-        use r2o_controller::discovery::outcomes::{Outcomes, PlanFamily, ResultKind};
+    fn session_evidence_keeps_transport_protocol_and_application_separate() {
+        use super::{Evidence, PlainDnsVerdict, PlanFamily, R2oQuicConfirmProof, ResultKind};
+        use r2o_controller::discovery::outcomes::Outcomes;
+        use r2o_controller::r2o_quic_http3::R2oQuicHttp3Result;
         use std::sync::Mutex;
 
         let outcomes = Mutex::new(Outcomes::default());
-        super::r2o_note_session_result(&outcomes, PlanFamily::Quic, ResultKind::Handshake, true);
-        super::r2o_note_session_result(
-            &outcomes,
-            PlanFamily::Quic,
-            ResultKind::TransportRejected,
-            false,
+        let record = |family, evidence, probes| {
+            super::r2o_note_session_result(&outcomes, family, evidence, probes);
+        };
+        record(
+            PlanFamily::Raw,
+            Evidence::new(ResultKind::TransportAck, true, true),
+            1,
         );
-        let diagnostics = outcomes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .diagnostics();
-        assert_eq!(diagnostics.handshake, 1);
-        assert_eq!(diagnostics.transport_established, 1);
-        assert_eq!(diagnostics.transport_rejected, 1);
-        assert_eq!(diagnostics.rejected, 0);
-        assert_eq!(diagnostics.records, 0);
+        let mut data = R2oQuicHttp3Result {
+            handshake_confirmed: true,
+            status: 200,
+            current_app_bytes: 32_768,
+            ..Default::default()
+        };
+        let partial = R2oQuicConfirmProof::confirmed_http3(&data).evidence;
+        assert_eq!(
+            partial,
+            Evidence::new(ResultKind::ProtocolResponse, true, true)
+        );
+        record(PlanFamily::Quic, partial, 0);
+        data.complete = true;
+        let full = R2oQuicConfirmProof::confirmed_http3(&data).evidence;
+        assert_eq!(full, Evidence::new(ResultKind::Application, true, true));
+        record(PlanFamily::Quic, full, 0);
+        let dns = PlainDnsVerdict::MissingExecution.evidence(17);
+        assert_eq!(
+            dns,
+            Evidence::new(ResultKind::ProtocolResponse, false, false)
+        );
+        record(PlanFamily::Dns, dns, 0);
+        assert_eq!(
+            PlainDnsVerdict::RouteTimeout.evidence(6),
+            Evidence::new(ResultKind::Unknown, true, true)
+        );
+        let outcomes = outcomes.into_inner().unwrap();
+        let d = outcomes.diagnostics();
+        assert_eq!(d.application, 1);
+        assert_eq!(d.handshake, 0);
+        assert_eq!(d.applied, 3);
+        assert_eq!(d.transport_established, 3);
+        assert_eq!(d.charged_probes, 1);
+        assert_eq!(d.records, 0);
+        assert_eq!(d.last_found_family, None);
+        assert!(!outcomes.has_recipes());
+        let families = serde_json::to_value(d.families).unwrap();
+        assert_eq!(families["raw"]["protocol_response"], 0);
+        assert_eq!(families["quic"]["protocol_response"], 1);
+        assert_eq!(families["quic"]["application"], 1);
+        assert_eq!(families["dns"]["protocol_response"], 1);
+        assert_eq!(families["dns"]["applied"], 0);
     }
 
     #[cfg(unix)]
@@ -59724,7 +59808,7 @@ group_block_proven: false,
                 "обычный план",
                 R2oQuicConfirmProof {
                     replay_proof: false,
-                    handshake_level: true,
+                    evidence: super::Evidence::new(super::ResultKind::Application, true, true),
                 },
                 &mut catalog,
                 &path,
@@ -59744,7 +59828,7 @@ group_block_proven: false,
                 "разрез CRYPTO",
                 R2oQuicConfirmProof {
                     replay_proof: true,
-                    handshake_level: true,
+                    evidence: super::Evidence::new(super::ResultKind::Application, true, true),
                 },
                 &mut catalog,
                 &path,
@@ -60537,7 +60621,10 @@ group_block_proven: false,
             super::r2o_quic_discovery_cooldown(&Ok(Some((
                 "план".to_owned(),
                 "кандидат".to_owned(),
-                super::R2oQuicConfirmProof::default(),
+                super::R2oQuicConfirmProof {
+                    replay_proof: false,
+                    evidence: super::Evidence::new(super::ResultKind::Unknown, false, false),
+                },
             )))),
             std::time::Duration::from_secs(60 * 60)
         );
@@ -61776,7 +61863,7 @@ group_block_proven: false,
                     name.to_owned(),
                     super::R2oQuicConfirmProof {
                         replay_proof: true,
-                        handshake_level: true,
+                        evidence: super::Evidence::new(super::ResultKind::Application, true, true),
                     },
                 )))
             }));
@@ -61883,7 +61970,7 @@ group_block_proven: false,
                 "свежий".into(),
                 super::R2oQuicConfirmProof {
                     replay_proof: true,
-                    handshake_level: true,
+                    evidence: super::Evidence::new(super::ResultKind::Application, true, true),
                 }
             ))
         );
@@ -62596,7 +62683,7 @@ group_block_proven: false,
                 "разрез ClientHello по CRYPTO",
                 super::R2oQuicConfirmProof {
                     replay_proof: true,
-                    handshake_level: true,
+                    evidence: super::Evidence::new(super::ResultKind::Application, true, true),
                 },
                 &mut catalog,
                 &path,
@@ -69042,9 +69129,7 @@ group_block_proven: false,
             plan: plan_key(plan_id),
             program: program_key(program),
             target: target_key(&targets[0]),
-            result: ResultKind::Application,
-            applied: true,
-            transport_established: true,
+            evidence: super::Evidence::new(ResultKind::Application, true, true),
             probes: 1,
             elapsed: Duration::from_millis(200),
         })

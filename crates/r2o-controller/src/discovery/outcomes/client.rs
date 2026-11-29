@@ -438,9 +438,7 @@ mod tests {
             plan: plan_key(&id),
             program: super::super::program_key(TEXT),
             target: super::super::target_key(&target),
-            result: ResultKind::Application,
-            applied: true,
-            transport_established: true,
+            evidence: super::super::Evidence::new(ResultKind::Application, true, true),
             probes: 2,
             elapsed: Duration::from_millis(80),
         })

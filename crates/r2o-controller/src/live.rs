@@ -1643,7 +1643,9 @@ mod tests {
 
     #[test]
     fn recipe_summary_reads_the_existing_bounded_index_without_a_second_history() {
-        use crate::discovery::outcomes::{Completion, Observation, ProbeScope, ResultKind};
+        use crate::discovery::outcomes::{
+            Completion, Evidence, Observation, ProbeScope, ResultKind,
+        };
         use std::time::Duration;
 
         let plan_text = "r2o-plan 1 5\nid plan-1\nproto tcp tls\nsplit sni_middle +0\n";
@@ -1703,9 +1705,7 @@ mod tests {
             plan: plan_key("plan-1"),
             program: plan_key(plan_text),
             target: 1,
-            result: ResultKind::Application,
-            applied: true,
-            transport_established: true,
+            evidence: Evidence::new(ResultKind::Application, true, true),
             probes: 2,
             elapsed: Duration::from_millis(70),
         })
@@ -1795,7 +1795,9 @@ mod tests {
 
     #[test]
     fn saved_plans_and_orphan_history_are_visible_without_a_recipe() {
-        use crate::discovery::outcomes::{Completion, Observation, ProbeScope, ResultKind};
+        use crate::discovery::outcomes::{
+            Completion, Evidence, Observation, ProbeScope, ResultKind,
+        };
         use std::time::Duration;
 
         let plan_text =
@@ -1840,9 +1842,7 @@ mod tests {
             plan: plan_key("plan-removed"),
             program: plan_key(quic),
             target: 2,
-            result: ResultKind::Application,
-            applied: true,
-            transport_established: true,
+            evidence: Evidence::new(ResultKind::Application, true, true),
             probes: 3,
             elapsed: Duration::from_millis(90),
         })

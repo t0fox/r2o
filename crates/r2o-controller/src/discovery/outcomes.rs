@@ -35,6 +35,8 @@ pub struct ProbeScope {
 pub enum ResultKind {
     Application,
     Handshake,
+    TransportAck,
+    ProtocolResponse,
     /// Транспортный уровень явно отверг продолжение, но прикладной
     /// подтверждённый отказ не получен. Не участвует в ранжировании.
     TransportRejected,
@@ -225,23 +227,20 @@ impl PlanFamilyCounts {
         &self.0[family as usize - 1]
     }
 
-    fn record(&mut self, family: PlanFamily, observation: &Observation) {
+    fn record(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
         let counts = &mut self.0[family as usize - 1];
         counts.events = counts.events.saturating_add(1);
-        counts.applied = counts
-            .applied
-            .saturating_add(u32::from(observation.applied));
+        counts.applied = counts.applied.saturating_add(u32::from(evidence.applied));
         counts.transport_established = counts
             .transport_established
-            .saturating_add(u32::from(observation.transport_established));
+            .saturating_add(u32::from(evidence.transport_established));
         counts.probes = counts
             .probes
-            .saturating_add(observation.probes.min(u32::MAX as usize) as u32);
-        let counter = match observation.result {
+            .saturating_add(probes.min(u32::MAX as usize) as u32);
+        let counter = match evidence.result {
             ResultKind::Application => &mut counts.application,
-            // RAW reports a TCP ACK through the common transport flag.
-            ResultKind::Handshake if family == PlanFamily::Raw => return,
-            ResultKind::Handshake => &mut counts.protocol_response,
+            ResultKind::TransportAck => return,
+            ResultKind::Handshake | ResultKind::ProtocolResponse => &mut counts.protocol_response,
             ResultKind::TransportRejected => &mut counts.transport_rejected,
             ResultKind::Rejected => &mut counts.rejected,
             ResultKind::Unknown => &mut counts.unknown,
@@ -397,15 +396,31 @@ pub struct Outcomes {
     dirty: bool,
 }
 
+/// Correlated verifier result and independently observed execution and transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub result: ResultKind,
+    pub applied: bool,
+    pub transport_established: bool,
+}
+
+impl Evidence {
+    pub const fn new(result: ResultKind, applied: bool, transport_established: bool) -> Self {
+        Self {
+            result,
+            applied,
+            transport_established,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Observation {
     pub scope: Option<ProbeScope>,
     pub plan: u64,
     pub program: u64,
     pub target: u64,
-    pub result: ResultKind,
-    pub applied: bool,
-    pub transport_established: bool,
+    pub evidence: Evidence,
     pub probes: usize,
     pub elapsed: Duration,
 }
@@ -413,9 +428,12 @@ pub struct Observation {
 impl Observation {
     fn history_scope(&self) -> Option<ProbeScope> {
         self.scope.filter(|_| {
-            self.applied
+            self.evidence.applied
                 && self.probes != 0
-                && matches!(self.result, ResultKind::Application | ResultKind::Rejected)
+                && matches!(
+                    self.evidence.result,
+                    ResultKind::Application | ResultKind::Rejected
+                )
         })
     }
 }
@@ -570,6 +588,38 @@ fn fresh(at: u64, now: u64) -> bool {
 }
 
 impl Outcomes {
+    /// Terminal protocol results without a TCP ranking key. Supply a probe
+    /// count only when the verifier reports it.
+    pub fn record_session(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
+        self.record_diagnostics(family, evidence, probes);
+    }
+
+    fn record_diagnostics(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
+        use ResultKind::*;
+        let d = &mut self.diagnostics;
+        let counter = match evidence.result {
+            Application => Some(&mut d.application),
+            Handshake => Some(&mut d.handshake),
+            TransportAck | ProtocolResponse => None,
+            TransportRejected => Some(&mut d.transport_rejected),
+            Rejected => Some(&mut d.rejected),
+            Unknown => Some(&mut d.unknown),
+            LocalError => Some(&mut d.local_error),
+            Cancelled => Some(&mut d.cancelled),
+        };
+        if let Some(counter) = counter {
+            *counter = counter.saturating_add(1);
+        }
+        d.applied = d.applied.saturating_add(u64::from(evidence.applied));
+        d.transport_established = d
+            .transport_established
+            .saturating_add(u64::from(evidence.transport_established));
+        d.charged_probes = d.charged_probes.saturating_add(probes as u64);
+        d.families.record(family, evidence, probes);
+        d.last_family = family;
+        d.last_result = Some(evidence.result);
+    }
+
     fn record(
         &mut self,
         observation: Observation,
@@ -580,31 +630,15 @@ impl Outcomes {
         plan_model: u16,
         now: u64,
     ) {
-        use ResultKind::*;
+        use ResultKind::{Application, Rejected};
+        self.record_diagnostics(family, observation.evidence, observation.probes);
+        let result = observation.evidence.result;
         let d = &mut self.diagnostics;
-        let counter = match observation.result {
-            Application => &mut d.application,
-            Handshake => &mut d.handshake,
-            TransportRejected => &mut d.transport_rejected,
-            Rejected => &mut d.rejected,
-            Unknown => &mut d.unknown,
-            LocalError => &mut d.local_error,
-            Cancelled => &mut d.cancelled,
-        };
-        *counter = counter.saturating_add(1);
-        d.applied = d.applied.saturating_add(u64::from(observation.applied));
-        d.transport_established = d
-            .transport_established
-            .saturating_add(u64::from(observation.transport_established));
-        d.charged_probes = d.charged_probes.saturating_add(observation.probes as u64);
         d.unknown_path = d
             .unknown_path
             .saturating_add(u64::from(observation.scope.is_none()));
-        d.families.record(family, &observation);
-        d.last_family = family;
-        d.last_result = Some(observation.result);
         let recipe_skip = recipe_skip.or_else(|| {
-            if observation.result != Application {
+            if result != Application {
                 return None;
             }
             if recipe.is_some() {
@@ -621,7 +655,7 @@ impl Outcomes {
             d.recipe_skipped.add(reason);
         }
         d.last_recipe_skip = recipe_skip;
-        if observation.result == Application {
+        if result == Application {
             d.last_found_family = Some(family);
             d.last_found_recipe_skip = recipe_skip;
         }
@@ -667,9 +701,9 @@ impl Outcomes {
         if plan_model != 0 {
             entry.plan_model = plan_model;
         }
-        let recipe =
-            recipe.filter(|_| observation.transport_established && recipes::compatible(scope));
-        if observation.result == Application {
+        let recipe = recipe
+            .filter(|_| observation.evidence.transport_established && recipes::compatible(scope));
+        if result == Application {
             // Новый успех без ClientHello/дескриптора не отменяет уже
             // подтверждённый рецепт того же плана и области. Иначе поздняя
             // проверка без метаданных стирала бы накопленный опыт.
@@ -682,7 +716,7 @@ impl Outcomes {
             // This rejection must never borrow a prior unlabeled success.
             entry.recipe = Slot::Veto(r);
         }
-        match observation.result {
+        match result {
             Application => {
                 let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
                 let probes = observation.probes.min(u8::MAX.into()) as u8;
@@ -1071,9 +1105,7 @@ mod tests {
             plan: plan_key("ready"),
             program: plan_key("ready program"),
             target: 1,
-            result,
-            applied: true,
-            transport_established: true,
+            evidence: Evidence::new(result, true, true),
             probes: 2,
             elapsed: Duration::from_millis(70),
         }
@@ -1144,14 +1176,21 @@ mod tests {
         assert_eq!(d.families.get(PlanFamily::MeasuredSplit).application, 1);
         assert_eq!(d.last_recipe_skip, Some(RecipeSkip::InvalidDescriptor));
 
-        for family in [PlanFamily::Raw, PlanFamily::Quic] {
-            Completion::new(Observation {
-                applied: false,
-                ..observation(ResultKind::Handshake)
-            })
-            .with_family(family)
-            .commit(&mut outcomes, 52);
-        }
+        outcomes.record_session(
+            PlanFamily::Raw,
+            Evidence::new(ResultKind::TransportAck, true, true),
+            1,
+        );
+        assert_eq!(
+            outcomes.diagnostics().last_result,
+            Some(ResultKind::TransportAck)
+        );
+        assert_eq!(outcomes.diagnostics().handshake, 0);
+        outcomes.record_session(
+            PlanFamily::Quic,
+            Evidence::new(ResultKind::ProtocolResponse, true, true),
+            0,
+        );
         let d = serde_json::to_value(outcomes.diagnostics()).unwrap();
         assert_eq!(d["families"]["raw"]["transport_established"], 1);
         assert_eq!(d["families"]["raw"]["protocol_response"], 0);
@@ -1343,6 +1382,8 @@ mod tests {
             ResultKind::LocalError,
             ResultKind::Unknown,
             ResultKind::Handshake,
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
             ResultKind::TransportRejected,
         ] {
             Completion::new(observation(result)).commit(&mut outcomes, 50);
@@ -1354,7 +1395,10 @@ mod tests {
         })
         .commit(&mut outcomes, 50);
         Completion::new(Observation {
-            applied: false,
+            evidence: Evidence {
+                applied: false,
+                ..good.evidence
+            },
             ..good
         })
         .commit(&mut outcomes, 50);
@@ -1411,7 +1455,10 @@ mod tests {
 
         Completion::new(app_a).commit(&mut outcomes, 50);
         Completion::new(Observation {
-            result: ResultKind::Rejected,
+            evidence: Evidence {
+                result: ResultKind::Rejected,
+                ..app_b.evidence
+            },
             ..app_b
         })
         .commit(&mut outcomes, 51);
