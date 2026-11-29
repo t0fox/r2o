@@ -66,15 +66,10 @@
         </a>
       </div>
       <div class="index-group">
-        <span class="index-label">Обходы</span>
-        <a href="#families" data-nav="families" title="Семейства">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-families"></use></svg>
-          <span class="nav-label"><span class="nav-full">Семейства</span><span class="nav-short">Семьи</span></span>
-          <b id="nav-families"></b>
-        </a>
-        <a href="#boxes" data-nav="boxes" title="Коробки">
+        <span class="index-label">Каталог</span>
+        <a href="#boxes" data-nav="boxes" title="Обходы: семейства и коробки">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"></use></svg>
-          <span class="nav-label"><span class="nav-full">Коробки</span><span class="nav-short">Коробки</span></span>
+          <span class="nav-label"><span class="nav-full">Обходы</span><span class="nav-short">Обходы</span></span>
           <b id="nav-boxes"></b>
         </a>
       </div>
@@ -252,47 +247,54 @@
         </div>
       </section>
 
-      <section class="sheet" id="families" data-screen="families" data-title="Семейства" data-kicker="Обходы" aria-labelledby="families-title">
-        <header class="screen-head">
-          <div class="screen-head-copy">
-            <span class="kicker">Обходы</span>
-            <h2 id="families-title">Семейства</h2>
-            <p>Обход, подтверждённый на нескольких доменах одного суффикса, применяется ко всему семейству. Исключения остаются отдельными.</p>
-          </div>
-          <div class="screen-head-meta" id="families-meta"></div>
-        </header>
-        <div id="families-body" class="family-list"></div>
-      </section>
-
-      <section class="sheet" id="boxes" data-screen="boxes" data-title="Коробки" data-kicker="Обходы" aria-labelledby="boxes-title">
+      <section class="sheet" id="boxes" data-screen="boxes" data-title="Обходы" data-kicker="Каталог" aria-labelledby="boxes-title">
         <header class="screen-head">
           <div class="screen-head-copy">
             <span class="kicker">Каталог</span>
-            <h2 id="boxes-title">Коробки</h2>
-            <p>Коробка — измеренное поведение блокировки. Для совместимой коробки сначала проверяется уже найденный план.</p>
+            <h2 id="boxes-title">Обходы</h2>
+            <p>Подтверждённые суффиксы и коробки измеренного поведения. Для совместимой коробки сначала проверяется уже найденный план, а привязки остаются точными.</p>
           </div>
           <div class="screen-head-meta" id="boxes-meta"></div>
         </header>
         <details class="recipe-panel" id="discovery-recipes">
           <summary class="recipe-summary">
-            <span class="recipe-glyph" aria-hidden="true">R</span>
+            <span class="recipe-glyph" aria-hidden="true">E</span>
             <span class="recipe-main">
               <span class="eyebrow">Discovery</span>
-              <span class="recipe-title">Рецепты Discovery</span>
+              <span class="recipe-title">Опыт Discovery</span>
               <span class="recipe-summary-text" id="recipes-summary">Проверяем сохранённые планы и историю…</span>
             </span>
-            <span class="recipe-counts" id="recipes-counts"></span>
             <svg class="recipe-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
           </summary>
           <div class="recipe-body">
             <div class="recipe-body-inner">
-              <p class="recipe-note">Блок различает сохранённые планы, представленные семейства, историю результатов и точные привязки. Семейство только группирует планы для чтения и не даёт применимости другим целям. Рецепт переносит структуру измеренного разреза, но не подтверждает работу сам по себе; его отсутствие не скрывает сохранённую конфигурацию. Новый поток получает собственную проверку, а сохранённая запись остаётся историческим наблюдением.</p>
+              <p class="recipe-note">Сохранённые планы, история, переносимые рецепты и точные привязки показаны раздельно. Описание состава плана не является рецептом: рецепт — отдельная запись, которую новый поток проверяет заново. Тип плана только группирует записи для чтения и не расширяет применимость.</p>
               <div id="recipes-list"></div>
               <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
             </div>
           </div>
         </details>
-        <div id="boxes-body" class="box-list"></div>
+        <section class="catalog-section" aria-labelledby="families-title">
+          <header class="catalog-section-head">
+            <div class="catalog-section-copy">
+              <span class="eyebrow">Семейства доменов</span>
+              <h3 id="families-title">Подтверждённые суффиксы</h3>
+              <p>Один суффикс может иметь несколько вариантов: форму TLS, путь, ECH-происхождение и свой план. Варианты показаны раздельно и не смешивают привязки. TCP-метки — служебные метки времени TCP; от них зависит совместимость с коробкой.</p>
+            </div>
+            <div class="screen-head-meta" id="families-meta"></div>
+          </header>
+          <div id="families-body" class="family-list"></div>
+        </section>
+        <section class="catalog-section" aria-labelledby="boxes-list-title">
+          <header class="catalog-section-head">
+            <div class="catalog-section-copy">
+              <span class="eyebrow">Коробки</span>
+              <h3 id="boxes-list-title">Измеренное поведение</h3>
+              <p>Коробка хранит приметы блокировки, сохранённые планы и точные привязки к целям.</p>
+            </div>
+          </header>
+          <div id="boxes-body" class="box-list"></div>
+        </section>
       </section>
 
       <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-kicker="Сервисы" aria-labelledby="telegram-title">

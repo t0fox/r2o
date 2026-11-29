@@ -1315,7 +1315,35 @@ main { min-width: 0; }
 
 /* ─── Семейства ─── */
 
+.catalog-section { margin-top: 18px; }
+.catalog-section-head {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
+  margin-bottom: 9px;
+}
+.catalog-section-copy { min-width: 0; }
+.catalog-section-copy h3 {
+  margin: 2px 0 0;
+  color: var(--ink); font-family: var(--display); font-size: 1rem; font-weight: 650;
+  letter-spacing: -.03em;
+}
+.catalog-section-copy p {
+  max-width: 72ch; margin: 4px 0 0;
+  color: var(--ink-3); font-size: .71rem; line-height: 1.5;
+}
 .family-list { display: flex; flex-direction: column; gap: 7px; }
+.family-variants-note {
+  margin: 0; padding: 12px 16px 0;
+  color: var(--ink-3); font-size: .68rem; line-height: 1.5;
+}
+.family-variant { padding: 12px 16px; border-top: 1px solid var(--line-soft); }
+.family-variant:first-of-type { border-top: 0; }
+.family-variant-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.family-variant-title { color: var(--ink-2); font-size: .68rem; font-weight: 650; }
+.family-variant-head .tag { max-width: 100%; font-size: .56rem; white-space: normal; overflow-wrap: anywhere; }
+.family-ctx .tag, .experience-families .tag { white-space: normal; overflow-wrap: anywhere; }
+.family-variant-state { margin-left: auto; color: var(--ink-4); font-family: var(--mono); font-size: .57rem; }
+.family-variant .family-grid { padding: 8px 0 0; gap: 18px; }
+.family-single .family-grid { padding: 16px; }
 .family-card {
   border: 1px solid var(--line-soft); border-radius: 12px;
   background: var(--surface);
@@ -1436,7 +1464,7 @@ main { min-width: 0; }
 .recipe-panel[open] { border-color: var(--bronze-line); background: var(--surface-2); }
 .recipe-summary {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   padding: 12px 15px;
@@ -1518,7 +1546,7 @@ main { min-width: 0; }
   font-family: var(--mono); font-size: .6rem; font-weight: 600;
   letter-spacing: .09em; text-transform: uppercase;
 }
-.recipe-levels { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-bottom: 10px; }
+.recipe-levels { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 10px; }
 .recipe-level { padding: 8px 9px; border: 1px solid var(--line-soft); border-radius: 7px; background: rgba(255,255,255,.018); }
 .recipe-level b { display: block; color: var(--ink); font-family: var(--display); font-size: .92rem; font-weight: 600; line-height: 1.1; }
 .recipe-level span { display: block; margin-top: 3px; color: var(--ink-3); font-size: .6rem; line-height: 1.3; }
@@ -1534,6 +1562,80 @@ main { min-width: 0; }
 .recipe-events li:first-child { border-top: 0; }
 .recipe-events .r-target { margin-right: auto; font-weight: 650; overflow-wrap: anywhere; }
 .recipe-events .r-time { color: var(--ink-4); font-family: var(--mono); font-size: .58rem; white-space: nowrap; }
+
+/* ─── Опыт Discovery ─── */
+
+.experience-usage { margin: 8px 0 0; color: var(--ink-3); font-size: .68rem; line-height: 1.5; }
+.experience-families { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 8px 0 2px; }
+.experience-label { margin-right: 2px; color: var(--ink-4); font-family: var(--mono); font-size: .57rem; letter-spacing: .06em; text-transform: uppercase; }
+.experience-families .tag { font-size: .58rem; }
+.experience-section { border-top: 1px solid var(--line-soft); margin-top: 8px; }
+.experience-section:first-of-type { margin-top: 2px; }
+.experience-section > summary {
+  display: flex; align-items: baseline; gap: 10px;
+  padding: 8px 0; cursor: pointer; list-style: none;
+  color: var(--ink-2); font-size: .72rem; font-weight: 600;
+}
+.experience-section > summary::-webkit-details-marker { display: none; }
+.experience-section > summary::after { content: "+"; margin-left: 2px; color: var(--ink-4); font-family: var(--mono); font-size: .7rem; }
+.experience-section[open] > summary::after { content: "−"; color: var(--bronze); }
+.experience-section-title { overflow-wrap: anywhere; }
+.experience-section-count { margin-left: auto; color: var(--ink-4); font-family: var(--mono); font-size: .6rem; font-weight: 400; }
+.experience-section-body { padding: 0 0 8px; }
+.experience-reason { margin: 4px 0 7px; color: var(--ink-3); font-size: .68rem; line-height: 1.5; }
+.experience-reason b { color: var(--ink-2); font-weight: 600; }
+.experience-id {
+  display: block; margin-top: 2px; color: var(--ink-4) !important;
+  font-family: var(--mono); font-size: .56rem !important; font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.experience-plan-link {
+  font-family: var(--sans); font-size: .7rem; font-weight: 650;
+  color: var(--ink-2); text-decoration: none;
+}
+.experience-plan-link:hover { color: var(--amber); text-decoration: underline; }
+.experience-model-tags { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
+.experience-model-tags .tag { font-size: .54rem; }
+.experience-table { table-layout: fixed; font-size: .66rem; }
+.experience-table th { padding: 0 6px 6px; font-size: .54rem; }
+.experience-table td { padding: 6px; }
+.experience-table td > small { display: block; margin-top: 2px; color: var(--ink-4); font-size: .57rem; line-height: 1.35; }
+.experience-table .tag {
+  max-width: 100%; min-height: 20px; padding: 0 6px;
+  font-size: .57rem; line-height: 1.25; white-space: normal;
+  overflow-wrap: anywhere;
+}
+.experience-table .tag + .tag { margin-top: 2px; }
+.experience-table td > .tag { margin-bottom: 2px; }
+.experience-table .c-state .tag, .experience-table .c-history .tag {
+  display: flex; width: max-content; max-width: 100%;
+}
+.experience-plans .c-plan { width: 31%; }
+.experience-plans .c-model { width: 27%; }
+.experience-plans .c-bindings { width: 12%; }
+.experience-plans .c-history { width: 16%; }
+.experience-plans .c-state { width: 14%; }
+.experience-history .c-plan { width: 28%; }
+.experience-history .c-result { width: 22%; }
+.experience-history .c-scope { width: 28%; }
+.experience-history .c-when { width: 12%; }
+.experience-history .c-state { width: 10%; }
+.experience-recipes .c-recipe { width: 25%; }
+.experience-recipes .c-scope { width: 25%; }
+.experience-recipes .c-plan { width: 24%; }
+.experience-recipes .c-when { width: 14%; }
+.experience-recipes .c-state { width: 12%; }
+.experience-bindings .c-plan { width: 42%; }
+.experience-bindings .c-bindings { width: 16%; }
+.experience-bindings .c-ech { width: 12%; }
+.experience-bindings .c-confirmed { width: 30%; }
+.experience-history .c-result, .experience-history .c-plan,
+.experience-history .c-scope, .experience-recipes .c-plan,
+.experience-bindings .c-plan { display: table-cell; }
+.experience-history .c-scope, .experience-recipes .c-scope { vertical-align: top; }
+.experience-history .c-result small, .experience-history .c-scope small { color: var(--ink-4); font-family: var(--mono); font-size: .56rem; }
+.experience-diagnostics { margin-top: 15px; }
+.recipe-diagnostics .experience-section { border-top: 0; }
 
 /* ─── Коробки ─── */
 
@@ -2746,6 +2848,11 @@ main { min-width: 0; }
       radial-gradient(circle at 50% 3px, var(--amber) 1px, transparent 1.6px),
       linear-gradient(135deg, var(--bronze-wash), var(--surface-2) 56%, var(--acc-wash));
   }
+  .catalog-section-head { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .catalog-section-copy p { font-size: .69rem; }
+  .family-variant { padding: 10px 12px; }
+  .family-variants-note { padding: 10px 12px 0; }
+  .family-variant-state { margin-left: 0; }
 }
 details[data-open-motion] > .family-body,
 details[data-open-motion] > .box-body {

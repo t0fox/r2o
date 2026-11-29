@@ -87,7 +87,7 @@ impl PlanFamily {
                 fake = true;
             } else if line.starts_with("seqovl ") {
                 seqovl = true;
-            } else if line.starts_with("split payload_start ") {
+            } else if line.starts_with("split ") {
                 split = true;
             } else if line.starts_with("quicsplit ") {
                 quicsplit = true;
@@ -973,6 +973,12 @@ mod tests {
         );
         assert_eq!(
             PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\nsplit sni_middle +0\norder forward\n"
+            ),
+            PlanFamily::MeasuredSplit
+        );
+        assert_eq!(
+            PlanFamily::classify(
                 "r2o-plan 1 5\nproto tcp tls\nscope 198.51.100.1:443 example.com\nsplit payload_start +10\norder 1,3,2\n"
             ),
             PlanFamily::TcpOrder
@@ -1094,6 +1100,25 @@ mod tests {
         let new = serde_json::to_string(&Snapshot::new(&outcomes.entries)).unwrap();
         assert!(new.contains(&format!("\"pm\":\"{MODELS_PREFIX}")), "{new}");
         assert_eq!(decode_snapshot(new.as_bytes()).unwrap()[0].plan_model, tag);
+
+        // Старый читатель не знает поле pm и должен по-прежнему разобрать
+        // строку, просто без компактного тега.
+        let rows: serde_json::Value = serde_json::from_str(&new).unwrap();
+        let old_reader: Entry = serde_json::from_value(rows[0].clone()).unwrap();
+        assert_eq!(old_reader.plan_model, 0);
+    }
+
+    #[test]
+    fn malformed_or_unknown_model_sidecar_is_ignored() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let mut entries = outcomes.entries.clone();
+        apply_models(&mut entries, "2:AAAA");
+        assert_eq!(entries[0].plan_model, 0);
+        apply_models(&mut entries, "1:not-base64");
+        assert_eq!(entries[0].plan_model, 0);
+        apply_models(&mut entries, "1:AAAA");
+        assert_eq!(entries[0].plan_model, 0);
     }
 
     #[test]

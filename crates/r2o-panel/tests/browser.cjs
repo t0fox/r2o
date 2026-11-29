@@ -896,7 +896,7 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#now').hidden"), "возврат к обзору");
   assert.equal(await evaluate("document.title.includes('R2O')"), true, "заголовок страницы панели");
   assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "в панели нет отдельного раздела настроек, которого нет в d2o");
-  assert.equal(await evaluate("document.querySelectorAll('#app > section').length"), 6, "карточки DNS остаются внутри обзора");
+  assert.equal(await evaluate("document.querySelectorAll('#app > section').length"), 5, "карточки DNS остаются внутри обзора");
   assert.equal(await evaluate("[...document.querySelectorAll('#app > section')].filter((section) => !section.hidden).length"), 1, "одновременно открыт ровно один экран");
   assert.equal(await evaluate("document.querySelector('#now').hidden === false"), true, "панель открывается на обзоре");
   assert.equal(await evaluate("!!document.querySelector('#overview-metrics .metric-card')"), true, "обзор содержит быстрые переходы к разделам");
@@ -1491,7 +1491,7 @@ esac
   await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   await waitFor(() => evaluate("document.querySelector('#supporter-gallery')?.open"), "открытие страницы с логотипа");
   assert.equal(await evaluate("document.activeElement.id"), "supporter-title");
-  assert.equal(await evaluate("document.querySelectorAll('.index a').length"), 6);
+  assert.equal(await evaluate("document.querySelectorAll('.index a').length"), 5);
   const notes = await evaluate("[...document.querySelectorAll('.supporter-note')].map(node => node.textContent.trim())");
   assert.equal(notes.every(Boolean) && new Set(notes).size === notes.length, true, "у каждого участника свой текст");
   const canvases = "Array.from(document.querySelectorAll('.supporter-exhibit canvas'))";

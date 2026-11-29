@@ -935,6 +935,16 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
 
     let saved_plans = families.values().map(|stats| stats.plans).sum::<usize>();
     let represented_families = families.keys().filter(|name| **name != "unknown").count();
+    let supported_plans = ["measured_split", "tcp_order"]
+        .iter()
+        .filter_map(|name| families.get(name))
+        .map(|stats| stats.plans)
+        .sum::<usize>();
+    let supported_history = ["measured_split", "tcp_order"]
+        .iter()
+        .filter_map(|name| families.get(name))
+        .map(|stats| stats.history)
+        .sum::<usize>();
     let family_rows = families
         .iter()
         .map(|(name, stats)| {
@@ -952,6 +962,23 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         })
         .collect::<Vec<_>>();
     let diagnostics = outcomes.diagnostics();
+    let recipe_state = if !rows.is_empty() {
+        "available"
+    } else if supported_plans == 0 {
+        "no_supported_plans"
+    } else if supported_history == 0 {
+        "no_supported_history"
+    } else if diagnostics.recipe_skipped.missing_client_hello != 0 {
+        "missing_client_hello"
+    } else if diagnostics.recipe_skipped.invalid_descriptor != 0 {
+        "invalid_descriptor"
+    } else if diagnostics.recipe_skipped.inapplicable_scope != 0 {
+        "inapplicable_scope"
+    } else if diagnostics.recipe.last_rejection.is_some() {
+        "selection_rejected"
+    } else {
+        "waiting_for_success"
+    };
     let state = if history.is_empty() && rows.is_empty() && plans.is_empty() {
         "empty"
     } else {
@@ -969,6 +996,9 @@ pub fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Val
         "active_bindings": active_bindings,
         "ech_bindings": ech_bindings,
         "represented_families": represented_families,
+        "supported_plans": supported_plans,
+        "supported_history": supported_history,
+        "recipe_state": recipe_state,
         "recipe_rows": rows.len(),
         "unique_recipes": unique.len(),
         "fresh_recipes": fresh.len(),
@@ -1011,6 +1041,9 @@ fn recipes_without_rows(state: &str) -> Value {
         "active_bindings": 0,
         "ech_bindings": 0,
         "represented_families": 0,
+        "supported_plans": 0,
+        "supported_history": 0,
+        "recipe_state": "empty",
         "recipe_rows": 0,
         "unique_recipes": 0,
         "fresh_recipes": 0,
@@ -1053,9 +1086,16 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
         "applied": d.applied,
         "transport_established": d.transport_established,
         "probes": d.charged_probes,
+        "ranked_searches": d.ranked_searches,
+        "changed_first": d.changed_first,
         "last_result": d.last_result,
         "last_family": d.last_family,
+        "last_found_family": d.last_found_family,
+        "recipe_lookups": d.recipe.lookups,
         "recipe_selected": d.recipe.selected,
+        "recipe_last_rows": d.recipe.last_rows,
+        "recipe_last_candidates": d.recipe.last_candidates,
+        "recipe_last_applicable": d.recipe.last_applicable,
         "recipe_last_rejection": d.recipe.last_rejection,
         "recipe_rejections": {
             "empty": d.recipe.rejections.empty,
@@ -1668,6 +1708,9 @@ mod tests {
         assert_eq!(live["active_bindings"], 2);
         assert_eq!(live["ech_bindings"], 1);
         assert_eq!(live["represented_families"], 1);
+        assert_eq!(live["supported_plans"], 1);
+        assert_eq!(live["supported_history"], 1);
+        assert_eq!(live["recipe_state"], "available");
         assert_eq!(live["unique_recipes"], 1);
         assert_eq!(live["fresh_recipes"], 1);
         assert_eq!(live["families"][0]["family"], "measured_split");
@@ -1701,6 +1744,11 @@ mod tests {
         assert_eq!(changed["rows"][0]["state"], "plan_changed");
         assert_eq!(changed["history"][0]["state"], "plan_changed");
         assert_eq!(changed["fresh_recipes"], 0);
+
+        let no_history = super::recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
+        assert_eq!(no_history["supported_plans"], 1);
+        assert_eq!(no_history["supported_history"], 0);
+        assert_eq!(no_history["recipe_state"], "no_supported_history");
     }
 
     #[test]
@@ -1762,6 +1810,9 @@ mod tests {
         let live = super::recipes_snapshot(&catalog, &outcomes, now + 1);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["saved_plans"], 1);
+        assert_eq!(live["supported_plans"], 0);
+        assert_eq!(live["supported_history"], 0);
+        assert_eq!(live["recipe_state"], "no_supported_plans");
         assert_eq!(live["orphan_records"], 1);
         assert_eq!(live["modeled_records"], 1);
         assert_eq!(live["history"][0]["plan_state"], "missing");

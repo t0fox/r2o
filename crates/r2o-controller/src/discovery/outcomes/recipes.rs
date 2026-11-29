@@ -155,13 +155,15 @@ impl Outcomes {
     }
 
     /// Inspect each indexed row once. A later veto also blocks an earlier candidate.
+    /// This diagnostic form does not increment the counter of recipes actually
+    /// selected for a probe; use `preferred_recipe_with` for that.
     pub fn preferred_recipe(
         &mut self,
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
     ) -> Result<Recipe, RecipeRejection> {
-        self.preferred_recipe_with(scope, target, now, Some)
+        self.preferred_recipe_inner(scope, target, now, Some, false)
             .map(|(recipe, _)| recipe)
     }
 
@@ -173,7 +175,18 @@ impl Outcomes {
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
+        apply: impl FnMut(Recipe) -> Option<T>,
+    ) -> Result<(Recipe, T), RecipeRejection> {
+        self.preferred_recipe_inner(scope, target, now, apply, true)
+    }
+
+    fn preferred_recipe_inner<T>(
+        &mut self,
+        scope: Option<ProbeScope>,
+        target: u64,
+        now: u64,
         mut apply: impl FnMut(Recipe) -> Option<T>,
+        count_selected: bool,
     ) -> Result<(Recipe, T), RecipeRejection> {
         let started = Instant::now();
         let d = &mut self.diagnostics.recipe;
@@ -262,7 +275,9 @@ impl Outcomes {
                 eligible[index] = None;
                 if let Some(value) = apply(recipe) {
                     d.last_applicable = 1;
-                    d.selected = d.selected.saturating_add(1);
+                    if count_selected {
+                        d.selected = d.selected.saturating_add(1);
+                    }
                     return Ok((recipe, value));
                 }
             }

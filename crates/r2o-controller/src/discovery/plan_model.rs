@@ -354,6 +354,11 @@ mod tests {
                 6,
             ),
             (
+                "r2o-plan 1 5\nproto tcp tls\nsplit sni_middle +0\norder forward\n",
+                PlanFamily::MeasuredSplit,
+                6,
+            ),
+            (
                 "r2o-plan 1 5\nproto tcp tls\nscope 198.51.100.1:443 example.com\nsplit payload_start +10\norder 1,3,2\n",
                 PlanFamily::TcpOrder,
                 6,

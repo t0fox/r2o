@@ -1445,6 +1445,10 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     let active_bindings =
         merge_recipe_count(primary_recipes, extra_recipes, "active_bindings", false);
     let ech_bindings = merge_recipe_count(primary_recipes, extra_recipes, "ech_bindings", false);
+    let supported_plans =
+        merge_recipe_count(primary_recipes, extra_recipes, "supported_plans", false);
+    let supported_history =
+        merge_recipe_count(primary_recipes, extra_recipes, "supported_history", true);
     let unique = rows
         .iter()
         .filter_map(|row| row["id"].as_str())
@@ -1470,6 +1474,8 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
     primary_recipes.insert("saved_bindings".into(), Value::from(saved_bindings));
     primary_recipes.insert("active_bindings".into(), Value::from(active_bindings));
     primary_recipes.insert("ech_bindings".into(), Value::from(ech_bindings));
+    primary_recipes.insert("supported_plans".into(), Value::from(supported_plans));
+    primary_recipes.insert("supported_history".into(), Value::from(supported_history));
     primary_recipes.insert("recipe_rows".into(), Value::from(rows.len()));
     primary_recipes.insert("unique_recipes".into(), Value::from(unique));
     primary_recipes.insert("fresh_recipes".into(), Value::from(fresh));
@@ -1622,6 +1628,9 @@ fn merge_live_recipe_diagnostics(
         "applied",
         "transport_established",
         "probes",
+        "ranked_searches",
+        "changed_first",
+        "recipe_lookups",
         "recipe_selected",
     ] {
         let sum = current
@@ -1650,6 +1659,7 @@ fn merge_live_recipe_diagnostics(
     for key in [
         "last_result",
         "last_family",
+        "last_found_family",
         "recipe_last_rejection",
         "last_recipe_skip",
     ] {
@@ -3310,6 +3320,9 @@ mod differential_tests {
                     "applied": 1,
                     "transport_established": 1,
                     "probes": 2,
+                    "ranked_searches": 2,
+                    "changed_first": 1,
+                    "recipe_lookups": 3,
                     "recipe_selected": 0,
                     "recipe_rejections": {"empty": 0},
                     "recipe_skipped": {"unsupported_family": 0}
@@ -3346,6 +3359,9 @@ mod differential_tests {
                     "applied": 2,
                     "transport_established": 2,
                     "probes": 4,
+                    "ranked_searches": 1,
+                    "changed_first": 0,
+                    "recipe_lookups": 2,
                     "recipe_selected": 1,
                     "recipe_rejections": {"empty": 1},
                     "recipe_skipped": {"unsupported_family": 2}
@@ -3364,6 +3380,9 @@ mod differential_tests {
         assert_eq!(recipes["diagnostics"]["events"], 5);
         assert_eq!(recipes["diagnostics"]["application"], 2);
         assert_eq!(recipes["diagnostics"]["recipe_selected"], 1);
+        assert_eq!(recipes["diagnostics"]["ranked_searches"], 3);
+        assert_eq!(recipes["diagnostics"]["changed_first"], 1);
+        assert_eq!(recipes["diagnostics"]["recipe_lookups"], 5);
         assert_eq!(recipes["diagnostics"]["recipe_rejections"]["empty"], 1);
         assert_eq!(
             recipes["diagnostics"]["recipe_skipped"]["unsupported_family"],
@@ -3383,6 +3402,8 @@ mod differential_tests {
                 "active_bindings": 2,
                 "ech_bindings": 0,
                 "represented_families": 1,
+                "supported_plans": 1,
+                "supported_history": 2,
                 "rows": [],
                 "history": [
                     {
@@ -3421,6 +3442,8 @@ mod differential_tests {
                 "active_bindings": 2,
                 "ech_bindings": 1,
                 "represented_families": 1,
+                "supported_plans": 1,
+                "supported_history": 1,
                 "rows": [],
                 "history": [
                     {
@@ -3461,6 +3484,8 @@ mod differential_tests {
         assert_eq!(recipes["saved_plans"], 1);
         assert_eq!(recipes["active_bindings"], 2);
         assert_eq!(recipes["ech_bindings"], 1);
+        assert_eq!(recipes["supported_plans"], 1);
+        assert_eq!(recipes["supported_history"], 3);
         assert_eq!(recipes["represented_families"], 2);
         let mixed = recipes["families"]
             .as_array()

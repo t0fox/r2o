@@ -179,7 +179,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
 }
 
 #[test]
-fn unrelated_successes_and_lower_evidence_cannot_create_or_refresh_a_recipe() {
+fn unrelated_successes_and_lower_evidence_cannot_create_a_recipe() {
     let mut h = Outcomes::default();
     let r = recipe(42);
     for k in [
@@ -226,11 +226,10 @@ fn unrelated_successes_and_lower_evidence_cannot_create_or_refresh_a_recipe() {
         Err(RecipeRejection::NegativeEvidence)
     );
     assert_eq!(h.preferred_recipe(Some(SCOPE), 2, 24), Ok(r));
+    // Полный прикладной успех того же плана и области без ClientHello
+    // сохраняет уже подтверждённый дескриптор, но не создаёт новый.
     record(&mut h, 2, None, ResultKind::Application, 25);
-    assert_eq!(
-        h.preferred_recipe(Some(SCOPE), 2, 25),
-        Err(RecipeRejection::NoFreshSuccess)
-    );
+    assert_eq!(h.preferred_recipe(Some(SCOPE), 2, 25), Ok(r));
 }
 
 #[test]
