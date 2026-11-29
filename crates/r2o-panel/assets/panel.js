@@ -635,8 +635,8 @@
     this.commandDialog = dialog;
     this.commandInput = input;
     this.commandList = list;
-    var openers = [this.$("command-open"), this.$("command-hint")];
-    openers.forEach(function (button) { if (button) button.addEventListener("click", function () { self.openCommand(); }); });
+    var opener = this.$("command-open");
+    if (opener) opener.addEventListener("click", function () { self.openCommand(); });
     input.addEventListener("input", function () { self.renderCommand(input.value); });
     input.addEventListener("keydown", function (event) {
       if (event.key === "ArrowDown") { event.preventDefault(); self.moveCommand(1); }
@@ -836,6 +836,15 @@
       self.renderCatalog(true);
       input.focus();
     });
+    this.$("context-bar").addEventListener("click", function (event) {
+      var link = event.target.closest("[data-catalog-jump]");
+      if (!link) return;
+      event.preventDefault();
+      var target = doc.querySelector(link.hash);
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+    });
+    this.initExperienceTabs();
     doc.addEventListener("visibilitychange", function () {
       if (doc.hidden) {
         if (Motion.g) Motion.g.killTweensOf(self.$("update-state"));
@@ -852,7 +861,9 @@
         return;
       }
       if (e.key === "/" && doc.activeElement && doc.activeElement.tagName !== "INPUT" && doc.activeElement.tagName !== "TEXTAREA") {
-        e.preventDefault(); input.focus();
+        e.preventDefault();
+        if (self.screen !== "boxes") self.showScreen("boxes", { instant: true });
+        input.focus();
       }
     });
     this.initRouter();
@@ -2679,20 +2690,6 @@
     return "Причина отсутствия рецепта не передана этой версией контроллера.";
   }
 
-  function shortRecipeReason(r) {
-    var short = {
-      no_supported_plans: "нет планов разреза/TCP-order",
-      no_supported_history: "нет успешного применения",
-      missing_client_hello: "нет ClientHello",
-      invalid_descriptor: "дескриптор не построен",
-      inapplicable_scope: "область не подошла",
-      selection_rejected: "рецепт не выбран",
-      waiting_for_success: "нет свежего дескриптора",
-      empty: "нет истории"
-    };
-    return short[computedRecipeState(r)] || "нет подходящего дескриптора";
-  }
-
   function experienceUsageNode(doc, r) {
     var d = (r && r.diagnostics) || {};
     if (num(d.ranked_searches) === null && num(d.recipe_lookups) === null && num(d.recipe_selected) === null) {
@@ -2727,8 +2724,8 @@
     wrap.appendChild(el(doc, "span", "experience-label", "Семейства планов"));
     summary.families.forEach(function (f) {
       var parts = [];
-      if (f.plans) parts.push(f.plans + " пл.");
-      if (f.history) parts.push(f.history + " ист.");
+      if (f.plans) parts.push(count(f.plans, "план", "плана", "планов"));
+      if (f.history) parts.push(count(f.history, "запись", "записи", "записей"));
       if (!parts.length) parts.push("0");
       var item = tag(doc, recipeFamilyLabel(f.family) + " · " + parts.join(" · "), f.family === "unknown" ? "warn" : "");
       item.title = count(f.plans, "план", "плана", "планов") + ", " +
@@ -2739,21 +2736,6 @@
     return wrap;
   }
 
-  function experienceSection(doc, key, title, value, build) {
-    var details = el(doc, "details", "experience-section");
-    details.setAttribute("data-key", key);
-    var summary = el(doc, "summary", "experience-section-summary");
-    add(summary,
-      el(doc, "span", "experience-section-title", title),
-      el(doc, "span", "experience-section-count", String(value)));
-    details.appendChild(summary);
-    var body = el(doc, "div", "experience-section-body");
-    var content = build();
-    if (content) body.appendChild(content);
-    details.appendChild(body);
-    return details;
-  }
-
   function experienceReasonNode(doc, text) {
     return el(doc, "p", "experience-reason", text);
   }
@@ -2761,20 +2743,42 @@
   function experienceTable(doc, className, columns, headers) {
     var wrap = el(doc, "div", "recipe-table-wrap");
     var table = el(doc, "table", "recipe-table experience-table " + className);
+    table.setAttribute("role", "table");
     var cg = el(doc, "colgroup");
     columns.forEach(function (column) { cg.appendChild(el(doc, "col", column)); });
     table.appendChild(cg);
     var thead = el(doc, "thead"), row = el(doc, "tr");
-    headers.forEach(function (header) { row.appendChild(el(doc, "th", "", header)); });
+    thead.setAttribute("role", "rowgroup");
+    row.setAttribute("role", "row");
+    headers.forEach(function (header) {
+      var cell = el(doc, "th", "", header);
+      cell.scope = "col";
+      row.appendChild(cell);
+    });
     thead.appendChild(row);
     var body = el(doc, "tbody");
+    body.setAttribute("role", "rowgroup");
     add(table, thead, body);
     wrap.appendChild(table);
-    return { wrap: wrap, body: body };
+    return {
+      wrap: wrap,
+      append: function (entry) {
+        entry.setAttribute("role", "row");
+        Array.from(entry.cells).forEach(function (cell, index) {
+          cell.setAttribute("role", "cell");
+          if (index) {
+            var label = el(doc, "span", "experience-field-label", headers[index]);
+            label.setAttribute("aria-hidden", "true");
+            cell.prepend(label);
+          }
+        });
+        body.appendChild(entry);
+      }
+    };
   }
 
-  function experiencePlanButton(doc, family, box, app) {
-    var button = el(doc, "button", "recipe-link experience-plan-link", recipeFamilyLabel(family));
+  function experiencePlanButton(doc, planId, box, app) {
+    var button = el(doc, "button", "experience-plan-link", planId || "План");
     button.type = "button";
     button.title = "Показать коробку с этим планом";
     button.addEventListener("click", function () { app.showBox(box.id); });
@@ -2784,17 +2788,18 @@
   function experiencePlansNode(doc, summary, app) {
     var table = experienceTable(doc, "experience-plans",
       ["c-plan", "c-model", "c-bindings", "c-history", "c-state"],
-      ["План", "Модель", "Привязки", "История", "Статус"]);
+      ["План", "Состав плана", "Привязки", "История", "Статус"]);
     summary.plans.forEach(function (entry) {
       var plan = entry.plan || {};
+      var planId = str(plan.id);
       var row = el(doc, "tr");
       var cell = el(doc, "td", "c-plan");
       if (entry.box && entry.box.id) {
-        cell.appendChild(experiencePlanButton(doc, entry.family, entry.box, app));
+        cell.appendChild(experiencePlanButton(doc, planId, entry.box, app));
       } else {
-        cell.appendChild(el(doc, "b", "", recipeFamilyLabel(entry.family)));
+        cell.appendChild(el(doc, "code", "experience-id", planId || "План"));
       }
-      cell.appendChild(el(doc, "code", "experience-id", str(plan.id) || "без id"));
+      cell.appendChild(el(doc, "small", "", recipeFamilyLabel(entry.family)));
       row.appendChild(cell);
 
       var model = el(doc, "td", "c-model");
@@ -2815,14 +2820,14 @@
         var info = RECIPE_STATES[entry.lastState] || [entry.lastState, ""];
         if (entry.lastState) history.appendChild(tag(doc, info[0], info[1]));
       } else {
-        history.appendChild(el(doc, "small", "", "терминальных результатов нет"));
+        history.appendChild(el(doc, "small", "", "Нет результатов"));
       }
       row.appendChild(history);
 
       var state = el(doc, "td", "c-state");
       state.appendChild(tag(doc, plan.enabled === false ? "выключен" : "включён", plan.enabled === false ? "mute" : "ok"));
       row.appendChild(state);
-      table.body.appendChild(row);
+      table.append(row);
     });
     return table.wrap;
   }
@@ -2847,8 +2852,8 @@
       var planId = str(row.plan_id);
       var planCell = el(doc, "td", "c-plan");
       if (planId && owners[planId]) {
-        planCell.appendChild(experiencePlanButton(doc, row.family, owners[planId], app));
-        planCell.appendChild(el(doc, "code", "experience-id", planId));
+        planCell.appendChild(experiencePlanButton(doc, planId, owners[planId], app));
+        planCell.appendChild(el(doc, "small", "", recipeFamilyLabel(row.family)));
       } else if (planId) {
         planCell.appendChild(el(doc, "b", "", recipeFamilyLabel(row.family)));
         planCell.appendChild(el(doc, "code", "experience-id", planId));
@@ -2862,7 +2867,7 @@
       var modelText = modelSummaryText(model);
       if (modelText) planCell.appendChild(el(doc, "small", "", modelText));
       rowNodePlanFacts(planCell, row, doc);
-      table.body.appendChild(planCellRow(row, planCell, recipes, app, doc));
+      table.append(planCellRow(row, planCell, recipes, app, doc));
     });
     return table.wrap;
   }
@@ -2960,9 +2965,9 @@
           }
           return false;
         });
-        if (owner) plan.appendChild(experiencePlanButton(doc, row.family, owner, app));
-        else plan.appendChild(el(doc, "b", "", recipeFamilyLabel(row.family)));
-        plan.appendChild(el(doc, "code", "experience-id", planId));
+        if (owner) plan.appendChild(experiencePlanButton(doc, planId, owner, app));
+        else plan.appendChild(el(doc, "code", "experience-id", planId));
+        plan.appendChild(el(doc, "small", "", recipeFamilyLabel(row.family)));
         if (row.program_match === false) plan.appendChild(tag(doc, "текст изменён", "warn"));
       } else {
         plan.appendChild(el(doc, "span", "box-dates", "план не найден"));
@@ -2989,7 +2994,7 @@
         status.appendChild(rejection);
       }
       tr.appendChild(status);
-      table.body.appendChild(tr);
+      table.append(tr);
     });
     return table.wrap;
   }
@@ -3008,9 +3013,10 @@
     plans.forEach(function (entry) {
       var tr = el(doc, "tr");
       var plan = el(doc, "td", "c-plan");
-      if (entry.box && entry.box.id) plan.appendChild(experiencePlanButton(doc, entry.family, entry.box, app));
-      else plan.appendChild(el(doc, "b", "", recipeFamilyLabel(entry.family)));
-      plan.appendChild(el(doc, "code", "experience-id", str(entry.plan && entry.plan.id) || "без id"));
+      var planId = str(entry.plan && entry.plan.id);
+      if (entry.box && entry.box.id) plan.appendChild(experiencePlanButton(doc, planId, entry.box, app));
+      else plan.appendChild(el(doc, "code", "experience-id", planId || "План"));
+      plan.appendChild(el(doc, "small", "", recipeFamilyLabel(entry.family)));
       tr.appendChild(plan);
 
       var bindings = el(doc, "td", "c-bindings");
@@ -3024,12 +3030,12 @@
       var when = el(doc, "td", "c-confirmed", at ? ago(app.serverNow() - at) : "время не передано");
       if (at) when.title = localTime(at);
       tr.appendChild(when);
-      table.body.appendChild(tr);
+      table.append(tr);
     });
     var wrap = el(doc, "div");
     wrap.appendChild(table.wrap);
     wrap.appendChild(el(doc, "p", "experience-reason",
-      "Показаны только точные привязки. Адрес, порт, форма и профиль остаются в карточке коробки; семейство не расширяет применимость."));
+      "Точный адрес, порт, протокол и профиль можно посмотреть в карточке коробки."));
     if (withoutPlan) {
       wrap.appendChild(el(doc, "p", "experience-reason",
         count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") +
@@ -3325,6 +3331,14 @@
     return !this.filter || normName(text).indexOf(this.filter) >= 0;
   };
 
+  App.prototype.boxMatches = function (box, index) {
+    return this.matches(box.id) || this.matches("Коробка " + (index + 1));
+  };
+
+  App.prototype.bindingMatches = function (binding) {
+    return this.matches(binding.target) || this.matches(targetLabel(binding.target));
+  };
+
   App.prototype.renderCatalog = function (force) {
     var m = this.m;
     if (!m) return;
@@ -3332,14 +3346,47 @@
     if (!force && key === this.catalogKey) return;
     this.catalogKey = key;
     var self = this;
-    this.renderFamilies(m);
-    this.renderBoxes(m);
-    var families = m.groups.filter(function (g) { return self.familyMatches(g); }).length;
-    var bindings = 0;
-    m.boxes.forEach(function (b) { list(b.bindings).forEach(function (bd) { if (self.matches(bd.target)) bindings++; }); });
+    var available = this.status.snapshot.catalog_available !== false || m.boxes.length > 0;
+    this.renderFamilies(m, available);
+    this.renderBoxes(m, available);
+
+    var suffixes = new Set();
+    var familyMatches = new Set();
+    var active = 0;
+    m.groups.forEach(function (group) {
+      var suffix = str(group.suffix) || "без суффикса";
+      suffixes.add(suffix);
+      if (self.familyMatches(group)) familyMatches.add(suffix);
+      if (m.linked && group.active) active++;
+    });
+    var boxes = 0, bindings = 0, bindingMatches = 0;
+    m.boxes.forEach(function (box, index) {
+      var all = list(box.bindings);
+      var match = self.boxMatches(box, index);
+      var hits = match ? all.length
+        : all.filter(function (binding) { return self.bindingMatches(binding); }).length;
+      if (hits || match) boxes++;
+      bindings += all.length;
+      bindingMatches += hits;
+    });
+    var catalogAt = parseTime(m.k.catalog_at);
+    var labels = {
+      "catalog-family-count": available ? suffixes.size : "—",
+      "catalog-box-count": available ? m.boxes.length : "—",
+      "catalog-binding-count": available ? bindings : "—",
+      "catalog-status": !available ? "Каталог недоступен" : catalogAt ? "Обновлён " + localTime(catalogAt) : "",
+      "families-meta": active ? (active === 1 ? "Применяется " : "Применяются ") +
+        count(active, "вариант", "варианта", "вариантов") : ""
+    };
+    Object.keys(labels).forEach(function (id) {
+      var node = self.$(id);
+      var value = String(labels[id]);
+      if (node && node.textContent !== value) node.textContent = value;
+    });
     var c = this.$("filter-count");
     c.textContent = this.filter
-      ? "Найдено: " + count(families, "семейство", "семейства", "семейств") + " · " + count(bindings, "цель", "цели", "целей")
+      ? "Найдено: " + count(familyMatches.size, "семейство", "семейства", "семейств") +
+        " · " + count(boxes, "коробка", "коробки", "коробок") + " · " + count(bindingMatches, "привязка", "привязки", "привязок")
       : "";
     var clear = this.$("filter-clear");
     if (clear) clear.hidden = !this.filter;
@@ -3350,15 +3397,16 @@
     return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
   };
 
-  App.prototype.renderFamilies = function (m) {
+  App.prototype.renderFamilies = function (m, available) {
     var doc = this.doc, self = this;
     var body = this.$("families-body");
-    section(body, JSON.stringify([this.filter, m.linked, m.groups]), function () {
+    section(body, JSON.stringify([this.filter, m.linked, available, m.groups, m.boxes]), function () {
       var groups = m.groups.filter(function (g) { return self.familyMatches(g); });
       if (!m.groups.length) {
         var e = el(doc, "p", "empty");
-        add(e, el(doc, "b", "", "Семейств пока нет. "),
-          "Они появляются, когда один и тот же обход подтверждается на нескольких доменах одного суффикса.");
+        if (available) add(e, el(doc, "b", "", "Семейств пока нет. "),
+          "Семейство появится, когда Discovery подтвердит общий обход на нескольких доменах суффикса.");
+        else e.textContent = "Семейства недоступны вместе с каталогом.";
         return [e];
       }
       if (!groups.length) return [el(doc, "p", "empty", "Ни одно семейство не подходит под запрос.")];
@@ -3396,10 +3444,9 @@
         if (self.filter && !self.matches(suffix)) card.open = true;
 
         var summary = el(doc, "summary", "family-summary");
-        var glyph = el(doc, "span", "family-glyph", "⋆");
-        glyph.setAttribute("aria-hidden", "true");
+        var glyph = catalogGlyph(doc, "family-glyph", "i-families");
         var main = el(doc, "div", "family-main");
-        var name = el(doc, "h3", "family-name");
+        var name = el(doc, "div", "family-name");
         add(name, el(doc, "span", "", "*."), suffix);
         var ctx = el(doc, "div", "family-ctx");
         if (variants.length > 1) {
@@ -3415,7 +3462,6 @@
         var stat = el(doc, "span", "family-stat");
         add(stat, el(doc, "b", "", String(totalEvidence)),
           " " + plural(totalEvidence, "домен", "домена", "доменов"));
-        if (variants.length > 1) stat.appendChild(doc.createTextNode(" · " + variants.length + " вар."));
         var stampText = activeCount === 0 ? "Не подтверждено"
           : activeCount === variants.length ? "Применяется"
             : activeCount + " из " + variants.length;
@@ -3443,7 +3489,7 @@
             if (g.ech_origin) head.appendChild(tag(doc, "ECH: " + g.ech_origin));
             if (g.plan_id) head.appendChild(tag(doc, "план " + str(g.plan_id).slice(0, 8), "mute"));
             else head.appendChild(tag(doc, "план не записан", "mute"));
-            head.appendChild(el(doc, "span", "family-variant-state", g.active ? "применяется" : "не подтверждено"));
+            head.appendChild(el(doc, "span", "family-variant-state", m.linked && g.active ? "применяется" : "не подтверждено"));
             block.appendChild(head);
           }
 
@@ -3511,28 +3557,6 @@
       });
       return cards;
     });
-
-    var meta = this.$("families-meta");
-    if (meta) {
-      var suffixes = {};
-      m.groups.forEach(function (g) { suffixes[str(g.suffix)] = true; });
-      var suffixCount = Object.keys(suffixes).length;
-      var active = m.groups.filter(function (g) { return g.active; }).length;
-      var key = JSON.stringify([suffixCount, m.groups.length, active, this.filter]);
-      if (meta.__r2oKey !== key) {
-        meta.__r2oKey = key;
-        meta.replaceChildren();
-        var total = el(this.doc, "span", "meta-chip");
-        add(total, el(this.doc, "b", "", String(suffixCount)), " " + plural(suffixCount, "суффикс", "суффикса", "суффиксов"));
-        meta.appendChild(total);
-        if (m.groups.length > suffixCount) {
-          meta.appendChild(el(this.doc, "span", "meta-chip", m.groups.length + " " + plural(m.groups.length, "вариант", "варианта", "вариантов")));
-        }
-        var activeChip = el(this.doc, "span", "meta-chip", active + " " + plural(active, "применяется", "применяются", "применяются"));
-        if (active) activeChip.setAttribute("data-tone", "live");
-        meta.appendChild(activeChip);
-      }
-    }
   };
 
   /* Переход от семейства к коробке: переключаем раздел, находим запись,
@@ -3564,8 +3588,7 @@
       card.classList.add("is-target");
       var summary = card.querySelector(".box-summary");
       if (summary && summary.focus) summary.focus({ preventScroll: true });
-      var top = card.getBoundingClientRect().top + self.win.pageYOffset - 86;
-      self.win.scrollTo({ top: top, behavior: Motion.on() ? "smooth" : "auto" });
+      card.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
       if (Motion.on()) {
         Motion.g.fromTo(card, { boxShadow: "0 0 0 3px rgba(185,138,82,.32)" },
           { boxShadow: "0 0 0 0 rgba(185,138,82,0)", duration: 1.2, ease: "power2.out", clearProps: "boxShadow" });
@@ -3585,14 +3608,13 @@
     }
   };
 
-  App.prototype.renderBoxes = function (m) {
+  App.prototype.renderBoxes = function (m, available) {
     var doc = this.doc, self = this;
     var body = this.$("boxes-body");
-    var available = this.status.snapshot.catalog_available !== false || m.boxes.length;
     section(body, JSON.stringify([this.filter, m.linked, available, m.boxes, m.groups]), function () {
       if (!available) {
         var na = el(doc, "p", "empty");
-        add(na, el(doc, "b", "", "Каталог не открыт. "), "Сохранённые коробки и решения сейчас недоступны — это не означает, что их нет.");
+        add(na, el(doc, "b", "", "Каталог недоступен. "), "Сохранённые коробки и планы появятся после чтения каталога.");
         return [na];
       }
       if (!m.boxes.length) {
@@ -3605,33 +3627,74 @@
       m.boxes.forEach(function (b, bi) {
         var binds = list(b.bindings);
         var visible = [], covered = [];
+        var match = self.boxMatches(b, bi);
         binds.forEach(function (bd) {
-          if (!self.matches(bd.target)) return;
+          if (!match && !self.bindingMatches(bd)) return;
           var g = m.linked ? coveredBy(bd, m.groups) : null;
           (g ? covered : visible).push({ bd: bd, g: g });
         });
-        if (self.filter && !visible.length && !covered.length) return;
+        if (!match && !visible.length && !covered.length) return;
         out.push(self.boxNode(b, bi, visible, covered, binds.length));
       });
-      if (!out.length) return [el(doc, "p", "empty", "Ни одна цель в коробках не подходит под запрос.")];
+      if (!out.length) return [el(doc, "p", "empty", "Коробки и цели по запросу не найдены.")];
       return out;
     });
-    var meta = this.$("boxes-meta");
-    if (meta) {
-      var key = JSON.stringify([m.boxes.length, m.boxes.reduce(function (sum, b) { return sum + list(b.bindings).length; }, 0), this.filter]);
-      if (meta.__r2oKey !== key) {
-        meta.__r2oKey = key;
-        meta.replaceChildren();
-        var boxes = el(this.doc, "span", "meta-chip");
-        add(boxes, el(this.doc, "b", "", String(m.boxes.length)), " " + plural(m.boxes.length, "коробка", "коробки", "коробок"));
-        meta.appendChild(boxes);
-        var targets = m.boxes.reduce(function (sum, b) { return sum + list(b.bindings).length; }, 0);
-        meta.appendChild(el(this.doc, "span", "meta-chip", targets + " " + plural(targets, "цель", "цели", "целей")));
-      }
-    }
   };
 
   /* ─── Рецепты Discovery ─── */
+
+  App.prototype.initExperienceTabs = function () {
+    var doc = this.doc, bar = this.$("experience-tabs");
+    if (!bar) return;
+    var tabs = Array.from(bar.querySelectorAll("[role=tab]"));
+    var content = this.$("experience-content");
+    var transition;
+    function select(tab) {
+      if (tab.getAttribute("aria-selected") === "true") return;
+      var start = content.getBoundingClientRect().height;
+      if (transition) transition.kill();
+      content.style.removeProperty("height");
+      content.style.removeProperty("overflow");
+      var pane;
+      tabs.forEach(function (item) {
+        var selected = item === tab;
+        var panel = doc.getElementById(item.getAttribute("aria-controls"));
+        panel.style.removeProperty("opacity");
+        panel.style.removeProperty("transform");
+        item.tabIndex = selected ? 0 : -1;
+        item.setAttribute("aria-selected", String(selected));
+        panel.hidden = !selected;
+        if (selected) pane = panel;
+      });
+      bar.style.setProperty("--experience-tab", tabs.indexOf(tab));
+      if (Motion.on()) {
+        var end = content.getBoundingClientRect().height;
+        transition = Motion.track(Motion.g.timeline({ defaults: { duration: .26, ease: "power2.out" } }));
+        if (Math.abs(end - start) > 1) transition.fromTo(content, { height: start, overflow: "clip" },
+          { height: end, clearProps: "height,overflow" }, 0);
+        transition.fromTo(pane, { opacity: .7, y: 5 },
+          { opacity: 1, y: 0, clearProps: "opacity,transform" }, 0);
+      }
+    }
+    bar.addEventListener("click", function (event) {
+      var tab = event.target.closest("[role=tab]");
+      if (tab) select(tab);
+    });
+    bar.addEventListener("keydown", function (event) {
+      var index = tabs.indexOf(event.target);
+      if (index < 0) return;
+      switch (event.key) {
+        case "ArrowRight": index = (index + 1) % tabs.length; break;
+        case "ArrowLeft": index = (index - 1 + tabs.length) % tabs.length; break;
+        case "Home": index = 0; break;
+        case "End": index = tabs.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      select(tabs[index]);
+      tabs[index].focus();
+    });
+  };
 
   App.prototype.renderRecipes = function (m) {
     var doc = this.doc, self = this;
@@ -3669,93 +3732,64 @@
     var bindingsWithoutPlan = Math.max(0, bindings - summaryData.bindings);
     var historyTruncated = historyTotal > history.length;
 
+    var message = {
+      unavailable: "Данные об опыте Discovery сейчас недоступны.",
+      incompatible: "Эта версия контроллера не передаёт данные об опыте Discovery.",
+      disabled: "Discovery выключен. Данные об опыте появятся после запуска."
+    }[state] || "";
     var summary = this.$("recipes-summary");
-    if (summary) {
-      var text;
-      if (state === "unavailable") {
-        text = "Нет данных от контроллера: сохранённые планы и история сейчас недоступны.";
-      } else if (state === "incompatible") {
-        text = "Контроллер не передаёт сводку опыта — вероятно, установлена старая версия.";
-      } else if (state === "disabled") {
-        text = "Discovery не активен; сохранённый опыт не читается.";
-      } else if (state === "empty") {
-        text = "Сохранённых планов, истории и рецептов нет.";
-      } else {
-        text = (savedPlans ? "Планов " + savedPlans : "Планов нет") +
-          " · " + (historyTotal ? "история " + historyTotal : "история пуста") +
-          " · " + (uniqueCount ? "рецептов " + uniqueCount : "рецептов нет: " + shortRecipeReason(r)) +
-          " · " + (bindings ? "привязок " + bindings : "привязок нет") + ".";
-        if (historyTruncated) text += " Показаны " + history.length + " из " + historyTotal + ".";
-      }
-      if (summary.textContent !== text) summary.textContent = text;
-    }
-
     var listNode = this.$("recipes-list");
-    if (!listNode) return;
-    var d = (r && r.diagnostics) || {};
-    var listKey = JSON.stringify([
-      state, r && r.schema, rows, history, summaryData.families, savedPlans, bindings,
-      r && r.recipe_state, d.ranked_searches, d.changed_first, d.recipe_lookups,
-      d.recipe_selected, d.recipe_last_rejection, Math.floor(this.serverNow() / 60000)
-    ]);
-    section(listNode, listKey, function () {
-      if (state === "unavailable" || state === "incompatible" || state === "disabled") {
-        var unavailable = el(doc, "p", "experience-reason");
-        add(unavailable, el(doc, "b", "", "Сохранённые планы и история не показаны. "),
-          state === "incompatible"
-            ? "Контроллер этой версии не передаёт их в /api/status; каталог и история на диске не удаляются."
-            : "Нет достоверного снимка от контроллера. Обновите страницу после восстановления связи.");
-        return [unavailable];
-      }
-
-      var parts = [];
-      parts.push(experienceUsageNode(doc, r));
-      if (summaryData.families.length) parts.push(experienceFamiliesNode(doc, summaryData));
-
-      parts.push(experienceSection(doc, "experience-plans", "Сохранённые планы", savedPlans, function () {
-        if (savedPlans) return experiencePlansNode(doc, summaryData, self);
-        return experienceReasonNode(doc, "Сохранённых планов нет.");
-      }));
-
-      parts.push(experienceSection(doc, "experience-history", "История результатов", historyTotal, function () {
-        if (history.length) {
-          var body = el(doc, "div");
-          if (historyTruncated) {
-            body.appendChild(experienceReasonNode(doc, "Показана ограниченная часть истории; остальные записи остаются на диске до истечения срока."));
-          }
-          body.appendChild(experienceHistoryNode(doc, history, rows, self, m));
-          return body;
-        }
-        if (historyTotal && !Array.isArray(r && r.history)) {
-          return experienceReasonNode(doc, "Контроллер не передаёт строки истории; доступны только сохранённые рецепты.");
-        }
-        return experienceReasonNode(doc, savedPlans
-          ? "Планы сохранены, но терминальных успехов и доказанных отказов ещё нет."
-          : "История пуста.");
-      }));
-
-      parts.push(experienceSection(doc, "experience-recipes", "Переносимые рецепты", uniqueCount, function () {
-        if (rows.length) {
-          var body = el(doc, "div");
-          body.appendChild(experienceRecipesNode(doc, rows, self, m));
-          if (freshCount === 0) {
-            body.appendChild(experienceReasonNode(doc, "Свежих подтверждений нет: сохранённый рецепт требует новой проверки на потоке."));
-          }
-          return body;
-        }
-        return experienceReasonNode(doc, recipeStateText(r));
-      }));
-
-      parts.push(experienceSection(doc, "experience-bindings", "Подтверждённые привязки", bindings, function () {
-        if (bindings > 0) return experienceBindingsNode(doc, summaryData, self, bindingsWithoutPlan);
-        return experienceReasonNode(doc, savedPlans
-          ? "Планы сохранены, но точных привязок к целям ещё нет."
-          : "Точных привязок нет.");
-      }));
-
-      return parts;
-    });
+    summary.hidden = !message;
+    if (summary.textContent !== message) summary.textContent = message;
+    listNode.hidden = Boolean(message);
     this.renderRecipeDiagnostics(m, r, state);
+    if (message) return;
+
+    var d = (r && r.diagnostics) || {};
+    var minute = Math.floor(this.serverNow() / 60000);
+    var planKey = summaryData.plans.map(function (entry) {
+      return [entry.box.id, entry.plan, entry.family, entry.bindings, entry.echBindings,
+        entry.lastConfirmedAt, entry.history, entry.lastState];
+    });
+    function pane(name, total, key, build) {
+      var value = self.$("experience-count-" + name);
+      if (value.textContent !== String(total)) value.textContent = String(total);
+      section(self.$("experience-panel-" + name), JSON.stringify(key), build);
+    }
+    function empty(text) { return el(doc, "p", "empty", text); }
+
+    pane("plans", savedPlans, [planKey, summaryData.families], function () {
+      if (!savedPlans) return [empty("Сохранённых планов пока нет.")];
+      return [experiencePlansNode(doc, summaryData, self), experienceFamiliesNode(doc, summaryData)];
+    });
+    pane("history", historyTotal, [history, historyTotal, rows, planKey,
+      d.ranked_searches, d.changed_first, d.recipe_lookups, d.recipe_selected, minute], function () {
+      var content = [];
+      if (history.length) {
+        if (historyTruncated) content.push(experienceReasonNode(doc, "В панели показано " +
+          history.length + " из " + historyTotal + " записей истории."));
+        content.push(experienceHistoryNode(doc, history, rows, self, m));
+      } else if (historyTotal) {
+        content.push(empty("Подробности записей истории сейчас недоступны."));
+      } else {
+        content.push(empty("История результатов пока пуста."));
+      }
+      if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.push(experienceUsageNode(doc, r));
+      return content;
+    });
+    pane("recipes", uniqueCount, [rows, planKey, freshCount, uniqueCount,
+      computedRecipeState(r), d.recipe_last_rejection, minute], function () {
+      if (!rows.length) return [empty(uniqueCount ? "Подробности рецептов сейчас недоступны." : recipeStateText(r))];
+      var content = [experienceRecipesNode(doc, rows, self, m)];
+      content.push(experienceReasonNode(doc, freshCount
+        ? "Discovery проверяет переносимый рецепт заново для каждого нового потока."
+        : "Сохранённые рецепты ожидают свежего подтверждения на потоке."));
+      return content;
+    });
+    pane("bindings", bindings, [bindings, planKey, minute], function () {
+      return [bindings ? experienceBindingsNode(doc, summaryData, self, bindingsWithoutPlan)
+        : empty("Подтверждённых привязок пока нет.")];
+    });
   };
 
   App.prototype.renderRecipeDiagnostics = function (m, r, state) {
@@ -3780,33 +3814,29 @@
     var key = JSON.stringify([d, eventsKey, Math.floor(self.serverNow() / 60000)]);
     node.hidden = false;
     section(node, key, function () {
-      var details = el(doc, "details", "experience-section experience-diagnostics");
+      var details = el(doc, "details", "card meta-details experience-diagnostics");
       details.setAttribute("data-key", "experience-diagnostics");
-      var summary = el(doc, "summary", "experience-section-summary");
-      add(summary,
-        el(doc, "span", "experience-section-title", "Техническая диагностика"),
-        el(doc, "span", "experience-section-count", String(num(d.events) || 0)));
-      details.appendChild(summary);
-      var body = el(doc, "div", "experience-section-body");
-
       var total = num(d.events) || 0;
-      var fact = el(doc, "p", "experience-reason");
-      if (total) {
-        add(fact, el(doc, "b", "", String(total)), " " + plural(total, "завершённая проверка", "завершённые проверки", "завершённых проверок") + " с начала работы контроллера.");
-      } else {
-        fact.textContent = "С начала работы контроллера завершённых проверок ещё нет.";
-      }
-      body.appendChild(fact);
+      var summary = el(doc, "summary", "meta-family-head");
+      var copy = el(doc, "span", "meta-copy");
+      add(copy, el(doc, "strong", "", "Техническая диагностика"),
+        el(doc, "span", "meta-subtitle",
+          count(total, "проверка", "проверки", "проверок") + " с запуска контроллера"));
+      var chevron = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "meta-chevron");
+      chevron.appendChild(svgEl(doc, "use", { href: "#i-chevron" }));
+      add(summary, catalogGlyph(doc, "recipe-glyph", "i-diagnostics"), copy, chevron);
+      details.appendChild(summary);
+      var body = el(doc, "div", "experience-diagnostics-body");
 
-      var levels = el(doc, "div", "recipe-levels");
+      var levels = el(doc, "dl", "catalog-overview-metrics recipe-levels");
       [
         ["План исполнен", num(d.applied) || 0, "Попытки, в которых план был применён."],
         ["Транспорт подтверждён", num(d.transport_established) || 0, "Транспортное подтверждение, не ответ приложения."],
         ["Полный прикладной обмен", num(d.application) || 0, "Подтверждённый ответ приложения."]
       ].forEach(function (item) {
-        var cell = el(doc, "div", "recipe-level");
+        var cell = el(doc, "div");
         cell.title = item[2];
-        add(cell, el(doc, "b", "", String(item[1])), el(doc, "span", "", item[0]));
+        add(cell, el(doc, "dt", "", item[0]), el(doc, "dd", "", String(item[1])));
         levels.appendChild(cell);
       });
       body.appendChild(levels);
@@ -3903,6 +3933,15 @@
     return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
   }
 
+  function catalogGlyph(doc, className, symbol) {
+    var glyph = el(doc, "span", className);
+    glyph.setAttribute("aria-hidden", "true");
+    var svg = svgEl(doc, "svg", { viewBox: "0 0 24 24" });
+    svg.appendChild(svgEl(doc, "use", { href: "#" + symbol }));
+    glyph.appendChild(svg);
+    return glyph;
+  }
+
   App.prototype.boxNode = function (b, bi, visible, covered, total) {
     var doc = this.doc, self = this;
     var card = el(doc, "details", "box-card");
@@ -3915,9 +3954,9 @@
     var nPlans = list(b.plans).length;
 
     var summary = el(doc, "summary", "box-summary");
-    var number = el(doc, "span", "box-number", ("0" + (bi + 1)).slice(-2));
+    var glyph = catalogGlyph(doc, "box-number", "i-boxes");
     var main = el(doc, "div", "box-main");
-    var name = el(doc, "h3", "box-name", "Коробка " + (bi + 1));
+    var name = el(doc, "div", "box-name", "Коробка " + (bi + 1));
     name.appendChild(el(doc, "code", "", str(b.id)));
     add(main, name, el(doc, "p", "box-signal", first + (sigs.length > 1 ? " · ещё " + (sigs.length - 1) : "")));
 
@@ -3933,7 +3972,7 @@
     add(countBox, el(doc, "strong", "", String(total)), el(doc, "span", "", plural(total, "цель", "цели", "целей") + " · " + count(nPlans, "план", "плана", "планов")));
     var chevron = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "box-chevron");
     chevron.appendChild(svgEl(doc, "path", { d: "m7 10 5 5 5-5" }));
-    add(summary, number, main, meta, countBox, chevron);
+    add(summary, glyph, main, meta, countBox, chevron);
 
     var wrap = el(doc, "div", "box-body");
     var inner = el(doc, "div", "box-body-inner");
@@ -3994,22 +4033,29 @@
     plansWrap.appendChild(plans);
     aside.appendChild(plansWrap);
 
-    mainCol.appendChild(el(doc, "h4", "", count(total, "цель", "цели", "целей")));
+    var shown = visible.length + covered.length;
+    mainCol.appendChild(el(doc, "h4", "", shown === total
+      ? count(total, "цель", "цели", "целей") : "Найдено " + shown + " из " + total));
     if (visible.length) {
       var tableWrap = el(doc, "div", "table-scroll");
       var table = el(doc, "table", "bindings");
+      table.setAttribute("role", "table");
       var cg = el(doc, "colgroup");
       ["c-target", "c-proto", "c-level", "c-wins", "c-when"].forEach(function (c) { cg.appendChild(el(doc, "col", c)); });
       table.appendChild(cg);
       var thead = el(doc, "thead"), hr = el(doc, "tr");
+      thead.setAttribute("role", "rowgroup");
+      hr.setAttribute("role", "row");
       ["Цель", "Протокол", "Доказательство", "Успехи", "Подтверждено"].forEach(function (h) { hr.appendChild(el(doc, "th", "", h)); });
       thead.appendChild(hr);
       var tb = el(doc, "tbody");
+      tb.setAttribute("role", "rowgroup");
       var now = self.serverNow();
       visible.sort(function (a, c) { return (parseTime(c.bd.confirmed) || 0) - (parseTime(a.bd.confirmed) || 0); });
       visible.forEach(function (v) {
         var bd = v.bd;
         var tr = el(doc, "tr");
+        tr.setAttribute("role", "row");
         tr.setAttribute("data-enabled", String(bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
@@ -4024,6 +4070,7 @@
         var when = el(doc, "td", "n c-when", c ? ago(now - c) : "—");
         if (c) when.title = localTime(c);
         proto.setAttribute("data-tail", count(nw, "успех", "успеха", "успехов") + " · " + (c ? ago(now - c) : "время неизвестно"));
+        [t, proto, lv, wins, when].forEach(function (cell) { cell.setAttribute("role", "cell"); });
         add(tr, t, proto, lv, wins, when);
         tb.appendChild(tr);
       });
@@ -4036,6 +4083,7 @@
     if (covered.length) {
       var det = el(doc, "details", "covered");
       det.setAttribute("data-key", "covered:" + str(b.id));
+      det.open = Boolean(this.filter);
       det.appendChild(el(doc, "summary", "",
         (visible.length ? "Ещё " : "") + count(covered.length, "цель покрыта", "цели покрыты", "целей покрыты") + " семействами"));
       var ul = el(doc, "ul");

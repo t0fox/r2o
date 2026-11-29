@@ -128,23 +128,6 @@
 
     <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
 
-    <div class="context-bar" id="context-bar">
-      <label class="filter" for="filter">
-        <svg class="filter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
-        <span class="visually-hidden">Найти цель в семействах и коробках</span>
-        <input id="filter" type="search" placeholder="Найти домен, адрес или коробку" autocomplete="off" spellcheck="false">
-        <kbd class="filter-key" aria-hidden="true">/</kbd>
-      </label>
-      <button class="filter-clear" id="filter-clear" type="button" aria-label="Очистить поиск" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"></use></svg>
-      </button>
-      <p class="filter-count" id="filter-count" aria-live="polite"></p>
-      <button class="command-trigger" id="command-hint" type="button" aria-haspopup="dialog" aria-controls="command" title="Поиск по панели (Ctrl K)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-command"></use></svg>
-        <span>Ctrl K</span>
-      </button>
-    </div>
-
     <main id="app">
       <section class="sheet screen-now" id="now" data-screen="now" data-title="Обзор" data-kicker="Пульт" aria-labelledby="now-title">
         <section class="status-panel" id="status-panel" data-tone="idle" aria-labelledby="now-title">
@@ -252,48 +235,87 @@
           <div class="screen-head-copy">
             <span class="kicker">Каталог</span>
             <h2 id="boxes-title">Обходы</h2>
-            <p>Подтверждённые суффиксы и коробки измеренного поведения. Для совместимой коробки сначала проверяется уже найденный план, а привязки остаются точными.</p>
+            <p>Подтверждённые семейства доменов, найденные планы и их привязки к целям.</p>
           </div>
-          <div class="screen-head-meta" id="boxes-meta"></div>
         </header>
-        <details class="recipe-panel" id="discovery-recipes">
-          <summary class="recipe-summary">
-            <span class="recipe-glyph" aria-hidden="true">E</span>
-            <span class="recipe-main">
-              <span class="eyebrow">Discovery</span>
-              <span class="recipe-title">Опыт Discovery</span>
-              <span class="recipe-summary-text" id="recipes-summary">Проверяем сохранённые планы и историю…</span>
-            </span>
-            <svg class="recipe-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
-          </summary>
-          <div class="recipe-body">
-            <div class="recipe-body-inner">
-              <p class="recipe-note">Сохранённые планы, история, переносимые рецепты и точные привязки показаны раздельно. Описание состава плана не является рецептом: рецепт — отдельная запись, которую новый поток проверяет заново. Тип плана только группирует записи для чтения и не расширяет применимость.</p>
-              <div id="recipes-list"></div>
-              <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
-            </div>
+        <section class="card catalog-overview" aria-labelledby="catalog-overview-title">
+          <header class="card-head">
+            <h3 id="catalog-overview-title">Сводка каталога</h3>
+            <p class="card-meta" id="catalog-status">Получаем данные…</p>
+          </header>
+          <dl class="catalog-overview-metrics">
+            <div><dt>Семейства</dt><dd id="catalog-family-count">—</dd></div>
+            <div><dt>Коробки</dt><dd id="catalog-box-count">—</dd></div>
+            <div><dt>Привязки к целям</dt><dd id="catalog-binding-count">—</dd></div>
+          </dl>
+        </section>
+        <div class="context-bar" id="context-bar">
+          <div class="catalog-search" role="search" aria-label="Поиск по каталогу обходов">
+            <label class="filter" for="filter">
+              <svg class="filter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
+              <span class="visually-hidden">Найти домен, IP-адрес или коробку</span>
+              <input id="filter" type="search" placeholder="Домен, IP-адрес или коробка" autocomplete="off" spellcheck="false">
+              <kbd class="filter-key" aria-hidden="true">/</kbd>
+            </label>
+            <button class="filter-clear" id="filter-clear" type="button" aria-label="Очистить поиск" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"></use></svg>
+            </button>
           </div>
-        </details>
-        <section class="catalog-section" aria-labelledby="families-title">
-          <header class="catalog-section-head">
+          <nav class="catalog-jumps" aria-label="Разделы каталога">
+            <a href="#families-title" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-families"/></svg>Семейства</a>
+            <a href="#boxes-list-title" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg>Коробки</a>
+            <a href="#recipes-heading" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Опыт Discovery</a>
+          </nav>
+          <p class="filter-count" id="filter-count" role="status"></p>
+        </div>
+        <section class="card catalog-section" aria-labelledby="families-title">
+          <header class="card-head catalog-section-head">
             <div class="catalog-section-copy">
-              <span class="eyebrow">Семейства доменов</span>
-              <h3 id="families-title">Подтверждённые суффиксы</h3>
-              <p>Один суффикс может иметь несколько вариантов: форму TLS, путь, ECH-происхождение и свой план. Варианты показаны раздельно и не смешивают привязки. TCP-метки — служебные метки времени TCP; от них зависит совместимость с коробкой.</p>
+              <h3 id="families-title" tabindex="-1">Семейства доменов</h3>
+              <p>Суффиксы с подтверждённым обходом. У каждого варианта свой контекст и план.</p>
             </div>
-            <div class="screen-head-meta" id="families-meta"></div>
+            <span class="card-meta" id="families-meta"></span>
           </header>
           <div id="families-body" class="family-list"></div>
         </section>
-        <section class="catalog-section" aria-labelledby="boxes-list-title">
-          <header class="catalog-section-head">
+        <section class="card catalog-section" aria-labelledby="boxes-list-title">
+          <header class="card-head catalog-section-head">
             <div class="catalog-section-copy">
-              <span class="eyebrow">Коробки</span>
-              <h3 id="boxes-list-title">Измеренное поведение</h3>
-              <p>Коробка хранит приметы блокировки, сохранённые планы и точные привязки к целям.</p>
+              <h3 id="boxes-list-title" tabindex="-1">Коробки</h3>
+              <p>Измеренное поведение блокировки, сохранённые планы и точные привязки.</p>
             </div>
           </header>
           <div id="boxes-body" class="box-list"></div>
+        </section>
+        <section class="recipe-panel card" id="discovery-recipes" aria-labelledby="recipes-heading">
+          <header class="recipe-header">
+            <span class="recipe-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-diagnostics"/></svg></span>
+            <h3 id="recipes-heading" tabindex="-1">Опыт Discovery</h3>
+          </header>
+          <p class="empty" id="recipes-summary" role="status">Получаем данные от контроллера…</p>
+          <div id="recipes-list" hidden>
+            <div class="experience-tabs catalog-overview-metrics" id="experience-tabs" role="tablist" aria-label="Сохранённый опыт Discovery">
+              <button id="experience-tab-plans" type="button" role="tab" aria-selected="true" aria-controls="experience-panel-plans">
+                <span>Планы</span><strong id="experience-count-plans">—</strong>
+              </button>
+              <button id="experience-tab-history" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-history" tabindex="-1">
+                <span>История</span><strong id="experience-count-history">—</strong>
+              </button>
+              <button id="experience-tab-recipes" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-recipes" tabindex="-1">
+                <span>Рецепты</span><strong id="experience-count-recipes">—</strong>
+              </button>
+              <button id="experience-tab-bindings" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-bindings" tabindex="-1">
+                <span>Привязки</span><strong id="experience-count-bindings">—</strong>
+              </button>
+            </div>
+            <div class="experience-content" id="experience-content">
+              <div class="experience-panel" id="experience-panel-plans" role="tabpanel" aria-labelledby="experience-tab-plans" tabindex="0"></div>
+              <div class="experience-panel" id="experience-panel-history" role="tabpanel" aria-labelledby="experience-tab-history" tabindex="0" hidden></div>
+              <div class="experience-panel" id="experience-panel-recipes" role="tabpanel" aria-labelledby="experience-tab-recipes" tabindex="0" hidden></div>
+              <div class="experience-panel" id="experience-panel-bindings" role="tabpanel" aria-labelledby="experience-tab-bindings" tabindex="0" hidden></div>
+            </div>
+          </div>
+          <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
         </section>
       </section>
 
