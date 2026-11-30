@@ -5,44 +5,14 @@
 условия и уведомления. Если условия распространения конкретных данных не
 указаны источником, корневая лицензия R2O не устанавливает их заново.
 
-## D2K
+## Адаптированные сетевые компоненты
 
-В Rust-контроллере адаптированы `journal_snapshot`, `journal_text_snapshot`,
-`dns_journal_parse` и `journal_instance_domain` из коммитов
-[`741e036a90f4`](https://github.com/necronicle/d2k/commit/741e036a90f4c428fcec116ae62e4aa4de469299)
-и [`044ea4ef6935`](https://github.com/necronicle/d2k/commit/044ea4ef69356d70cf48bacc85dcda23bb1c6177).
-R2O использует имеющийся JSON-парсер, сверяет запущенный экземпляр procd и
-полный upstream, а курсор пропускает историю после смены конфигурации.
-Из [`d615bf6c0556`](https://github.com/necronicle/d2k/commit/d615bf6c0556c63e1489d42d2097d512eb7a8abc)
-адаптированы проверки `d2k_http80_packet` и `missing_response` для
-раннего RST и повтора запроса до первого байта HTTP-ответа.
-Для TLS без SNI использован коммит
-[`e5ae90a6c371`](https://github.com/necronicle/d2k/commit/e5ae90a6c371008db4db14051fd283c40071fcc4).
-Источники поведения — `recall_noname`, `hello_profile_without_sni`,
-`fill_hellos`, `JOB_VERIFY` и `verify_confirm` из `core/sched.c`,
-а также временная TCP-проба из `datapath/plans.c`.
-Семантика временной приостановки ускорения fw4 и восстановления при остановке
-сверена с `flowoffload_off` и `flowoffload_restore` в
-[`8c6bcdc28b3a`](https://github.com/necronicle/d2k/blob/8c6bcdc28b3aedeca8618ff645215bfd6408047c/files/S99d2k#L2292-L2325).
-Для Keenetic из того же коммита адаптированы
-[`fastnat_off` и `fastnat_restore`](https://github.com/necronicle/d2k/blob/8c6bcdc28b3aedeca8618ff645215bfd6408047c/files/S99d2k#L2147-L2163),
-а также [`_d2k_ppe_rules` и `d2k_ppe_status`](https://github.com/necronicle/d2k/blob/8c6bcdc28b3aedeca8618ff645215bfd6408047c/files/d2k-ppe-deoffload.sh).
-Rust сохраняет первый снимок FastNAT до подтверждённого восстановления,
-переустанавливает правила после событий NDM и проверяет наличие ожидаемых
-правил в обоих семействах. Программный дифференциальный тест сравнивает
-стандартные и пользовательские селекторы PPE для IPv4 и IPv6.
-Из этой же ревизии для Route Gate использована обработка ошибок и повторное
-использование сокета из [`dump_rules`, `lookup_route` и `d2k_routemark_load`](https://github.com/necronicle/d2k/blob/8c6bcdc28b3aedeca8618ff645215bfd6408047c/datapath/routemark_nl.c).
-Фильтр по политике, метке и выходному интерфейсу из
-[`d2k_routemark_gate`](https://github.com/necronicle/d2k/blob/8c6bcdc28b3aedeca8618ff645215bfd6408047c/datapath/routemark.c)
-определяет допуск на Keenetic. На OpenWrt после него по-прежнему выполняются
-дополнительные запросы эффективных маршрутов R2O.
-Из [`fw_family_up`, `fw_family_installed`, `voice_late_rules`, `user_rules_save` и `user_rules_restore`](https://github.com/necronicle/d2k/blob/8c6bcdc28b3aedeca8618ff645215bfd6408047c/files/S99d2k)
-адаптированы исключение метки верификатора из общего пропуска DNS, порядок
-правила MASQUERADE для raw UDP, проверка переходов и покрытия NFQUEUE,
-приём поздних STUN-пакетов и сохранение исключений владельца при
-восстановлении цепочек Keenetic.
-[MIT, Copyright (c) 2026 Necronicle](docs/licenses/d2k.txt).
+Адаптации охватывают чтение журналов DNS, проверки раннего RST и отсутствия
+HTTP-ответа, обработку TLS без SNI, приостановку ускорения fw4, FastNAT и PPE,
+проверки маршрутов, правила DNS и raw UDP, покрытие NFQUEUE, обработку позднего
+STUN и восстановление исключений firewall на Keenetic.
+
+[MIT, Copyright (c) 2026 Necronicle](docs/licenses/traffic-components-mit.txt).
 
 ## Telegram MTProto/WSS-прокси
 
