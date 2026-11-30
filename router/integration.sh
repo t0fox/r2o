@@ -21,6 +21,12 @@ integration_directory() {
     esac
 }
 
+integration_same_file() (
+    integration_identity=$(stat -Lc '%d:%i' "$1" 2>/dev/null) || return 1
+    integration_other_identity=$(stat -Lc '%d:%i' "$2" 2>/dev/null) || return 1
+    [ "$integration_identity" = "$integration_other_identity" ]
+)
+
 integration_digest() {
     if command -v sha256sum >/dev/null 2>&1; then
         integration_sum=$(sha256sum "$1") || return 1
@@ -123,7 +129,7 @@ integration_save_recovery() (
         [ -f "$integration_source" ] && [ -x "$integration_source" ] && [ ! -L "$integration_source" ] || continue
         if integration_exists "$integration_saved"; then
             [ -f "$integration_saved" ] && [ ! -L "$integration_saved" ] || return 1
-            [ ! "$integration_saved" -ef "$integration_source" ] || continue
+            integration_same_file "$integration_saved" "$integration_source" && continue
         fi
         # Никаких дополнительных копий ELF. Ссылка остаётся на том же разделе.
         ln "$integration_source" "$integration_pin/$integration_component" &&
@@ -205,7 +211,7 @@ integration_rc_link_matches() (
     [ -L "$1" ] || return 1
     integration_link_target=$(readlink "$1") || return 1
     [ "$integration_link_target" = "$2" ] ||
-        { [ "$integration_link_target" = ../init.d/r2o ] && [ "${1%/*}/../init.d" -ef "${2%/*}" ]; }
+        { [ "$integration_link_target" = ../init.d/r2o ] && integration_same_file "${1%/*}/../init.d" "${2%/*}"; }
 )
 
 integration_check_rc_links() (
@@ -270,7 +276,7 @@ integration_pid_identity() (
             [ "$integration_exe" = "$ROOT/releases/$integration_release/builds/$integration_kind-linux-$integration_arch" ] || return 1
             if integration_exists "$integration_exe"; then
                 [ -f "$integration_exe" ] && [ ! -L "$integration_exe" ] &&
-                    [ "$integration_proc/exe" -ef "$integration_exe" ] || return 1
+                    integration_same_file "$integration_proc/exe" "$integration_exe" || return 1
             fi
             ;;
     esac
