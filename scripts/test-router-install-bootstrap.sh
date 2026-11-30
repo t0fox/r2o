@@ -88,22 +88,22 @@ cat > "$MOCK/id" <<'EOF'
 [ "${1:-}" = -u ] && { echo 0; exit 0; }
 exec /usr/bin/id "$@"
 EOF
-cat > "$MOCK/stat" <<'EOF'
+cat > "$MOCK/ls" <<'EOF'
 #!/bin/sh
 set -eu
 # Модель root в этой фикстуре применяется только к файлам тестового пользователя.
 case "$*" in
-    '-c %u:%a '*|'-c %u:%h:%a '*)
-        identity=$(command -p stat "$@")
+    '-ldn -- '*)
+        attributes=$(command -p ls "$@")
         uid=$(command -p id -u)
         case "${3:-}" in
             "${R2O_TEST_FIXTURES%/*}"/*)
-                case "$identity" in "$uid":*) identity=0:${identity#*:} ;; esac
+                attributes=$(printf '%s\n' "$attributes" | awk -v uid="$uid" '$3 == uid {$3 = 0} {print}')
                 ;;
         esac
-        printf '%s\n' "$identity"
+        printf '%s\n' "$attributes"
         ;;
-    *) command -p stat "$@" ;;
+    *) command -p ls "$@" ;;
 esac
 EOF
 cat > "$MOCK/uname" <<'EOF'
@@ -114,6 +114,11 @@ EOF
 cat > "$MOCK/df" <<'EOF'
 #!/bin/sh
 set -eu
+if [ "${1:-}" = -PT ] && [ "${TEST_TMPFS:-0}" = 1 ]; then
+    printf 'Filesystem Type 1024-blocks Used Available Capacity Mounted on\n'
+    printf 'mock tmpfs 200000 0 200000 0%% /mock\n'
+    exit 0
+fi
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
 printf 'mock 200000 %s %s 1%% /mock\n' "$((200000 - R2O_TEST_FREE_KB))" "$R2O_TEST_FREE_KB"
 EOF
@@ -378,7 +383,9 @@ printf 'MODE=apply\nTG_ENABLED=1\n' > "$FIXTURE/router/config.default"
 printf 'R2O-STATE-1\n' > "$FIXTURE/router/update-schema"
 chmod 0755 "$FIXTURE/router/"*.sh "$FIXTURE/router/S99r2o" "$FIXTURE/router/S99r2o.shim" "$FIXTURE/router/openwrt-init"
 
-tar -czf "$FIXTURE/r2o-mipsel-openwrt-musl.tar.gz" -C "$FIXTURE" builds router
+# В опубликованных старых архивах записан UID пользователя сборочной машины.
+tar --owner=1001 --group=1001 --numeric-owner -czf "$FIXTURE/r2o-mipsel-openwrt-musl.tar.gz" \
+    -C "$FIXTURE" builds router
 ARCHIVE_SHA=$(sha256sum "$FIXTURE/r2o-mipsel-openwrt-musl.tar.gz" | awk '{print $1}')
 printf '{"release_id":"r2o-bootstrap-test","version":"1","notes":"","assets":{"mipsel-openwrt-musl":{"sha256":"%s"}}}\n' \
     "$ARCHIVE_SHA" > "$FIXTURE/latest.json"
@@ -682,6 +689,12 @@ TEST_FREE_KB=100 run_install > "$CASE/out" 2>&1 && fail 'install continued with 
 grep -q 'места' "$CASE/out" || fail 'low flash failure was not explained'
 grep -q 'r2o-mipsel-openwrt-musl.tar.gz' "$CASE/fetch.log" && fail 'large archive downloaded without flash preflight'
 [ ! -e "$CASE/opt/r2o" ] || fail 'low flash created the installation root'
+
+new_case tmpfs-without-stat
+TEST_TMPFS=1 TEST_FREE_KB=30000 run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'tmpfs was not used with limited flash'; }
+archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
+case "$archive_output" in "$CASE/tmp"/*) ;; *) fail 'archive was staged outside tmpfs' ;; esac
 
 new_case low-ram-disk-staging
 sed -e '/^MemAvailable:/d' \

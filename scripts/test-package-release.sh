@@ -70,6 +70,7 @@ with tarfile.open(sys.argv[2]) as package:
     members = package.getmembers()
     names = [item.name for item in members]
     assert all(item.isfile() or item.isdir() for item in members)
+    assert all(item.uid == 0 and item.gid == 0 for item in members)
     assert names.index("router/controller-applets") < names.index("builds/r2o-controller-linux-mipsel")
     assert names.index("builds/r2o-controller-linux-mipsel") < names.index("builds/r2o-manager-linux-mipsel")
     assert asset["expanded"] == sum(item.size for item in members if item.isfile())

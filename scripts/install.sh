@@ -66,7 +66,7 @@ release_from_slots() {
             die "в $ROOT есть неполная или чужая установка; не меняю её автоматически"
         return 0
     fi
-    [ ! -L "$release_file" ] && [ -f "$release_file" ] || die "небезопасный файл $release_file"
+    integration_regular "$release_file" || die "небезопасный файл $release_file"
     [ "$(sed -n '1p' "$release_file")" = R2O-RELEASE-SLOTS-1 ] ||
         die "неизвестный формат состояния выпусков в $release_file"
     CURRENT_RELEASE=$(sed -n '2p' "$release_file")
@@ -614,40 +614,103 @@ run_router_install() {
     R2O_DIR=$ROOT R2O_INIT_DIR=$INIT_DIR R2O_NDM_DIR=$NDM_DIR \
         R2O_OPENWRT_INIT_DIR=$OPENWRT_INIT_DIR R2O_OPENWRT_RELEASE=$OPENWRT_RELEASE \
         R2O_RUNTIME_DIR=$RUNTIME_DIR R2O_PLATFORM=$PLATFORM \
-        sh "$install_bundle/router/install.sh" "$install_bundle" "$install_release" "$ARCH"
+        integration_run_adapter "$install_bundle/router/install.sh" "$install_bundle" "$install_release" "$ARCH"
 }
 
-bootstrap_owned_dir() {
-    [ -d "$1" ] && [ ! -L "$1" ] || return 1
-    case "$(stat -c '%u:%a' "$1" 2>/dev/null)" in
-        0:[0-7][0145][0145]) return 0 ;;
+# BEGIN EMBEDDED OWNERSHIP CHECKS
+# Синхронизируется командой python3 scripts/bootstrap-pins.py --write.
+INTEGRATION_OWNERSHIP_HELPERS=$(cat <<'R2O_OWNERSHIP'
+integration_owned_path() (
+    [ ! -L "$1" ] || return 1
+    case "$2" in
+        d) [ -d "$1" ] || return 1 ;;
+        -) [ -f "$1" ] || return 1 ;;
         *) return 1 ;;
     esac
-}
+    # Штатный OpenWrt не включает stat. У ls -ldn нужны только права, число ссылок и UID.
+    integration_metadata=$(LC_ALL=C ls -ldn -- "$1") || return 1
+    read -r integration_mode integration_links integration_uid _ <<EOF
+$integration_metadata
+EOF
+    [ "$integration_uid" = "$(id -u)" ] || return 1
+    case "$integration_mode" in "$2"????-??-?*) ;; *) return 1 ;; esac
+    [ "$2" = d ] || [ "$integration_links" = 1 ]
+)
 
-bootstrap_owned_file() {
-    [ -f "$1" ] && [ ! -L "$1" ] || return 1
-    case "$(stat -c '%u:%h:%a' "$1" 2>/dev/null)" in
-        0:1:[0-7][0145][0145]) return 0 ;;
-        *) return 1 ;;
-    esac
-}
+integration_regular() { integration_owned_path "$1" -; }
+integration_directory() { integration_owned_path "$1" d; }
+
+integration_same_file() (
+    if integration_identity=$(stat -Lc '%d:%i' "$1" 2>/dev/null) &&
+        integration_other_identity=$(stat -Lc '%d:%i' "$2" 2>/dev/null); then
+        [ -n "$integration_identity" ] && [ "$integration_identity" = "$integration_other_identity" ]
+    else
+        # BusyBox OpenWrt сравнивает устройство и inode через test -ef.
+        # shellcheck disable=SC3013
+        [ "$1" -ef "$2" ] 2>/dev/null
+    fi
+)
+R2O_OWNERSHIP
+)
+eval "$INTEGRATION_OWNERSHIP_HELPERS"
+# END EMBEDDED OWNERSHIP CHECKS
+
+# BEGIN LEGACY ADAPTER
+integration_run_adapter() (
+    integration_adapter=$1
+    shift
+    integration_library=${integration_adapter%/*}/integration.sh
+    if ! stat -c '%u:%a' "$integration_adapter" >/dev/null 2>&1 &&
+        integration_regular "$integration_library" &&
+        integration_hash=$(sha256sum "$integration_library"); then
+        # Старые официальные выпуски требуют stat. Подменяем только проверки в частной копии.
+        case "${integration_hash%% *}" in
+            da600dea6667d5aafc16d77c3869026cbed864c446160b58173df131d0a3a03f|\
+            a09fb7aced625965484e5d27069dee0a071fa680799bb9066651a4b5fec3eca0|\
+            b42376413b552d2f1ea210a184b8cb958643e36f20b0f4a672038da0d5830288)
+                integration_name=${integration_adapter##*/}
+                if [ "$integration_name" = install.sh ]; then
+                    adapter_hash=$(sha256sum "$integration_adapter") || return 1
+                    if [ "${adapter_hash%% *}" != 6956305cc60e55e9379837e67cfb30f226d143606bc6ebdd70a851d9260271c2 ]; then
+                        exec sh "$integration_adapter" "$@"
+                    fi
+                fi
+                integration_compat=$(mktemp -d "${TMPDIR:-/tmp}/r2o-adapter.XXXXXX") || return 1
+                trap 'rm -rf "$integration_compat"' EXIT
+                { cat "$integration_library" && printf '\n%s\n' "$INTEGRATION_OWNERSHIP_HELPERS"; } \
+                    > "$integration_compat/integration.sh" || return 1
+                if [ "$integration_name" = install.sh ]; then
+                    # Оставляем проверенный пакет на месте, перенаправляем только загрузку помощника.
+                    sed 's|^\. "\$BUNDLE/router/integration\.sh"$|. "$R2O_LEGACY_INTEGRATION"|' \
+                        "$integration_adapter" > "$integration_compat/install.sh" &&
+                        grep -Fxq '. "$R2O_LEGACY_INTEGRATION"' "$integration_compat/install.sh" || return 1
+                else
+                    cp "$integration_adapter" "$integration_compat/uninstall.sh" || return 1
+                fi
+                R2O_LEGACY_INTEGRATION=$integration_compat/integration.sh \
+                    sh "$integration_compat/$integration_name" "$@"
+                return $? ;;
+        esac
+    fi
+    exec sh "$integration_adapter" "$@"
+)
+# END LEGACY ADAPTER
 
 resume_stopped_uninstall() {
     stopped_marker=$ROOT/.integration/stopped
     [ -e "$stopped_marker" ] || [ -L "$stopped_marker" ] || return 0
     for owned_dir in "$ROOT" "$ROOT/.integration"; do
-        bootstrap_owned_dir "$owned_dir" || die "небезопасный каталог восстановления: $owned_dir"
+        integration_directory "$owned_dir" || die "небезопасный каталог восстановления: $owned_dir"
     done
     for owned_file in "$stopped_marker" "$ROOT/.integration/uninstall.sh" "$ROOT/.integration/integration.sh"; do
-        bootstrap_owned_file "$owned_file" || die "нет безопасного файла восстановления: $owned_file"
+        integration_regular "$owned_file" || die "нет безопасного файла восстановления: $owned_file"
     done
     [ "$(cat "$stopped_marker")" = R2O-INTEGRATION-STOPPED-1 ] ||
         die 'повреждена запись предыдущего удаления'
     say 'завершаю ранее подтверждённое удаление R2O'
     R2O_DIR=$ROOT R2O_INIT_DIR=$INIT_DIR R2O_NDM_DIR=$NDM_DIR \
         R2O_OPENWRT_INIT_DIR=$OPENWRT_INIT_DIR R2O_RUNTIME_DIR=$RUNTIME_DIR R2O_PLATFORM=$PLATFORM \
-        sh "$ROOT/.integration/uninstall.sh" --yes ||
+        integration_run_adapter "$ROOT/.integration/uninstall.sh" --yes ||
         die 'предыдущее удаление не завершено; сохранены данные для повторной попытки'
 }
 
@@ -689,7 +752,7 @@ rollback_failed_install() {
     if [ -f "$new_uninstall" ] && [ ! -L "$new_uninstall" ]; then
         R2O_DIR=$ROOT R2O_INIT_DIR=$INIT_DIR R2O_OPENWRT_INIT_DIR=$OPENWRT_INIT_DIR \
             R2O_OPENWRT_RELEASE=$OPENWRT_RELEASE R2O_RUNTIME_DIR=$RUNTIME_DIR R2O_NDM_DIR=$NDM_DIR \
-            R2O_PLATFORM=$PLATFORM sh "$new_uninstall" --yes >/dev/null 2>&1 ||
+            R2O_PLATFORM=$PLATFORM integration_run_adapter "$new_uninstall" --yes >/dev/null 2>&1 ||
             say 'не удалось автоматически очистить неудачную первую установку'
     fi
 }
@@ -754,6 +817,9 @@ case "$ROOT" in
     *) die 'каталог установки должен быть абсолютным каталогом r2o, например /opt/r2o' ;;
 esac
 case "$ROOT" in *'/../'*|*/..|*'/./'*|*/.) die "небезопасный каталог установки: $ROOT" ;; esac
+if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
+    integration_directory "$ROOT" || die "небезопасный каталог установки: $ROOT"
+fi
 storage_anchor
 # Оставшийся после SIGKILL staging на flash убираем, но только старый:
 # свежий каталог может принадлежать параллельному установщику.
@@ -775,10 +841,10 @@ if [ -n "$CURRENT_RELEASE" ]; then
         active_bundle=$ROOT/releases/$CURRENT_RELEASE
         for active_dir in "$ROOT" "$ROOT/.integration" "$ROOT/.integration/pending" \
             "$ROOT/releases" "$active_bundle" "$active_bundle/router"; do
-            bootstrap_owned_dir "$active_dir" || die "небезопасный каталог восстановления: $active_dir"
+            integration_directory "$active_dir" || die "небезопасный каталог восстановления: $active_dir"
         done
-        bootstrap_owned_file "$active_bundle/router/install.sh" &&
-            bootstrap_owned_file "$active_bundle/router/integration.sh" ||
+        integration_regular "$active_bundle/router/install.sh" &&
+            integration_regular "$active_bundle/router/integration.sh" ||
             die 'безопасный адаптер для восстановления установки недоступен'
         say 'возобновляю интеграцию уже активированного выпуска'
         run_router_install "$active_bundle" "$CURRENT_RELEASE" ||
@@ -902,7 +968,8 @@ archive_kb=$(((archive_bytes + 1023) / 1024))
 memory_kb=$(memory_available_kb)
 flash_kb=$(free_kb "$STORAGE_PATH")
 tmpfs_kb=0
-if [ "$(stat -f -c '%t' "$TMP" 2>/dev/null || true)" = 1021994 ]; then
+tmpfs_type=$(df -PT "$TMP" 2>/dev/null | awk 'NR == 2 { print $2 }')
+if [ "$tmpfs_type" = tmpfs ] || [ "$(stat -f -c '%t' "$TMP" 2>/dev/null || true)" = 1021994 ]; then
     tmpfs_kb=$(free_kb "$TMP")
 fi
 extra_archive_kb=$archive_kb
@@ -972,7 +1039,7 @@ fi
 [ "$memory_kb" -ge "$exact_ram_need" ] || die "после проверки осталось мало RAM: нужно $exact_ram_need КиБ, доступно $memory_kb КиБ"
 
 mkdir -m 0700 "$BUNDLE" || die 'не удалось создать каталог распаковки'
-tar -xzf "$ARCHIVE" -C "$BUNDLE" || die 'не удалось распаковать подписанный выпуск'
+tar -xozf "$ARCHIVE" -C "$BUNDLE" || die 'не удалось распаковать подписанный выпуск'
 for required_file in \
     "$BUNDLE/builds/r2o-manager-linux-$ARCH" "$BUNDLE/router/install.sh" \
     "$BUNDLE/router/uninstall.sh" "$BUNDLE/router/config.default" \

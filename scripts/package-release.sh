@@ -82,7 +82,7 @@ for ARCH do
     archive="$OUT/r2o-$ARCH.tar.gz"
     # Маркер applets должен быть прочитан до бинарников. Старые менеджеры
     # по-прежнему получают обычные tar-записи без ссылок и новый SHA-256.
-    tar --sort=name -czf "$archive" -C "$STAGE" router builds
+    tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$STAGE" router builds
     digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
     archive_size=$(wc -c < "$archive" | tr -d ' ')
     [ "$archive_size" -le 268435456 ] || {

@@ -5,27 +5,38 @@ integration_exists() {
     [ -e "$1" ] || [ -L "$1" ]
 }
 
-integration_regular() {
-    [ -f "$1" ] && [ ! -L "$1" ] || return 1
-    case "$(stat -c '%u:%h:%a' "$1" 2>/dev/null)" in
-        "$(id -u)":1:[0-7][0145][0145]) return 0 ;;
+# BEGIN OWNERSHIP CHECKS
+integration_owned_path() (
+    [ ! -L "$1" ] || return 1
+    case "$2" in
+        d) [ -d "$1" ] || return 1 ;;
+        -) [ -f "$1" ] || return 1 ;;
         *) return 1 ;;
     esac
-}
+    # Штатный OpenWrt не включает stat. У ls -ldn нужны только права, число ссылок и UID.
+    integration_metadata=$(LC_ALL=C ls -ldn -- "$1") || return 1
+    read -r integration_mode integration_links integration_uid _ <<EOF
+$integration_metadata
+EOF
+    [ "$integration_uid" = "$(id -u)" ] || return 1
+    case "$integration_mode" in "$2"????-??-?*) ;; *) return 1 ;; esac
+    [ "$2" = d ] || [ "$integration_links" = 1 ]
+)
 
-integration_directory() {
-    [ -d "$1" ] && [ ! -L "$1" ] || return 1
-    case "$(stat -c '%u:%a' "$1" 2>/dev/null)" in
-        "$(id -u)":[0-7][0145][0145]) return 0 ;;
-        *) return 1 ;;
-    esac
-}
+integration_regular() { integration_owned_path "$1" -; }
+integration_directory() { integration_owned_path "$1" d; }
 
 integration_same_file() (
-    integration_identity=$(stat -Lc '%d:%i' "$1" 2>/dev/null) || return 1
-    integration_other_identity=$(stat -Lc '%d:%i' "$2" 2>/dev/null) || return 1
-    [ "$integration_identity" = "$integration_other_identity" ]
+    if integration_identity=$(stat -Lc '%d:%i' "$1" 2>/dev/null) &&
+        integration_other_identity=$(stat -Lc '%d:%i' "$2" 2>/dev/null); then
+        [ -n "$integration_identity" ] && [ "$integration_identity" = "$integration_other_identity" ]
+    else
+        # BusyBox OpenWrt сравнивает устройство и inode через test -ef.
+        # shellcheck disable=SC3013
+        [ "$1" -ef "$2" ] 2>/dev/null
+    fi
 )
+# END OWNERSHIP CHECKS
 
 integration_digest() {
     if command -v sha256sum >/dev/null 2>&1; then

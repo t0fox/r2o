@@ -22,6 +22,12 @@ TEST_BIN=$TEMP/bin
 mkdir -p "$BUNDLE/builds" "$BUNDLE/router" "$INIT_DIR" "$OPENWRT_INIT_DIR" "$OPENWRT_RC_DIR" "$NDM_DIR" "$RUNTIME_DIR" "$TEST_BIN"
 printf 'MODE=off\nTG_ENABLED=0\n' > "$OFF_CONFIG"
 printf 'DISTRIB_ID="OpenWrt"\n' > "$OPENWRT_RELEASE"
+cat > "$TEST_BIN/stat" <<'EOF'
+#!/bin/sh
+# Профиль штатного OpenWrt без апплета stat.
+exit 127
+EOF
+chmod 0755 "$TEST_BIN/stat"
 cat > "$TEST_BIN/ip" <<'EOF'
 #!/bin/sh
 [ "$*" = '-4 -o addr show scope global' ] || exit 2
@@ -185,9 +191,8 @@ grep -qx 'PANEL_LISTEN=0.0.0.0:8090' "$INSTALL_ROOT/config" || {
     echo "обновление перезаписало явно настроенный PANEL_LISTEN" >&2
     exit 1
 }
-manager_identity=$(stat -c '%d:%i' "$INSTALL_ROOT/r2o-manager")
-controller_identity=$(stat -c '%d:%i' "$INSTALL_ROOT/releases/r2o-install-test2/builds/r2o-controller-linux-testhost")
-[ "$manager_identity" = "$controller_identity" ] || {
+# shellcheck disable=SC3013 # BusyBox на OpenWrt сравнивает устройство и inode через test -ef.
+[ "$INSTALL_ROOT/r2o-manager" -ef "$INSTALL_ROOT/releases/r2o-install-test2/builds/r2o-controller-linux-testhost" ] || {
     echo "менеджер не использует общий исполняемый файл контроллера" >&2
     exit 1
 }
@@ -329,6 +334,15 @@ sh "$ROOT/scripts/uninstall.sh" --yes
 sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-after-cleanup testhost
 cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
 
+# Обычный каталог проходит проверку без stat, доступный другим для записи остаётся защищённым.
+chmod 0775 "$INSTALL_ROOT"
+if sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-after-cleanup testhost ||
+    sh "$ROOT/scripts/uninstall.sh" --yes; then
+    echo 'принят каталог установки с доступом на запись для группы' >&2
+    exit 1
+fi
+chmod 0755 "$INSTALL_ROOT"
+
 # Отказ записи аварийных данных не должен прерывать update-start до запуска служб.
 mkdir -p "$INSTALL_ROOT/log"
 mv "$INSTALL_ROOT/.integration" "$TEMP/recovery-backup"
@@ -373,3 +387,31 @@ rm "$TEST_BIN/rm"
 sh "$ROOT/scripts/uninstall.sh" --yes
 [ ! -e "$INSTALL_ROOT" ] && [ ! -e "$NDM_DIR/001-r2o.sh" ]
 echo 'Проверены оставшийся официальный init, повтор установки, сбой firewall и удаление без активного каталога'
+
+mkdir "$TEMP/foreign-root"
+printf 'данные владельца\n' > "$TEMP/foreign-root/config"
+ln -s "$TEMP/foreign-root" "$INSTALL_ROOT"
+if sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-symlink testhost ||
+    sh "$ROOT/scripts/uninstall.sh" --yes; then
+    echo 'принята символическая ссылка вместо каталога установки' >&2
+    exit 1
+fi
+grep -Fxq 'данные владельца' "$TEMP/foreign-root/config"
+rm "$INSTALL_ROOT"
+
+if [ -n "${R2O_OLD_INTEGRATION:-}" ]; then
+    for location in active rescue; do
+        release=r2o-install-old-$location
+        sh "$ROOT/router/install.sh" "$BUNDLE" "$release" testhost
+        active_router=$INSTALL_ROOT/releases/$release/router
+        if [ "$location" = active ]; then
+            cp "$R2O_OLD_INTEGRATION" "$active_router/integration.sh"
+        else
+            cp "$R2O_OLD_INTEGRATION" "$INSTALL_ROOT/.integration/integration.sh"
+            mv "${active_router%/*}" "$TEMP/unavailable-$location"
+        fi
+        sh "$ROOT/scripts/uninstall.sh" --yes
+        [ ! -e "$INSTALL_ROOT" ] && [ ! -e "$OPENWRT_INIT_DIR/r2o" ]
+    done
+    echo 'Проверено удаление предыдущего официального выпуска без stat'
+fi
