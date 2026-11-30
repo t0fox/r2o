@@ -251,6 +251,20 @@ pub enum DnsTcpProtocol {
 }
 
 impl FetchResult {
+    /// Only the TLS-only and ClientHello replay probes may finish at this level.
+    /// An HTTP status or body belongs to the application verifier.
+    pub fn verified_tls_only(&self) -> bool {
+        self.handshake_verified
+            && self.dns_probe.is_none()
+            && self.status == 0
+            && self.body_bytes == 0
+            && self.body_expected.is_none()
+            && !self.chunked
+            && !self.body_has_length
+            && self.r2o_volume_observation.status == 0
+            && !self.r2o_volume_observation.local_limit
+    }
+
     pub fn verified_dns_reply(&self) -> bool {
         self.dns_probe.is_some()
             && self.tls.is_some()

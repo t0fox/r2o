@@ -9447,6 +9447,11 @@ fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> boo
             .is_none_or(|accepted| accepted && fetch.peer_name_ok == Some(true))
         && fetch.complete
         && fetch.application_verified
+        && !fetch.r2o_volume_observation.local_limit
+        && (matches!(fetch.status, 101 | 204 | 304)
+            || fetch
+                .body_expected
+                .is_none_or(|expected| expected == fetch.body_bytes))
         && (fetch.status == 101 || (200..600).contains(&fetch.status))
         && !fetch.cloudflare_challenge
         && !matches!(
@@ -9460,7 +9465,6 @@ fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> boo
 fn r2o_named_https_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool {
     fetch.peer_name_ok == Some(true)
         && fetch.dns_probe.is_none()
-        && !fetch.r2o_volume_observation.local_limit
         && r2o_verified_http_response(fetch)
 }
 
@@ -9473,7 +9477,7 @@ fn r2o_family_recovery_decision(
         if fetch.dns_probe.is_some() {
             return fetch.verified_dns_reply();
         }
-        fetch.handshake_verified || r2o_verified_http_response(fetch)
+        fetch.verified_tls_only() || r2o_verified_http_response(fetch)
     });
     if response_complete && applied {
         R2oFamilyRecoveryDecision::Verified
@@ -9655,7 +9659,7 @@ fn r2o_confirmed_proof_forget(target: &r2o_controller::discovery::DiscoveryTarge
 fn r2o_confirmed_verified_by(result: &Result<r2o_controller::fetch::FetchResult, String>) -> u8 {
     match result {
         Ok(fetch) if fetch.r2o_volume_observation.replay_proof => R2O_D2K_VERBY_REPLAY_HANDSHAKE,
-        Ok(fetch) if fetch.handshake_verified => R2O_D2K_VERBY_PROBE_HANDSHAKE,
+        Ok(fetch) if fetch.verified_tls_only() => R2O_D2K_VERBY_PROBE_HANDSHAKE,
         _ => R2O_D2K_VERBY_PROBE,
     }
 }
@@ -9670,13 +9674,27 @@ fn r2o_confirm_discovery_outcome(
         .plan_text
         .as_deref()
         .is_some_and(|text| text.lines().any(|line| line.starts_with("scope ")));
-    if scoped_order && (!applied || !result.as_ref().is_ok_and(r2o_named_https_verified)) {
+    let rx_body_cut = outcome.volume_recovery
+        && outcome
+            .volume_fingerprint
+            .as_ref()
+            .is_some_and(|fingerprint| {
+                fingerprint
+                    .signals
+                    .iter()
+                    .any(|signal| signal.kind == "rx-volume")
+            });
+    if (scoped_order || rx_body_cut)
+        && (!applied || !result.as_ref().is_ok_and(r2o_named_https_verified))
+    {
         outcome.plan_text = None;
         outcome.retry_after = Some(R2O_DISCOVERY_FAILURE_RETRY);
         r2o_confirmed_proof_forget(&outcome.target);
-        outcome
-            .detail
-            .push_str("; порядок TCP не получил полного HTTPS-подтверждения");
+        outcome.detail.push_str(if scoped_order {
+            "; порядок TCP не получил полного HTTPS-подтверждения"
+        } else {
+            "; восстановление загрузки не подтверждено полным HTTPS-ответом"
+        });
         return outcome;
     }
     outcome.budget_mark = r2o_budget_mark_from_result(&result);
@@ -10724,13 +10742,7 @@ fn r2o_discovery_attempt_result(
         Ok(fetch) if evidence.transport_established && r2o_named_https_verified(fetch) => {
             Application
         }
-        Ok(fetch)
-            if fetch.handshake_verified
-                && r2o_family_recovery_decision(result, applied)
-                    == R2oFamilyRecoveryDecision::Verified =>
-        {
-            Handshake
-        }
+        Ok(fetch) if fetch.handshake_verified => Handshake,
         _ => Unknown,
     }
 }
@@ -15437,6 +15449,7 @@ fn r2o_discovery_verify_snapshot(
     match result {
         Ok(fetch) => {
             let dns_reply = fetch.verified_dns_reply();
+            let http_reply = fetch.dns_probe.is_none() && r2o_verified_http_response(fetch);
             let level = if fetch.dns_probe.is_some() {
                 if dns_reply {
                     r2o_controller::live::D2K_VER_APPLICATION
@@ -15445,7 +15458,7 @@ fn r2o_discovery_verify_snapshot(
                 } else {
                     r2o_controller::live::D2K_VER_TRANSPORT
                 }
-            } else if fetch.complete && fetch.application_verified {
+            } else if http_reply {
                 r2o_controller::live::D2K_VER_APPLICATION
             } else if fetch.handshake_verified || fetch.tls.is_some() {
                 r2o_controller::live::D2K_VER_HANDSHAKE
@@ -15454,14 +15467,16 @@ fn r2o_discovery_verify_snapshot(
             };
             R2oDiscoveryVerify {
                 applied,
-                verified: verified && (fetch.dns_probe.is_none() || dns_reply),
+                verified: verified
+                    && applied
+                    && (dns_reply || http_reply || fetch.verified_tls_only()),
                 level,
                 status: i32::from(fetch.status),
                 dns_reply,
                 reason: fetch.reason.clone().unwrap_or_else(|| {
                     if dns_reply {
                         "локальная проба получила корректный DNS-ответ".into()
-                    } else if fetch.complete && fetch.application_verified {
+                    } else if http_reply {
                         format!("локальная проба получила ответ HTTP {}", fetch.status)
                     } else if fetch.handshake_verified {
                         "локальная проба подтвердила рукопожатие".into()
@@ -15473,7 +15488,7 @@ fn r2o_discovery_verify_snapshot(
         }
         Err(error) => R2oDiscoveryVerify {
             applied,
-            verified,
+            verified: false,
             level: if transport_established {
                 r2o_controller::live::D2K_VER_TRANSPORT
             } else {
@@ -15706,16 +15721,14 @@ fn r2o_discovery_plan_result(
         Ok(fetch) if fetch.dns_probe.is_some() => {
             "Датапат не подтвердил применение плана к DNS-пробе.".into()
         }
-        Ok(fetch)
-            if verified && applied && fetch.handshake_verified && !fetch.application_verified =>
-        {
+        Ok(fetch) if verified && applied && fetch.verified_tls_only() => {
             if fetch.tls.is_some() {
                 "Локальная проба с планом завершила TLS-рукопожатие.".into()
             } else {
                 "Локальная проба с планом получила ServerHello на повтор ClientHello.".into()
             }
         }
-        Ok(fetch) if verified && applied && fetch.complete && fetch.application_verified => {
+        Ok(fetch) if verified && applied && r2o_verified_http_response(fetch) => {
             format!(
                 "локальная проба с планом получила полный HTTPS-ответ HTTP {}",
                 fetch.status
@@ -25161,6 +25174,17 @@ fn r2o_discovery_volume_recovery(
         return false;
     }
 
+    let rx_body_cut = search.rx.evidence.as_ref().is_some_and(|evidence| {
+        evidence.domain == r2o_controller::r2o_volume::R2oVolumeRxDomain::HttpBody
+    });
+    let verifies_transfer = |result: &Result<r2o_controller::fetch::FetchResult, String>,
+                             applied| {
+        if rx_body_cut {
+            applied && result.as_ref().is_ok_and(r2o_named_https_verified)
+        } else {
+            r2o_family_recovery_decision(result, applied) == R2oFamilyRecoveryDecision::Verified
+        }
+    };
     outcome.direct_clear = false;
     outcome.volume_recovery = true;
     outcome.group_block_proven = true;
@@ -25249,8 +25273,7 @@ fn r2o_discovery_volume_recovery(
             attempt_started,
         );
         probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
-        let verified =
-            r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified;
+        let verified = verifies_transfer(&result, applied);
         live_searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -25366,8 +25389,7 @@ fn r2o_discovery_volume_recovery(
             attempt_started,
         );
         probe_counts.candidates = probe_counts.candidates.saturating_add(attempts);
-        let verified =
-            r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified;
+        let verified = verifies_transfer(&result, applied);
         live_searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -25568,7 +25590,8 @@ fn r2o_discovery_volume_recovery(
             applied,
             tx_ladder_requires_packet_budget,
         ) == R2oFamilyRecoveryDecision::Verified
-            && ladder_gate.is_none();
+            && ladder_gate.is_none()
+            && (!rx_body_cut || result.as_ref().is_ok_and(r2o_named_https_verified));
         live_searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -55447,6 +55470,9 @@ mod tests {
         let mut replay_proof = fetch.clone();
         replay_proof.tls = None;
         replay_proof.status = 0;
+        replay_proof.body_bytes = 0;
+        replay_proof.body_expected = None;
+        replay_proof.body_has_length = false;
         replay_proof.complete = false;
         replay_proof.application_verified = false;
         replay_proof.handshake_verified = true;
@@ -58178,6 +58204,33 @@ mod tests {
             super::r2o_discovery_attempt_result(&result, true, dropped, true),
             LocalError
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_https_body_with_handshake_keeps_only_handshake_evidence() {
+        let mut fetch = r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.handshake_verified = true;
+        fetch.body_expected = Some(65_536);
+        fetch.body_bytes = 16_384;
+        for complete in [false, true] {
+            fetch.complete = complete;
+            assert!(!fetch.verified_tls_only());
+            assert!(!super::r2o_named_https_verified(&fetch));
+            let result = Ok(fetch.clone());
+            assert_eq!(
+                super::r2o_family_recovery_decision(&result, true),
+                super::R2oFamilyRecoveryDecision::Reclassify
+            );
+            let snapshot = super::r2o_discovery_verify_snapshot(&result, true, true, true);
+            assert!(!snapshot.verified);
+            assert_eq!(snapshot.level, r2o_controller::live::D2K_VER_HANDSHAKE);
+        }
+        fetch.body_bytes = 65_536;
+        assert!(super::r2o_named_https_verified(&fetch));
+        fetch.r2o_volume_observation.local_limit = true;
+        assert!(!super::r2o_named_https_verified(&fetch));
     }
 
     #[cfg(unix)]
