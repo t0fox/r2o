@@ -122,14 +122,146 @@ impl Growth {
     }
 }
 
+pub(super) struct ProcCpuStat {
+    name: String,
+    pub(super) start_ticks: u64,
+    cpu_ticks: Option<u64>,
+}
+
+impl ProcCpuStat {
+    pub(super) fn read(base: &Path) -> Option<Self> {
+        Self::parse(&fs::read_to_string(base.join("stat")).ok()?)
+    }
+
+    fn parse(stat: &str) -> Option<Self> {
+        // comm между скобками может содержать пробелы и закрывающую скобку.
+        let (_, stat) = stat.split_once('(')?;
+        let (name, stat) = stat.rsplit_once(')')?;
+        let mut fields = stat.split_ascii_whitespace();
+        let user = fields.nth(11)?.parse::<u64>().ok();
+        let system = fields.next()?.parse::<u64>().ok();
+        Some(Self {
+            name: name.to_owned(),
+            start_ticks: fields.nth(6)?.parse().ok()?,
+            cpu_ticks: user
+                .zip(system)
+                .and_then(|(user, system)| user.checked_add(system)),
+        })
+    }
+}
+
 pub(super) fn start_ticks(base: &Path) -> Option<u64> {
-    let stat = fs::read_to_string(base.join("stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    Some(ProcCpuStat::read(base)?.start_ticks)
+}
+
+const CPU_THREAD_SAMPLE_LIMIT: usize = 192;
+const CPU_THREAD_REPORT_LIMIT: usize = 16;
+
+#[derive(Default)]
+pub(super) struct ProcessCpu {
+    previous: Option<CpuWindow>,
+}
+
+struct CpuWindow {
+    pid: u64,
+    start_ticks: u64,
+    cpu_ticks: Option<u64>,
+    mono_ms: u64,
+    threads: Vec<(u64, u64, u64)>,
+}
+
+pub(super) struct CpuReading {
+    pub(super) cpu_ticks: Option<u64>,
+    pub(super) cpu_pct: Option<f64>,
+    pub(super) threads: Value,
+}
+
+impl ProcessCpu {
+    pub(super) fn sample(
+        &mut self,
+        base: &Path,
+        pid: u64,
+        process: Option<ProcCpuStat>,
+        mono_ms: u64,
+        ticks_per_second: Option<u64>,
+    ) -> Option<CpuReading> {
+        let previous = self.previous.take();
+        let process = process?;
+        let previous = previous.as_ref().filter(|old| {
+            old.pid == pid && old.start_ticks == process.start_ticks && old.mono_ms < mono_ms
+        });
+        let cpu_pct = |old: Option<u64>, ticks: Option<u64>| {
+            let ticks = ticks?.checked_sub(old?)?;
+            let elapsed_ms = mono_ms - previous?.mono_ms;
+            let pct = ticks as f64 * 100_000.0 / (ticks_per_second? as f64 * elapsed_ms as f64);
+            Some((pct * 100.0).round() / 100.0)
+        };
+        let mut window = CpuWindow {
+            pid,
+            start_ticks: process.start_ticks,
+            cpu_ticks: process.cpu_ticks,
+            mono_ms,
+            threads: Vec::new(),
+        };
+        let mut threads = Vec::new();
+        if let Ok(entries) = fs::read_dir(base.join("task")) {
+            for entry in entries.take(CPU_THREAD_SAMPLE_LIMIT).flatten() {
+                let Some(tid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|id| id.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let Some(stat) = ProcCpuStat::read(&entry.path()) else {
+                    continue;
+                };
+                let Some(ticks) = stat.cpu_ticks else {
+                    continue;
+                };
+                let old_ticks = previous.and_then(|old| {
+                    let index = old
+                        .threads
+                        .binary_search_by_key(&tid, |&(id, _, _)| id)
+                        .ok()?;
+                    let (_, started, ticks) = old.threads[index];
+                    (started == stat.start_ticks).then_some(ticks)
+                });
+                let percent = cpu_pct(old_ticks, Some(ticks));
+                window.threads.push((tid, stat.start_ticks, ticks));
+                threads.push((tid, stat, percent));
+            }
+        }
+        window.threads.sort_unstable_by_key(|&(tid, _, _)| tid);
+        threads.sort_unstable_by(|(id_a, a, pct_a), (id_b, b, pct_b)| {
+            pct_b
+                .unwrap_or(-1.0)
+                .total_cmp(&pct_a.unwrap_or(-1.0))
+                .then_with(|| b.cpu_ticks.cmp(&a.cpu_ticks))
+                .then_with(|| id_a.cmp(id_b))
+        });
+        let reading = CpuReading {
+            cpu_ticks: process.cpu_ticks,
+            cpu_pct: cpu_pct(previous.and_then(|old| old.cpu_ticks), process.cpu_ticks),
+            threads: Value::Array(threads.into_iter().take(CPU_THREAD_REPORT_LIMIT).map(|(tid, stat, percent)| {
+                json!({"tid": tid, "name": stat.name, "cpu_ticks": stat.cpu_ticks, "cpu_pct": percent})
+            }).collect()),
+        };
+        self.previous = Some(window);
+        Some(reading)
+    }
+}
+
+pub(super) fn cpu_ticks_per_second() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        u64::try_from(hz).ok().filter(|&hz| hz != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 pub(super) fn anonymous(
@@ -290,6 +422,44 @@ pub(super) fn linkage(path: &Path) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_stats_measure_live_threads_and_ignore_reused_ids() {
+        let base = std::env::temp_dir().join(format!("r2o-diag-cpu-{}", std::process::id()));
+        let worker = base.join("task/42");
+        fs::create_dir_all(&worker).unwrap();
+        let stat = |name, user: u64, system: u64, start: u64| {
+            format!("42 ({name}) R 0 0 0 0 0 0 0 0 0 0 {user} {system} 0 0 0 0 1 0 {start}")
+        };
+        let sample = |cpu: &mut ProcessCpu, mono_ms, user, start, tid_start| {
+            fs::write(
+                worker.join("stat"),
+                stat("worker ) name", user, 10, tid_start),
+            )
+            .unwrap();
+            let process = ProcCpuStat::parse(&stat("controller", user * 2, 20, start));
+            cpu.sample(&base, 41, process, mono_ms, Some(100)).unwrap()
+        };
+        let mut cpu = ProcessCpu::default();
+        let first = sample(&mut cpu, 0, 10, 1, 2);
+        assert_eq!(first.cpu_ticks, Some(40));
+        assert_eq!(first.cpu_pct, None);
+        assert_eq!(first.threads[0]["name"], "worker ) name");
+        assert!(first.threads[0]["cpu_pct"].is_null());
+
+        let active = sample(&mut cpu, 1_000, 85, 1, 2);
+        assert_eq!(active.cpu_pct, Some(150.0));
+        assert_eq!(active.threads[0]["cpu_pct"], json!(75.0));
+
+        let new_worker = sample(&mut cpu, 2_000, 110, 1, 3);
+        assert_eq!(new_worker.cpu_pct, Some(50.0));
+        assert!(new_worker.threads[0]["cpu_pct"].is_null());
+
+        let new_process = sample(&mut cpu, 3_000, 150, 2, 3);
+        assert_eq!(new_process.cpu_pct, None);
+        assert!(new_process.threads[0]["cpu_pct"].is_null());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     fn point(index: u64) -> Measurement {
         Measurement {

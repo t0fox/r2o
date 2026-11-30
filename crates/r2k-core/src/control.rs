@@ -435,7 +435,15 @@ impl NfqueueStats {
 }
 
 /// Поля procfs для одной зарегистрированной NFQUEUE.
-pub fn nfqueue_kernel_entry(text: &str, queue: u16) -> Option<(u32, u32)> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NfqueueKernelEntry {
+    pub owner: u32,
+    pub depth: u32,
+    pub kernel_drops: Option<u32>,
+    pub userspace_drops: Option<u32>,
+}
+
+pub fn nfqueue_kernel_stats(text: &str, queue: u16) -> Option<NfqueueKernelEntry> {
     text.lines().find_map(|line| {
         let mut fields = line.split_ascii_whitespace();
         if fields.next()?.parse::<u16>().ok()? != queue {
@@ -443,8 +451,19 @@ pub fn nfqueue_kernel_entry(text: &str, queue: u16) -> Option<(u32, u32)> {
         }
         let owner = fields.next()?.parse::<u32>().ok()?;
         let depth = fields.next()?.parse::<u32>().ok()?;
-        (owner != 0).then_some((owner, depth))
+        let mut drops = fields.skip(2);
+        (owner != 0).then(|| NfqueueKernelEntry {
+            owner,
+            depth,
+            kernel_drops: drops.next().and_then(|value| value.parse().ok()),
+            userspace_drops: drops.next().and_then(|value| value.parse().ok()),
+        })
     })
+}
+
+pub fn nfqueue_kernel_entry(text: &str, queue: u16) -> Option<(u32, u32)> {
+    let entry = nfqueue_kernel_stats(text, queue)?;
+    Some((entry.owner, entry.depth))
 }
 
 #[cfg(test)]

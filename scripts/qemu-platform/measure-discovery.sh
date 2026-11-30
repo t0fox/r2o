@@ -21,7 +21,7 @@ measure_discovery() (
     watcher=$6
     daemon=$7
     ! discovery_catalog_has "$host" "$measure_root" || exit 1
-    started=$(discovery_clock_cs)
+    started=${8:-$(discovery_clock_cs)}
     deadline=$((started + 9500))
     (
         while ! discovery_catalog_has "$host" "$measure_root"; do

@@ -21382,6 +21382,12 @@ group_block_proven: false,
                 worker_live.fetch_add(1, Ordering::AcqRel);
                 let live_for_failure = Arc::clone(&worker_live);
                 let spawned = r2o_spawn_worker_thread("r2o-discovery", move || {
+                    // Linux применяет nice к текущему потоку. Клиентский Datapath
+                    // и управляющие потоки продолжают работать с прежним приоритетом.
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        libc::nice(5);
+                    }
                     let life = R2oDiscoveryWorkerLife::new(worker_live);
                     loop {
                         let has_jobs = {
@@ -21437,13 +21443,13 @@ group_block_proven: false,
                                             std::time::Instant::now(),
                                             prefer_tcp,
                                         );
-                                    worker_gate
-                                        .r2o_set_pending_tcp_discovery(queue.pending_tcp_count());
-                                    if target.as_ref().is_some_and(|(target, _)| {
-                                        r2o_discovery_transport(target) == 6
-                                    }) {
-                                        worker_gate.r2o_mark_tcp_discovery_admitted();
-                                    }
+                                    let admitted_tcp = target
+                                        .as_ref()
+                                        .is_some_and(|(target, _)| r2o_discovery_transport(target) == 6);
+                                    worker_gate.r2o_update_tcp_discovery(
+                                        queue.pending_tcp_count(),
+                                        admitted_tcp,
+                                    );
                                     (expired, target)
                                 }
                             };
@@ -22193,6 +22199,14 @@ group_block_proven: false,
     fn r2o_last_measurement_age(&self, now: std::time::Instant) -> Option<u64> {
         self.last_measurement_done_at
             .map(|done| now.saturating_duration_since(done).as_millis() as u64)
+    }
+
+    fn r2o_queued_task_count(&self) -> usize {
+        self.jobs
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries.len()
     }
 
     fn r2o_outstanding_task_count(&self, now: std::time::Instant) -> usize {
@@ -27861,38 +27875,9 @@ impl ControlClient {
                         let last_measurement_age_ms = discovery
                             .as_ref()
                             .and_then(|(worker, _, _, _)| worker.r2o_last_measurement_age(now));
-                        let limiter = measurements.limited_by.as_deref().unwrap_or_default();
-                        let limiter_mask = u32::from(limiter.contains("процессор"))
-                            | u32::from(limiter.contains("память")) << 1
-                            | u32::from(limiter.contains("conntrack")) << 2
-                            | u32::from(limiter.contains("слоты")) << 3;
-                        let conntrack = |name: &str| {
-                            std::fs::read_to_string(format!("/proc/sys/net/netfilter/{name}"))
-                                .ok()
-                                .and_then(|value| value.trim().parse::<u64>().ok())
-                        };
-                        let meminfo = |key: &str| {
-                            std::fs::read_to_string("/proc/meminfo")
-                                .ok()
-                                .and_then(|text| {
-                                    text.lines().find_map(|line| {
-                                        let (name, rest) = line.split_once(':')?;
-                                        (name == key)
-                                            .then(|| {
-                                                rest.split_whitespace().next()?.parse::<u64>().ok()
-                                            })
-                                            .flatten()
-                                    })
-                                })
-                        };
-                        let mem_total_kb = measurements
-                            .mem_total_mb
-                            .map(|mb| mb * 1024)
-                            .or_else(|| meminfo("MemTotal"));
-                        let mem_avail_kb = measurements
-                            .mem_avail_mb
-                            .map(|mb| mb * 1024)
-                            .or_else(|| meminfo("MemAvailable"));
+                        let limiter_mask = u32::from(measurements.limiter_mask);
+                        let mem = measurements.memory_kb;
+                        let conntrack = measurements.conntrack;
                         let (tracked_tcp, tracked_quic, tracked_tls) =
                             r2o_controller::diagnostics::tracked_memory_bytes();
                         let mut components = r2o_controller::diagnostics::Components {
@@ -28067,19 +28052,24 @@ impl ControlClient {
                             grow_pending: measurements.grow_pending,
                             resource_sequence: measurements.resource_sequence,
                             limit_sequence: measurements.limit_sequence,
-                            resources_valid: true,
+                            resources_valid: measurements.scheduler_cpu_reserve_pct.is_some()
+                                && mem.is_some(),
                             cpu_valid: measurements.scheduler_cpu_reserve_pct.is_some(),
                             cpu_free_pct: measurements.scheduler_cpu_reserve_pct,
                             cpu_usage_pct: measurements.cpu_usage_pct,
                             busiest_core_usage_pct: measurements.busiest_core_usage_pct,
-                            mem_valid: mem_total_kb.is_some(),
-                            mem_avail_kb: mem_avail_kb.unwrap_or(0),
-                            mem_total_kb: mem_total_kb.unwrap_or(0),
-                            mem_reserve_kb: 0,
-                            conntrack_valid: conntrack("nf_conntrack_count").is_some()
-                                && conntrack("nf_conntrack_max").is_some(),
-                            conntrack_count: conntrack("nf_conntrack_count").unwrap_or(0),
-                            conntrack_max: conntrack("nf_conntrack_max").unwrap_or(0),
+                            scheduler_cpu_available_millicores: measurements
+                                .scheduler_cpu_available_millicores,
+                            discovery_queued: discovery.as_ref().map_or(0, |(worker, _, _, _)| {
+                                worker.r2o_queued_task_count()
+                            }),
+                            mem_valid: mem.is_some(),
+                            mem_avail_kb: mem.map_or(0, |(available, _, _)| available),
+                            mem_total_kb: mem.map_or(0, |(_, total, _)| total),
+                            mem_reserve_kb: mem.map_or(0, |(_, _, reserve)| reserve),
+                            conntrack_valid: conntrack.is_some(),
+                            conntrack_count: conntrack.map_or(0, |(count, _)| count),
+                            conntrack_max: conntrack.map_or(0, |(_, max)| max),
                             tracked_tcp_bytes: tracked_tcp,
                             tracked_quic_bytes: tracked_quic,
                             tracked_tls_bytes: tracked_tls,
@@ -28254,11 +28244,18 @@ impl ControlClient {
                             "active": status.active,
                             "limit": status.limit,
                             "queued": status.queued,
+                            "discovery_queued": discovery.as_ref().map_or(0, |(worker, _, _, _)| {
+                                worker.r2o_queued_task_count()
+                            }),
                             "cores": status.cores,
                             "free_pct": status.scheduler_cpu_reserve_pct,
                             "cpu_usage_pct": status.cpu_usage_pct,
                             "busiest_core_usage_pct": status.busiest_core_usage_pct,
                             "scheduler_cpu_reserve_pct": status.scheduler_cpu_reserve_pct,
+                            "scheduler_cpu_available_millicores": status.scheduler_cpu_available_millicores,
+                            "cpu_cores": status.cpu_cores,
+                            "nfqueue": status.nfqueue.into_iter().flatten().collect::<Vec<_>>(),
+                            "limiter_mask": status.limiter_mask,
                             "mem_avail_mb": status.mem_avail_mb,
                             "mem_total_mb": status.mem_total_mb,
                             "conntrack_pct": status.conntrack_pct,

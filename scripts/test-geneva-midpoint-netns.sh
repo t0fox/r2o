@@ -12,10 +12,16 @@ dp=$1
 controller=$2
 discovery=${3:-}
 measure=${R2O_DISCOVERY_MEASURE:-}
+measure_mode=${R2O_DISCOVERY_MEASURE_MODE:-sequential}
 if [ -n "$measure" ] && [ "$discovery" != --lan-discovery ]; then
   echo 'Замер подбора требует --lan-discovery' >&2
   exit 2
 fi
+case "$measure_mode" in
+  sequential) ;;
+  parallel) [ -n "$measure" ] || { echo 'Параллельный замер требует R2O_DISCOVERY_MEASURE' >&2; exit 2; } ;;
+  *) echo 'R2O_DISCOVERY_MEASURE_MODE принимает sequential или parallel' >&2; exit 2 ;;
+esac
 namespace_lifetime=110
 if [ -n "$measure" ]; then
   namespace_lifetime=300
@@ -167,8 +173,34 @@ if [ -n "$discovery" ]; then
     measure_log=$lab/controller.log
     request() { client "$@"; }
     application() { verified "$@"; }
-    measure_discovery cold a.example.com 198.51.100.2 "$lab" "$measure_log" "$watcher" "$daemon" || { tail -60 "$measure_log" "$lab/datapath.log"; exit 1; }
-    measure_discovery warm b.example.net 198.51.100.6 "$lab" "$measure_log" "$watcher" "$daemon" || { tail -60 "$measure_log" "$lab/datapath.log"; exit 1; }
+    measure_resources() {
+      cat /proc/uptime || return
+      awk '/^cpu/ { print }' /proc/stat || return
+      awk '$1 == 52692 {print; found=1} END {exit !found}' /proc/net/netfilter/nfnetlink_queue || return
+      for pid in "$watcher" "$daemon"; do
+        cat "/proc/$pid/stat" || return
+        awk '/^(VmRSS|VmHWM|Threads):/ { print }' "/proc/$pid/status" || return
+      done
+    }
+    measure_resources >"$lab/resources.before"
+    result=0
+    if [ "$measure_mode" = parallel ]; then
+      started=$(discovery_clock_cs)
+      measure_discovery parallel-a a.example.com 198.51.100.2 "$lab" "$measure_log" "$watcher" "$daemon" "$started" &
+      first=$!
+      measure_discovery parallel-b b.example.net 198.51.100.6 "$lab" "$measure_log" "$watcher" "$daemon" "$started" &
+      second=$!
+      wait "$first" || result=1
+      wait "$second" || result=1
+    else
+      measure_discovery cold a.example.com 198.51.100.2 "$lab" "$measure_log" "$watcher" "$daemon" &&
+        measure_discovery warm b.example.net 198.51.100.6 "$lab" "$measure_log" "$watcher" "$daemon" || result=1
+    fi
+    measure_resources >"$lab/resources.after" || result=1
+    if [ "$result" -ne 0 ]; then
+      tail -60 "$measure_log" "$lab/datapath.log"
+      exit 1
+    fi
     "$dp" --platform down
     exit 0
   fi

@@ -1198,7 +1198,42 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
                 primary_measurements.insert(key.into(), Value::from(sum));
             }
         }
+        if let Some(queued) = extra["measurements"]["discovery_queued"].as_u64() {
+            let primary_queued = primary_measurements
+                .get("discovery_queued")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            primary_measurements.insert(
+                "discovery_queued".into(),
+                Value::from(primary_queued.saturating_add(queued)),
+            );
+        }
         merge_live_min(primary_measurements, extra, "free_pct");
+        merge_live_min(
+            primary_measurements,
+            extra,
+            "scheduler_cpu_available_millicores",
+        );
+        if primary_measurements
+            .get("cpu_cores")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+            && let Some(cores) = extra["measurements"]["cpu_cores"].as_array()
+        {
+            primary_measurements.insert("cpu_cores".into(), Value::Array(cores.clone()));
+        }
+        if let Some(queues) = extra["measurements"]["nfqueue"].as_array()
+            && let Some(current) = primary_measurements
+                .entry("nfqueue")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+        {
+            for queue in queues.iter().filter(|row| row["queue"].is_number()) {
+                if !current.iter().any(|row| row["queue"] == queue["queue"]) {
+                    current.push(queue.clone());
+                }
+            }
+        }
         merge_live_min(primary_measurements, extra, "scheduler_cpu_reserve_pct");
         if let Some(explicit) = primary_measurements
             .get("scheduler_cpu_reserve_pct")

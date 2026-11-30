@@ -6,7 +6,7 @@ pub use evidence::{Components, RawControllerStatus};
 mod report;
 
 use crate::portable_atomic::R2oAtomicU64;
-use process_memory::{Growth, Measurement};
+use process_memory::{Growth, Measurement, ProcCpuStat, ProcessCpu};
 use report::{MemoryRow, Report};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{HashMap, VecDeque};
@@ -626,6 +626,8 @@ pub struct Counts {
     pub cpu_free_pct: Option<u64>,
     pub cpu_usage_pct: Option<u64>,
     pub busiest_core_usage_pct: Option<u64>,
+    pub scheduler_cpu_available_millicores: Option<u64>,
+    pub discovery_queued: usize,
     pub mem_valid: bool,
     pub mem_avail_kb: u64,
     pub mem_total_kb: u64,
@@ -676,6 +678,8 @@ pub struct Recorder {
     anomalies: VecDeque<Value>,
     write_failures: u64,
     process_growth: [Growth; PROCESS_SPECS.len()],
+    process_cpu: [ProcessCpu; PROCESS_SPECS.len()],
+    cpu_ticks_per_second: Option<u64>,
     memory_pid: Option<u64>,
     memory_start_ticks: Option<u64>,
     memory_epoch: u64,
@@ -712,6 +716,8 @@ impl Recorder {
             anomalies: VecDeque::new(),
             write_failures: 0,
             process_growth: std::array::from_fn(|_| Growth::default()),
+            process_cpu: std::array::from_fn(|_| ProcessCpu::default()),
+            cpu_ticks_per_second: process_memory::cpu_ticks_per_second(),
             memory_pid: None,
             memory_start_ticks: None,
             memory_epoch: 0,
@@ -834,6 +840,7 @@ impl Recorder {
             self.memory_history = VecDeque::new();
             self.anomalies = VecDeque::new();
             self.process_growth = std::array::from_fn(|_| Growth::default());
+            self.process_cpu = std::array::from_fn(|_| ProcessCpu::default());
             self.event_total = 0;
             self.sample_total = 0;
             self.limit_total = 0;
@@ -907,12 +914,14 @@ impl Recorder {
             let Some(pid) = process_pid(spec, &self.proc_dir, &self.run_dir) else {
                 processes.push(empty_process(name));
                 self.process_growth[index].reset_window();
+                self.process_cpu[index] = ProcessCpu::default();
                 details
                     .push(json!({"name":name,"first":self.first_details.get(name),"latest":null}));
                 continue;
             };
             let base = self.proc_dir.join(pid.to_string());
-            let ticks = process_memory::start_ticks(&base);
+            let proc_stat = ProcCpuStat::read(&base);
+            let ticks = proc_stat.as_ref().map(|stat| stat.start_ticks);
             let status = fs::read_to_string(base.join("status")).unwrap_or_default();
             let mut process = process_status(name, pid, &status);
             let mut detail = process_detail(&process, at, mono_ms, &base, &status, ticks);
@@ -949,14 +958,24 @@ impl Recorder {
             {
                 build["allocator"] = Value::Null;
             }
+            let cpu = self.process_cpu[index].sample(
+                &base,
+                pid,
+                proc_stat,
+                mono_ms,
+                self.cpu_ticks_per_second,
+            );
             // A restart between procfs reads invalidates the entire sample.
             if ticks.is_some() && process_memory::start_ticks(&base) != ticks {
                 processes.push(empty_process(name));
                 self.process_growth[index].reset_window();
+                self.process_cpu[index] = ProcessCpu::default();
                 details
                     .push(json!({"name":name,"first":self.first_details.get(name),"latest":null}));
                 continue;
             }
+            process["cpu_ticks"] = json!(cpu.as_ref().and_then(|cpu| cpu.cpu_ticks));
+            process["cpu_pct"] = json!(cpu.as_ref().and_then(|cpu| cpu.cpu_pct));
             process["start_ticks"] = json!(ticks);
             process["anon_kib"] = json!(anonymous);
             if let Some(build) = &build {
@@ -1001,6 +1020,7 @@ impl Recorder {
             }) {
                 self.first_details.insert(name.to_owned(), detail.clone());
             }
+            detail["cpu_threads"] = cpu.map_or(Value::Null, |cpu| cpu.threads);
             processes.push(process);
             details.push(json!({
                 "name": name,
@@ -1220,6 +1240,8 @@ impl Recorder {
             "cpu_usage_pct": counts.cpu_usage_pct,
             "busiest_core_usage_pct": counts.busiest_core_usage_pct,
             "scheduler_cpu_reserve_pct": counts.cpu_free_pct,
+            "scheduler_cpu_available_millicores": counts.scheduler_cpu_available_millicores,
+            "discovery_queued": counts.discovery_queued,
             "mem_valid": counts.mem_valid,
             "scheduler_mem_avail_kib": counts.mem_valid.then_some(counts.mem_avail_kb),
             "scheduler_mem_total_kib": counts.mem_valid.then_some(counts.mem_total_kb),
@@ -1266,6 +1288,7 @@ impl Recorder {
             "limit_transition_capacity": LIMIT_CAPACITY,
             "sample_capacity": SAMPLE_CAPACITY,
             "sample_interval_ms": SAMPLE_INTERVAL.as_millis(),
+            "cpu_ticks_per_second": self.cpu_ticks_per_second,
             "memory_history_capacity": MEMORY_HISTORY_CAPACITY,
             "memory_history_interval_ms": SAMPLE_INTERVAL.as_millis(),
             "events_overwritten": self.event_total.saturating_sub(self.events.len() as u64),
@@ -1450,13 +1473,12 @@ fn proc_field(line: &str, key: &str) -> Option<i64> {
 }
 
 fn limit_reason_values(counts: &Counts) -> Vec<&'static str> {
-    if !counts.resources_valid {
-        return vec!["resource-data-unavailable"];
-    }
-    if counts.limiter_mask == 0 {
-        return vec!["no-current-resource-limit"];
-    }
     let mut reasons = Vec::new();
+    if !counts.resources_valid {
+        reasons.push("resource-data-unavailable");
+    } else if counts.limiter_mask == 0 {
+        reasons.push("no-current-resource-limit");
+    }
     if counts.limiter_mask & 1 != 0 {
         reasons.push("cpu");
     }
@@ -1468,6 +1490,14 @@ fn limit_reason_values(counts: &Counts) -> Vec<&'static str> {
     }
     if counts.limiter_mask & 8 != 0 {
         reasons.push("slots");
+    }
+    if counts.limiter_mask & u32::from(crate::r2o_resource_limit::R2O_MEASUREMENT_LIMIT_NFQUEUE)
+        != 0
+    {
+        reasons.push("nfqueue");
+    }
+    if counts.limiter_mask & u32::from(crate::r2o_resource_limit::R2O_MEASUREMENT_LIMIT_IRQ) != 0 {
+        reasons.push("irq");
     }
     reasons
 }
@@ -2286,6 +2316,7 @@ mod tests {
             (8, vec!["slots"]),
             (5, vec!["cpu", "conntrack"]),
             (15, vec!["cpu", "memory", "conntrack", "slots"]),
+            (48, vec!["nfqueue", "irq"]),
         ] {
             counts.limiter_mask = mask;
             assert_eq!(limit_reason_values(&counts), expected, "mask {mask}");
