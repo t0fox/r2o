@@ -350,7 +350,8 @@ fn serve_catalog_installs_plans_and_consumes_hello_on_the_same_connection() {
 
     let listener = UnixListener::bind(&socket_path).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let server = thread::spawn(move || -> Result<(), String> {
+    let live_path = work.join("live.json");
+    let server = thread::spawn(move || -> Result<serde_json::Value, String> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let (mut stream, _) = loop {
             match listener.accept() {
@@ -396,7 +397,16 @@ fn serve_catalog_installs_plans_and_consumes_hello_on_the_same_connection() {
         ack[0] = 4;
         ack.extend_from_slice(&[0x00, 0x81, 1, 0]);
         stream.write_all(&frame(0x0008, &ack)).unwrap();
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(bytes) = fs::read(&live_path) {
+                return serde_json::from_slice(&bytes).map_err(|error| error.to_string());
+            }
+            if Instant::now() >= deadline {
+                return Err("контроллер не опубликовал снимок при открытом IPC".into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     });
 
     let output = Command::new(env!("CARGO_BIN_EXE_r2o-controller"))
@@ -413,13 +423,12 @@ fn serve_catalog_installs_plans_and_consumes_hello_on_the_same_connection() {
         "r2o-controller serve failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    server_result.unwrap();
+    let live = server_result.unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("каталог синхронизирован: отправлено 1"));
     assert!(stdout.contains("SNI=\"example.test\""));
     assert!(stdout.contains("форма=TLS 1.2"));
-    let live: serde_json::Value =
-        serde_json::from_slice(&fs::read(work.join("live.json")).unwrap()).unwrap();
+    assert!(!work.join("live.json").exists());
     assert_eq!(live["linked"], true);
     assert_eq!(live["catalog_at"], catalog_path.to_string_lossy().as_ref());
     assert_eq!(live["boxes"][0]["id"], "box-1");
@@ -1105,9 +1114,6 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
         assert_eq!(body[17], SHAPE_VOICE);
         let plan = r2k_core::plan::Plan::parse(&body[18..]).unwrap();
         assert_eq!(plan.id, applied_plan_id);
-        stream
-            .write_all(&r2k_core::control::encode_ack(COMMAND_SET_ADDR, true, 0).unwrap())
-            .unwrap();
     });
     let reapply = Command::new(env!("CARGO_BIN_EXE_r2o-controller"))
         .args([

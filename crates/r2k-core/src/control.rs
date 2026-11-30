@@ -213,6 +213,32 @@ pub const COMMAND_DEL_VOICE_ADDR_PROBE: u16 = 0x0096;
 pub const COMMAND_SET_ENDPOINT: u16 = 0x00a0;
 pub const COMMAND_DEL_ENDPOINT: u16 = 0x00a1;
 pub const COMMAND_SET_ENDPOINT_BOUND: u16 = 0x00a2;
+pub const COMMAND_INSTALL_CATALOG_BINDING: u16 = 0x00a3;
+
+/// Установка постоянной привязки с идентификатором запроса.
+pub fn encode_catalog_binding_install(
+    command: &[u8],
+    request: [u8; 16],
+) -> Result<Vec<u8>, &'static str> {
+    let inner = command.get(4..).ok_or("кадр установки каталога обрезан")?;
+    let mut body = Vec::with_capacity(request.len() + inner.len());
+    body.extend_from_slice(&request);
+    body.extend_from_slice(inner);
+    decode_catalog_binding_install(&body).ok_or("неверная команда привязки каталога")?;
+    encode_frame(COMMAND_INSTALL_CATALOG_BINDING, &body)
+}
+
+pub fn decode_catalog_binding_install(body: &[u8]) -> Option<([u8; 16], u16, &[u8])> {
+    let (&request, inner) = body.split_first_chunk::<16>()?;
+    let (&kind, payload) = inner.split_first_chunk::<2>()?;
+    let kind = u16::from_be_bytes(kind);
+    (request != [0; 16]
+        && matches!(
+            kind,
+            COMMAND_SET_NAME | COMMAND_SET_ADDR | COMMAND_SET_ENDPOINT
+        ))
+    .then_some((request, kind, payload))
+}
 pub const COMMAND_SET_DNS_PROBE: u16 = 0x009c;
 pub const COMMAND_SET_DNS_ENDPOINT: u16 = 0x009d;
 pub const ENDPOINT_KEY_LEN: usize = 20;
@@ -2622,7 +2648,11 @@ pub fn encode_ack_with_identifiers_profile(
     if area_id.is_some()
         && !matches!(
             command,
-            COMMAND_SET_SUFFIX | COMMAND_DEL_SUFFIX | COMMAND_SET_BYPASS | COMMAND_DEL_BYPASS
+            COMMAND_SET_SUFFIX
+                | COMMAND_DEL_SUFFIX
+                | COMMAND_SET_BYPASS
+                | COMMAND_DEL_BYPASS
+                | COMMAND_INSTALL_CATALOG_BINDING
         )
     {
         return Err("area ID ACK разрешён только для команды области");
@@ -2633,7 +2663,11 @@ pub fn encode_ack_with_identifiers_profile(
             if ok && !valid_binding || !ok && binding != BindingContext::default() {
                 return Err("ACK подтверждаемой установки содержит неверный контекст привязки");
             }
-        } else if !ok || trial_id.is_some() || command != COMMAND_SET_NAME || !valid_binding {
+        } else if !ok
+            || trial_id.is_some()
+            || !matches!(command, COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING)
+            || !valid_binding
+        {
             return Err("контекст привязки ACK допустим только для постоянного HTTP-плана имени");
         }
     }
@@ -2715,7 +2749,11 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
         );
     let supports_area_id = matches!(
         command,
-        COMMAND_SET_SUFFIX | COMMAND_DEL_SUFFIX | COMMAND_SET_BYPASS | COMMAND_DEL_BYPASS
+        COMMAND_SET_SUFFIX
+            | COMMAND_DEL_SUFFIX
+            | COMMAND_SET_BYPASS
+            | COMMAND_DEL_BYPASS
+            | COMMAND_INSTALL_CATALOG_BINDING
     );
     let mut cursor = KEY_LEN + 4;
     let remaining = frame.body.len() - cursor;
@@ -2734,8 +2772,10 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
         None
     };
     let remaining = frame.body.len() - cursor;
-    let area_id = if remaining == 16 && supports_area_id {
-        let area_id = frame.body[cursor..]
+    let area_id = if supports_area_id
+        && (remaining == 16 || command == COMMAND_INSTALL_CATALOG_BINDING && remaining > 16)
+    {
+        let area_id = frame.body[cursor..cursor + 16]
             .try_into()
             .map_err(|_| "неверный area ID в подтверждении")?;
         cursor += 16;
@@ -2745,7 +2785,8 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
     };
     let binding_context = if cursor == frame.body.len() {
         None
-    } else if bound_install || command == COMMAND_SET_NAME {
+    } else if bound_install || matches!(command, COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING)
+    {
         let context = if frame.body.len() == cursor + ACK_BINDING_CONTEXT_LEN
             && frame.body[cursor..cursor + 4] == *ACK_BINDING_CONTEXT_MAGIC
         {

@@ -412,6 +412,9 @@ impl NamePlans {
     }
 
     pub fn handle(&mut self, frame: &Frame) -> Ack {
+        if frame.kind == control::COMMAND_INSTALL_CATALOG_BINDING {
+            return self.install_catalog_binding(&frame.body);
+        }
         let addr_probe = matches!(
             frame.kind,
             COMMAND_SET_ADDR_PROBE | COMMAND_DEL_ADDR_PROBE | control::COMMAND_SET_DNS_PROBE
@@ -544,6 +547,33 @@ impl NamePlans {
                 None
             },
         }
+    }
+
+    fn install_catalog_binding(&mut self, body: &[u8]) -> Ack {
+        let mut ack = Ack {
+            command: control::COMMAND_INSTALL_CATALOG_BINDING,
+            ok: false,
+            reason: control::ACK_BAD_ARGS,
+            trial_id: None,
+            area_id: body.first_chunk::<16>().copied(),
+            binding_context: None,
+        };
+        let Some((_, kind, payload)) = control::decode_catalog_binding_install(body) else {
+            return ack;
+        };
+        (ack.ok, ack.reason) = match kind {
+            COMMAND_SET_NAME => self.set_name(payload, false),
+            COMMAND_SET_ADDR => self.set_addr(payload),
+            control::COMMAND_SET_ENDPOINT => self.set_endpoint(payload, false),
+            _ => unreachable!(),
+        };
+        if ack.ok {
+            self.revision = self.revision.wrapping_add(1);
+            if kind == COMMAND_SET_NAME {
+                ack.binding_context = self.name_binding_context(payload, false);
+            }
+        }
+        ack
     }
 
     fn set_name_bound(&mut self, body: &[u8]) -> (bool, u8) {

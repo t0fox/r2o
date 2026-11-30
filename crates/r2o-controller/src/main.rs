@@ -2463,6 +2463,18 @@ struct CatalogLock(std::fs::File);
 const R2O_CATALOG_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(unix)]
+fn invalidate_catalog_live(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "не удалось снять снимок состояния {}: {error}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(unix)]
 type CatalogSnapshot = Arc<std::sync::Mutex<Arc<Catalog>>>;
 
 #[cfg(unix)]
@@ -3988,6 +4000,57 @@ struct CompiledCatalog {
     skipped: usize,
     tcp_stall_budgets: Vec<u16>,
     preparation: CatalogPreparation,
+    confirmation: Option<CatalogConfirmation>,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct CatalogConfirmation {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    plan_id: String,
+    wire_id: [u8; 16],
+    scoped: bool,
+    partial: bool,
+    confirmed_at: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl CatalogConfirmation {
+    fn records<'a>(&self, host: &str, command: &'a [u8]) -> Option<&'a [u8]> {
+        if host != self.target.host {
+            return None;
+        }
+        let (&kind, body) = command.get(4..)?.split_first_chunk::<2>()?;
+        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            self.target.shape,
+            6,
+            self.target.tcp_profile(),
+        );
+        match u16::from_be_bytes(kind) {
+            COMMAND_SET_NAME => {
+                let (&name_len, rest) = body.split_first()?;
+                let (name, rest) = rest.split_at_checked(usize::from(name_len))?;
+                let (&[wire_shape, family], records) = rest.split_first_chunk::<2>()?;
+                if wire_shape != shape || family != self.target.family {
+                    return None;
+                }
+                if self.scoped {
+                    let endpoint = self.target.endpoint.parse().ok()?;
+                    let key = control::tcp_order_plan_key(endpoint, host.as_bytes())?;
+                    (key.as_bytes() == name).then_some(records)
+                } else {
+                    (host.as_bytes() == name).then_some(records)
+                }
+            }
+            control::COMMAND_SET_ENDPOINT if self.target.address_key().is_some() => {
+                let (key, records) = body.split_at_checked(control::ENDPOINT_KEY_LEN)?;
+                let (endpoint, wire_shape) = control::decode_endpoint_key(key)?;
+                (wire_shape == shape && self.target.endpoint.parse().ok() == Some(endpoint))
+                    .then_some(records)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -4794,6 +4857,7 @@ fn catalog_commands_with_send_cap(
             plan_compilations,
             catalog_changed,
         },
+        confirmation: None,
     })
 }
 
@@ -6389,11 +6453,43 @@ impl CatalogAreaAction {
 struct CatalogSyncCursor {
     pending: VecDeque<PendingCatalogSyncCommand>,
     pending_area_ack: Option<PendingCatalogAreaAck>,
+    binding: Option<PendingCatalogBindingAck>,
     sent: usize,
     skipped: usize,
     areas_failed: bool,
     stall_budgets_sent: Vec<u16>,
     started_at: std::time::Instant,
+}
+
+#[cfg(unix)]
+struct PendingCatalogBindingAck {
+    confirmation: CatalogConfirmation,
+    id: [u8; 16],
+    generation: u64,
+    sent_at: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl PendingCatalogBindingAck {
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.sent_at
+            .map(|at| at + std::time::Duration::from_secs(5))
+    }
+
+    fn outcome(
+        &self,
+        ack: control::Ack,
+        generation: u64,
+        send_cap_current: bool,
+    ) -> Result<(), &'static str> {
+        if generation != self.generation || !send_cap_current {
+            Err("каталог изменился до подтверждения установки")
+        } else if !ack.ok {
+            Err(ack_reason_text(ack.reason))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -6740,6 +6836,7 @@ impl CatalogSyncCursor {
         Ok(Self {
             pending,
             pending_area_ack: None,
+            binding: None,
             sent: 0,
             skipped: compiled.skipped,
             areas_failed: false,
@@ -6748,13 +6845,110 @@ impl CatalogSyncCursor {
         })
     }
 
+    fn attach_confirmation(
+        &mut self,
+        confirmation: CatalogConfirmation,
+        generation: u64,
+    ) -> Result<(), CatalogConfirmation> {
+        if self.binding.is_some() || r2o_control_wire() != control::WireProfile::V48 {
+            return Err(confirmation);
+        }
+        // Только последняя команда для точной области определяет её итоговое состояние.
+        let Some(index) = self.pending.iter().rposition(|operation| {
+            confirmation
+                .records(&operation.host, &operation.command)
+                .is_some()
+        }) else {
+            return Err(confirmation);
+        };
+        if self.pending.iter().skip(index + 1).any(|operation| {
+            operation.host == confirmation.target.host
+                && operation.command.get(4..6) == Some(&COMMAND_DEL_NAME.to_be_bytes())
+        }) {
+            return Err(confirmation);
+        }
+        let operation = &self.pending[index];
+        if !confirmation
+            .records(&operation.host, &operation.command)
+            .and_then(|records| Plan::parse_wire(records).ok())
+            .is_some_and(|plan| plan.id == confirmation.wire_id)
+        {
+            return Err(confirmation);
+        }
+        let Ok(id) = random_id() else {
+            return Err(confirmation);
+        };
+        let Ok(command) = control::encode_catalog_binding_install(&operation.command, id) else {
+            return Err(confirmation);
+        };
+        self.pending[index].command = command;
+        // Сохраняем порядок удаления и установки для этой цели.
+        if !self
+            .pending
+            .iter()
+            .take(index)
+            .any(|operation| operation.host == confirmation.target.host)
+        {
+            let operation = self
+                .pending
+                .remove(index)
+                .expect("команда привязки найдена");
+            self.pending.push_front(operation);
+        }
+        self.binding = Some(PendingCatalogBindingAck {
+            confirmation,
+            id,
+            generation,
+            sent_at: None,
+        });
+        Ok(())
+    }
+
+    fn waiting_for_ack(&self) -> bool {
+        self.pending_area_ack.is_some()
+            || self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.sent_at.is_some())
+    }
+
+    fn observe_binding_ack(&mut self, ack: control::Ack) -> Option<PendingCatalogBindingAck> {
+        if ack.command != control::COMMAND_INSTALL_CATALOG_BINDING
+            || !self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.sent_at.is_some() && ack.area_id == Some(binding.id))
+        {
+            return None;
+        }
+        if ack.ok {
+            self.sent += 1;
+        } else {
+            self.skipped += 1;
+        }
+        self.binding.take()
+    }
+
+    fn expire_binding_ack(&mut self, now: std::time::Instant) -> Option<PendingCatalogBindingAck> {
+        if self
+            .binding
+            .as_ref()
+            .and_then(PendingCatalogBindingAck::deadline)?
+            > now
+        {
+            return None;
+        }
+        self.skipped += 1;
+        self.binding.take()
+    }
+
     fn send_step(
         &mut self,
         client: &mut ControlClient,
         active_groups: &mut HashSet<r2o_controller::live::LiveGroupKey>,
         installed_areas: &mut Vec<InstalledCatalogArea>,
     ) -> Result<bool, Box<dyn Error>> {
-        if self.pending_area_ack.is_some() {
+        if self.waiting_for_ack() {
             return Ok(true);
         }
         let mut sent_now = 0;
@@ -6762,6 +6956,17 @@ impl CatalogSyncCursor {
             let Some(operation) = self.pending.pop_front() else {
                 break;
             };
+            if operation.command.get(4..6)
+                == Some(&control::COMMAND_INSTALL_CATALOG_BINDING.to_be_bytes())
+            {
+                let binding = self
+                    .binding
+                    .as_mut()
+                    .ok_or("у команды установки отсутствует запрос")?;
+                client.write_command(&operation.command)?;
+                binding.sent_at = Some(std::time::Instant::now());
+                return Ok(true);
+            }
             if let Some(expected) = operation.expected_ack {
                 if self.areas_failed {
                     self.skipped += 1;
@@ -22455,6 +22660,7 @@ group_block_proven: false,
         target: &r2o_controller::discovery::DiscoveryTarget,
         saved_plan: Option<(&str, bool)>,
         reason: &str,
+        awaiting_install: bool,
     ) {
         let now = std::time::Instant::now();
         let wall = r2o_wall_now_unix();
@@ -22472,6 +22678,7 @@ group_block_proven: false,
             .map(|endpoint| (endpoint.ip().to_string(), endpoint.port()))
             .unwrap_or_default();
         let (phase, outcome) = match saved_plan {
+            Some(_) if awaiting_install => ("ожидаем установку в датапате", "installing"),
             Some((_, true)) => ("сохранён частичный обход", "partial"),
             Some((_, false)) => ("подбор завершён", "saved"),
             None => ("подбор завершился без сохранения плана", "closed"),
@@ -22482,7 +22689,8 @@ group_block_proven: false,
             "phase": phase,
             "attempts": entry.attempts, "probes": entry.candidate_probes.saturating_add(entry.ask_probes),
             "candidate": entry.candidate, "source": entry.source,
-            "plan_id": saved_plan.map(|(id, _)| id), "completed_at": r2o_live_timestamp_at(now, now, wall),
+            "plan_id": saved_plan.map(|(id, _)| id),
+            "completed_at": (!awaiting_install).then(|| r2o_live_timestamp_at(now, now, wall)),
             "outcome": outcome,
         });
         r2o_panel_search_details(&mut row, entry, now, wall);
@@ -22496,6 +22704,54 @@ group_block_proven: false,
             searches.panel_results.pop_front();
         }
         searches.panel_results.push_back((key, now, row));
+    }
+
+    fn finish_panel_install(
+        &self,
+        confirmation: &CatalogConfirmation,
+        sent_at: Option<std::time::Instant>,
+        ack_at: Option<std::time::Instant>,
+        result: Result<(), &str>,
+        now: std::time::Instant,
+    ) {
+        let key = r2o_discovery_task_key(&confirmation.target);
+        let mut searches = self
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((_, completed, row)) =
+            searches
+                .panel_results
+                .iter_mut()
+                .find(|(candidate, _, row)| {
+                    *candidate == key
+                        && row["outcome"] == "installing"
+                        && row["plan_id"].as_str() == Some(confirmation.plan_id.as_str())
+                })
+        else {
+            return;
+        };
+        *completed = now;
+        row["completed_at"] =
+            serde_json::json!(r2o_live_timestamp_at(now, now, r2o_wall_now_unix()));
+        let (phase, outcome, status) = match result {
+            Ok(()) if confirmation.partial => {
+                ("установлен частичный обход", "partial", "installed")
+            }
+            Ok(()) => ("план установлен в датапате", "saved", "installed"),
+            Err(reason) => {
+                row["last_result"] = serde_json::json!(reason);
+                ("установка плана не подтверждена", "closed", "unconfirmed")
+            }
+        };
+        row["phase"] = serde_json::json!(phase);
+        row["outcome"] = serde_json::json!(outcome);
+        row["catalog_install"] = serde_json::json!({
+            "state": status,
+            "send_us": sent_at.map(|at| at.saturating_duration_since(confirmation.confirmed_at).as_micros() as u64),
+            "ack_us": sent_at.zip(ack_at).map(|(sent, ack)| ack.saturating_duration_since(sent).as_micros() as u64),
+            "ready_us": result.is_ok().then(|| now.saturating_duration_since(confirmation.confirmed_at).as_micros() as u64),
+        });
     }
 
     fn r2o_diagnostic_event(
@@ -22557,6 +22813,16 @@ group_block_proven: false,
                 } else {
                     "выполняется замер"
                 };
+            } else if let Some((_, _, row)) = searches.panel_results.iter().find(|(key, _, row)| {
+                *key == task_key
+                    && (row["outcome"] == "installing"
+                        || row["catalog_install"]["state"] == "unconfirmed")
+            }) {
+                reason = if row["outcome"] == "installing" {
+                    "ожидаем установку в датапате"
+                } else {
+                    "установка плана не подтверждена"
+                };
             } else if let Some(binding) = catalog
                 .boxes
                 .iter()
@@ -22571,7 +22837,7 @@ group_block_proven: false,
                         && (binding.family == 0 || binding.family == target.family)
                 })
             {
-                reason = "используется ранее подтверждённый Plan";
+                reason = "в каталоге есть ранее подтверждённый план";
                 plan_id.clone_from(&binding.plan_id);
             } else {
                 let failure_key = r2o_discovery_failure_key(target);
@@ -28509,6 +28775,9 @@ impl ControlClient {
             })
             .transpose()?;
         let mut pending_catalog_sync = None;
+        let mut queued_catalog_confirmation: Option<CatalogConfirmation> = None;
+        let mut catalog_sync_generation = 0;
+        let mut catalog_sync_send_cap = self.send_cap.load(Ordering::Relaxed);
         let mut groups_expired_at: Option<std::time::Instant> = None;
         let mut catalog_sync_refusals = 0;
         let mut catalog_sync_refusal_reason = control::ACK_OK;
@@ -28537,8 +28806,9 @@ impl ControlClient {
                     )
                 })
         };
-        let live_writer = live_path.and_then(|path| {
-            r2o_controller::live::SnapshotWriter::new(path)
+        let live_writer = live_path.as_ref().and_then(|path| {
+            invalidate_catalog_live(path);
+            r2o_controller::live::SnapshotWriter::new(path.clone())
                 .map_err(|error| eprintln!("поток записи состояния панели не запущен: {error}"))
                 .ok()
         });
@@ -28916,17 +29186,31 @@ impl ControlClient {
                     }
                     r2o_scheduler_tick_pending = false;
                 }
-                if catalog_sync.is_none()
+                let generation = catalog_persistence
+                    .as_ref()
+                    .map_or(0, |persistence| persistence.generation);
+                let send_cap = self.send_cap.load(Ordering::Relaxed);
+                if catalog_sync.is_some()
+                    && (generation != catalog_sync_generation || send_cap != catalog_sync_send_cap)
+                    && pending_catalog_sync.is_none()
+                {
+                    pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
+                }
+                if catalog_sync
+                    .as_ref()
+                    .is_none_or(|cursor| !cursor.waiting_for_ack())
                     && let Some(request) = pending_catalog_sync.take()
                 {
+                    if let Some(previous) = catalog_sync.take() {
+                        stall_budgets_sent = previous.stall_budgets_sent;
+                        if let Some(binding) = previous.binding {
+                            queued_catalog_confirmation.get_or_insert(binding.confirmation);
+                        }
+                    }
                     let wall_now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64;
-                    let send_cap = self.send_cap.load(Ordering::Relaxed);
-                    let generation = catalog_persistence
-                        .as_ref()
-                        .map_or(0, |persistence| persistence.generation);
                     let prepared = request.take_prepared(generation, send_cap);
                     let queued_for = prepared.as_ref().map(|(_, queued_for)| *queued_for);
                     let compiled = if let Some((prepared, _)) = prepared {
@@ -28970,8 +29254,46 @@ impl ControlClient {
                             )
                         })
                         .transpose()?;
+                    catalog_sync_generation = catalog_persistence
+                        .as_ref()
+                        .map_or(0, |persistence| persistence.generation);
+                    catalog_sync_send_cap = send_cap;
+                    if let Some(confirmation) = queued_catalog_confirmation.take() {
+                        let attached = match catalog_sync.as_mut() {
+                            Some(cursor) => {
+                                cursor.attach_confirmation(confirmation, catalog_sync_generation)
+                            }
+                            None => Err(confirmation),
+                        };
+                        if let Err(confirmation) = attached
+                            && let Some((worker, _, _, _)) = discovery.as_ref()
+                        {
+                            worker.finish_panel_install(
+                                &confirmation,
+                                None,
+                                None,
+                                Err("привязка отсутствует в подготовленном наборе установки"),
+                                std::time::Instant::now(),
+                            );
+                        }
+                    }
                 }
                 if let Some(cursor) = catalog_sync.as_mut() {
+                    if let Some(pending) = cursor.expire_binding_ack(now) {
+                        if let Some((worker, _, _, _)) = discovery.as_ref() {
+                            worker.finish_panel_install(
+                                &pending.confirmation,
+                                pending.sent_at,
+                                None,
+                                Err("датапат не подтвердил установку за 5 секунд"),
+                                now,
+                            );
+                        }
+                        eprintln!(
+                            "истёк срок подтверждения установки для {}",
+                            pending.confirmation.target.host
+                        );
+                    }
                     if cursor
                         .pending_area_ack
                         .as_ref()
@@ -28986,7 +29308,9 @@ impl ControlClient {
                             worker.catalog_changed(catalog, &active_groups);
                         }
                     }
-                    if !cursor.send_step(self, &mut active_groups, &mut installed_areas)? {
+                    if pending_catalog_sync.is_none()
+                        && !cursor.send_step(self, &mut active_groups, &mut installed_areas)?
+                    {
                         println!(
                             "каталог синхронизирован: отправлено {}, пропущено {}, публикация={} мкс",
                             cursor.sent,
@@ -29285,7 +29609,12 @@ impl ControlClient {
                 {
                     worker.r2o_schedule_plan_news(catalog, family, *mark);
                 }
-                if let Some((worker, catalog, path, _)) = &mut discovery
+                let catalog_confirmation_pending = queued_catalog_confirmation.is_some()
+                    || catalog_sync
+                        .as_ref()
+                        .is_some_and(|cursor| cursor.binding.is_some());
+                if !catalog_confirmation_pending
+                    && let Some((worker, catalog, path, _)) = &mut discovery
                     && let Some(outcome) = worker.try_outcome()
                 {
                     let target = outcome.target.clone();
@@ -29375,7 +29704,7 @@ impl ControlClient {
                         (measured_probe_path != "/").then_some(measured_probe_path);
                     let mut confirmed = false;
                     if outcome.queue_expired {
-                        worker.record_panel_search_result(&target, None, &outcome_reason);
+                        worker.record_panel_search_result(&target, None, &outcome_reason, false);
                         println!(
                             "подозрение {} устарело в очереди Discovery; сетевой замер не запускался",
                             outcome.target.host
@@ -29396,39 +29725,16 @@ impl ControlClient {
                         );
                         if confirmed {
                             worker.record_confirmation();
-                            // C `yield_to_own_plan`: останавливаем чужие
-                            // T_ASKING, у которых появился свой план.
-                            worker.r2o_yield_asking_to_own_plan(catalog);
                         }
-                        let shape = r2o_plan_wire_shape(target.shape, has_timestamp.flatten());
-                        let saved_plan = if confirmed {
-                            catalog
-                                .boxes
-                                .iter()
-                                .flat_map(|record| &record.bindings)
-                                .find(|binding| {
-                                    binding.enabled
-                                        && binding.target == target.host
-                                        && binding.family == target.family
-                                        && binding.shape == shape
-                                        && binding.transport == r2o_discovery_transport(&target)
-                                })
-                                .map(|binding| {
-                                    (
-                                        binding.plan_id.as_str(),
-                                        binding.budget == R2O_D2K_CAT_BUDGET_CUT,
-                                    )
-                                })
-                        } else {
-                            None
-                        };
                         let reason = apply_result
                             .as_ref()
                             .err()
                             .map_or(outcome_reason, ToString::to_string);
-                        worker.record_panel_search_result(&target, saved_plan, &reason);
                         let prepared = match apply_result {
-                            Ok(Some(compiled)) => Some(compiled),
+                            Ok(Some(mut compiled)) => {
+                                queued_catalog_confirmation = compiled.confirmation.take();
+                                Some(compiled)
+                            }
                             Ok(None) if has_candidate => {
                                 println!(
                                     "Discovery {}: новый план не нужен; сохранённая привязка уже покрывает цель",
@@ -29444,6 +29750,14 @@ impl ControlClient {
                                 None
                             }
                         };
+                        worker.record_panel_search_result(
+                            &target,
+                            queued_catalog_confirmation
+                                .as_ref()
+                                .map(|pending| (pending.plan_id.as_str(), pending.partial)),
+                            &reason,
+                            queued_catalog_confirmation.is_some(),
+                        );
                         if catalog_changed {
                             pending_catalog_sync =
                                 Some(prepared.map_or(CatalogSyncRequest::Rebuild, |compiled| {
@@ -29462,16 +29776,17 @@ impl ControlClient {
                     std::io::stdout().flush()?;
                     continue;
                 }
-                if let Some(outcome) = family_recovery
-                    .as_ref()
-                    .and_then(R2oFamilyRecoveryWorker::try_outcome)
+                if !catalog_confirmation_pending
+                    && let Some(outcome) = family_recovery
+                        .as_ref()
+                        .and_then(R2oFamilyRecoveryWorker::try_outcome)
                 {
                     let mut decision =
                         r2o_family_recovery_decision(&outcome.result, outcome.applied);
                     if decision == R2oFamilyRecoveryDecision::Verified
                         && let Some(candidate) = &outcome.temporary_candidate
                     {
-                        let installed = if let Some((worker, catalog, path, _)) = &mut discovery {
+                        let queued = if let Some((worker, catalog, path, _)) = &mut discovery {
                             let unfit = r2o_plan_wire_id(&candidate.plan_text).is_some_and(|id| {
                                 worker
                                     .searches
@@ -29490,7 +29805,8 @@ impl ControlClient {
                                 )
                             };
                             match publication {
-                                Ok(Some(compiled)) => {
+                                Ok(Some(mut compiled)) => {
+                                    queued_catalog_confirmation = compiled.confirmation.take();
                                     pending_catalog_sync = Some(CatalogSyncRequest::Prepared {
                                         compiled,
                                         generation: catalog_persistence
@@ -29500,7 +29816,6 @@ impl ControlClient {
                                         queued_at: std::time::Instant::now(),
                                     });
                                     worker.record_confirmation();
-                                    worker.r2o_yield_asking_to_own_plan(catalog);
                                     worker.catalog_changed(catalog, &active_groups);
                                     true
                                 }
@@ -29516,7 +29831,7 @@ impl ControlClient {
                         } else {
                             false
                         };
-                        if !installed {
+                        if !queued {
                             decision = R2oFamilyRecoveryDecision::Reclassify;
                         }
                     }
@@ -30520,7 +30835,7 @@ impl ControlClient {
                     }
                     let sync_can_send = catalog_sync
                         .as_ref()
-                        .is_some_and(|cursor| cursor.pending_area_ack.is_none());
+                        .is_some_and(|cursor| !cursor.waiting_for_ack());
                     let wait = if sync_can_send
                         || (catalog_sync.is_none() && pending_catalog_sync.is_some())
                     {
@@ -30539,6 +30854,12 @@ impl ControlClient {
                                 .as_ref()
                                 .and_then(|cursor| cursor.pending_area_ack.as_ref())
                                 .map(|ack| ack.deadline),
+                        )
+                        .chain(
+                            catalog_sync
+                                .as_ref()
+                                .and_then(|cursor| cursor.binding.as_ref())
+                                .and_then(PendingCatalogBindingAck::deadline),
                         )
                         .map(|deadline| deadline.saturating_duration_since(now))
                         .fold(wait, std::time::Duration::min);
@@ -30593,6 +30914,61 @@ impl ControlClient {
                         continue;
                     }
                     if self.finish_addr_probe_ack(ack, &mut pending_addr_acks)? {
+                        continue;
+                    }
+                    if ack.command == control::COMMAND_INSTALL_CATALOG_BINDING {
+                        if let Some(pending) = catalog_sync
+                            .as_mut()
+                            .and_then(|cursor| cursor.observe_binding_ack(ack))
+                        {
+                            let generation = catalog_persistence
+                                .as_ref()
+                                .map_or(0, |persistence| persistence.generation);
+                            let result = pending.outcome(
+                                ack,
+                                generation,
+                                catalog_sync_send_cap == self.send_cap.load(Ordering::Relaxed),
+                            );
+                            let now = std::time::Instant::now();
+                            if let Some((worker, catalog, _, _)) = discovery.as_mut() {
+                                worker.finish_panel_install(
+                                    &pending.confirmation,
+                                    pending.sent_at,
+                                    Some(now),
+                                    result,
+                                    now,
+                                );
+                                if result.is_ok() {
+                                    worker.r2o_yield_asking_to_own_plan(catalog);
+                                }
+                            }
+                            if let Err(reason) = result {
+                                eprintln!(
+                                    "установка привязки для {} не подтверждена: {reason}",
+                                    pending.confirmation.target.host
+                                );
+                            } else {
+                                let sent_at =
+                                    pending.sent_at.expect("ACK для отправленной команды");
+                                println!(
+                                    "привязка для {} установлена в датапате: отправка={} мкс, ACK={} мкс",
+                                    pending.confirmation.target.host,
+                                    sent_at
+                                        .saturating_duration_since(
+                                            pending.confirmation.confirmed_at
+                                        )
+                                        .as_micros(),
+                                    now.saturating_duration_since(sent_at).as_micros(),
+                                );
+                                if ack.binding_context.is_some() {
+                                    self.record_http_bound_binding_acknowledgement(control::Ack {
+                                        command: COMMAND_SET_NAME,
+                                        area_id: None,
+                                        ..ack
+                                    });
+                                }
+                            }
+                        }
                         continue;
                     }
                     if let Some(cursor) = catalog_sync.as_mut() {
@@ -32915,6 +33291,12 @@ impl ControlClient {
                 std::io::stdout().flush()?;
             }
         })();
+        // Предыдущий снимок относится к завершившемуся IPC-сеансу.
+        let had_live_writer = live_writer.is_some();
+        drop(live_writer);
+        if had_live_writer && let Some(path) = live_path.as_deref() {
+            invalidate_catalog_live(path);
+        }
         for endpoint in plain_dns_routes.into_keys() {
             if let Err(error) = self.write_command(&plain_dns_delete_command(endpoint)?) {
                 eprintln!("{endpoint}: не удалось снять план при остановке: {error}");
@@ -36648,6 +37030,7 @@ impl ControlClient {
         persistence: Option<&mut R2oCatalogPersistence>,
         verified_by: Option<u8>,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
+        let confirmed_at = std::time::Instant::now();
         let group_block_proven = outcome.group_block_proven;
         let budget_mark = outcome.budget_mark;
         let transferred_own_plan = outcome.transferred_own_plan;
@@ -36764,7 +37147,9 @@ impl ControlClient {
         let compiled = compile_plan(&plan_text.text)?;
         r2o_datapath::engine::validate_runtime_plan(compiled.plan())
             .map_err(|error| format!("исполнитель r2o-datapath отверг план: {error}"))?;
-        let compiled = catalog_commands_with_send_cap(
+        let wire_id = compiled.plan().id;
+        let scoped = compiled.plan().scoped_tls_target().is_some();
+        let mut compiled = catalog_commands_with_send_cap(
             &mut updated,
             self.send_cap.load(Ordering::Relaxed),
             now,
@@ -36773,6 +37158,14 @@ impl ControlClient {
         persist_catalog_update(&updated, catalog_path, now, persistence)?;
         *catalog = updated;
         *confirmed = true;
+        compiled.confirmation = Some(CatalogConfirmation {
+            target: binding_target,
+            plan_id: plan_id.clone(),
+            wire_id,
+            scoped,
+            partial: budget_mark == R2O_D2K_CAT_BUDGET_CUT,
+            confirmed_at,
+        });
         let evidence = match verified_by {
             Some(R2O_D2K_VERBY_REPLAY_HANDSHAKE) => "повтор ClientHello получил ServerHello",
             Some(R2O_D2K_VERBY_PROBE_HANDSHAKE) => "локальное TLS-рукопожатие",
@@ -36781,7 +37174,7 @@ impl ControlClient {
             _ => "источник не указан",
         };
         println!(
-            "автопоиск подтвердил и сохранил план {}; синхронизация каталога поставлена в очередь для {} ({shape}), доказательство: {evidence}, прикладной результат LAN не измерялся",
+            "автопоиск подтвердил план {} и обновил каталог; синхронизация каталога поставлена в очередь для {} ({shape}), доказательство: {evidence}, прикладной результат LAN не измерялся",
             plan_id,
             outcome.target.host,
             shape = if outcome.target.shape == SHAPE_MODERN {
@@ -48339,7 +48732,7 @@ mod tests {
         assert_eq!(live[0]["question"], "whole");
         worker.active.remove(&task_key);
         assert!(worker.r2o_live_searches(now).is_empty());
-        worker.record_panel_search_result(&target, Some(("saved-test-plan", false)), "");
+        worker.record_panel_search_result(&target, Some(("saved-test-plan", false)), "", false);
         let now = std::time::Instant::now();
         let finished = worker.r2o_live_searches(now);
         assert_eq!(finished[0]["outcome"], "saved");
@@ -50508,6 +50901,7 @@ mod tests {
             skipped: 0,
             tcp_stall_budgets: Vec::new(),
             preparation: Default::default(),
+            confirmation: None,
         };
         let mut client = ControlClient::connect(socket_path.clone()).unwrap();
         let mut area_sequence = 0;
@@ -64162,6 +64556,7 @@ group_block_proven: false,
             skipped: 0,
             tcp_stall_budgets: vec![25, 32],
             preparation: Default::default(),
+            confirmation: None,
         };
         let mut area_sequence = 0;
         let mut installed_areas = Vec::new();
@@ -70629,6 +71024,7 @@ group_block_proven: false,
             skipped: 0,
             tcp_stall_budgets: vec![25, 32],
             preparation: Default::default(),
+            confirmation: None,
         };
         let error = client
             .watch_events(
@@ -70732,8 +71128,138 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
+    fn catalog_binding_install_drops_old_receipts_after_timeout_restart_and_clear() {
+        use super::control;
+        use std::time::{Duration, Instant};
+
+        let target = DiscoveryTarget {
+            host: "192.0.2.8".into(),
+            endpoint: "192.0.2.8:8443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let plan_text = "r2o-plan 1 1\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +2\norder forward\n";
+        let mut catalog = Catalog::default();
+        let plan_id =
+            r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
+                &mut catalog,
+                &target,
+                plan_text,
+                1,
+                2,
+                None,
+                None,
+            )
+            .unwrap();
+        let binding = |target: &DiscoveryTarget| super::CatalogConfirmation {
+            target: target.clone(),
+            wire_id: super::compile_plan(&catalog.boxes[0].plans[0].text)
+                .unwrap()
+                .plan()
+                .id,
+            plan_id: plan_id.clone(),
+            scoped: false,
+            partial: false,
+            confirmed_at: Instant::now(),
+        };
+        let make_cursor = |catalog: &Catalog| {
+            super::CatalogSyncCursor::from_compiled(
+                super::catalog_commands(catalog).unwrap(),
+                &mut 0,
+                &mut [],
+            )
+            .unwrap()
+        };
+        let next_target = DiscoveryTarget {
+            endpoint: "192.0.2.8:9443".into(),
+            ..target.clone()
+        };
+        let mut updated = catalog.clone();
+        let next_plan =
+            r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
+                &mut updated,
+                &next_target,
+                plan_text,
+                2,
+                2,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(next_plan, plan_id);
+        let mut before = make_cursor(&catalog);
+        before.attach_confirmation(binding(&target), 4).unwrap();
+        // Второй результат готов до ACK первого. Его запрос не вытесняет первый.
+        assert!(
+            before
+                .attach_confirmation(binding(&next_target), 5)
+                .is_err()
+        );
+        let sent = Instant::now();
+        let pending = before.binding.as_mut().unwrap();
+        pending.sent_at = Some(sent);
+        let old_ack = control::Ack {
+            command: control::COMMAND_INSTALL_CATALOG_BINDING,
+            ok: true,
+            reason: control::ACK_OK,
+            trial_id: None,
+            area_id: Some(pending.id),
+            binding_context: None,
+        };
+        assert!(before.waiting_for_ack());
+        assert!(
+            before
+                .expire_binding_ack(sent + Duration::from_secs(5))
+                .is_some()
+        );
+        assert!(before.observe_binding_ack(old_ack).is_none());
+        assert!(!before.waiting_for_ack());
+
+        let mut cleared = make_cursor(&Catalog::default());
+        assert!(cleared.attach_confirmation(binding(&target), 5).is_err());
+        assert!(cleared.observe_binding_ack(old_ack).is_none());
+
+        let mut restarted = make_cursor(&updated);
+        restarted
+            .attach_confirmation(binding(&next_target), 6)
+            .unwrap();
+        let request = restarted.binding.as_mut().unwrap();
+        request.sent_at = Some(Instant::now());
+        assert_ne!(Some(request.id), old_ack.area_id);
+        assert!(restarted.observe_binding_ack(old_ack).is_none());
+        let command = restarted
+            .pending
+            .iter()
+            .find(|operation| {
+                operation.command.get(4..6)
+                    == Some(&control::COMMAND_INSTALL_CATALOG_BINDING.to_be_bytes())
+            })
+            .unwrap();
+        let mut frame = control::read_frame(&mut std::io::Cursor::new(&command.command)).unwrap();
+        let (_, kind, payload) = control::decode_catalog_binding_install(&frame.body).unwrap();
+        assert_eq!(kind, control::COMMAND_SET_ENDPOINT);
+        assert_eq!(
+            control::decode_endpoint_key(&payload[..control::ENDPOINT_KEY_LEN])
+                .unwrap()
+                .0
+                .port(),
+            9443
+        );
+        frame.body.truncate(18);
+        let mut datapath = r2o_datapath::control::NamePlans::default();
+        let refusal = datapath.handle(&frame);
+        assert!(!refusal.ok);
+        assert_eq!(datapath.r2o_plan_count(), 0);
+        let receipt = restarted.observe_binding_ack(refusal).unwrap();
+        assert!(receipt.outcome(refusal, 6, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discovery_persists_verified_catalog_before_background_sync() {
         use std::io::Read;
+        use std::time::{Duration, Instant};
         fn run_case() -> Catalog {
             let work = std::env::temp_dir().join(format!(
                 "r2o-discovery-{}-{}",
@@ -70830,7 +71356,7 @@ group_block_proven: false,
                 send_cap: 65_535,
                 queued_at: std::time::Instant::now(),
             };
-            let (compiled, _) = prepared.take_prepared(generation, 65_535).unwrap();
+            let (mut compiled, _) = prepared.take_prepared(generation, 65_535).unwrap();
             assert!(
                 compiled
                     .commands
@@ -70844,6 +71370,126 @@ group_block_proven: false,
                 server_stream.read(&mut pending).unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock,
                 "the APPLIED handler must queue catalog sync instead of blocking on it"
+            );
+            let confirmation = compiled.confirmation.take().unwrap();
+            let confirmed_at = confirmation.confirmed_at;
+            let worker = r2o_test_discovery_worker_without_threads();
+            worker.searches.lock().unwrap().update(
+                &target,
+                "проверяем выведенный план",
+                1,
+                1,
+                "",
+                "",
+            );
+            let saved = Some((confirmation.plan_id.as_str(), confirmation.partial));
+            worker.record_panel_search_result(&target, saved, "", false);
+            let old_ready = Instant::now();
+            assert_eq!(worker.r2o_live_searches(old_ready)[0]["outcome"], "saved");
+            worker.record_panel_search_result(&target, saved, "", true);
+
+            let mut sequence = 0;
+            let mut areas = Vec::new();
+            let mut groups = std::collections::HashSet::new();
+            let mut cursor =
+                super::CatalogSyncCursor::from_compiled(compiled, &mut sequence, &mut areas)
+                    .unwrap();
+            cursor
+                .attach_confirmation(confirmation, generation)
+                .unwrap();
+            assert!(
+                cursor
+                    .send_step(&mut client, &mut groups, &mut areas)
+                    .unwrap()
+            );
+            let sent = cursor.binding.as_ref().unwrap().sent_at.unwrap();
+            let mut datapath = r2o_datapath::control::NamePlans::default();
+            assert_eq!(datapath.r2o_plan_count(), 0);
+            assert_eq!(
+                worker.r2o_live_searches(Instant::now())[0]["outcome"],
+                "installing"
+            );
+            assert!(
+                cursor
+                    .expire_binding_ack(sent + Duration::from_secs(4))
+                    .is_none()
+            );
+            // Датапат получил кадр позже записи в сокет, затем отложил ACK.
+            std::thread::sleep(Duration::from_millis(3));
+            server_stream.set_nonblocking(false).unwrap();
+            let frame = super::control::read_frame(&mut server_stream).unwrap();
+            assert_eq!(frame.kind, super::control::COMMAND_INSTALL_CATALOG_BINDING);
+            let ack = datapath.handle(&frame);
+            let installed = Instant::now();
+            assert!(ack.ok, "{ack:?}");
+            assert_eq!(datapath.r2o_plan_count(), 1);
+            let old_ack = super::control::Ack {
+                area_id: Some([0; 16]),
+                ..ack
+            };
+            assert!(cursor.observe_binding_ack(old_ack).is_none());
+            assert!(
+                cursor
+                    .observe_binding_ack(super::control::Ack {
+                        command: super::COMMAND_SET_NAME,
+                        area_id: None,
+                        ..ack
+                    })
+                    .is_none()
+            );
+            assert_eq!(
+                worker.r2o_live_searches(Instant::now())[0]["outcome"],
+                "installing"
+            );
+            std::thread::sleep(Duration::from_millis(4));
+            server_stream
+                .write_all(
+                    &super::control::encode_ack_with_identifiers(
+                        ack.command,
+                        ack.ok,
+                        ack.reason,
+                        ack.trial_id,
+                        ack.area_id,
+                        ack.binding_context,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let ack = super::decode_ack(&super::control::read_frame(&mut client.socket).unwrap())
+                .unwrap();
+            let received = Instant::now();
+            let pending = cursor.observe_binding_ack(ack).unwrap();
+            assert!(pending.outcome(ack, generation + 1, true).is_err());
+            assert!(
+                pending
+                    .outcome(
+                        super::control::Ack {
+                            ok: false,
+                            reason: super::control::ACK_BAD_PLAN,
+                            ..ack
+                        },
+                        generation,
+                        true
+                    )
+                    .is_err()
+            );
+            worker.finish_panel_install(
+                &pending.confirmation,
+                pending.sent_at,
+                Some(received),
+                pending.outcome(ack, generation, true),
+                received,
+            );
+            let ready = Instant::now();
+            assert_eq!(worker.r2o_live_searches(ready)[0]["outcome"], "saved");
+            assert!(cursor.observe_binding_ack(ack).is_none());
+            println!(
+                "CATALOG_IPC old_ready_us={} sent_us={} installed_us={} ack_us={} ready_us={}",
+                old_ready.duration_since(confirmed_at).as_micros(),
+                sent.duration_since(confirmed_at).as_micros(),
+                installed.duration_since(confirmed_at).as_micros(),
+                received.duration_since(confirmed_at).as_micros(),
+                ready.duration_since(confirmed_at).as_micros(),
             );
             let before_deadline = Catalog::load(&catalog_path).unwrap();
             assert!(
