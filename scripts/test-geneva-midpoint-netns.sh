@@ -25,7 +25,9 @@ fi
 hosts=(a.example.com b.example.net)
 addresses=(198.51.100.2 198.51.100.6)
 for ((target = 2; target < target_count; target++)); do
-  hosts+=("target.discovery-$target.com")
+  # Короткие отдельные SNI уменьшают рост ClientHello и списка SAN в матрице.
+  printf -v host 'r2ot%02d.com' "$target"
+  hosts+=("$host")
   addresses+=("198.51.100.$((100 + target))")
 done
 load_ip=198.51.100.80
@@ -117,6 +119,10 @@ if [ "$discovery" = --lan-discovery ]; then
 fi
 cert_san=DNS:a.example.com,DNS:b.example.net
 if [ -n "$measure" ]; then
+  printf 'target\taddress\n' >"$lab/targets.tsv"
+  for ((target = 0; target < target_count; target++)); do
+    printf '%s\t%s\n' "${hosts[target]}" "${addresses[target]}" >>"$lab/targets.tsv"
+  done
   add_peer_alias() {
     nsenter -t "$peer" -n ip addr add "$1/32" dev veth1
     ip route add "$1/32" dev veth0

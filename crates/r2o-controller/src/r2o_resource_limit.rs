@@ -2362,8 +2362,9 @@ mod tests {
         };
         for critical in [86, 90] {
             let mut limit = R2oAdaptiveLimit::new(8);
-            limit.limit = 8;
             limit.r2o_sample(0, sample(0, 100), 0, 0);
+            // Первый снимок задаёт базу счётчиков. Восемь слотов уже набраны до пика.
+            limit.limit = 8;
             limit.r2o_sample(1_000, sample(10, 200), 8, 1);
             limit.r2o_sample(2_000, sample(10 + critical, 300), 8, 1);
             assert_eq!(limit.cpu_usage_pct, Some(critical));
@@ -2462,8 +2463,8 @@ mod tests {
             ..R2oResourceReading::default()
         };
         let mut limit = R2oAdaptiveLimit::new(16);
-        limit.limit = 8;
         limit.r2o_sample(0, sample(0, 100), 0, 0);
+        limit.limit = 8;
         limit.r2o_sample(1_000, sample(10, 200), 8, 1);
         assert_eq!(limit.limit(), 9);
         limit.r2o_sample(2_000, sample(90, 300), 9, 1);
