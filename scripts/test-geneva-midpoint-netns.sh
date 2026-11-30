@@ -287,7 +287,8 @@ if [ -n "$discovery" ]; then
     result=0
     if [ "$load_rate" -ne 0 ]; then
       nsenter -t "$lan" -n python3 "$trace_script" "$load_ip" "$load_host" "$lab/cert.pem" \
-        "$load_rate" "${R2O_DISCOVERY_HTTPS_SECONDS:-24}" >"$lab/https.tsv" &
+        "$load_rate" "${R2O_DISCOVERY_HTTPS_SECONDS:-24}" \
+        --body "${R2O_DISCOVERY_HTTPS_BODY:-bulk}" >"$lab/https.tsv" &
       load_pid=$!
     fi
     if [ "$measure_mode" = parallel ]; then

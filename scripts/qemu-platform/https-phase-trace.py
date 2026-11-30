@@ -10,10 +10,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 
-PAYLOAD = b"x" * 65536
+PAYLOADS = {"small": b"verified LAN/WAN response\n", "bulk": b"x" * 65536}
 
 
-def request(context, address, host, due):
+def request(context, address, host, due, path, payload):
     start = time.monotonic_ns()
     connected = handshake = first_byte = finished = start
     transferred = 0
@@ -23,7 +23,7 @@ def request(context, address, host, due):
             connected = time.monotonic_ns()
             with context.wrap_socket(raw, server_hostname=host) as tls:
                 handshake = time.monotonic_ns()
-                tls.sendall(f"GET /load HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
                 first = tls.recv(8192)
                 first_byte = time.monotonic_ns()
                 body = bytearray(first)
@@ -35,16 +35,17 @@ def request(context, address, host, due):
                 headers, separator, remainder = body.partition(b"\r\n\r\n")
                 if not separator or not headers.startswith(b"HTTP/1.1 200 OK\r\n"):
                     raise ValueError("invalid HTTP status")
-                if b"Content-Length: 65536" not in headers.split(b"\r\n"):
+                expected_length = f"Content-Length: {len(payload)}".encode()
+                if expected_length not in headers.split(b"\r\n"):
                     raise ValueError("invalid Content-Length")
-                while len(remainder) < len(PAYLOAD):
-                    block = tls.recv(min(8192, len(PAYLOAD) - len(remainder)))
+                while len(remainder) < len(payload):
+                    block = tls.recv(min(8192, len(payload) - len(remainder)))
                     if not block:
                         break
                     remainder.extend(block)
                 finished = time.monotonic_ns()
                 transferred = len(remainder)
-                if remainder != PAYLOAD:
+                if remainder != payload:
                     raise ValueError("incomplete or invalid response body")
     except (OSError, ValueError) as failure:
         error = type(failure).__name__
@@ -69,7 +70,10 @@ def main():
     parser.add_argument("ca")
     parser.add_argument("rate", type=bounded_int(1, 200))
     parser.add_argument("seconds", type=bounded_int(1, 120))
+    parser.add_argument("--body", choices=PAYLOADS, default="bulk")
     args = parser.parse_args()
+    payload = PAYLOADS[args.body]
+    path = "/load" if args.body == "bulk" else "/"
 
     context = ssl.create_default_context(cafile=args.ca)
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
@@ -86,7 +90,7 @@ def main():
             remaining = due - time.monotonic_ns()
             if remaining > 0:
                 time.sleep(remaining / 1_000_000_000)
-            results.append(pool.submit(request, context, args.address, args.host, due))
+            results.append(pool.submit(request, context, args.address, args.host, due, path, payload))
         failed = False
         for future in results:
             row = future.result()

@@ -47,10 +47,13 @@ printf 'results=%s vcpus=%s\n' "$results" "$allowed"
 } >"$results/environment"
 failures=0
 for profile in "${profiles[@]}"; do
+    body=bulk
+    seconds=24
     case "$profile" in
         idle) rate=0; cpu_profile= ;;
         skew|short|sustained) rate=0; cpu_profile=$profile ;;
         https) rate=${R2O_MATRIX_HTTPS_RATE:-24}; cpu_profile= ;;
+        https-small) rate=${R2O_MATRIX_HTTPS_RATE:-24}; cpu_profile=; body=small; seconds=12 ;;
         https-skew|https-short|https-sustained)
             rate=${R2O_MATRIX_HTTPS_RATE:-24}
             cpu_profile=${profile#https-}
@@ -69,7 +72,8 @@ for profile in "${profiles[@]}"; do
                     R2O_DISCOVERY_CPU_LOAD_SCRIPT="$script_root/qemu-platform/discovery-cpu-load.py" \
                     R2O_DISCOVERY_CPU_PROFILE="$cpu_profile" \
                     R2O_DISCOVERY_HTTPS_TRACE="$script_root/qemu-platform/https-phase-trace.py" \
-                    R2O_DISCOVERY_HTTPS_RATE="$rate" \
+                    R2O_DISCOVERY_HTTPS_RATE="$rate" R2O_DISCOVERY_HTTPS_BODY="$body" \
+                    R2O_DISCOVERY_HTTPS_SECONDS="${R2O_DISCOVERY_HTTPS_SECONDS:-$seconds}" \
                     R2O_DISCOVERY_RESOURCE_TRACE="${R2O_DISCOVERY_RESOURCE_TRACE:-1}" \
                     bash "$script_root/test-geneva-midpoint-netns.sh" \
                     "$directory/r2o-datapath" "$directory/r2o-controller" --lan-discovery >"$log" 2>&1
