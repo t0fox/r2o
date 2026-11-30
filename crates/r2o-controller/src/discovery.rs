@@ -854,11 +854,17 @@ impl RankedOwnPlan {
 
     fn rank(&self) -> impl Ord + use<> {
         use std::cmp::Reverse;
+        let repeated = if self.experience >= outcomes::REPEATED_EVIDENCE_RANK {
+            self.experience
+        } else {
+            0
+        };
         (
             Reverse(self.lead),
             self.tier,
-            Reverse(self.experience),
+            Reverse(repeated),
             self.base_rank(),
+            Reverse(self.experience),
         )
     }
 }

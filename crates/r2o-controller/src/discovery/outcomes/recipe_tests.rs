@@ -125,15 +125,16 @@ fn recipe_index_filters_scope_before_ranking_and_prefers_lower_measured_cost() {
     let newer = recipe(2);
     let wall = 2 * 24 * 60 * 60;
     let record = |history: &mut Outcomes, plan, recipe, scope, probes, at| {
-        let mut completion = Completion::new(Observation {
-            scope: Some(scope),
-            plan,
-            probes,
-            ..observation(ResultKind::Application)
-        })
-        .with_recipe(Some(recipe));
-        completion.commit(history, at);
-        completion.commit(history, at);
+        for _ in 0..2 {
+            Completion::new(Observation {
+                scope: Some(scope),
+                plan,
+                probes,
+                ..observation(ResultKind::Application)
+            })
+            .with_recipe(Some(recipe))
+            .commit(history, at);
+        }
     };
     record(&mut history, 1, older, SCOPE, 1, wall - 10);
     record(&mut history, 2, newer, SCOPE, 4, wall);
@@ -167,6 +168,10 @@ fn recipe_index_filters_scope_before_ranking_and_prefers_lower_measured_cost() {
     assert_eq!(history.diagnostics().recipe.last_rows, 2);
     assert_eq!(
         history.preferred_recipe(Some(SCOPE), 1, wall + 24 * 60 * 60 - 5),
+        Ok(older),
+    );
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall + MAX_AGE - 5),
         Ok(newer),
     );
     let mut wrong_route = SCOPE;
@@ -176,6 +181,56 @@ fn recipe_index_filters_scope_before_ranking_and_prefers_lower_measured_cost() {
         Err(RecipeRejection::IncompatibleScope),
     );
     assert_eq!(history.diagnostics().recipe.last_rows, 0);
+}
+
+#[test]
+fn recipe_ranking_uses_repeated_cost_and_discounted_confidence() {
+    let wall = 8 * DAY;
+    let mut history = Outcomes::default();
+    let confirm = |history: &mut Outcomes, pace, at, elapsed_ms, probes| {
+        Completion::new(Observation {
+            plan: u64::from(pace),
+            elapsed: Duration::from_millis(elapsed_ms),
+            probes,
+            ..observation(ResultKind::Application)
+        })
+        .with_recipe(Some(recipe(pace)))
+        .commit(history, at);
+    };
+
+    // День давности и дополнительная проба обходятся дешевле долгого замера.
+    for _ in 0..2 {
+        confirm(&mut history, 1, wall - DAY, 40, 3);
+    }
+    for _ in 0..3 {
+        confirm(&mut history, 2, wall, 250, 1);
+    }
+    confirm(&mut history, 3, wall, 1, 1);
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall),
+        Ok(recipe(1))
+    );
+    // Первое быстрое измерение получает половину веса после повторения.
+    confirm(&mut history, 3, wall + 1, 401, 1);
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall + 1),
+        Ok(recipe(1))
+    );
+    for at in wall + 2..=wall + 5 {
+        confirm(&mut history, 3, at, 35, 1);
+    }
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall + 5),
+        Ok(recipe(3))
+    );
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall + 6 * DAY),
+        Ok(recipe(3))
+    );
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall + MAX_AGE + 6),
+        Err(RecipeRejection::NoFreshSuccess),
+    );
 }
 
 #[test]

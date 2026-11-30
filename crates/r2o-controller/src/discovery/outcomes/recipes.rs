@@ -358,9 +358,7 @@ impl Outcomes {
                     && e.successes != 0
                     && fresh(e.success_at, now)
                 {
-                    // Для рецептов учитываем и младший бит времени в миллисекундах.
-                    let cost = (evidence_rank(e, now) << 1) | u32::from(!e.average_ms & 1);
-                    let rank = (cost, e.success_at, r.id());
+                    let rank = (evidence_rank(e, now), e.success_at, r.id());
                     if let Some(index) = eligible[..eligible_count]
                         .iter()
                         .position(|slot| slot.is_some_and(|(existing, _)| existing.2 == rank.2))

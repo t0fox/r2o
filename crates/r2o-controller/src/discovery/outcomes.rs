@@ -18,8 +18,11 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 64;
 const MAX_FILE_BYTES: u64 = 24 * 1024;
-const MAX_AGE: u64 = 7 * 24 * 60 * 60;
+const DAY: u64 = 24 * 60 * 60;
+const MAX_AGE: u64 = 7 * DAY;
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
+// Верхняя граница оценки затрат помещается в 17 бит вместе с надбавками.
+pub(super) const REPEATED_EVIDENCE_RANK: u32 = 1 << 17;
 
 /// Форма TLS 1.3 GREASE только в истории, без изменений форм на проводе.
 pub const GREASE_HISTORY_SHAPE: u8 = 254;
@@ -457,12 +460,19 @@ impl Entry {
     }
 
     fn record_cost(&mut self, ms: u16, probes: u8, now: u64) {
-        if fresh(self.success_at, now) {
-            let (ms, time_fraction) = blend_cost(self.average_ms, ms, self.cost_fraction >> 4);
+        if self.successes != 0 && fresh(self.success_at, now) {
+            let previous_weight = i32::from(self.successes.min(3));
+            let (ms, time_fraction) = blend_cost(
+                self.average_ms,
+                ms,
+                self.cost_fraction >> 4,
+                previous_weight,
+            );
             let (probes, probe_fraction) = blend_cost(
                 u16::from(self.average_probes),
                 u16::from(probes),
                 self.cost_fraction,
+                previous_weight,
             );
             self.average_ms = ms;
             self.average_probes = probes as u8;
@@ -478,11 +488,12 @@ impl Entry {
 }
 
 // Между успешными наблюдениями сохраняются четыре дробных бита.
-// В целых полях остаётся округлённая стоимость для селектора и старых читателей.
-fn blend_cost(average: u16, sample: u16, fraction: u8) -> (u16, u8) {
+// Первые четыре наблюдения имеют равный вес. Дальше доля нового измерения — четверть.
+fn blend_cost(average: u16, sample: u16, fraction: u8, previous_weight: i32) -> (u16, u8) {
     let offset = i32::from(((fraction << 4) as i8) >> 4);
     let previous = (i32::from(average) * 16 + offset).max(0);
-    let weighted = (previous * 3 + i32::from(sample) * 16 + 2) / 4;
+    let weight = previous_weight + 1;
+    let weighted = (previous * previous_weight + i32::from(sample) * 16 + weight / 2) / weight;
     (((weighted + 8) / 16) as u16, (weighted & 15) as u8)
 }
 
@@ -716,13 +727,23 @@ fn fresh(at: u64, now: u64) -> bool {
 }
 
 fn evidence_rank(entry: &Entry, now: u64) -> u32 {
-    let age = ((now - entry.success_at) / (24 * 60 * 60)) as u8;
-    // Два бита для повторяемости, четыре для возраста, восемь для числа
-    // проб и пятнадцать для времени с шагом 2 мс.
-    u32::from(entry.successes.min(3)) << 27
-        | u32::from(8 - age) << 23
-        | u32::from(u8::MAX - entry.average_probes) << 15
-        | u32::from((u16::MAX - entry.average_ms) / 2)
+    let age = ((now - entry.success_at) / DAY) as u32;
+    // Доверие уменьшается вдвое каждые три дня. Учитываем до восьми подтверждений.
+    let samples = usize::from(entry.successes.min(8)) >> (age / 3);
+    if samples < 2 {
+        return 8 - age;
+    }
+
+    // Условная стоимость дополнительной пробы, одного дня и неопределённости
+    // по малой выборке. Все надбавки выражены в единицах времени.
+    const PROBE_COST: u32 = 25;
+    const AGE_COST: u32 = 25;
+    const UNCERTAINTY: [u32; 9] = [0, 0, 80, 54, 40, 32, 27, 23, 20];
+    let cost = u32::from(entry.average_ms)
+        + u32::from(entry.average_probes) * PROBE_COST
+        + age * AGE_COST
+        + UNCERTAINTY[samples];
+    REPEATED_EVIDENCE_RANK * 2 - cost
 }
 
 impl Outcomes {
@@ -918,7 +939,7 @@ impl Outcomes {
     pub fn ranking(&self, scope: ProbeScope, target: u64, now: u64) -> Ranking {
         let mut ranking = Ranking::default();
         for entry in &self.entries {
-            if entry.scope != scope || !fresh(entry.success_at, now) {
+            if entry.scope != scope || entry.successes == 0 || !fresh(entry.success_at, now) {
                 continue;
             }
             // A rejection only withdraws our extra preference for the same
@@ -1493,7 +1514,8 @@ mod tests {
         let old = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
         assert_eq!(decode_snapshot(&old).unwrap().0[0].cost_fraction, 0);
         Completion::new(changed).commit(&mut outcomes, 51);
-        assert_eq!(outcomes.entries[0].average_probes, 2);
+        assert_eq!(outcomes.entries[0].average_probes, 3);
+        assert_eq!(outcomes.entries[0].average_ms, 72);
         let bytes = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
         assert_ne!(decode_snapshot(&bytes).unwrap().0[0].cost_fraction, 0);
         let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2145,19 +2167,48 @@ mod tests {
             })
             .commit(&mut outcomes, 100);
         }
-        let ranking = outcomes.ranking(SCOPE, 2, 101);
-        let select = |bound, score| {
-            OwnFirstBatches::with_experience(&catalog, &target, false, bound, &[], &[], score)
+        let single = outcomes.ranking(SCOPE, 2, 101);
+        let ready = &catalog.boxes[1].plans[0];
+        Completion::new(Observation {
+            plan: plan_key(&ready.id),
+            program: program_key(&ready.text),
+            ..observation(ResultKind::Application)
+        })
+        .commit(&mut outcomes, 101);
+        let repeated = outcomes.ranking(SCOPE, 2, 102);
+        let aged = outcomes.ranking(SCOPE, 2, 101 + 3 * DAY);
+        let select = |catalog: &Catalog, bound, score| {
+            OwnFirstBatches::with_experience(catalog, &target, false, bound, &[], &[], score)
                 .next_batch()
                 .into_iter()
-                .map(|value| value.plan.id.as_str())
+                .map(|value| value.plan.id.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(select(None, None), ["legacy-rank", "ready"]);
-        assert_eq!(select(None, Some(&ranking)), ["ready", "legacy-rank"]);
+        assert_eq!(select(&catalog, None, None), ["legacy-rank", "ready"]);
         assert_eq!(
-            select(Some("legacy-rank"), Some(&ranking)),
+            select(&catalog, None, Some(&single)),
             ["legacy-rank", "ready"]
+        );
+        assert_eq!(
+            select(&catalog, None, Some(&repeated)),
+            ["ready", "legacy-rank"]
+        );
+        assert_eq!(
+            select(&catalog, None, Some(&aged)),
+            ["legacy-rank", "ready"]
+        );
+        assert_eq!(
+            select(&catalog, Some("legacy-rank"), Some(&repeated)),
+            ["legacy-rank", "ready"]
+        );
+
+        let mut equal = catalog;
+        equal.boxes[0].plans[0].successes = 1;
+        equal.boxes[0].bindings[0].successes = 1;
+        assert_eq!(select(&equal, None, None), ["legacy-rank", "ready"]);
+        assert_eq!(
+            select(&equal, None, Some(&single)),
+            ["ready", "legacy-rank"]
         );
     }
 }
