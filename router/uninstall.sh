@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ -x /opt/bin/opkg ]; then
+    # Штатная консоль KeeneticOS не всегда добавляет команды Entware в PATH.
+    export PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}:/opt/bin:/opt/sbin:/opt/usr/bin:/opt/usr/sbin"
+fi
 ROOT=${R2O_DIR:-/opt/r2o}
 INIT_DIR=${R2O_INIT_DIR:-/opt/etc/init.d}
 OPENWRT_INIT_DIR=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}
