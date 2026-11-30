@@ -428,7 +428,7 @@ impl Outcomes {
         d.last_ns = started.elapsed().as_nanos().min(u64::MAX.into()) as u64;
         result
     }
-    pub(super) fn recipe_diagnostics(&self) -> RecipeDiagnostics {
+    pub fn recipe_diagnostics(&self) -> RecipeDiagnostics {
         RecipeDiagnostics {
             records: self.recipes.len,
             state_bytes: std::mem::size_of::<Index>()

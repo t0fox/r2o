@@ -2210,5 +2210,9 @@ mod tests {
             select(&equal, None, Some(&single)),
             ["ready", "legacy-rank"]
         );
+        assert!(
+            OwnFirstBatches::with_experience(&equal, &target, false, None, &[], &[], Some(&single))
+                .first_reordered
+        );
     }
 }

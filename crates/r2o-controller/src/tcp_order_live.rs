@@ -140,7 +140,9 @@ fn tcp_order_nfq_lifecycle() {
                 .iter()
                 .all(|record| { record.bindings.iter().all(|b| b.target != target.host) })
         );
-        assert_eq!(outcomes.diagnostics().records, 1);
+        let empty_history = mode == "without-recipe"
+            && std::env::var("R2O_ORDER_TEST_EMPTY_HISTORY").as_deref() == Ok("1");
+        assert_eq!(outcomes.diagnostics().records, usize::from(!empty_history));
     }
     let mut probes = 0;
     let started = Instant::now();
@@ -229,9 +231,26 @@ fn tcp_order_nfq_lifecycle() {
             .with_recipe(recipe)
             .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
         };
+        let mut saved_selection = recipe_use::Selection::default();
         let saved_recipe = new_target
-            .then(|| r2o_preferred_discovery_recipe(&outcomes, &target, &hello, 1500, &[], begin))
+            .then(|| {
+                r2o_preferred_discovery_recipe(
+                    &outcomes,
+                    &target,
+                    &hello,
+                    1500,
+                    &[],
+                    &mut saved_selection,
+                    begin,
+                )
+            })
             .flatten();
+        if new_target {
+            println!(
+                "FOLLOWUP_RECIPE_SELECTION mode={mode} {}",
+                serde_json::to_string(&saved_selection).unwrap()
+            );
+        }
         if mode == "recipe" {
             let (recipe, text, route) = saved_recipe.expect("persisted compatible recipe");
             let R2oCandidateTrial {
@@ -285,16 +304,7 @@ fn tcp_order_nfq_lifecycle() {
         }
         if mode == "without-recipe" {
             assert!(saved_recipe.is_none());
-            assert_eq!(
-                outcomes
-                    .lock()
-                    .unwrap()
-                    .diagnostics()
-                    .recipe
-                    .rejections
-                    .empty,
-                1
-            );
+            assert_eq!(outcomes.lock().unwrap().diagnostics().recipe.lookups, 0);
         }
         let mut tried = Vec::new();
         let result = r2o_run_tcp_order_experiment(
@@ -491,6 +501,7 @@ fn generated_tcp_queue_nfq() {
                     &hello,
                     send_cap,
                     &[],
+                    &mut recipe_use::Selection::default(),
                     || route,
                 )
                 .map(|(recipe, text, _)| (recipe, text))

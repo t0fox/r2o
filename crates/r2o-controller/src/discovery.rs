@@ -3,6 +3,7 @@
 pub mod generated_recipe;
 pub mod outcomes;
 pub mod plan_model;
+pub mod recipe_use;
 
 use r2k_core::control::{
     HelloEvent, HttpPortalEvent, HttpResponseEvent, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS,
@@ -255,7 +256,8 @@ pub fn own_first_plans(
     if limit == 0 {
         return Vec::new();
     }
-    let ranked = rank_own_plans(catalog, target, ech_replay, bound_plan_id, None);
+    let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, None);
+    ranked.sort_by_key(RankedOwnPlan::rank);
     let mut programs = previously_offered_programs(
         ranked
             .iter()
@@ -276,7 +278,7 @@ pub fn own_first_plans(
         .collect()
 }
 
-fn rank_own_plans(
+fn collect_own_plans(
     catalog: &Catalog,
     target: &DiscoveryTarget,
     ech_replay: bool,
@@ -404,7 +406,6 @@ fn rank_own_plans(
             }
         }
     }
-    ranked.sort_by(|left, right| left.rank().cmp(&right.rank()));
     ranked
 }
 
@@ -489,7 +490,7 @@ impl<'a> OwnFirstBatches<'a> {
         if limit == 0 {
             return Self::default();
         }
-        let mut ranked = rank_own_plans(catalog, target, ech_replay, bound_plan_id, experience);
+        let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, experience);
         let mut programs = HashSet::new();
         if !tried.is_empty() || !seen.is_empty() {
             ranked.retain(|entry| {
@@ -503,13 +504,15 @@ impl<'a> OwnFirstBatches<'a> {
                 }
             });
         }
-        let first_reordered = experience.is_some_and(|ranks| !ranks.is_empty())
-            && ranked
+        let base_first = experience.filter(|ranks| !ranks.is_empty()).and_then(|_| {
+            ranked
                 .iter()
                 .min_by_key(|entry| entry.base_rank())
-                .is_some_and(|first| {
-                    ranked[0].index.get(catalog).1.text != first.index.get(catalog).1.text
-                });
+                .map(|first| first.index.get(catalog).1.text.as_str())
+        });
+        ranked.sort_by_key(RankedOwnPlan::rank);
+        let first_reordered =
+            base_first.is_some_and(|first| ranked[0].index.get(catalog).1.text != first);
         let mut ranked = ranked.into_iter();
         let ready: VecDeque<_> = ranked
             .by_ref()

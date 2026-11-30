@@ -193,7 +193,10 @@ run_followup() {
     cp "$work/catalog-before-followup.json" "$work/catalog.json"
     cp "$work/outcomes-before-followup.json" "$work/catalog.outcomes.json"
     if [ "$1" = without-recipe ]; then
-        python3 - "$work/catalog.outcomes.json" <<'PY'
+        if [ "${R2O_ORDER_TEST_EMPTY_HISTORY:-0}" = 1 ]; then
+            printf '[]\n' >"$work/catalog.outcomes.json"
+        else
+            python3 - "$work/catalog.outcomes.json" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -203,6 +206,7 @@ rows = json.loads(path.read_text())
 assert sum(row.pop('recipe_hint', None) is not None for row in rows) == 1
 path.write_text(json.dumps(rows))
 PY
+        fi
     fi
     start_datapath "$1"
     started=$(discovery_clock_cs)

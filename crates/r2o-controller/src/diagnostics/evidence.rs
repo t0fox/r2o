@@ -30,6 +30,8 @@ pub struct Components {
     pub discovery_confirmations: Option<u64>,
     pub discovery_client_unfit: Option<u64>,
     pub discovery_probe_outcomes: Option<crate::discovery::outcomes::Diagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_recipe_reuse: Option<crate::discovery::recipe_use::Totals>,
     pub tcp_order_experiments: Option<u64>,
     pub tcp_order_probes: Option<u64>,
     pub tcp_order_confirmations: Option<u64>,
