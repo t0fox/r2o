@@ -21544,9 +21544,10 @@ group_block_proven: false,
                                             std::time::Instant::now(),
                                             prefer_tcp,
                                         );
-                                    let admitted_tcp = target
-                                        .as_ref()
-                                        .is_some_and(|(target, _)| r2o_discovery_transport(target) == 6);
+                                    let admitted_tcp =
+                                        target.as_ref().is_some_and(|(target, _)| {
+                                            r2o_discovery_transport(target) == 6
+                                        });
                                     worker_gate.r2o_update_tcp_discovery(
                                         queue.pending_tcp_count(),
                                         admitted_tcp,
@@ -21810,7 +21811,8 @@ group_block_proven: false,
         // поэтому новая задача не примет выходящий поток за свободный.
         let live = self.worker_live.load(Ordering::Acquire);
         let desired = self.active.len().min(
-            self.measurement_gate.r2o_discovery_thread_budget(live, self.worker_target),
+            self.measurement_gate
+                .r2o_discovery_thread_budget(live, self.worker_target),
         );
         while self.worker_live.load(Ordering::Acquire) < desired {
             match (self.spawn_worker)() {
@@ -22313,7 +22315,8 @@ group_block_proven: false,
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries.len()
+            .entries
+            .len()
     }
 
     fn r2o_outstanding_task_count(&self, now: std::time::Instant) -> usize {
@@ -28167,9 +28170,9 @@ impl ControlClient {
                             busiest_core_usage_pct: measurements.busiest_core_usage_pct,
                             scheduler_cpu_available_millicores: measurements
                                 .scheduler_cpu_available_millicores,
-                            discovery_queued: discovery.as_ref().map_or(0, |(worker, _, _, _)| {
-                                worker.r2o_queued_task_count()
-                            }),
+                            discovery_queued: discovery
+                                .as_ref()
+                                .map_or(0, |(worker, _, _, _)| worker.r2o_queued_task_count()),
                             mem_valid: mem.is_some(),
                             mem_avail_kb: mem.map_or(0, |(available, _, _)| available),
                             mem_total_kb: mem.map_or(0, |(_, total, _)| total),
