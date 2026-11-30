@@ -25,6 +25,13 @@ printf 'legacy\n' > "$TEMP/root/state/https-cache.txt"
 printf 'legacy\n' > "$TEMP/root/state/http-plans.txt"
 mkdir -p "$TEMP/root/state/measurements"
 printf 'legacy\n' > "$TEMP/root/state/measurements/probe.json"
+for suffix in outcomes outcomes4 outcomes6; do
+    printf '[]\n' > "$TEMP/root/state/catalog.$suffix.json"
+done
+for family in 4 6; do
+    printf '{"old":true}\n' > "$TEMP/runtime/live$family.json"
+done
+cp "$TEMP/root/config" "$TEMP/config.original"
 
 cat > "$TEMP/manager" <<'EOF'
 #!/bin/sh
@@ -39,6 +46,10 @@ while [ "$#" -gt 0 ]; do
         *) shift ;;
     esac
 done
+if [ "$component" = r2o-datapath ] && [ "$*" = '--platform backend' ]; then
+    printf '%s\n' nft
+    exit 0
+fi
 [ "$component" = r2o-controller ] || exit 2
 [ "${1:-}" = --clear-catalog ] || exit 2
 exec "$R2OC_TEST_BINARY" "$@"
@@ -58,11 +69,14 @@ env EVENTS="$TEMP/events" R2O_DIR="$TEMP/root" R2O_CONFIG="$TEMP/root/config" \
     R2OC_TEST_BINARY="$R2OC_BIN" sh "$ROOT/router/S99r2o" clear-found
 
 "$R2OC_BIN" --check-catalog "$TEMP/root/state/catalog.json" | grep -q '0 коробок'
-for leftover in https-cache.json live.json https-cache.txt http-plans.txt measurements; do
+for leftover in https-cache.json live.json https-cache.txt http-plans.txt measurements \
+    catalog.outcomes.json catalog.outcomes4.json catalog.outcomes6.json; do
     if [ -e "$TEMP/root/state/$leftover" ]; then
         echo "clear-found оставил state: $leftover" >&2
         exit 1
     fi
 done
+[ ! -e "$TEMP/runtime/live4.json" ] && [ ! -e "$TEMP/runtime/live6.json" ]
+cmp "$TEMP/config.original" "$TEMP/root/config"
 grep -q -- '--clear-catalog ' "$TEMP/events"
 echo "clear-found снял каталог и все производные state-файлы"

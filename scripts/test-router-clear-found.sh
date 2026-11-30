@@ -59,6 +59,10 @@ while [ "$#" -gt 0 ]; do
         *) shift ;;
     esac
 done
+if [ "$component" = r2o-datapath ] && [ "$*" = '--platform backend' ]; then
+    printf '%s\n' nft
+    exit 0
+fi
 case "$component" in r2o-datapath|r2o-controller) ;; *) exit 2 ;; esac
 case "${1:-}" in
     --clear-catalog) exec "$R2OC_TEST_BINARY" "$@" ;;

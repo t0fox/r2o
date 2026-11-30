@@ -6,6 +6,8 @@ mod dns_inventory;
 mod dns_recovery;
 #[cfg(unix)]
 mod meta_protection;
+#[cfg(unix)]
+mod saved_state;
 use r2k_core::control::{
     self, ADDR_PROBE_LEASE_MAX_MS, COMMAND_ARM_SHAPE, COMMAND_CLEAR, COMMAND_DEL_ADDR,
     COMMAND_DEL_ADDR_PROBE, COMMAND_DEL_NAME, COMMAND_DEL_VOICE_ADDR_PROBE, COMMAND_SET_ADDR,
@@ -1186,7 +1188,7 @@ fn run(arguments: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
     }
     if arguments.len() == 2 && arguments[0] == "--clear-catalog" {
         #[cfg(unix)]
-        return clear_catalog(PathBuf::from(&arguments[1]));
+        return saved_state::clear(Path::new(&arguments[1]));
         #[cfg(not(unix))]
         return Err("очистка каталога поддерживается только на Unix".into());
     }
@@ -2303,6 +2305,7 @@ fn serve_catalog(
         no_diagnostics,
     } = options;
     install_r2o_controller_signal_handlers()?;
+    let _saved_state = saved_state::lock_for_service(&catalog_path)?;
     let (mark, measure_mark) = r2o_serve_probe_marks(mark, measure_mark);
     let dns_endpoints = if discover {
         let ipv6 = ipv6.or_else(
@@ -2712,33 +2715,36 @@ fn persist_dns_route_change(
 #[cfg(unix)]
 impl CatalogLock {
     fn acquire(path: &Path) -> Result<Self, Box<dyn Error>> {
-        use std::fs::OpenOptions;
+        Ok(Self::acquire_file(
+            &saved_state::sidecar(path, ".lock")?,
+            libc::LOCK_EX,
+        )?)
+    }
+
+    fn acquire_file(path: &Path, operation: libc::c_int) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
 
-        let mut lock_name = path
-            .file_name()
-            .ok_or("в пути каталога отсутствует имя файла")?
-            .to_os_string();
-        lock_name.push(".lock");
-        let lock_path = path.with_file_name(lock_name);
-        let file = OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .mode(0o600)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(lock_path)?;
+            .open(path)?;
         if !file.metadata()?.is_file() {
-            return Err("файл блокировки каталога имеет неверный тип".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "файл блокировки каталога имеет неверный тип",
+            ));
         }
         loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
                 return Ok(Self(file));
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
+                return Err(error);
             }
         }
     }
@@ -3964,17 +3970,6 @@ impl R2oDnsHealth {
             );
         }
     }
-}
-
-#[cfg(unix)]
-fn clear_catalog(path: PathBuf) -> Result<(), Box<dyn Error>> {
-    let (_lock, _current) = locked_catalog(&path, &Catalog::default())?;
-    let updated = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    Catalog::default().save_atomic(&path, updated)?;
-    println!("каталог очищен атомарно: {}", path.display());
-    Ok(())
 }
 
 #[cfg(unix)]

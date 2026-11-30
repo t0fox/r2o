@@ -1329,12 +1329,16 @@ pub struct Persistence {
 }
 
 impl Persistence {
-    pub fn load(catalog: &Path, ipv6: Option<bool>, now: Instant) -> (Self, Outcomes) {
-        let path = catalog.with_extension(match ipv6 {
+    pub fn snapshot_path(catalog: &Path, ipv6: Option<bool>) -> PathBuf {
+        catalog.with_extension(match ipv6 {
             Some(false) => "outcomes4.json",
             Some(true) => "outcomes6.json",
             None => "outcomes.json",
-        });
+        })
+    }
+
+    pub fn load(catalog: &Path, ipv6: Option<bool>, now: Instant) -> (Self, Outcomes) {
+        let path = Self::snapshot_path(catalog, ipv6);
         let mut outcomes = Outcomes::default();
         if let Ok(file) = std::fs::File::open(&path) {
             let mut bytes = Vec::new();
