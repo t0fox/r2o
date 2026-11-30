@@ -946,6 +946,7 @@ struct Snapshot<'a> {
     models: Option<String>,
     cost_fractions: Option<String>,
     generated: Option<String>,
+    measured_overlap: Option<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -954,7 +955,8 @@ impl<'a> Snapshot<'a> {
             entries,
             models: encode_models(entries),
             cost_fractions: encode_cost_fractions(entries),
-            generated: encode_generated(entries),
+            generated: encode_generated(entries, false),
+            measured_overlap: encode_generated(entries, true),
         }
     }
 
@@ -988,13 +990,15 @@ impl Serialize for Snapshot<'_> {
             if index == 0
                 && (self.models.is_some()
                     || self.cost_fractions.is_some()
-                    || self.generated.is_some())
+                    || self.generated.is_some()
+                    || self.measured_overlap.is_some())
             {
                 sequence.serialize_element(&SnapshotEntry {
                     entry,
                     pm: self.models.as_deref(),
                     cf: self.cost_fractions.as_deref(),
                     gr: self.generated.as_deref(),
+                    mo: self.measured_overlap.as_deref(),
                 })?;
             } else {
                 sequence.serialize_element(entry)?;
@@ -1014,6 +1018,8 @@ struct SnapshotEntry<'a> {
     cf: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gr: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mo: Option<&'a str>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1024,18 +1030,23 @@ struct WireMetadata<'a> {
     cf: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     gr: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    mo: Option<&'a serde_json::value::RawValue>,
 }
 
-fn encode_generated(entries: &[Entry]) -> Option<String> {
+fn encode_generated(entries: &[Entry], overlap: bool) -> Option<String> {
     const RECORD_SIZE: usize = 9;
     let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE];
     let mut used = 0;
     for (index, entry) in entries.iter().enumerate() {
-        let Some(recipe) = entry
-            .recipe
-            .get()
-            .filter(|recipe| recipe.generated().is_some())
-        else {
+        let Some(recipe) = entry.recipe.get().filter(|recipe| {
+            recipe.generated().is_some_and(|generated| {
+                matches!(
+                    generated,
+                    super::generated_recipe::GeneratedRecipe::MeasuredOverlap(_)
+                ) == overlap
+            })
+        }) else {
             continue;
         };
         if used == bytes.len() {
@@ -1051,7 +1062,7 @@ fn encode_generated(entries: &[Entry]) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(&bytes[..used]))
 }
 
-fn apply_generated(entries: &mut [Entry], encoded: &str) -> bool {
+fn apply_generated(entries: &mut [Entry], encoded: &str, overlap: bool) -> bool {
     const RECORD_SIZE: usize = 9;
     let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE + 2];
     let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(encoded, &mut bytes)
@@ -1081,6 +1092,10 @@ fn apply_generated(entries: &mut [Entry], encoded: &str) -> bool {
         };
         let recipe = Recipe::from_generated(decoded);
         if seen & (1_u64 << index) != 0
+            || matches!(
+                decoded,
+                super::generated_recipe::GeneratedRecipe::MeasuredOverlap(_)
+            ) != overlap
             || !recipes::compatible_descriptor(entry.scope, recipe)
             || !matches_recipe_model(recipe, decoded.family(), entry.plan_model)
         {
@@ -1193,10 +1208,13 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
             {
                 apply_models(&mut entries, &models);
             }
-            let invalid_generated = metadata.gr.is_some_and(|raw| {
-                !serde_json::from_str::<&str>(raw.get())
-                    .is_ok_and(|encoded| apply_generated(&mut entries, encoded))
-            });
+            let mut invalid_generated = false;
+            for (raw, overlap) in [(metadata.gr, false), (metadata.mo, true)] {
+                invalid_generated |= raw.is_some_and(|raw| {
+                    !serde_json::from_str::<&str>(raw.get())
+                        .is_ok_and(|encoded| apply_generated(&mut entries, encoded, overlap))
+                });
+            }
             if let Some(raw) = metadata.cf
                 && let Ok(fractions) = serde_json::from_str::<String>(raw.get())
             {

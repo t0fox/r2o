@@ -241,6 +241,8 @@ fn arm(index: usize) -> Option<Poison> {
 }
 
 /// Дословные порядок и сборка d2k_fallback_plan/fb_arm_at/d2k_arm_plan.
+pub const COLD_TLS_BURST_ARM: u8 = 7;
+
 pub fn plan(index: usize, shape: u8, send_cap: usize) -> Option<String> {
     plan_from_arm(&arm(index)?, shape, send_cap)
 }
@@ -275,7 +277,7 @@ pub fn r2o_ech_pad64_seeds(shape: u8, send_cap: usize) -> Vec<String> {
         .collect()
 }
 
-fn r2o_pad64_seed_with_len(shape: u8, send_cap: usize, length: usize) -> Option<String> {
+pub(crate) fn r2o_pad64_seed_with_len(shape: u8, send_cap: usize, length: usize) -> Option<String> {
     if !matches!(shape, 1 | 2 | 4) {
         return None;
     }

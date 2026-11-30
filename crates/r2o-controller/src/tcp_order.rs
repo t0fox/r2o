@@ -16,7 +16,7 @@ pub fn valid_shape(shape: u8) -> bool {
         )
 }
 
-fn measured_sni(
+pub(crate) fn measured_sni(
     target: &DiscoveryTarget,
     hello: &[u8],
 ) -> Option<(std::ops::Range<usize>, SocketAddr)> {

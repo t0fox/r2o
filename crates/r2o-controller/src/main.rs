@@ -11559,12 +11559,16 @@ fn r2o_preferred_discovery_recipe(
             discovery_outcomes::target_key(target),
             r2o_outcome_wall_time(),
             |recipe| {
-                let materialize = materializer
-                    .get_or_init(|| {
-                        r2o_controller::tcp_order::Recipe::materializer(target, hello, send_cap)
-                    })
-                    .as_ref()?;
-                let text = materialize(recipe)?;
+                let text = if let Some(generated) = recipe.generated() {
+                    generated.materialize_overlap(target, hello, send_cap)?
+                } else {
+                    let materialize = materializer
+                        .get_or_init(|| {
+                            r2o_controller::tcp_order::Recipe::materializer(target, hello, send_cap)
+                        })
+                        .as_ref()?;
+                    materialize(recipe)?
+                };
                 (!tried.contains(&r2o_controller::r2o_fallback::tried_key(&text))).then_some(text)
             },
         )
@@ -18825,10 +18829,11 @@ impl DiscoveryWorker {
                 );
                 let family = completion.family();
                 let recipe = recipe.or_else(|| {
-                    (kind == discovery_outcomes::ResultKind::Application
-                        && learn_tls
-                        && family == discovery_outcomes::PlanFamily::MeasuredSplit)
-                        .then(|| {
+                    if kind != ResultKind::Application || !learn_tls || scope.is_none() {
+                        return None;
+                    }
+                    match family {
+                        PlanFamily::MeasuredSplit => {
                             r2o_recipe_from_measured(
                                 &target,
                                 client_hello.as_deref(),
@@ -18836,8 +18841,16 @@ impl DiscoveryWorker {
                                 runner_send_cap.load(Ordering::Relaxed),
                                 r2o_controller::tcp_order::Order::Forward,
                             )
-                        })
-                        .flatten()
+                        }
+                        PlanFamily::Composite => {
+                            r2o_controller::discovery::generated_recipe::GeneratedRecipe::measured_overlap(
+                                &target,
+                                client_hello.as_deref()?,
+                                text,
+                            ).map(r2o_controller::tcp_order::Recipe::from_generated)
+                        }
+                        _ => None,
+                    }
                 });
                 let recipe_skip = (kind == discovery_outcomes::ResultKind::Application
                     && recipe.is_none())
@@ -18945,6 +18958,34 @@ impl DiscoveryWorker {
             } else {
                 None
             };
+            let early_plan = geneva_midpoint
+                .map(|text| (text, "Geneva", None))
+                .or_else(|| {
+                    // На пустом каталоге проверяем один штатный вариант до полного замера.
+                    // Допуск ниже требует, чтобы исходное приветствие не прошло.
+                    if trigger_planned
+                        || client_hello.is_none()
+                        || target.address_key().is_some()
+                        || ech_config.is_some()
+                        || r2o_control_wire() != control::WireProfile::V48
+                        || target.endpoint.parse::<std::net::SocketAddr>().ok()?.port() != 443
+                        || !matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP)
+                        || !candidate_catalog
+                            .as_deref()?
+                            .boxes
+                            .iter()
+                            .all(|record| record.plans.is_empty())
+                    {
+                        return None;
+                    }
+                    let arm = r2o_controller::r2o_fallback::COLD_TLS_BURST_ARM;
+                    r2o_controller::r2o_fallback::plan(
+                        usize::from(arm),
+                        r2o_discovery_plan_shape(target.shape),
+                        runner_send_cap.load(Ordering::Relaxed),
+                    )
+                    .map(|text| (text, "первый план пустого каталога", Some(arm)))
+                });
             let prepare_own_batches = |tried: &[u64], seen: &[u64]| {
                 let batches = candidate_catalog.as_deref().map_or_else(
                     r2o_controller::discovery::OwnFirstBatches::default,
@@ -18971,14 +19012,14 @@ impl DiscoveryWorker {
                 }
                 batches
             };
-            let mut own_batches = geneva_midpoint
+            let mut own_batches = early_plan
                 .is_none()
                 .then(|| prepare_own_batches(&own_tried, &own_seen));
             let mut first_own_batch = own_batches
                 .as_mut()
                 .map(r2o_controller::discovery::OwnFirstBatches::next_batch);
             if candidate_catalog.is_some()
-                && (geneva_midpoint.is_some()
+                && (early_plan.is_some()
                     || first_own_batch
                         .as_ref()
                         .is_some_and(|batch| !batch.is_empty()))
@@ -19313,7 +19354,7 @@ group_block_proven: false,
                             }
                         }
                     }
-                    if let Some(candidate) = geneva_midpoint
+                    if let Some((candidate, source, queue_arm)) = early_plan
                         && !cancel.load(Ordering::Relaxed)
                         && r2o_discovery_trial_time_available(runner_started.elapsed())
                         && R2O_DISCOVERY_PROBE_CAP
@@ -19324,7 +19365,7 @@ group_block_proven: false,
                             &runner_searches,
                             &target,
                             &candidate,
-                            "Geneva",
+                            source,
                             "проверяется на пробном потоке",
                             "ожидается точное подтверждение datapath",
                         );
@@ -19349,10 +19390,18 @@ group_block_proven: false,
                             2,
                             None,
                             r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
-                            trial_policy,
+                            if queue_arm.is_some() {
+                                trial_policy.single()
+                            } else {
+                                trial_policy
+                            },
                         );
                         let id = r2o_catalog_plan_id(&candidate)
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                        let recipe = queue_arm.filter(|_| learn_tls && route_before.is_some()).and_then(|arm| {
+                            r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake)
+                                .map(r2o_controller::tcp_order::Recipe::from_generated)
+                        });
                         record_attempt(
                             &id,
                             &candidate,
@@ -19362,20 +19411,54 @@ group_block_proven: false,
                             attempts,
                             attempt_started,
                             route_before,
-                            None,
+                            recipe,
                             true,
                         );
                         own_probes = own_probes.saturating_add(attempts);
-                        if r2o_family_recovery_decision(&result, applied)
-                            == R2oFamilyRecoveryDecision::Verified
+                        let early_result = queue_arm.map(|_| {
+                            r2o_discovery_attempt_result(
+                                &result,
+                                applied,
+                                evidence,
+                                trial_policy.active(),
+                            )
+                        });
+                        let verified = match early_result {
+                            None => {
+                                r2o_family_recovery_decision(&result, applied)
+                                    == R2oFamilyRecoveryDecision::Verified
+                            }
+                            Some(ResultKind::Application) => true,
+                            // Для уже захваченного ECH-приветствия штатный
+                            // верификатор может подтвердить только рукопожатие.
+                            Some(ResultKind::Handshake) => r2o_is_ech_shape(target.shape),
+                            _ => false,
+                        };
+                        if verified
                             && r2o_budget_mark_from_result(&result) != R2O_D2K_CAT_BUDGET_CUT
                         {
+                            let early_verify = queue_arm.map(|_| {
+                                r2o_discovery_verify_snapshot(
+                                    &result,
+                                    applied,
+                                    true,
+                                    evidence.transport_established,
+                                )
+                            });
                             let outcome = r2o_confirm_discovery_outcome_checked(
                                 DiscoveryOutcome {
                                     plan_text: Some(candidate),
-                                    detail: "разрез Geneva подтверждён HTTPS и точным APPLIED"
-                                        .into(),
-                                    group_block_proven: true,
+                                    detail: match early_result {
+                                        Some(ResultKind::Handshake) => format!(
+                                            "{source}: подтверждено рукопожатие ECH и точный APPLIED"
+                                        ),
+                                        Some(_) => {
+                                            format!("{source}: подтверждён HTTPS и точный APPLIED")
+                                        }
+                                        None => "разрез Geneva подтверждён HTTPS и точным APPLIED"
+                                            .into(),
+                                    },
+                                    group_block_proven: queue_arm.is_none(),
                                     ..r2o_own_first_exhausted_outcome(target.clone())
                                 },
                                 result,
@@ -19383,6 +19466,15 @@ group_block_proven: false,
                                 &runner_searches,
                             );
                             if outcome.plan_text.is_some() {
+                                if let Some(verify) = early_verify
+                                    && let Some(search) = runner_searches
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .entries
+                                        .get_mut(&task_key)
+                                {
+                                    search.verify = verify;
+                                }
                                 return outcome;
                             }
                         }

@@ -443,7 +443,9 @@ fn generated_tcp_queue_nfq() {
     };
     let hello = std::fs::read(dir.join(hello_file)).unwrap();
     let mark = Some(291);
-    let composite = std::env::var("R2O_GENERATED_TEST_KIND").as_deref() == Ok("composite");
+    let kind = std::env::var("R2O_GENERATED_TEST_KIND");
+    let composite = kind.as_deref() == Ok("composite");
+    let measured = kind.as_deref() == Ok("measured-overlap");
     let send_cap = if composite { 4096 } else { 1500 };
     let (mut persistence, outcomes) =
         discovery_outcomes::Persistence::load(&catalog, None, Instant::now());
@@ -482,7 +484,17 @@ fn generated_tcp_queue_nfq() {
         for _ in 0..4 {
             let route = routes.sample(lookup);
             assert!(route.is_some());
-            let preferred = if mode == "generated" && attempts == 0 {
+            let preferred = if measured && mode == "generated" && attempts == 0 {
+                super::r2o_preferred_discovery_recipe(
+                    &outcomes,
+                    &target,
+                    &hello,
+                    send_cap,
+                    &[],
+                    || route,
+                )
+                .map(|(recipe, text, _)| (recipe, text))
+            } else if mode == "generated" && attempts == 0 {
                 outcomes
                     .lock()
                     .unwrap()
@@ -499,6 +511,14 @@ fn generated_tcp_queue_nfq() {
             let (recipe, text) = if let Some((recipe, text)) = preferred {
                 selected = true;
                 (Some(recipe), text)
+            } else if measured && attempts != 0 {
+                // Второй кандидат стенда совпадает с формой недавнего измеренного плана.
+                let text = GeneratedRecipe::MeasuredOverlap(178)
+                    .materialize_overlap(&target, &hello, send_cap)
+                    .unwrap();
+                let recipe = GeneratedRecipe::measured_overlap(&target, &hello, &text)
+                    .map(r2o_controller::tcp_order::Recipe::from_generated);
+                (recipe, text)
             } else {
                 let (index, text) = cold.next_candidate(target.shape, send_cap).unwrap();
                 let family = PlanFamily::classify(&text);
