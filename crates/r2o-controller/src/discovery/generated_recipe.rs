@@ -71,6 +71,24 @@ impl GeneratedRecipe {
         (PlanFamily::classify(&candidate) == family).then_some(candidate)
     }
 
+    /// Восстанавливает номер штатного варианта из точного текста сохранённого плана.
+    pub fn saved_seqovl(
+        target: &super::DiscoveryTarget,
+        hello: &[u8],
+        text: &str,
+        send_cap: usize,
+    ) -> Option<Self> {
+        crate::tcp_order::measured_sni(target, hello)?;
+        let hex = text.lines().nth(3)?.strip_prefix("payload 2 ")?;
+        let arm = crate::r2o_fallback::fixed_seqovl_arm(hex.len() / 2)?;
+        let shape = r2k_core::control::r2k_link_shape_tcp_base(target.shape);
+        let expected = crate::r2o_fallback::plan(usize::from(arm), shape, send_cap)?;
+        super::matches_canonical_plan_text(text, &expected).then_some(Self::TcpQueue {
+            index: arm,
+            family: PlanFamily::Seqovl,
+        })
+    }
+
     /// Воспроизводит точную форму штатного плана заполнения с наложением.
     /// Длина остаётся измеренной, предел сегмента берётся из текущего маршрута.
     pub fn measured_overlap(
@@ -168,6 +186,39 @@ mod tests {
         r2o_quic_adaptive_split_candidate, r2o_quic_discovery_candidates,
         r2o_quic_original_fallback_candidates,
     };
+
+    #[test]
+    fn saved_seqovl_recovers_only_exact_queue_programs() {
+        let target = crate::discovery::DiscoveryTarget {
+            host: "first.example.org".into(),
+            endpoint: "192.0.2.1:443".into(),
+            family: 4,
+            shape: 1,
+            tcp_profile: 2,
+        };
+        let hello = crate::hello::modern_client_hello(&target.host).unwrap();
+        for arm in [4, 23, 25, 27, 29, 31, 33, 35] {
+            let recipe = GeneratedRecipe::tcp_queue(arm, PlanFamily::Seqovl).unwrap();
+            let text = recipe.materialize_tls(1, 1500).unwrap();
+            let saved = crate::discovery::plan_text_for_trial(&text, [42; 16]).unwrap();
+            assert_eq!(
+                GeneratedRecipe::saved_seqovl(&target, &hello, &saved, 1500),
+                Some(recipe)
+            );
+            let changed = saved.replace("split payload_start +1", "split payload_start +2");
+            assert!(GeneratedRecipe::saved_seqovl(&target, &hello, &changed, 1500).is_none());
+            assert!(GeneratedRecipe::saved_seqovl(&target, &hello, &saved, 72).is_none());
+        }
+        let saved = "r2o-plan 1 1\nid 7f5b6f0df4eb0ad25cf7fca0359bd06d\nproto tcp tls\n\
+                     payload 2 0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\nsplit payload_start +1\n\
+                     seqovl payload=2 poison=0\norder forward\n";
+        assert_eq!(
+            GeneratedRecipe::saved_seqovl(&target, &hello, saved, 1500),
+            GeneratedRecipe::tcp_queue(29, PlanFamily::Seqovl)
+        );
+        let other = crate::hello::modern_client_hello("second.example.org").unwrap();
+        assert!(GeneratedRecipe::saved_seqovl(&target, &other, saved, 1500).is_none());
+    }
 
     #[test]
     fn measured_overlap_requires_the_exact_program_and_current_client_hello() {

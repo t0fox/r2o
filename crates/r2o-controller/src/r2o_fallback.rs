@@ -93,6 +93,20 @@ impl TriedHash {
     }
 }
 
+const FIXED_SEQOVL_LENGTHS: [usize; 7] = [2, 4, 8, 16, 64, 336, 681];
+const FIXED_SEQOVL_FIRST_ARM: usize = 23;
+
+/// Возвращает первый вариант очереди для точного фиксированного наложения.
+pub(crate) fn fixed_seqovl_arm(length: usize) -> Option<u8> {
+    if length == 1 {
+        return Some(4);
+    }
+    let position = FIXED_SEQOVL_LENGTHS
+        .iter()
+        .position(|&size| size == length)?;
+    Some((FIXED_SEQOVL_FIRST_ARM + 2 * position) as u8)
+}
+
 pub struct FallbackQueue {
     next: usize,
     tried: Vec<u64>,
@@ -227,7 +241,7 @@ fn arm(index: usize) -> Option<Poison> {
             a.ttl = if index >= 16 { 62 } else { 0 };
         }
         19..=32 => {
-            a.seqovl = [2, 4, 8, 16, 64, 336, 681][(index - 19) / 2];
+            a.seqovl = FIXED_SEQOVL_LENGTHS[(index + 4 - FIXED_SEQOVL_FIRST_ARM) / 2] as i32;
             a.decoy_hello = (index - 19) % 2 != 0;
         }
         33..=48 => {

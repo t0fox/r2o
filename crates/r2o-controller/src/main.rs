@@ -18849,6 +18849,14 @@ impl DiscoveryWorker {
                                 text,
                             ).map(r2o_controller::tcp_order::Recipe::from_generated)
                         }
+                        PlanFamily::Seqovl => {
+                            r2o_controller::discovery::generated_recipe::GeneratedRecipe::saved_seqovl(
+                                &target,
+                                client_hello.as_deref()?,
+                                text,
+                                runner_send_cap.load(Ordering::Relaxed),
+                            ).map(r2o_controller::tcp_order::Recipe::from_generated)
+                        }
                         _ => None,
                     }
                 });
