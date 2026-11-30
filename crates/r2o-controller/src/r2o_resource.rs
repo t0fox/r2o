@@ -126,6 +126,7 @@ pub struct R2oResourceScan {
     url: Vec<u8>,
     url_active: bool,
     resources: Vec<R2oResourceHint>,
+    document: Option<(String, String)>,
 }
 
 impl Default for R2oResourceScan {
@@ -140,11 +141,20 @@ impl Default for R2oResourceScan {
             url: Vec::with_capacity(R2O_RESOURCE_URL_LIMIT),
             url_active: false,
             resources: Vec::with_capacity(R2O_RESOURCE_LIMIT),
+            document: None,
         }
     }
 }
 
 impl R2oResourceScan {
+    fn set_document(&mut self, host: &str, path: &str) {
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        self.document = path
+            .rfind('/')
+            .filter(|slash| *slash < 511 && host.len() < 256)
+            .map(|slash| (host.to_owned(), path[..=slash].to_owned()));
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             if self.seen >= R2O_RESOURCE_BODY_LIMIT || self.resources.len() >= R2O_RESOURCE_LIMIT {
@@ -225,14 +235,16 @@ impl R2oResourceScan {
             .next()
             .unwrap_or_default()
             .to_vec();
-        let name_len = tag
+        let name_start = usize::from(tag.starts_with(b"/"));
+        let name_len = tag[name_start..]
             .iter()
             .position(|byte| r2o_resource_space(*byte) || matches!(*byte, b'/' | b'>'))
+            .map(|length| length + name_start)
             .unwrap_or(tag.len());
         let name = &tag[..name_len];
         if self.raw != 0 {
-            if self.raw == 1 && name.starts_with(b"/script")
-                || self.raw == 2 && name.starts_with(b"/style")
+            if self.raw == 1 && r2o_resource_word(name, b"/script")
+                || self.raw == 2 && r2o_resource_word(name, b"/style")
             {
                 self.raw = 0;
             }
@@ -250,11 +262,25 @@ impl R2oResourceScan {
             self.seen = R2O_RESOURCE_BODY_LIMIT;
             return;
         }
+        if r2o_resource_word(name, b"base") {
+            // Относительные ссылки после <base> могут указывать на другую цель.
+            self.document = None;
+            return;
+        }
         if !r2o_resource_word(name, b"link") {
             return;
         }
         if let Some(href) = r2o_link_stylesheet_href(&tag, name_len) {
-            self.r2o_add_url_bytes(href);
+            if href.starts_with(b"https://") || href.starts_with(b"//") {
+                self.r2o_add_url_bytes(href);
+            } else if let Some((host, directory)) = &self.document {
+                let path = if href.starts_with(b"/") {
+                    std::borrow::Cow::Borrowed(href)
+                } else {
+                    std::borrow::Cow::Owned([directory.as_bytes(), href].concat())
+                };
+                Self::r2o_add_resource(&mut self.resources, host.as_bytes(), &path);
+            }
         }
     }
 
@@ -273,8 +299,11 @@ impl R2oResourceScan {
         let Some(path_start) = host_start.iter().position(|byte| *byte == b'/') else {
             return;
         };
-        let host = &host_start[..path_start];
-        let path = &host_start[path_start..];
+        let (host, path) = host_start.split_at(path_start);
+        Self::r2o_add_resource(&mut self.resources, host, path);
+    }
+
+    fn r2o_add_resource(resources: &mut Vec<R2oResourceHint>, host: &[u8], path: &[u8]) {
         if host.is_empty()
             || host.len() >= 256
             || host[0] == b'.'
@@ -290,8 +319,7 @@ impl R2oResourceScan {
             }
             normalized_host.push(byte.to_ascii_lowercase());
         }
-        if self
-            .resources
+        if resources
             .iter()
             .any(|resource| resource.host.as_bytes() == normalized_host.as_slice())
         {
@@ -301,7 +329,7 @@ impl R2oResourceScan {
             String::from_utf8(normalized_host),
             String::from_utf8(path.to_vec()),
         ) {
-            self.resources.push(R2oResourceHint { host, path });
+            resources.push(R2oResourceHint { host, path });
         }
     }
 }
@@ -311,9 +339,16 @@ pub fn r2o_resource_path_ok(path: &str) -> bool {
 }
 
 fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
-    if path.is_empty()
-        || path.len() >= 512
-        || !path.starts_with(b"/")
+    if path.len() >= 512 {
+        return false;
+    }
+    let (path, query) = path
+        .iter()
+        .position(|byte| *byte == b'?')
+        .map_or((path, None), |index| {
+            (&path[..index], Some(&path[index + 1..]))
+        });
+    if !path.starts_with(b"/")
         || path.starts_with(b"//")
         || path.windows(4).any(|part| part == b"/../")
         || path.windows(3).any(|part| part == b"/./")
@@ -326,7 +361,20 @@ fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
     {
         return false;
     }
-    path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(b".css")
+    path.len() >= 4
+        && path[path.len() - 4..].eq_ignore_ascii_case(b".css")
+        && query.is_none_or(|query| {
+            let Some(index) = query.iter().position(|byte| *byte == b'=') else {
+                return false;
+            };
+            let (key, version) = (&query[..index], &query[index + 1..]);
+            matches!(key, b"v" | b"ver" | b"version")
+                && version.len() <= 32
+                && version.iter().any(u8::is_ascii_digit)
+                && version
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || matches!(*byte, b'.' | b'-'))
+        })
 }
 
 fn r2o_link_stylesheet_href(tag: &[u8], name_len: usize) -> Option<&[u8]> {
@@ -441,6 +489,12 @@ impl R2oResourceBodyTap {
 
     pub fn new_body_only(chunked: bool) -> Self {
         Self::with_resource_scan(chunked, false)
+    }
+
+    pub(crate) fn for_document(chunked: bool, host: &str, path: &str) -> Self {
+        let mut tap = Self::new(chunked);
+        tap.scanner.set_document(host, path);
+        tap
     }
 
     fn with_resource_scan(chunked: bool, scan_resources: bool) -> Self {
@@ -581,13 +635,50 @@ fn r2o_parse_chunk_size(line: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{R2oResourceHint, R2oResourceMemory};
+    use super::{R2oResourceBodyTap, R2oResourceHint, R2oResourceMemory, r2o_resource_path_ok};
     use std::time::{Duration, Instant};
 
     fn hint(host: &str, path: &str) -> R2oResourceHint {
         R2oResourceHint {
             host: host.into(),
             path: path.into(),
+        }
+    }
+
+    #[test]
+    fn css_ссылки_используют_адрес_документа_и_параметр_версии() {
+        for (href, expected) in [
+            ("/assets/site.css?v=3.4", "/assets/site.css?v=3.4"),
+            ("views/site.css?ver=18", "/news/views/site.css?ver=18"),
+        ] {
+            let mut tap =
+                R2oResourceBodyTap::for_document(false, "Example.test", "/news/index?q=1");
+            let html = format!(
+                "<script>let text = '<link rel=stylesheet href=/ignore.css>';</SCRIPT><link rel=stylesheet href='{href}'>"
+            );
+            for chunk in html.as_bytes().chunks(7) {
+                tap.feed(chunk);
+            }
+            assert_eq!(tap.resources(), [hint("example.test", expected)]);
+        }
+    }
+
+    #[test]
+    fn css_ссылки_не_угадывают_адрес_после_base_и_отклоняют_чужие_параметры() {
+        let mut tap = R2oResourceBodyTap::for_document(false, "example.test", "/index");
+        tap.feed(b"<base href='https://other.test/'><link rel=stylesheet href='/site.css?v=3'>");
+        assert!(tap.resources().is_empty());
+
+        for invalid in [
+            "/site.css?token=12",
+            "/site.css?v=secret",
+            "/site.css?v=1&other=2",
+            "/site.css?v=1#fragment",
+            "/site.css?v=1%0d%0a",
+            "/../site.css?v=1",
+            "//other.test/site.css?v=1",
+        ] {
+            assert!(!r2o_resource_path_ok(invalid), "{invalid}");
         }
     }
 

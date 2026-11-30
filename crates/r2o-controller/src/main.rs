@@ -5434,7 +5434,6 @@ fn r2o_discovery_resource_probe_paths(
         .paths_for_host(&target.host, std::time::Instant::now());
     let primary = confirmed
         .or_else(|| proven.clone())
-        .or_else(|| hint.clone())
         .unwrap_or_else(|| "/".into());
     let alternate = proven
         .filter(|path| path != &primary)
@@ -61956,7 +61955,7 @@ group_block_proven: false,
                 None,
                 &memory,
             ),
-            ("/css/mentioned.css".into(), None)
+            ("/".into(), Some("/css/mentioned.css".into()))
         );
 
         memory.lock().unwrap().remember_proven_path(

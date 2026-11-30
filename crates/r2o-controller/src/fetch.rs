@@ -189,10 +189,11 @@ impl FetchOptions {
                 })
         } else {
             repeatable_path(self.path.as_bytes())
+                || crate::r2o_resource::r2o_resource_path_ok(&self.path)
         };
         if !path_ok {
             return Err(
-                "путь должен быть безопасным абсолютным путём без запроса и фрагмента".into(),
+                "путь должен быть безопасным абсолютным путём без фрагмента; параметры допустимы только для версии CSS".into(),
             );
         }
         if self.deadline.is_zero() {
@@ -309,6 +310,7 @@ pub struct R2oRequestPageResponse {
     pub body_expected: u64,
     pub complete: bool,
     pub framing_valid: bool,
+    pub css_content_type: bool,
     pub cloudflare_challenge: bool,
     pub location: String,
     pub outcome: R2oFetchHttpOutcome,
@@ -457,6 +459,19 @@ pub fn r2o_request_page_budget_from_state(
                 "HTTP {} redirect не является подтверждением страницы этой цели",
                 response.status
             ),
+        );
+    }
+    if response.status != 0
+        && response.framing_valid
+        && state
+            .initial_path
+            .is_some_and(crate::r2o_resource::r2o_resource_path_ok)
+        && (response.status != 200 || !response.css_content_type)
+    {
+        return r2o_request_page_final(
+            state,
+            R2oRequestPageLevel::Handshake,
+            format!("HTTP {}: таблица стилей не получена", response.status),
         );
     }
     if response.status != 0 && response.complete {
@@ -1378,7 +1393,8 @@ fn r2o_ech_fetch_level(fetch: &FetchResult, host: &str) -> i32 {
         } else {
             crate::live::D2K_VER_HANDSHAKE
         }
-    } else if fetch.status != 0 && fetch.complete {
+    } else if fetch.status != 0 && fetch.complete && !fetch.r2o_volume_observation.resource_mismatch
+    {
         crate::live::D2K_VER_APPLICATION
     } else {
         crate::live::D2K_VER_HANDSHAKE
@@ -2357,8 +2373,10 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                                 .rposition(|window| window == r2o_headers)
                         {
                             let r2o_body_start = r2o_header_start + r2o_headers.len();
-                            let mut r2o_tap = crate::r2o_resource::R2oResourceBodyTap::new(
+                            let mut r2o_tap = crate::r2o_resource::R2oResourceBodyTap::for_document(
                                 r2o_fetch_chunked(r2o_headers),
+                                &options.name,
+                                &request_path,
                             );
                             r2o_tap.feed(&r2o_pending_response[r2o_body_start..]);
                             r2o_resource_tap = Some(r2o_tap);
@@ -2487,6 +2505,12 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         } else {
             Some(options.path.as_str())
         };
+        let stylesheet_probe = doh_query.is_none()
+            && request_page_initial_path.is_some_and(crate::r2o_resource::r2o_resource_path_ok);
+        let css_content_type = stylesheet_probe && r2o_fetch_css_content_type(headers);
+        let resource_mismatch = stylesheet_probe
+            && parser.headers_complete()
+            && (parser.status() != 200 || !css_content_type);
         let mut request_page_response = None;
         if doh_query.is_none() {
             // C `request_page_budget`: уже разобранный ответ решает
@@ -2504,6 +2528,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 body_expected: body_expected.unwrap_or(0),
                 complete,
                 framing_valid: r2o_framing_valid,
+                css_content_type,
                 cloudflare_challenge,
                 location: location.clone(),
                 outcome: http_outcome,
@@ -2573,7 +2598,9 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 }
             }
         }
-        let r2o_resources = if complete && r2o_fetch_resource_scan_allowed(parser.status(), headers)
+        let r2o_resources = if complete
+            && !resource_mismatch
+            && r2o_fetch_resource_scan_allowed(parser.status(), headers)
         {
             r2o_resource_tap
                 .as_ref()
@@ -2656,6 +2683,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             body_complete: complete,
             body_encoding: r2o_body_encoding,
             body_framing_valid: parser.headers_complete() && r2o_framing_valid,
+            resource_mismatch,
             body_has_length: r2o_body_has_length,
             body_chunked: r2o_body_chunked,
             body_expected: body_expected.unwrap_or(0),
@@ -2707,6 +2735,16 @@ fn r2o_fetch_resource_scan_allowed(status: u16, headers: &[u8]) -> bool {
         })
         && r2o_fetch_body_encoding(headers) == crate::r2o_volume::R2oVolumeRxEncoding::Identity
         && !r2o_fetch_is_cloudflare_challenge(headers)
+}
+
+fn r2o_fetch_css_content_type(headers: &[u8]) -> bool {
+    let mut types = header_values(headers, b"content-type");
+    types.next().is_some_and(|value| {
+        value
+            .split(|byte| *byte == b';')
+            .next()
+            .is_some_and(|media_type| trim_ascii(media_type).eq_ignore_ascii_case(b"text/css"))
+    }) && types.next().is_none()
 }
 
 fn r2o_fetch_is_cloudflare_challenge(headers: &[u8]) -> bool {
@@ -2905,6 +2943,7 @@ fn r2o_fetch_rx_probe_needs_repeat(result: &FetchResult) -> bool {
         // ранний неполный ответ ещё не application, но рукопожатие уже было.
         && (result.status != 0 || result.handshake_verified)
         && observation.name_valid
+        && !observation.resource_mismatch
         && matches!(observation.negotiated_tls, Some(0x0303 | 0x0304))
         && !observation.local_limit
         && !crate::r2o_volume::r2o_volume_rx_partial(observation)
@@ -3041,6 +3080,19 @@ fn r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
     r2o_retry_options.path = r2o_retry_path.clone();
     let mut r2o_retry =
         r2o_fetch_measure_rx_volume_once(&r2o_retry_options, roots, connect_timeout, phase_timeout);
+    if r2o_retry
+        .first
+        .as_ref()
+        .is_some_and(|fetch| fetch.r2o_volume_observation.resource_mismatch)
+    {
+        let mut original = r2o_result;
+        original.retry_path = Some(r2o_retry_path.clone());
+        original.reason = format!(
+            "{}; CSS по {r2o_retry_path} не получен: {}",
+            original.reason, r2o_retry.reason
+        );
+        return original;
+    }
     r2o_retry.retry_path = Some(r2o_retry_path.clone());
     if r2o_volume_retry_keeps_short(&r2o_retry) {
         r2o_retry.short_bytes = Some(r2o_short_bytes);
@@ -3123,7 +3175,11 @@ fn r2o_fetch_measure_rx_volume_once(
         r2o_result.rx_unmeasured = r2o_fetch_rx_probe_is_unmeasured(&r2o_first)
             && !r2o_result.direct_complete
             && !r2o_result.rx_tls_unavailable;
-        if r2o_first.status > 0 && r2o_first.complete && r2o_first.body_bytes < 12 * 1024 {
+        if r2o_first.status > 0
+            && r2o_first.complete
+            && !r2o_first_observation.resource_mismatch
+            && r2o_first.body_bytes < 12 * 1024
+        {
             r2o_result.short_bytes = Some(r2o_first.body_bytes);
         }
         r2o_result.reason = r2o_volume_identity_reason(&r2o_first);
@@ -7057,6 +7113,34 @@ mod tests {
 
     #[test]
     fn rx_короткий_html_один_раз_повторяется_по_css_того_же_имени() {
+        let result = r2o_test_rx_relative_stylesheet("200 OK", "text/css", vec![b'x'; 128]);
+        assert_eq!(result.short_bytes, Some(128));
+        assert!(result.reason.contains("после короткого ответа"));
+        assert!(result.first.unwrap().application_verified);
+    }
+
+    #[test]
+    fn ошибка_css_не_отменяет_полностью_полученную_страницу() {
+        for (status, content_type, body) in [
+            ("500 Internal Server Error", "text/html", Vec::new()),
+            ("200 OK", "text/html", b"<html>server error</html>".to_vec()),
+        ] {
+            let result = r2o_test_rx_relative_stylesheet(status, content_type, body);
+            assert!(result.direct_complete);
+            assert!(result.short_bytes.is_some_and(|bytes| bytes > 0));
+            assert!(result.evidence.is_none());
+            assert!(result.reason.contains("таблица стилей не получена"));
+            let page = result.first.unwrap();
+            assert_eq!(page.status, 200);
+            assert!(page.application_verified);
+        }
+    }
+
+    fn r2o_test_rx_relative_stylesheet(
+        status: &'static str,
+        content_type: &'static str,
+        stylesheet: Vec<u8>,
+    ) -> R2oFetchVolumeRxResult {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use rustls::{ServerConfig, ServerConnection};
         use std::net::TcpListener;
@@ -7098,22 +7182,23 @@ mod tests {
                 request_sender
                     .send(String::from_utf8_lossy(&request).into_owned())
                     .unwrap();
-                let (content_type, body) = if attempt == 0 {
+                let (status, content_type, body) = if attempt == 0 {
                     (
+                        "200 OK",
                         "text/html",
-                        b"<link rel=stylesheet href='https://localhost/css/site.css'>".to_vec(),
+                        b"<link rel=stylesheet href='/css/site.css?v=3.4'>".as_slice(),
                     )
                 } else {
-                    ("text/css", vec![b'x'; 128])
+                    (status, content_type, stylesheet.as_slice())
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
                     body.len()
                 );
                 stream
                     .write_all(response.as_bytes())
                     .expect("отправить заголовки ответа");
-                stream.write_all(&body).expect("отправить тело ответа");
+                stream.write_all(body).expect("отправить тело ответа");
             }
         });
 
@@ -7133,10 +7218,9 @@ mod tests {
 
         assert_eq!(requests.len(), 2);
         assert!(requests[0].starts_with("GET / HTTP/1.1\r\n"));
-        assert!(requests[1].starts_with("GET /css/site.css HTTP/1.1\r\n"));
-        assert_eq!(result.retry_path.as_deref(), Some("/css/site.css"));
-        assert_eq!(result.short_bytes, Some(128));
-        assert!(result.reason.contains("после короткого ответа"));
+        assert!(requests[1].starts_with("GET /css/site.css?v=3.4 HTTP/1.1\r\n"));
+        assert_eq!(result.retry_path.as_deref(), Some("/css/site.css?v=3.4"));
+        result
     }
 
     #[test]
@@ -7222,8 +7306,13 @@ mod tests {
                     2 => ("identity", 16 * 1024, 16 * 1024),
                     _ => ("gzip", 2 * 1024, 2 * 1024),
                 };
+                let content_type = if attempt == 0 {
+                    "text/html"
+                } else {
+                    "text/css"
+                };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Encoding: {encoding}\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nContent-Encoding: {encoding}\r\n\r\n"
                 );
                 stream
                     .write_all(response.as_bytes())
@@ -8264,6 +8353,7 @@ mod tests {
                 body_expected,
                 complete,
                 framing_valid,
+                css_content_type: false,
                 cloudflare_challenge,
                 location: location.into(),
                 outcome,

@@ -45,6 +45,7 @@ pub struct R2oVolumeObservation {
     pub body_complete: bool,
     pub body_encoding: R2oVolumeRxEncoding,
     pub body_framing_valid: bool,
+    pub resource_mismatch: bool,
     pub body_has_length: bool,
     pub body_chunked: bool,
     pub body_expected: u64,
@@ -73,15 +74,17 @@ pub struct R2oVolumeRxEvidence {
 
 /// Определяет подозрение на обрыв только по одному измерению.
 pub fn r2o_volume_rx_partial(observation: &R2oVolumeObservation) -> bool {
-    r2o_volume_rx_wire_partial(observation)
-        || (!observation.local_limit
-            && (200..300).contains(&observation.status)
-            && !observation.body_complete
-            && observation.body_encoding == R2oVolumeRxEncoding::Identity
-            && observation.body_framing_valid
-            && observation.body_has_length != observation.body_chunked
-            && observation.body_bytes >= R2O_VOLUME_MIN_BYTES
-            && (!observation.body_has_length || observation.body_expected > observation.body_bytes))
+    !observation.resource_mismatch
+        && (r2o_volume_rx_wire_partial(observation)
+            || (!observation.local_limit
+                && (200..300).contains(&observation.status)
+                && !observation.body_complete
+                && observation.body_encoding == R2oVolumeRxEncoding::Identity
+                && observation.body_framing_valid
+                && observation.body_has_length != observation.body_chunked
+                && observation.body_bytes >= R2O_VOLUME_MIN_BYTES
+                && (!observation.body_has_length
+                    || observation.body_expected > observation.body_bytes)))
 }
 
 /// Сравнивает два обрыва в одном измерительном домене и контексте.
@@ -123,6 +126,7 @@ pub fn r2o_volume_rx_needs_repeat(
 ) -> bool {
     r2o_volume_rx_partial(first)
         && !r2o_volume_rx_partial(second)
+        && !second.resource_mismatch
         && (200..300).contains(&second.status)
         && second.body_complete
         && second.body_framing_valid
@@ -135,6 +139,9 @@ pub fn r2o_volume_rx_evidence(
     second: &R2oVolumeObservation,
     gzip: &R2oVolumeObservation,
 ) -> Option<R2oVolumeRxEvidence> {
+    if first.resource_mismatch || second.resource_mismatch || gzip.resource_mismatch {
+        return None;
+    }
     if r2o_volume_rx_wire_partial(first) || r2o_volume_rx_wire_partial(second) {
         return r2o_volume_rx_wire_evidence(first, second, gzip);
     }
