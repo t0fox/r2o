@@ -769,6 +769,12 @@ struct R2oGateState {
     scheduler_tick_seen: bool,
 }
 
+impl R2oGateState {
+    fn live_worker_mut(&mut self, id: u64) -> Option<&mut R2oLiveWorker> {
+        self.live_workers.iter_mut().find(|worker| worker.id == id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oMeasurementWaiterKind {
     Tcp,
@@ -1677,7 +1683,12 @@ impl R2oMeasurementGate {
                 let Some(cpu_ns) = discovery_clocks[index].2 else {
                     continue;
                 };
-                let elapsed = clocks_at.saturating_duration_since(cpu.sampled_at);
+                // Пока часы читались вне блокировки, QUIC мог уступить слот
+                // и начать новое окно. Старый снимок не заменяет новую базу.
+                if clocks_at <= cpu.sampled_at {
+                    continue;
+                }
+                let elapsed = clocks_at.duration_since(cpu.sampled_at);
                 if let Some(cost) = cpu_ns
                     .checked_sub(cpu.cpu_ns)
                     .and_then(|delta| r2o_discovery_cpu_millicores(delta, elapsed))
@@ -1795,6 +1806,11 @@ impl R2oMeasurementPermit {
         }
         let r2o_yield_started = Instant::now();
         self.active = false;
+        let parked_clock = self
+            .worker_id
+            .and_then(|id| state.live_worker_mut(id))
+            .and_then(|worker| worker.discovery_cpu.take())
+            .map(|cpu| cpu.clock);
         let gate = R2oMeasurementGate {
             shared: Arc::clone(&shared),
             dual_stack_family: None,
@@ -1813,10 +1829,26 @@ impl R2oMeasurementPermit {
             self.r2o_forget_worker();
             return false;
         };
+        let resumed_at = Instant::now();
         self.yielded_duration = self
             .yielded_duration
-            .saturating_add(r2o_yield_started.elapsed());
+            .saturating_add(resumed_at.duration_since(r2o_yield_started));
         std::mem::swap(&mut self.active, &mut replacement.active);
+        if let Some((id, clock)) = self.worker_id.zip(parked_clock)
+            && let Some(cpu_ns) = r2o_thread_cpu_ns()
+        {
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(worker) = state.live_worker_mut(id) {
+                worker.discovery_cpu = Some(R2oLiveDiscoveryCpu {
+                    clock,
+                    sampled_at: resumed_at,
+                    cpu_ns,
+                });
+            }
+        }
         true
     }
 
@@ -1834,7 +1866,7 @@ impl R2oMeasurementPermit {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(worker) = state.live_workers.iter_mut().find(|worker| worker.id == id) {
+        if let Some(worker) = state.live_worker_mut(id) {
             worker.worker_type = worker_type;
             worker.discovery_cpu = cpu;
         }
@@ -2501,6 +2533,60 @@ mod tests {
             super::r2o_discovery_cpu_millicores(1, Duration::from_millis(5)),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parked_quic_restarts_its_live_cpu_window_after_tcp() {
+        let gate = R2oMeasurementGate::new(1);
+        gate.shared.state.lock().unwrap().last_sample =
+            Some(Instant::now() + Duration::from_secs(60));
+        let quic_gate = gate.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (park_tx, park_rx) = mpsc::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut quic = quic_gate.r2o_try_acquire().unwrap();
+            quic.r2o_begin_discovery_cpu(super::R2oWorkerType::ClassifyQuic)
+                .unwrap();
+            let id = quic.worker_id.unwrap();
+            ready_tx.send(id).unwrap();
+            park_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(quic.r2o_yield_if_contended_with_cancel(&AtomicBool::new(false)));
+            let cpu = quic_gate
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .live_worker_mut(id)
+                .unwrap()
+                .discovery_cpu
+                .unwrap();
+            resumed_tx.send(cpu.sampled_at).unwrap();
+        });
+        let id = ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        gate.r2o_set_pending_tcp_discovery(1);
+        park_tx.send(()).unwrap();
+        let tcp = gate
+            .r2o_acquire_with_kind_until(
+                &AtomicBool::new(false),
+                R2oMeasurementWaiterKind::Tcp,
+                true,
+                super::R2oWorkerType::Verify,
+                Some(Instant::now() + Duration::from_secs(2)),
+            )
+            .unwrap();
+        {
+            let mut state = gate.shared.state.lock().unwrap();
+            let parked = state.live_worker_mut(id).unwrap();
+            assert_eq!(parked.worker_type, super::R2oWorkerType::ClassifyQuic);
+            assert!(parked.discovery_cpu.is_none());
+        }
+        let tcp_released_at = Instant::now();
+        drop(tcp);
+        assert!(resumed_rx.recv_timeout(Duration::from_secs(2)).unwrap() >= tcp_released_at);
+        worker.join().unwrap();
+        assert_eq!(gate.r2o_live_snapshot().active, 0);
     }
 
     #[test]
