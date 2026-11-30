@@ -51,10 +51,14 @@ pub fn run_update_schedule(
     default_auto: bool,
 ) -> Result<(), UpdateError> {
     set_auto_update(root, default_auto)?;
-    if let Err(error) = lifecycle::finish_legacy_update(root) {
-        eprintln!("r2o-manager: очистка старого слота: {error}");
-    }
     let log_path = root.join("log/update-scheduler.log");
+    if let Err(error) = lifecycle::maintain_committed_release(root, adapter) {
+        if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(log, "r2o-manager: обслуживание активного выпуска: {error}");
+        } else {
+            eprintln!("r2o-manager: обслуживание активного выпуска: {error}");
+        }
+    }
     let mut children: Vec<Child> = Vec::new();
     loop {
         children.retain_mut(|child| child.try_wait().is_ok_and(|status| status.is_none()));

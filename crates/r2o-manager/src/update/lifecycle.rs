@@ -354,23 +354,33 @@ pub fn compact_install_rollback(root: &Path) -> Result<(), UpdateError> {
     write_state(root, &state)
 }
 
-pub(super) fn finish_legacy_update(root: &Path) -> Result<(), UpdateError> {
-    // При первом переходе обновление завершает старый менеджер. Ждём его проверки служб.
+pub(super) fn maintain_committed_release(root: &Path, adapter: &Path) -> Result<(), UpdateError> {
+    // Планировщик уже запущен. Ждём, пока менеджер завершит проверку служб и смену слота.
     let _guard = UpdateLock::named(root, "update-router.lock", false)?;
     if pending(root)?.is_some() {
         return Ok(());
     }
-    let _lock = UpdateLock::acquire(root)?;
-    let mut state = read_state(root)?;
-    if state["phase"] == "commit"
-        && state["last_ok"] == true
-        && let Some(slots) = read_install_slots(root)?
-        && slots.previous.is_some()
-        && state["current"] == slots.current
-    {
-        crate::install::cleanup_releases(root)?;
-        state["previous"] = Value::Null;
-        write_state(root, &state)?;
+    let Some(slots) = read_install_slots(root)? else {
+        return Ok(());
+    };
+    if slots.previous.is_some() {
+        let _lock = UpdateLock::acquire(root)?;
+        let mut state = read_state(root)?;
+        if state["phase"] == "commit"
+            && state["last_ok"] == true
+            && state["current"] == slots.current
+        {
+            crate::install::cleanup_releases(root)?;
+            state["previous"] = Value::Null;
+            write_state(root, &state)?;
+        }
+    }
+    let integration = root
+        .join("releases")
+        .join(&slots.current)
+        .join("router/integration.sh");
+    if fs::symlink_metadata(integration).is_ok_and(|metadata| metadata.is_file()) {
+        service(root, adapter, "update-save-recovery")?;
     }
     Ok(())
 }
@@ -732,6 +742,55 @@ mod tests {
         assert!(!root.join(RECOVERY_RESERVE).exists());
         assert!(!state.join(RECOVERY_RESERVE).exists());
         assert_eq!(fs::read_to_string(&user_file).unwrap(), "MODE=observe\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn recovery_files_are_saved_only_after_the_transaction_finishes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = super::super::tests::TestDir::new();
+        let root = &temp.0;
+        let router = root.join("releases/r2o-target/router");
+        fs::create_dir_all(&router).unwrap();
+        fs::create_dir(root.join("state")).unwrap();
+        fs::write(
+            root.join("release-slots"),
+            "R2O-RELEASE-SLOTS-1\nr2o-target\n-\n",
+        )
+        .unwrap();
+        let adapter = router.join("S99r2o");
+        let action = router.join("action");
+        fs::write(
+            &adapter,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"${0%/*}/action\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o755)).unwrap();
+        maintain_committed_release(root, &adapter).unwrap();
+        assert!(!action.exists());
+
+        fs::write(router.join("integration.sh"), "#!/bin/sh\n").unwrap();
+        let mut tx = Transaction {
+            version: 1,
+            old: "r2o-old".into(),
+            old_previous: None,
+            target: "r2o-target".into(),
+            committed: false,
+        };
+        for committed in [false, true] {
+            tx.committed = committed;
+            save(root, &tx).unwrap();
+            maintain_committed_release(root, &adapter).unwrap();
+            assert!(!action.exists());
+        }
+
+        clear(root).unwrap();
+        maintain_committed_release(root, &adapter).unwrap();
+        assert_eq!(
+            fs::read_to_string(action).unwrap(),
+            "update-save-recovery\n"
+        );
     }
 
     #[test]

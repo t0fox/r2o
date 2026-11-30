@@ -1485,15 +1485,18 @@ case "${1:-}" in
         ;;
     update-start)
         rm -f "$RUNTIME/live4.json" "$RUNTIME/live6.json"
+        start
+        ;;
+    update-save-recovery)
         if [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ]; then
             (
                 # shellcheck source=router/integration.sh
                 . "$SCRIPT_DIR/integration.sh"
                 integration_abi=$(cat "$SCRIPT_DIR/../release-architecture") || exit 1
                 integration_save_recovery "$SCRIPT_DIR" "$SCRIPT_DIR/../builds" "$integration_abi"
-            ) || { say "не удалось сохранить данные аварийного удаления"; exit 1; }
+            ) >> "$LOG/update-scheduler.log" 2>&1 ||
+                { say "не удалось сохранить данные аварийного удаления" >&2; exit 1; }
         fi
-        start
         ;;
     update-stop) stop ;;
     update-health) update_health ;;

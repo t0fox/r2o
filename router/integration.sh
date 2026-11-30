@@ -121,8 +121,7 @@ integration_save_recovery() (
     done
     [ -n "$integration_builds" ] && [ -n "$integration_arch" ] || return 0
     integration_directory "$integration_builds" || return 1
-    integration_pin=$(mktemp -d "$ROOT/.integration/.pin.XXXXXX") || return 1
-    trap 'rm -rf "$integration_pin"' EXIT
+    integration_pin=
     for integration_component in r2o-datapath r2o-telegram; do
         integration_source=$integration_builds/$integration_component-linux-$integration_arch
         integration_saved=$ROOT/.integration/$integration_component
@@ -130,6 +129,10 @@ integration_save_recovery() (
         if integration_exists "$integration_saved"; then
             [ -f "$integration_saved" ] && [ ! -L "$integration_saved" ] || return 1
             integration_same_file "$integration_saved" "$integration_source" && continue
+        fi
+        if [ -z "$integration_pin" ]; then
+            integration_pin=$(mktemp -d "$ROOT/.integration/.pin.XXXXXX") || return 1
+            trap 'rm -rf "$integration_pin"' EXIT
         fi
         # Никаких дополнительных копий ELF. Ссылка остаётся на том же разделе.
         ln "$integration_source" "$integration_pin/$integration_component" &&

@@ -329,6 +329,32 @@ sh "$ROOT/scripts/uninstall.sh" --yes
 sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-after-cleanup testhost
 cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
 
+# Отказ записи аварийных данных не должен прерывать update-start до запуска служб.
+mkdir -p "$INSTALL_ROOT/log"
+mv "$INSTALL_ROOT/.integration" "$TEMP/recovery-backup"
+printf 'занятый путь\n' > "$INSTALL_ROOT/.integration"
+if "$INIT_DIR/S99r2o" update-start > "$TEMP/update-start.log" 2>&1; then
+    echo 'update-start проигнорировал MODE=off' >&2
+    exit 1
+fi
+grep -Fq 'MODE=off — R2O остаётся остановленным' "$TEMP/update-start.log" || {
+    echo 'update-start завершился до запуска служб' >&2
+    cat "$TEMP/update-start.log" >&2
+    exit 1
+}
+if "$INIT_DIR/S99r2o" update-save-recovery > "$TEMP/update-save-recovery.log" 2>&1; then
+    echo 'запись аварийных данных скрыла отказ' >&2
+    exit 1
+fi
+grep -Fq 'не удалось сохранить данные аварийного удаления' "$TEMP/update-save-recovery.log"
+grep -Fxq 'занятый путь' "$INSTALL_ROOT/.integration"
+rm "$INSTALL_ROOT/.integration"
+mv "$TEMP/recovery-backup" "$INSTALL_ROOT/.integration"
+rm "$INSTALL_ROOT/.integration/S99r2o"
+"$INIT_DIR/S99r2o" update-save-recovery
+cmp "$BUNDLE/router/S99r2o" "$INSTALL_ROOT/.integration/S99r2o"
+echo 'Проверено разделение запуска служб и записи аварийных данных'
+
 cat > "$TEST_BIN/rm" <<'EOF'
 #!/bin/sh
 if [ "$1" = -f ] && [ "${2:-}" = "${R2O_TEST_REFUSE_REMOVE:-}" ]; then
