@@ -869,6 +869,7 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                     Some(crate::discovery::generated_recipe::GeneratedRecipe::TcpQueue { index, .. }) => Some(index),
                     _ => None,
                 },
+                "automatic_reuse": snapshot.scope.shape != crate::discovery::outcomes::GREASE_HISTORY_SHAPE,
                 "measured_overlap_bytes": match snapshot.recipe.generated() {
                     Some(crate::discovery::generated_recipe::GeneratedRecipe::MeasuredOverlap(length)) => Some(length),
                     _ => None,
@@ -1031,6 +1032,10 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
         "invalid_descriptor"
     } else if diagnostics.recipe_skipped.inapplicable_scope != 0 {
         "inapplicable_scope"
+    } else if diagnostics.recipe_skipped.unsupported_tls_mode != 0 {
+        "unsupported_tls_mode"
+    } else if diagnostics.recipe_skipped.insufficient_evidence != 0 {
+        "insufficient_evidence"
     } else if diagnostics.recipe.last_rejection.is_some() {
         "selection_rejected"
     } else {
@@ -1071,12 +1076,20 @@ fn is_ech_binding(binding: &Binding) -> bool {
 }
 
 fn history_scope_json(scope: &crate::discovery::outcomes::ProbeScope) -> Value {
+    let tls_mode = if scope.shape == crate::discovery::outcomes::GREASE_HISTORY_SHAPE {
+        "grease"
+    } else if crate::discovery::is_ech_shape(scope.shape) {
+        "ech"
+    } else {
+        "plain"
+    };
     json!({
         "route": route_hex(&scope.path),
         "port": scope.port,
         "family": scope.family,
         "shape": scope.shape,
         "profile": scope.profile,
+        "tls_mode": tls_mode,
     })
 }
 
@@ -1177,7 +1190,10 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
             "missing_client_hello": d.recipe_skipped.missing_client_hello,
             "invalid_descriptor": d.recipe_skipped.invalid_descriptor,
             "inapplicable_scope": d.recipe_skipped.inapplicable_scope,
+            "unsupported_tls_mode": d.recipe_skipped.unsupported_tls_mode,
+            "insufficient_evidence": d.recipe_skipped.insufficient_evidence,
         },
+        "tls_evidence": d.tls_evidence,
         "last_recipe_skip": d.last_recipe_skip,
     })
 }

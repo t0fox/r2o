@@ -71,6 +71,7 @@
   }
 
   function shapeLabel(shape, transport) {
+    if (shape === 254) return "TLS 1.3 GREASE";
     var s = SHAPES[shape];
     if (s) return s;
     if (transport === 17) return "UDP";
@@ -2493,7 +2494,9 @@
     unsupported_family: "семейство плана не даёт рецепт",
     missing_client_hello: "нет ClientHello",
     invalid_descriptor: "дескриптор не построен",
-    inapplicable_scope: "область не подходит"
+    inapplicable_scope: "область не подходит",
+    unsupported_tls_mode: "режим TLS не поддерживает этот рецепт",
+    insufficient_evidence: "есть только рукопожатие"
   };
   var RECIPE_REJECTIONS = {
     empty: "нет сохранённых рецептов",
@@ -2623,6 +2626,8 @@
     if (num(skipped.missing_client_hello)) return "missing_client_hello";
     if (num(skipped.invalid_descriptor)) return "invalid_descriptor";
     if (num(skipped.inapplicable_scope)) return "inapplicable_scope";
+    if (num(skipped.unsupported_tls_mode)) return "unsupported_tls_mode";
+    if (num(skipped.insufficient_evidence)) return "insufficient_evidence";
     if (str(d.recipe_last_rejection)) return "selection_rejected";
     return "waiting_for_success";
   }
@@ -2639,6 +2644,8 @@
       missing_client_hello: "Успех был, но ClientHello не получен — дескриптор не построен.",
       invalid_descriptor: "Успех был, но совместимый дескриптор не построен.",
       inapplicable_scope: "Успех был, но область наблюдения не подошла для переноса.",
+      unsupported_tls_mode: "Для подтверждённого режима TLS нет подходящего дескриптора.",
+      insufficient_evidence: "Подтверждено рукопожатие. Для рецепта нужен полный прикладной ответ.",
       selection_rejected: "Рецепт есть, но не выбран: " + (RECIPE_REJECTIONS[rejection] || rejection || "причина не указана") + ".",
       waiting_for_success: "Подходящий успех ещё не дал дескриптор в текущем сеансе.",
       empty: "История и каталог не дали ни одного переносимого рецепта."
@@ -2928,6 +2935,7 @@
 
       var area = el(doc, "td", "c-scope");
       add(area, tag(doc, shapeLabel(scope.shape, 6)), tag(doc, familyLabel(scope.family)));
+      if (row.automatic_reuse === false) area.appendChild(tag(doc, "Только история"));
       if (num(scope.port) !== null) area.appendChild(tag(doc, "порт " + scope.port));
       if (scope.profile === 1 || scope.profile === 2) area.appendChild(tag(doc, scope.profile === 2 ? "TCP TS" : "TCP без TS"));
       var route = el(doc, "small", "", "маршрут " + (str(scope.route).slice(0, 10) || "не указан") +

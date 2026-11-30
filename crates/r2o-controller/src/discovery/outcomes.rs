@@ -21,6 +21,9 @@ const MAX_FILE_BYTES: u64 = 24 * 1024;
 const MAX_AGE: u64 = 7 * 24 * 60 * 60;
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Форма TLS 1.3 GREASE только в истории, без изменений форм на проводе.
+pub const GREASE_HISTORY_SHAPE: u8 = 254;
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ProbeScope {
     pub path: [u8; 16],
@@ -208,6 +211,8 @@ pub enum RecipeSkip {
     MissingClientHello,
     InvalidDescriptor,
     InapplicableScope,
+    UnsupportedTlsMode,
+    InsufficientEvidence,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -279,6 +284,43 @@ pub struct RecipeSkipCounts {
     pub missing_client_hello: u64,
     pub invalid_descriptor: u64,
     pub inapplicable_scope: u64,
+    pub unsupported_tls_mode: u64,
+    pub insufficient_evidence: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TlsEvidenceMode {
+    Plain,
+    Grease,
+    Ech,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct TlsProofCounts {
+    application: u64,
+    handshake: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct TlsEvidenceCounts {
+    plain: TlsProofCounts,
+    grease: TlsProofCounts,
+    ech: TlsProofCounts,
+}
+
+impl TlsEvidenceCounts {
+    fn record(&mut self, mode: TlsEvidenceMode, result: ResultKind) {
+        let counts = match mode {
+            TlsEvidenceMode::Plain => &mut self.plain,
+            TlsEvidenceMode::Grease => &mut self.grease,
+            TlsEvidenceMode::Ech => &mut self.ech,
+        };
+        match result {
+            ResultKind::Application => counts.application = counts.application.saturating_add(1),
+            ResultKind::Handshake => counts.handshake = counts.handshake.saturating_add(1),
+            _ => {}
+        }
+    }
 }
 
 impl RecipeSkipCounts {
@@ -288,6 +330,8 @@ impl RecipeSkipCounts {
             RecipeSkip::MissingClientHello => &mut self.missing_client_hello,
             RecipeSkip::InvalidDescriptor => &mut self.invalid_descriptor,
             RecipeSkip::InapplicableScope => &mut self.inapplicable_scope,
+            RecipeSkip::UnsupportedTlsMode => &mut self.unsupported_tls_mode,
+            RecipeSkip::InsufficientEvidence => &mut self.insufficient_evidence,
         };
         *counter = counter.saturating_add(1);
     }
@@ -352,6 +396,7 @@ pub struct Diagnostics {
     pub saves: u64,
     pub save_errors: u64,
     pub families: PlanFamilyCounts,
+    pub tls_evidence: TlsEvidenceCounts,
     pub last_family: PlanFamily,
     pub last_found_family: Option<PlanFamily>,
     pub last_result: Option<ResultKind>,
@@ -489,6 +534,7 @@ pub struct Completion {
     recipe: Option<Recipe>,
     family: PlanFamily,
     recipe_skip: Option<RecipeSkip>,
+    tls_mode: Option<TlsEvidenceMode>,
     legacy_program: Option<u64>,
     plan_model: u16,
 }
@@ -558,6 +604,11 @@ impl Completion {
         self
     }
 
+    pub fn with_tls_mode(mut self, mode: Option<TlsEvidenceMode>) -> Self {
+        self.tls_mode = mode;
+        self
+    }
+
     /// Хеш программы до перехода на канонический текст. Позволяет найти и
     /// обновить строку, записанную прежней версией, без второй истории.
     pub fn with_program_legacy(mut self, program: Option<u64>) -> Self {
@@ -573,6 +624,12 @@ impl Completion {
 
     pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
         if let Some(observation) = self.observation.take() {
+            if let Some(mode) = self.tls_mode {
+                outcomes
+                    .diagnostics
+                    .tls_evidence
+                    .record(mode, observation.evidence.result);
+            }
             outcomes.record(
                 observation,
                 self.recipe.take(),
@@ -947,16 +1004,19 @@ struct Snapshot<'a> {
     cost_fractions: Option<String>,
     generated: Option<String>,
     measured_overlap: Option<String>,
+    grease: Option<String>,
 }
 
 impl<'a> Snapshot<'a> {
     fn new(entries: &'a [Entry]) -> Self {
+        let [generated, measured_overlap, grease] = encode_generated(entries);
         Self {
             entries,
             models: encode_models(entries),
             cost_fractions: encode_cost_fractions(entries),
-            generated: encode_generated(entries, false),
-            measured_overlap: encode_generated(entries, true),
+            generated,
+            measured_overlap,
+            grease,
         }
     }
 
@@ -991,7 +1051,8 @@ impl Serialize for Snapshot<'_> {
                 && (self.models.is_some()
                     || self.cost_fractions.is_some()
                     || self.generated.is_some()
-                    || self.measured_overlap.is_some())
+                    || self.measured_overlap.is_some()
+                    || self.grease.is_some())
             {
                 sequence.serialize_element(&SnapshotEntry {
                     entry,
@@ -999,6 +1060,7 @@ impl Serialize for Snapshot<'_> {
                     cf: self.cost_fractions.as_deref(),
                     gr: self.generated.as_deref(),
                     mo: self.measured_overlap.as_deref(),
+                    gg: self.grease.as_deref(),
                 })?;
             } else {
                 sequence.serialize_element(entry)?;
@@ -1020,6 +1082,8 @@ struct SnapshotEntry<'a> {
     gr: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mo: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gg: Option<&'a str>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1032,37 +1096,54 @@ struct WireMetadata<'a> {
     gr: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     mo: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    gg: Option<&'a serde_json::value::RawValue>,
 }
 
-fn encode_generated(entries: &[Entry], overlap: bool) -> Option<String> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GeneratedStore {
+    Queue,
+    MeasuredOverlap,
+    Grease,
+}
+
+fn generated_store(
+    scope: ProbeScope,
+    recipe: super::generated_recipe::GeneratedRecipe,
+) -> GeneratedStore {
+    if scope.shape == GREASE_HISTORY_SHAPE {
+        GeneratedStore::Grease
+    } else if matches!(
+        recipe,
+        super::generated_recipe::GeneratedRecipe::MeasuredOverlap(_)
+    ) {
+        GeneratedStore::MeasuredOverlap
+    } else {
+        GeneratedStore::Queue
+    }
+}
+
+fn encode_generated(entries: &[Entry]) -> [Option<String>; 3] {
     const RECORD_SIZE: usize = 9;
-    let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE];
-    let mut used = 0;
+    let mut groups = [([0_u8; recipes::LIMIT * RECORD_SIZE], 0); 3];
     for (index, entry) in entries.iter().enumerate() {
-        let Some(recipe) = entry.recipe.get().filter(|recipe| {
-            recipe.generated().is_some_and(|generated| {
-                matches!(
-                    generated,
-                    super::generated_recipe::GeneratedRecipe::MeasuredOverlap(_)
-                ) == overlap
-            })
-        }) else {
+        let Some(recipe) = entry.recipe.get().and_then(|recipe| recipe.generated()) else {
             continue;
         };
-        if used == bytes.len() {
-            return None;
+        let (bytes, used) = &mut groups[generated_store(entry.scope, recipe) as usize];
+        if *used == bytes.len() {
+            return [None, None, None];
         }
-        bytes[used] = index as u8 | (u8::from(matches!(entry.recipe, Slot::Veto(_))) << 7);
-        bytes[used + 1..used + RECORD_SIZE].copy_from_slice(&recipe.id().to_le_bytes());
-        used += RECORD_SIZE;
+        bytes[*used] = index as u8 | (u8::from(matches!(entry.recipe, Slot::Veto(_))) << 7);
+        bytes[*used + 1..*used + RECORD_SIZE].copy_from_slice(&recipe.id().to_le_bytes());
+        *used += RECORD_SIZE;
     }
-    if used == 0 {
-        return None;
-    }
-    Some(base64::engine::general_purpose::STANDARD.encode(&bytes[..used]))
+    groups.map(|(bytes, used)| {
+        (used != 0).then(|| base64::engine::general_purpose::STANDARD.encode(&bytes[..used]))
+    })
 }
 
-fn apply_generated(entries: &mut [Entry], encoded: &str, overlap: bool) -> bool {
+fn apply_generated(entries: &mut [Entry], encoded: &str, store: GeneratedStore) -> bool {
     const RECORD_SIZE: usize = 9;
     let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE + 2];
     let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(encoded, &mut bytes)
@@ -1092,10 +1173,7 @@ fn apply_generated(entries: &mut [Entry], encoded: &str, overlap: bool) -> bool 
         };
         let recipe = Recipe::from_generated(decoded);
         if seen & (1_u64 << index) != 0
-            || matches!(
-                decoded,
-                super::generated_recipe::GeneratedRecipe::MeasuredOverlap(_)
-            ) != overlap
+            || generated_store(entry.scope, decoded) != store
             || !recipes::compatible_descriptor(entry.scope, recipe)
             || !matches_recipe_model(recipe, decoded.family(), entry.plan_model)
         {
@@ -1209,10 +1287,14 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
                 apply_models(&mut entries, &models);
             }
             let mut invalid_generated = false;
-            for (raw, overlap) in [(metadata.gr, false), (metadata.mo, true)] {
+            for (raw, store) in [
+                (metadata.gr, GeneratedStore::Queue),
+                (metadata.mo, GeneratedStore::MeasuredOverlap),
+                (metadata.gg, GeneratedStore::Grease),
+            ] {
                 invalid_generated |= raw.is_some_and(|raw| {
                     !serde_json::from_str::<&str>(raw.get())
-                        .is_ok_and(|encoded| apply_generated(&mut entries, encoded, overlap))
+                        .is_ok_and(|encoded| apply_generated(&mut entries, encoded, store))
                 });
             }
             if let Some(raw) = metadata.cf

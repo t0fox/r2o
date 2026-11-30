@@ -500,6 +500,96 @@ fn generated_recipe_survives_restart_and_reuses_the_existing_queue() {
 }
 
 #[test]
+fn grease_recipe_is_persisted_without_entering_the_ordinary_queue() {
+    use crate::discovery::generated_recipe::GeneratedRecipe;
+
+    let grease = ProbeScope {
+        shape: GREASE_HISTORY_SHAPE,
+        ..SCOPE
+    };
+    let text = crate::r2o_fallback::plan(7, SCOPE.shape, 1500).unwrap();
+    let family = PlanFamily::classify(&text);
+    let recipe = Recipe::from_generated(GeneratedRecipe::tcp_queue(7, family).unwrap());
+    let mut outcomes = Outcomes::default();
+    let observe = |outcomes: &mut Outcomes, scope, result| {
+        Completion::new(Observation {
+            scope: Some(scope),
+            ..observation(result)
+        })
+        .with_family(family)
+        .with_plan_model(crate::discovery::plan_model::PlanModel::tag_from_text(
+            &text,
+        ))
+        .with_recipe(Some(recipe))
+        .with_tls_mode(Some(match scope.shape {
+            GREASE_HISTORY_SHAPE => TlsEvidenceMode::Grease,
+            r2k_core::control::SHAPE_ECH_TCP => TlsEvidenceMode::Ech,
+            _ => TlsEvidenceMode::Plain,
+        }))
+        .commit(outcomes, 100);
+    };
+    observe(&mut outcomes, grease, ResultKind::Handshake);
+    assert!(outcomes.entries.is_empty());
+    observe(&mut outcomes, grease, ResultKind::Application);
+    assert_eq!(outcomes.recipe_snapshots(101).len(), 1);
+    assert!(!outcomes.has_generated_recipes());
+    for scope in [SCOPE, grease] {
+        assert!(
+            outcomes
+                .preferred_generated_with(Some(scope), 11, 101, Some)
+                .is_err()
+        );
+    }
+
+    observe(&mut outcomes, SCOPE, ResultKind::Application);
+    observe(
+        &mut outcomes,
+        ProbeScope {
+            shape: r2k_core::control::SHAPE_ECH_TCP,
+            ..SCOPE
+        },
+        ResultKind::Handshake,
+    );
+    let diagnostics = outcomes.diagnostics().tls_evidence;
+    assert_eq!(
+        (diagnostics.plain.application, diagnostics.plain.handshake),
+        (1, 0)
+    );
+    assert_eq!(
+        (diagnostics.grease.application, diagnostics.grease.handshake),
+        (1, 1)
+    );
+    assert_eq!(
+        (diagnostics.ech.application, diagnostics.ech.handshake),
+        (0, 1)
+    );
+    let snapshot = Snapshot::new(&outcomes.entries);
+    let wire = serde_json::to_vec(&snapshot).unwrap();
+    let (entries, invalid) = decode_snapshot(&wire).unwrap();
+    assert!(!invalid);
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.recipe.get() == Some(recipe))
+    );
+    let mut old: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    old[0].as_object_mut().unwrap().remove("gg").unwrap();
+    let (entries, invalid) = decode_snapshot(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(!invalid);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.scope == SCOPE && entry.recipe.get() == Some(recipe))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.scope == grease && entry.recipe.get().is_none())
+    );
+}
+
+#[test]
 fn stale_recipe_does_not_borrow_an_unlabeled_success_after_recent_rejection() {
     let mut outcomes = Outcomes::default();
     let descriptor = recipe(42);

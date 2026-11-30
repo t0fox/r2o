@@ -1726,6 +1726,25 @@ fn merge_live_recipe_diagnostics(
             current.insert(key.clone(), Value::from(sum));
         }
     }
+    if let Some(incoming) = incoming.get("tls_evidence").and_then(Value::as_object) {
+        let modes = current.entry("tls_evidence").or_insert_with(|| json!({}));
+        if let Some(modes) = modes.as_object_mut() {
+            for (mode, counts) in incoming {
+                let existing = modes.entry(mode.clone()).or_insert_with(|| json!({}));
+                let Some(existing) = existing.as_object_mut() else {
+                    continue;
+                };
+                for proof in ["application", "handshake"] {
+                    let sum = existing
+                        .get(proof)
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .saturating_add(counts[proof].as_u64().unwrap_or(0));
+                    existing.insert(proof.into(), Value::from(sum));
+                }
+            }
+        }
+    }
     for key in [
         "last_result",
         "last_family",

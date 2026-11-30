@@ -65,6 +65,15 @@ impl<'de> Deserialize<'de> for Slot {
 }
 
 pub(super) fn compatible_descriptor(s: ProbeScope, recipe: Recipe) -> bool {
+    if s.shape == super::GREASE_HISTORY_SHAPE {
+        return compatible(ProbeScope {
+            shape: r2k_core::control::SHAPE_MODERN,
+            ..s
+        }) && matches!(
+            recipe.generated(),
+            Some(crate::discovery::generated_recipe::GeneratedRecipe::TcpQueue { .. })
+        );
+    }
     compatible(s)
         && !matches!(
             recipe.generated(),
@@ -188,10 +197,9 @@ impl Outcomes {
 
     pub fn has_generated_recipes(&self) -> bool {
         self.recipes.rows().iter().any(|&index| {
-            self.entries[usize::from(index)]
-                .recipe
-                .get()
-                .is_some_and(queue_recipe)
+            let entry = &self.entries[usize::from(index)];
+            entry.scope.shape != super::GREASE_HISTORY_SHAPE
+                && entry.recipe.get().is_some_and(queue_recipe)
         })
     }
 
@@ -248,6 +256,9 @@ impl Outcomes {
                 return Err(RecipeRejection::Empty);
             }
             let scope = scope.ok_or(RecipeRejection::UnknownRoute)?;
+            if scope.shape == super::GREASE_HISTORY_SHAPE {
+                return Err(RecipeRejection::IncompatibleScope);
+            }
             type Rank = (u16, u64, Reverse<u8>, Reverse<u16>, u64);
             let mut blocked = [None; LIMIT];
             let mut eligible: [Option<(Rank, Recipe)>; LIMIT] = [None; LIMIT];
