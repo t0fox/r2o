@@ -124,6 +124,10 @@ impl TcpWindows {
         self.established
     }
 
+    pub(crate) fn saw_fin(&self) -> bool {
+        self.client.fin_end.is_some() || self.server.fin_end.is_some()
+    }
+
     pub(crate) fn observe(
         &mut self,
         tcp: &TcpSegmentView,

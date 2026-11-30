@@ -199,6 +199,7 @@ struct TcpSession {
     fin_retry_queued: bool,
     fin_retry_reported: bool,
     rst_cut_reported: bool,
+    rst_after_app_reported: bool,
     r2o_reply_hidden_reported: bool,
     /// C `fl->suspected`: подозрение уже учтено в общем счётчике.
     suspect_counted: bool,
@@ -279,6 +280,7 @@ impl TcpSession {
             fin_retry_queued: false,
             fin_retry_reported: false,
             rst_cut_reported: false,
+            rst_after_app_reported: false,
             r2o_reply_hidden_reported: false,
             suspect_counted: false,
             client_shape: 0,
@@ -1830,8 +1832,14 @@ impl TcpSessions {
         }
         if !controller_probe
             && rst
+            && (close || reverse)
             && session.hello_at.is_some()
             && reverse_tls_app_data_before_packet
+            && !session.rst_after_app_reported
+            && session
+                .receive_windows
+                .as_ref()
+                .is_none_or(|windows| !windows.saw_fin())
         {
             rst_after_app_event = Some(R2oTcpRstAfterAppEvent {
                 key: key.wire_key(),
@@ -1910,6 +1918,7 @@ impl TcpSessions {
                 .any(|queued| queued.key == event.key);
             if !already_queued && self.rst_after_app_events.len() < self.flow_capacity.slots() {
                 self.rst_after_app_events.push_back(event);
+                session.rst_after_app_reported = true;
             }
         }
         if !controller_probe
@@ -7928,6 +7937,16 @@ mod tests {
         let events = sessions.take_tcp_exchange_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].num, reply.len() as u32);
+
+        let mut late_reset = ipv4_tcp_packet(server, client, 0x14, 64, 950, &[]);
+        late_reset[28..32].copy_from_slice(&ack.to_be_bytes());
+        decide_with_session(&mut sessions, &plan, &late_reset);
+        let candidates = sessions.rst_after_app_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(sessions.len(), 1);
+        sessions.mark_rst_after_app(&candidates[0].key);
+        decide_with_session(&mut sessions, &plan, &late_reset);
+        assert!(sessions.rst_after_app_candidates().is_empty());
     }
 
     #[test]
