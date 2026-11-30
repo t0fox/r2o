@@ -1214,6 +1214,12 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
             extra,
             "scheduler_cpu_available_millicores",
         );
+        merge_live_min(
+            primary_measurements,
+            extra,
+            "scheduler_cpu_headroom_millicores",
+        );
+        merge_live_max(primary_measurements, extra, "discovery_cost_millicores");
         if primary_measurements
             .get("cpu_cores")
             .and_then(Value::as_array)

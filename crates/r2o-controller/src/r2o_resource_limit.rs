@@ -8,8 +8,13 @@ use std::time::{Duration, Instant};
 const R2O_DEFAULT_MEASUREMENT_LIMIT: usize = 2;
 const R2O_MAX_MEASUREMENT_WORKERS: usize = 64;
 const R2O_MEASUREMENT_START_GAP_MS: u64 = 250;
+const R2O_MEASUREMENT_CANCEL_POLL: Duration = Duration::from_millis(100);
 const R2O_CPU_SAMPLE_INTERVAL_MS: u64 = 1000;
 const R2O_CPU_EWMA_INTERVAL_MS: u64 = 10_000;
+const R2O_CPU_RECOVERY_EWMA_INTERVAL_MS: u64 = 2 * R2O_CPU_SAMPLE_INTERVAL_MS;
+const R2O_DISCOVERY_COST_MAX_AGE: Duration = Duration::from_secs(60);
+const R2O_DISCOVERY_COST_SAMPLES: usize = 4;
+pub const R2O_DISCOVERY_WORKER_STACK_BYTES: usize = 1 << 20;
 const R2O_CPU_SHRINK_FREE: u64 = 250_000;
 const R2O_CPU_GROW_FREE: u64 = 400_000;
 const R2O_CPU_CRITICAL_FREE: u64 = 150_000;
@@ -154,6 +159,12 @@ struct R2oMemoryStats {
 }
 
 impl R2oMemoryStats {
+    fn extra_worker_stacks(self) -> usize {
+        let available = self.available_kb.saturating_sub(self.reserve_kb());
+        (available / (R2O_DISCOVERY_WORKER_STACK_BYTES / 1024) as u64)
+            .min(R2O_MAX_MEASUREMENT_WORKERS as u64) as usize
+    }
+
     fn reserve_kb(self) -> u64 {
         R2O_MEMORY_RESERVE_MIN_KB
             .max(self.total_kb.saturating_mul(R2O_MEMORY_RESERVE_PERCENT) / 100)
@@ -341,17 +352,54 @@ impl R2oResourceReading {
     }
 }
 
-pub fn r2o_measurement_worker_cap(_cores: Option<usize>, _total_memory_kb: Option<u64>) -> usize {
-    R2O_MAX_MEASUREMENT_WORKERS
+fn r2o_measurement_worker_cap(total_memory_kb: Option<u64>) -> usize {
+    total_memory_kb.map_or(R2O_MAX_MEASUREMENT_WORKERS, |total_kb| {
+        let memory = R2oMemoryStats {
+            total_kb,
+            available_kb: total_kb,
+        };
+        memory
+            .extra_worker_stacks()
+            .clamp(1, R2O_MAX_MEASUREMENT_WORKERS)
+    })
 }
 
 pub fn r2o_system_measurement_worker_cap() -> usize {
-    let max = r2o_measurement_worker_cap(None, None);
-    std::env::var("R2O_MEASUREMENT_LIMIT")
+    let memory = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| r2o_meminfo_field(&text, "MemTotal").filter(|&total_kb| total_kb != 0));
+    let max = r2o_measurement_worker_cap(memory);
+    let configured = std::env::var("R2O_MEASUREMENT_LIMIT")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|count| (1..=max).contains(count))
-        .unwrap_or(max)
+        .filter(|count| (1..=R2O_MAX_MEASUREMENT_WORKERS).contains(count));
+    configured.map_or(max, |limit| limit.min(max))
+}
+
+#[derive(Default)]
+struct R2oDiscoveryCosts {
+    recent: [Option<(Instant, u16)>; R2O_DISCOVERY_COST_SAMPLES],
+    next: usize,
+}
+
+impl R2oDiscoveryCosts {
+    fn record(&mut self, now: Instant, millicores: u16) {
+        self.recent[self.next] = Some((now, millicores));
+        self.next = (self.next + 1) % self.recent.len();
+    }
+
+    fn estimate(&self, now: Instant) -> Option<u16> {
+        let mut samples = self
+            .recent
+            .iter()
+            .flatten()
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= R2O_DISCOVERY_COST_MAX_AGE)
+            .map(|(_, millicores)| *millicores);
+        // Два независимых измерения нужны перед изменением допуска. Берём
+        // максимум свежих значений, чтобы не прятать дорогую задачу за сетевым ожиданием.
+        let first = samples.next()?;
+        samples.max().map(|maximum| maximum.max(first))
+    }
 }
 
 struct R2oAdaptiveLimit {
@@ -367,6 +415,10 @@ struct R2oAdaptiveLimit {
     busiest_core_usage_pct: Option<u64>,
     core_loads: Vec<R2oCpuCoreLoad>,
     available_millicores: Option<u64>,
+    cpu_headroom_millicores: Option<u64>,
+    discovery_cost_millicores: Option<u16>,
+    network_observed: bool,
+    cpu_low_windows: u8,
     irq_busy_windows: u8,
     cpu_recovery_until_ms: u64,
     nfqueue_recovery_until_ms: u64,
@@ -398,6 +450,10 @@ impl R2oAdaptiveLimit {
             busiest_core_usage_pct: None,
             core_loads: Vec::new(),
             available_millicores: None,
+            cpu_headroom_millicores: None,
+            discovery_cost_millicores: None,
+            network_observed: false,
+            cpu_low_windows: 0,
             irq_busy_windows: 0,
             cpu_recovery_until_ms: 0,
             nfqueue_recovery_until_ms: 0,
@@ -444,6 +500,7 @@ impl R2oAdaptiveLimit {
             .eq(reading.cpu_cores.iter().map(cpu_scope))
         {
             self.cpu_free_u = None;
+            self.cpu_low_windows = 0;
             self.irq_busy_windows = 0;
         }
         self.core_loads.clear();
@@ -517,7 +574,12 @@ impl R2oAdaptiveLimit {
             Some(previous) => {
                 let delta = instant as i64 - previous as i64;
                 let elapsed_ms = elapsed_ms.min(u64::from(u32::MAX)) as i64;
-                let change = delta * elapsed_ms / (elapsed_ms + R2O_CPU_EWMA_INTERVAL_MS as i64);
+                let interval = if delta > 0 {
+                    R2O_CPU_RECOVERY_EWMA_INTERVAL_MS
+                } else {
+                    R2O_CPU_EWMA_INTERVAL_MS
+                };
+                let change = delta * elapsed_ms / (elapsed_ms + interval as i64);
                 (previous as i64 + change) as u64
             }
         });
@@ -525,7 +587,14 @@ impl R2oAdaptiveLimit {
         let valid = self.cpu_free_u.is_some() && self.memory.is_some();
         let cpu_free = self.cpu_free_u.unwrap_or_default();
         let cpu_critical = instant_free.is_some_and(|free| free <= R2O_CPU_CRITICAL_FREE);
-        if cpu_critical {
+        let cpu_low = instant_free.is_some_and(|free| free < R2O_CPU_SHRINK_FREE);
+        self.cpu_low_windows = if cpu_low {
+            self.cpu_low_windows.saturating_add(1)
+        } else {
+            0
+        };
+        let cpu_overloaded = cpu_critical || self.cpu_low_windows >= 2;
+        if cpu_overloaded {
             self.cpu_recovery_until_ms = now_ms.saturating_add(R2O_PRESSURE_RECOVERY_MS);
         }
         if self.nfqueue >= NfqueuePressure::Congested {
@@ -533,12 +602,29 @@ impl R2oAdaptiveLimit {
         }
         let nfqueue_hold =
             self.nfqueue != NfqueuePressure::Clear || now_ms < self.nfqueue_recovery_until_ms;
-        let cpu_shrink = cpu_critical
+        let cpu_shrink = cpu_overloaded
             || self
                 .cpu_free_u
                 .is_some_and(|free| free < R2O_CPU_SHRINK_FREE);
-        let cpu_hold = now_ms < self.cpu_recovery_until_ms
-            || self.cpu_free_u.is_some_and(|free| free < R2O_CPU_GROW_FREE);
+        let safe_free = instant_free
+            .zip(self.cpu_free_u)
+            .map(|(instant, smoothed)| instant.min(smoothed));
+        self.cpu_headroom_millicores = self
+            .available_millicores
+            .zip(instant_free)
+            .zip(safe_free)
+            .and_then(|((available, instant), free)| {
+                // Конвертируем только часть свободных CPU сверх защищённого резерва.
+                (available * free.saturating_sub(R2O_CPU_SHRINK_FREE)).checked_div(instant)
+            });
+        let conventional_growth = safe_free.is_some_and(|free| free >= R2O_CPU_GROW_FREE);
+        let growth_fits = self
+            .cpu_headroom_millicores
+            .zip(self.discovery_cost_millicores)
+            .map_or(conventional_growth, |(headroom, cost)| {
+                (conventional_growth || self.network_observed) && u64::from(cost) <= headroom
+            });
+        let cpu_hold = now_ms < self.cpu_recovery_until_ms || (safe_free.is_some() && !growth_fits);
         let irq_hold = self.irq_busy_windows >= 2;
         let memory_short = self
             .memory
@@ -668,6 +754,7 @@ struct R2oGateState {
     adaptive: R2oAdaptiveLimit,
     nfqueue: [Option<NfqueueSample>; 2],
     nfqueue_readings: [Option<R2oNfqueueReading>; 2],
+    discovery_costs: R2oDiscoveryCosts,
     active: usize,
     pending_tcp_discovery: [usize; 2],
     tcp_admission_sequence: u64,
@@ -744,6 +831,14 @@ struct R2oLiveWorker {
     id: u64,
     worker_type: R2oWorkerType,
     started: Instant,
+    discovery_cpu: Option<R2oLiveDiscoveryCpu>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct R2oLiveDiscoveryCpu {
+    clock: i32,
+    sampled_at: Instant,
+    cpu_ns: u64,
 }
 
 fn r2o_register_live_worker(
@@ -757,6 +852,7 @@ fn r2o_register_live_worker(
         id,
         worker_type,
         started: now,
+        discovery_cpu: None,
     });
     id
 }
@@ -793,45 +889,42 @@ fn r2o_queue_measurement_waiter(
     };
     state.next_waiter = state.next_waiter.wrapping_add(1);
     state.waiters.push_back(waiter);
-    state.adaptive.r2o_mark_slot_demand(state.active, true);
+    if kind != R2oMeasurementWaiterKind::QuicYield {
+        state.adaptive.r2o_mark_slot_demand(state.active, true);
+    }
     waiter.id
 }
 
-fn r2o_next_measurement_waiter(state: &R2oGateState) -> Option<u64> {
-    let quic_parked = state
-        .waiters
+fn r2o_next_measurement_position(state: &R2oGateState) -> Option<usize> {
+    let waiters = &state.waiters;
+    if let Some(position) = waiters
         .iter()
-        .find(|waiter| waiter.kind == R2oMeasurementWaiterKind::QuicYield);
-    if let Some(quic) = quic_parked {
-        let tcp_waiting = state.pending_tcp_discovery != [0; 2]
-            || state.waiters.iter().any(|waiter| waiter.tcp_target);
-        if quic.quic_tcp_turn != state.tcp_admission_sequence || !tcp_waiting {
-            return Some(quic.id);
+        .position(|waiter| waiter.kind == R2oMeasurementWaiterKind::QuicYield)
+    {
+        let quic = &waiters[position];
+        let pending_tcp = state.pending_tcp_discovery != [0; 2];
+        let tcp = waiters.iter().position(|waiter| {
+            waiter.tcp_target
+                || (pending_tcp
+                    && waiter.kind == R2oMeasurementWaiterKind::Discovery
+                    && state.pending_tcp_discovery[usize::from(waiter.ipv6)] != 0)
+        });
+        if quic.quic_tcp_turn != state.tcp_admission_sequence {
+            return Some(position);
         }
-        if state.pending_tcp_discovery != [0; 2] {
-            return state
-                .waiters
-                .iter()
-                .find(|waiter| {
-                    waiter.id != quic.id
-                        && (waiter.tcp_target
-                            || waiter.kind == R2oMeasurementWaiterKind::Discovery
-                                && state.pending_tcp_discovery[usize::from(waiter.ipv6)] != 0)
-                })
-                .map(|waiter| waiter.id);
-        }
-        return state
-            .waiters
-            .iter()
-            .find(|waiter| waiter.id != quic.id && waiter.tcp_target)
-            .map(|waiter| waiter.id);
+        // TCP может быть ещё в очереди целей. В этом случае QUIC ждёт его
+        // допуска, даже если ещё не создан поток, запрашивающий слот.
+        return tcp.or((!pending_tcp).then_some(position));
     }
-    state
-        .waiters
+    waiters
         .iter()
-        .find(|waiter| waiter.kind == R2oMeasurementWaiterKind::FamilyRecovery)
-        .or_else(|| state.waiters.front())
-        .map(|waiter| waiter.id)
+        .position(|waiter| waiter.kind == R2oMeasurementWaiterKind::FamilyRecovery)
+        .or_else(|| (!waiters.is_empty()).then_some(0))
+}
+
+#[cfg(test)]
+fn r2o_next_measurement_waiter(state: &R2oGateState) -> Option<u64> {
+    r2o_next_measurement_position(state).map(|position| state.waiters[position].id)
 }
 
 struct R2oGateShared {
@@ -857,6 +950,8 @@ pub struct R2oMeasurementSnapshot {
     pub busiest_core_usage_pct: Option<u64>,
     pub scheduler_cpu_reserve_pct: Option<u64>,
     pub scheduler_cpu_available_millicores: Option<u64>,
+    pub scheduler_cpu_headroom_millicores: Option<u64>,
+    pub discovery_cost_millicores: Option<u16>,
     pub cpu_cores: Vec<R2oCpuCoreLoad>,
     pub nfqueue: [Option<R2oNfqueueReading>; 2],
     pub limiter_mask: u8,
@@ -875,11 +970,86 @@ pub struct R2oMeasurementSnapshot {
     pub worker_oldest_type: &'static str,
 }
 
+/// Время CPU относится к тому потоку, который начал отсчёт.
+pub struct R2oDiscoveryCpuSample {
+    cpu_ns: u64,
+    started: Instant,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl R2oDiscoveryCpuSample {
+    fn start() -> Option<Self> {
+        Some(Self {
+            cpu_ns: r2o_thread_cpu_ns()?,
+            started: Instant::now(),
+            thread: std::marker::PhantomData,
+        })
+    }
+}
+
+fn r2o_thread_cpu_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        r2o_cpu_clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn r2o_current_thread_clock() -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut clock = 0;
+        let result = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+        (result == 0).then_some(clock)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn r2o_cpu_clock_ns(_clock: i32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // Эта форма clock_gettime доступна и на Linux до появления time64.
+        if unsafe { libc::clock_gettime(_clock, time.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let time = unsafe { time.assume_init() };
+        let seconds = u64::try_from(time.tv_sec).ok()?;
+        let nanos = u64::try_from(time.tv_nsec).ok()?;
+        seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn r2o_discovery_cpu_millicores(cpu_ns: u64, elapsed: Duration) -> Option<u16> {
+    // Не используем короткие локальные исходы и часы с недостаточным временем наблюдения.
+    if elapsed < Duration::from_millis(R2O_MEASUREMENT_START_GAP_MS) {
+        return None;
+    }
+    let wall_ns = elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+    Some(
+        cpu_ns
+            .saturating_mul(1_000)
+            .div_ceil(wall_ns)
+            .clamp(1, 1_000) as u16,
+    )
+}
+
 pub struct R2oMeasurementPermit {
     shared: Arc<R2oGateShared>,
     active: bool,
     yielded_duration: Duration,
     worker_id: Option<u64>,
+    discovery_cpu_millicores: Option<u16>,
 }
 
 impl R2oMeasurementGate {
@@ -963,7 +1133,9 @@ impl R2oMeasurementGate {
         if state.last_started.is_some() {
             state.last_started = Some(Instant::now());
         }
-        self.shared.changed.notify_all();
+        if !state.waiters.is_empty() {
+            self.shared.changed.notify_all();
+        }
     }
 
     pub fn r2o_live_snapshot(&self) -> R2oMeasurementSnapshot {
@@ -1006,6 +1178,8 @@ impl R2oMeasurementGate {
             busiest_core_usage_pct: state.adaptive.busiest_core_usage_pct,
             scheduler_cpu_reserve_pct: state.adaptive.cpu_free_u.map(r2o_cpu_percent),
             scheduler_cpu_available_millicores: state.adaptive.available_millicores,
+            scheduler_cpu_headroom_millicores: state.adaptive.cpu_headroom_millicores,
+            discovery_cost_millicores: state.adaptive.discovery_cost_millicores,
             cpu_cores: state.adaptive.core_loads.clone(),
             nfqueue: state.nfqueue_readings,
             limiter_mask: state.adaptive.limiter,
@@ -1036,26 +1210,39 @@ impl R2oMeasurementGate {
             .max_slots
     }
 
-    pub fn r2o_discovery_thread_budget(&self) -> usize {
+    pub fn r2o_discovery_thread_budget(&self, live: usize, configured: usize) -> usize {
         let state = self
             .shared
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Приостановленный QUIC удерживает поток, пока ждёт допуска TCP.
+            .unwrap_or_else(|error| error.into_inner());
         let parked = state
             .waiters
             .iter()
             .filter(|waiter| waiter.kind == R2oMeasurementWaiterKind::QuicYield)
             .count();
+        let configured = configured.min(state.adaptive.max_slots);
         // Один ожидающий worker сообщает AIMD о спросе, пока все слоты заняты.
-        let max = state.adaptive.max_slots;
-        let budget = (state.adaptive.limit() + parked + 1).min(max);
+        let desired = (state.adaptive.limit() + parked + 1).min(configured);
+        if desired == 0 {
+            return 0;
+        }
+        let budget = state.adaptive.memory.map_or(desired, |memory| {
+            let families = if self.dual_stack_family.is_some() {
+                2
+            } else {
+                1
+            };
+            desired
+                .min(live + memory.extra_worker_stacks() / families)
+                .max(1)
+        });
         if parked != 0
-            && state.pending_tcp_discovery[usize::from(self.dual_stack_family.unwrap_or(false))]
-                != 0
+            && state.pending_tcp_discovery[usize::from(self.dual_stack_family.unwrap_or(false))] > 0
         {
-            budget.max((parked + 1).min(max + 1))
+            // QUIC ждёт TCP, сохраняя поток. При исчерпании бюджета TCP нужен
+            // один дополнительный поток, но он всё равно проходит общий допуск.
+            budget.max((parked + 1).min(configured + 1))
         } else {
             budget
         }
@@ -1068,6 +1255,7 @@ impl R2oMeasurementGate {
                     adaptive: R2oAdaptiveLimit::new(max_slots),
                     nfqueue: [None; 2],
                     nfqueue_readings: [None; 2],
+                    discovery_costs: R2oDiscoveryCosts::default(),
                     active: 0,
                     pending_tcp_discovery: [0; 2],
                     tcp_admission_sequence: 0,
@@ -1121,12 +1309,12 @@ impl R2oMeasurementGate {
         let waiting = !state.waiters.is_empty();
         state.adaptive.r2o_mark_slot_demand(active, waiting);
         let worker_id = r2o_register_live_worker(&mut state, worker_type, now);
-        self.shared.changed.notify_all();
         Some(R2oMeasurementPermit {
             shared: Arc::clone(&self.shared),
             active: true,
             yielded_duration: Duration::ZERO,
             worker_id: Some(worker_id),
+            discovery_cpu_millicores: None,
         })
     }
 
@@ -1158,12 +1346,12 @@ impl R2oMeasurementGate {
         }
         state.last_started = Some(now);
         let worker_id = r2o_register_live_worker(&mut state, R2oWorkerType::ClassifyQuic, now);
-        self.shared.changed.notify_all();
         Some(R2oMeasurementPermit {
             shared: Arc::clone(&self.shared),
             active: true,
             yielded_duration: Duration::ZERO,
             worker_id: Some(worker_id),
+            discovery_cpu_millicores: None,
         })
     }
 
@@ -1269,7 +1457,7 @@ impl R2oMeasurementGate {
         if admitted {
             state.tcp_admission_sequence = state.tcp_admission_sequence.wrapping_add(1);
         }
-        let waiting = !state.waiters.is_empty();
+        let waiting = state.active < state.adaptive.limit() && !state.waiters.is_empty();
         drop(state);
         if waiting {
             self.shared.changed.notify_all();
@@ -1330,126 +1518,120 @@ impl R2oMeasurementGate {
         cancel: &AtomicBool,
         deadline: Option<Instant>,
     ) -> Option<R2oMeasurementPermit> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                let mut state = self
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            if cancel.load(Ordering::Relaxed) || r2o_measurement_deadline_expired(now, deadline) {
                 state.waiters.retain(|queued| queued.id != waiter);
-                self.shared.changed.notify_all();
+                if state.active < state.adaptive.limit() && !state.waiters.is_empty() {
+                    self.shared.changed.notify_all();
+                }
                 return None;
             }
-            if r2o_measurement_deadline_expired(Instant::now(), deadline) {
-                let mut state = self
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.waiters.retain(|queued| queued.id != waiter);
-                self.shared.changed.notify_all();
-                return None;
-            }
-            self.r2o_refresh_if_due();
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cancel.load(Ordering::Relaxed) {
-                state.waiters.retain(|queued| queued.id != waiter);
-                self.shared.changed.notify_all();
-                return None;
-            }
-            if r2o_measurement_deadline_expired(Instant::now(), deadline) {
-                state.waiters.retain(|queued| queued.id != waiter);
-                self.shared.changed.notify_all();
-                return None;
-            }
-            if r2o_next_measurement_waiter(&state) == Some(waiter)
-                && state.active < state.adaptive.limit()
+            if state
+                .waiters
+                .front()
+                .is_some_and(|front| front.id == waiter)
+                && r2o_resource_sample_due(state.last_sample, now)
             {
-                let now = Instant::now();
-                if r2o_initial_queue_waits_for_tick(&state, self.shared.minimum_start_gap) {
-                    let (state, _) = self
-                        .shared
-                        .changed
-                        .wait_timeout(state, Duration::from_millis(100))
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    drop(state);
-                    continue;
-                }
-                if state.scheduler_tick_seen
-                    && let Some(delay) = r2o_start_gap_remaining(
-                        state.last_started,
-                        now,
-                        self.shared.minimum_start_gap,
-                    )
-                {
-                    let (state, _) = self
-                        .shared
-                        .changed
-                        .wait_timeout(state, delay.min(Duration::from_millis(100)))
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    drop(state);
-                    continue;
-                }
-                let position = state
-                    .waiters
-                    .iter()
-                    .position(|queued| queued.id == waiter)
-                    .expect("selected measurement waiter stays queued");
-                let selected = state.waiters.remove(position).unwrap();
-                if selected.tcp_target {
-                    state.tcp_admission_sequence = state.tcp_admission_sequence.wrapping_add(1);
-                }
-                state.active += 1;
-                if self.shared.minimum_start_gap.is_some() && !state.scheduler_tick_seen {
-                    state.initial_starts = state.initial_starts.saturating_add(1);
-                }
-                state.last_started = Some(now);
-                let active = state.active;
-                let waiting = !state.waiters.is_empty();
-                state.adaptive.r2o_mark_slot_demand(active, waiting);
-                let worker_id = selected
-                    .worker_type
-                    .map(|worker_type| r2o_register_live_worker(&mut state, worker_type, now));
-                self.shared.changed.notify_all();
-                return Some(R2oMeasurementPermit {
-                    shared: Arc::clone(&self.shared),
-                    active: true,
-                    yielded_duration: Duration::ZERO,
-                    worker_id,
-                });
+                drop(state);
+                self.r2o_refresh_if_due();
+                state = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                continue;
             }
-            let (state, _) = self
+            let mut wait = deadline.map_or(R2O_MEASUREMENT_CANCEL_POLL, |deadline| {
+                R2O_MEASUREMENT_CANCEL_POLL.min(deadline.saturating_duration_since(now))
+            });
+            if state.active < state.adaptive.limit()
+                && !r2o_initial_queue_waits_for_tick(&state, self.shared.minimum_start_gap)
+                && let Some(position) = r2o_next_measurement_position(&state)
+                && state.waiters[position].id == waiter
+            {
+                let gap = if state.scheduler_tick_seen {
+                    self.shared.minimum_start_gap
+                } else {
+                    None
+                };
+                if let Some(delay) = r2o_start_gap_remaining(state.last_started, now, gap) {
+                    wait = wait.min(delay);
+                } else {
+                    let selected = state
+                        .waiters
+                        .remove(position)
+                        .expect("selected waiter stays queued");
+                    if selected.tcp_target {
+                        state.tcp_admission_sequence = state.tcp_admission_sequence.wrapping_add(1);
+                    }
+                    state.active += 1;
+                    if self.shared.minimum_start_gap.is_some() && !state.scheduler_tick_seen {
+                        state.initial_starts = state.initial_starts.saturating_add(1);
+                    }
+                    state.last_started = Some(now);
+                    let active = state.active;
+                    let waiting = state
+                        .waiters
+                        .iter()
+                        .any(|waiter| waiter.kind != R2oMeasurementWaiterKind::QuicYield);
+                    state.adaptive.r2o_mark_slot_demand(active, waiting);
+                    let worker_id = selected
+                        .worker_type
+                        .map(|worker_type| r2o_register_live_worker(&mut state, worker_type, now));
+                    if active < state.adaptive.limit() && !state.waiters.is_empty() {
+                        self.shared.changed.notify_all();
+                    }
+                    return Some(R2oMeasurementPermit {
+                        shared: Arc::clone(&self.shared),
+                        active: true,
+                        yielded_duration: Duration::ZERO,
+                        worker_id,
+                        discovery_cpu_millicores: None,
+                    });
+                }
+            }
+            // Флаг отмены меняют и внешние владельцы, которые не будят эту
+            // Condvar. 100 мс остаются верхней границей проверки отмены.
+            (state, _) = self
                 .shared
                 .changed
-                .wait_timeout(state, Duration::from_millis(100))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            drop(state);
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|error| error.into_inner());
         }
     }
 
     fn r2o_refresh_if_due(&self) {
         let now = Instant::now();
-        let (queues, previous_queues) = {
+        let (queues, previous_queues, mut discovery_clocks) = {
             let mut state = self
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.last_sample.is_some_and(|last| {
-                now.saturating_duration_since(last)
-                    < Duration::from_millis(R2O_CPU_SAMPLE_INTERVAL_MS)
-            }) {
+            if !r2o_resource_sample_due(state.last_sample, now) {
                 return;
             }
             state.last_sample = Some(now);
-            (state.nfqueue, state.nfqueue_readings)
+            let clocks = state
+                .live_workers
+                .iter()
+                .filter_map(|worker| worker.discovery_cpu.map(|cpu| (worker.id, cpu.clock, None)))
+                .collect::<Vec<_>>();
+            (state.nfqueue, state.nfqueue_readings, clocks)
         };
 
+        // Опрос только для активных задач, вне блокировки очереди. Идентификатор
+        // работы сверяется повторно после чтения. Завершившиеся потоки пропускаются.
+        let clocks_at = Instant::now();
+        for (_, clock, cpu_ns) in &mut discovery_clocks {
+            *cpu_ns = r2o_cpu_clock_ns(*clock);
+        }
         let reading = R2oResourceReading::r2o_read_proc();
         let nfqueue_readings = if queues.iter().any(Option::is_some) {
             let stats =
@@ -1475,9 +1657,48 @@ impl R2oMeasurementGate {
                 return;
             }
             let active = state.active;
-            let queued = state.waiters.len();
+            let queued = state
+                .waiters
+                .iter()
+                .filter(|waiter| waiter.kind != R2oMeasurementWaiterKind::QuicYield)
+                .count();
             let previous_limit = state.adaptive.limit();
             state.nfqueue_readings = nfqueue_readings;
+            let mut active_cost = None;
+            let mut active_samples = 0;
+            for worker in &mut state.live_workers {
+                let Some(cpu) = &mut worker.discovery_cpu else {
+                    continue;
+                };
+                let Ok(index) = discovery_clocks.binary_search_by_key(&worker.id, |&(id, _, _)| id)
+                else {
+                    continue;
+                };
+                let Some(cpu_ns) = discovery_clocks[index].2 else {
+                    continue;
+                };
+                let elapsed = clocks_at.saturating_duration_since(cpu.sampled_at);
+                if let Some(cost) = cpu_ns
+                    .checked_sub(cpu.cpu_ns)
+                    .and_then(|delta| r2o_discovery_cpu_millicores(delta, elapsed))
+                {
+                    active_cost = active_cost.max(Some(cost));
+                    active_samples += 1;
+                }
+                cpu.sampled_at = clocks_at;
+                cpu.cpu_ns = cpu_ns;
+            }
+            let completed = state.discovery_costs.estimate(now);
+            state.adaptive.discovery_cost_millicores = if completed.is_some() || active_samples >= 2
+            {
+                completed.max(active_cost)
+            } else {
+                None
+            };
+            state.adaptive.network_observed = nfqueue_readings
+                .iter()
+                .flatten()
+                .any(|queue| queue.depth.is_some() || queue.p95_packet_age_us.is_some());
             state.adaptive.nfqueue = nfqueue_readings
                 .iter()
                 .flatten()
@@ -1485,7 +1706,7 @@ impl R2oMeasurementGate {
                 .max()
                 .unwrap_or_default();
             let status = state.adaptive.r2o_sample(now_ms, reading, active, queued);
-            if state.adaptive.limit() > previous_limit && queued != 0 {
+            if state.adaptive.limit() > previous_limit && !state.waiters.is_empty() {
                 self.shared.changed.notify_all();
             }
             status
@@ -1494,6 +1715,12 @@ impl R2oMeasurementGate {
             println!("r2o-controller: {status}");
         }
     }
+}
+
+fn r2o_resource_sample_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| {
+        now.saturating_duration_since(last) >= Duration::from_millis(R2O_CPU_SAMPLE_INTERVAL_MS)
+    })
 }
 
 fn r2o_initial_queue_waits_for_tick(
@@ -1506,6 +1733,34 @@ fn r2o_initial_queue_waits_for_tick(
 }
 
 impl R2oMeasurementPermit {
+    pub fn r2o_begin_discovery_cpu(
+        &mut self,
+        worker_type: R2oWorkerType,
+    ) -> Option<R2oDiscoveryCpuSample> {
+        let sample = R2oDiscoveryCpuSample::start();
+        let clock = r2o_current_thread_clock();
+        let live = sample
+            .as_ref()
+            .zip(clock)
+            .map(|(sample, clock)| R2oLiveDiscoveryCpu {
+                clock,
+                sampled_at: sample.started,
+                cpu_ns: sample.cpu_ns,
+            });
+        self.r2o_update_live_worker(worker_type, live);
+        sample
+    }
+
+    pub fn r2o_finish_discovery_cpu(&mut self, sample: R2oDiscoveryCpuSample) {
+        let elapsed_ns = sample
+            .started
+            .elapsed()
+            .saturating_sub(self.yielded_duration);
+        self.discovery_cpu_millicores = r2o_thread_cpu_ns()
+            .and_then(|end| end.checked_sub(sample.cpu_ns))
+            .and_then(|cpu_ns| r2o_discovery_cpu_millicores(cpu_ns, elapsed_ns));
+    }
+
     pub fn r2o_yielded_duration(&self) -> Duration {
         self.yielded_duration
     }
@@ -1567,6 +1822,10 @@ impl R2oMeasurementPermit {
 
     /// Записать настоящий тип worker'а после выбора задачи из очереди.
     pub fn r2o_set_worker_type(&mut self, worker_type: R2oWorkerType) {
+        self.r2o_update_live_worker(worker_type, None);
+    }
+
+    fn r2o_update_live_worker(&self, worker_type: R2oWorkerType, cpu: Option<R2oLiveDiscoveryCpu>) {
         let Some(id) = self.worker_id else {
             return;
         };
@@ -1577,6 +1836,7 @@ impl R2oMeasurementPermit {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(worker) = state.live_workers.iter_mut().find(|worker| worker.id == id) {
             worker.worker_type = worker_type;
+            worker.discovery_cpu = cpu;
         }
     }
 
@@ -1622,7 +1882,12 @@ impl Drop for R2oMeasurementPermit {
             r2o_forget_live_worker(&mut state, id);
         }
         state.active = state.active.saturating_sub(1);
-        self.shared.changed.notify_all();
+        if let Some(cost) = self.discovery_cpu_millicores {
+            state.discovery_costs.record(Instant::now(), cost);
+        }
+        if state.active < state.adaptive.limit() && !state.waiters.is_empty() {
+            self.shared.changed.notify_all();
+        }
     }
 }
 
@@ -1672,11 +1937,11 @@ mod tests {
     }
 
     #[test]
-    fn worker_slots_match_the_d2o_scheduler_capacity() {
-        assert_eq!(r2o_measurement_worker_cap(Some(4), Some(1_048_576)), 64);
-        assert_eq!(r2o_measurement_worker_cap(Some(1), Some(65_536)), 64);
-        assert_eq!(r2o_measurement_worker_cap(Some(8), None), 64);
-        assert_eq!(r2o_measurement_worker_cap(None, Some(32_768)), 64);
+    fn worker_slots_are_bounded_by_stack_reservation() {
+        assert_eq!(r2o_measurement_worker_cap(Some(1_048_576)), 64);
+        assert_eq!(r2o_measurement_worker_cap(Some(65_536)), 32);
+        assert_eq!(r2o_measurement_worker_cap(Some(32_768)), 1);
+        assert_eq!(r2o_measurement_worker_cap(None), 64);
     }
 
     #[test]
@@ -1691,10 +1956,9 @@ mod tests {
 
     #[test]
     fn discovery_threads_follow_adaptive_slots_and_allow_parked_quic() {
-        let gate =
-            R2oMeasurementGate::r2o_with_start_gap(super::r2o_system_measurement_worker_cap());
+        let gate = R2oMeasurementGate::r2o_with_start_gap(64);
         assert_eq!(gate.r2o_max_slots(), 64);
-        assert_eq!(gate.r2o_discovery_thread_budget(), 3);
+        assert_eq!(gate.r2o_discovery_thread_budget(0, 64), 3);
         {
             let mut state = gate.shared.state.lock().unwrap();
             state.adaptive.limit = 9;
@@ -1705,7 +1969,7 @@ mod tests {
                 None,
             );
         }
-        assert_eq!(gate.r2o_discovery_thread_budget(), 11);
+        assert_eq!(gate.r2o_discovery_thread_budget(0, 64), 11);
     }
 
     #[test]
@@ -1713,12 +1977,41 @@ mod tests {
         let gate = R2oMeasurementGate::new(1);
         {
             let mut state = gate.shared.state.lock().unwrap();
-            r2o_queue_measurement_waiter(&mut state, R2oMeasurementWaiterKind::QuicYield, false, None);
+            state.adaptive.memory = Some(R2oMemoryStats {
+                total_kb: 64 * 1024,
+                available_kb: 32 * 1024,
+            });
+            r2o_queue_measurement_waiter(
+                &mut state,
+                R2oMeasurementWaiterKind::QuicYield,
+                false,
+                None,
+            );
         }
-        assert_eq!(gate.r2o_discovery_thread_budget(), 1);
+        assert_eq!(gate.r2o_discovery_thread_budget(1, 1), 1);
         gate.r2o_set_pending_tcp_discovery(1);
-        assert_eq!(gate.r2o_discovery_thread_budget(), 2);
+        assert_eq!(gate.r2o_discovery_thread_budget(1, 1), 2);
         assert_eq!(gate.r2o_live_snapshot().limit, 1);
+        gate.r2o_set_pending_tcp_discovery(0);
+        assert_eq!(gate.r2o_discovery_thread_budget(1, 1), 1);
+    }
+
+    #[test]
+    fn worker_stack_budget_uses_only_memory_over_the_reserve() {
+        let gate = R2oMeasurementGate::new(16);
+        let mut state = gate.shared.state.lock().unwrap();
+        state.adaptive.limit = 10;
+        state.adaptive.memory = Some(R2oMemoryStats {
+            total_kb: 65_536,
+            available_kb: 34_816,
+        });
+        drop(state);
+        assert_eq!(gate.r2o_discovery_thread_budget(2, 16), 4);
+        assert_eq!(
+            gate.r2o_dual_stack_family(false)
+                .r2o_discovery_thread_budget(2, 16),
+            3
+        );
     }
 
     #[test]
@@ -2115,6 +2408,98 @@ mod tests {
         );
         assert_eq!(limit.core_loads[1].softirq_pct, Some(90));
         assert_eq!(limit.core_loads[1].irq_pct, Some(10));
+    }
+
+    #[test]
+    fn growth_uses_observed_cpu_cost_above_the_protected_reserve() {
+        let sample = |tick: u64| R2oResourceReading {
+            cpu: Some(R2oCpuCounters {
+                busy: 140 * tick,
+                total: 200 * tick,
+            }),
+            cpu_cores: (0..2)
+                .map(|cpu| {
+                    let busy = 70 * tick;
+                    let idle = 30 * tick;
+                    super::r2o_parse_cpu_core(&format!("cpu{cpu} {busy} 0 0 {idle}")).unwrap()
+                })
+                .collect(),
+            memory: Some(R2oMemoryStats {
+                total_kb: 128_000,
+                available_kb: 100_000,
+            }),
+            conntrack: None,
+        };
+        for (cost, observed, pressure, expected) in [
+            (None, true, super::NfqueuePressure::Clear, 2),
+            (Some(75), true, super::NfqueuePressure::Clear, 3),
+            (Some(200), true, super::NfqueuePressure::Clear, 2),
+            (Some(75), false, super::NfqueuePressure::Clear, 2),
+            (Some(75), true, super::NfqueuePressure::Busy, 2),
+            (Some(75), true, super::NfqueuePressure::Congested, 1),
+        ] {
+            let mut limit = R2oAdaptiveLimit::new(8);
+            limit.discovery_cost_millicores = cost;
+            limit.network_observed = observed;
+            limit.nfqueue = pressure;
+            limit.r2o_sample(0, sample(1), 0, 0);
+            // Давление применяется только к проверяемому второму отсчёту.
+            limit.limit = 2;
+            limit.r2o_sample(1_000, sample(2), 2, 1);
+            assert_eq!(limit.cpu_headroom_millicores, Some(100));
+            assert_eq!(limit.limit(), expected);
+        }
+    }
+
+    #[test]
+    fn sustained_cpu_pressure_drains_slots_and_recovery_ignores_old_overload() {
+        let sample = |busy, total| R2oResourceReading {
+            cpu: Some(R2oCpuCounters { busy, total }),
+            memory: Some(R2oMemoryStats {
+                total_kb: 128_000,
+                available_kb: 100_000,
+            }),
+            ..R2oResourceReading::default()
+        };
+        let mut limit = R2oAdaptiveLimit::new(16);
+        limit.limit = 8;
+        limit.r2o_sample(0, sample(0, 100), 0, 0);
+        limit.r2o_sample(1_000, sample(10, 200), 8, 1);
+        assert_eq!(limit.limit(), 9);
+        limit.r2o_sample(2_000, sample(90, 300), 9, 1);
+        assert_eq!(limit.limit(), 9);
+        for tick in 3..=23 {
+            limit.r2o_sample(
+                tick * 1_000,
+                sample(90 + (tick - 2) * 80, 100 * (tick + 1)),
+                9,
+                1,
+            );
+        }
+        assert_eq!(limit.limit(), 1);
+        limit.r2o_sample(24_000, sample(1_780, 2_500), 1, 1);
+        assert_eq!(limit.limit(), 1);
+        limit.r2o_sample(25_000, sample(1_790, 2_600), 1, 1);
+        assert_eq!(limit.limit(), 2);
+    }
+
+    #[test]
+    fn cpu_cost_uses_independent_recent_windows_and_ignores_short_outcomes() {
+        let now = Instant::now();
+        let mut history = super::R2oDiscoveryCosts::default();
+        history.record(now, 5);
+        assert_eq!(history.estimate(now), None);
+        history.record(now + Duration::from_secs(1), 400);
+        assert_eq!(history.estimate(now + Duration::from_secs(2)), Some(400));
+        assert_eq!(history.estimate(now + Duration::from_secs(61)), None);
+        assert_eq!(
+            super::r2o_discovery_cpu_millicores(50_000_000, Duration::from_secs(1)),
+            Some(50)
+        );
+        assert_eq!(
+            super::r2o_discovery_cpu_millicores(1, Duration::from_millis(5)),
+            None
+        );
     }
 
     #[test]
@@ -2794,6 +3179,7 @@ mod tests {
                 adaptive: R2oAdaptiveLimit::new(64),
                 nfqueue: [None; 2],
                 nfqueue_readings: [None; 2],
+                discovery_costs: super::R2oDiscoveryCosts::default(),
                 active: 64,
                 pending_tcp_discovery: [0; 2],
                 tcp_admission_sequence: 0,

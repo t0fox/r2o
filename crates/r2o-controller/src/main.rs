@@ -105,7 +105,8 @@ static R2O_DISCOVERY_WORKERS_JOIN_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// C `start_worker`: pthread stack явно 1 МиБ, иначе на musl (128 КиБ)
 /// глубокий измерительный стек может тихо испортить память.
 #[cfg(unix)]
-const R2O_WORKER_STACK_SIZE: usize = 1 << 20;
+const R2O_WORKER_STACK_SIZE: usize =
+    r2o_controller::r2o_resource_limit::R2O_DISCOVERY_WORKER_STACK_BYTES;
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -21592,11 +21593,12 @@ group_block_proven: false,
                             };
                             // C `worker_type(t)`: тип worker'а известен после
                             // выбора задачи; до этого слот числился UNKNOWN.
-                            permit.r2o_set_worker_type(if r2o_discovery_transport(&target) == 17 {
+                            let worker_type = if r2o_discovery_transport(&target) == 17 {
                                 r2o_controller::r2o_resource_limit::R2oWorkerType::ClassifyQuic
                             } else {
                                 r2o_controller::r2o_resource_limit::R2oWorkerType::ClassifyTcp
-                            });
+                            };
+                            let cpu_sample = permit.r2o_begin_discovery_cpu(worker_type);
                             {
                                 let mut searches = worker_searches
                                     .lock()
@@ -21687,6 +21689,12 @@ group_block_proven: false,
                                     trigger_planned,
                                 };
                             };
+                            if let Some(sample) = cpu_sample
+                                && !task_cancel.load(Ordering::Relaxed)
+                                && !worker_cancel.load(Ordering::Relaxed)
+                            {
+                                permit.r2o_finish_discovery_cpu(sample);
+                            }
                             worker_searches
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -21800,11 +21808,10 @@ group_block_proven: false,
         // `active` включает и уже выполняемые, и ожидающие задачи. `worker_live`
         // уменьшается завершающимся worker'ом ещё под блокировкой очереди,
         // поэтому новая задача не примет выходящий поток за свободный.
-        let desired = self
-            .active
-            .len()
-            .min(self.worker_target.saturating_add(1))
-            .min(self.measurement_gate.r2o_discovery_thread_budget());
+        let live = self.worker_live.load(Ordering::Acquire);
+        let desired = self.active.len().min(
+            self.measurement_gate.r2o_discovery_thread_budget(live, self.worker_target),
+        );
         while self.worker_live.load(Ordering::Acquire) < desired {
             match (self.spawn_worker)() {
                 Ok(thread) => {
@@ -28353,6 +28360,8 @@ impl ControlClient {
                             "busiest_core_usage_pct": status.busiest_core_usage_pct,
                             "scheduler_cpu_reserve_pct": status.scheduler_cpu_reserve_pct,
                             "scheduler_cpu_available_millicores": status.scheduler_cpu_available_millicores,
+                            "scheduler_cpu_headroom_millicores": status.scheduler_cpu_headroom_millicores,
+                            "discovery_cost_millicores": status.discovery_cost_millicores,
                             "cpu_cores": status.cpu_cores,
                             "nfqueue": status.nfqueue.into_iter().flatten().collect::<Vec<_>>(),
                             "limiter_mask": status.limiter_mask,
