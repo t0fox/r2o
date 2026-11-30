@@ -5,10 +5,15 @@ ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-mkdir "$work/scripts" "$work/bin"
-cp "$ROOT/scripts/bootstrap.sh" "$ROOT/scripts/bootstrap-pins.py" "$work/scripts/"
+mkdir "$work/scripts" "$work/bin" "$work/router"
+cp "$ROOT/scripts/bootstrap.sh" "$ROOT/scripts/bootstrap-pins.py" "$ROOT/scripts/uninstall.sh" "$work/scripts/"
+cp "$ROOT/router/integration.sh" "$work/router/"
 cat > "$work/scripts/install.sh" <<'SH'
 #!/bin/sh
+# BEGIN EMBEDDED OWNERSHIP CHECKS
+# END EMBEDDED OWNERSHIP CHECKS
+# BEGIN LEGACY ADAPTER
+# END LEGACY ADAPTER
 printf '%s\n' "$*" >> "$R2O_BOOTSTRAP_TEST/ran"
 SH
 printf '%s\n' '#!/bin/sh' 'echo не_должно_запуститься >&2' 'exit 95' > "$work/bad"
