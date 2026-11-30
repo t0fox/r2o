@@ -86,6 +86,7 @@ import socket
 import ssl
 import sys
 import threading
+from pathlib import Path
 
 root = sys.argv[1]
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -106,13 +107,22 @@ def serve(peer):
         except (TimeoutError, OSError):
             pass
 with socket.create_server(("0.0.0.0", 443)) as listener:
+    Path(root, "server.ready").touch()
     while True:
         peer, _ = listener.accept()
         threading.Thread(target=serve, args=(peer,), daemon=True).start()
 PY
 nsenter -t "$peer" -n python3 "$lab/peer.py" "$lab" >"$lab/server.log" 2>&1 &
 server=$!
-sleep .3
+server_deadline=$((SECONDS + 10))
+while [ ! -f "$lab/server.ready" ]; do
+  if ! kill -0 "$server" 2>/dev/null || [ "$SECONDS" -ge "$server_deadline" ]; then
+    echo 'Тестовый HTTPS-сервер не открыл порт 443' >&2
+    cat "$lab/server.log" >&2
+    exit 1
+  fi
+  sleep .1
+done
 client() {
   local args=()
   local host=${2:-a.example.com}
