@@ -1,8 +1,9 @@
 mod abi;
 mod rollback_archive;
 
-use super::{VerifyError, validate_token, verify_release_archive};
+use super::{VerifyError, space, validate_token, verify_release_archive};
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -210,19 +211,12 @@ fn prepare_archive_inner(
     signature: &[u8],
     public_key: &[u8],
     architecture: &str,
-    copy: bool,
+    external: bool,
 ) -> Result<PreparedRelease, InstallError> {
     cleanup_stale_install_artifacts(root);
     let work = create_work_dir(root)?;
     let result = (|| {
-        let local_archive = work.join("release.tar.gz");
-        let archive_path = if copy {
-            copy_archive(archive_path, &local_archive)?;
-            local_archive.as_path()
-        } else {
-            archive_path
-        };
-        let mut archive_file = File::open(archive_path)?;
+        let mut archive_file = open_release_archive(archive_path)?;
         let (manifest, _) = verify_release_archive(
             manifest_bytes,
             signature,
@@ -236,34 +230,57 @@ fn prepare_archive_inner(
         archive_file.seek(SeekFrom::Start(0))?;
         let bundle = work.join("bundle");
         fs::create_dir(&bundle)?;
-        let existing_builds = if copy {
-            None
-        } else {
-            read_install_slots(root)?
-                .map(|slots| root.join("releases").join(slots.current).join("builds"))
-                .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
-        };
-        extract_bundle(
-            GzDecoder::new(&mut archive_file),
+        #[cfg(unix)]
+        if !external {
+            use std::os::unix::fs::MetadataExt;
+            let releases = root.join("releases");
+            fs::create_dir_all(&releases)?;
+            if fs::metadata(&bundle)?.dev() != fs::metadata(&releases)?.dev() {
+                return Err(io::Error::other(
+                    "каталоги подготовки и выпуска находятся на разных файловых системах",
+                )
+                .into());
+            }
+        }
+        let existing_builds = read_install_slots(root)?
+            .map(|slots| root.join("releases").join(slots.current).join("builds"))
+            .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()));
+        let mut extraction = Extraction::new(root, architecture, existing_builds, !external);
+        let reader = CheckedArchive::new(&mut archive_file, external);
+        let mut decoder = extract_bundle(
+            GzDecoder::new(reader),
             &bundle,
             max_expanded,
-            existing_builds.as_deref(),
+            Some(&mut extraction),
         )?;
+        // Проверить CRC gzip и дочитать стандартное заполнение tar. Свободный
+        // хвост не должен давать архиву обходить лимит распаковки.
+        const MAX_TAR_PADDING: u64 = 16 * 1024;
+        if io::copy(
+            &mut decoder.by_ref().take(MAX_TAR_PADDING + 1),
+            &mut io::sink(),
+        )? > MAX_TAR_PADDING
+        {
+            return Err(InstallError::InvalidArchive(
+                "слишком длинный хвост tar".into(),
+            ));
+        }
+        decoder
+            .into_inner()
+            .finish(&manifest.assets[architecture].sha256)?;
         validate_bundle(&bundle, architecture)?;
         if manifest.metadata.is_some() {
             abi::validate_bundle_abi(&bundle, architecture)?;
         }
-        if !copy {
-            link_controller_applets(&bundle, architecture)?;
-            write_synced(&bundle.join("release-id"), manifest.release_id.as_bytes())?;
-            write_synced(
-                &bundle.join("release-architecture"),
-                architecture.as_bytes(),
-            )?;
-            sync_bundle(&bundle)?;
-            sync_directory(&work)?;
-            sync_directory(root)?;
-        }
+        link_controller_applets(&bundle, architecture)?;
+        write_synced(&bundle.join("release-id"), manifest.release_id.as_bytes())?;
+        write_synced(
+            &bundle.join("release-architecture"),
+            architecture.as_bytes(),
+        )?;
+        sync_bundle(&bundle)?;
+        sync_directory(&work)?;
+        sync_directory(root)?;
         Ok(PreparedRelease {
             release_id: manifest.release_id,
             architecture: architecture.to_owned(),
@@ -358,8 +375,8 @@ pub fn activate_prepared(
 }
 
 /// Проверить подписанный выпуск и активировать архив, не раскрывая
-/// непроверенные файлы. Сжатый архив сначала копируется в закрытый временный
-/// каталог, поэтому проверка и распаковка читают одни и те же байты.
+/// непроверенные файлы. SHA-256 внешнего архива проверяется ещё раз по
+/// потоку, прочитанному при распаковке в приватный каталог.
 pub fn install_archive(
     root: &Path,
     archive_path: &Path,
@@ -386,14 +403,47 @@ pub fn install_archive(
         public_key,
         architecture,
     )?;
-    let result = activate_bundle_locked(
-        root,
-        &prepared.bundle,
-        &prepared.release_id,
-        &prepared.architecture,
-    );
+    let result = publish_prepared_archive(root, &prepared);
     prepared.discard();
     result
+}
+
+fn publish_prepared_archive(
+    root: &Path,
+    prepared: &PreparedRelease,
+) -> Result<InstallSlots, InstallError> {
+    let releases = root.join("releases");
+    fs::create_dir_all(&releases)?;
+    let destination = releases.join(&prepared.release_id);
+    if destination.symlink_metadata().is_ok() {
+        return Err(InstallError::ReleaseAlreadyExists(
+            prepared.release_id.clone(),
+        ));
+    }
+    let slots = InstallSlots {
+        current: prepared.release_id.clone(),
+        previous: read_install_slots(root)?.map(|slots| slots.current),
+    };
+    // Стадия уже проверена и синхронизирована в закрытом каталоге той же установки.
+    // При отдельных точках монтирования сохраняем прежний путь с копированием.
+    if let Err(error) = fs::rename(&prepared.bundle, &destination) {
+        return if error.kind() == io::ErrorKind::CrossesDevices {
+            activate_bundle_locked(
+                root,
+                &prepared.bundle,
+                &prepared.release_id,
+                &prepared.architecture,
+            )
+        } else {
+            Err(error.into())
+        };
+    }
+    sync_directory(&releases)?;
+    sync_directory(&prepared.work)?;
+    install_manager_launcher(root, &destination, &prepared.architecture)?;
+    write_slots_atomically(root, &slots)?;
+    let _ = prune_obsolete_releases(root, &slots);
+    Ok(slots)
 }
 
 fn activate_bundle_locked(
@@ -414,7 +464,7 @@ fn activate_bundle_locked(
     }
 
     let staging = create_staging_dir(&releases, release_id)?;
-    let copy_result = copy_tree(bundle, &staging).and_then(|()| {
+    let copy_result = copy_release_tree(bundle, &staging, architecture).and_then(|()| {
         link_controller_applets(&staging, architecture)?;
         write_synced(&staging.join("release-id"), release_id.as_bytes())?;
         write_synced(
@@ -591,9 +641,22 @@ fn create_work_dir(root: &Path) -> Result<PathBuf, InstallError> {
     .into())
 }
 
-fn copy_archive(source: &Path, destination: &Path) -> Result<(), InstallError> {
-    let metadata = fs::symlink_metadata(source)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+fn open_release_archive(path: &Path) -> Result<File, InstallError> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(InstallError::InvalidArchive(
+            "archive source must be a regular file".into(),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(InstallError::InvalidArchive(
             "archive source must be a regular file".into(),
         ));
@@ -601,39 +664,130 @@ fn copy_archive(source: &Path, destination: &Path) -> Result<(), InstallError> {
     if metadata.len() > ARCHIVE_MAX_BYTES {
         return Err(InstallError::ArchiveTooLarge);
     }
-    let mut input = File::open(source)?;
-    let mut output_options = OpenOptions::new();
-    output_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        output_options.mode(0o600);
-    }
-    let mut output = output_options.open(destination)?;
-    let mut buffer = [0u8; 32 * 1024];
-    let mut copied = 0u64;
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
+    Ok(file)
+}
+
+struct CheckedArchive<R> {
+    reader: R,
+    digest: Option<Sha256>,
+    bytes: u64,
+}
+
+impl<R: Read> CheckedArchive<R> {
+    fn new(reader: R, recheck: bool) -> Self {
+        Self {
+            reader,
+            digest: recheck.then(Sha256::new),
+            bytes: 0,
         }
-        copied = copied
-            .checked_add(count as u64)
-            .ok_or(InstallError::ArchiveTooLarge)?;
-        if copied > ARCHIVE_MAX_BYTES {
-            return Err(InstallError::ArchiveTooLarge);
-        }
-        output.write_all(&buffer[..count])?;
     }
-    output.sync_all()?;
-    Ok(())
+
+    fn finish(mut self, expected: &str) -> Result<(), InstallError> {
+        if self.digest.is_none() {
+            return Ok(());
+        }
+        io::copy(&mut self, &mut io::sink())?;
+        let actual = format!("{:x}", self.digest.expect("внешний архив").finalize());
+        if actual != expected {
+            return Err(VerifyError::ArchiveDigestMismatch {
+                expected: expected.to_owned(),
+                actual,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for CheckedArchive<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.bytes = self.bytes.saturating_add(count as u64);
+        if self.bytes > ARCHIVE_MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "архив вырос при распаковке",
+            ));
+        }
+        if let Some(digest) = &mut self.digest {
+            digest.update(&buffer[..count]);
+        }
+        Ok(count)
+    }
+}
+
+struct Extraction<'a> {
+    root: &'a Path,
+    architecture: &'a str,
+    existing_builds: Option<PathBuf>,
+    staged_by_size: std::collections::BTreeMap<u64, PathBuf>,
+    applets: &'static [&'static str],
+    reused: u64,
+    cancellable: bool,
+}
+
+impl<'a> Extraction<'a> {
+    fn new(
+        root: &'a Path,
+        architecture: &'a str,
+        existing_builds: Option<PathBuf>,
+        cancellable: bool,
+    ) -> Self {
+        Self {
+            root,
+            architecture,
+            existing_builds,
+            cancellable,
+            staged_by_size: std::collections::BTreeMap::new(),
+            applets: &[],
+            reused: 0,
+        }
+    }
+
+    fn capacity_error(&self, bundle: &Path, size: u64, reason: &str) -> io::Error {
+        let volume = space::volume(bundle).ok();
+        let need = volume.map_or(size, |volume| {
+            volume
+                .bytes(size)
+                .saturating_add(volume.bytes(space::STAGING_HEADROOM_BYTES))
+        });
+        space::shortage(
+            "распаковка",
+            "Flash",
+            need,
+            volume.map(|v| v.available),
+            self.reused,
+            reason,
+        )
+    }
+
+    fn check_write(&self, bundle: &Path, size: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let volume = space::volume(bundle)?;
+            let reserve = volume.bytes(space::STAGING_HEADROOM_BYTES);
+            if volume.available < reserve
+                || (volume.available < volume.bytes(size).saturating_add(reserve)
+                    && space::uncompressed_volume(bundle))
+            {
+                return Err(self.capacity_error(
+                    bundle,
+                    size,
+                    "нет места для следующего файла и журнала",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (bundle, size);
+        Ok(())
+    }
 }
 
 fn extract_bundle<R: Read>(
     reader: R,
     destination: &Path,
     max_expanded: u64,
-    existing_builds: Option<&Path>,
+    mut extraction: Option<&mut Extraction<'_>>,
 ) -> Result<R, InstallError> {
     let mut archive = Archive::new(reader);
     archive.set_preserve_permissions(false);
@@ -645,6 +799,12 @@ fn extract_bundle<R: Read>(
         .entries()
         .map_err(|error| InstallError::InvalidArchive(error.to_string()))?;
     for entry in entries {
+        if let Some(plan) = extraction.as_ref()
+            && plan.cancellable
+            && plan.root.join("state/update-cancel").try_exists()?
+        {
+            return Err(io::Error::other("Обновление отменено").into());
+        }
         let mut entry = entry.map_err(|error| InstallError::InvalidArchive(error.to_string()))?;
         entry_count += 1;
         if entry_count > ARCHIVE_MAX_ENTRIES {
@@ -688,31 +848,111 @@ fn extract_bundle<R: Read>(
             return Err(InstallError::ArchiveExpandedTooLarge);
         }
         #[cfg(unix)]
-        if entry_type.is_file()
+        if let Some(plan) = extraction.as_deref_mut()
+            && entry_type.is_file()
+            && size != 0
             && entry
                 .header()
                 .mode()
                 .is_ok_and(|mode| mode & 0o7755 == 0o755)
             && path.parent() == Some(Path::new("builds"))
-            && let Some(builds) = existing_builds
-            && read_or_reuse_binary(
-                &mut entry,
-                &builds.join(path.file_name().expect("имя бинарника")),
-                &destination.join(&path),
-                size,
-            )?
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && let Some(component) = name
+                .strip_suffix(plan.architecture)
+                .and_then(|name| name.strip_suffix("-linux-"))
+            && MANAGER_COMPONENTS
+                .iter()
+                .chain(AUXILIARY_COMPONENTS.iter())
+                .any(|name| *name == component)
         {
-            continue;
+            let output = destination.join(&path);
+            let controller = destination
+                .join("builds")
+                .join(format!("r2o-controller-linux-{}", plan.architecture));
+            let link_applet = is_controller_applet(plan.applets, component, plan.architecture)
+                && controller
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file());
+            let source = plan
+                .existing_builds
+                .as_ref()
+                .map(|builds| builds.join(name))
+                .filter(|path| {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::symlink_metadata(path).is_ok_and(|meta| {
+                        meta.is_file()
+                            && meta.len() == size
+                            && meta.permissions().mode() & 0o7777 == 0o755
+                    })
+                })
+                .or_else(|| plan.staged_by_size.get(&size).cloned());
+
+            let reused = if link_applet && fs::hard_link(&controller, &output).is_ok() {
+                // Маркер из уже проверенного архива назначает этот applet контроллеру.
+                // Итератор tar пропустит его старое тело без записи на диск.
+                Some(true)
+            } else if let Some(source) = source {
+                read_or_reuse_binary(&mut entry, &source, &output, size, || {
+                    plan.check_write(destination, size)
+                })
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::StorageFull {
+                        plan.capacity_error(
+                            destination,
+                            size,
+                            "накопитель заполнился при записи бинарника",
+                        )
+                    } else {
+                        error
+                    }
+                })?
+            } else {
+                None
+            };
+            if let Some(reused) = reused {
+                if reused {
+                    plan.reused = plan.reused.saturating_add(size);
+                }
+                if !link_applet {
+                    plan.staged_by_size.entry(size).or_insert(output);
+                }
+                continue;
+            }
+        }
+        if let Some(plan) = extraction.as_ref() {
+            plan.check_write(destination, size)?;
         }
         entry.set_mask(0o7022);
         if !entry
             .unpack_in(destination)
-            .map_err(|error| InstallError::InvalidArchive(error.to_string()))?
+            .map_err(|error| match extraction.as_ref() {
+                Some(plan) if error.kind() == io::ErrorKind::StorageFull => {
+                    InstallError::Io(plan.capacity_error(
+                        destination,
+                        size,
+                        "накопитель заполнился при записи файла",
+                    ))
+                }
+                _ => InstallError::InvalidArchive(error.to_string()),
+            })?
         {
             return Err(InstallError::InvalidArchive(format!(
                 "path escapes bundle root: {}",
                 path.display()
             )));
+        }
+        if let Some(plan) = extraction.as_deref_mut() {
+            if path == Path::new("router/controller-applets") {
+                plan.applets = controller_applets(destination)?;
+            }
+            if entry_type.is_file()
+                && path.parent() == Some(Path::new("builds"))
+                && plan.staged_by_size.len() < MANAGER_COMPONENTS.len() + AUXILIARY_COMPONENTS.len()
+            {
+                plan.staged_by_size
+                    .entry(size)
+                    .or_insert_with(|| destination.join(&path));
+            }
         }
     }
     Ok(archive.into_inner())
@@ -724,13 +964,14 @@ fn read_or_reuse_binary(
     existing: &Path,
     destination: &Path,
     size: u64,
-) -> io::Result<bool> {
+    check_write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<bool>> {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = fs::symlink_metadata(existing) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !meta.is_file() || meta.len() != size || meta.permissions().mode() & 0o7777 != 0o755 {
-        return Ok(false);
+        return Ok(None);
     }
     let mut source = File::open(existing)?;
     let mut matched = 0;
@@ -743,23 +984,26 @@ fn read_or_reuse_binary(
         source.read_exact(&mut old[..length])?;
         if incoming[..length] != old[..length] {
             // Префикс уже совпал с подписанным архивом. Записываем его только при различии.
+            check_write()?;
             source.rewind()?;
             let mut file = File::create_new(destination)?;
             io::copy(&mut (&mut source).take(matched), &mut file)?;
             file.write_all(&incoming[..length])?;
             io::copy(entry, &mut file)?;
             file.set_permissions(fs::Permissions::from_mode(0o755))?;
-            return Ok(true);
+            return Ok(Some(false));
         }
         matched += length as u64;
     }
     if fs::hard_link(existing, destination).is_err() {
+        check_write()?;
         source.rewind()?;
         let mut file = File::create_new(destination)?;
         io::copy(&mut source, &mut file)?;
         file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        return Ok(Some(false));
     }
-    Ok(true)
+    Ok(Some(true))
 }
 
 fn validate_archive_path(path: &Path) -> Result<PathBuf, InstallError> {
@@ -970,17 +1214,27 @@ fn read_release_architecture(root: &Path, release_id: &str) -> Result<String, In
     Ok(architecture)
 }
 
-fn link_controller_applets(staging: &Path, architecture: &str) -> io::Result<()> {
+fn controller_applets(staging: &Path) -> io::Result<&'static [&'static str]> {
     const FORMAT: &[u8] = b"R2O-CONTROLLER-APPLETS-5\n";
     let marker = staging.join("router/controller-applets");
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::other(
+                "маркер applets не является обычным файлом",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(&[]),
+        Err(error) => return Err(error),
+    }
     let file = match File::open(marker) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(&[]),
         Err(error) => return Err(error),
     };
     let mut bytes = Vec::with_capacity(FORMAT.len());
     file.take(FORMAT.len() as u64 + 1).read_to_end(&mut bytes)?;
-    let applets: &[&str] = match bytes.as_slice() {
+    Ok(match bytes.as_slice() {
         b"R2O-CONTROLLER-APPLETS-1\n" => &["r2o-fetch", "r2o-detect"],
         b"R2O-CONTROLLER-APPLETS-2\n" => &["r2o-fetch", "r2o-detect", "r2o-telegram"],
         b"R2O-CONTROLLER-APPLETS-3\n" => &["r2o-fetch", "r2o-detect", "r2o-telegram", "r2o-panel"],
@@ -998,15 +1252,26 @@ fn link_controller_applets(staging: &Path, architecture: &str) -> io::Result<()>
             "r2o-panel",
             "r2o-manager",
         ],
-        _ => return Ok(()),
-    };
+        _ => &[],
+    })
+}
 
+fn is_controller_applet(applets: &[&str], component: &str, architecture: &str) -> bool {
+    applets.contains(&component)
+        && (component != "r2o-datapath" || matches!(architecture, "mipsel" | "mipsel-openwrt-musl"))
+}
+
+fn link_controller_applets(staging: &Path, architecture: &str) -> io::Result<()> {
+    let applets = controller_applets(staging)?;
+    if applets.is_empty() {
+        return Ok(());
+    }
     let builds = staging.join("builds");
     let controller = builds.join(format!("r2o-controller-linux-{architecture}"));
     let controller_metadata = fs::metadata(&controller)?;
     let mut changed = false;
     for applet in applets {
-        if *applet == "r2o-datapath" && !matches!(architecture, "mipsel" | "mipsel-openwrt-musl") {
+        if !is_controller_applet(applets, applet, architecture) {
             continue;
         }
         let installed = builds.join(format!("{applet}-linux-{architecture}"));
@@ -1145,34 +1410,122 @@ fn validate_bundle(bundle: &Path, architecture: &str) -> Result<(), InstallError
     Ok(())
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), InstallError> {
+fn copy_release_tree(
+    source: &Path,
+    destination: &Path,
+    architecture: &str,
+) -> Result<(), InstallError> {
+    let applets = controller_applets(source)?;
+    if applets.is_empty() {
+        return copy_tree(source, destination, None, true);
+    }
+    let controller_name = format!("r2o-controller-linux-{architecture}");
+    copy_tree(
+        source,
+        destination,
+        Some((architecture, applets, &controller_name)),
+        true,
+    )
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    applets: Option<(&str, &[&str], &str)>,
+    top_level: bool,
+) -> Result<(), InstallError> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
         let metadata = fs::symlink_metadata(&source_path)?;
+        if top_level
+            && matches!(
+                entry.file_name().to_str(),
+                Some("release-id" | "release-architecture")
+            )
+        {
+            // Метки копии вычисляются из проверенного идентификатора и ABI.
+            if !metadata.is_file() {
+                return Err(InstallError::UnsafeBundleEntry(source_path));
+            }
+            continue;
+        }
         if metadata.file_type().is_symlink() {
             return Err(InstallError::UnsafeBundleEntry(source_path));
         }
         if metadata.is_dir() {
             fs::create_dir(&destination_path)?;
-            copy_tree(&source_path, &destination_path)?;
+            if entry.file_name() == "builds"
+                && let Some((arch, applets, name)) = applets
+            {
+                copy_release_builds(&source_path, &destination_path, arch, applets, name)?;
+            } else {
+                copy_tree(&source_path, &destination_path, None, false)?;
+            }
             sync_directory(&destination_path)?;
         } else if metadata.is_file() {
-            fs::copy(&source_path, &destination_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(
-                    &destination_path,
-                    fs::Permissions::from_mode(metadata.permissions().mode() & 0o755),
-                )?;
-            }
-            File::open(&destination_path)?.sync_all()?;
+            copy_release_file(&source_path, &destination_path)?;
         } else {
             return Err(InstallError::UnsafeBundleEntry(source_path));
         }
     }
+    Ok(())
+}
+
+fn copy_release_builds(
+    source: &Path,
+    destination: &Path,
+    architecture: &str,
+    applets: &[&str],
+    controller_name: &str,
+) -> Result<(), InstallError> {
+    let controller = destination.join(controller_name);
+    copy_release_file(&source.join(controller_name), &controller)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == std::ffi::OsStr::new(controller_name) {
+            continue;
+        }
+        let input = entry.path();
+        let output = destination.join(&name);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(&output)?;
+            copy_tree(&input, &output, None, false)?;
+            sync_directory(&output)?;
+        } else if kind.is_file() {
+            let alias = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(architecture))
+                .and_then(|name| name.strip_suffix("-linux-"))
+                .is_some_and(|name| is_controller_applet(applets, name, architecture));
+            if !alias || fs::hard_link(&controller, &output).is_err() {
+                copy_release_file(&input, &output)?;
+            }
+        } else {
+            return Err(InstallError::UnsafeBundleEntry(input));
+        }
+    }
+    Ok(())
+}
+
+fn copy_release_file(source: &Path, destination: &Path) -> Result<(), InstallError> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() {
+        return Err(InstallError::UnsafeBundleEntry(source.to_owned()));
+    }
+    fs::copy(source, destination)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            destination,
+            fs::Permissions::from_mode(metadata.permissions().mode() & 0o755),
+        )?;
+    }
+    File::open(destination)?.sync_all()?;
     Ok(())
 }
 
@@ -1993,6 +2346,61 @@ mod tests {
     }
 
     #[test]
+    fn changed_external_archive_stream_is_rejected() {
+        let mut read = CheckedArchive::new(&b"other bytes"[..], true);
+        read.read_exact(&mut [0; 4]).unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"original bytes"));
+        assert!(matches!(
+            read.finish(&expected),
+            Err(InstallError::Verification(
+                VerifyError::ArchiveDigestMismatch { .. }
+            ))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_download_can_link_applets_before_reading_their_payloads() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = TestDir::new();
+        let root = temp.0.join("install");
+        let incoming = bundle(&temp.0, "incoming", "mipsel");
+        fs::create_dir(incoming.join("router")).unwrap();
+        fs::write(
+            incoming.join("router/controller-applets"),
+            "R2O-CONTROLLER-APPLETS-5\n",
+        )
+        .unwrap();
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        tar.append_dir_all("router", incoming.join("router"))
+            .unwrap();
+        let controller_name = "builds/r2o-controller-linux-mipsel";
+        for component in MANAGER_COMPONENTS {
+            let path = format!("builds/{component}-linux-mipsel");
+            tar.append_path_with_name(incoming.join(&path), path)
+                .unwrap();
+        }
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let mut plan = Extraction::new(&root, "mipsel", None, false);
+        extract_bundle(
+            GzDecoder::new(archive.as_slice()),
+            &stage,
+            1 << 20,
+            Some(&mut plan),
+        )
+        .unwrap();
+        let active = fs::metadata(stage.join(controller_name)).unwrap();
+        let alias = fs::metadata(stage.join("builds/r2o-manager-linux-mipsel")).unwrap();
+        assert_eq!(active.ino(), alias.ino());
+        assert!(plan.reused > 0);
+        assert!(read_install_slots(&root).unwrap().is_none());
+    }
+
+    #[test]
     fn signed_archive_is_verified_extracted_and_activated() {
         let temp = TestDir::new();
         let root = temp.0.join("install");
@@ -2096,9 +2504,16 @@ mod tests {
         let original = vec![42; 40 * 1024];
         fs::write(&old, &original).unwrap();
         fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(
-            read_or_reuse_binary(&mut original.as_slice(), &old, &same, original.len() as u64)
-                .unwrap()
+        assert_eq!(
+            read_or_reuse_binary(
+                &mut original.as_slice(),
+                &old,
+                &same,
+                original.len() as u64,
+                || panic!("не расходовать Flash на идентичный бинарник"),
+            )
+            .unwrap(),
+            Some(true)
         );
         assert_eq!(
             fs::metadata(&same).unwrap().ino(),
@@ -2107,14 +2522,16 @@ mod tests {
 
         let mut replacement = original.clone();
         replacement[35 * 1024] = 7;
-        assert!(
+        assert_eq!(
             read_or_reuse_binary(
                 &mut replacement.as_slice(),
                 &old,
                 &different,
-                replacement.len() as u64
+                replacement.len() as u64,
+                || Ok(()),
             )
-            .unwrap()
+            .unwrap(),
+            Some(false)
         );
         assert_ne!(
             fs::metadata(&different).unwrap().ino(),

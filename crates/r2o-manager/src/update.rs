@@ -1,6 +1,7 @@
 mod catalog;
 mod lifecycle;
 mod mirrors;
+mod resume;
 mod scheduler;
 pub use lifecycle::{
     compact_install_rollback, recover_router_update, run_router_update, watch_router_update,
@@ -53,6 +54,12 @@ pub enum UpdateError {
     InvalidArchitecture,
     PreviouslyFailedRelease(String),
     NoStagedRelease,
+}
+
+impl UpdateError {
+    fn local_resource_error(&self) -> bool {
+        matches!(self, Self::Io(error) if matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory))
+    }
 }
 
 impl fmt::Display for UpdateError {
@@ -217,6 +224,7 @@ fn stage_update_with_policy(
     let _lock = UpdateLock::acquire(root)?;
     fs::create_dir_all(root)?;
     clear_staged(root);
+    crate::install::recover_interrupted_extraction(root)?;
     let mut state = read_state(root)?;
     state["auto"] = json!(auto_update_enabled(&state));
     state["busy"] = json!("staging");
@@ -308,7 +316,9 @@ fn stage_update_with_policy(
             if let Some(object) = state.as_object_mut() {
                 object.remove("never");
             }
-            write_state(root, &state)?;
+            if let Err(write_error) = write_state(root, &state) {
+                eprintln!("r2o-manager: не удалось записать состояние: {write_error}");
+            }
             Err(error)
         }
     }
@@ -328,6 +338,34 @@ fn stage_update_in(
         check_compatible_slot(root, &slots.current)?;
         state["current"] = json!(slots.current);
         state["previous"] = json!(slots.previous);
+    }
+    if let Some(cached) = resume::complete(root, architecture, release) {
+        state["last_release"] = json!(cached.manifest.release_id);
+        if read_cancel(root)? {
+            return Err(cancelled());
+        }
+        if automatic && lifecycle::release_rejected(root, &cached.manifest.release_id)?
+            || should_skip_failed_release(automatic, state, &cached.manifest.release_id)
+        {
+            return Err(UpdateError::PreviouslyFailedRelease(
+                cached.manifest.release_id,
+            ));
+        }
+        if slots
+            .as_ref()
+            .is_some_and(|installed| installed.current == cached.manifest.release_id)
+        {
+            resume::discard(root, &cached.manifest.release_id);
+            return Ok(StagedOutcome::AlreadyCurrent(
+                cached.manifest,
+                slots.expect("текущий слот"),
+            ));
+        }
+        if !slots.as_ref().is_some_and(|installed| {
+            installed.previous.as_deref() == Some(cached.manifest.release_id.as_str())
+        }) {
+            return stage_verified_download(root, architecture, state, cached);
+        }
     }
     let catalog = catalog::fetch(work, root, architecture, source)?;
     state["latest"] = catalog::describe(&catalog.releases[0], architecture);
@@ -389,20 +427,84 @@ fn stage_update_in(
         "{DOWNLOAD_URL}/{}/r2o-{architecture}.tar.gz",
         manifest.release_id
     );
-    let archive_path = mirrors::cache_path(root, &target.assets[architecture])?;
+    let asset = &manifest.assets[architecture];
+    let mut archive_path = mirrors::cache_path(root, asset)?;
+    resume::save(root, architecture, &manifest_bytes, &signature)?;
     state["phase"] = json!("download");
     write_state(root, state)?;
-    mirrors::archive(
+    if let Err(error) = mirrors::archive(
         &routes,
         &url,
         &archive_path,
-        &target.assets[architecture],
+        asset,
         root,
         state,
         metadata_source,
-    )?;
-    let _ = fs::remove_file(root.join("state/update-transfer.json"));
+    ) {
+        if !mirrors::is_ram_cache(root, &archive_path) || !error.local_resource_error() {
+            return Err(error);
+        }
+        let disk = mirrors::disk_cache_path(root, &asset.sha256)?;
+        // Остановка записи в RAM освобождает страницы до повторной загрузки.
+        // Вторая полная копия архива не создаётся.
+        match fs::remove_file(&archive_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        archive_path = disk;
+        mirrors::archive(
+            &routes,
+            &url,
+            &archive_path,
+            asset,
+            root,
+            state,
+            metadata_source,
+        )?;
+    }
+    stage_verified_download(
+        root,
+        architecture,
+        state,
+        resume::VerifiedDownload {
+            manifest,
+            manifest_bytes,
+            signature,
+            archive_path,
+        },
+    )
+}
+
+fn stage_verified_download(
+    root: &Path,
+    architecture: &str,
+    state: &mut Value,
+    download: resume::VerifiedDownload,
+) -> Result<StagedOutcome, UpdateError> {
+    let resume::VerifiedDownload {
+        manifest,
+        manifest_bytes,
+        signature,
+        archive_path,
+    } = download;
+    let public_key = decode_public_key(PUBLIC_KEY)?;
     state["phase"] = json!("verify");
+    if mirrors::is_ram_cache(root, &archive_path) {
+        let memory = crate::space::memory();
+        if !memory.is_some_and(|memory| memory.archive_fits(0)) {
+            let available = memory.map(|memory| memory.available);
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "этап проверки: недостаточно RAM для распаковки архива из tmpfs; доступно {} байт",
+                    available.map_or_else(|| "нет данных".to_owned(), |bytes| bytes.to_string()),
+                ),
+            )
+            .into());
+        }
+    }
+    let _ = fs::remove_file(root.join("state/update-transfer.json"));
     state["install_stage"] = json!(1);
     write_state(root, state)?;
     let prepared = crate::install::prepare_download(
@@ -413,13 +515,25 @@ fn stage_update_in(
         &public_key,
         architecture,
     );
-    let _ = fs::remove_file(&archive_path);
-    if let Some(directory) = archive_path.parent() {
-        let _ = fs::remove_dir(directory);
-    }
-    let prepared = prepared?;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if matches!(
+                error,
+                crate::InstallError::Verification(_)
+                    | crate::InstallError::InvalidArchive(_)
+                    | crate::InstallError::InvalidArchitecture
+            ) {
+                resume::discard(root, &manifest.release_id);
+            }
+            return Err(error.into());
+        }
+    };
     state["phase"] = json!("stage");
-    write_state(root, state)?;
+    if let Err(error) = write_state(root, state) {
+        prepared.discard();
+        return Err(error);
+    }
     let layout = (|| {
         check_compatible_bundle(&prepared.bundle)?;
         let path = prepared.bundle.join("router/update-sequence");
@@ -433,6 +547,7 @@ fn stage_update_in(
     })();
     if let Err(error) = layout {
         prepared.discard();
+        resume::discard(root, &manifest.release_id);
         return Err(error);
     }
     let relative_work = prepared
@@ -794,6 +909,7 @@ enum RequestKind<'a> {
         total: u64,
         root: &'a Path,
         source: &'a str,
+        ram: bool,
     },
 }
 
@@ -857,6 +973,7 @@ fn download_rust(
                         break;
                     }
                     Ok(None) => return Ok(None),
+                    Err(error) if error.local_resource_error() => return Err(error),
                     Err(error) => last_error = Some(error),
                 }
             }
@@ -1086,10 +1203,17 @@ fn receive_response(
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let output = options.open(destination).map_err(|error| {
-        UpdateError::Download(format!(
-            "не удалось создать {}: {error}",
-            destination.display()
-        ))
+        if matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+        ) {
+            error.into()
+        } else {
+            UpdateError::Download(format!(
+                "не удалось создать {}: {error}",
+                destination.display()
+            ))
+        }
     })?;
     let mut output = mirrors::Progress::new(output, kind, if append { offset } else { 0 });
     let copied = if parsed.chunked {
@@ -1220,9 +1344,16 @@ fn write_body_chunk(
             "размер загрузки превышает {max_bytes} байт"
         )));
     }
-    output
-        .write_all(chunk)
-        .map_err(|error| UpdateError::Download(format!("запись загрузки: {error}")))
+    output.write_all(chunk).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory
+        ) {
+            error.into()
+        } else {
+            UpdateError::Download(format!("запись загрузки: {error}"))
+        }
+    })
 }
 
 fn copy_exact(
@@ -1858,6 +1989,7 @@ mod tests {
             total: 6,
             root: &temp.0,
             source: "test",
+            ram: false,
         };
         let mut interrupted = &b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc"[..];
         assert!(receive_response(&mut interrupted, &path, 6, deadline, kind, 0, "test").is_err());

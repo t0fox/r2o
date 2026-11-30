@@ -3,6 +3,7 @@ use std::io::{Seek, SeekFrom};
 use std::process::{Command, Stdio};
 
 const JOURNAL: &str = "update-pending.json";
+const RECOVERY_RESERVE: &str = ".r2o-update-recovery";
 const STARTUP_LOGS: [&str; 6] = [
     "r2o-datapath.log",
     "r2o-datapath4.log",
@@ -43,6 +44,88 @@ fn clear(root: &Path) -> Result<(), UpdateError> {
     let state = root.join("state");
     fs::remove_file(state.join(JOURNAL))?;
     File::open(state)?.sync_all()?;
+    Ok(())
+}
+
+fn release_recovery_space(root: &Path) -> Result<(), UpdateError> {
+    for directory in [root.to_owned(), root.join("state")] {
+        let path = directory.join(RECOVERY_RESERVE);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                fs::remove_file(path)?;
+                crate::install::sync_directory(&directory)?;
+            }
+            Ok(_) => return Err(io::Error::other("небезопасный файл резерва отката").into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn reserve_recovery_space(root: &Path) -> Result<(), UpdateError> {
+    use crate::space;
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    for directory in [root.to_owned(), root.join("state")] {
+        let result = (|| {
+            let volume = space::volume(&directory)?;
+            let size = volume.bytes(space::TRANSACTION_BYTES / 2);
+            if size > volume.available {
+                return Err(space::shortage(
+                    "подготовка отката",
+                    "Flash",
+                    size,
+                    Some(volume.available),
+                    0,
+                    "нужно сохранить место для атомарного возврата слотов",
+                ));
+            }
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(directory.join(RECOVERY_RESERVE))?;
+            // Нули не резервируют физические блоки на сжимаемых ФС.
+            let mut data = [0; 4096];
+            let random = SystemRandom::new();
+            let mut remaining = size;
+            while remaining != 0 {
+                let length = remaining.min(data.len() as u64) as usize;
+                random
+                    .fill(&mut data[..length])
+                    .map_err(|_| io::Error::other("источник случайных данных недоступен"))?;
+                file.write_all(&data[..length])?;
+                remaining -= length as u64;
+            }
+            file.sync_all()?;
+            crate::install::sync_directory(&directory)
+        })();
+        if let Err(error) = result {
+            let error =
+                if error.kind() == io::ErrorKind::StorageFull && error.raw_os_error().is_some() {
+                    let volume = space::volume(&directory).ok();
+                    space::shortage(
+                        "подготовка отката",
+                        "Flash",
+                        volume.map_or(space::TRANSACTION_BYTES / 2, |volume| {
+                            volume.bytes(space::TRANSACTION_BYTES / 2)
+                        }),
+                        volume.map(|volume| volume.available),
+                        0,
+                        "накопитель заполнился при записи резерва для возврата слотов",
+                    )
+                } else {
+                    error
+                };
+            // Установленные слоты ещё не менялись. Освобождаем частичный резерв.
+            let _ = release_recovery_space(root);
+            return Err(error.into());
+        }
+    }
     Ok(())
 }
 
@@ -171,13 +254,9 @@ fn recover(root: &Path, tx: &Transaction, reason: &str) -> Result<(), UpdateErro
     if tx.committed {
         return finalize(root, tx);
     }
+    release_recovery_space(root)?;
     let switched = slots.current == tx.target && slots.previous.as_deref() == Some(tx.old.as_str());
     if switched {
-        write_json(
-            root,
-            &rejected_file(&tx.target)?,
-            &json!({"utc":now_epoch()}),
-        )?;
         crate::install::restore_update_slots(
             root,
             &tx.target,
@@ -188,6 +267,18 @@ fn recover(root: &Path, tx: &Transaction, reason: &str) -> Result<(), UpdateErro
         )?;
     } else if slots.current != tx.old {
         return Err(io::Error::other("активный слот не совпадает с журналом обновления").into());
+    }
+    clear_staged(root);
+    crate::install::discard_unreferenced_releases(root)?;
+    if switched {
+        resume::discard(root, &tx.target);
+        if let Err(error) = write_json(
+            root,
+            &rejected_file(&tx.target)?,
+            &json!({"utc":now_epoch()}),
+        ) {
+            eprintln!("r2o-manager: не удалось записать отказ кандидата: {error}");
+        }
     }
     let mut state = read_state(root)?;
     state["busy"] = json!("");
@@ -202,9 +293,7 @@ fn recover(root: &Path, tx: &Transaction, reason: &str) -> Result<(), UpdateErro
         state["bad_release"] = json!(tx.target);
     }
     write_state(root, &state)?;
-    clear_staged(root);
     let _ = fs::remove_file(root.join("state/update-transfer.json"));
-    crate::install::discard_unreferenced_releases(root)?;
     clear(root)
 }
 
@@ -223,6 +312,7 @@ pub(super) fn record(state: &mut Value, release: &str, healthy: bool, message: &
 
 fn recover_idle(root: &Path) -> Result<(), UpdateError> {
     let _lock = UpdateLock::named(root, "update.lock", true)?;
+    release_recovery_space(root)?;
     let mut state = read_state(root)?;
     if state["busy"].as_str().is_some_and(|busy| !busy.is_empty())
         || state["install_stage"] == 2 && state["last_ok"] == true
@@ -311,8 +401,13 @@ fn recover_running(
         // Ошибка остановки кандидата не должна оставлять его активным.
         eprintln!("r2o-manager: остановка при восстановлении: {error}");
     }
-    recover(root, tx, reason)?;
-    service(root, adapter, "update-start")
+    let recovery = recover(root, tx, reason);
+    let expected = if tx.committed { &tx.target } else { &tx.old };
+    if recovery.is_ok() || read_install_slots(root)?.is_some_and(|slots| slots.current == *expected)
+    {
+        service(root, adapter, "update-start")?;
+    }
+    recovery
 }
 
 fn watch_command(root: &Path, adapter: &Path) -> Result<std::process::Child, UpdateError> {
@@ -342,6 +437,8 @@ pub fn run_router_update(
     let _guard = UpdateLock::named(root, "update-router.lock", true)?;
     if let Some(tx) = pending(root)? {
         recover_running(root, adapter, &tx, "Прерванная установка отменена")?;
+    } else {
+        release_recovery_space(root)?;
     }
     let preflight = (|| {
         let old = read_install_slots(root)?.ok_or(crate::InstallError::NoActiveRelease)?;
@@ -379,34 +476,35 @@ pub fn run_router_update(
         target: target.to_owned(),
         committed: false,
     };
-    {
+    let before_stop = (|| {
         let _gate = UpdateLock::named(root, "update-cancel.lock", false)?;
         let _lock = UpdateLock::acquire(root)?;
         if read_cancel(root)? {
-            clear_staged(root);
-            let mut state = read_state(root)?;
-            state["busy"] = json!("");
-            state["last_utc"] = json!(now_epoch());
-            state["last_ok"] = json!(false);
-            state["last_message"] = json!(cancelled().to_string());
-            write_state(root, &state)?;
             return Err(cancelled());
         }
         if read_install_slots(root)?.is_none_or(|slots| slots.current != tx.old) {
             return Err(io::Error::other("исходный слот изменился при подготовке выпуска").into());
         }
-        save(root, &tx)?;
+        let mut state = read_state(root)?;
+        state["busy"] = json!("activating");
+        state["phase"] = json!("activate");
+        write_state(root, &state)?;
+        reserve_recovery_space(root)?;
+        if let Err(error) = save(root, &tx) {
+            let _ = release_recovery_space(root);
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = before_stop {
+        if let Ok(_lock) = UpdateLock::acquire(root) {
+            clear_staged(root);
+        }
+        return report_preflight(root, Some(&tx.target), Err(error));
     }
 
     let mut startup_log_offsets = None;
     let outcome: Result<Value, UpdateError> = (|| {
-        {
-            let _lock = UpdateLock::acquire(root)?;
-            let mut state = read_state(root)?;
-            state["busy"] = json!("activating");
-            state["phase"] = json!("activate");
-            write_state(root, &state)?;
-        }
         service(root, adapter, "update-stop")?;
         let activated = activate_staged_update(root)?;
         let log_dir = root.join("log");
@@ -476,6 +574,8 @@ fn finalize(root: &Path, tx: &Transaction) -> Result<(), UpdateError> {
             io::Error::other("активный слот не совпадает с зафиксированным выпуском").into(),
         );
     }
+    release_recovery_space(root)?;
+    resume::discard(root, &tx.target);
     let mut state = read_state(root)?;
     state["busy"] = json!("");
     state["phase"] = json!("commit");
@@ -613,6 +713,26 @@ fn stage_previous(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn idle_recovery_reclaims_the_transaction_reserve() {
+        let temp = super::super::tests::TestDir::new();
+        let root = &temp.0;
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let user_file = root.join("config");
+        fs::write(&user_file, "MODE=observe\n").unwrap();
+        reserve_recovery_space(root).unwrap();
+        for directory in [root, &state] {
+            let reserve = fs::metadata(directory.join(RECOVERY_RESERVE)).unwrap();
+            assert!(reserve.len() >= crate::space::TRANSACTION_BYTES / 2);
+        }
+        recover_idle(root).unwrap();
+        assert!(!root.join(RECOVERY_RESERVE).exists());
+        assert!(!state.join(RECOVERY_RESERVE).exists());
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "MODE=observe\n");
+    }
 
     #[test]
     #[cfg(unix)]

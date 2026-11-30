@@ -80,7 +80,9 @@ for ARCH do
     chmod 0644 "$STAGE/router/update-sequence" "$STAGE/router/update-r2"
 
     archive="$OUT/r2o-$ARCH.tar.gz"
-    tar -czf "$archive" -C "$STAGE" builds router
+    # Маркер applets должен быть прочитан до бинарников. Старые менеджеры
+    # по-прежнему получают обычные tar-записи без ссылок и новый SHA-256.
+    tar --sort=name -czf "$archive" -C "$STAGE" router builds
     digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
     archive_size=$(wc -c < "$archive" | tr -d ' ')
     [ "$archive_size" -le 268435456 ] || {

@@ -67,7 +67,12 @@ asset = manifest["assets"]["mipsel"]
 assert asset["sha256"] == digest
 assert asset["bytes"] == os.stat(sys.argv[2]).st_size
 with tarfile.open(sys.argv[2]) as package:
-    assert asset["expanded"] == sum(item.size for item in package if item.isfile())
+    members = package.getmembers()
+    names = [item.name for item in members]
+    assert all(item.isfile() or item.isdir() for item in members)
+    assert names.index("router/controller-applets") < names.index("builds/r2o-controller-linux-mipsel")
+    assert names.index("builds/r2o-controller-linux-mipsel") < names.index("builds/r2o-manager-linux-mipsel")
+    assert asset["expanded"] == sum(item.size for item in members if item.isfile())
     for name in ("router/r2o-remove-legacy-rt.sh",):
         item = package.getmember(name)
         assert item.isfile() and item.mode == 0o755, name

@@ -1,59 +1,145 @@
 use super::*;
 
+use crate::space;
+
 pub(super) fn cache_path(root: &Path, asset: &crate::ReleaseAsset) -> Result<PathBuf, UpdateError> {
     let disk = root.join("state/update-download");
-    let directory = if fs::read_dir(&disk).is_ok_and(|mut entries| entries.next().is_some()) {
-        disk
+    let local = inspect_cache(root, &disk, &asset.sha256)?;
+    let ram = archive_ram_directory(root);
+    let suitable_ram = ram.as_ref().filter(|directory| {
+        let Ok(existing) = inspect_cache(root, directory, &asset.sha256) else {
+            return false;
+        };
+        let size = asset.bytes.unwrap_or(0);
+        let remaining = size.saturating_sub(existing);
+        size != 0
+            && (existing == size
+                || space::memory().is_some_and(|memory| memory.archive_fits(remaining)))
+            && space::volume(directory.parent().expect("tmpfs"))
+                .is_ok_and(|volume| volume.available >= volume.bytes(remaining))
+    });
+    let directory = if local != 0 {
+        &disk
     } else {
-        archive_ram_directory(root, asset.bytes.unwrap_or(0)).unwrap_or(disk)
+        suitable_ram.unwrap_or(&disk)
     };
-    match fs::create_dir(&directory) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-            }
-            crate::install::sync_directory(&directory)?;
+    create_cache(root, directory)?;
+    if directory == &disk
+        && let Some(ram) = &ram
+        && check_cache_directory(root, ram).is_ok()
+    {
+        let path = ram.join(&asset.sha256);
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && Some(meta.len()) != asset.bytes)
+        {
+            fs::remove_file(path)?;
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(&directory)?.is_dir() {
-                return Err(io::Error::other("небезопасный каталог загрузки").into());
-            }
+        let _ = fs::remove_dir(ram);
+    }
+    Ok(directory.join(&asset.sha256))
+}
+
+pub(super) fn cached_complete(root: &Path, asset: &crate::ReleaseAsset) -> Option<PathBuf> {
+    let size = asset.bytes?;
+    let disk = root.join("state/update-download");
+    std::iter::once(disk)
+        .chain(archive_ram_directory(root))
+        .find_map(|directory| {
+            check_cache_directory(root, &directory).ok()?;
+            let path = directory.join(&asset.sha256);
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            (metadata.is_file() && metadata.len() == size).then_some(path)
+        })
+}
+
+pub(super) fn discard_cached(root: &Path, asset: &crate::ReleaseAsset) {
+    let disk = root.join("state/update-download");
+    for directory in std::iter::once(disk).chain(archive_ram_directory(root)) {
+        if check_cache_directory(root, &directory).is_err() {
+            continue;
         }
-        Err(error) => return Err(error.into()),
+        let path = directory.join(&asset.sha256);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_dir(directory);
+    }
+}
+
+pub(super) fn disk_cache_path(root: &Path, sha256: &str) -> Result<PathBuf, UpdateError> {
+    let disk = root.join("state/update-download");
+    inspect_cache(root, &disk, sha256)?;
+    create_cache(root, &disk)?;
+    Ok(disk.join(sha256))
+}
+
+fn check_cache_directory(root: &Path, directory: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(directory)?;
+    if !meta.is_dir() {
+        return Err(io::Error::other("небезопасный каталог загрузки"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = fs::symlink_metadata(&directory)?;
         if meta.uid() != unsafe { libc::geteuid() }
-            || !directory.starts_with(root) && meta.mode() & 0o077 != 0
+            || (!directory.starts_with(root) && meta.mode() & 0o077 != 0)
         {
-            return Err(
-                io::Error::other("посторонний владелец или права каталога загрузки").into(),
-            );
+            return Err(io::Error::other(
+                "посторонний владелец или права каталога загрузки",
+            ));
         }
     }
-    let archive = directory.join(&asset.sha256);
+    Ok(())
+}
+
+fn inspect_cache(root: &Path, directory: &Path, sha256: &str) -> io::Result<u64> {
+    match check_cache_directory(root, directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    let mut existing = 0;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
-        if entry.path() != archive && entry.file_type()?.is_file() {
+        let name = entry.file_name();
+        if name == std::ffi::OsStr::new(sha256) {
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other("небезопасный файл загрузки"));
+            }
+            existing = entry.metadata()?.len();
+        } else if name.as_encoded_bytes().len() == 64
+            && name
+                .as_encoded_bytes()
+                .iter()
+                .all(|&b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && entry.file_type()?.is_file()
+        {
             fs::remove_file(entry.path())?;
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(&archive) {
-        if !meta.is_file() {
-            return Err(io::Error::other("небезопасный файл загрузки").into());
-        }
+    Ok(existing)
+}
+
+fn create_cache(root: &Path, directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    Ok(archive)
+    match builder.create(directory) {
+        Ok(()) => crate::install::sync_directory(directory.parent().expect("каталог загрузки"))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    check_cache_directory(root, directory)
 }
 
 #[cfg(target_os = "linux")]
-fn archive_ram_directory(root: &Path, size: u64) -> Option<PathBuf> {
+fn archive_ram_directory(root: &Path) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     use std::os::fd::AsRawFd;
+
     let directory = Path::new("/tmp");
     let file = File::open(directory).ok()?;
     let mut data = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -62,28 +148,17 @@ fn archive_ram_directory(root: &Path, size: u64) -> Option<PathBuf> {
     {
         return None;
     }
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
-    let available = text
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("MemAvailable:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })?
-        .saturating_mul(1024);
-    if size == 0 || size > available / 8 || available.saturating_sub(size) < 64 * 1024 * 1024 {
-        return None;
-    }
-    require_space(directory, size + 1024 * 1024).ok()?;
     let digest = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
     Some(directory.join(format!("r2o-update-download-{digest}")))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn archive_ram_directory(_root: &Path, _size: u64) -> Option<PathBuf> {
+fn archive_ram_directory(_root: &Path) -> Option<PathBuf> {
     None
+}
+
+pub(super) fn is_ram_cache(root: &Path, path: &Path) -> bool {
+    !path.starts_with(root.join("state/update-download"))
 }
 
 pub(super) struct Route {
@@ -281,29 +356,33 @@ pub(super) fn archive(
     let total = asset
         .bytes
         .ok_or_else(|| catalog::invalid("размер архива не подписан"))?;
-    let expanded = asset
-        .expanded
-        .ok_or_else(|| catalog::invalid("размер распаковки не подписан"))?;
+    if asset.expanded.is_none() {
+        return Err(catalog::invalid("размер распаковки не подписан"));
+    }
+    let ram = is_ram_cache(root, destination);
     let mut existing = fs::metadata(destination).map_or(0, |meta| meta.len());
     if existing >= total {
         if existing == total
             && crate::verify_archive(&mut File::open(destination)?, &asset.sha256).is_ok()
         {
-            require_space(root, expanded + 1024 * 1024)?;
             return Ok(());
         }
         fs::remove_file(destination)?;
         existing = 0;
     }
-    let reserve = expanded + 1024 * 1024;
-    if destination.starts_with(root) {
-        require_space(root, total - existing + reserve)?;
-    } else {
-        require_space(root, reserve)?;
-        require_space(
-            destination.parent().expect("каталог загрузки"),
-            total - existing,
-        )?;
+    let directory = destination.parent().expect("каталог загрузки");
+    let volume = space::volume(directory)?;
+    let required = download_space(volume, total, existing, ram);
+    if required > volume.available {
+        return Err(space::shortage(
+            "загрузка",
+            if ram { "tmpfs" } else { "Flash" },
+            required,
+            Some(volume.available),
+            0,
+            "не помещается остаток подписанного архива",
+        )
+        .into());
     }
     // Источник манифеста уже ответил по HTTPS. Начинаем загрузку сразу.
     let order = std::iter::once(metadata_source).chain(
@@ -341,8 +420,30 @@ pub(super) fn archive(
                     total,
                     root,
                     source: route.name,
+                    ram,
                 },
             );
+            if let Err(UpdateError::Io(error)) = &result {
+                if error.kind() == io::ErrorKind::StorageFull {
+                    let free = space::volume(directory).ok();
+                    let completed = fs::metadata(destination).map_or(existing, |meta| meta.len());
+                    let required = free.map_or(total.saturating_sub(completed), |volume| {
+                        download_space(volume, total, completed, ram)
+                    });
+                    return Err(space::shortage(
+                        "загрузка",
+                        if ram { "tmpfs" } else { "Flash" },
+                        required,
+                        free.map(|volume| volume.available),
+                        0,
+                        "файловая система отказала в записи архива",
+                    )
+                    .into());
+                }
+                if error.kind() == io::ErrorKind::OutOfMemory {
+                    return result.map(|_| ());
+                }
+            }
             if fs::metadata(destination).is_ok_and(|m| m.len() == total) {
                 if result.is_ok()
                     && crate::verify_archive(&mut File::open(destination)?, &asset.sha256).is_ok()
@@ -362,28 +463,14 @@ pub(super) fn archive(
     Err(UpdateError::Download(attempts.join("; ")))
 }
 
-#[cfg(unix)]
-pub(super) fn require_space(root: &Path, required: u64) -> Result<(), UpdateError> {
-    use std::os::fd::AsRawFd;
-    let directory = File::open(root)?;
-    let mut data = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::fstatvfs(directory.as_raw_fd(), data.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let data = unsafe { data.assume_init() };
-    let free = u128::from(data.f_bavail) * u128::from(data.f_frsize);
-    if free < u128::from(required) {
-        return Err(io::Error::other(format!(
-            "мало места: нужно {required} байт, доступно {free}"
-        ))
-        .into());
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn require_space(_root: &Path, _required: u64) -> Result<(), UpdateError> {
-    Err(io::Error::other("обновление поддерживается на Unix").into())
+fn download_space(volume: space::Volume, total: u64, existing: u64, ram: bool) -> u64 {
+    let pending = volume.bytes(total).saturating_sub(volume.bytes(existing));
+    let reserve = if ram {
+        volume.block
+    } else {
+        volume.bytes(space::STAGING_HEADROOM_BYTES)
+    };
+    pending.saturating_add(reserve)
 }
 
 fn transfer(source: &str, total: u64, done: u64, speed: u64) -> Value {
@@ -417,14 +504,27 @@ impl Write for Progress<'_> {
             total,
             root,
             source,
+            ram,
         } = self.kind
         {
             let elapsed = self.updated.elapsed().as_secs();
-            if elapsed > 0 {
+            if elapsed > 0 || ram && self.offset == 0 {
                 if read_cancel(root).map_err(io::Error::other)? {
                     return Err(io::Error::other("Обновление отменено"));
                 }
-                let speed = (self.offset - self.last_offset) / elapsed;
+                if ram
+                    && !space::memory().is_some_and(|memory| {
+                        memory.archive_fits(total.saturating_sub(self.offset))
+                    })
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "этап загрузки: запас RAM для tmpfs исчерпан",
+                    ));
+                }
+                let speed = (self.offset - self.last_offset)
+                    .checked_div(elapsed)
+                    .unwrap_or(0);
                 write_json(
                     root,
                     "update-transfer.json",
@@ -450,9 +550,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disk_preflight_refuses_an_impossible_reservation() {
-        let tmp = super::super::tests::TestDir::new();
-        assert!(require_space(&tmp.0, 0).is_ok());
-        assert!(require_space(&tmp.0, u64::MAX).is_err());
+    fn disk_preflight_charges_only_the_archive_remainder_and_metadata() {
+        let flash = space::Volume {
+            available: 35_196_928,
+            block: 4096,
+        };
+        let full = 10_847_624;
+        assert!(download_space(flash, full, 0, false) < flash.available);
+        assert_eq!(
+            download_space(flash, full, full - 4097, false),
+            space::STAGING_HEADROOM_BYTES + 4096
+        );
     }
 }

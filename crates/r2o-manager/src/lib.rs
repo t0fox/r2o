@@ -5,6 +5,7 @@ extern crate self as r2o_manager;
 #[path = "main.rs"]
 pub mod cli;
 pub mod config;
+mod space;
 pub use update::{
     cancel_router_update, compact_install_rollback, recover_router_update, run_router_update,
     run_update_schedule, watch_router_update,

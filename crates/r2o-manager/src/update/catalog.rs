@@ -8,6 +8,22 @@ pub(super) struct Catalog {
     pub(super) releases: Vec<crate::ReleaseManifest>,
 }
 
+pub(super) fn installed_sequence(root: &Path) -> Result<u64, UpdateError> {
+    let Some(slots) = read_install_slots(root)? else {
+        return Ok(0);
+    };
+    let path = root
+        .join("releases")
+        .join(slots.current)
+        .join("router/update-sequence");
+    let bytes = read_bounded(&path, 32)?;
+    std::str::from_utf8(&bytes)
+        .map_err(io::Error::other)?
+        .trim()
+        .parse::<u64>()
+        .map_err(|error| io::Error::other(error).into())
+}
+
 pub(super) fn fetch(
     work: &Path,
     root: &Path,
@@ -64,18 +80,7 @@ pub(super) fn fetch(
         Err(error) => return Err(error),
     };
     let high = state["catalog_sequence"].as_u64().unwrap_or(0);
-    let mut sequence_min = 0;
-    if let Some(slots) = read_install_slots(root)? {
-        let seq_path = root
-            .join("releases")
-            .join(&slots.current)
-            .join("router/update-sequence");
-        sequence_min = std::str::from_utf8(&read_bounded(&seq_path, 32)?)
-            .map_err(io::Error::other)?
-            .trim()
-            .parse::<u64>()
-            .map_err(io::Error::other)?;
-    }
+    let sequence_min = installed_sequence(root)?;
 
     let body = work.join("catalog.json");
     let signature = work.join("catalog.json.sig");

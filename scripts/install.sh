@@ -142,6 +142,7 @@ detect_platform_and_arch() {
 
 storage_anchor() {
     storage_path=${ROOT%/*}
+    if [ -d "$ROOT" ] && [ ! -L "$ROOT" ]; then storage_path=$ROOT; fi
     [ -n "$storage_path" ] || storage_path=/
     while [ ! -d "$storage_path" ]; do
         next_path=${storage_path%/*}
@@ -851,18 +852,29 @@ archive_kb=$(((archive_bytes + 1023) / 1024))
 
 memory_kb=$(memory_available_kb)
 flash_kb=$(free_kb "$STORAGE_PATH")
-ram_both_need=$((archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
+tmpfs_kb=0
+if [ "$(stat -f -c '%t' "$TMP" 2>/dev/null || true)" = 1021994 ]; then
+    tmpfs_kb=$(free_kb "$TMP")
+fi
+extra_archive_kb=$archive_kb
+[ "$archive_downloaded" -eq 0 ] || extra_archive_kb=0
+ram_archive_kb=$extra_archive_kb
+[ -z "$LOCAL_ARCHIVE" ] || ram_archive_kb=$archive_kb
+ram_both_need=$((ram_archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
 ram_bundle_need=$((expanded_bound_kb + RAM_RESERVE_KB))
-ram_archive_need=$((archive_kb + RAM_RESERVE_KB))
+ram_archive_need=$((ram_archive_kb + RAM_RESERVE_KB))
 flash_one=$((expanded_bound_kb + DEPENDENCY_RESERVE_KB))
-flash_archive_one=$((archive_kb + expanded_bound_kb + DEPENDENCY_RESERVE_KB))
+flash_archive_one=$((extra_archive_kb + expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 flash_two=$((expanded_bound_kb * 2 + DEPENDENCY_RESERVE_KB))
-flash_archive_two=$((archive_kb + expanded_bound_kb * 2 + DEPENDENCY_RESERVE_KB))
-if [ "$memory_kb" -ge "$ram_both_need" ] && [ "$flash_kb" -ge "$flash_one" ]; then
+flash_archive_two=$((extra_archive_kb + expanded_bound_kb * 2 + DEPENDENCY_RESERVE_KB))
+if [ "$memory_kb" -ge "$ram_both_need" ] && [ "$flash_kb" -ge "$flash_one" ] &&
+        [ "$tmpfs_kb" -ge "$((ram_archive_kb + expanded_bound_kb))" ]; then
     ARCHIVE_IN_RAM=1; BUNDLE_IN_RAM=1
-elif [ "$memory_kb" -ge "$ram_bundle_need" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
+elif [ "$memory_kb" -ge "$ram_bundle_need" ] && [ "$flash_kb" -ge "$flash_archive_one" ] &&
+        [ "$tmpfs_kb" -ge "$expanded_bound_kb" ]; then
     ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=1
-elif [ "$memory_kb" -ge "$ram_archive_need" ] && [ "$flash_kb" -ge "$flash_two" ]; then
+elif [ "$ram_archive_kb" -gt 0 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
+        [ "$flash_kb" -ge "$flash_two" ] && [ "$tmpfs_kb" -ge "$ram_archive_kb" ]; then
     ARCHIVE_IN_RAM=1; BUNDLE_IN_RAM=0
 elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_two" ]; then
     ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=0
@@ -870,16 +882,14 @@ else
     die "не хватает ресурсов до установки: RAM ${memory_kb} КиБ; flash ${flash_kb} КиБ; архив до ${archive_kb} КиБ, распаковка до ${expanded_bound_kb} КиБ"
 fi
 if [ "$ARCHIVE_IN_RAM" -eq 1 ]; then
-    if [ "$archive_downloaded" -eq 1 ]; then
-        if [ -n "$LOCAL_ARCHIVE" ]; then
-            cp "$ARCHIVE" "$TMP/$ASSET" || die 'не удалось скопировать локальный архив в RAM'
-        else
-            mv "$ARCHIVE" "$TMP/$ASSET" || die 'не удалось перенести скачанный архив в RAM'
-        fi
+    if [ -n "$LOCAL_ARCHIVE" ]; then
+        cp "$ARCHIVE" "$TMP/$ASSET" || die 'не удалось скопировать локальный архив в приватный tmpfs'
+        ARCHIVE=$TMP/$ASSET
+    elif [ "$archive_downloaded" -eq 0 ]; then
+        ARCHIVE=$TMP/$ASSET
     fi
-    ARCHIVE=$TMP/$ASSET
 fi
-if [ "$ARCHIVE_IN_RAM" -eq 0 ] || [ "$BUNDLE_IN_RAM" -eq 0 ]; then
+if { [ "$ARCHIVE_IN_RAM" -eq 0 ] && [ "$archive_downloaded" -eq 0 ]; } || [ "$BUNDLE_IN_RAM" -eq 0 ]; then
     [ -n "$DISK_TMP" ] ||
         DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
         die "не удалось создать staging на $STORAGE_PATH"
@@ -905,7 +915,11 @@ exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
 [ "$flash_kb" -ge "$exact_flash_need" ] || die "после загрузки не хватает flash под распаковку и откат: нужно $exact_flash_need КиБ, свободно $flash_kb КиБ"
 memory_kb=$(memory_available_kb)
 exact_ram_need=$RAM_RESERVE_KB
-if [ "$BUNDLE_IN_RAM" -eq 1 ]; then exact_ram_need=$((exact_ram_need + EXPANDED_KB)); fi
+if [ "$BUNDLE_IN_RAM" -eq 1 ]; then
+    exact_ram_need=$((exact_ram_need + EXPANDED_KB))
+    [ "$(free_kb "$TMP")" -ge "$EXPANDED_KB" ] ||
+        die "после загрузки не хватает места на tmpfs для проверки выпуска ($EXPANDED_KB КиБ)"
+fi
 [ "$memory_kb" -ge "$exact_ram_need" ] || die "после проверки осталось мало RAM: нужно $exact_ram_need КиБ, доступно $memory_kb КиБ"
 
 mkdir -m 0700 "$BUNDLE" || die 'не удалось создать каталог распаковки'
