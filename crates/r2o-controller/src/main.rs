@@ -46901,12 +46901,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn discovery_reports_client_hello_replay_as_handshake_proof() {
-        let mut replay = r2o_test_fetch_result();
-        replay.tls = None;
-        replay.status = 0;
-        replay.complete = false;
-        replay.application_verified = false;
-        replay.handshake_verified = true;
+        let replay = r2o_test_handshake_result();
         assert_eq!(
             super::r2o_discovery_plan_result(&Ok(replay), true, true),
             (
@@ -56430,8 +56425,7 @@ mod tests {
             super::r2o_confirmed_verified_by(&Ok(https_full())),
             super::R2O_D2K_VERBY_PROBE
         );
-        let mut handshake = https_full();
-        handshake.handshake_verified = true;
+        let mut handshake = r2o_test_handshake_result();
         assert_eq!(
             super::r2o_confirmed_verified_by(&Ok(handshake.clone())),
             super::R2O_D2K_VERBY_PROBE_HANDSHAKE
@@ -56532,12 +56526,7 @@ mod tests {
 
         // 7. Повтор ECH-приветствия: ServerHello под планом, бюджет не применим.
         let t = target("ech-replay.example.com", SHAPE_ECH_TCP);
-        let mut fetch = https_full();
-        fetch.tls = None;
-        fetch.status = 0;
-        fetch.complete = false;
-        fetch.application_verified = false;
-        fetch.handshake_verified = true;
+        let mut fetch = r2o_test_handshake_result();
         fetch.r2o_volume_observation.replay_proof = true;
         fetch.r2o_volume_observation.packet_budget =
             r2o_controller::r2o_volume::R2oVolumePacketBudget::NotApplicable;
@@ -56578,12 +56567,7 @@ mod tests {
 
         // 10. Рукопожатие с ALPN клиента завершено: приложения нет.
         let t = target("alpn.example.com", SHAPE_MODERN);
-        let mut fetch = https_full();
-        fetch.tls = None;
-        fetch.status = 0;
-        fetch.complete = false;
-        fetch.application_verified = false;
-        fetch.handshake_verified = true;
+        let mut fetch = r2o_test_handshake_result();
         fetch.r2o_volume_observation.packet_budget =
             r2o_controller::r2o_volume::R2oVolumePacketBudget::NotMeasured;
         scenarios.push(snapshot(
@@ -58190,6 +58174,22 @@ mod tests {
             super::R2oFamilyRecoveryDecision::Reclassify,
         );
         assert!(super::r2o_discovery_verified_flow_take(&target).is_none());
+    }
+
+    #[cfg(unix)]
+    fn r2o_test_handshake_result() -> FetchResult {
+        FetchResult {
+            tls: None,
+            status: 0,
+            body_bytes: 0,
+            body_expected: None,
+            body_has_length: false,
+            complete: false,
+            application_verified: false,
+            handshake_verified: true,
+            http_outcome: r2o_controller::fetch::R2oFetchHttpOutcome::Neutral,
+            ..r2o_test_fetch_result()
+        }
     }
 
     fn r2o_test_fetch_result() -> FetchResult {
