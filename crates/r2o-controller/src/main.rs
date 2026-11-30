@@ -8999,35 +8999,48 @@ fn http_search_key(target: &r2o_controller::discovery::DiscoveryTarget) -> (Stri
 
 #[cfg(unix)]
 struct R2oLateRxOutcome {
+    key: R2oLateRxKey,
     input: R2oLateRxInput,
     result: r2o_controller::fetch::R2oFetchVolumeRxResult,
 }
 
 #[cfg(unix)]
 struct R2oLateRxWorker {
-    jobs: Option<SyncSender<R2oLateRxInput>>,
+    jobs: Option<SyncSender<(R2oLateRxKey, R2oLateRxInput)>>,
     outcome_sender: SyncSender<R2oLateRxOutcome>,
     outcomes: Receiver<R2oLateRxOutcome>,
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     cancel: Arc<AtomicBool>,
-    active: HashSet<R2oDiscoveryFailureKey>,
+    active: HashSet<R2oLateRxKey>,
     thread: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
-fn r2o_late_rx_failure_key(input: &R2oLateRxInput) -> R2oDiscoveryFailureKey {
-    if let Some(target) = input.discovery_target.as_ref() {
-        return r2o_discovery_failure_key(target);
-    }
-    let family = input.options.ip.map_or(4, |ip| match ip {
-        std::net::IpAddr::V4(_) => 4,
-        std::net::IpAddr::V6(_) => 6,
-    });
-    let endpoint = input.options.ip.map_or_else(
-        || format!(":{}", input.options.port),
-        |ip| std::net::SocketAddr::new(ip, input.options.port).to_string(),
-    );
-    (input.options.name.clone(), 6, family, endpoint)
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct R2oLateRxKey {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    client: std::net::IpAddr,
+    signal: r2o_controller::r2o_late_rx::LateRxSignal,
+    planned: bool,
+    wire_len: Option<usize>,
+    mark: u32,
+    route: Option<[u8; 16]>,
+}
+
+#[cfg(unix)]
+fn r2o_late_rx_failure_key(input: &R2oLateRxInput) -> Option<R2oLateRxKey> {
+    let target = input.discovery_target.as_ref()?;
+    // An unmarked direct measurement uses the ordinary routing table.
+    let mark = input.options.mark.unwrap_or(0);
+    Some(R2oLateRxKey {
+        target: target.clone(),
+        client: input.client,
+        signal: input.signal,
+        planned: input.planned,
+        wire_len: input.options.wire_len,
+        mark,
+        route: r2o_local_probe_scope(target, Some(mark)).map(|scope| scope.path),
+    })
 }
 
 #[cfg(unix)]
@@ -12042,13 +12055,13 @@ impl R2oLateRxWorker {
             let _ = thread.join();
         }
         let (jobs, job_receiver) =
-            mpsc::sync_channel::<R2oLateRxInput>(R2O_LATE_RX_TASK_CAPACITY - 1);
+            mpsc::sync_channel::<(R2oLateRxKey, R2oLateRxInput)>(R2O_LATE_RX_TASK_CAPACITY - 1);
         let outcome_sender = self.outcome_sender.clone();
         let worker_cancel = Arc::clone(&self.cancel);
         let worker_gate = self.measurement_gate.clone();
         let thread = std::thread::spawn(move || {
             loop {
-                let input = match job_receiver.recv_timeout(R2O_ON_DEMAND_WORKER_IDLE) {
+                let (key, input) = match job_receiver.recv_timeout(R2O_ON_DEMAND_WORKER_IDLE) {
                     Ok(input) => input,
                     Err(mpsc::RecvTimeoutError::Timeout)
                     | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -12066,7 +12079,7 @@ impl R2oLateRxWorker {
                     )
                 };
                 if outcome_sender
-                    .send(R2oLateRxOutcome { input, result })
+                    .send(R2oLateRxOutcome { key, input, result })
                     .is_err()
                 {
                     break;
@@ -12081,22 +12094,36 @@ impl R2oLateRxWorker {
         &mut self,
         input: R2oLateRxInput,
         now: std::time::Instant,
-        discovery: Option<&DiscoveryWorker>,
+        discovery: Option<&mut DiscoveryWorker>,
     ) -> bool {
-        if input.discovery_target.as_ref().is_some_and(|target| {
-            discovery.is_some_and(|worker| worker.r2o_late_trigger_blocked(target, now))
-        }) {
+        let Some(failure_key) = r2o_late_rx_failure_key(&input) else {
             return false;
-        }
-        let failure_key = r2o_late_rx_failure_key(&input);
+        };
         if self.active.contains(&failure_key) {
             return false;
+        }
+        if let Some(worker) = discovery {
+            let task = r2o_discovery_task_key(&failure_key.target);
+            let previous = worker
+                .volume_searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .late_episode(&task, &failure_key, &input.options.path, now);
+            if let Some(submitted) = previous {
+                if !submitted {
+                    worker.submit_late_rx(&failure_key);
+                }
+                return false;
+            }
+            if worker.r2o_late_trigger_blocked(&failure_key.target, now) {
+                return false;
+            }
         }
         self.r2o_ensure_worker();
         let Some(jobs) = self.jobs.clone() else {
             return false;
         };
-        match jobs.try_send(input) {
+        match jobs.try_send((failure_key.clone(), input)) {
             Ok(()) => {
                 self.active.insert(failure_key);
                 true
@@ -12119,7 +12146,7 @@ impl R2oLateRxWorker {
 
     fn try_outcome(&mut self) -> Option<R2oLateRxOutcome> {
         let outcome = self.outcomes.try_recv().ok()?;
-        self.active.remove(&r2o_late_rx_failure_key(&outcome.input));
+        self.active.remove(&outcome.key);
         Some(outcome)
     }
 }
@@ -13637,7 +13664,15 @@ struct R2oDiscoveryVolumeSearch {
 #[cfg(unix)]
 struct R2oCarriedRx {
     endpoint: String,
+    late: Option<LateRxEpisode>,
     search: R2oDiscoveryVolumeSearch,
+}
+
+#[cfg(unix)]
+struct LateRxEpisode {
+    key: R2oLateRxKey,
+    last_seen: std::time::Instant,
+    submitted: bool,
 }
 
 #[cfg(unix)]
@@ -13648,6 +13683,13 @@ impl R2oCarriedRx {
         now: std::time::Instant,
     ) -> bool {
         self.endpoint == target.endpoint
+            && self.late.as_ref().is_none_or(|episode| {
+                &episode.key.target == target
+                    && episode.key.route.is_some()
+                    && episode.key.route
+                        == r2o_local_probe_scope(target, Some(episode.key.mark))
+                            .map(|scope| scope.path)
+            })
             && self.search.rx.evidence.is_some()
             && now.saturating_duration_since(self.search.measured_at) < R2O_DISCOVERY_TASK_LIFETIME
     }
@@ -13665,6 +13707,84 @@ struct R2oDiscoveryVolumeSearchCache {
 
 #[cfg(unix)]
 impl R2oDiscoveryVolumeSearchCache {
+    // Reuse the existing RX handoff. Keep only confirmed measurements and
+    // refresh the symptom timestamp independently of the measurement age.
+    fn late_episode(
+        &mut self,
+        task: &R2oDiscoveryTaskKey,
+        key: &R2oLateRxKey,
+        path: &str,
+        now: std::time::Instant,
+    ) -> Option<bool> {
+        let carried = self.carried_rx.get_mut(task)?;
+        let episode = carried.late.as_mut()?;
+        if key.route.is_some()
+            && episode.key == *key
+            && (carried.search.rx.measured_path.as_deref() == Some(path)
+                || carried.search.key.probe_path == path)
+            && now.saturating_duration_since(episode.last_seen) < R2O_DISCOVERY_TASK_LIFETIME
+        {
+            episode.last_seen = now;
+            return Some(episode.submitted);
+        }
+        self.entries
+            .retain(|(target, _)| target != &episode.key.target);
+        self.carried_rx.remove(task);
+        None
+    }
+
+    fn retain_late_rx(
+        &mut self,
+        key: R2oLateRxKey,
+        input: &R2oLateRxInput,
+        rx: r2o_controller::fetch::R2oFetchVolumeRxResult,
+        now: std::time::Instant,
+    ) {
+        let task = r2o_discovery_task_key(&key.target);
+        self.entries.retain(|(target, _)| target != &key.target);
+        if self.carried_rx.len() >= R2O_VOLUME_SEARCH_CACHE_CAPACITY
+            && !self.carried_rx.contains_key(&task)
+            && let Some(oldest) = self
+                .carried_rx
+                .iter()
+                .filter(|(_, c)| c.late.is_some())
+                .min_by_key(|(_, c)| c.search.measured_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.carried_rx.remove(&oldest);
+        }
+        if self.carried_rx.len() < R2O_VOLUME_SEARCH_CACHE_CAPACITY
+            || self.carried_rx.contains_key(&task)
+        {
+            self.carried_rx.insert(
+                task,
+                R2oCarriedRx {
+                    endpoint: key.target.endpoint.clone(),
+                    search: R2oDiscoveryVolumeSearch {
+                        key: R2oDiscoveryVolumeSearchKey {
+                            wire_len: key.wire_len,
+                            send_cap: 0,
+                            probe_path: input.options.path.clone(),
+                            alternate_path: input.alternate_path.clone(),
+                            network_probe: false,
+                            white_name: String::new(),
+                        },
+                        tx: Err("исходящий объём не измерялся".into()),
+                        rx,
+                        measured_at: now,
+                        next_candidate: 0,
+                        tried_plans: Vec::new(),
+                    },
+                    late: Some(LateRxEpisode {
+                        key,
+                        last_seen: now,
+                        submitted: false,
+                    }),
+                },
+            );
+        }
+    }
+
     fn get(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -13715,6 +13835,13 @@ impl R2oDiscoveryVolumeSearchCache {
         target: &r2o_controller::discovery::DiscoveryTarget,
         task_key: &R2oDiscoveryTaskKey,
     ) {
+        if self
+            .carried_rx
+            .get(task_key)
+            .is_some_and(|carried| carried.late.is_some())
+        {
+            return;
+        }
         let Some(index) = self
             .entries
             .iter()
@@ -13730,6 +13857,7 @@ impl R2oDiscoveryVolumeSearchCache {
             self.carried_rx.insert(
                 task_key.clone(),
                 R2oCarriedRx {
+                    late: None,
                     endpoint: measured_target.endpoint,
                     search,
                 },
@@ -13744,6 +13872,26 @@ impl R2oDiscoveryVolumeSearchCache {
         key: &R2oDiscoveryVolumeSearchKey,
         now: std::time::Instant,
     ) -> Option<R2oDiscoveryVolumeSearch> {
+        if let Some(carried) = self.carried_rx.get(task_key)
+            && carried.late.is_some()
+        {
+            let matching_path = carried.search.key.probe_path == key.probe_path
+                || carried.search.rx.measured_path.as_ref() == Some(&key.probe_path);
+            let fresh = matching_path && carried.covers(target, now);
+            if !fresh {
+                return None;
+            }
+            if let Some(resumed) = self.get(target, key, now) {
+                return Some(resumed);
+            }
+            let carried = self.carried_rx.get(task_key)?;
+            let measured = Some({
+                let mut search = carried.search.clone();
+                search.key = key.clone();
+                search
+            });
+            return measured;
+        }
         self.carried_rx
             .remove(task_key)
             .filter(|carried| carried.covers(target, now))
@@ -13758,11 +13906,12 @@ impl R2oDiscoveryVolumeSearchCache {
         key: &R2oDiscoveryVolumeSearchKey,
         now: std::time::Instant,
     ) -> bool {
-        if self
-            .carried_rx
-            .get(task_key)
-            .is_some_and(|carried| carried.covers(target, now))
-        {
+        if self.carried_rx.get(task_key).is_some_and(|carried| {
+            carried.covers(target, now)
+                && (carried.late.is_none()
+                    || carried.search.key.probe_path == key.probe_path
+                    || carried.search.rx.measured_path.as_ref() == Some(&key.probe_path))
+        }) {
             return true;
         }
         self.entries.iter().any(|(candidate, search)| {
@@ -13779,7 +13928,13 @@ impl R2oDiscoveryVolumeSearchCache {
     }
 
     fn forget_carried_rx(&mut self, task_key: &R2oDiscoveryTaskKey) {
-        self.carried_rx.remove(task_key);
+        if self
+            .carried_rx
+            .get(task_key)
+            .is_some_and(|entry| entry.late.is_none())
+        {
+            self.carried_rx.remove(task_key);
+        }
     }
 
     fn insert(
@@ -22069,6 +22224,29 @@ group_block_proven: false,
             .remember_proven_path(host, path, now)
     }
 
+    fn submit_late_rx(&mut self, key: &R2oLateRxKey) -> bool {
+        let task = r2o_discovery_task_key(&key.target);
+        let submitted = self.active.get(&task) == Some(&key.target)
+            || self.queue_after_confirmed_failure_with_planned_and_trigger(
+                key.target.clone(),
+                key.planned,
+                Some(key.signal.suspect_code()),
+            );
+        if submitted
+            && let Some(episode) = self
+                .volume_searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .carried_rx
+                .get_mut(&task)
+                .and_then(|carried| carried.late.as_mut())
+                .filter(|episode| episode.key == *key)
+        {
+            episode.submitted = true;
+        }
+        submitted
+    }
+
     fn prepare_late_rx_resource_paths(&self, input: &mut R2oLateRxInput, catalog: &Catalog) {
         let Some(target) = input.discovery_target.as_ref() else {
             return;
@@ -29516,9 +29694,9 @@ impl ControlClient {
                 }
                 if let Some(outcome) = r2o_late_rx.as_mut().and_then(R2oLateRxWorker::try_outcome) {
                     let host = outcome.input.options.name.clone();
-                    let discovery_target = outcome.input.discovery_target;
+                    let discovery_target = outcome.input.discovery_target.as_ref();
                     let measured_path = outcome.result.measured_path.clone();
-                    if let Some(evidence) = outcome.result.evidence {
+                    if let Some(evidence) = outcome.result.evidence.as_ref() {
                         println!(
                             "парная RX-проверка {host}: обрыв подтверждён по identity/gzip, граница около {} КБ из {} КБ; событие не устанавливает план само по себе",
                             evidence.cut_kb, evidence.expected_kb
@@ -29528,23 +29706,28 @@ impl ControlClient {
                         {
                             worker.remember_proven_resource(&host, path, std::time::Instant::now());
                         }
-                        if let Some(target) = discovery_target
-                            && let Some((worker, _, _, _)) = &mut discovery
-                        {
-                            if worker.is_active(&target) {
+                        if let Some((worker, _, _, _)) = &mut discovery {
+                            let key = &outcome.key;
+                            if key.route.is_some()
+                                && key.route
+                                    == r2o_local_probe_scope(&key.target, Some(key.mark))
+                                        .map(|s| s.path)
+                            {
+                                worker
+                                    .volume_searches
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .retain_late_rx(
+                                        key.clone(),
+                                        &outcome.input,
+                                        outcome.result,
+                                        std::time::Instant::now(),
+                                    );
+                            }
+                            if worker.submit_late_rx(key) {
                                 println!(
-                                    "классификация {} уже выполняется; повторную задачу не создаю",
-                                    target.host
-                                );
-                            } else if worker.queue_after_confirmed_failure(target.clone()) {
-                                println!(
-                                    "подтверждённый RX-обрыв поставил классификацию {} в очередь",
-                                    target.host
-                                );
-                            } else {
-                                println!(
-                                    "классификация {} не поставлена: очередь занята",
-                                    target.host
+                                    "подтверждённый RX-обрыв передан классификации {}",
+                                    key.target.host
                                 );
                             }
                         }
@@ -29554,7 +29737,7 @@ impl ControlClient {
                         // а не ставим полный поиск и не отдыхаем.
                         let mut bootstrap_queued = false;
                         if outcome.result.rx_tls_unavailable
-                            && let Some(target) = discovery_target.as_ref()
+                            && let Some(target) = discovery_target
                             && let Some((discovery, catalog, _, mark)) = discovery.as_mut()
                             && let Some(worker) = family_recovery.as_mut()
                             && !worker.active.contains(target)
@@ -29578,7 +29761,7 @@ impl ControlClient {
                                 "парная RX-проверка {host}: TLS не поднялся — сначала проверяю сохранённый план bootstrap"
                             );
                         } else {
-                            if let Some(target) = discovery_target.as_ref()
+                            if let Some(target) = discovery_target
                                 && let Some((worker, _, _, _)) = &mut discovery
                             {
                                 worker.r2o_record_late_rst_only_cooldown(target);
@@ -31025,7 +31208,7 @@ impl ControlClient {
                                 } else if worker.queue(
                                     input,
                                     now,
-                                    discovery.as_ref().map(|(worker, _, _, _)| worker),
+                                    discovery.as_mut().map(|(worker, _, _, _)| worker),
                                 ) {
                                     println!(
                                         "зависание TCP поставило парную identity/gzip RX-проверку для {host}"
@@ -31105,14 +31288,14 @@ impl ControlClient {
                                 if worker.queue(
                                     input,
                                     now,
-                                    discovery.as_ref().map(|(worker, _, _, _)| worker),
+                                    discovery.as_mut().map(|(worker, _, _, _)| worker),
                                 ) {
                                     println!(
                                         "повтор FIN поставил парную identity/gzip RX-проверку для {client} -> {server}"
                                     );
                                 } else {
                                     println!(
-                                        "парная RX-проверка для {client} -> {server} пропущена: очередь занята или действует десятиминутный предел для имени"
+                                        "парная RX-проверка для {client} -> {server} пропущена: эпизод уже измерен или очередь сейчас недоступна"
                                     );
                                 }
                             }
@@ -31209,7 +31392,7 @@ impl ControlClient {
                                 if worker.queue(
                                     input,
                                     now,
-                                    discovery.as_ref().map(|(worker, _, _, _)| worker),
+                                    discovery.as_mut().map(|(worker, _, _, _)| worker),
                                 ) {
                                     println!(
                                         "поставлена в очередь парная identity/gzip RX-проверка для {} -> {} по {}",
@@ -31217,7 +31400,7 @@ impl ControlClient {
                                     );
                                 } else {
                                     println!(
-                                        "парная RX-проверка для {client} -> {server} пропущена: очередь занята или действует десятиминутный предел для имени"
+                                        "парная RX-проверка для {client} -> {server} пропущена: эпизод уже измерен или очередь сейчас недоступна"
                                     );
                                 }
                             }
@@ -48080,6 +48263,70 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn late_rx_reuses_one_episode_and_reopens_after_a_change() {
+        use r2o_controller::r2o_late_rx::LateRxSignal;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let target = DiscoveryTarget {
+            host: "origin.test".into(),
+            endpoint: "192.0.2.1:443".into(),
+            shape: SHAPE_LEGACY,
+            family: 4,
+            tcp_profile: 1,
+        };
+        let task = super::r2o_discovery_task_key(&target);
+        let key = super::R2oLateRxKey {
+            target: target.clone(),
+            client: "192.0.2.2".parse().unwrap(),
+            signal: LateRxSignal::Reset,
+            planned: false,
+            wire_len: Some(227),
+            mark: 0,
+            route: Some([1; 16]),
+        };
+        let input = super::R2oLateRxInput {
+            options: r2o_controller::fetch::FetchOptions {
+                name: target.host.clone(),
+                ip: Some("192.0.2.1".parse().unwrap()),
+                port: 443,
+                path: "/".into(),
+                deadline: Duration::from_secs(1),
+                tls12: true,
+                wire_len: key.wire_len,
+                mark: None,
+            },
+            discovery_target: Some(target.clone()),
+            alternate_path: None,
+            signal: key.signal,
+            planned: false,
+            client: key.client,
+        };
+        let mut cache = super::R2oDiscoveryVolumeSearchCache::default();
+        let mut changed_shape = key.clone();
+        changed_shape.target.shape = SHAPE_MODERN;
+        for varied in [
+            super::R2oLateRxKey {
+                route: Some([2; 16]),
+                ..key.clone()
+            },
+            super::R2oLateRxKey {
+                signal: LateRxSignal::FinRetry,
+                ..key.clone()
+            },
+            changed_shape,
+        ] {
+            cache.retain_late_rx(key.clone(), &input, Default::default(), now);
+            for _ in 0..24 {
+                assert_eq!(cache.late_episode(&task, &key, "/", now), Some(false));
+                cache.forget_carried_rx(&task);
+            }
+            assert_eq!(cache.late_episode(&task, &varied, "/", now), None);
+            assert_eq!(cache.late_episode(&task, &key, "/", now), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn late_rx_worker_exits_idle_and_restarts_on_queue() {
         use std::time::{Duration, Instant};
 
@@ -48114,7 +48361,16 @@ mod tests {
                 wire_len: None,
                 mark: None,
             },
-            discovery_target: None,
+            discovery_target: Some(DiscoveryTarget {
+                host: "idle-rx.example".into(),
+                endpoint: "127.0.0.1:1".into(),
+                family: 4,
+                shape: SHAPE_LEGACY,
+                tcp_profile: 0,
+            }),
+            client: std::net::Ipv4Addr::LOCALHOST.into(),
+            signal: r2o_controller::r2o_late_rx::LateRxSignal::Reset,
+            planned: false,
             alternate_path: None,
         };
         assert!(worker.queue(input, Instant::now(), None));
@@ -58728,6 +58984,7 @@ mod tests {
             cache.carried_rx.insert(
                 task_key.clone(),
                 super::R2oCarriedRx {
+                    late: None,
                     endpoint: target.endpoint.clone(),
                     search: volume_search(4, vec!["carried".into()]),
                 },
@@ -59781,6 +60038,7 @@ group_block_proven: false,
             cache.carried_rx.insert(
                 task.clone(),
                 super::R2oCarriedRx {
+                    late: None,
                     endpoint: target.endpoint.clone(),
                     search: super::R2oDiscoveryVolumeSearch {
                         key: key.clone(),

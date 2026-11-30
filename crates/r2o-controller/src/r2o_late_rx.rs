@@ -20,7 +20,27 @@ const R2O_LATE_RX_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_
 /// привязку к серверному IP однозначной для recheck без полного ClientHello.
 const R2O_RECENT_TARGET_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LateRxSignal {
+    Reset,
+    FinRetry,
+    Stall { server_hello: bool, packets: u32 },
+}
+
+impl LateRxSignal {
+    pub fn suspect_code(self) -> u8 {
+        match self {
+            Self::Reset => 5,
+            Self::FinRetry => 6,
+            Self::Stall { .. } => 8,
+        }
+    }
+}
+
 pub struct R2oLateRxInput {
+    pub signal: LateRxSignal,
+    pub planned: bool,
+    pub client: IpAddr,
     pub options: FetchOptions,
     pub discovery_target: Option<DiscoveryTarget>,
     pub alternate_path: Option<String>,
@@ -167,7 +187,14 @@ impl R2oLateRxCache {
         mark: Option<u32>,
         now: Instant,
     ) -> Option<R2oLateRxInput> {
-        self.take_for_flow(&reset.key, reset.client_is_low, mark, now)
+        self.take_for_flow(
+            &reset.key,
+            reset.client_is_low,
+            mark,
+            now,
+            LateRxSignal::Reset,
+            reset.planned,
+        )
     }
 
     /// Fallback для RST после TLS app-data, когда точного ClientHello потока
@@ -209,8 +236,7 @@ impl R2oLateRxCache {
             return None;
         }
         let (host, (_, key, hello)) = candidates.into_iter().next()?;
-        let mut target = DiscoveryTarget::from_event(&hello)?;
-        target.endpoint = std::net::SocketAddr::new(server_ip, server_port).to_string();
+        let target = exact_rx_target(&hello, &host, server_ip, server_port)?;
         let shape = hello.shape?;
         let options = FetchOptions {
             name: host,
@@ -225,6 +251,9 @@ impl R2oLateRxCache {
         options.validate().ok()?;
         self.entries.remove(&key);
         Some(R2oLateRxInput {
+            signal: LateRxSignal::Reset,
+            planned: reset.planned,
+            client: r2o_server_endpoint(&reset.key, !reset.client_is_low)?.1,
             discovery_target: Some(target),
             options,
             alternate_path: None,
@@ -237,7 +266,17 @@ impl R2oLateRxCache {
         mark: Option<u32>,
         now: Instant,
     ) -> Option<R2oLateRxInput> {
-        self.take_for_flow(&event.key, event.client_is_low, mark, now)
+        self.take_for_flow(
+            &event.key,
+            event.client_is_low,
+            mark,
+            now,
+            LateRxSignal::Stall {
+                server_hello: event.server_hello,
+                packets: event.estimated_packets,
+            },
+            event.planned,
+        )
     }
 
     /// Цель для recheck планового позднего RST, когда полного ClientHello нет.
@@ -305,7 +344,14 @@ impl R2oLateRxCache {
         mark: Option<u32>,
         now: Instant,
     ) -> Option<R2oLateRxInput> {
-        self.take_for_flow(&event.key, event.client_is_low, mark, now)
+        self.take_for_flow(
+            &event.key,
+            event.client_is_low,
+            mark,
+            now,
+            LateRxSignal::FinRetry,
+            event.planned,
+        )
     }
 
     pub fn discovery_target_for_tcp_silence(
@@ -332,6 +378,8 @@ impl R2oLateRxCache {
         client_is_low: bool,
         mark: Option<u32>,
         now: Instant,
+        signal: LateRxSignal,
+        planned: bool,
     ) -> Option<R2oLateRxInput> {
         self.expire(now);
         let (hello, captured) = self.entries.remove(key)?;
@@ -340,7 +388,7 @@ impl R2oLateRxCache {
         }
         let (_, ip, port) = r2o_server_endpoint(&hello.key, client_is_low)?;
         let host = r2o_cached_hello_host(&hello)?;
-        let discovery_target = DiscoveryTarget::from_event(&hello);
+        let discovery_target = exact_rx_target(&hello, &host, ip, port)?;
         let options = FetchOptions {
             name: host,
             ip: Some(ip),
@@ -353,7 +401,10 @@ impl R2oLateRxCache {
         };
         options.validate().ok()?;
         Some(R2oLateRxInput {
-            discovery_target,
+            signal,
+            planned,
+            client: r2o_server_endpoint(key, !client_is_low)?.1,
+            discovery_target: Some(discovery_target),
             options,
             alternate_path: None,
         })
@@ -364,6 +415,23 @@ impl R2oLateRxCache {
             now.saturating_duration_since(*captured) < R2O_LATE_RX_FALLBACK_TTL
         });
     }
+}
+
+// The reset identifies the server end. A public suffix is only needed for
+// domain grouping, not for a measurement of a validated SNI at one endpoint.
+fn exact_rx_target(
+    hello: &HelloEvent,
+    host: &str,
+    ip: IpAddr,
+    port: u16,
+) -> Option<DiscoveryTarget> {
+    Some(DiscoveryTarget {
+        host: host.to_owned(),
+        endpoint: std::net::SocketAddr::new(ip, port).to_string(),
+        family: hello.key[0],
+        shape: hello.shape?,
+        tcp_profile: r2k_core::control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp),
+    })
 }
 
 fn r2o_cached_hello_host(hello: &HelloEvent) -> Option<String> {
@@ -483,6 +551,29 @@ mod tests {
         assert!(cache.voice_recheck_due(&input, &reset, now + Duration::from_secs(20)));
         reset.key[34] += 1;
         assert!(!cache.voice_recheck_due(&input, &reset, now + Duration::from_secs(42)));
+    }
+
+    #[test]
+    fn exact_late_reset_preserves_private_sni_and_direction() {
+        let now = Instant::now();
+        let mut cache = R2oLateRxCache::default();
+        let mut hello = hello(SHAPE_LEGACY, true, Some(227));
+        hello.host = Some(b"origin.test".to_vec());
+        assert!(super::DiscoveryTarget::from_event(&hello).is_none());
+        assert!(cache.capture(&hello, now));
+        let reset = R2oTcpRstAfterAppEvent {
+            key: hello.key,
+            client_is_low: true,
+            planned: false,
+        };
+        let input = cache.take_for_rst(&reset, None, now).unwrap();
+        let target = input.discovery_target.unwrap();
+        assert_eq!(target.host, "origin.test");
+        assert_eq!(
+            target.endpoint,
+            std::net::SocketAddr::new(input.options.ip.unwrap(), input.options.port).to_string()
+        );
+        assert_eq!(target.shape, SHAPE_LEGACY);
     }
 
     #[test]

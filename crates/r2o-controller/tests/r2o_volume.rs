@@ -40,6 +40,29 @@ fn r2o_gzip_result(body_bytes: u64, data_packets: u32, complete: bool) -> R2oVol
 }
 
 #[test]
+fn local_read_limit_does_not_confirm_a_network_cut() {
+    let first = r2o_identity_cut(16 * 1024, 22);
+    let limited = R2oVolumeObservation {
+        local_limit: true,
+        ..first
+    };
+    let gzip = r2o_gzip_result(8192, 22, true);
+    assert!(!r2o_volume_rx_partial(&limited));
+    assert!(r2o_volume_rx_evidence(&first, &limited, &gzip).is_none());
+    assert!(
+        r2o_volume_rx_evidence(
+            &first,
+            &first,
+            &R2oVolumeObservation {
+                local_limit: true,
+                ..gzip
+            }
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn r2o_rx_вердикт_требует_двух_совпавших_обрывов_и_контроля_gzip() {
     let first = r2o_identity_cut(20 * 1024, 25);
     let second = r2o_identity_cut(21 * 1024, 26);

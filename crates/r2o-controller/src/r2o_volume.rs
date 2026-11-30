@@ -74,7 +74,8 @@ pub struct R2oVolumeRxEvidence {
 /// Определяет подозрение на обрыв только по одному измерению.
 pub fn r2o_volume_rx_partial(observation: &R2oVolumeObservation) -> bool {
     r2o_volume_rx_wire_partial(observation)
-        || ((200..300).contains(&observation.status)
+        || (!observation.local_limit
+            && (200..300).contains(&observation.status)
             && !observation.body_complete
             && observation.body_encoding == R2oVolumeRxEncoding::Identity
             && observation.body_framing_valid
@@ -199,7 +200,10 @@ fn r2o_volume_rx_body_evidence(
     second: &R2oVolumeObservation,
     gzip: &R2oVolumeObservation,
 ) -> Option<R2oVolumeRxEvidence> {
-    if !(200..300).contains(&first.status)
+    if first.local_limit
+        || second.local_limit
+        || gzip.local_limit
+        || !(200..300).contains(&first.status)
         || !(200..300).contains(&second.status)
         || first.body_complete
         || second.body_complete
