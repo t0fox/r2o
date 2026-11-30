@@ -10506,34 +10506,36 @@ mod app {
             assert!(второй_обмен.server_hello);
         }
 
+        fn tcp_journal_packet(
+            source: ([u8; 4], u16),
+            destination: ([u8; 4], u16),
+            flags: u8,
+            ttl: u8,
+            sequence: u32,
+            acknowledgment: u32,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut packet = vec![0; 40 + payload.len()];
+            let packet_len = packet.len() as u16;
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&packet_len.to_be_bytes());
+            packet[8] = ttl;
+            packet[9] = 6;
+            packet[12..16].copy_from_slice(&source.0);
+            packet[16..20].copy_from_slice(&destination.0);
+            packet[20..22].copy_from_slice(&source.1.to_be_bytes());
+            packet[22..24].copy_from_slice(&destination.1.to_be_bytes());
+            packet[24..28].copy_from_slice(&sequence.to_be_bytes());
+            packet[28..32].copy_from_slice(&acknowledgment.to_be_bytes());
+            packet[32] = 0x50;
+            packet[33] = flags;
+            packet[34..36].copy_from_slice(&4096_u16.to_be_bytes());
+            packet[40..].copy_from_slice(payload);
+            packet
+        }
+
         #[test]
         fn r2o_передаёт_снятый_чужой_rst_из_runtime_в_общий_журнал() {
-            fn пакет_tcp(
-                source: ([u8; 4], u16),
-                destination: ([u8; 4], u16),
-                flags: u8,
-                ttl: u8,
-                sequence: u32,
-                payload: &[u8],
-            ) -> Vec<u8> {
-                let mut packet = vec![0; 40 + payload.len()];
-                let packet_len = packet.len() as u16;
-                packet[0] = 0x45;
-                packet[2..4].copy_from_slice(&packet_len.to_be_bytes());
-                packet[8] = ttl;
-                packet[9] = 6;
-                packet[12..16].copy_from_slice(&source.0);
-                packet[16..20].copy_from_slice(&destination.0);
-                packet[20..22].copy_from_slice(&source.1.to_be_bytes());
-                packet[22..24].copy_from_slice(&destination.1.to_be_bytes());
-                packet[24..28].copy_from_slice(&sequence.to_be_bytes());
-                packet[32] = 0x50;
-                packet[33] = flags;
-                packet[34..36].copy_from_slice(&4096_u16.to_be_bytes());
-                packet[40..].copy_from_slice(payload);
-                packet
-            }
-
             let клиент: ([u8; 4], u16) = ([192, 0, 2, 10], 41000);
             let сервер: ([u8; 4], u16) = ([198, 51, 100, 20], 443);
             let mut client_hello = vec![0x16, 0x03, 0x03, 0, 47, 1, 0, 0, 43, 0x03, 0x03];
@@ -10566,9 +10568,9 @@ mod app {
                 r2k_core::control::PROTOCOL_VERSION
             );
             for packet in [
-                пакет_tcp(клиент, сервер, 0x02, 64, 700, &[]),
-                пакет_tcp(сервер, клиент, 0x12, 124, 900, &[]),
-                пакет_tcp(клиент, сервер, 0x18, 64, 700, &client_hello),
+                tcp_journal_packet(клиент, сервер, 0x02, 64, 700, 0, &[]),
+                tcp_journal_packet(сервер, клиент, 0x12, 124, 900, 701, &[]),
+                tcp_journal_packet(клиент, сервер, 0x18, 64, 701, 901, &client_hello),
             ] {
                 super::decide_with_tcp_session(
                     &mut sessions,
@@ -10588,7 +10590,7 @@ mod app {
             ключ[37] = 6;
             sessions.mark_plan_done(&ключ);
 
-            let mut сброс = пакет_tcp(сервер, клиент, 0x14, 127, 900, &[]);
+            let mut сброс = tcp_journal_packet(сервер, клиент, 0x14, 127, 901, 701, &[]);
             сброс[4..6].copy_from_slice(&900_u16.to_be_bytes());
             assert_eq!(
                 super::decide_with_tcp_session(
@@ -10656,32 +10658,6 @@ mod app {
 
         #[test]
         fn r2o_передаёт_ранний_rst_в_общий_журнал() {
-            fn пакет_tcp(
-                source: ([u8; 4], u16),
-                destination: ([u8; 4], u16),
-                flags: u8,
-                ttl: u8,
-                sequence: u32,
-                payload: &[u8],
-            ) -> Vec<u8> {
-                let mut packet = vec![0; 40 + payload.len()];
-                let packet_len = packet.len() as u16;
-                packet[0] = 0x45;
-                packet[2..4].copy_from_slice(&packet_len.to_be_bytes());
-                packet[8] = ttl;
-                packet[9] = 6;
-                packet[12..16].copy_from_slice(&source.0);
-                packet[16..20].copy_from_slice(&destination.0);
-                packet[20..22].copy_from_slice(&source.1.to_be_bytes());
-                packet[22..24].copy_from_slice(&destination.1.to_be_bytes());
-                packet[24..28].copy_from_slice(&sequence.to_be_bytes());
-                packet[32] = 0x50;
-                packet[33] = flags;
-                packet[34..36].copy_from_slice(&4096_u16.to_be_bytes());
-                packet[40..].copy_from_slice(payload);
-                packet
-            }
-
             let клиент: ([u8; 4], u16) = ([192, 0, 2, 10], 41000);
             let сервер: ([u8; 4], u16) = ([198, 51, 100, 20], 443);
             let mut sni = Vec::new();
@@ -10713,9 +10689,9 @@ mod app {
             let mut control = None;
             let origin = Instant::now();
             for packet in [
-                пакет_tcp(клиент, сервер, 0x02, 64, 700, &[]),
-                пакет_tcp(сервер, клиент, 0x12, 124, 900, &[]),
-                пакет_tcp(клиент, сервер, 0x18, 64, 701, &client_hello),
+                tcp_journal_packet(клиент, сервер, 0x02, 64, 700, 0, &[]),
+                tcp_journal_packet(сервер, клиент, 0x12, 124, 900, 701, &[]),
+                tcp_journal_packet(клиент, сервер, 0x18, 64, 701, 901, &client_hello),
             ] {
                 super::decide_with_tcp_session(
                     &mut sessions,
@@ -10727,7 +10703,7 @@ mod app {
                 );
             }
 
-            let mut сброс = пакет_tcp(сервер, клиент, 0x14, 127, 900, &[]);
+            let mut сброс = tcp_journal_packet(сервер, клиент, 0x14, 127, 901, 701, &[]);
             сброс[1] = 0x2e;
             сброс[4..6].copy_from_slice(&0x5a17_u16.to_be_bytes());
             assert_eq!(
