@@ -8181,6 +8181,7 @@ struct PlainDnsRoute {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PlainDnsVerdict {
     Direct,
+    Negative(u16),
     Rejected,
     NoAnswer,
     MissingExecution,
@@ -8195,7 +8196,9 @@ impl PlainDnsVerdict {
     fn evidence(self, transport: u8) -> Evidence {
         let (result, applied) = match self {
             Self::Confirmed | Self::RouteVerified => (ResultKind::ProtocolResponse, true),
-            Self::Direct | Self::MissingExecution => (ResultKind::ProtocolResponse, false),
+            Self::Direct | Self::Negative(_) | Self::MissingExecution => {
+                (ResultKind::ProtocolResponse, false)
+            }
             Self::RouteTimeout => (ResultKind::Unknown, true),
             Self::Rejected | Self::NoAnswer | Self::RouteNotApplied => (ResultKind::Unknown, false),
         };
@@ -8234,6 +8237,7 @@ fn run_plain_dns_discovery(
         match probe_plain_dns_udp_on(&socket, direct_id, REPLY_TIMEOUT)? {
             PlainDnsReply::Answer if job.route.is_none() => return Ok(PlainDnsVerdict::Direct),
             PlainDnsReply::Answer => direct_answers += 1,
+            PlainDnsReply::Negative(rcode) => return Ok(PlainDnsVerdict::Negative(rcode)),
             PlainDnsReply::Rejected => return Ok(PlainDnsVerdict::Rejected),
             PlainDnsReply::Timeout => {}
         }
@@ -8284,6 +8288,7 @@ fn run_plain_dns_discovery(
         // Контроль с той же меткой и тем же кортежем отличается только DNS ID.
         match probe_plain_dns_udp_on(&socket, id ^ 3, REPLY_TIMEOUT)? {
             PlainDnsReply::Answer => return Ok(PlainDnsVerdict::Direct),
+            PlainDnsReply::Negative(rcode) => return Ok(PlainDnsVerdict::Negative(rcode)),
             PlainDnsReply::Rejected => return Ok(PlainDnsVerdict::Rejected),
             PlainDnsReply::Timeout => {}
         }
@@ -8322,6 +8327,7 @@ fn run_plain_dns_tcp_discovery(
         match probe_plain_dns_tcp_on(&mut stream, direct_id, TIMEOUT)? {
             PlainDnsReply::Answer if job.route.is_none() => return Ok(PlainDnsVerdict::Direct),
             PlainDnsReply::Answer => direct_answers += 1,
+            PlainDnsReply::Negative(rcode) => return Ok(PlainDnsVerdict::Negative(rcode)),
             PlainDnsReply::Rejected => return Ok(PlainDnsVerdict::Rejected),
             PlainDnsReply::Timeout => {}
         }
@@ -8409,6 +8415,7 @@ fn recheck_plain_dns_route(
         }
         let (local, reply) = exchange(id)?;
         match reply {
+            PlainDnsReply::Negative(rcode) => return Ok(PlainDnsVerdict::Negative(rcode)),
             PlainDnsReply::Rejected => return Ok(PlainDnsVerdict::Rejected),
             PlainDnsReply::Timeout => locals.push(local),
             PlainDnsReply::Answer => {
@@ -8495,6 +8502,7 @@ fn verify_plain_dns_execution(
 ) -> Result<PlainDnsVerdict, Box<dyn Error>> {
     use r2o_controller::dns_health::PlainDnsReply;
     match reply {
+        PlainDnsReply::Negative(rcode) => return Ok(PlainDnsVerdict::Negative(rcode)),
         PlainDnsReply::Rejected => return Ok(PlainDnsVerdict::Rejected),
         PlainDnsReply::Timeout => return Ok(PlainDnsVerdict::NoAnswer),
         PlainDnsReply::Answer => {}
@@ -29802,6 +29810,12 @@ impl ControlClient {
                                 }
                                 Ok(PlainDnsVerdict::Rejected) => {
                                     println!("{target}: получен некорректный DNS-ответ")
+                                }
+                                Ok(PlainDnsVerdict::Negative(0)) => {
+                                    println!("{target}: DNS-ответ без запрошенной записи")
+                                }
+                                Ok(PlainDnsVerdict::Negative(rcode)) => {
+                                    println!("{target}: отрицательный DNS-ответ (RCODE {rcode})")
                                 }
                                 Ok(PlainDnsVerdict::NoAnswer) => {
                                     println!("{target}: кандидат не получил DNS-ответ в срок")

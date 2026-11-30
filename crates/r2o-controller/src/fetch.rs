@@ -2129,11 +2129,13 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     .get(2..4)
                     .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
                     .unwrap_or(0);
-                let valid = crate::dns_health::dns_probe_reply(&body, id);
-                if !valid {
-                    reason = Some("DoT: DNS body не подтверждён".into());
+                if let Some((_, detail)) = crate::dns_health::dns_probe_status(&body, id).failure()
+                {
+                    reason = Some(format!("DoT: {detail}"));
+                    false
+                } else {
+                    true
                 }
-                valid
             }
             Err(error) => {
                 reason = Some(error);
@@ -2541,14 +2543,23 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             let mut types = header_values(headers, b"content-type");
             let type_ok = types.next().is_some_and(|value| query.accepts_type(value))
                 && types.next().is_none();
-            complete
+            if complete
                 && parser.status() == 200
                 && type_ok
                 && peer_name_ok == Some(true)
-                && r2o_doh_body_tap.as_ref().is_some_and(|tap| {
-                    tap.prefix().len() as u64 == parser.body_bytes()
-                        && query.validate_reply(tap.prefix())
-                })
+                && let Some(tap) = r2o_doh_body_tap
+                    .as_ref()
+                    .filter(|tap| tap.prefix().len() as u64 == parser.body_bytes())
+            {
+                if let Some((_, detail)) = query.reply_status(tap.prefix()).failure() {
+                    reason = Some(format!("DoH: {detail}"));
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
         } else {
             false
         };

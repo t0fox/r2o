@@ -76,15 +76,16 @@ impl DohQuery {
         }
     }
 
-    pub(crate) fn validate_reply(&self, body: &[u8]) -> bool {
+    pub(crate) fn reply_status(&self, body: &[u8]) -> DnsMessageStatus {
         if body.len() > DOH_BODY_MAX {
-            return false;
+            return DnsMessageStatus::Invalid;
         }
         match self {
-            Self::Message(query) => query
-                .get(..2)
-                .is_some_and(|id| dns_probe_reply(body, u16::from_be_bytes([id[0], id[1]]))),
-            Self::Json => doh_json_reply(body),
+            Self::Message(query) => match dns16(query, 0) {
+                Some(id) => dns_probe_status(body, id),
+                None => DnsMessageStatus::Invalid,
+            },
+            Self::Json => doh_json_status(body),
         }
     }
 
@@ -123,7 +124,7 @@ fn doh_parameter_matches(key: &str, name: &str) -> bool {
     }) && bytes.next().is_none()
 }
 
-fn doh_json_reply(body: &[u8]) -> bool {
+fn doh_json_status(body: &[u8]) -> DnsMessageStatus {
     #[derive(serde::Deserialize)]
     struct Question<'a> {
         name: &'a str,
@@ -164,13 +165,16 @@ fn doh_json_reply(body: &[u8]) -> bool {
             })
     }
     let Ok(response) = serde_json::from_slice::<Response<'_>>(body) else {
-        return false;
+        return DnsMessageStatus::Invalid;
     };
-    if response.status != 0
+    if response.status > 4095
         || response.truncated
         || !matches!(response.questions.as_slice(), [question] if question.kind == 1 && same_name(question.name, DNS_PROBE_NAME))
     {
-        return false;
+        return DnsMessageStatus::Invalid;
+    }
+    if response.status != 0 || response.answers.is_empty() {
+        return DnsMessageStatus::Negative(response.status as u16);
     }
     let mut name = DNS_PROBE_NAME;
     for _ in &response.answers {
@@ -179,17 +183,18 @@ fn doh_json_reply(body: &[u8]) -> bool {
                 && same_name(record.name, name)
                 && record.data.parse::<std::net::Ipv4Addr>().is_ok()
         }) {
-            return true;
+            return DnsMessageStatus::Answer;
         }
         let Some(alias) = response.answers.iter().find(|record| {
             record.kind == 5 && same_name(record.name, name) && valid_name(record.data)
         }) else {
-            return false;
+            return DnsMessageStatus::Invalid;
         };
         name = alias.data;
     }
-    false
+    DnsMessageStatus::Invalid
 }
+
 const DNS_FRAME_MAX: usize = 4096;
 /// C `dns_query[2..4]` для DoH: `0x5a71`.
 pub const DNS_QUERY_ID_DOH: u16 = 0x5a71;
@@ -203,6 +208,7 @@ pub enum DnsHealthFailure {
     Network,
     Certificate,
     Server,
+    NegativeAnswer,
     DnsResponse,
 }
 
@@ -215,7 +221,35 @@ impl DnsHealthFailure {
             Self::Network => "network",
             Self::Certificate => "certificate",
             Self::Server => "server",
+            Self::NegativeAnswer => "negative_answer",
             Self::DnsResponse => "dns_response",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DnsMessageStatus {
+    Answer,
+    Negative(u16),
+    Invalid,
+}
+
+impl DnsMessageStatus {
+    pub(crate) fn failure(self) -> Option<(DnsHealthFailure, String)> {
+        match self {
+            Self::Answer => None,
+            Self::Negative(0) => Some((
+                DnsHealthFailure::NegativeAnswer,
+                "DNS-ответ без запрошенной записи".into(),
+            )),
+            Self::Negative(rcode) => Some((
+                DnsHealthFailure::NegativeAnswer,
+                format!("отрицательный DNS-ответ (RCODE {rcode})"),
+            )),
+            Self::Invalid => Some((
+                DnsHealthFailure::DnsResponse,
+                "некорректный DNS-ответ".into(),
+            )),
         }
     }
 }
@@ -332,8 +366,19 @@ pub fn dns_query_message(id: u16) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlainDnsReply {
     Answer,
+    Negative(u16),
     Rejected,
     Timeout,
+}
+
+impl From<DnsMessageStatus> for PlainDnsReply {
+    fn from(status: DnsMessageStatus) -> Self {
+        match status {
+            DnsMessageStatus::Answer => Self::Answer,
+            DnsMessageStatus::Negative(rcode) => Self::Negative(rcode),
+            DnsMessageStatus::Invalid => Self::Rejected,
+        }
+    }
 }
 
 /// Проверяем DNS на том же подключённом сокете, который защищён пробой.
@@ -361,13 +406,11 @@ pub fn probe_plain_dns_udp_on(
             // Поздний ответ на контрольный запрос не относится к кандидату.
             Ok(length) if dns16(&bytes[..length], 0) != Some(id) => {}
             Ok(length) => {
-                return Ok(
-                    if length <= DNS_FRAME_MAX && dns_probe_reply(&bytes[..length], id) {
-                        PlainDnsReply::Answer
-                    } else {
-                        PlainDnsReply::Rejected
-                    },
-                );
+                return Ok(if length <= DNS_FRAME_MAX {
+                    dns_probe_status(&bytes[..length], id).into()
+                } else {
+                    PlainDnsReply::Rejected
+                });
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
@@ -399,17 +442,12 @@ pub fn probe_plain_dns_tcp_on(
         }
         let mut body = [0; DNS_FRAME_MAX];
         read_plain_dns_tcp_exact(stream, &mut body[..length], deadline)?;
-        Ok(if dns_probe_reply(&body[..length], id) {
-            PlainDnsReply::Answer
-        } else {
-            PlainDnsReply::Rejected
-        })
+        Ok(dns_probe_status(&body[..length], id).into())
     })();
     match read {
         Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
             Ok(PlainDnsReply::Timeout)
         }
-        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(PlainDnsReply::Rejected),
         result => result,
     }
 }
@@ -497,23 +535,28 @@ fn dns_name(bytes: &[u8], start: usize) -> Option<(String, usize)> {
 /// C `dns_probe_reply` (`verify.c:2000-2020`): проверка ID, QR/opcode/TC/rcode,
 /// QDCOUNT/ANCOUNT, вопроса и A-записи в ответе.
 pub fn dns_probe_reply(message: &[u8], id: u16) -> bool {
+    dns_probe_status(message, id) == DnsMessageStatus::Answer
+}
+
+pub(crate) fn dns_probe_status(message: &[u8], id: u16) -> DnsMessageStatus {
+    use DnsMessageStatus::{Answer, Invalid, Negative};
+    let flags = dns16(message, 2).unwrap_or_default();
     if message.len() < 12
         || dns16(message, 0) != Some(id)
-        || dns16(message, 2).is_none_or(|flags| flags & 0xfa0f != 0x8000)
+        || flags & 0xfa00 != 0x8000
         || dns16(message, 4) != Some(1)
-        || dns16(message, 6).is_none_or(|answers| answers == 0)
     {
-        return false;
+        return Invalid;
     }
     let Some((question, mut position)) = dns_name(message, 12) else {
-        return false;
+        return Invalid;
     };
     if question != "example.com"
         || message.len().saturating_sub(position) < 4
         || dns16(message, position) != Some(1)
         || dns16(message, position + 2) != Some(1)
     {
-        return false;
+        return Invalid;
     }
     position += 4;
     let answers = usize::from(dns16(message, 6).unwrap_or(0));
@@ -523,20 +566,20 @@ pub fn dns_probe_reply(message: &[u8], id: u16) -> bool {
     // C не имеет явного предела; 128 — верхняя граница проверенного набора и
     // защита от бессмысленно больших счётчиков в health-пробе.
     if records > 128 {
-        return false;
+        return Invalid;
     }
     let mut have_address = false;
     for index in 0..records {
         let Some((name, next)) = dns_name(message, position) else {
-            return false;
+            return Invalid;
         };
         position = next;
         if message.len().saturating_sub(position) < 10 {
-            return false;
+            return Invalid;
         }
         let rdlen = usize::from(dns16(message, position + 8).unwrap_or(0));
         if rdlen > message.len().saturating_sub(position).saturating_sub(10) {
-            return false;
+            return Invalid;
         }
         if index < answers
             && name == "example.com"
@@ -548,7 +591,17 @@ pub fn dns_probe_reply(message: &[u8], id: u16) -> bool {
         }
         position += 10 + rdlen;
     }
-    position == message.len() && have_address
+    if position != message.len() {
+        return Invalid;
+    }
+    let rcode = flags & 0x000f;
+    if rcode != 0 || answers == 0 {
+        Negative(rcode)
+    } else if have_address {
+        Answer
+    } else {
+        Invalid
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -566,12 +619,12 @@ struct DohResponse {
     status: i32,
     #[cfg(test)]
     body_bytes: usize,
-    body_expected: usize,
     #[cfg(test)]
     has_length: bool,
     #[cfg(test)]
     chunked: bool,
     dns_reply: bool,
+    negative: bool,
     reason: String,
 }
 
@@ -757,12 +810,12 @@ fn doh_response_parse(response: &[u8], query: &DohQuery) -> DohResponse {
             status: 0,
             #[cfg(test)]
             body_bytes: 0,
-            body_expected: 0,
             #[cfg(test)]
             has_length: false,
             #[cfg(test)]
             chunked: false,
             dns_reply: false,
+            negative: false,
             reason: "DoH: некорректные HTTP заголовки".into(),
         };
     };
@@ -780,12 +833,12 @@ fn doh_response_parse(response: &[u8], query: &DohQuery) -> DohResponse {
             status: headers.status,
             #[cfg(test)]
             body_bytes: 0,
-            body_expected: 0,
             #[cfg(test)]
             has_length: false,
             #[cfg(test)]
             chunked: false,
             dns_reply: false,
+            negative: false,
             reason: format!("DoH: HTTP {}", headers.status),
         };
     }
@@ -799,18 +852,18 @@ fn doh_response_parse(response: &[u8], query: &DohQuery) -> DohResponse {
         }
         if response.len().saturating_sub(body_offset) < headers.body_len {
             return DohResponse {
-                state: DohState::Invalid,
+                state: DohState::NeedMore,
                 #[cfg(test)]
                 rc: -1,
                 status: headers.status,
                 #[cfg(test)]
                 body_bytes: 0,
-                body_expected: headers.body_len,
                 #[cfg(test)]
                 has_length: false,
                 #[cfg(test)]
                 chunked: false,
                 dns_reply: false,
+                negative: false,
                 reason: "DoH: неполный или слишком большой DNS body".into(),
             };
         }
@@ -827,12 +880,12 @@ fn doh_response_parse(response: &[u8], query: &DohQuery) -> DohResponse {
             status: headers.status,
             #[cfg(test)]
             body_bytes: 0,
-            body_expected: 0,
             #[cfg(test)]
             has_length: false,
             #[cfg(test)]
             chunked: false,
             dns_reply: false,
+            negative: false,
             reason: "DoH: DNS body не завершён".into(),
         },
         Err(()) => invalid_doh("DoH: некорректный chunked body"),
@@ -847,18 +900,18 @@ fn invalid_doh(reason: &str) -> DohResponse {
         status: 0,
         #[cfg(test)]
         body_bytes: 0,
-        body_expected: 0,
         #[cfg(test)]
         has_length: false,
         #[cfg(test)]
         chunked: false,
         dns_reply: false,
+        negative: false,
         reason: reason.into(),
     }
 }
 
 fn finish_doh(body: &[u8], headers: DohHeaders, query: &DohQuery) -> DohResponse {
-    if !query.validate_reply(body) {
+    if let Some((failure, reason)) = query.reply_status(body).failure() {
         return DohResponse {
             state: DohState::Invalid,
             #[cfg(test)]
@@ -866,13 +919,13 @@ fn finish_doh(body: &[u8], headers: DohHeaders, query: &DohQuery) -> DohResponse
             status: headers.status,
             #[cfg(test)]
             body_bytes: body.len(),
-            body_expected: headers.body_len,
             #[cfg(test)]
             has_length: headers.has_length,
             #[cfg(test)]
             chunked: headers.chunked,
             dns_reply: false,
-            reason: "DoH: HTTP завершён, DNS-ответ некорректен".into(),
+            negative: failure == DnsHealthFailure::NegativeAnswer,
+            reason: format!("DoH: {reason}"),
         };
     }
     DohResponse {
@@ -882,16 +935,12 @@ fn finish_doh(body: &[u8], headers: DohHeaders, query: &DohQuery) -> DohResponse
         status: headers.status,
         #[cfg(test)]
         body_bytes: body.len(),
-        body_expected: if headers.has_length {
-            headers.body_len
-        } else {
-            body.len()
-        },
         #[cfg(test)]
         has_length: headers.has_length,
         #[cfg(test)]
         chunked: headers.chunked,
         dns_reply: true,
+        negative: false,
         reason: match query {
             DohQuery::Message(_) => "DoH: корректный RFC 8484 DNS-ответ",
             DohQuery::Json => "DoH JSON: получен корректный DNS-ответ",
@@ -1385,7 +1434,12 @@ impl DohHttp2 {
                 }
                 let mut recv = response.into_body();
                 while let Some(chunk) = recv.data().await {
-                    let chunk = chunk.map_err(|_| invalid("обрыв DNS-ответа"))?;
+                    let chunk = chunk.map_err(|error| {
+                        (
+                            DnsHealthFailure::Network,
+                            format!("обрыв DNS-ответа: {error}"),
+                        )
+                    })?;
                     if body.len() + chunk.len() > DOH_BODY_MAX {
                         return Err(invalid("слишком большой DNS-ответ"));
                     }
@@ -1394,8 +1448,8 @@ impl DohHttp2 {
                 if content_length.is_some_and(|length| length != body.len()) {
                     return Err(invalid("Content-Length не совпадает с DNS-ответом"));
                 }
-                if !query.validate_reply(&body) {
-                    return Err(invalid("некорректный DNS-ответ"));
+                if let Some(failure) = query.reply_status(&body).failure() {
+                    return Err(failure);
                 }
                 Ok(sent.elapsed().as_millis() as u64)
             })
@@ -1413,14 +1467,10 @@ impl DohHttp2 {
                 health
             }
             Ok(Err((kind, reason))) => health.fail(kind, format!("DoH (HTTP/2): {reason}")),
-            Err(_) => {
-                let kind = if health.http_status == 0 {
-                    DnsHealthFailure::Network
-                } else {
-                    DnsHealthFailure::DnsResponse
-                };
-                health.fail(kind, "DoH (HTTP/2): истёк срок проверки")
-            }
+            Err(_) => health.fail(
+                DnsHealthFailure::Network,
+                "DoH (HTTP/2): истёк срок проверки",
+            ),
         };
         DohHttp2Result {
             health,
@@ -1497,14 +1547,7 @@ fn probe_doh(
     let mut response = Vec::with_capacity(DOH_RESPONSE_MAX);
     let parsed = loop {
         let parsed = doh_response_parse(&response, &query);
-        let waiting_body = parsed.state == DohState::Invalid
-            && parsed.status == 200
-            && parsed.body_expected > 0
-            && doh_header_end(&response)
-                .is_some_and(|sep| response.len() < sep + 4 + parsed.body_expected);
-        if (parsed.state != DohState::NeedMore && !waiting_body)
-            || response.len() >= DOH_RESPONSE_MAX
-        {
+        if parsed.state != DohState::NeedMore || response.len() >= DOH_RESPONSE_MAX {
             break parsed;
         }
         let mut buffer = [0u8; 1024];
@@ -1512,16 +1555,25 @@ fn probe_doh(
         match set_tcp_timeout(&stream.sock, deadline)
             .and_then(|()| stream.read(&mut buffer[..capacity]))
         {
-            Ok(0) => break parsed,
+            Ok(0) => {
+                result.http_status = parsed.status;
+                return result.fail(
+                    DnsHealthFailure::Network,
+                    "DoH: поток закрыт до конца ответа",
+                );
+            }
             Ok(length) => response.extend_from_slice(&buffer[..length]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) if response.is_empty() => {
+            Err(error) => {
+                result.http_status = parsed.status;
                 return result.fail(
-                    socket_failure(&error),
+                    match error.kind() {
+                        std::io::ErrorKind::UnexpectedEof => DnsHealthFailure::Network,
+                        _ => socket_failure(&error),
+                    },
                     format!("DoH: чтение ответа: {error}"),
                 );
             }
-            Err(_) => break parsed,
         }
     };
     result.http_status = parsed.status;
@@ -1529,7 +1581,9 @@ fn probe_doh(
     result.answer_rtt_ms = parsed.dns_reply.then(|| sent.elapsed().as_millis() as u64);
     result.reason = parsed.reason;
     if !result.dns_reply {
-        result.failure = Some(if result.http_status != 0 && result.http_status != 200 {
+        result.failure = Some(if parsed.negative {
+            DnsHealthFailure::NegativeAnswer
+        } else if result.http_status != 0 && result.http_status != 200 {
             DnsHealthFailure::Server
         } else {
             DnsHealthFailure::DnsResponse
@@ -1581,20 +1635,17 @@ fn probe_dot(
     }
     match read_dns_frame(&mut stream, deadline) {
         Ok(body) => {
-            result.dns_reply = dns_probe_reply(&body, DNS_QUERY_ID_DOT);
-            result.answer_rtt_ms = result.dns_reply.then(|| sent.elapsed().as_millis() as u64);
-            result.reason = if result.dns_reply {
-                "DoT: получен корректный DNS-ответ".into()
-            } else {
-                result.failure = Some(DnsHealthFailure::DnsResponse);
-                "DoT: нет подтверждённого DNS-ответа".into()
-            };
+            if let Some((kind, reason)) = dns_probe_status(&body, DNS_QUERY_ID_DOT).failure() {
+                return result.fail(kind, format!("DoT: {reason}"));
+            }
+            result.dns_reply = true;
+            result.answer_rtt_ms = Some(sent.elapsed().as_millis() as u64);
+            result.reason = "DoT: получен корректный DNS-ответ".into();
         }
         Err(error) => {
             let kind = match error.kind() {
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
-                    DnsHealthFailure::DnsResponse
-                }
+                std::io::ErrorKind::InvalidData => DnsHealthFailure::DnsResponse,
+                std::io::ErrorKind::UnexpectedEof => DnsHealthFailure::Network,
                 _ => socket_failure(&error),
             };
             return result.fail(kind, format!("DoT: {error}"));
@@ -1790,12 +1841,9 @@ async fn probe_doq_wire(
         send.finish()
             .map_err(|error| (DnsHealthFailure::Server, format!("DoQ: finish: {error}")))?;
         let mut header = [0u8; 2];
-        recv.read_exact(&mut header).await.map_err(|error| {
-            (
-                DnsHealthFailure::DnsResponse,
-                format!("DoQ: frame: {error}"),
-            )
-        })?;
+        recv.read_exact(&mut header)
+            .await
+            .map_err(|error| (DnsHealthFailure::Network, format!("DoQ: frame: {error}")))?;
         let length = usize::from(u16::from_be_bytes(header));
         if !(14..=DNS_FRAME_MAX).contains(&length) {
             return Err((
@@ -1806,19 +1854,14 @@ async fn probe_doq_wire(
         let mut body = vec![0u8; length];
         recv.read_exact(&mut body).await.map_err(|error| {
             (
-                DnsHealthFailure::DnsResponse,
+                DnsHealthFailure::Network,
                 format!("DoQ: frame body: {error}"),
             )
         })?;
         if recv
             .read(&mut header[..1])
             .await
-            .map_err(|error| {
-                (
-                    DnsHealthFailure::DnsResponse,
-                    format!("DoQ: frame: {error}"),
-                )
-            })?
+            .map_err(|error| (DnsHealthFailure::Network, format!("DoQ: frame: {error}")))?
             .is_some()
         {
             return Err((
@@ -1833,20 +1876,26 @@ async fn probe_doq_wire(
     let mut addresses = Vec::new();
     match result_from_runtime {
         Ok(Ok((body, roundtrip))) => {
-            result.dns_reply = match question {
+            let status = match question {
                 Some((query, name)) => {
                     addresses =
                         r2k_core::dns::parse_address_reply(&body, query, name).unwrap_or_default();
-                    !addresses.is_empty()
+                    if addresses.is_empty() {
+                        DnsMessageStatus::Invalid
+                    } else {
+                        DnsMessageStatus::Answer
+                    }
                 }
-                None => dns_probe_reply(&body, 0),
+                None => dns_probe_status(&body, 0),
             };
+            result.dns_reply = status == DnsMessageStatus::Answer;
             result.answer_rtt_ms = result.dns_reply.then(|| roundtrip.as_millis() as u64);
             result.reason = if result.dns_reply {
                 "DoQ: получен корректный DNS-ответ".into()
             } else {
-                result.failure = Some(DnsHealthFailure::DnsResponse);
-                "DoQ: нет подтверждённого DNS-ответа".into()
+                let (failure, reason) = status.failure().expect("DNS-ответ не подтверждён");
+                result.failure = Some(failure);
+                format!("DoQ: {reason}")
             };
         }
         Ok(Err((kind, reason))) => result = result.fail(kind, reason),
@@ -1958,11 +2007,12 @@ async fn probe_doh3_on(
             return Err(invalid("неверный Content-Type"));
         }
         let mut body = Vec::new();
-        while let Some(mut chunk) = stream
-            .recv_data()
-            .await
-            .map_err(|_| invalid("обрыв DNS-ответа"))?
-        {
+        while let Some(mut chunk) = stream.recv_data().await.map_err(|error| {
+            (
+                DnsHealthFailure::Network,
+                format!("обрыв DNS-ответа: {error}"),
+            )
+        })? {
             let size = chunk.remaining();
             if body.len().saturating_add(size) > DOH_BODY_MAX {
                 return Err(invalid("слишком большой DNS-ответ"));
@@ -1977,8 +2027,8 @@ async fn probe_doh3_on(
         {
             return Err(invalid("Content-Length не совпадает с DNS-ответом"));
         }
-        if !dns_probe_reply(&body, 0) {
-            return Err(invalid("некорректный DNS-ответ"));
+        if let Some(failure) = dns_probe_status(&body, 0).failure() {
+            return Err(failure);
         }
         Ok(sent.elapsed().as_millis() as u64)
     })
@@ -2213,9 +2263,11 @@ mod tests {
             let valid = response(0x8180, 1, 1, 4);
             let mut wrong_id = valid.clone();
             wrong_id[1] ^= 1;
+            let negative = dns_header(0x1234, 0x8183, 0);
             for (declared_len, reply) in [
                 (valid.len() as u16, valid.as_slice()),
                 (wrong_id.len() as u16, wrong_id.as_slice()),
+                (negative.len() as u16, negative.as_slice()),
                 (valid.len() as u16, &valid[..valid.len() - 1]),
                 ((DNS_FRAME_MAX + 1) as u16, &[]),
             ] {
@@ -2228,14 +2280,16 @@ mod tests {
             }
         });
         for verdict in [
-            PlainDnsReply::Answer,
-            PlainDnsReply::Rejected,
-            PlainDnsReply::Rejected,
-            PlainDnsReply::Rejected,
+            Ok(PlainDnsReply::Answer),
+            Ok(PlainDnsReply::Rejected),
+            Ok(PlainDnsReply::Negative(3)),
+            Err(std::io::ErrorKind::UnexpectedEof),
+            Ok(PlainDnsReply::Rejected),
         ] {
             let mut stream = TcpStream::connect(address).unwrap();
             assert_eq!(
-                probe_plain_dns_tcp_on(&mut stream, 0x1234, Duration::from_secs(2)).unwrap(),
+                probe_plain_dns_tcp_on(&mut stream, 0x1234, Duration::from_secs(2))
+                    .map_err(|error| error.kind()),
                 verdict
             );
         }
@@ -2508,7 +2562,10 @@ mod tests {
     fn doh_json_requires_matching_question_and_an_address_on_its_answer_chain() {
         let query = DohQuery::Json;
         let reply = r#"{"Status":0,"TC":false,"Question":[{"name":"Example.COM.","type":1}],"Answer":[{"name":"example.com.","type":5,"data":"target.example."},{"name":"target.example.","type":1,"data":"192.0.2.8"}]}"#;
-        assert!(query.validate_reply(reply.as_bytes()));
+        assert_eq!(
+            query.reply_status(reply.as_bytes()),
+            DnsMessageStatus::Answer
+        );
         for (from, to) in [
             ("Example.COM.", "wrong.example."),
             ("\"type\":1", "\"type\":28"),
@@ -2517,9 +2574,15 @@ mod tests {
             ("\"data\":\"target.example.\"", "\"data\":\"example.com.\""),
             ("192.0.2.8", "invalid"),
         ] {
-            assert!(!query.validate_reply(reply.replace(from, to).as_bytes()));
+            assert_ne!(
+                query.reply_status(reply.replace(from, to).as_bytes()),
+                DnsMessageStatus::Answer
+            );
         }
-        assert!(!query.validate_reply(&vec![b' '; DOH_BODY_MAX + 1]));
+        assert_eq!(
+            query.reply_status(&vec![b' '; DOH_BODY_MAX + 1]),
+            DnsMessageStatus::Invalid
+        );
         assert_eq!(
             query.request_path("/resolve?profile=a%2Fb").unwrap(),
             "/resolve?profile=a%2Fb&name=example.com&type=1"
@@ -2620,10 +2683,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let config = Arc::new(config);
-            for (status, reply) in [
-                ("200 OK", reply_for(DNS_QUERY_ID_DOH)),
-                ("200 OK", reply_for(DNS_QUERY_ID_DOH + 1)),
-                ("403 Forbidden", Vec::new()),
+            for (status, reply, truncated) in [
+                ("200 OK", reply_for(DNS_QUERY_ID_DOH), false),
+                ("200 OK", reply_for(DNS_QUERY_ID_DOH + 1), false),
+                ("200 OK", dns_header(DNS_QUERY_ID_DOH, 0x8183, 0), false),
+                ("200 OK", reply_for(DNS_QUERY_ID_DOH), true),
+                ("403 Forbidden", Vec::new(), false),
             ] {
                 let (socket, _) = listener.accept().unwrap();
                 let mut stream = rustls::StreamOwned::new(
@@ -2650,7 +2715,7 @@ mod tests {
                 assert_eq!(body, dns_query_message(DNS_QUERY_ID_DOH));
                 let head = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    reply.len()
+                    reply.len() + usize::from(truncated)
                 );
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(&reply).unwrap();
@@ -2675,6 +2740,8 @@ mod tests {
         };
         let result = probe();
         let wrong_dns = probe();
+        let negative = probe();
+        let truncated = probe();
         let refused = probe();
         server.join().unwrap();
         assert!(result.tcp_reachable, "{}", result.reason);
@@ -2685,6 +2752,12 @@ mod tests {
         assert_eq!(wrong_dns.http_status, 200);
         assert_eq!(wrong_dns.failure, Some(DnsHealthFailure::DnsResponse));
         assert_eq!(wrong_dns.answer_rtt_ms, None);
+        assert_eq!(negative.http_status, 200);
+        assert_eq!(negative.failure, Some(DnsHealthFailure::NegativeAnswer));
+        assert!(!negative.dns_reply);
+        assert_eq!(truncated.http_status, 200);
+        assert_eq!(truncated.failure, Some(DnsHealthFailure::Network));
+        assert!(!truncated.dns_reply);
         assert_eq!(refused.http_status, 403);
         assert_eq!(refused.failure, Some(DnsHealthFailure::Server));
         assert!(!refused.dns_reply);
