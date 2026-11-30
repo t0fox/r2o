@@ -68,6 +68,7 @@ pub enum PlanFamily {
     Http = 10,
     Dns = 11,
     Voice = 12,
+    TlsRecord = 13,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
@@ -79,7 +80,7 @@ pub(crate) enum FamilyHistory {
 }
 
 impl PlanFamily {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Other,
         Self::MeasuredSplit,
         Self::TcpOrder,
@@ -92,6 +93,7 @@ impl PlanFamily {
         Self::Http,
         Self::Dns,
         Self::Voice,
+        Self::TlsRecord,
     ];
 
     pub(crate) fn from_code(code: u16) -> Option<Self> {
@@ -108,7 +110,8 @@ impl PlanFamily {
 
     pub(crate) fn history_ranks_plans(self) -> bool {
         // TCP-order uses an exact tcpord binding and its own recipe path.
-        self.history() == FamilyHistory::ScopedTcp && self != Self::TcpOrder
+        self.history() == FamilyHistory::ScopedTcp
+            && !matches!(self, Self::TcpOrder | Self::TlsRecord)
     }
 
     pub fn classify(text: &str) -> Self {
@@ -118,6 +121,7 @@ impl PlanFamily {
         let mut fake = false;
         let mut seqovl = false;
         let mut scoped_order = false;
+        let mut tls_record = false;
         let mut split = false;
         let mut quicsplit = false;
         for raw_line in text.lines() {
@@ -136,6 +140,8 @@ impl PlanFamily {
                 split = true;
             } else if line.starts_with("quicsplit ") {
                 quicsplit = true;
+            } else if line.starts_with("tls-record-split ") {
+                tls_record = true;
             } else if line.starts_with("scope ") {
                 scoped_order = true;
             } else if line.starts_with("order ") && line.contains(',') {
@@ -157,6 +163,9 @@ impl PlanFamily {
         if proto == "tcp unknown" || wire.starts_with("raw") {
             return Self::Raw;
         }
+        if tls_record {
+            return Self::TlsRecord;
+        }
         if scoped_order {
             return Self::TcpOrder;
         }
@@ -176,6 +185,7 @@ impl PlanFamily {
             self,
             Self::MeasuredSplit
                 | Self::TcpOrder
+                | Self::TlsRecord
                 | Self::Fake
                 | Self::Seqovl
                 | Self::Composite
@@ -190,6 +200,7 @@ impl PlanFamily {
             Self::Other => "other",
             Self::MeasuredSplit => "measured_split",
             Self::TcpOrder => "tcp_order",
+            Self::TlsRecord => "tls_record",
             Self::Pad64 => "pad64",
             Self::Fake => "fake",
             Self::Seqovl => "seqovl",

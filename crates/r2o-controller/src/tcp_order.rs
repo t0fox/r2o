@@ -222,11 +222,11 @@ impl Layout<'_> {
 }
 
 pub fn catalog_key(binding: &Binding, plan: &Plan) -> Option<String> {
-    let order = plan.tcp_order.as_ref()?;
+    let (endpoint, host) = plan.scoped_tls_target()?;
     if binding.kind != "tcpord"
-        || binding.target != order.host
-        || binding.port != order.endpoint.port()
-        || binding.family != if order.endpoint.is_ipv4() { 4 } else { 6 }
+        || binding.target != host
+        || binding.port != endpoint.port()
+        || binding.family != if endpoint.is_ipv4() { 4 } else { 6 }
         || binding.transport != 6
         || !valid_shape(binding.shape)
         || binding.tcp_profile != control::r2k_link_shape_tcp_profile(binding.shape)
@@ -234,7 +234,7 @@ pub fn catalog_key(binding: &Binding, plan: &Plan) -> Option<String> {
     {
         return None;
     }
-    control::tcp_order_plan_key(order.endpoint, order.host.as_bytes())
+    control::tcp_order_plan_key(endpoint, host.as_bytes())
 }
 
 pub(crate) fn save(
@@ -245,10 +245,15 @@ pub(crate) fn save(
     input: u8,
 ) -> Result<String, String> {
     use crate::discovery::{bind_confirmed, stable_plan_id, text_with_id};
-    let id = stable_plan_id(target.family, target.shape, canonical_text);
+    let plan = crate::plan_text::compile_plan(canonical_text)?;
+    let plan = plan.plan();
+    let shape = if plan.tls_record_split.is_some() {
+        control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile())
+    } else {
+        target.shape
+    };
+    let id = stable_plan_id(target.family, shape, canonical_text);
     let text = text_with_id(canonical_text, &id)?;
-    let plan =
-        Plan::parse(&crate::plan_text::compile_text(&text)?).map_err(|error| error.to_string())?;
     let endpoint = target
         .endpoint
         .parse::<SocketAddr>()
@@ -258,23 +263,19 @@ pub(crate) fn save(
         target: target.host.clone(),
         port: endpoint.port(),
         family: target.family,
-        shape: target.shape,
+        shape,
         transport: 6,
         tcp_profile: target.tcp_profile(),
         verified_by: 1,
         ..Binding::default()
     };
-    let key = catalog_key(&binding, &plan)
+    let key = catalog_key(&binding, plan)
         .filter(|_| {
-            plan.tcp_order
-                .as_ref()
-                .is_some_and(|order| order.endpoint == endpoint)
+            plan.scoped_tls_target()
+                .is_some_and(|(plan_endpoint, _)| plan_endpoint == endpoint)
         })
         .ok_or("invalid measured TCP scope")?;
-    let box_id = format!(
-        "order-{}",
-        stable_plan_id(target.family, target.shape, &key)
-    );
+    let box_id = format!("order-{}", stable_plan_id(target.family, shape, &key));
     if let Some(record) = catalog.boxes.iter_mut().find(|record| record.id == box_id) {
         if record
             .bindings
@@ -304,7 +305,7 @@ pub(crate) fn save(
         "tcpord",
         6,
         target.family,
-        target.shape,
+        shape,
         target.tcp_profile(),
         1,
         input,

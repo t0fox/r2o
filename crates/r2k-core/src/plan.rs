@@ -6,7 +6,8 @@ mod apply;
 pub use apply::{Actions, ApplyError, Cancellation, Emission, EmitKind, OriginalFate, PacketInput};
 
 pub const TCP_ORDER_EXEC: u16 = 16;
-pub const EXEC_VERSION: u16 = TCP_ORDER_EXEC;
+pub const TLS_RECORD_SPLIT_EXEC: u16 = 17;
+pub const EXEC_VERSION: u16 = TLS_RECORD_SPLIT_EXEC;
 pub const TCP_ORDER_MAX_PARTS: usize = 9;
 pub const SCHEMA_MAX: u16 = 1;
 /// Максимальное число пакетов в результате обработки потока.
@@ -63,6 +64,7 @@ const REC_QDENY: u16 = 0x0110;
 const REC_AUTOTTL: u16 = 0x0111;
 const REC_INPUT_TCP_FLAGS: u16 = 0x0112;
 pub const REC_TCP_ORDER: u16 = 0x0113;
+pub const REC_TLS_RECORD_SPLIT: u16 = 0x0114;
 
 const ANCHOR_SNI_MIDDLE: u16 = 5;
 const PLACE_BEFORE: u8 = 0;
@@ -181,18 +183,7 @@ impl TcpOrder {
     pub fn record(&self) -> Vec<u8> {
         let mut bytes = vec![self.segments.len() as u8];
         bytes.extend_from_slice(&self.segments);
-        match self.endpoint.ip() {
-            IpAddr::V4(ip) => {
-                bytes.push(4);
-                bytes.extend_from_slice(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                bytes.push(6);
-                bytes.extend_from_slice(&ip.octets());
-            }
-        }
-        bytes.extend_from_slice(&self.endpoint.port().to_be_bytes());
-        bytes.extend_from_slice(self.host.as_bytes());
+        encode_tcp_scope(&mut bytes, self.endpoint, &self.host);
         bytes
     }
 
@@ -202,26 +193,71 @@ impl TcpOrder {
             return None;
         }
         let (segments, rest) = rest.split_at_checked(usize::from(count))?;
-        let (&family, rest) = rest.split_first()?;
-        let (ip, tail) = match family {
-            4 => (
-                IpAddr::from(<[u8; 4]>::try_from(rest.get(..4)?).ok()?),
-                &rest[4..],
-            ),
-            6 => (
-                IpAddr::from(<[u8; 16]>::try_from(rest.get(..16)?).ok()?),
-                &rest[16..],
-            ),
-            _ => return None,
-        };
-        let port = read_u16(tail, 0).ok()?;
-        let host = std::str::from_utf8(tail.get(2..)?).ok()?;
-        let endpoint = SocketAddr::new(ip, port);
-        if !Self::valid_scope(endpoint, host) {
-            return None;
-        }
+        let (endpoint, host) = decode_tcp_scope(rest)?;
         Some(Self {
             segments: segments.to_vec(),
+            endpoint,
+            host: host.into(),
+        })
+    }
+}
+
+fn encode_tcp_scope(bytes: &mut Vec<u8>, endpoint: SocketAddr, host: &str) {
+    match endpoint.ip() {
+        IpAddr::V4(ip) => {
+            bytes.push(4);
+            bytes.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            bytes.push(6);
+            bytes.extend_from_slice(&ip.octets());
+        }
+    }
+    bytes.extend_from_slice(&endpoint.port().to_be_bytes());
+    bytes.extend_from_slice(host.as_bytes());
+}
+
+fn decode_tcp_scope(bytes: &[u8]) -> Option<(SocketAddr, &str)> {
+    let (&family, rest) = bytes.split_first()?;
+    let (ip, tail) = match family {
+        4 => (
+            IpAddr::from(<[u8; 4]>::try_from(rest.get(..4)?).ok()?),
+            &rest[4..],
+        ),
+        6 => (
+            IpAddr::from(<[u8; 16]>::try_from(rest.get(..16)?).ok()?),
+            &rest[16..],
+        ),
+        _ => return None,
+    };
+    let endpoint = SocketAddr::new(ip, read_u16(tail, 0).ok()?);
+    let host = std::str::from_utf8(tail.get(2..)?).ok()?;
+    TcpOrder::valid_scope(endpoint, host).then_some((endpoint, host))
+}
+
+/// Размер второй записи и точная область применения к именованной цели.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TlsRecordSplit {
+    pub tail: u16,
+    pub endpoint: SocketAddr,
+    pub host: String,
+}
+
+impl TlsRecordSplit {
+    pub fn record(&self) -> Vec<u8> {
+        let mut bytes = Vec::from(self.tail.to_be_bytes());
+        encode_tcp_scope(&mut bytes, self.endpoint, &self.host);
+        bytes
+    }
+
+    fn from_record(bytes: &[u8]) -> Option<Self> {
+        let tail = read_u16(bytes, 0).ok()?;
+        if !(1..=4096).contains(&tail) {
+            return None;
+        }
+        let (endpoint, host) = decode_tcp_scope(bytes.get(2..)?)?;
+        Some(Self {
+            tail,
             endpoint,
             host: host.into(),
         })
@@ -238,6 +274,7 @@ pub struct Plan {
     pub proto: u8,
     pub order: u8,
     pub tcp_order: Option<Box<TcpOrder>>,
+    pub tls_record_split: Option<Box<TlsRecordSplit>>,
     pub guards: u8,
     pub input_len: u32,
     pub input_sni_off: u32,
@@ -264,6 +301,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn scoped_tls_target(&self) -> Option<(SocketAddr, &str)> {
+        self.tcp_order
+            .as_ref()
+            .map(|order| (order.endpoint, order.host.as_str()))
+            .or_else(|| {
+                self.tls_record_split
+                    .as_ref()
+                    .map(|split| (split.endpoint, split.host.as_str()))
+            })
+    }
+
     /// Проверяет все записи до возврата плана; неизвестные и неполные данные отклоняются.
     /// Разобрать план из внешнего источника: R2OP или legacy D2KP.
     ///
@@ -294,6 +342,11 @@ impl Plan {
         if legacy && self.tcp_order.is_some() {
             return Err(PlanError::new(
                 "перестановка TCP не поддерживается legacy-исполнителем",
+            ));
+        }
+        if legacy && self.tls_record_split.is_some() {
+            return Err(PlanError::new(
+                "разбиение записей TLS требует исполнителя R2O",
             ));
         }
         Ok(if legacy {
@@ -462,6 +515,13 @@ impl Plan {
                         .ok_or_else(|| PlanError::new("недопустимая перестановка TCP"))?;
                     if plan.tcp_order.replace(Box::new(order)).is_some() {
                         return Err(PlanError::new("повторная перестановка TCP"));
+                    }
+                }
+                REC_TLS_RECORD_SPLIT => {
+                    let split = TlsRecordSplit::from_record(value)
+                        .ok_or_else(|| PlanError::new("недопустимое разбиение записей TLS"))?;
+                    if plan.tls_record_split.replace(Box::new(split)).is_some() {
+                        return Err(PlanError::new("повторное разбиение записей TLS"));
                     }
                 }
                 REC_PACE => plan.pace_us = read_u32(value, 0)?,
@@ -930,6 +990,24 @@ impl Plan {
         if self.seq_overlays.len() > 1 {
             return Err(PlanError::new("перекрытие может быть только одно"));
         }
+        if let Some(split) = &self.tls_record_split
+            && (self.transport != 6
+                || self.proto != 1
+                || *self
+                    != Self {
+                        schema: self.schema,
+                        minexec: self.minexec,
+                        id: self.id,
+                        transport: self.transport,
+                        proto: self.proto,
+                        tls_record_split: Some(split.clone()),
+                        ..Self::default()
+                    })
+        {
+            return Err(PlanError::new(
+                "разбиение записей TLS нельзя совмещать с другими операциями плана",
+            ));
+        }
         Ok(())
     }
 }
@@ -1068,6 +1146,11 @@ fn scan(bytes: &[u8], minexec: u16) -> Result<(Counts, usize), PlanError> {
             REC_TCP_ORDER => {
                 if minexec < TCP_ORDER_EXEC || !(11..=282).contains(&value.len()) {
                     return Err(PlanError::new("перестановка TCP требует minexec=16"));
+                }
+            }
+            REC_TLS_RECORD_SPLIT => {
+                if minexec < TLS_RECORD_SPLIT_EXEC || !(10..=274).contains(&value.len()) {
+                    return Err(PlanError::new("разбиение записей TLS требует minexec=17"));
                 }
             }
             REC_PACE => require_len(value, 4, "разнос во времени не 4 байта")?,

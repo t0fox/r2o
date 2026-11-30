@@ -2050,7 +2050,12 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     if !address_target {
         let normalized = crate::domain::normalize(&target.host)
             .map_err(|_| "discovery target has an invalid hostname or address")?;
-        if normalized != target.host || crate::domain::registrable_domain(&normalized).is_none() {
+        // Точная привязка записей TLS не строит доменную группу и может
+        // хранить подтверждённый SNI из локальной зоны.
+        if normalized != target.host
+            || (crate::domain::registrable_domain(&normalized).is_none()
+                && outcomes::PlanFamily::classify(source_text) != outcomes::PlanFamily::TlsRecord)
+        {
             return Err(
                 "discovery target must have a canonical name or its observed IP address".into(),
             );

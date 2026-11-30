@@ -538,6 +538,31 @@ pub fn tcp_checksum_ok(packet: &[u8]) -> bool {
     checksum_value(sum16(tcp, acc)) == 0
 }
 
+/// Пересчитать длины и контрольные суммы после изменения целого пакета TCP.
+pub fn finish_tcp_replacement(packet: &mut [u8], view: PacketView) -> Option<()> {
+    let total = u16::try_from(packet.len()).ok()?;
+    match view.family {
+        4 => {
+            write_u16(packet.get_mut(2..4)?, total);
+            packet.get_mut(10..12)?.fill(0);
+            let checksum = checksum_value(sum16(packet.get(..view.l4_offset)?, 0));
+            write_u16(packet.get_mut(10..12)?, checksum);
+        }
+        6 => write_u16(packet.get_mut(4..6)?, total.checked_sub(40)?),
+        _ => return None,
+    }
+    let location = view.l4_offset + 16..view.l4_offset + 18;
+    packet.get_mut(location.clone())?.fill(0);
+    let checksum = tcp_checksum(
+        packet,
+        view.family,
+        view.l4_offset,
+        usize::from(total).checked_sub(view.l4_offset)?,
+    )?;
+    write_u16(packet.get_mut(location)?, checksum);
+    Some(())
+}
+
 fn shift_native_timestamp(options: &mut [u8], shift: bool) -> Option<Option<usize>> {
     let mut offset = 0;
     let mut found = None;

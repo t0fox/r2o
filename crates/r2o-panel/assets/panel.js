@@ -2472,6 +2472,7 @@
   var RECIPE_FAMILIES = {
     measured_split: "измеренный разрез",
     tcp_order: "порядок TCP",
+    tls_record: "границы записей TLS",
     pad64: "pad64",
     fake: "fake",
     seqovl: "seqovl",

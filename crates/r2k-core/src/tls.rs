@@ -192,6 +192,44 @@ pub fn complete_sni(bytes: &[u8]) -> Option<Range<usize>> {
     sni
 }
 
+/// Заголовки для разбиения первой открытой записи ClientHello на две записи TLS.
+/// `cut` считается от начала исходной записи вместе с её пятибайтовым заголовком.
+/// Следующие за ней байты относятся к остальной части потока TCP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClientHelloRecordSplit {
+    pub cut: usize,
+    pub end: usize,
+    pub first_length: [u8; 2],
+    pub second_header: [u8; RECORD_HEADER],
+}
+
+impl ClientHelloRecordSplit {
+    pub const HEADER_LEN: usize = RECORD_HEADER;
+
+    pub fn near_end(bytes: &[u8], tail: u16) -> Option<Self> {
+        let end = RECORD_HEADER + read_u16(bytes, 3)?;
+        if end > RECORD_HEADER + 16_384 || !matches!(*bytes.get(2)?, 1 | 3) {
+            return None;
+        }
+        let record = bytes.get(..end)?;
+        complete_sni(record)?;
+        if parse(record).ech_offer {
+            return None;
+        }
+        let cut = end.checked_sub(usize::from(tail))?;
+        if !(RECORD_HEADER + HANDSHAKE_HEADER..end).contains(&cut) {
+            return None;
+        }
+        let [high, low] = tail.to_be_bytes();
+        Some(Self {
+            cut,
+            end,
+            first_length: ((cut - RECORD_HEADER) as u16).to_be_bytes(),
+            second_header: [TLS_HANDSHAKE, 3, bytes[2], high, low],
+        })
+    }
+}
+
 fn read_u24(bytes: &[u8], offset: usize) -> Option<usize> {
     let end = offset.checked_add(3)?;
     let value = bytes.get(offset..end)?;

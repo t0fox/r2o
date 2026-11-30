@@ -11109,7 +11109,10 @@ fn r2o_prepare_discovery_candidate(
         .map_err(|error| format!("{R2O_PLAN_UNTRANSLATABLE}: {error}"))?;
     // C `install_next`: защита добавляется только к проводной копии, каталог
     // сохраняет исходный текст и его plan_ident.
-    let plan_text = if r2o_discovery_rst_guard_wanted(target) {
+    let plan_text = if r2o_discovery_rst_guard_wanted(target)
+        && discovery_outcomes::PlanFamily::classify(source_text)
+            != discovery_outcomes::PlanFamily::TlsRecord
+    {
         r2o_plan_arm_rst_guard(&plan_text)
     } else {
         plan_text
@@ -20247,6 +20250,14 @@ group_block_proven: false,
                     }
                     let id = r2o_catalog_plan_id(text)
                         .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                    let recipe = text.lines().find_map(|line| {
+                        let tail = line.strip_prefix("tls-record-split ")?.parse().ok()?;
+                        Some(r2o_controller::tcp_order::Recipe::from_generated(
+                            r2o_controller::discovery::generated_recipe::GeneratedRecipe::TlsRecord(
+                                tail,
+                            ),
+                        ))
+                    });
                     record_attempt(
                         &id,
                         text,
@@ -20256,7 +20267,7 @@ group_block_proven: false,
                         probes,
                         started,
                         probe_scope,
-                        None,
+                        recipe,
                         true,
                     );
                 };
@@ -20266,6 +20277,7 @@ group_block_proven: false,
                 client_hello.as_deref(),
                 client_has_tcp_timestamps.unwrap_or(true),
                 mark,
+                confirm_mark,
                 &commands,
                 &runner_network_whitelist_updates,
                 candidate_catalog.as_deref(),
@@ -25255,6 +25267,7 @@ fn r2o_discovery_volume_recovery(
     client_hello: Option<&[u8]>,
     client_has_tcp_timestamps: bool,
     mark: Option<u32>,
+    confirm_mark: Option<u32>,
     commands: &dyn HttpSearchCommandSink,
     network_whitelist_updates: &std::sync::Mutex<VecDeque<R2oNetworkWhitelistUpdate>>,
     candidate_catalog: Option<&Catalog>,
@@ -25407,6 +25420,87 @@ fn r2o_discovery_volume_recovery(
         &candidate_probe_path,
         search.rx.evidence.is_some(),
     );
+    if rx_body_cut
+        && r2o_control_wire() == control::WireProfile::V48
+        && !cancel.load(Ordering::Relaxed)
+        && probe_counts.remaining(probe_cap) > 0
+        && r2o_discovery_trial_time_available(started.elapsed())
+        && let Some(candidate) =
+            r2o_controller::discovery::generated_recipe::GeneratedRecipe::TlsRecord(1)
+                .materialize_tls_record(target, client_hello)
+        && !search.tried_plans.contains(&candidate)
+    {
+        let attempt_started = std::time::Instant::now();
+        let trial = r2o_run_discovery_candidate_trial_with_encoding(
+            target,
+            &candidate,
+            &candidate_probe_path,
+            mark,
+            confirm_mark,
+            commands,
+            None,
+            Some(target.tcp_profile() == control::TCP_PROFILE_TS),
+            None,
+            resource_memory,
+            probe_counts.remaining(probe_cap),
+            None,
+            r2o_controller::fetch::R2oFetchEncoding::Identity,
+            trial_policy,
+        );
+        probe_counts.candidates = probe_counts.candidates.saturating_add(trial.probes);
+        record_attempt(
+            &candidate,
+            &trial.result,
+            trial.applied,
+            trial.evidence,
+            trial.probes,
+            attempt_started,
+        );
+        let partial = search.rx.evidence.as_ref().expect("подтверждён обрыв тела");
+        let expected = [&search.rx.first, &search.rx.second, &search.rx.third]
+            .into_iter()
+            .flatten()
+            .filter(|fetch| !fetch.complete && !fetch.gzip)
+            .filter_map(|fetch| fetch.body_expected)
+            .max();
+        let verified = trial.applied
+            && trial.result.as_ref().is_ok_and(|fetch| {
+                r2o_named_https_verified(fetch)
+                    && !fetch.gzip
+                    && (200..300).contains(&fetch.status)
+                    && fetch.body_bytes > u64::from(partial.cut_kb) * 1024
+                    && expected.is_none_or(|length| fetch.body_bytes >= length)
+            });
+        let (application, last_result) =
+            r2o_discovery_plan_result(&trial.result, trial.applied, verified);
+        r2o_discovery_record_plan_progress(
+            live_searches,
+            target,
+            &candidate,
+            "граница записи TLS",
+            &application,
+            &last_result,
+        );
+        if verified {
+            searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(target);
+            outcome.plan_text = Some(candidate);
+            outcome.group_block_proven = false;
+            outcome.volume_fingerprint = Some(observed_fingerprint);
+            outcome.retry_after = None;
+            r2o_confirmed_proof_set(target, r2o_confirmed_verified_by(&trial.result));
+            outcome.detail.push_str(
+                "; изменение границы записи TLS подтверждено точным APPLIED и полным HTTPS-ответом",
+            );
+            return true;
+        }
+        outcome.detail.push_str(&format!(
+            "; разбиение записи TLS: {application}, {last_result}"
+        ));
+        search.tried_plans.push(candidate);
+    }
     let known_plans = r2o_discovery_volume_known_plans(
         candidate_catalog,
         target,
@@ -59095,6 +59189,7 @@ mod tests {
                 &target,
                 None,
                 true,
+                Some(0),
                 Some(0),
                 &commands,
                 &Mutex::new(VecDeque::new()),

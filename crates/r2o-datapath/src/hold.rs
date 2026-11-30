@@ -242,9 +242,19 @@ pub struct HoldTable {
     /// C `release_original`: отпущенные сегменты сначала наблюдаются
     /// (`d2k_session_observe_tcp`), затем возвращаются на провод.
     observe_releases: Vec<Vec<u8>>,
+    keep_record_originals: bool,
+    record_originals: Vec<Vec<u8>>,
 }
 
 impl HoldTable {
+    pub fn keep_tls_record_originals(&mut self, keep: bool) {
+        self.keep_record_originals = keep;
+    }
+
+    pub fn take_tls_record_originals(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.record_originals)
+    }
+
     /// Возвращает накопленные счётчики сборки TCP-приветствий и HTTP-запросов.
     pub fn r2o_capture_stats(&self) -> CaptureStats {
         self.capture.stats()
@@ -1073,6 +1083,16 @@ impl HoldTable {
                             .collect(),
                     }
                 } else {
+                    if self.keep_record_originals
+                        && held.kind == HoldKind::Tls
+                        && held.packets.iter().all(|packet| !packet.owned)
+                    {
+                        self.record_originals = held
+                            .packets
+                            .into_iter()
+                            .map(|packet| packet.bytes)
+                            .collect();
+                    }
                     HoldOutcome::Ready { ids, packet }
                 };
                 FeedResult { released, outcome }

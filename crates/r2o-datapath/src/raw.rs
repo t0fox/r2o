@@ -165,6 +165,12 @@ impl RawSocket {
         })
     }
 
+    pub fn tls_record_packet_limit(&self, packet: &[u8]) -> usize {
+        r2o_tls_route_probe(packet).map_or(0, |probe| {
+            self.r2o_route_maxlen(probe.family, probe.destination)
+        })
+    }
+
     fn r2o_route_maxlen(&self, family: u8, destination: [u8; 16]) -> usize {
         let route =
             self.route_mtu_cache

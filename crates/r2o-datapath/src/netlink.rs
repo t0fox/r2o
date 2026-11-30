@@ -47,6 +47,7 @@ const NFGENMSG_LEN: usize = 4;
 const NLA_HEADER_LEN: usize = 4;
 /// C `uint8_t msg[64 + 2048]` в `d2k_nfq_verdict_payload`.
 const R2O_NFQ_VERDICT_PAYLOAD_MESSAGE_MAX: usize = 64 + 2048;
+pub const REPLACEMENT_MAX: usize = R2O_NFQ_VERDICT_PAYLOAD_MESSAGE_MAX - 36;
 const NLA_TYPE_MASK: u16 = 0x3fff;
 const NFQNL_V0: u8 = 0;
 
@@ -338,7 +339,7 @@ fn finish(message: &mut [u8]) {
     message[..4].copy_from_slice(&len.to_ne_bytes());
 }
 
-const fn message_type(operation: u8) -> u16 {
+pub(crate) const fn message_type(operation: u8) -> u16 {
     (NFNL_SUBSYS_QUEUE << 8) | operation as u16
 }
 

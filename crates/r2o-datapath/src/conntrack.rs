@@ -32,6 +32,10 @@ const CTA_COUNTERS_PACKETS: u16 = 1;
 const CTA_COUNTERS32_PACKETS: u16 = 3;
 const CTA_PROTOINFO_TCP: u16 = 1;
 const CTA_PROTOINFO_TCP_STATE: u16 = 1;
+const CTA_PROTOINFO_TCP_WSCALE_REPLY: u16 = 3;
+const CTA_PROTOINFO_TCP_FLAGS_ORIGINAL: u16 = 4;
+const CTA_PROTOINFO_TCP_FLAGS_REPLY: u16 = 5;
+const TCP_FLAG_WINDOW_SCALE: u8 = 1;
 const TCP_CONNTRACK_ESTABLISHED: u8 = 3;
 const NLMSG_HEADER_LEN: usize = 16;
 
@@ -56,6 +60,8 @@ pub struct R2oConntrackNatSource {
 pub struct R2oConntrackEntry {
     pub info: Option<R2oConntrackInfo>,
     pub nat_source: Option<R2oConntrackNatSource>,
+    pub reply: Option<R2oConntrackTuple>,
+    pub reply_window_scale: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,11 +289,27 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
             .ok()
             .flatten()
             .and_then(parse_counter);
-        let tcp_state = find_attribute(attributes, CTA_PROTOINFO)
+        let tcp = find_attribute(attributes, CTA_PROTOINFO)
             .ok()?
-            .and_then(|protocol| find_attribute(protocol, CTA_PROTOINFO_TCP).ok()?)
+            .and_then(|protocol| find_attribute(protocol, CTA_PROTOINFO_TCP).ok()?);
+        let tcp_state = tcp
             .and_then(|tcp| find_attribute(tcp, CTA_PROTOINFO_TCP_STATE).ok()?)
             .and_then(|state| state.first().copied());
+        let reply_window_scale = tcp.and_then(|tcp| {
+            let original = *find_attribute(tcp, CTA_PROTOINFO_TCP_FLAGS_ORIGINAL)
+                .ok()??
+                .first()?;
+            let reply = *find_attribute(tcp, CTA_PROTOINFO_TCP_FLAGS_REPLY)
+                .ok()??
+                .first()?;
+            if original & reply & TCP_FLAG_WINDOW_SCALE == 0 {
+                return Some(0);
+            }
+            let scale = *find_attribute(tcp, CTA_PROTOINFO_TCP_WSCALE_REPLY)
+                .ok()??
+                .first()?;
+            (scale <= 14).then_some(scale)
+        });
         let info = original_packets
             .zip(reply_packets)
             .map(|(original_packets, reply_packets)| R2oConntrackInfo {
@@ -295,7 +317,41 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
                 reply_packets,
                 tcp_state,
             });
-        return Some(R2oConntrackEntry { info, nat_source });
+        let reply = nat_source.and_then(|destination| {
+            let ip = find_attribute(reply_tuple, CTA_TUPLE_IP).ok()??;
+            let protocol = find_attribute(reply_tuple, CTA_TUPLE_PROTO).ok()??;
+            let kind = if destination.family == 4 {
+                CTA_IP_V4_SRC
+            } else {
+                CTA_IP_V6_SRC
+            };
+            let address = find_attribute(ip, kind).ok()??;
+            let mut source = [0; 16];
+            match destination.family {
+                4 if address.len() == 4 => source[..4].copy_from_slice(address),
+                6 if address.len() == 16 => source.copy_from_slice(address),
+                _ => return None,
+            }
+            Some(R2oConntrackTuple {
+                family: destination.family,
+                protocol: *find_attribute(protocol, CTA_PROTO_NUM).ok()??.first()?,
+                source,
+                destination: destination.address,
+                source_port: u16::from_be_bytes(
+                    find_attribute(protocol, CTA_PROTO_SRC_PORT)
+                        .ok()??
+                        .try_into()
+                        .ok()?,
+                ),
+                destination_port: destination.port,
+            })
+        });
+        return Some(R2oConntrackEntry {
+            info,
+            nat_source,
+            reply,
+            reply_window_scale,
+        });
     }
     None
 }
@@ -497,11 +553,16 @@ impl R2oConntrackClient {
         parsed
     }
 
-    pub fn query_entry(&mut self, tuple: &R2oConntrackTuple) -> Option<R2oConntrackEntry> {
+    pub fn query_entry(
+        &mut self,
+        tuple: &R2oConntrackTuple,
+    ) -> io::Result<Option<R2oConntrackEntry>> {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let sequence = self.sequence;
-        let request = encode_get(sequence, tuple)?;
-        self.send(&request).ok()?;
+        let request = encode_get(sequence, tuple).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "неподходящий кортеж conntrack")
+        })?;
+        self.send(&request)?;
         self.receive_entry(sequence)
     }
 
@@ -586,7 +647,7 @@ impl R2oConntrackClient {
         Ok(())
     }
 
-    fn receive_entry(&self, sequence: u32) -> Option<R2oConntrackEntry> {
+    fn receive_entry(&self, sequence: u32) -> io::Result<Option<R2oConntrackEntry>> {
         let mut response = [0_u8; 4096];
         for _ in 0..8 {
             let read = unsafe {
@@ -598,14 +659,24 @@ impl R2oConntrackClient {
                 )
             };
             if read <= 0 {
-                return None;
+                return Err(io::Error::last_os_error());
             }
             let response = &response[..read as usize];
-            if MessageIter::new(response).any(|message| message.sequence == sequence) {
-                return decode_entry(response, sequence);
+            match r2o_ct_reply_errno(response, sequence) {
+                Some(libc::ENOENT) => return Ok(None),
+                Some(0) => {
+                    return decode_entry(response, sequence).map(Some).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "неполная запись conntrack")
+                    });
+                }
+                Some(errno) => return Err(io::Error::from_raw_os_error(errno)),
+                None => {}
             }
         }
-        None
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "нет ответа для запроса conntrack",
+        ))
     }
 
     /// C `d2k_ct_query_info_fd` (`datapath/ctq.c:169-186`): до 8 recv,

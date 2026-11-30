@@ -92,6 +92,7 @@ struct DomainBypassKey {
 pub struct NamePlans {
     plans: HashMap<NamePlanKey, InstalledPlan>,
     has_tcp_order: bool,
+    tls_record_available: bool,
     dns_plans: HashMap<NamePlanKey, DnsBoundPlan>,
     addr_plans: HashMap<AddrPlanKey, InstalledPlan>,
     suffix_plans: HashMap<SuffixPlanKey, InstalledPlan>,
@@ -234,6 +235,7 @@ impl NamePlans {
         Self {
             plans: HashMap::new(),
             has_tcp_order: false,
+            tls_record_available: false,
             dns_plans: HashMap::new(),
             addr_plans: HashMap::new(),
             suffix_plans: HashMap::new(),
@@ -362,18 +364,51 @@ impl NamePlans {
         if self
             .plans
             .remove(key)
-            .is_some_and(|entry| entry.plan.tcp_order.is_some())
+            .is_some_and(|entry| entry.plan.scoped_tls_target().is_some())
         {
             self.has_tcp_order = self
                 .plans
                 .values()
-                .any(|entry| entry.plan.tcp_order.is_some());
+                .any(|entry| entry.plan.scoped_tls_target().is_some());
         }
     }
 
     fn r2o_plan_valid(&self, plan: &Plan) -> bool {
         validate_runtime_plan(plan).is_ok()
             && (self.send_maxlen == 0 || plan.max_emit() <= self.send_maxlen)
+    }
+
+    pub fn set_tls_record_available(&mut self, enabled: bool) {
+        self.tls_record_available = enabled;
+    }
+
+    pub fn has_tls_record_candidate(
+        &self,
+        endpoint: SocketAddr,
+        source_port: u16,
+        probe: bool,
+    ) -> bool {
+        if !self.tls_record_available {
+            return false;
+        }
+        if probe {
+            return self.probes.iter().any(|(key, entry)| {
+                key.source_port == source_port
+                    && entry
+                        .plan
+                        .tls_record_split
+                        .as_ref()
+                        .is_some_and(|record| record.endpoint == endpoint)
+            });
+        }
+        self.has_tcp_order
+            && self.plans.values().any(|entry| {
+                entry
+                    .plan
+                    .tls_record_split
+                    .as_ref()
+                    .is_some_and(|record| record.endpoint == endpoint)
+            })
     }
 
     pub fn handle(&mut self, frame: &Frame) -> Ack {
@@ -1544,14 +1579,15 @@ impl NamePlans {
             Err(_) => return (false, control::ACK_BAD_PLAN),
         };
         let scoped = control::tcp_order_plan_endpoint(name);
-        match (scoped, &plan.tcp_order) {
+        match (scoped, plan.scoped_tls_target()) {
             (None, None) => {}
-            (Some(endpoint), Some(order))
+            (Some(endpoint), Some((plan_endpoint, host)))
                 if !dns_scope
                     && tcp_order_shape(shape)
                     && (if endpoint.is_ipv4() { 4 } else { 6 }) == family
-                    && endpoint == order.endpoint
-                    && control::tcp_order_plan_key(endpoint, order.host.as_bytes()).as_deref()
+                    && endpoint == plan_endpoint
+                    && (plan.tls_record_split.is_none() || self.tls_record_available)
+                    && control::tcp_order_plan_key(endpoint, host.as_bytes()).as_deref()
                         == Some(key.host.as_str()) => {}
             _ => return (false, control::ACK_BAD_PLAN),
         }
@@ -1993,10 +2029,11 @@ impl NamePlans {
         if plan.transport != 6
             || !proto_matches
             || !self.r2o_plan_valid(&plan)
-            || plan.tcp_order.as_ref().is_some_and(|order| {
+            || (plan.tls_record_split.is_some() && !self.tls_record_available)
+            || plan.scoped_tls_target().is_some_and(|(endpoint, host)| {
                 !tcp_order_shape(shape)
-                    || key.name.host != order.host
-                    || (if order.endpoint.is_ipv4() { 4 } else { 6 }) != family
+                    || key.name.host != host
+                    || (if endpoint.is_ipv4() { 4 } else { 6 }) != family
             })
         {
             return (false, control::ACK_BAD_PLAN);

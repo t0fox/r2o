@@ -768,6 +768,25 @@ impl TcpSessions {
             .is_some_and(|session| session.reverse_syn_ack_seen)
     }
 
+    pub fn record_first_sequence(&self, packet: &[u8]) -> Option<u32> {
+        let key = TcpFlowKey::from_packet(packet)?;
+        let session = self.flows.get(&key)?;
+        let view = PacketView::parse(packet)?;
+        let tcp = view.tcp_segment(packet)?;
+        if session.damaged
+            || session.plan_done
+            || session.r2o_execution_pending
+            || session.forward_data_packets != 0
+            || session.initiator.address != view.src
+            || session.initiator.port != tcp.source_port
+            || !session.reverse_syn_ack_seen
+            || session.raw_server_seq != Some(tcp.acknowledgment)
+        {
+            return None;
+        }
+        session.capture_anchor
+    }
+
     pub fn r2o_http_keepalive_stats(&self) -> R2oHttpKeepAliveStats {
         self.http_keepalive_stats
     }

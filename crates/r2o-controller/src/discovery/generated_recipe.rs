@@ -12,6 +12,7 @@ pub enum GeneratedRecipe {
     TcpQueue { index: u8, family: PlanFamily },
     Quic(R2oQuicCandidateKind),
     MeasuredOverlap(u16),
+    TlsRecord(u16),
 }
 
 impl GeneratedRecipe {
@@ -20,6 +21,7 @@ impl GeneratedRecipe {
             Self::TcpQueue { family, .. } => family,
             Self::Quic(_) => PlanFamily::Quic,
             Self::MeasuredOverlap(_) => PlanFamily::Composite,
+            Self::TlsRecord(_) => PlanFamily::TlsRecord,
         }
     }
 
@@ -42,6 +44,7 @@ impl GeneratedRecipe {
             Self::TcpQueue { index, family } => (1, family as u8, u16::from(index)),
             Self::Quic(kind) => (2, PlanFamily::Quic as u8, quic_code(kind)),
             Self::MeasuredOverlap(length) => (3, PlanFamily::Composite as u8, length),
+            Self::TlsRecord(tail) => (4, PlanFamily::TlsRecord as u8, tail),
         };
         (u64::from(VERSION) << 56) | (source << 48) | (u64::from(family) << 40) | u64::from(option)
     }
@@ -57,9 +60,43 @@ impl GeneratedRecipe {
             3 if family == PlanFamily::Composite && (1..=1400).contains(&(id as u16)) => {
                 Self::MeasuredOverlap(id as u16)
             }
+            4 if family == PlanFamily::TlsRecord && (1..=4096).contains(&(id as u16)) => {
+                Self::TlsRecord(id as u16)
+            }
             _ => return None,
         };
         (recipe.id() == id).then_some(recipe)
+    }
+
+    pub fn materialize_tls_record(
+        self,
+        target: &super::DiscoveryTarget,
+        hello: Option<&[u8]>,
+    ) -> Option<String> {
+        let Self::TlsRecord(tail) = self else {
+            return None;
+        };
+        let endpoint = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
+        let profile = target.tcp_profile();
+        let shape = r2k_core::control::r2k_link_shape_tcp_context(target.shape, profile);
+        if !crate::tcp_order::valid_shape(shape)
+            || !r2k_core::plan::TcpOrder::valid_scope(endpoint, &target.host)
+            || (if endpoint.is_ipv4() { 4 } else { 6 }) != target.family
+            || r2k_core::control::r2k_link_shape_tcp_profile(shape) != profile
+        {
+            return None;
+        }
+        // Поздний обрыв может сохранить только метаданные клиентской формы.
+        // В обоих случаях исполнитель проверяет полную запись на самой пробе.
+        if let Some(hello) = hello {
+            crate::tcp_order::measured_sni(target, hello)?;
+            r2k_core::tls::ClientHelloRecordSplit::near_end(hello, tail)?;
+        }
+        Some(format!(
+            "r2o-plan 1 {}\nid 00000000000000000000000000000000\nproto tcp tls\nscope {endpoint} {}\ntls-record-split {tail}\n",
+            r2k_core::plan::TLS_RECORD_SPLIT_EXEC,
+            target.host
+        ))
     }
 
     /// Разрешает только конкретный вариант того же генератора для текущих ограничений.
@@ -186,6 +223,89 @@ mod tests {
         r2o_quic_adaptive_split_candidate, r2o_quic_discovery_candidates,
         r2o_quic_original_fallback_candidates,
     };
+
+    #[test]
+    fn tls_record_recipe_keeps_exact_endpoint_and_rejects_other_client_hello() {
+        let target = crate::discovery::DiscoveryTarget {
+            host: "first.example.org".into(),
+            endpoint: "[2001:db8::1]:8443".into(),
+            family: 6,
+            shape: r2k_core::control::SHAPE_MODERN_TS,
+            tcp_profile: 2,
+        };
+        let hello = crate::hello::modern_client_hello(&target.host).unwrap();
+        let recipe = GeneratedRecipe::TlsRecord(1);
+        assert_eq!(GeneratedRecipe::from_id(recipe.id()), Some(recipe));
+        let text = recipe
+            .materialize_tls_record(&target, Some(&hello))
+            .unwrap();
+        assert_eq!(
+            recipe.materialize_tls_record(&target, None).as_deref(),
+            Some(text.as_str())
+        );
+        assert_eq!(PlanFamily::classify(&text), PlanFamily::TlsRecord);
+        let plan = compile_plan(&text).unwrap();
+        let (_, endpoint_name) = plan.plan().scoped_tls_target().unwrap();
+        assert_eq!(endpoint_name, target.host);
+        assert_eq!(
+            plan.plan()
+                .tls_record_split
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .to_string(),
+            target.endpoint
+        );
+        assert!(plan.into_wire(true).is_err());
+        assert!(compile_plan(&text.replace("r2o-plan 1 17", "r2o-plan 1 16")).is_err());
+        assert!(compile_plan(&(text + "order reverse\n")).is_err());
+        let other = crate::hello::modern_client_hello("other.example.org").unwrap();
+        assert!(
+            recipe
+                .materialize_tls_record(&target, Some(&other))
+                .is_none()
+        );
+        assert!(
+            recipe
+                .materialize_tls_record(&target, Some(&hello[..hello.len() - 1]))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tls_record_binding_retains_measured_profile_from_late_rx() {
+        let target = crate::discovery::DiscoveryTarget {
+            host: "origin.test".into(),
+            endpoint: "192.0.2.1:443".into(),
+            family: 4,
+            shape: r2k_core::control::SHAPE_LEGACY,
+            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+        };
+        let text = GeneratedRecipe::TlsRecord(1)
+            .materialize_tls_record(&target, None)
+            .unwrap();
+        let mut catalog = crate::catalog::Catalog::default();
+        let id = crate::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
+            &mut catalog,
+            &target,
+            &text,
+            1,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let json = catalog.to_json_at(1).unwrap();
+        let catalog = crate::catalog::Catalog::parse(json.as_bytes()).unwrap();
+        let record = &catalog.boxes[0];
+        let saved = record.plans.iter().find(|plan| plan.id == id).unwrap();
+        let saved = compile_plan(&saved.text).unwrap();
+        let mut binding = record.bindings[0].clone();
+        assert_eq!(binding.shape, r2k_core::control::SHAPE_LEGACY_TS);
+        assert!(crate::tcp_order::catalog_key(&binding, saved.plan()).is_some());
+        binding.port = 8443;
+        assert!(crate::tcp_order::catalog_key(&binding, saved.plan()).is_none());
+    }
 
     #[test]
     fn saved_seqovl_recovers_only_exact_queue_programs() {

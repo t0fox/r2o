@@ -1805,6 +1805,13 @@ mod app {
             options.fail_open,
             options.receive_buffer,
         )?;
+        let mut tls_records = r2o_datapath::tls_record_runtime::RecordBackend::new(
+            queue,
+            options.protocol_family,
+            options.receive_buffer,
+            options.mode == RuntimeMode::Apply,
+        );
+        name_plans.set_tls_record_available(tls_records.available());
         let platform_worker = if router_runtime {
             let (owner, port_id) = socket.owner_capability()?;
             r2o_datapath::platform::Worker::start(queue, options.protocol_family, owner, port_id)?
@@ -1830,7 +1837,7 @@ mod app {
         let packet_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET as u16;
         let mut batch = vec![0; RECEIVE_CAPACITY];
         let mut borrowed = Vec::with_capacity(5);
-        let mut extra_revents = [0; 5];
+        let mut extra_revents = [0; 6];
         let observe_plan = Plan::default();
         // C `s->plan == NULL`: в observe без явного --plan и в controller-only
         // общего плана нет.
@@ -2411,7 +2418,8 @@ mod app {
                 .as_ref()
                 .map(ControlServer::peer_fd)
                 .filter(|fd| *fd >= 0)
-                .map(register);
+                .map(&mut register);
+            let tls_record_index = tls_records.fd().map(register);
             let received = match socket.receive_timeout_with_fds(
                 &mut batch,
                 timeout,
@@ -2726,6 +2734,20 @@ mod app {
                 let _ = r2o_snapshot_control.poll()?;
             }
             let release_now = Instant::now();
+            if let Some(owner) = tls_records.active() {
+                if r2o_poll_extra_ready(&extra_revents, tls_record_index) {
+                    for event in owner.receive(release_now) {
+                        send_applied_event(
+                            &mut tcp_sessions,
+                            &mut control,
+                            &mut flow_journal,
+                            journal_timestamp(&journal_origin),
+                            &event,
+                        );
+                    }
+                }
+                owner.sweep(release_now);
+            }
             let released = holding.flush(release_now, name_plans.revision(), false);
             r2o_report_incomplete_captures(
                 &mut holding,
@@ -2802,6 +2824,14 @@ mod app {
                     let queue_hook = packet.hook;
                     let queue_mark = packet.mark;
                     let queue_outdev = packet.output_device;
+                    if let Some(owner) = tls_records.active()
+                        && let Some(bytes) = packet.payload.filter(|_| !packet.truncated)
+                        && owner.contains_original(bytes)
+                    {
+                        tcp_sessions.r2o_observe_tcp_packet(bytes);
+                        socket.send_verdict(packet_id, NF_ACCEPT)?;
+                        continue;
+                    }
                     if let Some(bytes) = packet.payload
                         && let Some(drop) = icmp_guard.r2o_handle_at_hook(
                             bytes,
@@ -3260,6 +3290,18 @@ mod app {
                             .unwrap_or((0, 0));
                         let tls_host = tcp_hello_from_packet(bytes).and_then(|hello| hello.host);
                         let tls_address = packet_view.as_ref().map(|view| view.dst);
+                        let tls_record_candidate = tls_destination_port != 0
+                            && tls_records.available()
+                            && tls_address.is_some_and(|address| {
+                                name_plans.has_tls_record_candidate(
+                                    std::net::SocketAddr::new(
+                                        address.as_ip_addr(),
+                                        tls_destination_port,
+                                    ),
+                                    tls_source_port,
+                                    controller_probe,
+                                )
+                            });
                         let scoped_dns = queue_hook
                             == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT)
                             && tls_destination_port != 0
@@ -3280,8 +3322,9 @@ mod app {
                         let allow_tls = r2o_inline_hold_allowed(
                             packet_mode,
                             controller_probe,
-                            installed_tls_probe,
+                            installed_tls_probe || tls_record_candidate,
                         ) && (controller_probe
+                            || tls_record_candidate
                             || scoped_dns
                             || is_tls_plan(&plan)
                             || family.is_some_and(|family| match tls_host.as_deref() {
@@ -3532,8 +3575,11 @@ mod app {
                             allow_http: allow_http && !tcp_flow_damaged,
                             observe_tls,
                             observe_http,
-                            own_packets: raw.is_some() && !rpdb_observe_only,
+                            own_packets: raw.is_some()
+                                && !rpdb_observe_only
+                                && !tls_record_candidate,
                         };
+                        holding.keep_tls_record_originals(tls_record_candidate);
                         let fed = if controller_probe {
                             holding.feed_controller_probe(packet_id, bytes, now, hold_options)
                         } else {
@@ -3555,6 +3601,19 @@ mod app {
                         match fed.outcome {
                             HoldOutcome::Pass => {
                                 if packet_mode == RuntimeMode::Observe {
+                                    PacketDecision::Accept
+                                } else if selected_plan.tls_record_split.is_some() {
+                                    start_tls_record_flow(
+                                        &mut tls_records,
+                                        bytes,
+                                        std::iter::once(bytes),
+                                        selected_plan,
+                                        &name_plans,
+                                        &mut tcp_sessions,
+                                        raw.as_ref(),
+                                        &mut next_execution_id,
+                                        now,
+                                    );
                                     PacketDecision::Accept
                                 } else {
                                     let first_udp_packet =
@@ -3642,6 +3701,7 @@ mod app {
                             HoldOutcome::Drop if rpdb_observe_only => PacketDecision::Accept,
                             HoldOutcome::Drop => PacketDecision::Drop,
                             HoldOutcome::Ready { ids, packet } => {
+                                let record_originals = holding.take_tls_record_originals();
                                 if !controller_probe
                                     && let Some(mut hello) = tcp_hello_from_packet(&packet)
                                         .or_else(|| tcp_http_hello_from_packet(&packet))
@@ -3689,7 +3749,22 @@ mod app {
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
                                     let mut conntrack_packet = R2oConntrackPacket::new(&packet);
-                                    if selected_plan.input_tcp_flags.is_some() {
+                                    if selected_plan.tls_record_split.is_some() {
+                                        if record_originals.len() == ids.len() && !ids.is_empty() {
+                                            start_tls_record_flow(
+                                                &mut tls_records,
+                                                &packet,
+                                                record_originals.iter().map(Vec::as_slice),
+                                                selected_plan,
+                                                &name_plans,
+                                                &mut tcp_sessions,
+                                                raw.as_ref(),
+                                                &mut next_execution_id,
+                                                now,
+                                            );
+                                        }
+                                        PacketDecision::Accept
+                                    } else if selected_plan.input_tcp_flags.is_some() {
                                         PacketDecision::Accept
                                     } else if !conntrack_gate.r2o_preflight_packet(
                                         &mut conntrack_packet,
@@ -3880,6 +3955,19 @@ mod app {
                                     );
                                 }
                                 if packet_mode == RuntimeMode::Observe {
+                                    PacketDecision::Accept
+                                } else if selected_plan.tls_record_split.is_some() {
+                                    start_tls_record_flow(
+                                        &mut tls_records,
+                                        bytes,
+                                        std::iter::once(bytes),
+                                        selected_plan,
+                                        &name_plans,
+                                        &mut tcp_sessions,
+                                        raw.as_ref(),
+                                        &mut next_execution_id,
+                                        now,
+                                    );
                                     PacketDecision::Accept
                                 } else {
                                     let tcp_syn_ack_seen =
@@ -6540,6 +6628,51 @@ mod app {
             if send_voice_proof_event(control, flow_journal, journal_origin, &event) {
                 proofs.acknowledge_rtp_proof(&event);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_tls_record_flow<'a>(
+        backend: &mut r2o_datapath::tls_record_runtime::RecordBackend,
+        packet: &[u8],
+        originals: impl IntoIterator<Item = &'a [u8]>,
+        plan: &Plan,
+        plans: &NamePlans,
+        sessions: &mut TcpSessions,
+        raw: Option<&RawSocket>,
+        next_execution_id: &mut u64,
+        now: Instant,
+    ) {
+        let (Some(split), Some(raw)) = (&plan.tls_record_split, raw) else {
+            return;
+        };
+        let Some(start) = sessions.record_first_sequence(packet) else {
+            r2o_datapath::reason_stats::record_reason(
+                "записи TLS: не подтверждён первый сегмент установленного TCP",
+            );
+            return;
+        };
+        let execution = *next_execution_id;
+        let Some(event) = plans.applied_event_for_plan(packet, execution, plan) else {
+            r2o_datapath::reason_stats::record_reason(
+                "записи TLS: отсутствует точная привязка плана",
+            );
+            return;
+        };
+        let Some(owner) = backend.open() else {
+            return;
+        };
+        if owner.start(
+            split,
+            packet,
+            originals,
+            start,
+            raw.tls_record_packet_limit(packet),
+            event,
+            now,
+        ) {
+            *next_execution_id = execution.wrapping_add(1).max(1);
+            sessions.r2o_begin_execution(packet, execution, 0, false);
         }
     }
 

@@ -1,4 +1,6 @@
-use r2k_core::plan::{PLAN_MAGIC, Plan, PlanError, REC_TCP_ORDER, TcpOrder};
+use r2k_core::plan::{
+    PLAN_MAGIC, Plan, PlanError, REC_TCP_ORDER, REC_TLS_RECORD_SPLIT, TcpOrder, TlsRecordSplit,
+};
 
 const REC_ID: u16 = 0x0001;
 const REC_PROTO: u16 = 0x0002;
@@ -55,6 +57,7 @@ struct ParsedPlan {
     permutation: Option<Vec<u8>>,
     order_seen: bool,
     order_scope: Option<(std::net::SocketAddr, String)>,
+    record_split: Option<u16>,
     guards: u8,
     pace_us: u32,
     input: Option<Vec<u8>>,
@@ -624,6 +627,20 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
                     return Err(parse_error("invalid or duplicate TCP order scope"));
                 }
             }
+            "tls-record-split" => {
+                require_fields(
+                    fields,
+                    2,
+                    line_number,
+                    "tls-record-split expects a tail length",
+                )?;
+                let tail = number(fields[1], 4096)
+                    .map_err(|_| parse_error("invalid TLS record tail length"))?
+                    as u16;
+                if tail == 0 || plan.record_split.replace(tail).is_some() {
+                    return Err(parse_error("invalid or duplicate TLS record tail length"));
+                }
+            }
             "pace" | "delay" => {
                 require_fields(
                     fields,
@@ -747,8 +764,8 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
         }
     }
     record(REC_ORDER, &[&[plan.order]])?;
-    match (plan.permutation, plan.order_scope) {
-        (Some(segments), Some((endpoint, host))) => {
+    match (plan.permutation, plan.record_split, plan.order_scope) {
+        (Some(segments), None, Some((endpoint, host))) => {
             let order = TcpOrder {
                 segments,
                 endpoint,
@@ -756,8 +773,16 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
             };
             record(REC_TCP_ORDER, &[&order.record()])?;
         }
-        (None, None) => {}
-        _ => return Err("TCP permutation and endpoint scope are required together".into()),
+        (None, Some(tail), Some((endpoint, host))) => {
+            let split = TlsRecordSplit {
+                tail,
+                endpoint,
+                host,
+            };
+            record(REC_TLS_RECORD_SPLIT, &[&split.record()])?;
+        }
+        (None, None, None) => {}
+        _ => return Err("TCP permutation or TLS record split requires endpoint scope".into()),
     }
     if plan.pace_us != 0 {
         record(REC_PACE, &[&plan.pace_us.to_be_bytes()])?;
