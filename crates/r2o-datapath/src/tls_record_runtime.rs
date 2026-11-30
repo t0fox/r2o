@@ -25,6 +25,14 @@ pub struct RecordBackend {
 
 impl RecordBackend {
     pub fn new(queue: u16, family: u16, receive_buffer: i32, apply: bool) -> Self {
+        // Основная очередь уже занята этим процессом. Убираем правила после аварийной остановки.
+        let table = table_name(queue);
+        if let Err(error) = nft(&format!(
+            "add table inet {table}\ndelete table inet {table}\n"
+        )) && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("r2o-datapath: не очищена таблица записей TLS при запуске: {error}");
+        }
         Self {
             parameters: apply.then_some((queue, family, receive_buffer)),
             owner: None,
@@ -58,6 +66,9 @@ impl RecordBackend {
 
 struct Flow {
     original: R2oConntrackTuple,
+    conntrack_id: Option<u32>,
+    client_syn: u32,
+    retiring: bool,
     sequence: RecordSequence,
     packet_limit: usize,
     event: Option<AppliedEvent>,
@@ -84,7 +95,7 @@ impl RecordFlows {
         let queue = QueueSocket::open(queue_number, family, 65_535, 1024, false, receive_buffer)?;
         let conntrack = R2oConntrackClient::open_unprobed()
             .ok_or_else(|| io::Error::other("conntrack недоступен"))?;
-        let table = format!("r2o_tls_{primary_queue}");
+        let table = table_name(primary_queue);
         let (address_field, address_kind) = if family == libc::AF_INET6 as u16 {
             ("ip6", "ipv6_addr")
         } else {
@@ -129,11 +140,16 @@ impl RecordFlows {
         };
         let new_syn = PacketView::parse(packet)
             .and_then(|view| view.tcp_segment(packet))
-            .is_some_and(|tcp| tcp.flags & 0x12 == 0x02);
-        if new_syn {
+            .filter(|tcp| tcp.flags & 0x17 == 0x02);
+        if let Some(syn) = new_syn
+            && let Some(flow) = self.flows.get_mut(&wire)
+            && syn.sequence != flow.client_syn
+        {
+            flow.retiring = true;
             self.remove(wire);
+            return false;
         }
-        !new_syn
+        true
     }
 
     pub fn start<'a>(
@@ -167,13 +183,13 @@ impl RecordFlows {
         {
             return refused("записи TLS: неподходящий поток или исчерпана ёмкость");
         }
-        let Some((wire, window_scale)) = self
+        let Some((wire, window_scale, conntrack_id)) = self
             .conntrack
             .query_entry(&original)
             .ok()
             .flatten()
-            .and_then(|entry| entry.reply.zip(entry.reply_window_scale))
-            .filter(|(wire, _)| wire.protocol == 6 && wire.family == original.family)
+            .and_then(|entry| Some((entry.reply?, entry.reply_window_scale?, entry.id)))
+            .filter(|(wire, _, _)| wire.protocol == 6 && wire.family == original.family)
         else {
             return refused("записи TLS: нет двустороннего кортежа и окна conntrack");
         };
@@ -205,6 +221,9 @@ impl RecordFlows {
             wire,
             Flow {
                 original,
+                conntrack_id,
+                client_syn: sequence_start.wrapping_sub(1),
+                retiring: false,
                 sequence,
                 packet_limit,
                 event: Some(event),
@@ -241,7 +260,8 @@ impl RecordFlows {
                 .and_then(|bytes| {
                     let wire = tuple_from_packet(bytes)?;
                     let wire = if reply { wire } else { reverse(wire) };
-                    Some((self.flows.get_mut(&wire)?, bytes))
+                    let flow = self.flows.get_mut(&wire)?;
+                    (!flow.retiring).then_some((flow, bytes))
                 });
             let Some((flow, bytes)) = flow_packet else {
                 let _ = self.queue.send_verdict(id, DROP);
@@ -291,14 +311,28 @@ impl RecordFlows {
         let wire = self
             .flows
             .iter()
-            .filter(|(_, flow)| now.saturating_duration_since(flow.idle_since) >= RETIRE_AFTER)
+            .filter(|(_, flow)| {
+                flow.retiring || now.saturating_duration_since(flow.idle_since) >= RETIRE_AFTER
+            })
             .min_by_key(|(_, flow)| flow.idle_since)
             .map(|(wire, _)| *wire);
         if let Some(wire) = wire
             && let Some(flow) = self.flows.get_mut(&wire)
         {
             flow.idle_since = now;
-            if matches!(self.conntrack.query_entry(&flow.original), Ok(None)) {
+            let obsolete = flow.retiring
+                || match self.conntrack.query_entry(&flow.original) {
+                    Ok(None) => true,
+                    Ok(Some(entry)) => {
+                        entry.reply.is_some_and(|reply| reply != wire)
+                            || flow
+                                .conntrack_id
+                                .zip(entry.id)
+                                .is_some_and(|(old, current)| old != current)
+                    }
+                    Err(_) => false,
+                };
+            if obsolete {
                 self.remove(wire);
             }
         }
@@ -335,6 +369,10 @@ impl Drop for RecordFlows {
             eprintln!("r2o-datapath: не удалена таблица обработки записей TLS: {error}");
         }
     }
+}
+
+fn table_name(queue: u16) -> String {
+    format!("r2o_tls_{queue}")
 }
 
 fn reverse(tuple: R2oConntrackTuple) -> R2oConntrackTuple {

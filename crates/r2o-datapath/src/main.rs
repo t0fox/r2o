@@ -4923,6 +4923,9 @@ mod app {
             };
             while let Ok(mut signal) = client_paths.try_recv() {
                 client_path_pending = false;
+                if !tcp_sessions.client_tls_signal_current(&signal.event) {
+                    continue;
+                }
                 if !client_route_watch_healthy || signal.route_generation != route_generation {
                     signal.event.path = ClientTlsPath::Unknown;
                 }

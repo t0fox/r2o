@@ -18,6 +18,7 @@ const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_TUPLE_REPLY: u16 = 2;
 const CTA_COUNTERS_ORIG: u16 = 9;
 const CTA_COUNTERS_REPLY: u16 = 10;
+const CTA_ID: u16 = 12;
 const CTA_PROTOINFO: u16 = 4;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
@@ -58,6 +59,7 @@ pub struct R2oConntrackNatSource {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oConntrackEntry {
+    pub id: Option<u32>,
     pub info: Option<R2oConntrackInfo>,
     pub nat_source: Option<R2oConntrackNatSource>,
     pub reply: Option<R2oConntrackTuple>,
@@ -280,6 +282,9 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
         }
         let attributes = &message.body[4..];
         let reply_tuple = find_attribute(attributes, CTA_TUPLE_REPLY).ok()??;
+        let id = find_attribute(attributes, CTA_ID)
+            .ok()?
+            .and_then(|bytes| Some(u32::from_be_bytes(bytes.try_into().ok()?)));
         let nat_source = parse_reply_nat_source(reply_tuple).ok()?;
         let original_packets = find_attribute(attributes, CTA_COUNTERS_ORIG)
             .ok()
@@ -347,6 +352,7 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
             })
         });
         return Some(R2oConntrackEntry {
+            id,
             info,
             nat_source,
             reply,

@@ -32,6 +32,7 @@ pub mod raw;
 pub mod reason_stats;
 pub mod scheduler;
 pub mod session_stats;
+mod tcp_state;
 pub mod tls_record;
 #[cfg(target_os = "linux")]
 pub mod tls_record_runtime;

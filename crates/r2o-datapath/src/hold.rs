@@ -515,7 +515,17 @@ impl HoldTable {
         }
         let mut anchor_index = self.syn_index(&key);
 
-        if tcp.flags & 0x02 != 0 && tcp.flags & 0x10 == 0 {
+        if tcp.flags & 0x17 == 0x02 {
+            if let Some(index) = anchor_index
+                && self.syns[index].client == source
+                && self.syns[index].sequence == tcp.sequence
+            {
+                self.syns[index].seen = now;
+                return FeedResult {
+                    released,
+                    outcome: HoldOutcome::Pass,
+                };
+            }
             if let Some(index) = self.slot_index(&key) {
                 released.extend(self.remove_slot(index));
             }
@@ -543,7 +553,11 @@ impl HoldTable {
             }
             self.syns[anchor_index].seen = now;
             self.syns[anchor_index].controller_probe |= controller_probe;
-            if source != self.syns[anchor_index].client && tcp.flags & 0x12 == 0x12 {
+            if source != self.syns[anchor_index].client
+                && tcp.flags & 0x17 == 0x12
+                && self.syns[anchor_index].server_sequence.is_none()
+                && tcp.acknowledgment == self.syns[anchor_index].sequence.wrapping_add(1)
+            {
                 self.syns[anchor_index].server_sequence = Some(tcp.sequence);
                 self.syns[anchor_index].rtt =
                     now.checked_duration_since(self.syns[anchor_index].syn_seen);

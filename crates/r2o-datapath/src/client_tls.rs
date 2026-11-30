@@ -99,7 +99,12 @@ impl ClientTls {
             server_start: tcp.acknowledgment,
             applied: false,
         };
-        let index = if self.flows.len() < CAPACITY {
+        let index = if let Some(index) = self.flows.iter().position(|entry| {
+            entry.flow_generation == 0 || now.saturating_duration_since(entry.started) > TTL
+        }) {
+            self.flows[index] = row;
+            index
+        } else if self.flows.len() < CAPACITY {
             if self.flows.is_empty() {
                 self.flows.reserve_exact(CAPACITY);
             }
@@ -115,6 +120,18 @@ impl ClientTls {
             index
         };
         Some((index + 1) as u8)
+    }
+
+    pub(crate) fn retire(&mut self, slot: u8, generation: u64) {
+        if let Some(flow) = self.flows.get_mut(usize::from(slot).wrapping_sub(1))
+            && flow.flow_generation == generation
+        {
+            flow.flow_generation = 0;
+            let event = flow.signal.event;
+            self.events.retain(|signal| {
+                signal.event.key != event.key || signal.event.execution_id != event.execution_id
+            });
+        }
     }
 
     pub(crate) fn applied(&mut self, slot: u8, flow_generation: u64, applied: &AppliedEvent) {

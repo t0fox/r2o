@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use crate::conntrack::{R2oConntrackInfo, R2oConntrackTuple, tuple_from_socket_addrs};
 use crate::flow_capacity::R2oFlowCapacity;
+use crate::tcp_state::TcpWindows;
 
 const TCP_STALL_PACKET_BUDGET: u64 = 25;
 const TCP_STALL_PACKET_SLACK: u64 = 3;
@@ -133,6 +134,8 @@ pub struct R2oTcpFlowMetrics {
 struct TcpSession {
     raw_generation: u64,
     raw_server_seq: Option<u32>,
+    receive_windows: Option<TcpWindows>,
+    client_syn_window: u16,
     initiator: TcpEndpoint,
     direction_known: bool,
     controller_probe: bool,
@@ -217,6 +220,8 @@ impl TcpSession {
         Self {
             raw_generation: 0,
             raw_server_seq: None,
+            receive_windows: None,
+            client_syn_window: 0,
             initiator,
             direction_known,
             controller_probe: false,
@@ -445,6 +450,7 @@ struct TrackedTcpPacket {
     reverse: bool,
     flags: u8,
     keep_fin_session: bool,
+    close: bool,
     hello_was_seen: bool,
     tls_parse_attempted: bool,
     tls_is_client_hello: bool,
@@ -923,7 +929,18 @@ impl TcpSessions {
 
     #[cfg(target_os = "linux")]
     pub fn pop_client_tls(&mut self) -> Option<crate::client_tls::ClientTlsSignal> {
-        self.client_tls.pop()
+        while let Some(signal) = self.client_tls.pop() {
+            if self.client_tls_signal_current(&signal.event) {
+                return Some(signal);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn client_tls_signal_current(&self, event: &r2k_core::control::ClientTlsEvent) -> bool {
+        self.session_from_wire(&event.key)
+            .is_none_or(|session| session.execution_id == event.execution_id)
     }
 
     pub fn take_tcp_exchange_events(&mut self) -> Vec<R2oTcpExchangeEvent> {
@@ -1134,6 +1151,8 @@ impl TcpSessions {
     ) -> usize {
         let before = self.flows.len();
         let capture = &mut self.tcp_hello_capture;
+        #[cfg(target_os = "linux")]
+        let client_tls = &mut self.client_tls;
         self.flows.retain(|key, session| {
             let idle_expired = now.saturating_duration_since(session.last_seen) >= idle;
             let fin_expired = session.pending_fin_at.is_some_and(|started| {
@@ -1149,8 +1168,13 @@ impl TcpSessions {
                 on_silent(event);
             }
 
-            let keep = !idle_expired && !fin_expired;
+            let synchronized = session
+                .receive_windows
+                .is_some_and(|windows| windows.established());
+            let keep = !idle_expired && (!fin_expired || synchronized);
             if !keep {
+                #[cfg(target_os = "linux")]
+                client_tls.retire(session.client_tls_slot, session.raw_generation);
                 capture.forget(&crate::capture::TcpFlowKey {
                     low_address: key.low.address,
                     high_address: key.high.address,
@@ -1352,34 +1376,45 @@ impl TcpSessions {
         let syn = tcp.flags & 0x02 != 0;
         let ack = tcp.flags & 0x10 != 0;
         let rst = tcp.flags & 0x04 != 0;
-        let fin = tcp.flags & 0x01 != 0;
+        let mut fin = tcp.flags & 0x01 != 0;
+        if syn && (rst || fin) {
+            return None;
+        }
         let new_connection = syn && !ack;
         let payload = packet.get(tcp.payload.clone()).unwrap_or_default();
 
         if new_connection {
+            if self.flows.get(&key).is_some_and(|session| {
+                session.initiator == source
+                    && session.first_syn.is_some()
+                    && session.capture_anchor == Some(tcp.sequence.wrapping_add(1))
+            }) {
+                return None;
+            }
             let capture_key = crate::capture::TcpFlowKey::from_packet(packet)?;
-            self.tcp_hello_capture.forget(&capture_key);
             if !self.flows.contains_key(&key) && self.flows.len() >= self.flow_capacity.limit() {
                 self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
                 return None;
             }
-            let (metrics, execution_id, execution_pending, sends_left, sends_failed) =
-                self.flows.get(&key).map_or_else(
-                    || (R2oTcpFlowMetrics::default(), 0, false, 0, false),
-                    |session| {
-                        (
-                            session.metrics,
-                            session.execution_id,
-                            session.r2o_execution_pending,
-                            session.sends_left,
-                            session.sends_failed,
-                        )
-                    },
-                );
+            self.tcp_hello_capture.forget(&capture_key);
+            let wire = key.wire_key();
+            self.tcp_exchange_events.retain(|event| event.key != wire);
+            self.tcp_rst_events.retain(|event| event.key != wire);
+            self.tcp_repeat_events.retain(|event| event.key != wire);
+            self.tcp_rst_cut_events.retain(|event| event.key != wire);
+            self.fin_retry_events.retain(|event| event.key != wire);
+            self.rst_after_app_events.retain(|event| event.key != wire);
+            self.tcp_silence_events.retain(|event| event.key != wire);
+            #[cfg(target_os = "linux")]
+            if let Some(previous) = self.flows.get(&key) {
+                self.client_tls
+                    .retire(previous.client_tls_slot, previous.raw_generation);
+            }
             let mut session = TcpSession::new(source, true, Some(now), now);
             self.raw_generation = self.raw_generation.wrapping_add(1).max(1);
             session.raw_generation = self.raw_generation;
             session.capture_anchor = Some(tcp.sequence.wrapping_add(1));
+            session.client_syn_window = tcp.window;
             session.controller_probe = controller_probe;
             let syn_options = packet.get(tcp.options.clone()).unwrap_or_default();
             session.client_offered_tcp_timestamps =
@@ -1389,13 +1424,6 @@ impl TcpSessions {
                 session.r2o_http_requests =
                     r2k_core::httpup::R2oHttpRequestSequence::new(tcp.sequence.wrapping_add(1));
             }
-            session.metrics = metrics;
-            // C `d2k_track_new_connection`: учёт посылок и execution
-            // переживают новый SYN; sends_done C обнуляет.
-            session.execution_id = execution_id;
-            session.r2o_execution_pending = execution_pending;
-            session.sends_left = sends_left;
-            session.sends_failed = sends_failed;
             self.flows.insert(key, session);
         } else if !self.flows.contains_key(&key) {
             if self.flows.len() >= self.flow_capacity.limit() {
@@ -1414,6 +1442,39 @@ impl TcpSessions {
         let r2o_reply_hidden = &mut self.r2o_reply_hidden;
         let r2o_tcp_rst_dropped = &mut self.r2o_tcp_rst_dropped;
         let session = self.flows.get_mut(&key)?;
+        let mut received = payload;
+        let mut close = rst || fin;
+        let reverse = source != session.initiator;
+        if let Some(windows) = &mut session.receive_windows {
+            if syn {
+                return None;
+            }
+            let observation = windows.observe(tcp, reverse)?;
+            close = observation.close;
+            fin = observation.fin;
+            if reverse {
+                received = observation
+                    .new_payload
+                    .and_then(|range| payload.get(range))
+                    .unwrap_or_default();
+            }
+        } else if syn
+            && ack
+            && reverse
+            && let Some(start) = session.capture_anchor
+        {
+            if tcp.acknowledgment != start || !payload.is_empty() {
+                return None;
+            }
+            session.raw_server_seq = Some(tcp.sequence.wrapping_add(1));
+            session.receive_windows = Some(TcpWindows::from_syn_ack(
+                start,
+                session.client_syn_window,
+                session.client_tcp_options.as_deref().unwrap_or_default(),
+                tcp,
+                packet.get(tcp.options.clone()).unwrap_or_default(),
+            ));
+        }
         if controller_probe {
             session.controller_probe = true;
         }
@@ -1602,14 +1663,6 @@ impl TcpSessions {
             session.metrics.reverse_bytes =
                 session.metrics.reverse_bytes.saturating_add(packet_bytes);
             session.reverse_seen = true;
-            if syn
-                && ack
-                && session.raw_server_seq.is_none()
-                && session.capture_anchor == Some(tcp.acknowledgment)
-                && payload.is_empty()
-            {
-                session.raw_server_seq = Some(tcp.sequence.wrapping_add(1));
-            }
             session.reverse_syn_ack_seen |= syn && ack;
             if session.hello_at.is_some() {
                 session.reverse_packets_after_hello =
@@ -1626,24 +1679,24 @@ impl TcpSessions {
             if !payload.is_empty() {
                 session.reverse_data_packets = session.reverse_data_packets.saturating_add(1);
             }
-            if session.hello_at.is_some() && !payload.is_empty() {
+            if session.hello_at.is_some() && !received.is_empty() {
                 session.response_payload = true;
                 session.reverse_payload_bytes_after_hello = session
                     .reverse_payload_bytes_after_hello
-                    .saturating_add(payload.len().min(u32::MAX as usize) as u32);
-                session.reverse_tls_app_data |= payload.first() == Some(&0x17);
-                let response_tls = r2k_core::tls::parse(payload);
+                    .saturating_add(received.len() as u32);
+                session.reverse_tls_app_data |= received.first() == Some(&0x17);
+                let response_tls = r2k_core::tls::parse(received);
                 session.reverse_server_hello |= response_tls.is_server_hello;
                 session.reverse_tls_reply |= response_tls.is_server_hello
                     || (response_tls.is_tls_record
                         && response_tls.record_type == 23
                         && response_tls.record_end.is_some_and(|end| end > 5)
-                        && payload.get(2).is_some_and(|minor| *minor <= 3));
+                        && received.get(2).is_some_and(|minor| *minor <= 3));
                 if session.reverse_first_record_type == 0 {
-                    session.reverse_first_record_type = payload[0];
+                    session.reverse_first_record_type = received[0];
                 }
-                if (20..=23).contains(&payload[0]) {
-                    session.reverse_record_types |= 1 << (payload[0] - 20);
+                if (20..=23).contains(&received[0]) {
+                    session.reverse_record_types |= 1 << (received[0] - 20);
                 }
                 let has_application_data = session.reverse_record_types & (1 << 3) != 0;
                 if !session.exchange_told || (!session.appdata_told && has_application_data) {
@@ -1671,7 +1724,7 @@ impl TcpSessions {
                     }
                 }
             }
-            if tcp.flags & 0x04 != 0 {
+            if rst && close {
                 session.reverse_rst = true;
                 // Match C: only a reset before any post-hello reverse packet blocks silence.
                 session.saw_reverse_rst |=
@@ -1726,6 +1779,7 @@ impl TcpSessions {
         let mut rst_event = None;
         let mut rst_cut_event = None;
         let rst_dropped = rst
+            && close
             && reverse
             && session.guards & GUARD_RST_ALIEN != 0
             && reverse_ttl_before_packet.is_some_and(|reference| reference != view.hop_limit);
@@ -1734,6 +1788,7 @@ impl TcpSessions {
         }
         if !controller_probe
             && rst
+            && close
             && reverse
             && session.hello_at.is_some()
             && reverse_packets_after_hello_before_packet == 0
@@ -1753,6 +1808,7 @@ impl TcpSessions {
         }
         if !controller_probe
             && rst
+            && close
             && reverse
             && session.hello_at.is_some()
             && reverse_packets_after_hello_before_packet == 0
@@ -1819,14 +1875,19 @@ impl TcpSessions {
             }
         }
         #[cfg(target_os = "linux")]
-        if reverse && session.client_tls_slot != 0 && !controller_probe && !rst_dropped {
+        if reverse
+            && session.client_tls_slot != 0
+            && !controller_probe
+            && !rst_dropped
+            && (!rst || close)
+        {
             self.client_tls.observe(
                 session.client_tls_slot,
                 session.raw_generation,
                 session.execution_id,
                 key.wire_key(),
                 &tcp,
-                payload,
+                received,
                 now,
             );
         }
@@ -1871,7 +1932,7 @@ impl TcpSessions {
             self.tcp_rst_cut_events.push_back(event);
             session.rst_cut_reported = true;
         }
-        if (rst || fin)
+        if ((rst && close) || fin)
             && !rst_dropped
             && let Some(event) = tcp_silence_event(&key, session, now)
         {
@@ -1885,6 +1946,7 @@ impl TcpSessions {
             reverse,
             flags: tcp.flags,
             keep_fin_session,
+            close,
             hello_was_seen,
             tls_parse_attempted,
             tls_is_client_hello,
@@ -2050,6 +2112,10 @@ fn decide_with_session_view(
         if view.protocol != 6 {
             return decide_udp_packet(plan, packet, view, false);
         }
+        // Разобранный сегмент, которому наблюдатель не доверяет, проходит штатно.
+        if tcp.is_some() {
+            return PacketDecision::Accept;
+        }
         // C `session_packet`: отказ таблицы — окончательный ответ «пропустить
         // без плана», а не повод исполнить план вне состояния потока.
         if sessions.r2o_tcp_flow_refused_for_packet(packet) {
@@ -2072,6 +2138,7 @@ fn decide_with_session_view(
     let rst = flags & 0x04 != 0;
     let fin = flags & 0x01 != 0;
     if rst
+        && tracked.close
         && reverse
         && sessions.flows.get(&key).is_some_and(|session| {
             session.guards & GUARD_RST_ALIEN != 0
@@ -2082,8 +2149,8 @@ fn decide_with_session_view(
     {
         return PacketDecision::Drop;
     }
-    if rst || fin {
-        if !keep_fin_session {
+    if rst || fin || tracked.close {
+        if tracked.close && !keep_fin_session {
             sessions.flows.remove(&key);
         }
         return PacketDecision::Accept;
@@ -3775,8 +3842,8 @@ mod tests {
         };
         let mut sessions = TcpSessions::default();
         let syn = ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]);
-        let syn_ack = ipv4_tcp_packet(server, client, 0x12, 57, 900, &[]);
-        let hello = ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello());
+        let syn_ack = ipv4_tcp_with_ack(server, client, 0x12, 57, 900, 701, &[]);
+        let hello = ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello());
         assert_eq!(
             decide_with_session(&mut sessions, &plan, &syn),
             PacketDecision::Accept
@@ -3968,22 +4035,23 @@ mod tests {
         let server = ([198, 51, 100, 20], 443);
         sessions.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             start + Duration::from_millis(50),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(
+            &ipv4_tcp_with_ack(
                 client,
                 server,
                 0x18,
                 64,
                 701,
+                901,
                 &client_hello_with_sni_and_large_extension(),
             ),
             start + Duration::from_millis(100),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x18, 124, 900, &[1, 2, 3]),
+            &ipv4_tcp_with_ack(server, client, 0x18, 124, 901, 701, &[1, 2, 3]),
             start + Duration::from_millis(200),
         );
         let probe = sessions.tcp_stall_candidates().pop().unwrap();
@@ -4088,22 +4156,23 @@ mod tests {
         let server = ([198, 51, 100, 20], 443);
         sessions.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             start + Duration::from_millis(50),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(
+            &ipv4_tcp_with_ack(
                 client,
                 server,
                 0x18,
                 64,
                 701,
+                901,
                 &client_hello_with_sni_and_large_extension(),
             ),
             start + Duration::from_millis(100),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x18, 124, 900, &[1, 2, 3]),
+            &ipv4_tcp_with_ack(server, client, 0x18, 124, 901, 701, &[1, 2, 3]),
             start + Duration::from_millis(200),
         );
         let probe = sessions.tcp_stall_candidates().pop().unwrap();
@@ -4214,7 +4283,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_считает_пакеты_и_байты_по_направлениям_и_сохраняет_их_при_syn() {
+    fn tcp_считает_пакеты_и_байты_по_направлениям_и_сбрасывает_их_при_новом_syn() {
         let mut sessions = TcpSessions::default();
         let now = Instant::now();
         let client = ([192, 0, 2, 10], 41000);
@@ -4222,30 +4291,38 @@ mod tests {
 
         sessions.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), now);
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             now + Duration::from_millis(50),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(client, server, 0x18, 64, 701, b"request"),
+            &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, b"request"),
             now + Duration::from_millis(100),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x18, 124, 900, b"answer"),
+            &ipv4_tcp_with_ack(server, client, 0x18, 124, 901, 701, b"answer"),
             now + Duration::from_millis(150),
+        );
+        let key = sessions.flows.keys().next().unwrap().wire_key();
+        assert_eq!(
+            sessions.r2o_flow_metrics(&key),
+            Some(R2oTcpFlowMetrics {
+                forward_packets: 2,
+                reverse_packets: 2,
+                forward_bytes: 87,
+                reverse_bytes: 86,
+            })
         );
         sessions.track_packet(
             &ipv4_tcp_packet(client, server, 0x02, 64, 1200, &[]),
             now + Duration::from_millis(200),
         );
-
-        let key = sessions.flows.keys().next().unwrap().wire_key();
         assert_eq!(
             sessions.r2o_flow_metrics(&key),
             Some(R2oTcpFlowMetrics {
-                forward_packets: 3,
-                reverse_packets: 2,
-                forward_bytes: 127,
-                reverse_bytes: 86,
+                forward_packets: 1,
+                reverse_packets: 0,
+                forward_bytes: 40,
+                reverse_bytes: 0,
             })
         );
     }
@@ -5380,15 +5457,15 @@ mod tests {
         let server = ([198, 51, 100, 20], 443);
         sessions.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             start + Duration::from_millis(50),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello()),
+            &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello()),
             start + Duration::from_millis(100),
         );
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x10, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x10, 124, 901, 701, &[]),
             start + Duration::from_millis(200),
         );
         let key = sessions.flows.keys().next().unwrap().wire_key();
@@ -5419,15 +5496,15 @@ mod tests {
             let client = ([192, 0, 2, 10], port);
             sessions.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
             sessions.track_packet(
-                &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
                 start + Duration::from_millis(50),
             );
             sessions.track_packet(
-                &ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello()),
+                &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello()),
                 start + Duration::from_millis(100),
             );
             sessions.track_packet(
-                &ipv4_tcp_packet(server, client, 0x10, 124, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x10, 124, 901, 701, &[]),
                 start + Duration::from_millis(200),
             );
         }
@@ -5664,7 +5741,7 @@ mod tests {
         let mut unseen = TcpSessions::default();
         unseen.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
         unseen.track_packet(
-            &ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello()),
+            &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello()),
             start + Duration::from_millis(100),
         );
         let mut events = Vec::new();
@@ -5676,11 +5753,11 @@ mod tests {
         let mut visible = TcpSessions::default();
         visible.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
         visible.track_packet(
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             start + Duration::from_millis(50),
         );
         visible.track_packet(
-            &ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello()),
+            &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello()),
             start + Duration::from_millis(100),
         );
         let key = visible.flows.keys().next().unwrap().wire_key();
@@ -5864,10 +5941,10 @@ mod tests {
         let mut sessions = TcpSessions::default();
         sessions.track_packet(&ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]), start);
         sessions.track_packet(
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             start + Duration::from_millis(50),
         );
-        let hello = ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello());
+        let hello = ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello());
         sessions.track_packet(&hello, start + Duration::from_millis(100));
         sessions.track_packet(&hello, start + Duration::from_millis(500));
 
@@ -7015,7 +7092,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             ),
             PacketDecision::Accept,
         );
@@ -7023,7 +7100,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(client, server, 0x18, 64, 700, &client_hello()),
+                &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello()),
             ),
             PacketDecision::Transmit { .. }
         ));
@@ -7031,7 +7108,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x14, 127, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x14, 127, 901, 701, &[]),
             ),
             PacketDecision::Drop,
             "RST с TTL, отличным от первого ответа сервера, снимается",
@@ -7041,7 +7118,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x14, 124, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x14, 124, 901, 701, &[]),
             ),
             PacketDecision::Accept,
             "настоящий RST с тем же TTL проходит",
@@ -7785,7 +7862,7 @@ mod tests {
     }
 
     #[test]
-    fn новый_syn_сохраняет_учёт_посылок_и_execution_как_c() {
+    fn новый_syn_сбрасывает_посылки_а_повтор_того_же_syn_сохраняет_поколение() {
         let plan = Plan::default();
         let client = ([192, 0, 2, 10], 41000);
         let server = ([198, 51, 100, 20], 443);
@@ -7804,17 +7881,53 @@ mod tests {
             session.sends_done = 2;
             session.sends_failed = true;
         }
+        let generation = sessions.flows[&key].raw_generation;
+        decide_with_session(&mut sessions, &plan, &syn);
+        assert_eq!(sessions.flows[&key].raw_generation, generation);
+        assert_eq!(sessions.flows[&key].execution_id, 77);
         let new_syn = ipv4_tcp_packet(client, server, 0x02, 64, 3001, &[]);
         assert_eq!(
             decide_with_session(&mut sessions, &plan, &new_syn),
             PacketDecision::Accept
         );
         let session = &sessions.flows[&key];
-        assert_eq!(session.execution_id, 77);
-        assert!(session.r2o_execution_pending);
-        assert_eq!(session.sends_left, 3);
-        assert_eq!(session.sends_done, 0, "C обнуляет sends_done");
-        assert!(session.sends_failed);
+        assert_ne!(session.raw_generation, generation);
+        assert_eq!(session.execution_id, 0);
+        assert!(!session.r2o_execution_pending);
+        assert_eq!(session.sends_left, 0);
+        assert_eq!(session.sends_done, 0);
+        assert!(!session.sends_failed);
+        assert_eq!(session.metrics.forward_packets, 1);
+        assert!(!sessions.r2o_session_sent(&key.wire_key(), 77));
+    }
+
+    #[test]
+    fn только_ответ_в_окне_текущего_поколения_даёт_событие_tcp_обмена() {
+        let mut sessions = TcpSessions::default();
+        let plan = Plan::default();
+        let client = ([192, 0, 2, 10], 41000);
+        let server = ([198, 51, 100, 20], 443);
+        let mut send = |source, destination, flags, sequence, ack: u32, data: &[u8]| {
+            let mut packet = ipv4_tcp_packet(source, destination, flags, 64, sequence, data);
+            packet[28..32].copy_from_slice(&ack.to_be_bytes());
+            decide_with_session(&mut sessions, &plan, &packet)
+        };
+        send(client, server, 0x02, 100, 0, &[]);
+        send(server, client, 0x12, 900, 101, &[]);
+        let hello = client_hello();
+        send(client, server, 0x18, 101, 901, &hello);
+        let ack = 101 + hello.len() as u32;
+        let reply = [0x17, 3, 3, 0, 1, 0];
+        send(server, client, 0x14, 501, ack, &[]);
+        send(server, client, 0x18, 5001, ack, &reply);
+        send(server, client, 0x18, 903, ack, &reply);
+        assert!(sessions.take_tcp_exchange_events().is_empty());
+        let mut packet = ipv4_tcp_packet(server, client, 0x18, 64, 901, &reply);
+        packet[28..32].copy_from_slice(&ack.to_be_bytes());
+        decide_with_session(&mut sessions, &plan, &packet);
+        let events = sessions.take_tcp_exchange_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].num, reply.len() as u32);
     }
 
     #[test]
@@ -8078,7 +8191,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
             ),
             PacketDecision::Accept,
         );
@@ -8086,7 +8199,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(client, server, 0x18, 64, 700, &client_hello_with_sni()),
+                &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello_with_sni()),
             ),
             PacketDecision::Transmit { .. }
         ));
@@ -8103,7 +8216,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x14, 127, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x14, 127, 901, 701, &[]),
             ),
             PacketDecision::Drop,
         );
@@ -8121,7 +8234,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x14, 127, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x14, 127, 901, 701, &[]),
             ),
             PacketDecision::Drop,
         );
@@ -8139,8 +8252,8 @@ mod tests {
 
         for packet in [
             ipv4_tcp_packet(client, server, 0x02, 64, 700, &[]),
-            ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
-            ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello_with_sni()),
+            ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
+            ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello_with_sni()),
         ] {
             assert_eq!(
                 decide_with_session(&mut sessions, &plan, &packet),
@@ -8148,7 +8261,7 @@ mod tests {
             );
         }
 
-        let mut rst = ipv4_tcp_packet(server, client, 0x14, 127, 900, &[]);
+        let mut rst = ipv4_tcp_with_ack(server, client, 0x14, 127, 901, 701, &[]);
         rst[1] = 0x2e;
         rst[4..6].copy_from_slice(&0x5a17_u16.to_be_bytes());
         assert_eq!(
@@ -8275,13 +8388,13 @@ mod tests {
         decide_with_session(
             &mut sessions,
             &plan,
-            &ipv4_tcp_packet(server, client, 0x12, 124, 900, &[]),
+            &ipv4_tcp_with_ack(server, client, 0x12, 124, 900, 701, &[]),
         );
         assert_eq!(
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(client, server, 0x18, 64, 700, &client_hello()),
+                &ipv4_tcp_with_ack(client, server, 0x18, 64, 701, 901, &client_hello()),
             ),
             PacketDecision::Accept,
             "guard-only plan leaves the original packet untouched",
@@ -8290,7 +8403,7 @@ mod tests {
             decide_with_session(
                 &mut sessions,
                 &plan,
-                &ipv4_tcp_packet(server, client, 0x14, 127, 900, &[]),
+                &ipv4_tcp_with_ack(server, client, 0x14, 127, 901, 701, &[]),
             ),
             PacketDecision::Drop,
             "successfully evaluated no-emission plan still installs its guard",
@@ -9046,6 +9159,20 @@ mod tests {
         )
     }
 
+    fn ipv4_tcp_with_ack(
+        source: ([u8; 4], u16),
+        destination: ([u8; 4], u16),
+        flags: u8,
+        ttl: u8,
+        sequence: u32,
+        acknowledgment: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = ipv4_tcp_packet(source, destination, flags, ttl, sequence, payload);
+        packet[28..32].copy_from_slice(&acknowledgment.to_be_bytes());
+        packet
+    }
+
     fn ipv4_tcp_packet(
         source: ([u8; 4], u16),
         destination: ([u8; 4], u16),
@@ -9142,8 +9269,10 @@ mod tests {
         packet[16..20].copy_from_slice(&[1, 2, 3, 4]);
         packet[20..22].copy_from_slice(&source_port.to_be_bytes());
         packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
-        packet[24..28].copy_from_slice(&1000_u32.to_be_bytes());
-        packet[28..32].copy_from_slice(&0x1122_3344_u32.to_be_bytes());
+        packet[24..28].copy_from_slice(&(1000_u32 + u32::from(flags & 0x02 == 0)).to_be_bytes());
+        if flags & 0x10 != 0 {
+            packet[28..32].copy_from_slice(&5001_u32.to_be_bytes());
+        }
         packet[32] = ((tcp_header_len / 4) as u8) << 4;
         packet[33] = flags;
         packet[34..36].copy_from_slice(&64240_u16.to_be_bytes());
