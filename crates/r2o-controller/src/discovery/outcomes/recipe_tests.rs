@@ -539,6 +539,80 @@ fn stale_recipe_does_not_borrow_an_unlabeled_success_after_recent_rejection() {
 }
 
 #[test]
+fn measured_composite_round_trips_alongside_the_existing_queue() {
+    use crate::discovery::{generated_recipe::GeneratedRecipe, plan_model::PlanModel};
+    let descriptor = Recipe::from_generated(GeneratedRecipe::MeasuredOverlap(178));
+    let text = crate::r2o_fallback::r2o_pad64_seed_with_len(1, 1500, 178).unwrap();
+    let mut outcomes = Outcomes::default();
+    let mut note = |result| {
+        Completion::new(observation(result))
+            .with_family(PlanFamily::Composite)
+            .with_plan_model(PlanModel::tag_from_text(&text))
+            .with_recipe(Some(descriptor))
+            .commit(&mut outcomes, 100);
+    };
+    note(ResultKind::TransportAck);
+    assert!(!outcomes.has_recipes());
+    Completion::new(observation(ResultKind::Application))
+        .with_family(PlanFamily::Composite)
+        .with_plan_model(PlanModel::tag_from_text(&text))
+        .with_recipe(Some(descriptor))
+        .commit(&mut outcomes, 100);
+    let queued =
+        Recipe::from_generated(GeneratedRecipe::tcp_queue(0, PlanFamily::MeasuredSplit).unwrap());
+    let queued_text = crate::r2o_fallback::plan(0, 1, 1500).unwrap();
+    Completion::new(Observation {
+        plan: 12,
+        ..observation(ResultKind::Application)
+    })
+    .with_family(PlanFamily::MeasuredSplit)
+    .with_plan_model(PlanModel::tag_from_text(&queued_text))
+    .with_recipe(Some(queued))
+    .commit(&mut outcomes, 100);
+
+    let wire = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert!(json[0]["mo"].is_string() && json[0]["gr"].is_string());
+    let (entries, invalid) = decode_snapshot(&wire).unwrap();
+    assert!(!invalid);
+    let mut restored = Outcomes {
+        entries,
+        ..Outcomes::default()
+    };
+    restored.rebuild_recipe_index();
+    assert_eq!(
+        restored.preferred_recipe(Some(SCOPE), 2, 101),
+        Ok(descriptor)
+    );
+    assert_eq!(
+        restored.preferred_generated_with(Some(SCOPE), 2, 101, Some),
+        Ok((queued, queued))
+    );
+    assert!(
+        restored
+            .preferred_recipe(
+                Some(ProbeScope {
+                    port: 8443,
+                    ..SCOPE
+                }),
+                2,
+                101
+            )
+            .is_err()
+    );
+    json[0]["mo"] = "invalid".into();
+    let (entries, invalid) = decode_snapshot(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(invalid);
+    assert_eq!(
+        entries
+            .iter()
+            .filter_map(|entry| entry.recipe.get())
+            .collect::<Vec<_>>(),
+        vec![queued]
+    );
+}
+
+#[test]
 fn recipe_eviction_and_expiry_preserve_other_fresh_history_after_reload() {
     let directory =
         std::env::temp_dir().join(format!("r2o-recipe-eviction-{}", std::process::id()));

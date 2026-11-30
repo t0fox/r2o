@@ -2516,6 +2516,8 @@
     return n > 0 ? "+" + n : String(n);
   }
   function recipeDescription(row) {
+    var overlap = num(row.measured_overlap_bytes);
+    if (overlap !== null) return "Измеренное наложение TCP · " + overlap + " байт";
     var variant = num(row.queue_variant);
     if (num(row.descriptor_version) === 2 && variant !== null) return "Вариант перебора №" + (variant + 1);
     var parts = [recipeAnchor(row.anchor) + " " + signedOffset(row.offset), recipeOrder(row.order)];

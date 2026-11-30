@@ -78,6 +78,14 @@ pub(super) fn compatible(s: ProbeScope) -> bool {
         && crate::tcp_order::compatible_profile(s.shape, s.profile)
 }
 
+fn queue_recipe(recipe: Recipe) -> bool {
+    use crate::discovery::generated_recipe::GeneratedRecipe;
+    matches!(
+        recipe.generated(),
+        Some(GeneratedRecipe::TcpQueue { .. } | GeneratedRecipe::Quic(_))
+    )
+}
+
 #[derive(Clone, Copy, Default, Debug, Serialize)]
 pub struct RecipeDiagnostics {
     pub records: u8,
@@ -174,7 +182,7 @@ impl Outcomes {
             self.entries[usize::from(index)]
                 .recipe
                 .get()
-                .is_some_and(|recipe| recipe.generated().is_none())
+                .is_some_and(|recipe| !queue_recipe(recipe))
         })
     }
 
@@ -183,7 +191,7 @@ impl Outcomes {
             self.entries[usize::from(index)]
                 .recipe
                 .get()
-                .is_some_and(|recipe| recipe.generated().is_some())
+                .is_some_and(queue_recipe)
         })
     }
 
@@ -252,11 +260,7 @@ impl Outcomes {
                 if e.scope != scope {
                     continue;
                 }
-                let Some(r) = e
-                    .recipe
-                    .get()
-                    .filter(|r| r.generated().is_some() == generated)
-                else {
+                let Some(r) = e.recipe.get().filter(|&r| queue_recipe(r) == generated) else {
                     continue;
                 };
                 matched_scope = true;

@@ -869,6 +869,10 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                     Some(crate::discovery::generated_recipe::GeneratedRecipe::TcpQueue { index, .. }) => Some(index),
                     _ => None,
                 },
+                "measured_overlap_bytes": match snapshot.recipe.generated() {
+                    Some(crate::discovery::generated_recipe::GeneratedRecipe::MeasuredOverlap(length)) => Some(length),
+                    _ => None,
+                },
                 "state": state,
             })
         })

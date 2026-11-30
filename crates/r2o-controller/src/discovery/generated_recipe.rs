@@ -11,6 +11,7 @@ const VERSION: u8 = 2;
 pub enum GeneratedRecipe {
     TcpQueue { index: u8, family: PlanFamily },
     Quic(R2oQuicCandidateKind),
+    MeasuredOverlap(u16),
 }
 
 impl GeneratedRecipe {
@@ -18,6 +19,7 @@ impl GeneratedRecipe {
         match self {
             Self::TcpQueue { family, .. } => family,
             Self::Quic(_) => PlanFamily::Quic,
+            Self::MeasuredOverlap(_) => PlanFamily::Composite,
         }
     }
 
@@ -39,6 +41,7 @@ impl GeneratedRecipe {
         let (source, family, option) = match self {
             Self::TcpQueue { index, family } => (1, family as u8, u16::from(index)),
             Self::Quic(kind) => (2, PlanFamily::Quic as u8, quic_code(kind)),
+            Self::MeasuredOverlap(length) => (3, PlanFamily::Composite as u8, length),
         };
         (u64::from(VERSION) << 56) | (source << 48) | (u64::from(family) << 40) | u64::from(option)
     }
@@ -51,6 +54,9 @@ impl GeneratedRecipe {
         let recipe = match (id >> 48) as u8 {
             1 => Self::tcp_queue(id as u8, family)?,
             2 if family == PlanFamily::Quic => Self::Quic(quic_kind(id as u16)?),
+            3 if family == PlanFamily::Composite && (1..=1400).contains(&(id as u16)) => {
+                Self::MeasuredOverlap(id as u16)
+            }
             _ => return None,
         };
         (recipe.id() == id).then_some(recipe)
@@ -63,6 +69,57 @@ impl GeneratedRecipe {
         };
         let candidate = crate::r2o_fallback::plan(usize::from(index), shape, send_cap)?;
         (PlanFamily::classify(&candidate) == family).then_some(candidate)
+    }
+
+    /// Воспроизводит точную форму штатного плана заполнения с наложением.
+    /// Длина остаётся измеренной, предел сегмента берётся из текущего маршрута.
+    pub fn measured_overlap(
+        target: &super::DiscoveryTarget,
+        hello: &[u8],
+        text: &str,
+    ) -> Option<Self> {
+        crate::tcp_order::measured_sni(target, hello)?;
+        let segment: usize = text
+            .lines()
+            .find_map(|line| line.strip_prefix("segment "))?
+            .parse()
+            .ok()?;
+        let length: u16 = text
+            .lines()
+            .find_map(|line| line.strip_prefix("payload-pad64 2 "))?
+            .strip_suffix(" 15")?
+            .parse()
+            .ok()?;
+        if segment > 1400 || length == 0 || usize::from(length) > segment {
+            return None;
+        }
+        let recipe = Self::MeasuredOverlap(length);
+        let shape = r2k_core::control::r2k_link_shape_tcp_base(target.shape);
+        let expected =
+            crate::r2o_fallback::r2o_pad64_seed_with_len(shape, segment + 72, usize::from(length))?;
+        super::matches_canonical_plan_text(text, &expected).then_some(recipe)
+    }
+
+    pub fn materialize_overlap(
+        self,
+        target: &super::DiscoveryTarget,
+        hello: &[u8],
+        send_cap: usize,
+    ) -> Option<String> {
+        let Self::MeasuredOverlap(length) = self else {
+            return None;
+        };
+        crate::tcp_order::measured_sni(target, hello)?;
+        let shape = r2k_core::control::r2k_link_shape_tcp_base(target.shape);
+        let segment = if send_cap == 0 {
+            1400
+        } else {
+            send_cap.checked_sub(72)?.min(1400)
+        };
+        if length == 0 || usize::from(length) > segment {
+            return None;
+        }
+        crate::r2o_fallback::r2o_pad64_seed_with_len(shape, send_cap, usize::from(length))
     }
 }
 
@@ -111,6 +168,59 @@ mod tests {
         r2o_quic_adaptive_split_candidate, r2o_quic_discovery_candidates,
         r2o_quic_original_fallback_candidates,
     };
+
+    #[test]
+    fn measured_overlap_requires_the_exact_program_and_current_client_hello() {
+        let target = crate::discovery::DiscoveryTarget {
+            host: "first.example.org".into(),
+            endpoint: "192.0.2.1:443".into(),
+            family: 4,
+            shape: 1,
+            tcp_profile: 2,
+        };
+        let hello = crate::hello::modern_client_hello(&target.host).unwrap();
+        for length in [114, 178] {
+            let descriptor = GeneratedRecipe::MeasuredOverlap(length);
+            let text = descriptor
+                .materialize_overlap(&target, &hello, 1500)
+                .unwrap();
+            let installed = crate::discovery::plan_text_for_trial(&text, [42; 16]).unwrap();
+            assert_eq!(
+                GeneratedRecipe::measured_overlap(&target, &hello, &installed),
+                Some(descriptor)
+            );
+            assert_eq!(GeneratedRecipe::from_id(descriptor.id()), Some(descriptor));
+            assert!(GeneratedRecipe::from_id(descriptor.id() | (1 << 20)).is_none());
+            assert!(
+                descriptor
+                    .materialize_overlap(&target, &hello, 72 + usize::from(length) - 1)
+                    .is_none()
+            );
+            assert!(
+                GeneratedRecipe::measured_overlap(&target, &hello, &(text + "pace 12000\n"))
+                    .is_none()
+            );
+            let next = crate::discovery::DiscoveryTarget {
+                host: "second.example.org".into(),
+                ..target.clone()
+            };
+            let next_hello = crate::hello::modern_client_hello(&next.host).unwrap();
+            assert!(
+                descriptor
+                    .materialize_overlap(&next, &hello, 1280)
+                    .is_none()
+            );
+            let remade = descriptor
+                .materialize_overlap(&next, &next_hello, 1280)
+                .unwrap();
+            let expected =
+                crate::r2o_fallback::r2o_pad64_seed_with_len(1, 1280, usize::from(length)).unwrap();
+            assert_eq!(
+                compile_plan(&remade).unwrap().records(),
+                compile_plan(&expected).unwrap().records()
+            );
+        }
+    }
 
     #[test]
     fn generated_tcp_recipe_rebuilds_current_candidate() {
