@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory(prefix="r2o-legacy-rt-test.") as tmp:
     ndm_hooks.mkdir()
     env.update(R2O_INIT_DIR=str(init), R2O_NDM_DIR=str(ndm_hooks), R2O_PLATFORM="keenetic")
     for adapter in ("001-r2o.sh", "config.default", "r2o-firewall-fw3-include.sh",
-                    "r2o-ppe-deoffload.sh", "select-panel-ip.sh", helper.name):
+                    "integration.sh", "r2o-ppe-deoffload.sh", "select-panel-ip.sh", helper.name):
         shutil.copy2(helper.parent / adapter, bundle / "router" / adapter)
     shim = bundle / "router/S99r2o.shim"
     shim.write_text("#!/bin/sh\nexit 0\n")
@@ -193,7 +193,11 @@ with tempfile.TemporaryDirectory(prefix="r2o-legacy-rt-test.") as tmp:
     manager.write_text("""#!/bin/sh
 set -eu
 case "$1" in
-    install-local) printf 'R2O-RELEASE-SLOTS-1\\nr2o-next\\n-\\n' >"$R2O_DIR/release-slots" ;;
+    install-local)
+        mkdir -p "$R2O_DIR/releases/r2o-next"
+        cp -R "$5/." "$R2O_DIR/releases/r2o-next/"
+        printf 'R2O-RELEASE-SLOTS-1\\nr2o-next\\n-\\n' >"$R2O_DIR/release-slots"
+        ;;
     config-init) printf '{"created":false,"state_dir":"%s/state","donor_state_dir":null}\\n' "$R2O_DIR" ;;
     *) exit 2 ;;
 esac

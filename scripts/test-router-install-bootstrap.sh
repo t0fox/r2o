@@ -88,6 +88,24 @@ cat > "$MOCK/id" <<'EOF'
 [ "${1:-}" = -u ] && { echo 0; exit 0; }
 exec /usr/bin/id "$@"
 EOF
+cat > "$MOCK/stat" <<'EOF'
+#!/bin/sh
+set -eu
+# Модель root в этой фикстуре применяется только к файлам тестового пользователя.
+case "$*" in
+    '-c %u:%a '*|'-c %u:%h:%a '*)
+        identity=$(command -p stat "$@")
+        uid=$(command -p id -u)
+        case "${3:-}" in
+            "${R2O_TEST_FIXTURES%/*}"/*)
+                case "$identity" in "$uid":*) identity=0:${identity#*:} ;; esac
+                ;;
+        esac
+        printf '%s\n' "$identity"
+        ;;
+    *) command -p stat "$@" ;;
+esac
+EOF
 cat > "$MOCK/uname" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = -m ] && { echo aarch64; exit 0; }
