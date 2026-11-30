@@ -21803,7 +21803,7 @@ group_block_proven: false,
         let desired = self
             .active
             .len()
-            .min(self.worker_target)
+            .min(self.worker_target.saturating_add(1))
             .min(self.measurement_gate.r2o_discovery_thread_budget());
         while self.worker_live.load(Ordering::Acquire) < desired {
             match (self.spawn_worker)() {

@@ -1049,7 +1049,16 @@ impl R2oMeasurementGate {
             .filter(|waiter| waiter.kind == R2oMeasurementWaiterKind::QuicYield)
             .count();
         // Один ожидающий worker сообщает AIMD о спросе, пока все слоты заняты.
-        (state.adaptive.limit() + parked + 1).min(state.adaptive.max_slots)
+        let max = state.adaptive.max_slots;
+        let budget = (state.adaptive.limit() + parked + 1).min(max);
+        if parked != 0
+            && state.pending_tcp_discovery[usize::from(self.dual_stack_family.unwrap_or(false))]
+                != 0
+        {
+            budget.max((parked + 1).min(max + 1))
+        } else {
+            budget
+        }
     }
 
     fn r2o_new(max_slots: usize, minimum_start_gap: Option<Duration>) -> Self {
@@ -1697,6 +1706,19 @@ mod tests {
             );
         }
         assert_eq!(gate.r2o_discovery_thread_budget(), 11);
+    }
+
+    #[test]
+    fn discovery_thread_budget_reserves_tcp_progress_when_quic_is_parked() {
+        let gate = R2oMeasurementGate::new(1);
+        {
+            let mut state = gate.shared.state.lock().unwrap();
+            r2o_queue_measurement_waiter(&mut state, R2oMeasurementWaiterKind::QuicYield, false, None);
+        }
+        assert_eq!(gate.r2o_discovery_thread_budget(), 1);
+        gate.r2o_set_pending_tcp_discovery(1);
+        assert_eq!(gate.r2o_discovery_thread_budget(), 2);
+        assert_eq!(gate.r2o_live_snapshot().limit, 1);
     }
 
     #[test]
