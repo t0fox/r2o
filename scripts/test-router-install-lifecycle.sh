@@ -10,6 +10,7 @@ BUNDLE=$TEMP/bundle
 INSTALL_ROOT=$TEMP/opt/r2o
 INIT_DIR=$TEMP/opt/etc/init.d
 OPENWRT_INIT_DIR=$TEMP/openwrt-init.d
+OPENWRT_RC_DIR=$TEMP/openwrt-rc.d
 NDM_DIR=$TEMP/opt/etc/ndm/netfilter.d
 OPENWRT_RELEASE=$TEMP/openwrt_release
 RUNTIME_DIR=$TEMP/r2o-runtime
@@ -18,7 +19,7 @@ EVENTS=$TEMP/uninstall-events
 FIREWALL=$TEMP/firewall
 TG_FIREWALL=$TEMP/tg-firewall
 TEST_BIN=$TEMP/bin
-mkdir -p "$BUNDLE/builds" "$BUNDLE/router" "$INIT_DIR" "$OPENWRT_INIT_DIR" "$NDM_DIR" "$RUNTIME_DIR" "$TEST_BIN"
+mkdir -p "$BUNDLE/builds" "$BUNDLE/router" "$INIT_DIR" "$OPENWRT_INIT_DIR" "$OPENWRT_RC_DIR" "$NDM_DIR" "$RUNTIME_DIR" "$TEST_BIN"
 printf 'MODE=off\nTG_ENABLED=0\n' > "$OFF_CONFIG"
 printf 'DISTRIB_ID="OpenWrt"\n' > "$OPENWRT_RELEASE"
 cat > "$TEST_BIN/ip" <<'EOF'
@@ -45,6 +46,8 @@ cat > "$OPENWRT_INIT_DIR/r2o" <<EOF
 printf 'openwrt:%s\\n' "\$1" >> "$EVENTS"
 EOF
 chmod 0755 "$FIREWALL" "$TG_FIREWALL" "$OPENWRT_INIT_DIR/r2o" "$TEST_BIN/ip"
+ln -s "$OPENWRT_INIT_DIR/r2o" "$OPENWRT_RC_DIR/S99r2o"
+ln -s "$TEMP/foreign" "$OPENWRT_RC_DIR/K10r2o"
 
 for component in r2o-datapath r2o-controller r2o-panel r2o-telegram r2o-manager r2o-fetch; do
     destination=$BUNDLE/builds/$component-linux-testhost
@@ -160,6 +163,11 @@ sed 's/^PANEL_LISTEN=.*/PANEL_LISTEN=0.0.0.0:8090/' \
     "$INSTALL_ROOT/config" > "$TEMP/config.manual"
 mv "$TEMP/config.manual" "$INSTALL_ROOT/config"
 cp "$INSTALL_ROOT/config" "$TEMP/config.before-upgrade"
+mkdir -p "$INSTALL_ROOT/state"
+printf '{"boxes":[]}\n' > "$INSTALL_ROOT/state/catalog.json"
+printf '{"entries":[]}\n' > "$INSTALL_ROOT/state/catalog.outcomes.json"
+cp "$INSTALL_ROOT/state/catalog.json" "$TEMP/catalog.before-upgrade"
+cp "$INSTALL_ROOT/state/catalog.outcomes.json" "$TEMP/recipes.before-upgrade"
 
 install_release r2o-install-test2
 [ "$(sed -n '2p' "$INSTALL_ROOT/release-slots")" = r2o-install-test2 ] || {
@@ -171,6 +179,8 @@ install_release r2o-install-test2
     exit 1
 }
 cmp "$TEMP/config.before-upgrade" "$INSTALL_ROOT/config"
+cmp "$TEMP/catalog.before-upgrade" "$INSTALL_ROOT/state/catalog.json"
+cmp "$TEMP/recipes.before-upgrade" "$INSTALL_ROOT/state/catalog.outcomes.json"
 grep -qx 'PANEL_LISTEN=0.0.0.0:8090' "$INSTALL_ROOT/config" || {
     echo "обновление перезаписало явно настроенный PANEL_LISTEN" >&2
     exit 1
@@ -208,6 +218,7 @@ R2O_DIR="$INSTALL_ROOT" \
 R2O_INIT_DIR="$INIT_DIR" \
 R2O_CONFIG="$OFF_CONFIG" \
 R2O_OPENWRT_INIT_DIR="$OPENWRT_INIT_DIR" \
+R2O_OPENWRT_RC_DIR="$OPENWRT_RC_DIR" \
 R2O_NDM_DIR="$NDM_DIR" \
 R2O_OPENWRT_RELEASE="$OPENWRT_RELEASE" \
 R2O_RUNTIME_DIR="$RUNTIME_DIR" \
@@ -222,7 +233,10 @@ R2O_TG_FIREWALL="$TG_FIREWALL" \
 [ ! -e "$RUNTIME_DIR" ] || { echo "удаление оставило runtime-каталог" >&2; exit 1; }
 grep -qx 'firewall:down' "$EVENTS" || { echo "удаление не сняло firewall R2O" >&2; exit 1; }
 grep -qx 'telegram-firewall:stop' "$EVENTS" || { echo "удаление не сняло Telegram firewall" >&2; exit 1; }
-grep -qx 'openwrt:disable' "$EVENTS" || { echo "удаление не отключило OpenWrt автозапуск" >&2; exit 1; }
+grep -qx 'openwrt:detach' "$EVENTS" || { echo "удаление не остановило procd" >&2; exit 1; }
+[ ! -L "$OPENWRT_RC_DIR/S99r2o" ] && [ -L "$OPENWRT_RC_DIR/K10r2o" ] || {
+    echo "удаление не сохранило границу своих ссылок OpenWrt" >&2; exit 1;
+}
 
 install_release r2o-install-test3
 printf '\n# owner customization\n' >> "$NDM_DIR/001-r2o.sh"
@@ -246,3 +260,90 @@ grep -q '^# owner customization$' "$INIT_DIR/r2o-firewall-fw3-include.sh" || {
     exit 1
 }
 echo "Проверены чистая установка, обновление, откат и удаление с сохранением изменённого NDM hook"
+
+rm "$NDM_DIR/001-r2o.sh" "$INIT_DIR/r2o-firewall-fw3-include.sh"
+cp "${R2O_OLD_OPENWRT_INIT:-$ROOT/router/openwrt-init}" "$OPENWRT_INIT_DIR/r2o"
+chmod 0755 "$OPENWRT_INIT_DIR/r2o"
+export R2O_DIR="$INSTALL_ROOT" R2O_INIT_DIR="$INIT_DIR" R2O_NDM_DIR="$NDM_DIR" R2O_CONFIG="$OFF_CONFIG"
+export R2O_PLATFORM=openwrt R2O_OPENWRT_INIT_DIR="$OPENWRT_INIT_DIR" R2O_OPENWRT_RC_DIR="$OPENWRT_RC_DIR"
+export R2O_OPENWRT_RELEASE="$OPENWRT_RELEASE" R2O_RUNTIME_DIR="$RUNTIME_DIR"
+export R2O_FIREWALL="$FIREWALL" R2O_TG_FIREWALL="$TG_FIREWALL"
+export PATH="$TEST_BIN:$PATH"
+if sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-migrate testhost; then
+    echo 'установщик перезаписал стороннюю ссылку rc.d' >&2
+    exit 1
+fi
+[ -L "$OPENWRT_RC_DIR/K10r2o" ] && [ ! -e "$INSTALL_ROOT" ]
+rm "$OPENWRT_RC_DIR/K10r2o"
+sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-migrate testhost
+cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
+grep -qx 'openwrt:enable' "$EVENTS"
+
+# Восстановление после замены одного файла и до отметки об успехе.
+PENDING=$INSTALL_ROOT/.integration/pending
+mkdir -m 0700 "$PENDING"
+printf '2147483647\n' > "$PENDING/pid"
+printf '%s\n' "$OPENWRT_INIT_DIR/r2o" > "$PENDING/openwrt-init.path"
+cp -p "$OPENWRT_INIT_DIR/r2o" "$PENDING/openwrt-init.old"
+cp "$ROOT/router/openwrt-init" "$PENDING/openwrt-init.new"
+cp "$PENDING/openwrt-init.new" "$OPENWRT_INIT_DIR/r2o"
+sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-migrate testhost
+[ ! -e "$PENDING" ]
+cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
+
+# Сбой записи не оставляет смесь файлов и не удаляет предыдущие данные.
+cat > "$TEST_BIN/mv" <<'EOF'
+#!/bin/sh
+if [ "$1" = -fT ] && [ "${3:-}" = "${R2O_TEST_FULL:-}" ]; then
+    echo 'No space left on device' >&2
+    exit 1
+fi
+exec /bin/mv "$@"
+EOF
+chmod 0755 "$TEST_BIN/mv"
+cp "$INSTALL_ROOT/config" "$TEMP/config.before-failure"
+if R2O_TEST_FULL="$OPENWRT_INIT_DIR/r2o" sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-migrate testhost; then
+    echo 'установщик скрыл ошибку записи' >&2
+    exit 1
+fi
+cmp "$TEMP/config.before-failure" "$INSTALL_ROOT/config"
+cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
+[ ! -e "$PENDING" ]
+rm "$TEST_BIN/mv"
+
+# Проверка частичного удаления и повтора при недоступном активном выпуске.
+cat > "$TEMP/failing-firewall" <<'EOF'
+#!/bin/sh
+[ "$1" != down ]
+EOF
+chmod 0755 "$TEMP/failing-firewall"
+if R2O_FIREWALL="$TEMP/failing-firewall" sh "$ROOT/scripts/uninstall.sh" --yes; then
+    echo 'удаление сообщило об успехе после отказа firewall' >&2
+    exit 1
+fi
+[ -f "$INSTALL_ROOT/release-slots" ] && [ -f "$OPENWRT_INIT_DIR/r2o" ]
+mv "$INSTALL_ROOT/releases/r2o-install-migrate" "$TEMP/unavailable-release"
+sh "$ROOT/scripts/uninstall.sh" --yes
+[ ! -e "$INSTALL_ROOT" ] && [ ! -e "$OPENWRT_INIT_DIR/r2o" ]
+sh "$ROOT/scripts/uninstall.sh" --yes
+sh "$ROOT/router/install.sh" "$BUNDLE" r2o-install-after-cleanup testhost
+cmp "$BUNDLE/router/openwrt-init" "$OPENWRT_INIT_DIR/r2o"
+
+cat > "$TEST_BIN/rm" <<'EOF'
+#!/bin/sh
+if [ "$1" = -f ] && [ "${2:-}" = "${R2O_TEST_REFUSE_REMOVE:-}" ]; then
+    exit 1
+fi
+exec /bin/rm "$@"
+EOF
+chmod 0755 "$TEST_BIN/rm"
+if R2O_TEST_REFUSE_REMOVE="$NDM_DIR/001-r2o.sh" sh "$ROOT/scripts/uninstall.sh" --yes; then
+    echo 'удаление скрыло отказ удаления NDM hook' >&2
+    exit 1
+fi
+[ ! -e "$OPENWRT_INIT_DIR/r2o" ] && [ -f "$NDM_DIR/001-r2o.sh" ]
+[ -f "$INSTALL_ROOT/.integration/stopped" ] && [ -f "$INSTALL_ROOT/release-slots" ]
+rm "$TEST_BIN/rm"
+sh "$ROOT/scripts/uninstall.sh" --yes
+[ ! -e "$INSTALL_ROOT" ] && [ ! -e "$NDM_DIR/001-r2o.sh" ]
+echo 'Проверены оставшийся официальный init, повтор установки, сбой firewall и удаление без активного каталога'

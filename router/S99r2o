@@ -1308,6 +1308,10 @@ panel_start() {
 }
 
 start() {
+    if [ -e "$ROOT/.integration/stopped" ] || [ -L "$ROOT/.integration/stopped" ]; then
+        say "удаление R2O ещё не завершено"
+        return 1
+    fi
     if [ -x "$SCRIPT_DIR/r2o-remove-legacy-rt.sh" ]; then
         R2O_DIR=$ROOT R2O_CONFIG=$CONF R2O_STATE_DIR=$STATE R2O_RUN_DIR=$RUN R2O_RUNTIME_DIR=$RUNTIME \
             "$SCRIPT_DIR/r2o-remove-legacy-rt.sh" || return 1
@@ -1329,16 +1333,28 @@ start() {
 }
 
 stop() {
-    disable_supervisor || say "не удалось отключить автоматическое восстановление"
-    meta_dns_scheduler_stop || say "не удалось остановить планировщик Meta DNS"
-    update_scheduler_stop || say "не удалось остановить планировщик обновлений"
-    telegram_stop || say "не удалось безопасно остановить Telegram"
     stop_rc=0
-    engine_stop || stop_rc=$?
+    disable_supervisor || stop_failure "не удалось отключить автоматическое восстановление" "${1:-}"
+    meta_dns_scheduler_stop || stop_failure "не удалось остановить планировщик Meta DNS" "${1:-}"
+    update_scheduler_stop || stop_failure "не удалось остановить планировщик обновлений" "${1:-}"
+    if [ "${1:-}" = uninstall ]; then
+        if [ -n "${R2O_UNINSTALL_TELEGRAM:-}" ]; then
+            "$R2O_UNINSTALL_TELEGRAM" --remove-meta-dns || stop_rc=1
+        else
+            "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --remove-meta-dns || stop_rc=1
+        fi
+    fi
+    telegram_stop || stop_failure "не удалось безопасно остановить Telegram" "${1:-}"
+    engine_stop || stop_rc=1
     panel_stop
     log_maintenance_stop
     "$FIREWALL" rst-down || { stop_rc=1; say "не удалось снять RST таблицу firewall"; }
     return "$stop_rc"
+}
+
+stop_failure() {
+    say "$1"
+    if [ "$2" = uninstall ]; then stop_rc=1; fi
 }
 
 update_health() {
@@ -1469,11 +1485,20 @@ case "${1:-}" in
         ;;
     update-start)
         rm -f "$RUNTIME/live4.json" "$RUNTIME/live6.json"
+        if [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ]; then
+            (
+                # shellcheck source=router/integration.sh
+                . "$SCRIPT_DIR/integration.sh"
+                integration_abi=$(cat "$SCRIPT_DIR/../release-architecture") || exit 1
+                integration_save_recovery "$SCRIPT_DIR" "$SCRIPT_DIR/../builds" "$integration_abi"
+            ) || { say "не удалось сохранить данные аварийного удаления"; exit 1; }
+        fi
         start
         ;;
     update-stop) stop ;;
     update-health) update_health ;;
     stop) stop ;;
+    uninstall-stop) stop uninstall ;;
     restart) stop && start ;;
     supervise) supervise ;;
     status)

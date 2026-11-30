@@ -337,6 +337,7 @@ EOF
 chmod 0755 "$FIXTURE/builds/r2o-manager-linux-mipsel-openwrt-musl"
 cp "$ROOT/router/install.sh" "$FIXTURE/router/install.sh"
 cp "$ROOT/router/uninstall.sh" "$FIXTURE/router/uninstall.sh"
+cp "$ROOT/router/integration.sh" "$FIXTURE/router/integration.sh"
 cp "$ROOT/router/select-panel-ip.sh" "$FIXTURE/router/select-panel-ip.sh"
 cp "$ROOT/router/r2o-firewall-fw3-include.sh" "$FIXTURE/router/r2o-firewall-fw3-include.sh"
 cat > "$FIXTURE/router/S99r2o.shim" <<'EOF'
@@ -778,7 +779,7 @@ if wait "$installer_pid"; then fail 'terminated install unexpectedly succeeded';
 new_case local-signed-install
 # Локальный подписанный манифест/архив: установка не должна обращаться к сети.
 mkdir -p "$CASE/opt/.r2o-install.stale"
-touch -d '2 hours ago' "$CASE/opt/.r2o-install.stale"
+touch -t 200001010000 "$CASE/opt/.r2o-install.stale"
 R2O_LOCAL_MANIFEST="$CASE/fixtures/latest.json" \
 R2O_LOCAL_SIGNATURE="$CASE/fixtures/latest.json.sig" \
 R2O_LOCAL_ARCHIVE="$CASE/fixtures/r2o-mipsel-openwrt-musl.tar.gz" \

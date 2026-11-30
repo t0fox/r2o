@@ -39,7 +39,7 @@ printf '%s\n' \
     router/r2o-ppe-deoffload.sh \
     router/001-r2o.sh \
     router/select-panel-ip.sh | sort > "$TEMP/expected"
-printf '%s\n' router/uninstall.sh router/update-schema router/update-sequence router/update-r2 router/controller-applets >> "$TEMP/expected"
+printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 router/controller-applets >> "$TEMP/expected"
 printf '%s\n' router/licenses/ router/licenses/dfw.txt router/licenses/nlink.txt \
     router/licenses/rust-iptables.txt router/licenses/tailscale.txt >> "$TEMP/expected"
 sort -o "$TEMP/expected" "$TEMP/expected"

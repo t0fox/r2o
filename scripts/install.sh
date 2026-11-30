@@ -617,6 +617,40 @@ run_router_install() {
         sh "$install_bundle/router/install.sh" "$install_bundle" "$install_release" "$ARCH"
 }
 
+bootstrap_owned_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    case "$(stat -c '%u:%a' "$1" 2>/dev/null)" in
+        0:[0-7][0145][0145]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+bootstrap_owned_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    case "$(stat -c '%u:%h:%a' "$1" 2>/dev/null)" in
+        0:1:[0-7][0145][0145]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+resume_stopped_uninstall() {
+    stopped_marker=$ROOT/.integration/stopped
+    [ -e "$stopped_marker" ] || [ -L "$stopped_marker" ] || return 0
+    for owned_dir in "$ROOT" "$ROOT/.integration"; do
+        bootstrap_owned_dir "$owned_dir" || die "небезопасный каталог восстановления: $owned_dir"
+    done
+    for owned_file in "$stopped_marker" "$ROOT/.integration/uninstall.sh" "$ROOT/.integration/integration.sh"; do
+        bootstrap_owned_file "$owned_file" || die "нет безопасного файла восстановления: $owned_file"
+    done
+    [ "$(cat "$stopped_marker")" = R2O-INTEGRATION-STOPPED-1 ] ||
+        die 'повреждена запись предыдущего удаления'
+    say 'завершаю ранее подтверждённое удаление R2O'
+    R2O_DIR=$ROOT R2O_INIT_DIR=$INIT_DIR R2O_NDM_DIR=$NDM_DIR \
+        R2O_OPENWRT_INIT_DIR=$OPENWRT_INIT_DIR R2O_RUNTIME_DIR=$RUNTIME_DIR R2O_PLATFORM=$PLATFORM \
+        sh "$ROOT/.integration/uninstall.sh" --yes ||
+        die 'предыдущее удаление не завершено; сохранены данные для повторной попытки'
+}
+
 show_failed_install_logs() {
     # Первая установка может удалить весь ROOT при откате: выводим причины до него.
     log_dir=$ROOT/log
@@ -726,6 +760,7 @@ storage_anchor
 find "$STORAGE_PATH" -maxdepth 1 -type d -name '.r2o-install.*' -mmin +60 \
     -exec rm -rf {} + 2>/dev/null || true
 detect_platform_and_arch
+resume_stopped_uninstall
 release_from_slots
 check_install_resources
 if [ -n "$CURRENT_RELEASE" ]; then
@@ -736,6 +771,20 @@ if [ -n "$CURRENT_RELEASE" ]; then
         die 'менеджер установленного выпуска недоступен'
     runtime_config "${R2O_CONFIG:-$ROOT/config}"
     check_runtime_dependencies
+    if [ -e "$ROOT/.integration/pending" ] || [ -L "$ROOT/.integration/pending" ]; then
+        active_bundle=$ROOT/releases/$CURRENT_RELEASE
+        for active_dir in "$ROOT" "$ROOT/.integration" "$ROOT/.integration/pending" \
+            "$ROOT/releases" "$active_bundle" "$active_bundle/router"; do
+            bootstrap_owned_dir "$active_dir" || die "небезопасный каталог восстановления: $active_dir"
+        done
+        bootstrap_owned_file "$active_bundle/router/install.sh" &&
+            bootstrap_owned_file "$active_bundle/router/integration.sh" ||
+            die 'безопасный адаптер для восстановления установки недоступен'
+        say 'возобновляю интеграцию уже активированного выпуска'
+        run_router_install "$active_bundle" "$CURRENT_RELEASE" ||
+            die 'не удалось завершить предыдущую установку'
+        exit 0
+    fi
     cleanup
     trap - EXIT HUP INT TERM
     R2O_DIR=$ROOT R2O_PLATFORM=$PLATFORM exec "$ROOT/r2o-manager" update-install --root "$ROOT" --service "$INIT_DIR/S99r2o"

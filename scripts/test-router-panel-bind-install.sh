@@ -9,6 +9,7 @@ BIN=$TEMP/bin
 mkdir -p "$BUNDLE/builds" "$BUNDLE/router" "$BIN"
 
 cp "$ROOT/router/install.sh" "$BUNDLE/router/install.sh"
+cp "$ROOT/router/integration.sh" "$BUNDLE/router/integration.sh"
 cp "$ROOT/router/config.default" "$BUNDLE/router/config.default"
 cp "$ROOT/router/select-panel-ip.sh" "$BUNDLE/router/select-panel-ip.sh"
 cp "$ROOT/router/r2o-firewall-fw3-include.sh" "$BUNDLE/router/r2o-firewall-fw3-include.sh"
