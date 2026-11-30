@@ -1,6 +1,6 @@
 #!/bin/sh
 # Вызывать в TLS-стенде с уже запущенными datapath и controller.
-# Аргументы: case host address state-dir controller-log controller-pid datapath-pid.
+# Аргументы: case host address state-dir controller-log controller-pid datapath-pid [start-cs].
 
 discovery_clock_cs() {
     IFS=' ' read -r timestamp rest </proc/uptime
@@ -22,7 +22,7 @@ measure_discovery() (
     daemon=$7
     ! discovery_catalog_has "$host" "$measure_root" || exit 1
     started=${8:-$(discovery_clock_cs)}
-    deadline=$((started + 9500))
+    deadline=$((started + ${R2O_DISCOVERY_MEASURE_TIMEOUT_CS:-9500}))
     (
         while ! discovery_catalog_has "$host" "$measure_root"; do
             [ "$(discovery_clock_cs)" -lt "$deadline" ] || exit 1
@@ -32,6 +32,7 @@ measure_discovery() (
     ) &
     observer=$!
     trap 'kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true' EXIT
+    trigger_started=$(discovery_clock_cs)
     request "$name-trigger" "$host" "$address" || true
     if application "$name-trigger"; then
         echo "DISCOVERY_MEASURE_FAIL уже доступен $host"
@@ -53,6 +54,6 @@ measure_discovery() (
     delivered=$(discovery_clock_cs)
     wait "$observer" || exit 1
     persisted=$(cat "$measure_root/$name.persisted")
-    printf 'DISCOVERY_MEASURE_PASS case=%s target=%s selected_cs=%s response_cs=%s saved_cs=%s\n' \
-        "$name" "$host" "$((selected-started))" "$((delivered-started))" "$((persisted-started))"
+    printf 'DISCOVERY_MEASURE_PASS case=%s target=%s selected_cs=%s response_cs=%s saved_cs=%s start_cs=%s trigger_cs=%s\n' \
+        "$name" "$host" "$((selected-started))" "$((delivered-started))" "$((persisted-started))" "$started" "$trigger_started"
 )

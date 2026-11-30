@@ -13,6 +13,48 @@ controller=$2
 discovery=${3:-}
 measure=${R2O_DISCOVERY_MEASURE:-}
 measure_mode=${R2O_DISCOVERY_MEASURE_MODE:-sequential}
+target_count=${R2O_DISCOVERY_TARGETS:-2}
+case "$target_count" in
+  0|1|2|4|8|16|32) ;;
+  *) echo 'R2O_DISCOVERY_TARGETS принимает 0, 1, 2, 4, 8, 16 или 32' >&2; exit 2 ;;
+esac
+if [ "$target_count" -ne 2 ] && [ "$measure_mode" != parallel ]; then
+  echo 'R2O_DISCOVERY_TARGETS применяется в режиме parallel' >&2
+  exit 2
+fi
+hosts=(a.example.com b.example.net)
+addresses=(198.51.100.2 198.51.100.6)
+for ((target = 2; target < target_count; target++)); do
+  hosts+=("target.discovery-$target.com")
+  addresses+=("198.51.100.$((100 + target))")
+done
+load_ip=198.51.100.80
+load_host=load.discovery-bench.com
+load_rate=${R2O_DISCOVERY_HTTPS_RATE:-0}
+trace_script=${R2O_DISCOVERY_HTTPS_TRACE:-}
+trace_resources=${R2O_DISCOVERY_RESOURCE_TRACE:-0}
+cpu_profile=${R2O_DISCOVERY_CPU_PROFILE:-}
+cpu_load_script=${R2O_DISCOVERY_CPU_LOAD_SCRIPT:-}
+if [ -n "$cpu_profile" ] && { [ -z "$measure" ] || [ ! -r "$cpu_load_script" ]; }; then
+  echo 'Профиль CPU требует R2O_DISCOVERY_MEASURE и R2O_DISCOVERY_CPU_LOAD_SCRIPT' >&2
+  exit 2
+fi
+bench_timeout=${R2O_DISCOVERY_MEASURE_TIMEOUT_CS:-9500}
+if [[ ! $bench_timeout =~ ^[1-9][0-9]{0,4}$ ]] || [ "$bench_timeout" -gt 24000 ]; then
+  echo 'R2O_DISCOVERY_MEASURE_TIMEOUT_CS принимает значение от 1 до 24000' >&2; exit 2
+fi
+if [[ ! $load_rate =~ ^(0|[1-9][0-9]{0,2})$ ]] || [ "$load_rate" -gt 200 ]; then
+  echo 'R2O_DISCOVERY_HTTPS_RATE принимает целое число от 0 до 200' >&2
+  exit 2
+fi
+if [ "$target_count" -eq 0 ] && [ "$load_rate" -eq 0 ]; then
+  echo 'Ноль целей допустим только для контрольной клиентской нагрузки' >&2
+  exit 2
+fi
+if [ "$load_rate" -ne 0 ] && { [ -z "$measure" ] || [ ! -r "$trace_script" ]; }; then
+  echo 'Фоновый HTTPS требует R2O_DISCOVERY_MEASURE и R2O_DISCOVERY_HTTPS_TRACE' >&2
+  exit 2
+fi
 if [ -n "$measure" ] && [ "$discovery" != --lan-discovery ]; then
   echo 'Замер подбора требует --lan-discovery' >&2
   exit 2
@@ -32,10 +74,13 @@ daemon=
 server=
 watcher=
 lan=
+load_pid=
+trace_pid=
+cpu_load_pid=
 unshare -n sleep "$namespace_lifetime" &
 peer=$!
 cleanup() {
-  for pid in "$watcher" "$daemon" "$server" "$peer" "$lan"; do
+  for pid in "$trace_pid" "$load_pid" "$cpu_load_pid" "$watcher" "$daemon" "$server" "$peer" "$lan"; do
      if test -n "$pid"; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   done
 }
@@ -70,9 +115,22 @@ if [ "$discovery" = --lan-discovery ]; then
   export QUEUE_NUM=52692 IPV6_ENABLED=0 PORTS=443 R2O_PLATFORM_RUNTIME=1
   export R2O_SOFTWARE_PATH_ENDPOINTS='' DNS_DISCOVERY_ENDPOINTS=''
 fi
+cert_san=DNS:a.example.com,DNS:b.example.net
 if [ -n "$measure" ]; then
-  nsenter -t "$peer" -n ip addr add 198.51.100.6/32 dev veth1
-  ip route add 198.51.100.6/32 dev veth0
+  add_peer_alias() {
+    nsenter -t "$peer" -n ip addr add "$1/32" dev veth1
+    ip route add "$1/32" dev veth0
+  }
+  for ((target = 1; target < target_count; target++)); do
+    add_peer_alias "${addresses[target]}"
+    if [ "$target" -gt 1 ]; then
+      cert_san="$cert_san,DNS:${hosts[target]}"
+    fi
+  done
+  if [ "$load_rate" -ne 0 ]; then
+    add_peer_alias "$load_ip"
+    cert_san="$cert_san,DNS:$load_host"
+  fi
 fi
 if [ -n "$discovery" ]; then
   # В этой проверке фильтр читает первый байт данных после TCP-заголовка без опций.
@@ -80,7 +138,7 @@ if [ -n "$discovery" ]; then
   nsenter -t "$peer" -n sysctl -qw net.ipv4.tcp_timestamps=0
 fi
 openssl req -x509 -newkey rsa:2048 -keyout "$lab/key.pem" -out "$lab/cert.pem" -subj /CN=a.example.com \
-  -addext subjectAltName=DNS:a.example.com,DNS:b.example.net -days 1 -noenc >"$lab/key.log" 2>&1
+  -addext "subjectAltName=$cert_san" -days 1 -noenc >"$lab/key.log" 2>&1
 cat >"$lab/peer.py" <<'PY'
 import socket
 import ssl
@@ -98,9 +156,10 @@ def serve(peer):
         peer.settimeout(2)
         try:
             with context.wrap_socket(peer, server_side=True) as tls:
-                if not tls.recv(4096).startswith(b"GET "):
+                request = tls.recv(4096)
+                if not request.startswith(b"GET "):
                     return
-                body = b"verified LAN/WAN response\n"
+                body = b"x" * 65536 if request.startswith(b"GET /load ") else b"verified LAN/WAN response\n"
                 tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " +
                             str(len(body)).encode() + b"\r\n\r\n" + body)
                 tls.unwrap().close()
@@ -153,7 +212,7 @@ nsenter -t "$peer" -n nft 'add chain inet r2o_lab input { type filter hook input
 if [ -n "$discovery" ]; then
   nsenter -t "$peer" -n nft 'add chain inet r2o_lab output { type filter hook output priority 0; policy accept; }'
   nsenter -t "$peer" -n nft add rule inet r2o_lab output tcp sport 443 @th,160,8 22 counter ct mark set 1
-  nsenter -t "$peer" -n nft add rule inet r2o_lab input tcp dport 443 ct mark 0 ip length '>=' 122 counter drop
+  nsenter -t "$peer" -n nft add rule inet r2o_lab input ip daddr != "$load_ip" tcp dport 443 ct mark 0 ip length '>=' 122 counter drop
 else
   nsenter -t "$peer" -n nft add rule inet r2o_lab input tcp dport 443 ip length '>=' 175 counter drop
 fi
@@ -175,7 +234,14 @@ if [ -n "$discovery" ]; then
     "$dp" --platform up
     "$dp" --platform status
   fi
-  "$controller" --serve "$lab/dp.sock" "$lab/catalog.json" --discover --mark 46 --measure-mark 46 --live "$lab/discovery.json" --no-diagnostics >"$lab/controller.log" 2>&1 &
+  diag_args=(--no-diagnostics)
+  if [ -n "$measure" ] && [ "${R2O_DISCOVERY_MEASURE_DIAGNOSTICS:-0}" = 1 ]; then
+    mkdir -m 700 "$lab/diagnostics"
+    (umask 077; touch "$lab/diagnostics/enabled")
+    diag_args=()
+  fi
+  "$controller" --serve "$lab/dp.sock" "$lab/catalog.json" --discover --mark 46 --measure-mark 46 \
+    --live "$lab/discovery.json" "${diag_args[@]}" >"$lab/controller.log" 2>&1 &
   watcher=$!
   sleep 1
   if [ -n "$measure" ]; then
@@ -192,19 +258,56 @@ if [ -n "$discovery" ]; then
         awk '/^(VmRSS|VmHWM|Threads):/ { print }' "/proc/$pid/status" || return
       done
     }
+    if [ -n "$cpu_profile" ]; then
+      python3 "$cpu_load_script" "$cpu_profile" "$lab/cpu-load.txt" >"$lab/cpu-load.log" 2>&1 &
+      cpu_load_pid=$!
+      for ((attempt = 0; attempt < 50; attempt++)); do
+        [ ! -s "$lab/cpu-load.txt" ] || break
+        kill -0 "$cpu_load_pid" 2>/dev/null || { cat "$lab/cpu-load.log"; exit 1; }
+        sleep .1
+      done
+      [ -s "$lab/cpu-load.txt" ] || { cat "$lab/cpu-load.log"; exit 1; }
+    fi
     measure_resources >"$lab/resources.before"
+    if [ "$trace_resources" = 1 ]; then
+      (
+        while kill -0 "$watcher" "$daemon" 2>/dev/null; do
+          printf 'sample_cs=%s\n' "$(discovery_clock_cs)"
+          measure_resources || exit 1
+          cat /proc/softirqs /proc/interrupts
+          if [ -r "$lab/discovery.json" ]; then
+            cat "$lab/discovery.json"
+            printf '\n'
+          fi
+          sleep 1
+        done
+      ) >"$lab/resources.timeline" &
+      trace_pid=$!
+    fi
     result=0
+    if [ "$load_rate" -ne 0 ]; then
+      nsenter -t "$lan" -n python3 "$trace_script" "$load_ip" "$load_host" "$lab/cert.pem" \
+        "$load_rate" "${R2O_DISCOVERY_HTTPS_SECONDS:-24}" >"$lab/https.tsv" &
+      load_pid=$!
+    fi
     if [ "$measure_mode" = parallel ]; then
       started=$(discovery_clock_cs)
-      measure_discovery parallel-a a.example.com 198.51.100.2 "$lab" "$measure_log" "$watcher" "$daemon" "$started" &
-      first=$!
-      measure_discovery parallel-b b.example.net 198.51.100.6 "$lab" "$measure_log" "$watcher" "$daemon" "$started" &
-      second=$!
-      wait "$first" || result=1
-      wait "$second" || result=1
+      target_pids=()
+      for ((target = 0; target < target_count; target++)); do
+        measure_discovery "parallel-$((target + 1))" "${hosts[target]}" "${addresses[target]}" \
+          "$lab" "$measure_log" "$watcher" "$daemon" "$started" &
+        target_pids+=("$!")
+      done
+      for target_pid in "${target_pids[@]}"; do
+        wait "$target_pid" || result=1
+      done
     else
       measure_discovery cold a.example.com 198.51.100.2 "$lab" "$measure_log" "$watcher" "$daemon" &&
         measure_discovery warm b.example.net 198.51.100.6 "$lab" "$measure_log" "$watcher" "$daemon" || result=1
+    fi
+    if [ -n "$load_pid" ]; then
+      wait "$load_pid" || result=1
+      load_pid=
     fi
     measure_resources >"$lab/resources.after" || result=1
     if [ "$result" -ne 0 ]; then
