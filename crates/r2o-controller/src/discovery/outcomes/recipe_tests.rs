@@ -119,6 +119,66 @@ fn applicable_selection_skips_incompatible_late_vetoed_and_repeated_rows() {
 }
 
 #[test]
+fn recipe_index_filters_scope_before_ranking_and_prefers_lower_measured_cost() {
+    let mut history = Outcomes::default();
+    let older = recipe(1);
+    let newer = recipe(2);
+    let wall = 2 * 24 * 60 * 60;
+    let record = |history: &mut Outcomes, plan, recipe, scope, probes, at| {
+        let mut completion = Completion::new(Observation {
+            scope: Some(scope),
+            plan,
+            probes,
+            ..observation(ResultKind::Application)
+        })
+        .with_recipe(Some(recipe));
+        completion.commit(history, at);
+        completion.commit(history, at);
+    };
+    record(&mut history, 1, older, SCOPE, 1, wall - 10);
+    record(&mut history, 2, newer, SCOPE, 4, wall);
+    for plan in 3..=8 {
+        record(
+            &mut history,
+            plan,
+            recipe(plan as u16),
+            ProbeScope {
+                path: [plan as u8; 16],
+                port: 8443,
+                ..SCOPE
+            },
+            1,
+            wall,
+        );
+    }
+    assert_eq!(history.diagnostics().recipe.records, 8);
+    let mut target = crate::discovery::DiscoveryTarget {
+        endpoint: format!("192.0.2.1:{}", SCOPE.port),
+        host: "example.test".into(),
+        family: SCOPE.family,
+        shape: SCOPE.shape,
+        tcp_profile: SCOPE.profile,
+    };
+    assert!(history.has_recipe_for(&target, false));
+    assert!(!history.has_recipe_for(&target, true));
+    target.endpoint = "192.0.2.1:9443".into();
+    assert!(!history.has_recipe_for(&target, false));
+    assert_eq!(history.preferred_recipe(Some(SCOPE), 1, wall), Ok(older));
+    assert_eq!(history.diagnostics().recipe.last_rows, 2);
+    assert_eq!(
+        history.preferred_recipe(Some(SCOPE), 1, wall + 24 * 60 * 60 - 5),
+        Ok(newer),
+    );
+    let mut wrong_route = SCOPE;
+    wrong_route.path[15] ^= 1;
+    assert_eq!(
+        history.preferred_recipe(Some(wrong_route), 1, wall),
+        Err(RecipeRejection::IncompatibleScope),
+    );
+    assert_eq!(history.diagnostics().recipe.last_rows, 0);
+}
+
+#[test]
 fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
     let mut h = Outcomes::default();
     let scope = ProbeScope {

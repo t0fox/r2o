@@ -1,5 +1,6 @@
 //! A bounded index into the existing outcome rows. Only compaction moves rows.
-use super::{Entry, Outcomes, ProbeScope, fresh};
+use super::{Entry, Outcomes, ProbeScope, evidence_rank, fresh};
+use crate::discovery::DiscoveryTarget;
 use crate::tcp_order::Recipe;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Reverse;
@@ -137,47 +138,100 @@ pub enum RecipeRejection {
 
 #[derive(Default)]
 pub(super) struct Index {
-    rows: [u8; LIMIT],
+    rows: [IndexedRow; LIMIT],
     len: u8,
 }
 
+// Младшие шесть бит указывают на строку, следующие два хранят класс.
+// За ними идут параметры цели и два байта ключа маршрута.
+const ROW_MASK: u64 = 63;
+const ENDPOINT_MASK: u64 = 0x0000_ffff_ffff_ffc0;
+const _: () = assert!(super::CAPACITY <= ROW_MASK as usize + 1);
+const MEASURED: u8 = 0;
+const GENERATED: u8 = 1;
+const GREASE: u8 = 2;
+
+#[derive(Clone, Copy, Default)]
+struct IndexedRow(u64);
+
+impl IndexedRow {
+    fn index(self) -> usize {
+        (self.0 & ROW_MASK) as usize
+    }
+
+    fn class(self) -> u8 {
+        (self.0 as u8) >> 6
+    }
+
+    fn key(scope: ProbeScope, class: u8) -> u64 {
+        let [port_hi, port_lo] = scope.port.to_be_bytes();
+        u64::from_be_bytes([
+            scope.path[0],
+            scope.path[1],
+            scope.family,
+            scope.shape,
+            scope.profile,
+            port_hi,
+            port_lo,
+            class << 6,
+        ])
+    }
+}
+
 impl Index {
-    pub(super) fn rows(&self) -> &[u8] {
+    fn indexed(&self) -> &[IndexedRow] {
         &self.rows[..usize::from(self.len)]
     }
+
+    pub(super) fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indexed().iter().map(|row| row.index())
+    }
+
     pub(super) fn update(&mut self, entries: &mut [Entry], row: usize) -> bool {
-        let row = row as u8;
-        if let Some(slot) = self.rows().iter().position(|r| *r == row) {
-            if entries[usize::from(row)].recipe.empty() {
+        let existing = self.rows().position(|index| index == row);
+        let Some(recipe) = entries[row].recipe.get() else {
+            if let Some(slot) = existing {
                 self.len -= 1;
                 self.rows[slot] = self.rows[usize::from(self.len)];
             }
-        } else if !entries[usize::from(row)].recipe.empty() {
-            if usize::from(self.len) < LIMIT {
-                self.rows[usize::from(self.len)] = row;
-                self.len += 1;
-            } else {
-                let priority = |r: u8| {
-                    let e = &entries[usize::from(r)];
-                    (e.recent(), e.plan, e.program, e.scope)
-                };
-                let (slot, &old) = self
-                    .rows()
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, r)| priority(**r))
-                    .unwrap();
-                let evict = if priority(old) < priority(row) {
-                    self.rows[slot] = row;
-                    old
-                } else {
-                    row
-                };
-                entries[usize::from(evict)].recipe = Slot::Empty;
-                return true;
-            }
+            return false;
+        };
+        let scope = entries[row].scope;
+        let class = if scope.shape == super::GREASE_HISTORY_SHAPE {
+            GREASE
+        } else if queue_recipe(recipe) {
+            GENERATED
+        } else {
+            MEASURED
+        };
+        let indexed = IndexedRow(IndexedRow::key(scope, class) | row as u64);
+        if let Some(slot) = existing {
+            self.rows[slot] = indexed;
+            return false;
         }
-        false
+        if usize::from(self.len) < LIMIT {
+            self.rows[usize::from(self.len)] = indexed;
+            self.len += 1;
+            return false;
+        }
+
+        let priority = |r: usize| {
+            let e = &entries[r];
+            (e.recent(), e.plan, e.program, e.scope)
+        };
+        let (slot, old) = self
+            .rows()
+            .enumerate()
+            .min_by_key(|&(_, r)| priority(r))
+            .unwrap();
+        let evicted = if priority(old) < priority(row) {
+            self.rows[slot] = indexed;
+            old
+        } else {
+            row
+        };
+        entries[evicted].recipe = Slot::Empty;
+        true
     }
 }
 
@@ -187,20 +241,41 @@ impl Outcomes {
     }
 
     pub fn has_measured_recipes(&self) -> bool {
-        self.recipes.rows().iter().any(|&index| {
-            self.entries[usize::from(index)]
-                .recipe
-                .get()
-                .is_some_and(|recipe| !queue_recipe(recipe))
-        })
+        self.recipes.indexed().iter().any(|r| r.class() == MEASURED)
     }
 
     pub fn has_generated_recipes(&self) -> bool {
-        self.recipes.rows().iter().any(|&index| {
-            let entry = &self.entries[usize::from(index)];
-            entry.scope.shape != super::GREASE_HISTORY_SHAPE
-                && entry.recipe.get().is_some_and(queue_recipe)
-        })
+        self.recipes
+            .indexed()
+            .iter()
+            .any(|r| r.class() == GENERATED)
+    }
+
+    /// Проверка параметров цели перед обращением к таблице маршрутов.
+    pub fn has_recipe_for(&self, target: &DiscoveryTarget, generated: bool) -> bool {
+        let any = if generated {
+            self.has_generated_recipes()
+        } else {
+            self.has_measured_recipes()
+        };
+        if !any {
+            return false;
+        }
+        let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
+            return false;
+        };
+        let scope = ProbeScope {
+            path: [0; 16],
+            port: endpoint.port(),
+            family: target.family,
+            shape: target.shape,
+            profile: target.tcp_profile(),
+        };
+        let key = IndexedRow::key(scope, u8::from(generated));
+        self.recipes
+            .indexed()
+            .iter()
+            .any(|r| r.0 & ENDPOINT_MASK == key)
     }
 
     /// Чтение измеренного рецепта без увеличения счётчика назначенных проб.
@@ -259,40 +334,36 @@ impl Outcomes {
             if scope.shape == super::GREASE_HISTORY_SHAPE {
                 return Err(RecipeRejection::IncompatibleScope);
             }
-            type Rank = (u16, u64, Reverse<u8>, Reverse<u16>, u64);
-            let mut blocked = [None; LIMIT];
+            type Rank = (u32, u64, u64);
+            let mut blocked = [0; LIMIT];
             let mut eligible: [Option<(Rank, Recipe)>; LIMIT] = [None; LIMIT];
             let mut blocked_count = 0;
             let mut eligible_count = 0;
-            let mut matched_scope = false;
-            for &row in self.recipes.rows() {
-                d.last_rows += 1;
-                let e = &self.entries[usize::from(row)];
+            let key = IndexedRow::key(scope, u8::from(generated));
+            for &row in self.recipes.indexed() {
+                if row.0 & !ROW_MASK != key {
+                    continue;
+                }
+                let e = &self.entries[row.index()];
                 if e.scope != scope {
                     continue;
                 }
-                let Some(r) = e.recipe.get().filter(|&r| queue_recipe(r) == generated) else {
-                    continue;
-                };
-                matched_scope = true;
-                if e.rejected_here(target, now) && !blocked[..blocked_count].contains(&Some(r)) {
-                    blocked[blocked_count] = Some(r);
+                d.last_rows += 1;
+                let r = e.recipe.get().expect("индекс содержит строку с рецептом");
+                if e.rejected_here(target, now) {
+                    blocked[blocked_count] = r.id();
                     blocked_count += 1;
                 }
                 if matches!(e.recipe, Slot::Valid(_))
                     && e.successes != 0
                     && fresh(e.success_at, now)
                 {
-                    let rank = (
-                        e.successes.min(3),
-                        e.success_at,
-                        Reverse(e.average_probes),
-                        Reverse(e.average_ms),
-                        r.id(),
-                    );
+                    // Для рецептов учитываем и младший бит времени в миллисекундах.
+                    let cost = (evidence_rank(e, now) << 1) | u32::from(!e.average_ms & 1);
+                    let rank = (cost, e.success_at, r.id());
                     if let Some(index) = eligible[..eligible_count]
                         .iter()
-                        .position(|slot| slot.is_some_and(|(_, existing)| existing.id() == r.id()))
+                        .position(|slot| slot.is_some_and(|(existing, _)| existing.2 == rank.2))
                     {
                         if eligible[index].is_some_and(|(existing, _)| rank > existing) {
                             eligible[index] = Some((rank, r));
@@ -304,35 +375,31 @@ impl Outcomes {
                 }
             }
             d.last_candidates = eligible_count as u8;
-            if !matched_scope {
+            if d.last_rows == 0 {
                 return Err(RecipeRejection::IncompatibleScope);
             }
             if eligible_count == 0 {
                 return Err(RecipeRejection::NoFreshSuccess);
             }
-            let mut blocked_only = true;
-            loop {
-                let mut best = None;
-                for index in 0..eligible_count {
-                    let Some((rank, recipe)) = eligible[index] else {
-                        continue;
-                    };
-                    if blocked[..blocked_count].contains(&Some(recipe)) {
-                        continue;
-                    }
-                    blocked_only = false;
-                    if best.is_none_or(|(_, best_rank, _)| rank > best_rank) {
-                        best = Some((index, rank, recipe));
+            let eligible = &mut eligible[..eligible_count];
+            if blocked_count != 0 {
+                for candidate in eligible.iter_mut() {
+                    if candidate.is_some_and(|(_, r)| blocked[..blocked_count].contains(&r.id())) {
+                        *candidate = None;
                     }
                 }
-                let Some((index, _, recipe)) = best else {
-                    return Err(if blocked_only {
-                        RecipeRejection::NegativeEvidence
-                    } else {
-                        RecipeRejection::Inapplicable
-                    });
+            }
+            let (best, _) = eligible
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| candidate.map(|(rank, _)| (index, rank)))
+                .max_by_key(|&(_, rank)| rank)
+                .ok_or(RecipeRejection::NegativeEvidence)?;
+            eligible.swap(0, best);
+            for index in 0..eligible.len() {
+                let Some((_, recipe)) = eligible[index] else {
+                    break;
                 };
-                eligible[index] = None;
                 if let Some(value) = apply(recipe) {
                     d.last_applicable = 1;
                     if count_selected {
@@ -340,7 +407,12 @@ impl Outcomes {
                     }
                     return Ok((recipe, value));
                 }
+                if index == 0 {
+                    eligible[1..]
+                        .sort_unstable_by_key(|candidate| Reverse(candidate.map(|(rank, _)| rank)));
+                }
             }
+            Err(RecipeRejection::Inapplicable)
         })();
         d.last_rejection = result.as_ref().err().copied();
         if let Err(reason) = result {
@@ -368,10 +440,9 @@ impl Outcomes {
     }
     pub(super) fn rebuild_recipe_index(&mut self) {
         self.recipes = Index::default();
-        for (i, e) in self.entries.iter().enumerate() {
-            if e.recipe.get().is_some() {
-                self.recipes.rows[usize::from(self.recipes.len)] = i as u8;
-                self.recipes.len += 1;
+        for i in 0..self.entries.len() {
+            if self.entries[i].recipe.get().is_some() {
+                self.recipes.update(&mut self.entries, i);
             }
         }
     }

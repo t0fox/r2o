@@ -316,10 +316,13 @@ fn rank_own_plans(
     };
     let plan_proto = if quic { "quic" } else { "tls" };
     let target_transport = if quic { 17 } else { 6 };
+    let target_profile = target.tcp_profile();
+    let address_target = std::cell::OnceCell::new();
     let mut ranked = Vec::<RankedOwnPlan>::new();
     let mut ranked_by_text = HashMap::new();
+    let mut best_by_plan = HashMap::<&str, (u8, i32, i64)>::new();
     for (box_index, box_record) in catalog.boxes.iter().enumerate() {
-        let mut best_by_plan = HashMap::<&str, (u8, i32, i64)>::new();
+        best_by_plan.clear();
         for binding in &box_record.bindings {
             let transport = if binding.transport == 0 {
                 6
@@ -343,16 +346,16 @@ fn rank_own_plans(
             if !binding.enabled
                 || binding.level < 3
                 || binding.recheck_since.is_some()
-                || (binding.kind != "name"
-                    && !(target.address_key().is_some()
-                        && binding.kind == "addr"
-                        && binding.target.parse::<IpAddr>().is_ok()
-                        && binding.verified_by == 5))
                 || transport != target_transport
                 || family != target.family
-                || (!quic && binding.tcp_profile != target.tcp_profile())
+                || (!quic && binding.tcp_profile != target_profile)
                 || (quic && binding.verified_by != 1)
                 || !shape_matches
+                || (binding.kind != "name"
+                    && !(binding.kind == "addr"
+                        && binding.verified_by == 5
+                        && *address_target.get_or_init(|| target.address_key().is_some())
+                        && binding.target.parse::<IpAddr>().is_ok()))
             {
                 continue;
             }
@@ -369,6 +372,9 @@ fn rank_own_plans(
                 best.1 = best.1.saturating_add(binding.successes.max(1));
                 best.2 = best.2.max(binding.confirmed);
             }
+        }
+        if best_by_plan.is_empty() {
+            continue;
         }
         for (plan_index, plan) in box_record.plans.iter().enumerate() {
             if !plan.enabled || plan.proto != plan_proto || plan.text.len() >= 4096 {

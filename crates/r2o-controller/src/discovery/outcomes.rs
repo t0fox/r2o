@@ -715,6 +715,16 @@ fn fresh(at: u64, now: u64) -> bool {
     at != 0 && at <= now && now - at <= MAX_AGE
 }
 
+fn evidence_rank(entry: &Entry, now: u64) -> u32 {
+    let age = ((now - entry.success_at) / (24 * 60 * 60)) as u8;
+    // Два бита для повторяемости, четыре для возраста, восемь для числа
+    // проб и пятнадцать для времени с шагом 2 мс.
+    u32::from(entry.successes.min(3)) << 27
+        | u32::from(8 - age) << 23
+        | u32::from(u8::MAX - entry.average_probes) << 15
+        | u32::from((u16::MAX - entry.average_ms) / 2)
+}
+
 impl Outcomes {
     /// Terminal protocol results without a TCP ranking key. Supply a probe
     /// count only when the verifier reports it.
@@ -916,14 +926,9 @@ impl Outcomes {
             if entry.rejected_here(target, now) {
                 continue;
             }
-            let age = ((now - entry.success_at) / (24 * 60 * 60)) as u8;
-            // 2 bits for repeatability, 4 for age, 8 for probes and 15 for
-            // the elapsed cost in 2-ms units. Fits the selector's existing padding.
-            let rank = u32::from(entry.successes.min(3)) << 27
-                | u32::from(8 - age) << 23
-                | u32::from(u8::MAX - entry.average_probes) << 15
-                | u32::from((u16::MAX - entry.average_ms) / 2);
-            ranking.0.push((entry.plan, entry.program, rank));
+            ranking
+                .0
+                .push((entry.plan, entry.program, evidence_rank(entry, now)));
         }
         ranking.0.sort_unstable_by_key(|entry| entry.0);
         ranking
@@ -951,9 +956,8 @@ impl Outcomes {
     pub fn recipe_snapshots(&self, now: u64) -> Vec<RecipeSnapshot> {
         self.recipes
             .rows()
-            .iter()
-            .filter_map(|&row| {
-                let entry = self.entries.get(usize::from(row))?;
+            .filter_map(|row| {
+                let entry = self.entries.get(row)?;
                 Some(RecipeSnapshot {
                     recipe: entry.recipe.get()?,
                     plan: entry.plan,

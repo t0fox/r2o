@@ -11677,11 +11677,14 @@ fn r2o_preferred_discovery_recipe(
     String,
     discovery_outcomes::ProbeScope,
 )> {
-    let has_recipes = outcomes
+    if !outcomes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .has_measured_recipes();
-    let scope = has_recipes.then(sample_route).flatten();
+        .has_recipe_for(target, false)
+    {
+        return None;
+    }
+    let scope = sample_route();
     let materializer = std::cell::OnceCell::new();
     let (recipe, text) = outcomes
         .lock()
@@ -20844,7 +20847,7 @@ group_block_proven: false,
                     && outcomes
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .has_generated_recipes();
+                        .has_recipe_for(&target, true);
                 loop {
                     if cancel.load(Ordering::Relaxed)
                         || !r2o_discovery_trial_time_available(runner_started.elapsed())
