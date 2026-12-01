@@ -883,21 +883,16 @@ impl NamePlans {
             && !tls.extensions_truncated
             && !tls.ech_offer)
             .then(|| SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port));
-        // Временная endpoint-проба, установленная по SYN до ClientHello, должна
-        // применяться и к потоку с SNI: иначе первый ClientHello успевает уйти
-        // без плана и DPI запоминает адрес как неудачный.
-        if sni.is_none()
-            && let Some(plan) = self.find_tcp_endpoint_probe(
+        let Some(sni) = sni else {
+            if let Some(plan) = self.find_tcp_endpoint_probe(
                 view.dst,
                 view.family,
                 shape,
                 tcp.source_port,
                 tcp.destination_port,
-            )
-        {
-            return Some(plan);
-        }
-        let Some(sni) = sni else {
+            ) {
+                return Some(plan);
+            }
             if let Some(endpoint) = scoped_dns_endpoint
                 && tls
                     .record_end
@@ -931,10 +926,22 @@ impl NamePlans {
         // формы, затем записи ANY/GRANDFATHER и адресная совместимость.
         if shape == 0 {
             let plan = self.find_target(Some(sni), Some(view.dst), view.family, 0, probe_port);
-            if plan.is_none() {
-                self.note_shape_miss(Some(sni), view.dst, view.family, 0);
+            if let Some(plan) = plan {
+                return Some(plan);
             }
-            return plan;
+            // Именованного плана нет: первый ClientHello защищает временная
+            // endpoint-проба, поставленная по SYN до раскрытия SNI.
+            if let Some(plan) = self.find_tcp_endpoint_probe(
+                view.dst,
+                view.family,
+                shape,
+                tcp.source_port,
+                tcp.destination_port,
+            ) {
+                return Some(plan);
+            }
+            self.note_shape_miss(Some(sni), view.dst, view.family, 0);
+            return None;
         }
         if let Some(probe) = self
             .probes
@@ -992,10 +999,22 @@ impl NamePlans {
                 )?;
                 self.find_exact(host.as_bytes(), view.family, shape)
             });
-        if plan.is_none() {
-            self.note_shape_miss(Some(sni), view.dst, view.family, shape);
+        if let Some(plan) = plan {
+            return Some(plan);
         }
-        plan
+        // Именованного плана нет: первый ClientHello защищает временная
+        // endpoint-проба, поставленная по SYN до раскрытия SNI.
+        if let Some(plan) = self.find_tcp_endpoint_probe(
+            view.dst,
+            view.family,
+            shape,
+            tcp.source_port,
+            tcp.destination_port,
+        ) {
+            return Some(plan);
+        }
+        self.note_shape_miss(Some(sni), view.dst, view.family, shape);
+        None
     }
 
     /// C `scan_name`/`scan_addr` + `find_target`: цель известна, но плана
@@ -8211,7 +8230,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_tls_probe_keys_are_control_only_and_validate_family() {
+    fn endpoint_tls_probe_is_fallback_and_name_plan_wins() {
         let mut plans = NamePlans::default();
         for (key, family) in [
             ("198.51.100.2:0", 4),
@@ -8243,7 +8262,11 @@ mod tests {
                 .ok
         );
         let named_packet = tcp_tls_packet("example.test");
-        assert!(plans.select(&named_packet).is_none());
+        // До появления именного плана первый ClientHello защищает endpoint-проба.
+        assert_eq!(
+            plans.select(&named_packet).map(|plan| plan.id),
+            Some([4; 16])
+        );
         assert!(
             plans
                 .handle(&set_name_shape("example.test", SHAPE_MODERN, [6; 16]))
