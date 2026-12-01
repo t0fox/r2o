@@ -104,17 +104,15 @@ impl MetaTls {
     }
 
     pub async fn check(&self, host: &str, peer: SocketAddr) -> Result<MetaEdgeEvidence, String> {
-        // Точный SNI может вырезать ТСПУ, хотя адрес и сертификат исправны.
-        // Поэтому после обычной проверки повторяем рукопожатие с нейтральным
-        // SNI, а сертификат по-прежнему привязываем к точному имени.
-        match self.check_with(host, peer, host, None).await {
+        // На сетях с DPI точный SNI режется, а сертификат можно проверить и
+        // с нейтральным SNI, привязав его к точному имени. Нейтральная
+        // проверка идёт первой, точный SNI остаётся запасным путём.
+        match self.check_with(host, peer, NEUTRAL_SNI, Some(host)).await {
             Ok(evidence) => Ok(evidence),
-            Err(exact) => self
-                .check_with(host, peer, NEUTRAL_SNI, Some(host))
+            Err(neutral) => self
+                .check_with(host, peer, host, None)
                 .await
-                .map_err(|neutral| {
-                    format!("{exact}; резервная проверка с нейтральным SNI: {neutral}")
-                }),
+                .map_err(|exact| format!("{neutral}; проверка с точным SNI: {exact}")),
         }
     }
 
