@@ -35,7 +35,7 @@ PRODUCT_PATHS = (".", ":(exclude).github", ":(exclude).changes", ":(exclude)AGEN
                  ":(exclude)docs")
 COMPONENTS = {
     "discovery": "Discovery и подключения", "catalog": "Каталог стратегий",
-    "telegram": "Telegram", "tg": "Telegram", "panel": "Веб-панель", "ui": "Веб-панель",
+    "telegram": "Telegram", "tg": "Telegram", "meta": "Telegram", "panel": "Веб-панель", "ui": "Веб-панель",
     "keenetic": "Keenetic", "openwrt": "OpenWrt", "dns": "DNS",
     "datapath": "Обработка трафика", "engine": "Обработка трафика", "nfqueue": "Обработка трафика",
     "firewall": "Маршрутизация и firewall", "route": "Маршрутизация и firewall",
