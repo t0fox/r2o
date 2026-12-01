@@ -438,7 +438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn protection_sends_exact_sni_and_rejects_sibling_certificate() {
+    async fn protection_verifies_exact_certificate_name_with_neutral_sni() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (ca, leaf, key) = test_certificate("www.threads.com");
         let config = Arc::new(
@@ -450,10 +450,10 @@ mod tests {
         let client = MetaTls::new(Some(&ca)).unwrap();
         let (endpoint, sni) = sni_capture_server(config.clone()).await;
         client.check("www.threads.com", endpoint).await.unwrap();
-        assert_eq!(sni.await.unwrap().as_deref(), Some("www.threads.com"));
+        assert_eq!(sni.await.unwrap().as_deref(), Some(NEUTRAL_SNI));
         let (endpoint, sni) = sni_capture_server(config).await;
         assert!(client.check("www.threads.net", endpoint).await.is_err());
-        assert_eq!(sni.await.unwrap().as_deref(), Some("www.threads.net"));
+        assert_eq!(sni.await.unwrap().as_deref(), Some(NEUTRAL_SNI));
         std::fs::remove_file(ca).unwrap();
     }
 
