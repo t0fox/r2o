@@ -13455,10 +13455,11 @@ fn format_flow_journal_entry(entry: &r2o_datapath::flow_journal::R2oFlowJournalE
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 const R2O_SYN_PROBE_SLOTS: usize = 128;
 #[cfg(unix)]
 const R2O_SYN_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+#[cfg(unix)]
+const R2O_SYN_CANDIDATES: usize = 6;
 
 #[cfg(unix)]
 struct R2oSynProbe {
@@ -13468,8 +13469,18 @@ struct R2oSynProbe {
     family: u8,
     port: u16,
     shape: u8,
-    seed: bool,
+    candidate: usize,
     deadline: std::time::Instant,
+}
+
+/// Состояние базовой пробы адреса. `confirmed` — кандидат, после которого
+/// пришёл TLS-ответ и адрес остаётся на нём; `next` — следующий кандидат
+/// для адреса, у которого успешного ответа ещё не было.
+#[cfg(unix)]
+#[derive(Clone, Copy, Default)]
+struct R2oSynChoice {
+    confirmed: Option<usize>,
+    next: usize,
 }
 
 #[cfg(unix)]
@@ -13480,12 +13491,27 @@ fn r2o_syn_probe_plan(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
 }
 
 #[cfg(unix)]
-fn r2o_syn_probe_seed77() -> Option<PreparedCandidate> {
+fn r2o_syn_probe_seed(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
     let text = r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
         .into_iter()
-        .next()?;
-    let text = r2o_controller::discovery::plan_text_for_trial(&text, [0x77; 16]).ok()?;
+        .nth(index)?;
+    let text = r2o_controller::discovery::plan_text_for_trial(&text, id).ok()?;
     PreparedCandidate::prepare(&text, Some(SHAPE_MODERN)).ok()
+}
+
+/// Базовые кандидаты холодного открытия: именованный endpoint-план и
+/// варианты ECH-паддинга. Порядок универсален и не привязан к ресурсам.
+#[cfg(unix)]
+fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
+    match index {
+        0 => r2o_syn_probe_plan(7, [0x4d; 16]),
+        1 => r2o_syn_probe_seed(0, [0x77; 16]),
+        2 => r2o_syn_probe_seed(1, [0x76; 16]),
+        3 => r2o_syn_probe_seed(2, [0x75; 16]),
+        4 => r2o_syn_probe_seed(3, [0x74; 16]),
+        5 => r2o_syn_probe_seed(4, [0x73; 16]),
+        _ => None,
+    }
 }
 
 struct DiscoveryOutcome {
@@ -28690,8 +28716,9 @@ impl ControlClient {
             )
         });
         let mut syn_probes: Vec<R2oSynProbe> = Vec::new();
-        let mut syn_failed: HashMap<String, std::time::Instant> = HashMap::new();
-        let mut syn_succeeded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut syn_choices: HashMap<String, R2oSynChoice> = HashMap::new();
+        let mut syn_candidates: Vec<Option<PreparedCandidate>> =
+            (0..R2O_SYN_CANDIDATES).map(|_| None).collect();
         let mut quic_discovery = discovery.as_ref().map(|(worker, _, _, _)| {
             let searches = Arc::clone(&worker.searches);
             let progress: Arc<R2oQuicDiscoveryProgress> = Arc::new(
@@ -31676,12 +31703,13 @@ impl ControlClient {
                     let event = decode_r2o_tcp_silence(&frame)
                         .map_err(|error| format!("событие молчания TCP: {error}"))?;
                     let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
-                    if let Some(probe) = syn_probes
-                        .iter()
-                        .find(|probe| probe.flow_key == event.key && !probe.seed)
-                        && !syn_succeeded.contains(&probe.host)
+                    if let Some(probe) = syn_probes.iter().find(|probe| probe.flow_key == event.key)
+                        && syn_choices
+                            .get(&probe.host)
+                            .is_none_or(|choice| choice.confirmed.is_none())
                     {
-                        syn_failed.insert(probe.host.clone(), std::time::Instant::now());
+                        let choice = syn_choices.entry(probe.host.clone()).or_default();
+                        choice.next = (probe.candidate + 1) % R2O_SYN_CANDIDATES;
                     }
                     if event.planned {
                         println!(
@@ -32941,7 +32969,9 @@ impl ControlClient {
                         .map_err(|error| format!("чистое TCP-рукопожатие: {error}"))?;
                     if let Some(probe) = syn_probes.iter().find(|probe| probe.flow_key == event.key)
                     {
-                        syn_succeeded.insert(probe.host.clone());
+                        let choice = syn_choices.entry(probe.host.clone()).or_default();
+                        choice.confirmed = Some(probe.candidate);
+                        choice.next = probe.candidate;
                     }
                     let now = std::time::Instant::now();
                     // C `on_exchange`: имя берётся через `recall` из кольца
@@ -33090,11 +33120,12 @@ impl ControlClient {
                             .props_observe_exchange(&event);
                     }
                     if event.server_hello
-                        && let Some(probe) = syn_probes
-                            .iter()
-                            .find(|probe| probe.flow_key == event.key && !probe.seed)
+                        && let Some(probe) =
+                            syn_probes.iter().find(|probe| probe.flow_key == event.key)
                     {
-                        syn_succeeded.insert(probe.host.clone());
+                        let choice = syn_choices.entry(probe.host.clone()).or_default();
+                        choice.confirmed = Some(probe.candidate);
+                        choice.next = probe.candidate;
                     }
                     continue;
                 }
@@ -33116,8 +33147,8 @@ impl ControlClient {
                             path,
                             catalog_persistence.as_mut(),
                             &mut syn_probes,
-                            &syn_failed,
-                            &syn_succeeded,
+                            &mut syn_choices,
+                            &mut syn_candidates,
                         );
                     }
                     continue;
@@ -33892,28 +33923,32 @@ impl ControlClient {
         event: &r2k_core::control::R2oTcpSynEvent,
         catalog: &mut Catalog,
         catalog_path: &std::path::Path,
-        mut persistence: Option<&mut R2oCatalogPersistence>,
+        persistence: Option<&mut R2oCatalogPersistence>,
         pending: &mut Vec<R2oSynProbe>,
-        failed: &HashMap<String, std::time::Instant>,
-        succeeded: &std::collections::HashSet<String>,
+        choices: &mut HashMap<String, R2oSynChoice>,
+        candidates: &mut [Option<PreparedCandidate>],
     ) -> bool {
         let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
         if server.port() != 443 {
             return false;
         }
         let host = server.to_string();
-        let seed = failed.contains_key(&host) && !succeeded.contains(&host);
-        let prepared = if seed {
-            r2o_syn_probe_seed77()
-        } else {
-            r2o_syn_probe_plan(7, [0x4d; 16])
-        };
-        let Some(prepared) = prepared else {
-            return false;
-        };
         if pending.len() >= R2O_SYN_PROBE_SLOTS || pending.iter().any(|probe| probe.host == host) {
             return false;
         }
+        let choice = choices.entry(host.clone()).or_default();
+        let index = choice.confirmed.unwrap_or(choice.next);
+        let Some(slot) = candidates.get_mut(index) else {
+            return false;
+        };
+        if slot.is_none() {
+            *slot = r2o_syn_probe_candidate(index);
+        }
+        let Some(prepared) = slot.as_ref() else {
+            return false;
+        };
+        // Кандидат меняется только после события молчания потока. Иначе
+        // успешный адрес терял рабочий план на следующем же соединении.
         let Ok(trial_id) = random_id() else {
             return false;
         };
@@ -33942,7 +33977,7 @@ impl ControlClient {
         let result = self.service_http_search_command(install, catalog, catalog_path, persistence);
         let ack = receiver.recv_timeout(std::time::Duration::from_millis(200));
         println!(
-            "SYN {server}: временная endpoint-проба source_port={} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} ack={ack:?}",
             client.port()
         );
         if result.is_err() {
@@ -33955,7 +33990,7 @@ impl ControlClient {
             family: event.key[0],
             port: client.port(),
             shape: 0,
-            seed,
+            candidate: index,
             deadline: std::time::Instant::now() + R2O_SYN_PROBE_TTL,
         });
         true
