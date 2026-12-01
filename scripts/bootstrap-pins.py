@@ -53,7 +53,7 @@ embedded_ownership = (
     "# Синхронизируется командой python3 scripts/bootstrap-pins.py --write.\n".encode()
     + b"INTEGRATION_LEGACY_HELPERS=$(cat <<'R2O_LEGACY_HELPERS'\n"
     + section(integration_code, b"OWNERSHIP CHECKS")
-    + section(integration_code, b"INSTALL HEALTH")
+    + section(integration_code, b"INSTALL HELPERS")
     + b'R2O_LEGACY_HELPERS\n)\neval "$INTEGRATION_LEGACY_HELPERS"\n'
 )
 public_uninstaller = embed(

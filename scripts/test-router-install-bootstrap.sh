@@ -300,21 +300,33 @@ case "$command_name" in
     update-install)
         printf 'update-install %s\nmirrors %s\n' "$*" "${R2O_GITHUB_MIRRORS:-}" >> "$R2O_TEST_MANAGER_LOG"
         ;;
-    install-local)
-        root= bundle= release= architecture=
+    install-local|install-archive)
+        root= bundle= release= architecture= archive= manifest= signature= key=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --root) root=$2; shift 2 ;;
                 --bundle) bundle=$2; shift 2 ;;
                 --release-id) release=$2; shift 2 ;;
                 --architecture) architecture=$2; shift 2 ;;
+                --archive) archive=$2; shift 2 ;;
+                --manifest) manifest=$2; shift 2 ;;
+                --signature) signature=$2; shift 2 ;;
+                --public-key) key=$2; shift 2 ;;
                 *) exit 2 ;;
             esac
         done
-        printf 'install-local %s\n' "$release" >> "$R2O_TEST_MANAGER_LOG"
+        if [ "$command_name" = install-archive ]; then
+            openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in "$manifest" -sigfile "$signature" >/dev/null
+            release=$(sed -n 's/.*"release_id":"\([^"]*\)".*/\1/p' "$manifest")
+        fi
+        printf '%s %s\n' "$command_name" "$release" >> "$R2O_TEST_MANAGER_LOG"
         previous=$(sed -n '2p' "$root/release-slots" 2>/dev/null || true)
         mkdir -p "$root/releases/$release"
-        cp -R "$bundle/." "$root/releases/$release/"
+        if [ "$command_name" = install-archive ]; then
+            tar -xozf "$archive" -C "$root/releases/$release"
+        else
+            cp -R "$bundle/." "$root/releases/$release/"
+        fi
         if [ "${R2O_TEST_FAIL_DURING_INSTALL:-0}" = 1 ]; then
             mkdir -p "$root/log"
             printf '%s\n' 'R2O_TEST_DATAPATH_FAILURE_BEFORE_ROLLBACK' > "$root/log/r2o-datapath.log"
@@ -715,6 +727,15 @@ mv "$CASE/meminfo.new" "$CASE/meminfo"
 TEST_FREE_KB=200000 run_install > "$CASE/out" 2>&1 || { cat "$CASE/out" >&2; fail 'low-RAM flash staging did not install'; }
 archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
 case "$archive_output" in "$CASE/tmp"/*) fail 'compressed archive was staged in tmpfs without enough available RAM' ;; esac
+
+new_case low-space-single-unpack
+sed 's/^MemAvailable:.*/MemAvailable: 34196 kB/' "$CASE/meminfo" > "$CASE/meminfo.new"
+mv "$CASE/meminfo.new" "$CASE/meminfo"
+TEST_FREE_KB=40912 run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'single-unpack install failed within limited RAM and flash'; }
+grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'low-space install copied the unpacked bundle'
+grep -Fq 'на flash будет только одна распакованная копия выпуска' "$CASE/out" ||
+    fail 'single-unpack mode was not reported'
 
 new_case foreign-init
 printf '#!/bin/sh\necho another owner\n' > "$CASE/opt/etc/init.d/S99r2o"

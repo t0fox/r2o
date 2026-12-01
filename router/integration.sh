@@ -38,7 +38,19 @@ integration_same_file() (
 )
 # END OWNERSHIP CHECKS
 
-# BEGIN INSTALL HEALTH
+# BEGIN INSTALL HELPERS
+integration_activate_bundle() {
+    if [ -n "${R2O_INSTALL_SIGNED_ARCHIVE:-}" ]; then
+        "$1" install-archive --root "$ROOT" --architecture "$ARCH" \
+            --archive "$R2O_INSTALL_SIGNED_ARCHIVE" \
+            --manifest "$R2O_INSTALL_VERIFICATION_DIR/latest.json" \
+            --signature "$R2O_INSTALL_VERIFICATION_DIR/latest.json.sig" \
+            --public-key "$R2O_INSTALL_VERIFICATION_DIR/release-public.pem"
+    else
+        "$@"
+    fi
+}
+
 integration_wait_install_health() (
     for _ in 1 2 3 4 5; do
         "$1" update-health >/dev/null 2>&1 && return 0
@@ -48,7 +60,7 @@ integration_wait_install_health() (
     echo 'r2o: службы или HTTP API панели не подтвердили готовность' >&2
     return 1
 )
-# END INSTALL HEALTH
+# END INSTALL HELPERS
 
 integration_digest() {
     if command -v sha256sum >/dev/null 2>&1; then

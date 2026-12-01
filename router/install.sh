@@ -207,7 +207,7 @@ INTEGRATION_ACTIVE=1
 sync -f "$ROOT/.integration"
 
 if [ "$INSTALL_LOCAL" = 1 ]; then
-    "$MANAGER" install-local --root "$ROOT" --bundle "$BUNDLE" \
+    integration_activate_bundle "$MANAGER" install-local --root "$ROOT" --bundle "$BUNDLE" \
         --release-id "$RELEASE_ID" --architecture "$ARCH"
 else
     echo "r2o: выпуск $RELEASE_ID уже активен; восстанавливаю конфигурацию и интеграцию служб"

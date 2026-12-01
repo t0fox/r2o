@@ -38,6 +38,7 @@ CURRENT_RELEASE=
 PREVIOUS_RELEASE=
 TARGET_RELEASE=
 INSTALL_STARTED=0
+INSTALL_FROM_ARCHIVE=0
 ROOT_PREEXISTED=0
 TMP=
 DISK_TMP=
@@ -611,7 +612,10 @@ verify_archive_listing() {
 run_router_install() {
     install_bundle=$1
     install_release=$2
+    install_archive=
+    [ "$INSTALL_FROM_ARCHIVE" -eq 0 ] || install_archive=$ARCHIVE
     R2O_DIR=$ROOT R2O_INIT_DIR=$INIT_DIR R2O_NDM_DIR=$NDM_DIR \
+        R2O_INSTALL_SIGNED_ARCHIVE=$install_archive R2O_INSTALL_VERIFICATION_DIR=$TMP \
         R2O_OPENWRT_INIT_DIR=$OPENWRT_INIT_DIR R2O_OPENWRT_RELEASE=$OPENWRT_RELEASE \
         R2O_RUNTIME_DIR=$RUNTIME_DIR R2O_PLATFORM=$PLATFORM \
         integration_run_adapter "$install_bundle/router/install.sh" "$install_bundle" "$install_release" "$ARCH"
@@ -650,6 +654,18 @@ integration_same_file() (
         [ "$1" -ef "$2" ] 2>/dev/null
     fi
 )
+integration_activate_bundle() {
+    if [ -n "${R2O_INSTALL_SIGNED_ARCHIVE:-}" ]; then
+        "$1" install-archive --root "$ROOT" --architecture "$ARCH" \
+            --archive "$R2O_INSTALL_SIGNED_ARCHIVE" \
+            --manifest "$R2O_INSTALL_VERIFICATION_DIR/latest.json" \
+            --signature "$R2O_INSTALL_VERIFICATION_DIR/latest.json.sig" \
+            --public-key "$R2O_INSTALL_VERIFICATION_DIR/release-public.pem"
+    else
+        "$@"
+    fi
+}
+
 integration_wait_install_health() (
     for _ in 1 2 3 4 5; do
         "$1" update-health >/dev/null 2>&1 && return 0
@@ -692,10 +708,12 @@ integration_run_adapter() (
                 if [ "$integration_name" = install.sh ]; then
                     # Оставляем проверенный пакет на месте, перенаправляем только загрузку помощника.
                     sed -e 's|^\. "\$BUNDLE/router/integration\.sh"$|. "$R2O_LEGACY_INTEGRATION"|' \
+                        -e 's|^    "\$MANAGER" install-local |    integration_activate_bundle "$MANAGER" install-local |' \
                         -e 's|^    "\$INIT_SHIM" start$|    "$INIT_SHIM" start\
     integration_wait_install_health "$INIT_SHIM"|' \
                         "$integration_adapter" > "$integration_compat/install.sh" &&
                         grep -Fxq '. "$R2O_LEGACY_INTEGRATION"' "$integration_compat/install.sh" &&
+                        grep -Fq '    integration_activate_bundle "$MANAGER" install-local ' "$integration_compat/install.sh" &&
                         grep -Fxq '    integration_wait_install_health "$INIT_SHIM"' "$integration_compat/install.sh" || return 1
                 else
                     cp "$integration_adapter" "$integration_compat/uninstall.sh" || return 1
@@ -1018,6 +1036,9 @@ elif [ "$ram_archive_kb" -gt 0 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
     ARCHIVE_IN_RAM=1; BUNDLE_IN_RAM=0
 elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_two" ]; then
     ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=0
+elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
+    # Менеджер распакует подписанный архив сразу на том установки.
+    ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=0; INSTALL_FROM_ARCHIVE=1
 else
     die "не хватает ресурсов до установки: RAM ${memory_kb} КиБ; flash ${flash_kb} КиБ; архив до ${archive_kb} КиБ, распаковка до ${expanded_bound_kb} КиБ"
 fi
@@ -1029,13 +1050,18 @@ if [ "$ARCHIVE_IN_RAM" -eq 1 ]; then
         ARCHIVE=$TMP/$ASSET
     fi
 fi
-if { [ "$ARCHIVE_IN_RAM" -eq 0 ] && [ "$archive_downloaded" -eq 0 ]; } || [ "$BUNDLE_IN_RAM" -eq 0 ]; then
+if { [ "$ARCHIVE_IN_RAM" -eq 0 ] && [ "$archive_downloaded" -eq 0 ]; } ||
+    { [ "$BUNDLE_IN_RAM" -eq 0 ] && [ "$INSTALL_FROM_ARCHIVE" -eq 0 ]; }; then
     [ -n "$DISK_TMP" ] ||
         DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
         die "не удалось создать staging на $STORAGE_PATH"
 fi
 [ -n "$ARCHIVE" ] || ARCHIVE=$DISK_TMP/$ASSET
-if [ "$BUNDLE_IN_RAM" -eq 1 ]; then BUNDLE=$TMP/bundle; else BUNDLE=$DISK_TMP/bundle; fi
+if [ "$BUNDLE_IN_RAM" -eq 1 ] || [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
+    BUNDLE=$TMP/bundle
+else
+    BUNDLE=$DISK_TMP/bundle
+fi
 say "ресурсы проверены: свободно ${memory_kb} КиБ RAM и ${flash_kb} КиБ flash; архив и распаковка размещены безопасно"
 
 if [ "$archive_downloaded" -eq 0 ]; then
@@ -1051,19 +1077,39 @@ verify_archive_listing
 # Recheck exact sizes after authentication and before unpacking or activation.
 flash_kb=$(free_kb "$STORAGE_PATH")
 exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
-[ "$BUNDLE_IN_RAM" -eq 1 ] || exact_flash_need=$((exact_flash_need + EXPANDED_KB))
+if [ "$BUNDLE_IN_RAM" -eq 0 ] && [ "$INSTALL_FROM_ARCHIVE" -eq 0 ]; then
+    exact_flash_need=$((exact_flash_need + EXPANDED_KB))
+fi
 [ "$flash_kb" -ge "$exact_flash_need" ] || die "после загрузки не хватает flash под распаковку и откат: нужно $exact_flash_need КиБ, свободно $flash_kb КиБ"
 memory_kb=$(memory_available_kb)
 exact_ram_need=$RAM_RESERVE_KB
+bootstrap_manager=builds/r2o-manager-linux-$ARCH
+bootstrap_datapath=builds/r2o-datapath-linux-$ARCH
+bundle_ram_kb=0
 if [ "$BUNDLE_IN_RAM" -eq 1 ]; then
-    exact_ram_need=$((exact_ram_need + EXPANDED_KB))
-    [ "$(free_kb "$TMP")" -ge "$EXPANDED_KB" ] ||
-        die "после загрузки не хватает места на tmpfs для проверки выпуска ($EXPANDED_KB КиБ)"
+    bundle_ram_kb=$EXPANDED_KB
+elif [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
+    bootstrap_bytes=$(awk -v manager="$bootstrap_manager" -v datapath="$bootstrap_datapath" '
+        substr($0, 1, 1) == "-" && ($NF ~ /^router\// || $NF == manager || $NF == datapath) { total += $3 }
+        END { print total+0 }
+    ' "$TMP/archive-listing")
+    bundle_ram_kb=$(((bootstrap_bytes + 1023) / 1024))
+fi
+if [ "$bundle_ram_kb" -gt 0 ]; then
+    exact_ram_need=$((exact_ram_need + bundle_ram_kb))
+    [ "$(free_kb "$TMP")" -ge "$bundle_ram_kb" ] ||
+        die "после загрузки не хватает места для проверки выпуска ($bundle_ram_kb КиБ)"
 fi
 [ "$memory_kb" -ge "$exact_ram_need" ] || die "после проверки осталось мало RAM: нужно $exact_ram_need КиБ, доступно $memory_kb КиБ"
 
 mkdir -m 0700 "$BUNDLE" || die 'не удалось создать каталог распаковки'
-tar -xozf "$ARCHIVE" -C "$BUNDLE" || die 'не удалось распаковать подписанный выпуск'
+if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
+    say 'на flash будет только одна распакованная копия выпуска'
+    tar -xozf "$ARCHIVE" -C "$BUNDLE" router "$bootstrap_manager" "$bootstrap_datapath" ||
+        die 'не удалось извлечь файлы предварительной проверки'
+else
+    tar -xozf "$ARCHIVE" -C "$BUNDLE" || die 'не удалось распаковать подписанный выпуск'
+fi
 for required_file in \
     "$BUNDLE/builds/r2o-manager-linux-$ARCH" "$BUNDLE/router/install.sh" \
     "$BUNDLE/router/uninstall.sh" "$BUNDLE/router/config.default" \
