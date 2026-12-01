@@ -997,9 +997,7 @@ esac
       && details.querySelector('.candidate-facts').textContent.includes('План пробы');
   })()`), "рецепт выбран, исполнение пробы не завершает поиск");
   Object.assign(closed, {
-    phase: "подбор завершился без сохранения плана", outcome: "closed",
-    /* Пока проверяем подробности, результат не должен истечь по пятисекундному окну. */
-    completed_at: new Date(Date.now() + 60000).toISOString(),
+    phase: "подбор завершился без сохранения плана", outcome: "closed", completed_at: new Date().toISOString(),
     candidate: "", plan: "", probe_applied: false,
     last_result: "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)"
   });
