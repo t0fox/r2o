@@ -1347,6 +1347,7 @@ fn status_merges_independent_controller_live_snapshots() {
     assert_eq!(knowledge["measurements"]["nfqueue"][0]["queue"], 2000);
     assert_eq!(knowledge["measurements"]["nfqueue"][1]["queue"], 2001);
     assert_eq!(knowledge["probes_used"], 12);
+    assert_eq!(knowledge["confirms"], 1);
     assert_eq!(knowledge["client_unfit"], 3);
     assert_eq!(knowledge["autopick"]["datapath_events"], 20);
     assert_eq!(knowledge["boxes"][0]["id"], "box6");
@@ -1374,9 +1375,20 @@ fn status_merges_independent_controller_live_snapshots() {
     assert_eq!(cached["knowledge"]["boxes"], Value::Null);
     assert_eq!(cached["knowledge"]["searches"].as_array().unwrap().len(), 2);
 
-    for path in [&config.live_path, &config.live_extra_paths[0]] {
+    for (path, reason, finishing, sequence) in [
+        (&config.live_path, "память", 1, 21),
+        (&config.live_extra_paths[0], "IRQ/softirq", 2, 22),
+    ] {
         let mut snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        snapshot["measurements"]["shared"] = Value::Bool(true);
+        let measurements = &mut snapshot["measurements"];
+        measurements["shared"] = Value::Bool(true);
+        measurements["limited_by"] = json!(reason);
+        measurements["worker_threads_finishing"] = json!(finishing);
+        measurements["resource_sequence"] = json!(sequence);
+        if path == &config.live_path {
+            measurements["limit"] = json!(1);
+            snapshot["confirms"] = json!(2);
+        }
         fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     }
     let (_, _, body) = request(
@@ -1384,8 +1396,18 @@ fn status_merges_independent_controller_live_snapshots() {
         "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
     );
     let shared: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(shared["knowledge"]["measurements"]["active"], 2);
-    assert_eq!(shared["knowledge"]["measurements"]["limit"], 4);
+    let measurements = &shared["knowledge"]["measurements"];
+    assert_eq!(measurements["active"], 2);
+    assert_eq!(measurements["limit"], 1);
+    assert_eq!(measurements["worker_threads_finishing"], 3);
+    assert_eq!(measurements["discovery_queued"], 7);
+    assert_eq!(measurements["resource_sequence"], 21);
+    assert_eq!(measurements["limited_by"], "память");
+    assert_eq!(measurements["scheduler_cpu_reserve_pct"], 90);
+    assert_eq!(measurements["scheduler_cpu_available_millicores"], 1050);
+    assert_eq!(measurements["busiest_core_usage_pct"], Value::Null);
+    assert_eq!(measurements["nfqueue"].as_array().unwrap().len(), 1);
+    assert_eq!(shared["knowledge"]["confirms"], 3);
     assert_eq!(shared["knowledge"]["searches"].as_array().unwrap().len(), 2);
 }
 

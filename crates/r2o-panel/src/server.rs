@@ -1188,6 +1188,17 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
     {
         let shared = primary_measurements.get("shared").and_then(Value::as_bool) == Some(true)
             && extra["measurements"]["shared"].as_bool() == Some(true);
+        for key in ["discovery_queued", "worker_threads_finishing"] {
+            if let Some(extra_count) = extra["measurements"][key].as_u64() {
+                let count = primary_measurements
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                primary_measurements
+                    .insert(key.into(), Value::from(count.saturating_add(extra_count)));
+            }
+        }
+        // Общий допуск уже целиком присутствует в основном снимке.
         if !shared {
             for key in ["active", "queued", "limit"] {
                 let sum = primary_measurements
@@ -1197,81 +1208,71 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
                     .saturating_add(extra["measurements"][key].as_u64().unwrap_or(0));
                 primary_measurements.insert(key.into(), Value::from(sum));
             }
-        }
-        if let Some(queued) = extra["measurements"]["discovery_queued"].as_u64() {
-            let primary_queued = primary_measurements
-                .get("discovery_queued")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            primary_measurements.insert(
-                "discovery_queued".into(),
-                Value::from(primary_queued.saturating_add(queued)),
+            merge_live_min(primary_measurements, extra, "free_pct");
+            merge_live_min(
+                primary_measurements,
+                extra,
+                "scheduler_cpu_available_millicores",
             );
-        }
-        merge_live_min(primary_measurements, extra, "free_pct");
-        merge_live_min(
-            primary_measurements,
-            extra,
-            "scheduler_cpu_available_millicores",
-        );
-        merge_live_min(
-            primary_measurements,
-            extra,
-            "scheduler_cpu_headroom_millicores",
-        );
-        merge_live_max(primary_measurements, extra, "discovery_cost_millicores");
-        if primary_measurements
-            .get("cpu_cores")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-            && let Some(cores) = extra["measurements"]["cpu_cores"].as_array()
-        {
-            primary_measurements.insert("cpu_cores".into(), Value::Array(cores.clone()));
-        }
-        if let Some(queues) = extra["measurements"]["nfqueue"].as_array()
-            && let Some(current) = primary_measurements
-                .entry("nfqueue")
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-        {
-            for queue in queues.iter().filter(|row| row["queue"].is_number()) {
-                if !current.iter().any(|row| row["queue"] == queue["queue"]) {
-                    current.push(queue.clone());
+            merge_live_min(
+                primary_measurements,
+                extra,
+                "scheduler_cpu_headroom_millicores",
+            );
+            merge_live_max(primary_measurements, extra, "discovery_cost_millicores");
+            if primary_measurements
+                .get("cpu_cores")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+                && let Some(cores) = extra["measurements"]["cpu_cores"].as_array()
+            {
+                primary_measurements.insert("cpu_cores".into(), Value::Array(cores.clone()));
+            }
+            if let Some(queues) = extra["measurements"]["nfqueue"].as_array()
+                && let Some(current) = primary_measurements
+                    .entry("nfqueue")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+            {
+                for queue in queues.iter().filter(|row| row["queue"].is_number()) {
+                    if !current.iter().any(|row| row["queue"] == queue["queue"]) {
+                        current.push(queue.clone());
+                    }
                 }
             }
-        }
-        merge_live_min(primary_measurements, extra, "scheduler_cpu_reserve_pct");
-        if let Some(explicit) = primary_measurements
-            .get("scheduler_cpu_reserve_pct")
-            .and_then(Value::as_u64)
-            && let Some(legacy) = primary_measurements.get("free_pct").and_then(Value::as_u64)
-        {
-            primary_measurements.insert(
-                "scheduler_cpu_reserve_pct".into(),
-                Value::from(explicit.min(legacy)),
-            );
-        }
-        for key in ["cpu_usage_pct", "busiest_core_usage_pct"] {
-            if primary_measurements
-                .get(key)
+            merge_live_min(primary_measurements, extra, "scheduler_cpu_reserve_pct");
+            if let Some(explicit) = primary_measurements
+                .get("scheduler_cpu_reserve_pct")
                 .and_then(Value::as_u64)
-                .is_none()
-                && let Some(value) = extra["measurements"][key].as_u64()
+                && let Some(legacy) = primary_measurements.get("free_pct").and_then(Value::as_u64)
             {
-                primary_measurements.insert(key.into(), Value::from(value));
+                primary_measurements.insert(
+                    "scheduler_cpu_reserve_pct".into(),
+                    Value::from(explicit.min(legacy)),
+                );
             }
-        }
-        merge_live_min(primary_measurements, extra, "mem_avail_mb");
-        merge_live_max(primary_measurements, extra, "cores");
-        merge_live_max(primary_measurements, extra, "mem_total_mb");
-        merge_live_max(primary_measurements, extra, "conntrack_pct");
-        if primary_measurements
-            .get("limited_by")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-            && let Some(value) = extra["measurements"].get("limited_by")
-        {
-            primary_measurements.insert("limited_by".into(), value.clone());
+            for key in ["cpu_usage_pct", "busiest_core_usage_pct"] {
+                if primary_measurements
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .is_none()
+                    && let Some(value) = extra["measurements"][key].as_u64()
+                {
+                    primary_measurements.insert(key.into(), Value::from(value));
+                }
+            }
+            merge_live_min(primary_measurements, extra, "mem_avail_mb");
+            merge_live_max(primary_measurements, extra, "cores");
+            merge_live_max(primary_measurements, extra, "mem_total_mb");
+            merge_live_max(primary_measurements, extra, "conntrack_pct");
+            if primary_measurements
+                .get("limited_by")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                && let Some(value) = extra["measurements"].get("limited_by")
+            {
+                primary_measurements.insert("limited_by".into(), value.clone());
+            }
         }
     }
 
@@ -1280,12 +1281,13 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
     let primary_targets = primary["targets"].as_u64().unwrap_or(0);
     let extra_targets = extra["targets"].as_u64().unwrap_or(0);
     if extra_confirms > primary_confirms || extra_targets > primary_targets {
-        for key in ["boxes", "groups", "targets", "confirms"] {
+        for key in ["boxes", "groups", "targets"] {
             if let Some(value) = extra.get(key) {
                 primary[key] = value.clone();
             }
         }
     }
+    add_live_counter(primary, extra, "confirms");
 }
 
 // Old live files can still be read while the controller is being updated.

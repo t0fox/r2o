@@ -902,6 +902,9 @@ main { min-width: 0; }
   font: .68rem/1.3 var(--mono); font-variant-numeric: tabular-nums;
 }
 .discovery-capacity-head [data-full] { color: var(--amber); }
+.discovery-capacity-note {
+  margin: 6px 0 0; color: var(--ink-2); font: .72rem/1.35 var(--sans);
+}
 .discovery-slots {
   display: grid; grid-template-columns: repeat(var(--slot-columns, 1), minmax(0, 1fr));
   align-content: center; gap: 5px; min-height: 12px; margin-top: 9px;

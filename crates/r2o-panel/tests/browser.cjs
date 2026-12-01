@@ -523,6 +523,14 @@ esac
   await waitFor(() => evaluate(`${readingAnimating} && ${metricReading}.textContent === '1 / 2'`), "пара чисел прокручивается при освобождении слота");
   assert.equal(await evaluate(`window.initialDiscoverySlot === ${nextSlot}`), true, "слоты сохраняют DOM между замерами");
   assert.equal(await evaluate("document.querySelector('#discovery-capacity-status').textContent"), "Свободно 1");
+  await updateActiveSlots(2, 1, { limited_by: "память", discovery_queued: 4, worker_threads_finishing: 1 });
+  await waitFor(() => evaluate(`document.querySelector('#discovery-capacity-status').textContent === 'Активны 2 при лимите 1'
+    && document.querySelector('#discovery-limit-note').textContent === 'Ограничение допуска · память. Потоки завершаются · 1'
+    && document.querySelector('#overview-metrics').children[2].querySelector('.metric-number').textContent === '4'`),
+  "снижение лимита отделено от очереди и выхода потоков");
+  await updateActiveSlots(2, 1, { limited_by: "NFQUEUE", discovery_queued: 4, worker_threads_finishing: 0 });
+  await waitFor(() => evaluate("document.querySelector('#discovery-limit-note').textContent === 'Ограничение допуска · NFQUEUE'"),
+    "причина меняется при прежнем лимите");
   await updateActiveSlots(0, 6);
   await waitFor(() => evaluate("document.querySelector('#discovery-capacity-status').textContent === 'Свободно 6'"), "шесть свободных слотов");
   await updateActiveSlots(6, 6);

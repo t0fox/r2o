@@ -23213,6 +23213,12 @@ group_block_proven: false,
             .len()
     }
 
+    fn r2o_finishing_thread_count(&self) -> usize {
+        self.threads
+            .len()
+            .saturating_sub(self.worker_live.load(Ordering::Acquire))
+    }
+
     fn r2o_outstanding_task_count(&self, now: std::time::Instant) -> usize {
         // A canceled task may keep a deferred recheck until its outcome arrives.
         let mut task_keys = self
@@ -29179,7 +29185,11 @@ impl ControlClient {
                             workers_running: measurements.active as u64,
                             workers_live: (measurements.active + measurements.queued) as u64,
                             workers_result_pending: measurements.queued as u64,
-                            workers_join_pending: 0,
+                            workers_join_pending: discovery
+                                .as_ref()
+                                .map_or(0, |(worker, _, _, _)| {
+                                    worker.r2o_finishing_thread_count() as u64
+                                }),
                             worker_oldest_age_ms,
                             last_measurement_age_ms,
                             workers_started,
@@ -29404,6 +29414,9 @@ impl ControlClient {
                             "discovery_queued": discovery.as_ref().map_or(0, |(worker, _, _, _)| {
                                 worker.r2o_queued_task_count()
                             }),
+                            "worker_threads_finishing": discovery.as_ref().map_or(0, |(worker, _, _, _)| {
+                                worker.r2o_finishing_thread_count()
+                            }),
                             "cores": status.cores,
                             "free_pct": status.scheduler_cpu_reserve_pct,
                             "cpu_usage_pct": status.cpu_usage_pct,
@@ -29415,6 +29428,8 @@ impl ControlClient {
                             "cpu_cores": status.cpu_cores,
                             "nfqueue": status.nfqueue.into_iter().flatten().collect::<Vec<_>>(),
                             "limiter_mask": status.limiter_mask,
+                            "resource_sequence": status.resource_sequence,
+                            "limit_sequence": status.limit_sequence,
                             "mem_avail_mb": status.mem_avail_mb,
                             "mem_total_mb": status.mem_total_mb,
                             "conntrack_pct": status.conntrack_pct,

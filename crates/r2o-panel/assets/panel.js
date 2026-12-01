@@ -2114,10 +2114,12 @@
       : null;
     slots.__visible = count;
     var free = Math.max(0, limit - active);
-    status.textContent = free ? "Свободно " + free : "Все " + limit + " заняты";
+    status.textContent = active > limit ? "Активны " + active + " при лимите " + limit
+      : free ? "Свободно " + free : "Все " + limit + " заняты";
     status.toggleAttribute("data-full", free === 0);
     slots.title = count > actual ? "Пунктиром показаны ячейки вне текущего лимита" : "";
-    slots.setAttribute("aria-label", "Занято " + active + " из " + limit + " слотов замеров" + (slots.title ? ". " + slots.title : ""));
+    var occupancy = active > limit ? status.textContent : "Занято " + active + " из " + limit + " слотов замеров";
+    slots.setAttribute("aria-label", occupancy + (slots.title ? ". " + slots.title : ""));
     slots.style.setProperty("--slot-columns", String(Math.min(count, 18)));
     slots.toggleAttribute("data-compact", count > DISCOVERY_SLOT_GROUP);
     slots.toggleAttribute("data-dense", count > DISCOVERY_SLOT_GROUP * 2);
@@ -2221,13 +2223,18 @@
     }
     var used = percent(meas.cpu_usage_pct), busiest = percent(meas.busiest_core_usage_pct);
     var reserve = percent(meas.scheduler_cpu_reserve_pct ?? meas.free_pct);
-    var values = m ? [m.hunting, active, m.queued.length, num(m.k.confirms), num(m.k.probes_used), num(m.k.client_unfit)] : [];
-    var key = JSON.stringify([values, limit, used, busiest, reserve]);
+    var queued = num(meas.discovery_queued) ?? (m ? m.queued.length : null);
+    var finishing = num(meas.worker_threads_finishing);
+    var reason = str(meas.limited_by);
+    var values = m ? [m.hunting, active, queued, num(m.k.confirms), num(m.k.probes_used), num(m.k.client_unfit)] : [];
+    var key = JSON.stringify([values, limit, used, busiest, reserve, finishing, reason]);
     if (!root.children.length) {
-      [["Поиски"], ["Замеры"], ["Очередь"], ["Подтверждения", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
+      [["Поиски"], ["Замеры"], ["Цели в очереди"], ["Подтверждения привязок", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
         .forEach(function (item, index) {
           var card = el(doc, item[1] ? "a" : "div", "metric-card");
           if (item[1]) card.href = "#" + item[1];
+          if (index === 3) card.title = "Подтверждённые привязки за время работы контроллера";
+          if (index === 4) card.title = "Зонды за время работы контроллера";
           var value = el(doc, "div", "metric-value");
           var reading = el(doc, "span", "metric-reading");
           reading.appendChild(el(doc, "span", "metric-number", "—"));
@@ -2260,6 +2267,12 @@
     });
 
     this.renderDiscoverySlots(active, limit);
+    var note = this.$("discovery-limit-note");
+    var details = [];
+    if (reason) details.push("Ограничение допуска · " + reason);
+    if (finishing > 0) details.push("Потоки завершаются · " + finishing);
+    note.textContent = details.join(". ");
+    note.hidden = !details.length;
     [["discovery-cpu-value", used], ["discovery-cpu-core", busiest], ["discovery-cpu-reserve", reserve]]
       .forEach(function (reading) {
         var node = doc.getElementById(reading[0]);
