@@ -27,7 +27,7 @@ Datapath, контроллер и протокол стратегий реали
 
 **Требования:** OpenWrt 24/25 или Keenetic с Entware, права root, поддержка NFQUEUE и conntrack, совместимый firewall, свободная память и место в /opt. Путь fw4 также проверен на ImmortalWrt.
 
-Подключитесь к роутеру по SSH от root:
+Скопируйте команду целиком и вставьте в консоль роутера, открытую по SSH от `root`.
 
 ```sh
 (apk -U add curl ca-bundle || (opkg update && opkg install curl ca-bundle)) && r2o=$(curl -qfsS https://t0fox.github.io/r2o/get) && sh -c "$r2o"
@@ -198,13 +198,13 @@ R2O использует собственную подписанную лент�
 
 ## Удаление
 
-Сохраните нужные настройки и стратегии. На Keenetic с Entware и на OpenWrt скопируйте команду в консоль роутера от `root`.
+Скопируйте команду целиком и вставьте в консоль Keenetic с Entware или OpenWrt, открытую от `root`.
 
 ```sh
 (export PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}:/opt/bin:/opt/usr/bin"; f=$(mktemp /tmp/r2o-uninstall.XXXXXX) || exit 1; trap 'rm -f "$f"' EXIT; curl -qfsS -o "$f" https://t0fox.github.io/r2o/uninstall && [ -s "$f" ] && /bin/sh "$f")
 ```
 
-Сценарий запрашивает подтверждение, останавливает службы и удаляет файлы и правила R2O, включая конфигурацию, найденные стратегии и логи. Системные пакеты остаются. Для запуска без подтверждения замените `/bin/sh "$f"` на `/bin/sh "$f" --yes`.
+В ответ на запрос введите `y` и нажмите Enter, чтобы удалить R2O вместе с настройками, найденными стратегиями и логами. Чтобы отменить удаление, нажмите Enter. Системные пакеты остаются.
 
 [Подробная инструкция](router/README.md#удаление)
 

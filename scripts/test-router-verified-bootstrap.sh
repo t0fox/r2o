@@ -103,19 +103,39 @@ printf '%s\n' 'проверены команда README, обе платформ
 
 entry=$(awk '/^\(export .*t0fox\.github\.io\/r2o\/uninstall/{print; exit}' "$ROOT/README.md")
 [ -n "$entry" ]
-entry_yes="${entry%')'} --yes)"
 export R2O_DIR="$work/r2o" R2O_RUNTIME_DIR="$work/runtime/r2o"
 export R2O_INIT_DIR="$work/init" R2O_OPENWRT_INIT_DIR="$work/openwrt-init" R2O_NDM_DIR="$work/ndm"
 mkdir -p "$R2O_DIR/.integration"
 printf 'R2O-RELEASE-SLOTS-1\ntest\n-\n' > "$R2O_DIR/release-slots"
 printf '%s\n' R2O-INTEGRATION-STOPPED-1 > "$R2O_DIR/.integration/stopped"
 for response in empty incomplete; do
-    if R2O_TEST_UNINSTALL_RESPONSE="$response" sh -c "$entry_yes"; then
+    if R2O_TEST_UNINSTALL_RESPONSE="$response" sh -c "$entry" </dev/null > "$work/uninstall.log" 2>&1 ||
+        grep -Fq '[y/N]' "$work/uninstall.log"; then
         echo 'удаление запустилось после неуспешной загрузки' >&2
         exit 1
     fi
     [ -d "$R2O_DIR" ]
 done
-sh -c "$entry_yes"
-[ ! -e "$R2O_DIR" ]
-printf '%s\n' 'проверены команда удаления из README и отказ при ошибке загрузки'
+
+python3 - "$entry" <<'PY'
+import os
+from pathlib import Path
+import pty
+import subprocess
+import sys
+
+root = Path(os.environ["R2O_DIR"])
+for answer, expected in ((b"\n", 1), (b"y\n", 0)):
+    master, terminal = pty.openpty()
+    try:
+        os.write(master, answer)
+        process = subprocess.run(["sh", "-c", sys.argv[1]], stdin=terminal,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    finally:
+        os.close(terminal)
+        os.close(master)
+    if b"[y/N]" not in process.stdout or process.returncode != expected or root.exists() != bool(expected):
+        sys.stderr.buffer.write(process.stdout)
+        raise SystemExit("команда из README не обработала подтверждение удаления")
+PY
+printf '%s\n' 'проверены запрос подтверждения, отмена, удаление и отказ при ошибке загрузки'
