@@ -17,23 +17,23 @@ use r2k_core::control::{
     EVENT_R2O_JOURNAL_ENTRY, EVENT_R2O_QUIC_STALL, EVENT_R2O_QUIC_SUSPECT,
     EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_EXCHANGE,
     EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT, EVENT_R2O_TCP_RST_AFTER_APP,
-    EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_VOICE_PROOF,
-    EVENT_R2O_VOICE_RTP_PROOF, EVENT_R2O_VOICE_STUN_PROOF, EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED,
-    Frame, HelloEvent, PROTOCOL_VERSION, RELEASE_ID, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS,
-    SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE,
-    VOICE_ADDR_PROBE_LEASE_MAX_MS, decode_ack, decode_applied, decode_client_shape,
-    decode_greeting, decode_hello, decode_http_portal, decode_http_response,
-    decode_legacy_client_tcp, decode_legacy_exchange, decode_legacy_shape, decode_legacy_suspect,
-    decode_r2o_quic_stall, decode_r2o_quic_suspect, decode_r2o_tcp_clean_handshake,
-    decode_r2o_tcp_early_rst, decode_r2o_tcp_exchange, decode_r2o_tcp_fin_retry,
-    decode_r2o_tcp_repeat, decode_r2o_tcp_rst_after_app, decode_r2o_tcp_rst_cut_signal,
-    decode_r2o_tcp_silence, decode_r2o_tcp_stall, decode_r2o_voice_proof, decode_r2o_voice_suspect,
-    decode_refused, encode_arm_shape, encode_delete_addr, encode_delete_addr_probe,
-    encode_delete_name, encode_delete_name_bound, encode_delete_name_probe,
-    encode_delete_voice_addr_probe, encode_set_addr, encode_set_addr_probe, encode_set_bypass,
-    encode_set_https, encode_set_name, encode_set_name_bound, encode_set_name_family,
-    encode_set_name_probe, encode_set_suffix, encode_set_tcp_stall_budgets, encode_set_voice_addr,
-    encode_set_voice_addr_probe, read_frame,
+    EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN,
+    EVENT_R2O_VOICE_PROOF, EVENT_R2O_VOICE_RTP_PROOF, EVENT_R2O_VOICE_STUN_PROOF,
+    EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED, Frame, HelloEvent, PROTOCOL_VERSION, RELEASE_ID,
+    SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY,
+    SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE, VOICE_ADDR_PROBE_LEASE_MAX_MS, decode_ack,
+    decode_applied, decode_client_shape, decode_greeting, decode_hello, decode_http_portal,
+    decode_http_response, decode_legacy_client_tcp, decode_legacy_exchange, decode_legacy_shape,
+    decode_legacy_suspect, decode_r2o_quic_stall, decode_r2o_quic_suspect,
+    decode_r2o_tcp_clean_handshake, decode_r2o_tcp_early_rst, decode_r2o_tcp_exchange,
+    decode_r2o_tcp_fin_retry, decode_r2o_tcp_repeat, decode_r2o_tcp_rst_after_app,
+    decode_r2o_tcp_rst_cut_signal, decode_r2o_tcp_silence, decode_r2o_tcp_stall,
+    decode_r2o_tcp_syn, decode_r2o_voice_proof, decode_r2o_voice_suspect, decode_refused,
+    encode_arm_shape, encode_delete_addr, encode_delete_addr_probe, encode_delete_name,
+    encode_delete_name_bound, encode_delete_name_probe, encode_delete_voice_addr_probe,
+    encode_set_addr, encode_set_addr_probe, encode_set_bypass, encode_set_https, encode_set_name,
+    encode_set_name_bound, encode_set_name_family, encode_set_name_probe, encode_set_suffix,
+    encode_set_tcp_stall_budgets, encode_set_voice_addr, encode_set_voice_addr_probe, read_frame,
 };
 #[cfg(unix)]
 use r2k_core::dns_config::PlainDnsEndpoint;
@@ -13455,6 +13455,65 @@ fn format_flow_journal_entry(entry: &r2o_datapath::flow_journal::R2oFlowJournalE
 }
 
 #[cfg(unix)]
+const R2O_SYN_PROBE_SLOTS: usize = 128;
+#[cfg(unix)]
+const R2O_SYN_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+#[cfg(unix)]
+const R2O_SYN_CANDIDATES: usize = 6;
+
+#[cfg(unix)]
+struct R2oSynProbe {
+    trial_id: [u8; 16],
+    flow_key: [u8; r2k_core::control::KEY_LEN],
+    host: String,
+    family: u8,
+    port: u16,
+    shape: u8,
+    candidate: usize,
+    deadline: std::time::Instant,
+}
+
+/// Состояние базовой пробы адреса. `confirmed` — кандидат, после которого
+/// пришёл TLS-ответ и адрес остаётся на нём; `next` — следующий кандидат
+/// для адреса, у которого успешного ответа ещё не было.
+#[cfg(unix)]
+#[derive(Clone, Copy, Default)]
+struct R2oSynChoice {
+    confirmed: Option<usize>,
+    next: usize,
+}
+
+#[cfg(unix)]
+fn r2o_syn_probe_plan(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
+    let text = r2o_controller::r2o_fallback::plan(index, SHAPE_MODERN, 0)?;
+    let text = r2o_controller::discovery::plan_text_for_trial(&text, id).ok()?;
+    PreparedCandidate::prepare(&text, Some(SHAPE_MODERN)).ok()
+}
+
+#[cfg(unix)]
+fn r2o_syn_probe_seed(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
+    let text = r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+        .into_iter()
+        .nth(index)?;
+    let text = r2o_controller::discovery::plan_text_for_trial(&text, id).ok()?;
+    PreparedCandidate::prepare(&text, Some(SHAPE_MODERN)).ok()
+}
+
+/// Базовые кандидаты холодного открытия: именованный endpoint-план и
+/// варианты ECH-паддинга. Порядок универсален и не привязан к ресурсам.
+#[cfg(unix)]
+fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
+    match index {
+        0 => r2o_syn_probe_plan(7, [0x4d; 16]),
+        1 => r2o_syn_probe_seed(0, [0x77; 16]),
+        2 => r2o_syn_probe_seed(1, [0x76; 16]),
+        3 => r2o_syn_probe_seed(2, [0x75; 16]),
+        4 => r2o_syn_probe_seed(3, [0x74; 16]),
+        5 => r2o_syn_probe_seed(4, [0x73; 16]),
+        _ => None,
+    }
+}
+
 struct DiscoveryOutcome {
     target: r2o_controller::discovery::DiscoveryTarget,
     plan_text: Option<String>,
@@ -28751,6 +28810,10 @@ impl ControlClient {
                 family_notify,
             )
         });
+        let mut syn_probes: Vec<R2oSynProbe> = Vec::new();
+        let mut syn_choices: HashMap<String, R2oSynChoice> = HashMap::new();
+        let mut syn_candidates: Vec<Option<PreparedCandidate>> =
+            (0..R2O_SYN_CANDIDATES).map(|_| None).collect();
         let mut quic_discovery = discovery.as_ref().map(|(worker, _, _, _)| {
             let searches = Arc::clone(&worker.searches);
             let progress: Arc<R2oQuicDiscoveryProgress> = Arc::new(
@@ -28936,6 +28999,35 @@ impl ControlClient {
                 }
                 for (_, pending) in pending_addr_acks.extract_if(|_, ack| now >= ack.deadline) {
                     pending.finish(self, None)?;
+                }
+                if !syn_probes.is_empty() {
+                    let mut index = 0;
+                    while index < syn_probes.len() {
+                        if now < syn_probes[index].deadline {
+                            index += 1;
+                            continue;
+                        }
+                        let probe = syn_probes.swap_remove(index);
+                        if let Some((_, catalog, path, _)) = discovery.as_mut() {
+                            let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+                            let _ = self.service_http_search_command(
+                                HttpSearchCommand::DeleteProbe {
+                                    host: probe.host.clone(),
+                                    shape: probe.shape,
+                                    family: probe.family,
+                                    port: probe.port,
+                                    trial_id: probe.trial_id,
+                                    collect_trial: None,
+                                    deadline: std::time::Instant::now() + CONTROL_ACK_TIMEOUT,
+                                    reply,
+                                },
+                                catalog,
+                                path,
+                                catalog_persistence.as_mut(),
+                            );
+                            drop(receiver);
+                        }
+                    }
                 }
                 let dns_wall_now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -31722,6 +31814,14 @@ impl ControlClient {
                     let event = decode_r2o_tcp_silence(&frame)
                         .map_err(|error| format!("событие молчания TCP: {error}"))?;
                     let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
+                    if let Some(probe) = syn_probes.iter().find(|probe| probe.flow_key == event.key)
+                        && syn_choices
+                            .get(&probe.host)
+                            .is_none_or(|choice| choice.confirmed.is_none())
+                    {
+                        let choice = syn_choices.entry(probe.host.clone()).or_default();
+                        choice.next = (probe.candidate + 1) % R2O_SYN_CANDIDATES;
+                    }
                     if event.planned {
                         println!(
                             "наблюдение TCP: под применённым планом после ClientHello нет видимого ответа {client} -> {server} за {} мс",
@@ -32978,6 +33078,12 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_CLEAN_HANDSHAKE {
                     let event = decode_r2o_tcp_clean_handshake(&frame)
                         .map_err(|error| format!("чистое TCP-рукопожатие: {error}"))?;
+                    if let Some(probe) = syn_probes.iter().find(|probe| probe.flow_key == event.key)
+                    {
+                        let choice = syn_choices.entry(probe.host.clone()).or_default();
+                        choice.confirmed = Some(probe.candidate);
+                        choice.next = probe.candidate;
+                    }
                     let now = std::time::Instant::now();
                     // C `on_exchange`: имя берётся через `recall` из кольца
                     // последних потоков, а не из TTL-кэша ClientHello.
@@ -33124,6 +33230,14 @@ impl ControlClient {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .props_observe_exchange(&event);
                     }
+                    if event.server_hello
+                        && let Some(probe) =
+                            syn_probes.iter().find(|probe| probe.flow_key == event.key)
+                    {
+                        let choice = syn_choices.entry(probe.host.clone()).or_default();
+                        choice.confirmed = Some(probe.candidate);
+                        choice.next = probe.candidate;
+                    }
                     continue;
                 }
                 if frame.kind == r2k_core::control::EVENT_META_DNS_NAME {
@@ -33131,6 +33245,22 @@ impl ControlClient {
                         && let Ok(name) = std::str::from_utf8(&frame.body)
                     {
                         meta.observe_dns(name, dns_wall_now.max(0) as u64);
+                    }
+                    continue;
+                }
+                if frame.kind == EVENT_R2O_TCP_SYN {
+                    let event = decode_r2o_tcp_syn(&frame)
+                        .map_err(|error| format!("событие первого SYN: {error}"))?;
+                    if let Some((_, catalog, path, _)) = &mut discovery {
+                        let _ = self.r2o_install_syn_probe(
+                            &event,
+                            catalog,
+                            path,
+                            catalog_persistence.as_mut(),
+                            &mut syn_probes,
+                            &mut syn_choices,
+                            &mut syn_candidates,
+                        );
                     }
                     continue;
                 }
@@ -33896,6 +34026,85 @@ impl ControlClient {
         };
         request.finish(self, Some(ack))?;
         Ok(true)
+    }
+
+    #[cfg(unix)]
+    fn r2o_install_syn_probe(
+        &mut self,
+        event: &r2k_core::control::R2oTcpSynEvent,
+        catalog: &mut Catalog,
+        catalog_path: &std::path::Path,
+        persistence: Option<&mut R2oCatalogPersistence>,
+        pending: &mut Vec<R2oSynProbe>,
+        choices: &mut HashMap<String, R2oSynChoice>,
+        candidates: &mut [Option<PreparedCandidate>],
+    ) -> bool {
+        let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
+        if server.port() != 443 {
+            return false;
+        }
+        let host = server.to_string();
+        if pending.len() >= R2O_SYN_PROBE_SLOTS || pending.iter().any(|probe| probe.host == host) {
+            return false;
+        }
+        let choice = choices.entry(host.clone()).or_default();
+        let index = choice.confirmed.unwrap_or(choice.next);
+        let Some(slot) = candidates.get_mut(index) else {
+            return false;
+        };
+        if slot.is_none() {
+            *slot = r2o_syn_probe_candidate(index);
+        }
+        let Some(prepared) = slot.as_ref() else {
+            return false;
+        };
+        // Кандидат меняется только после события молчания потока. Иначе
+        // успешный адрес терял рабочий план на следующем же соединении.
+        let Ok(trial_id) = random_id() else {
+            return false;
+        };
+        let Ok(command) = encode_set_name_probe(
+            &host,
+            0,
+            event.key[0],
+            client.port(),
+            &prepared.wire_records,
+            trial_id,
+        ) else {
+            return false;
+        };
+        let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+        let install = HttpSearchCommand::InstallProbe {
+            host: host.clone(),
+            shape: 0,
+            family: event.key[0],
+            port: client.port(),
+            command,
+            trial_id,
+            candidate_settle: false,
+            deadline: std::time::Instant::now() + CONTROL_ACK_TIMEOUT,
+            reply,
+        };
+        let result = self.service_http_search_command(install, catalog, catalog_path, persistence);
+        let ack = receiver.recv_timeout(std::time::Duration::from_millis(200));
+        println!(
+            "SYN {server}: временная endpoint-проба #{index} source_port={} ack={ack:?}",
+            client.port()
+        );
+        if result.is_err() {
+            return false;
+        }
+        pending.push(R2oSynProbe {
+            trial_id,
+            flow_key: event.key,
+            host,
+            family: event.key[0],
+            port: client.port(),
+            shape: 0,
+            candidate: index,
+            deadline: std::time::Instant::now() + R2O_SYN_PROBE_TTL,
+        });
+        true
     }
 
     fn service_http_search_command(

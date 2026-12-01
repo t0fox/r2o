@@ -883,18 +883,19 @@ impl NamePlans {
             && !tls.extensions_truncated
             && !tls.ech_offer)
             .then(|| SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port));
+        // Временная endpoint-проба, установленная по SYN до ClientHello, должна
+        // применяться и к потоку с SNI: иначе первый ClientHello успевает уйти
+        // без плана и DPI запоминает адрес как неудачный.
+        if let Some(plan) = self.find_tcp_endpoint_probe(
+            view.dst,
+            view.family,
+            shape,
+            tcp.source_port,
+            tcp.destination_port,
+        ) {
+            return Some(plan);
+        }
         let Some(sni) = sni else {
-            // Адресная TLS-проба использует служебный ключ IP:порт только
-            // в control-сокете. Проверяем оба порта и адрес, не подставляя SNI.
-            if let Some(plan) = self.find_tcp_endpoint_probe(
-                view.dst,
-                view.family,
-                shape,
-                tcp.source_port,
-                tcp.destination_port,
-            ) {
-                return Some(plan);
-            }
             if let Some(endpoint) = scoped_dns_endpoint
                 && tls
                     .record_end
@@ -2052,7 +2053,7 @@ impl NamePlans {
         };
         let proto_matches = match shape {
             SHAPE_HTTP => plan.proto == PROTO_HTTP,
-            SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.proto == 1,
+            0 | SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.proto == 1,
             _ if is_tcp_context_shape(shape) => plan.proto == 1,
             _ => false,
         };
@@ -2075,6 +2076,7 @@ impl NamePlans {
             old.name.host != key.name.host
                 || old.name.family != key.name.family
                 || old.source_port != key.source_port
+                || old.name.shape != key.name.shape
                 || r2o_probe_transport(&probe.plan, old.name.shape) != transport
         });
         if !self.probes.contains_key(&key) && !self.make_room_exact() {
@@ -2800,6 +2802,7 @@ impl NamePlans {
                 && key.source_port == source_port
                 && key.name.shape != SHAPE_HTTP
                 && (seen_shape == 0
+                    || key.name.shape == 0
                     || key.name.shape == seen_shape
                     || key.name.shape == bridge_shape)
             {
@@ -3536,7 +3539,8 @@ fn read_binding_context(context: &[u8]) -> Option<BindingContext> {
 }
 
 fn valid_tcp_probe_shape(shape: u8) -> bool {
-    is_tcp_plan_shape(shape)
+    // 0 — временная endpoint-проба до того, как форма ClientHello известна.
+    shape == 0 || is_tcp_plan_shape(shape)
 }
 
 fn valid_quic_plan(plan: &Plan) -> bool {
@@ -7947,6 +7951,40 @@ mod tests {
         assert!(hello.sni_range.is_none());
         assert!(!hello.extensions_truncated);
         packet
+    }
+
+    #[test]
+    fn syn_endpoint_probe_applies_to_no_sni_client_hello() {
+        use std::net::SocketAddr;
+
+        let endpoint: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let source_port = 50_000;
+        let mut records = tls_plan_records([0x71; 16]);
+        records[6..8].copy_from_slice(&5_u16.to_be_bytes());
+        records[10..12].copy_from_slice(&4_u16.to_be_bytes());
+        records.extend_from_slice(&[1, 9, 0, 1, 1, 1, 10, 0, 0]);
+        let command = control::encode_set_name_probe(
+            &endpoint.to_string(),
+            0,
+            4,
+            source_port,
+            &records,
+            [0x72; 16],
+        )
+        .unwrap();
+        let frame = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+        let mut plans = NamePlans::default();
+        let ack = plans.handle(&frame);
+        assert!(ack.ok, "reason={}", ack.reason);
+
+        let packet = no_sni_tls_packet(endpoint, source_port);
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x71; 16]));
+        let mut foreign = packet.clone();
+        foreign[22..24].copy_from_slice(&444_u16.to_be_bytes());
+        assert!(plans.select(&foreign).is_none());
+        let mut wrong_source = packet;
+        wrong_source[20..22].copy_from_slice(&50_001_u16.to_be_bytes());
+        assert!(plans.select(&wrong_source).is_none());
     }
 
     #[test]
