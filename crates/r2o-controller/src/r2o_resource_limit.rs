@@ -134,6 +134,7 @@ fn unix_time_ms() -> Option<u64> {
 struct R2oCpuCounters {
     busy: u64,
     total: u64,
+    iowait: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,6 +231,7 @@ fn r2o_parse_cpu_counters(bytes: &[u8]) -> Option<R2oCpuCoreCounters> {
         usage: R2oCpuCounters {
             busy: total.checked_sub(idle)?,
             total,
+            iowait: values[4],
         },
         interrupts: (count >= 7).then_some((values[5], values[6])),
         available_to_controller: true,
@@ -237,7 +239,12 @@ fn r2o_parse_cpu_counters(bytes: &[u8]) -> Option<R2oCpuCoreCounters> {
 }
 
 fn r2o_cpu_delta(previous: R2oCpuCounters, current: R2oCpuCounters) -> Option<(u64, u64)> {
-    let total = current.total.checked_sub(previous.total)?;
+    // Linux иногда уменьшает iowait. В этом окне считаем его прирост нулевым.
+    let restored_iowait = previous.iowait.saturating_sub(current.iowait);
+    let total = current
+        .total
+        .checked_add(restored_iowait)?
+        .checked_sub(previous.total)?;
     let busy = current.busy.checked_sub(previous.busy)?;
     (total != 0 && busy <= total).then_some((busy, total))
 }
@@ -1944,6 +1951,14 @@ mod tests {
     };
     use std::time::{Duration, Instant};
 
+    fn cpu_counts(busy: u64, total: u64) -> R2oCpuCounters {
+        R2oCpuCounters {
+            busy,
+            total,
+            iowait: 0,
+        }
+    }
+
     #[test]
     fn adaptive_limit_tracks_res_seq_and_grow_pending() {
         let mut limit = R2oAdaptiveLimit::new(8);
@@ -1986,15 +2001,12 @@ mod tests {
     #[test]
     fn memory_pressure_distinguishes_draining_from_waiting_for_one_more_stack() {
         let mut limit = R2oAdaptiveLimit::new(4);
-        limit.cpu_previous = Some(R2oCpuCounters { busy: 0, total: 0 });
+        limit.cpu_previous = Some(cpu_counts(0, 0));
         let tick = |limit: &mut R2oAdaptiveLimit, second: u64, available_kb, active| {
             let _ = limit.r2o_sample(
                 second * 1000,
                 R2oResourceReading {
-                    cpu: Some(R2oCpuCounters {
-                        busy: second * 3,
-                        total: second * 100,
-                    }),
+                    cpu: Some(cpu_counts(second * 3, second * 100)),
                     memory: Some(R2oMemoryStats {
                         total_kb: 128 * 1024,
                         available_kb,
@@ -2180,7 +2192,8 @@ mod tests {
             r2o_parse_cpu_stat("cpu  100 5 50 800 40 3 2 0 0 0\n"),
             Some(R2oCpuCounters {
                 busy: 160,
-                total: 1000
+                total: 1000,
+                iowait: 40
             }),
         );
         assert_eq!(r2o_parse_cpu_stat("cpu0 1 2 3 4\n"), None);
@@ -2189,6 +2202,30 @@ mod tests {
             r2o_parse_cpu_stat("cpu 1 2 3 4 18446744073709551616\n"),
             None
         );
+    }
+
+    #[test]
+    fn decreasing_iowait_preserves_cpu_admission_sample() {
+        let reading = |counters| R2oResourceReading {
+            cpu: r2o_parse_cpu_stat(&format!("cpu {counters}")),
+            cpu_cores: vec![super::r2o_parse_cpu_core(&format!("cpu0 {counters}")).unwrap()],
+            memory: Some(R2oMemoryStats {
+                available_kb: 100_000,
+                total_kb: 128_000,
+            }),
+            conntrack: None,
+        };
+        let mut limit = R2oAdaptiveLimit::new(4);
+        limit.r2o_sample(1_000, reading("100 0 0 500 1000 0 0"), 2, 1);
+        limit.r2o_sample(2_000, reading("105 0 0 595 20 0 0"), 2, 1);
+        assert_eq!(limit.cpu_usage_pct, Some(5));
+        assert_eq!(limit.busiest_core_usage_pct, Some(5));
+        assert_eq!(limit.available_millicores, Some(950));
+        assert_eq!(limit.limit(), 3);
+
+        limit.r2o_sample(3_000, reading("4 0 0 90 2 0 0"), 3, 1);
+        assert_eq!(limit.cpu_usage_pct, None);
+        assert_eq!(limit.available_millicores, None);
     }
 
     #[test]
@@ -2240,10 +2277,7 @@ mod tests {
         assert_eq!(read("2001 43 64", now + 4_000), NfqueuePressure::Full);
 
         let reading = |t| R2oResourceReading {
-            cpu: Some(R2oCpuCounters {
-                busy: 10 * t,
-                total: 100 * t,
-            }),
+            cpu: Some(cpu_counts(10 * t, 100 * t)),
             memory: Some(R2oMemoryStats {
                 available_kb: 400_000,
                 total_kb: 512_000,
@@ -2324,10 +2358,7 @@ mod tests {
         });
         let sample = |scale: u64, cores: &[&str]| R2oResourceReading {
             // Host has one saturated CPU and one idle CPU.
-            cpu: Some(R2oCpuCounters {
-                busy: 100 * scale,
-                total: 200 * scale,
-            }),
+            cpu: Some(cpu_counts(100 * scale, 200 * scale)),
             cpu_cores: cores
                 .iter()
                 .map(|line| {
@@ -2433,7 +2464,7 @@ mod tests {
     #[test]
     fn critical_cpu_load_reduces_slots_before_the_ewma_catches_up() {
         let sample = |busy, total| R2oResourceReading {
-            cpu: Some(R2oCpuCounters { busy, total }),
+            cpu: Some(cpu_counts(busy, total)),
             memory: Some(R2oMemoryStats {
                 available_kb: 100_000,
                 total_kb: 128_000,
@@ -2494,10 +2525,7 @@ mod tests {
     #[test]
     fn growth_uses_observed_cpu_cost_above_the_protected_reserve() {
         let sample = |tick: u64| R2oResourceReading {
-            cpu: Some(R2oCpuCounters {
-                busy: 140 * tick,
-                total: 200 * tick,
-            }),
+            cpu: Some(cpu_counts(140 * tick, 200 * tick)),
             cpu_cores: (0..2)
                 .map(|cpu| {
                     let busy = 70 * tick;
@@ -2535,7 +2563,7 @@ mod tests {
     #[test]
     fn sustained_cpu_pressure_drains_slots_and_recovery_ignores_old_overload() {
         let sample = |busy, total| R2oResourceReading {
-            cpu: Some(R2oCpuCounters { busy, total }),
+            cpu: Some(cpu_counts(busy, total)),
             memory: Some(R2oMemoryStats {
                 total_kb: 128_000,
                 available_kb: 100_000,
@@ -2641,15 +2669,19 @@ mod tests {
     fn r2o_разбор_cpu_сохраняет_unsigned_арифметику_донора() {
         assert_eq!(
             r2o_parse_cpu_stat("cpu 18446744073709551615 1 1 0\n"),
-            Some(R2oCpuCounters { busy: 1, total: 1 }),
+            Some(cpu_counts(1, 1)),
         );
         assert_eq!(
             r2o_parse_cpu_stat("cpu 0 0 0 18446744073709551615 1\n"),
-            Some(R2oCpuCounters { busy: 0, total: 0 }),
+            Some(R2oCpuCounters {
+                busy: 0,
+                total: 0,
+                iowait: 1
+            }),
         );
         assert_eq!(
             r2o_parse_cpu_stat("cpu 1 2 3 4x\n"),
-            Some(R2oCpuCounters { busy: 6, total: 10 }),
+            Some(cpu_counts(6, 10)),
         );
     }
 
@@ -2702,10 +2734,7 @@ mod tests {
             0,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 100,
-                    total: 1000,
-                }),
+                cpu: Some(cpu_counts(100, 1000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2724,10 +2753,7 @@ mod tests {
             1000,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 200,
-                    total: 2000,
-                }),
+                cpu: Some(cpu_counts(200, 2000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2746,10 +2772,7 @@ mod tests {
             2000,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 300,
-                    total: 3000,
-                }),
+                cpu: Some(cpu_counts(300, 3000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 100_000,
                     total_kb: 512_000,
@@ -2768,10 +2791,7 @@ mod tests {
             3000,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 400,
-                    total: 4000,
-                }),
+                cpu: Some(cpu_counts(400, 4000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2794,10 +2814,7 @@ mod tests {
             0,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 100,
-                    total: 1000,
-                }),
+                cpu: Some(cpu_counts(100, 1000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2814,10 +2831,7 @@ mod tests {
             1000,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 900,
-                    total: 2000,
-                }),
+                cpu: Some(cpu_counts(900, 2000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2837,10 +2851,7 @@ mod tests {
             0,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 100,
-                    total: 1000,
-                }),
+                cpu: Some(cpu_counts(100, 1000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2857,10 +2868,7 @@ mod tests {
             1000,
             R2oResourceReading {
                 cpu_cores: Vec::new(),
-                cpu: Some(R2oCpuCounters {
-                    busy: 200,
-                    total: 2000,
-                }),
+                cpu: Some(cpu_counts(200, 2000)),
                 memory: Some(R2oMemoryStats {
                     available_kb: 400_000,
                     total_kb: 512_000,
@@ -2881,7 +2889,7 @@ mod tests {
         let mut limit = R2oAdaptiveLimit::new(4);
         let reading = |busy, total| R2oResourceReading {
             cpu_cores: Vec::new(),
-            cpu: Some(R2oCpuCounters { busy, total }),
+            cpu: Some(cpu_counts(busy, total)),
             memory: Some(R2oMemoryStats {
                 available_kb: 400_000,
                 total_kb: 512_000,
@@ -2900,7 +2908,7 @@ mod tests {
         let mut limit = R2oAdaptiveLimit::new(4);
         let reading = |busy, total| R2oResourceReading {
             cpu_cores: Vec::new(),
-            cpu: Some(R2oCpuCounters { busy, total }),
+            cpu: Some(cpu_counts(busy, total)),
             memory: Some(R2oMemoryStats {
                 available_kb: 400_000,
                 total_kb: 512_000,
@@ -2917,7 +2925,7 @@ mod tests {
         let mut limit = R2oAdaptiveLimit::new(4);
         let reading = |busy, total, available_kb| R2oResourceReading {
             cpu_cores: Vec::new(),
-            cpu: Some(R2oCpuCounters { busy, total }),
+            cpu: Some(cpu_counts(busy, total)),
             memory: Some(R2oMemoryStats {
                 available_kb,
                 total_kb: 512_000,
@@ -3618,15 +3626,12 @@ mod tests {
             let queued = parse(queued) as usize;
             let mut limit = R2oAdaptiveLimit::new(parse(max_slots) as usize);
             limit.limit = parse(initial_limit) as usize;
-            limit.cpu_previous = cpu_free.map(|_| R2oCpuCounters { busy: 0, total: 1 });
+            limit.cpu_previous = cpu_free.map(|_| cpu_counts(0, 1));
             limit.cpu_try_ms = Some(0);
             limit.memory = memory;
             limit.conntrack = conntrack;
             limit.r2o_mark_slot_demand(active, queued != 0);
-            let cpu = cpu_free.map(|free| R2oCpuCounters {
-                busy: 1_000_000 - free,
-                total: 1_000_001,
-            });
+            let cpu = cpu_free.map(|free| cpu_counts(1_000_000 - free, 1_000_001));
             limit.r2o_sample(
                 1000,
                 R2oResourceReading {
