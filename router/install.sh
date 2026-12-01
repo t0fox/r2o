@@ -297,6 +297,7 @@ if [ "$INSTALL_MODE" = off ]; then
     "$INIT_SHIM" start || true
 else
     "$INIT_SHIM" start
+    integration_wait_install_health "$INIT_SHIM"
 fi
 for name in $INTEGRATION_FILES; do
     integration_record "$INTEGRATION_PENDING/$name.new" "$name"

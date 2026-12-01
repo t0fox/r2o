@@ -365,6 +365,15 @@ cp "$ROOT/router/select-panel-ip.sh" "$FIXTURE/router/select-panel-ip.sh"
 cp "$ROOT/router/r2o-firewall-fw3-include.sh" "$FIXTURE/router/r2o-firewall-fw3-include.sh"
 cat > "$FIXTURE/router/S99r2o.shim" <<'EOF'
 #!/bin/sh
+if [ "${R2O_TEST_PANEL_FAIL:-0}" = 1 ]; then
+    case "${1:-}" in
+        start)
+            mkdir -p "$R2O_DIR/log"
+            printf '%s\n' 'r2o-panel: Address in use' > "$R2O_DIR/log/panel.log"
+            ;;
+        update-health) exit 1 ;;
+    esac
+fi
 if [ "${1:-}" = start ] && [ "${R2O_TEST_START_FAIL:-0}" = 1 ]; then
     if [ "${TEST_KERNEL_FAILURE:-0}" = 0 ]; then
         mkdir -p "$R2O_DIR/log"
@@ -757,6 +766,32 @@ grep -qx 'R2O_TEST_SERVICE_STDERR' "$CASE/out" || fail 'datapath startup stderr 
 grep -qx 'R2O_TEST_CONTROLLER_STDERR' "$CASE/out" || fail 'controller startup stderr was not shown'
 [ ! -e "$CASE/opt/r2o" ] || fail 'service startup failure did not remove the new installation'
 [ -z "$(ls -A "$CASE/tmp")" ] || fail 'service startup failure left temporary logs'
+
+new_case failed-panel-health-after-start
+if R2O_TEST_PANEL_FAIL=1 run_install > "$CASE/out" 2>&1; then
+    fail 'an unavailable panel was reported as installed'
+fi
+grep -Fq 'HTTP API панели не подтвердили готовность' "$CASE/out" || fail 'panel readiness failure was hidden'
+grep -Fxq 'r2o-panel: Address in use' "$CASE/out" || fail 'panel startup error was hidden'
+[ ! -e "$CASE/opt/r2o" ] || fail 'panel readiness failure left the installation root'
+[ ! -e "$CASE/opt/etc/init.d/S99r2o" ] || fail 'panel readiness failure left a startup shim'
+run_install > "$CASE/reinstall.out" 2>&1 || { cat "$CASE/reinstall.out" >&2; fail 'reinstall after panel failure failed'; }
+[ "$(sed -n '2p' "$CASE/opt/r2o/release-slots")" = r2o-bootstrap-test ] || fail 'reinstall failed to activate the package'
+
+new_case failed-panel-with-existing-data
+mkdir -p "$CASE/opt/r2o/state"
+printf 'MODE=apply\nTG_ENABLED=1\n' > "$CASE/opt/r2o/config"
+cp "$CASE/opt/r2o/config" "$CASE/expected-config"
+printf 'owner state\n' > "$CASE/opt/r2o/state/owner"
+if R2O_TEST_PANEL_FAIL=1 run_install > "$CASE/out" 2>&1; then
+    fail 'an unavailable panel was reported as installed with existing data'
+fi
+[ -f "$CASE/opt/r2o/release-slots" ] || fail 'the active slot was removed with existing data'
+[ ! -e "$CASE/opt/etc/init.d/S99r2o" ] || fail 'rolled-back installation left a startup shim'
+run_install > "$CASE/repair.out" 2>&1 || { cat "$CASE/repair.out" >&2; fail 'repair with existing data failed'; }
+[ -x "$CASE/opt/etc/init.d/S99r2o" ] || fail 'repair did not restore the startup shim'
+cmp "$CASE/expected-config" "$CASE/opt/r2o/config" || fail 'repair rewrote the existing config'
+grep -Fxq 'owner state' "$CASE/opt/r2o/state/owner" || fail 'repair removed existing state'
 
 new_case kernel-killed-the-service-before-it-could-log
 if R2O_TEST_START_FAIL=1 TEST_KERNEL_FAILURE=1 run_install > "$CASE/out" 2>&1; then

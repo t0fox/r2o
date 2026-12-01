@@ -11,6 +11,7 @@ installer = root / "scripts/install.sh"
 bootstrap = root / "scripts/bootstrap.sh"
 uninstaller = root / "scripts/uninstall.sh"
 integration = root / "router/integration.sh"
+uninstall_source = root / "router/uninstall.sh"
 
 
 def git_bytes(path):
@@ -47,20 +48,25 @@ def embed(source, name, content):
 
 
 args = sys.argv[1:]
-ownership = section(git_bytes(integration), b"OWNERSHIP CHECKS")
+integration_code = git_bytes(integration)
 embedded_ownership = (
     "# Синхронизируется командой python3 scripts/bootstrap-pins.py --write.\n".encode()
-    + b"INTEGRATION_OWNERSHIP_HELPERS=$(cat <<'R2O_OWNERSHIP'\n"
-    + ownership
-    + b'R2O_OWNERSHIP\n)\neval "$INTEGRATION_OWNERSHIP_HELPERS"\n'
+    + b"INTEGRATION_LEGACY_HELPERS=$(cat <<'R2O_LEGACY_HELPERS'\n"
+    + section(integration_code, b"OWNERSHIP CHECKS")
+    + section(integration_code, b"INSTALL HEALTH")
+    + b'R2O_LEGACY_HELPERS\n)\neval "$INTEGRATION_LEGACY_HELPERS"\n'
 )
-legacy_adapter = section(git_bytes(uninstaller), b"LEGACY ADAPTER")
-for path in (installer, uninstaller):
-    original = git_bytes(path)
-    updated = embed(original, b"EMBEDDED OWNERSHIP CHECKS", embedded_ownership)
-    if path == installer:
-        updated = embed(updated, b"LEGACY ADAPTER", legacy_adapter)
-    if original != updated:
+public_uninstaller = embed(
+    git_bytes(uninstall_source),
+    b"UNINSTALL INTEGRATION",
+    "# Сгенерирован из router/uninstall.sh и router/integration.sh.\n".encode()
+    + integration_code.split(b"\n", 1)[1],
+)
+for path, updated in (
+    (installer, embed(git_bytes(installer), b"EMBEDDED OWNERSHIP CHECKS", embedded_ownership)),
+    (uninstaller, public_uninstaller),
+):
+    if git_bytes(path) != updated:
         if args != ["--write"]:
             raise SystemExit("обновите проверки интеграции: python3 scripts/bootstrap-pins.py --write")
         path.write_bytes(updated)

@@ -38,6 +38,18 @@ integration_same_file() (
 )
 # END OWNERSHIP CHECKS
 
+# BEGIN INSTALL HEALTH
+integration_wait_install_health() (
+    for _ in 1 2 3 4 5; do
+        "$1" update-health >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    "$1" update-health && return 0
+    echo 'r2o: службы или HTTP API панели не подтвердили готовность' >&2
+    return 1
+)
+# END INSTALL HEALTH
+
 integration_digest() {
     if command -v sha256sum >/dev/null 2>&1; then
         integration_sum=$(sha256sum "$1") || return 1

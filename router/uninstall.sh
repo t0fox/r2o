@@ -43,16 +43,82 @@ case "$ROOT" in
     *) fail 'каталог установки должен быть отдельным абсолютным каталогом r2o' ;;
 esac
 case "$ROOT" in */../*|*/./*) fail 'небезопасный каталог установки' ;; esac
-if [ ! -e "$ROOT" ] && [ ! -L "$ROOT" ]; then
-    echo "Каталог установки R2O уже отсутствует: $ROOT"
-    exit 0
-fi
-[ ! -L "$ROOT" ] && [ -d "$ROOT" ] || fail 'небезопасный каталог установки'
+
+# BEGIN UNINSTALL INTEGRATION
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ] ||
     fail 'нет средства проверки файлов интеграции'
 # shellcheck source=router/integration.sh
 . "$SCRIPT_DIR/integration.sh"
+# END UNINSTALL INTEGRATION
+
+OPENWRT_SERVICE=$OPENWRT_INIT_DIR/r2o
+INIT_SCRIPT=$INIT_DIR/S99r2o
+ACTIVE_DIR=
+PRESERVED=0
+
+owned() {
+    integration_directory "${1%/*}" &&
+        integration_matches "$1" "$2" "${ACTIVE_DIR:+$ACTIVE_DIR/$2}"
+}
+
+detach_openwrt() {
+    "$OPENWRT_SERVICE" detach && return 0
+    # Ранний официальный init при отсутствии экземпляра возвращал ошибку.
+    services=$(ubus call service list '{"name":"r2o"}') || return 1
+    [ -n "$services" ] && command -v jsonfilter >/dev/null 2>&1 &&
+        [ -z "$(printf '%s\n' "$services" | jsonfilter -e '@.r2o')" ]
+}
+
+confirm_uninstall() {
+    [ "$YES" -ne 1 ] || return 0
+    printf 'Остановить R2O и удалить %s, включая config, каталог решений и журналы? [y/N] ' "$ROOT" >&2
+    if [ -t 0 ]; then
+        IFS= read -r answer || exit 1
+    elif ( : </dev/tty ) 2>/dev/null; then
+        IFS= read -r answer </dev/tty || exit 1
+    else
+        fail 'для удаления без терминала укажите --yes'
+    fi
+    case "$answer" in y|Y|yes|YES) ;; *) echo 'удаление отменено' >&2; exit 1 ;; esac
+}
+
+remove_integration_files() {
+    for name in openwrt-init 001-r2o.sh r2o-firewall-fw3-include.sh S99r2o.shim; do
+        destination=$(integration_destination "$name")
+        integration_exists "$destination" || continue
+        if owned "$destination" "$name"; then
+            if [ "$name" = openwrt-init ]; then
+                integration_remove_rc_links "$destination" || fail 'не удалось снять ссылки автозапуска OpenWrt'
+            fi
+            rm -f "$destination" && sync -f "${destination%/*}" ||
+                fail "не удалось удалить файл интеграции: $destination"
+        else
+            echo "r2o uninstall: изменённый или сторонний файл сохранён: $destination" >&2
+            PRESERVED=1
+        fi
+    done
+}
+
+if ! integration_exists "$ROOT"; then
+    # Старые деинсталляторы могли удалить каталог и оставить официальный init или hook.
+    if [ "$ROOT" = /opt/r2o ]; then
+        for name in openwrt-init 001-r2o.sh r2o-firewall-fw3-include.sh S99r2o.shim; do
+            if owned "$(integration_destination "$name")" "$name"; then
+                confirm_uninstall
+                if owned "$OPENWRT_SERVICE" openwrt-init; then
+                    detach_openwrt || fail 'не удалось снять службу R2O из procd'
+                fi
+                remove_integration_files
+                echo 'Оставшиеся официальные файлы интеграции R2O удалены'
+                exit 0
+            fi
+        done
+    fi
+    echo "Каталог установки R2O уже отсутствует: $ROOT"
+    exit 0
+fi
+
 integration_directory "$ROOT" || fail 'небезопасный каталог установки'
 if integration_exists "$ROOT/releases"; then
     integration_directory "$ROOT/releases" || fail 'небезопасный каталог выпусков'
@@ -84,12 +150,7 @@ if integration_exists "$RUNTIME_DIR"; then
     case "$root_real/" in "$runtime_real/"*) fail 'runtime-каталог содержит установку R2O' ;; esac
 fi
 
-if [ "$YES" -ne 1 ]; then
-    [ -t 0 ] || fail 'для удаления без терминала укажите --yes'
-    printf 'Остановить R2O и удалить %s, включая config, каталог решений и журналы? [y/N] ' "$ROOT" >&2
-    IFS= read -r answer || exit 1
-    case "$answer" in y|Y|yes|YES) ;; *) echo 'удаление отменено' >&2; exit 1 ;; esac
-fi
+confirm_uninstall
 
 integration_restore || fail 'не удалось восстановить прерванную запись интеграции'
 if integration_exists "$ROOT/state/update-pending.json"; then
@@ -99,7 +160,6 @@ if integration_exists "$ROOT/state/update-pending.json"; then
     case "$ACTIVE" in ''|.|..|*[!A-Za-z0-9._-]*) fail 'идентификатор активного выпуска повреждён' ;; esac
 fi
 
-ACTIVE_DIR=$ROOT/releases/$ACTIVE/router
 RESCUE_DIR=$ROOT/.integration
 STOP_MARKER=$RESCUE_DIR/stopped
 if ! integration_exists "$RESCUE_DIR"; then
@@ -110,30 +170,10 @@ if integration_exists "$STOP_MARKER"; then
         [ "$(cat "$STOP_MARKER")" = R2O-INTEGRATION-STOPPED-1 ] || fail 'запись очистки повреждена'
 fi
 
-OPENWRT_SERVICE=$OPENWRT_INIT_DIR/r2o
-INIT_SCRIPT=$INIT_DIR/S99r2o
-ACTIVE_OK=0
 if [ -n "$ACTIVE" ] && integration_directory "$ROOT/releases/$ACTIVE" &&
-    integration_directory "$ACTIVE_DIR"; then
-    ACTIVE_OK=1
+    integration_directory "$ROOT/releases/$ACTIVE/router"; then
+    ACTIVE_DIR=$ROOT/releases/$ACTIVE/router
 fi
-
-owned() {
-    integration_directory "${1%/*}" || return 1
-    if [ "$ACTIVE_OK" = 1 ]; then
-        integration_matches "$1" "$2" "$ACTIVE_DIR/$2"
-    else
-        integration_matches "$1" "$2"
-    fi
-}
-
-detach_openwrt() {
-    "$OPENWRT_SERVICE" detach && return 0
-    # Ранний официальный init при отсутствии экземпляра возвращал ошибку.
-    services=$(ubus call service list '{"name":"r2o"}') || return 1
-    [ -n "$services" ] && command -v jsonfilter >/dev/null 2>&1 &&
-        [ -z "$(printf '%s\n' "$services" | jsonfilter -e '@.r2o')" ]
-}
 
 if ! integration_regular "$STOP_MARKER"; then
     if owned "$OPENWRT_SERVICE" openwrt-init; then
@@ -141,7 +181,7 @@ if ! integration_regular "$STOP_MARKER"; then
     fi
 
     MIGRATION=
-    if [ "$ACTIVE_OK" = 1 ] && integration_regular "$ACTIVE_DIR/r2o-remove-legacy-rt.sh"; then
+    if [ -n "$ACTIVE_DIR" ] && integration_regular "$ACTIVE_DIR/r2o-remove-legacy-rt.sh"; then
         MIGRATION=$ACTIVE_DIR/r2o-remove-legacy-rt.sh
     elif integration_regular "$RESCUE_DIR/r2o-remove-legacy-rt.sh"; then
         MIGRATION=$RESCUE_DIR/r2o-remove-legacy-rt.sh
@@ -153,7 +193,7 @@ if ! integration_regular "$STOP_MARKER"; then
         fail 'нет средства очистки DNS RuTracker; установка и журнал сохранены'
     fi
 
-    if [ "$ACTIVE_OK" = 1 ] && integration_regular "$ACTIVE_DIR/S99r2o"; then
+    if [ -n "$ACTIVE_DIR" ] && integration_regular "$ACTIVE_DIR/S99r2o"; then
         STOP_ACTION=stop
         if integration_regular "$ACTIVE_DIR/integration.sh"; then STOP_ACTION=uninstall-stop; fi
         R2O_DIR=$ROOT R2O_INIT=$INIT_SCRIPT "$ACTIVE_DIR/S99r2o" "$STOP_ACTION" ||
@@ -181,21 +221,7 @@ if ! integration_regular "$STOP_MARKER"; then
     rm -f "$stop_tmp"
 fi
 
-PRESERVED=0
-for name in openwrt-init 001-r2o.sh r2o-firewall-fw3-include.sh S99r2o.shim; do
-    destination=$(integration_destination "$name")
-    integration_exists "$destination" || continue
-    if owned "$destination" "$name"; then
-        if [ "$name" = openwrt-init ]; then
-            integration_remove_rc_links "$destination" || fail 'не удалось снять ссылки автозапуска OpenWrt'
-        fi
-        rm -f "$destination" && sync -f "${destination%/*}" ||
-            fail "не удалось удалить файл интеграции: $destination"
-    else
-        echo "r2o uninstall: изменённый или сторонний файл сохранён: $destination" >&2
-        PRESERVED=1
-    fi
-done
+remove_integration_files
 
 [ ! -d "$RUNTIME_DIR" ] || rm -rf "$RUNTIME_DIR" || fail 'не удалось удалить временное состояние'
 # Сведения о принадлежности и завершённой остановке удаляются последними.
@@ -204,7 +230,7 @@ for item in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
     case "$item" in "$ROOT/release-slots"|"$RESCUE_DIR") continue ;; esac
     rm -rf "$item" || fail "не удалось удалить $item"
 done
-rm -f "$ROOT/release-slots" && rm -rf "$RESCUE_DIR" && rmdir "$ROOT" ||
+rm -rf "$RESCUE_DIR" && rm -f "$ROOT/release-slots" && rmdir "$ROOT" ||
     fail 'не удалось полностью удалить каталог установки'
 if [ "$PRESERVED" = 1 ]; then
     echo "Подтверждённые компоненты R2O удалены из $ROOT. Изменённые и сторонние файлы сохранены."

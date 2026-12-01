@@ -619,7 +619,7 @@ run_router_install() {
 
 # BEGIN EMBEDDED OWNERSHIP CHECKS
 # Синхронизируется командой python3 scripts/bootstrap-pins.py --write.
-INTEGRATION_OWNERSHIP_HELPERS=$(cat <<'R2O_OWNERSHIP'
+INTEGRATION_LEGACY_HELPERS=$(cat <<'R2O_LEGACY_HELPERS'
 integration_owned_path() (
     [ ! -L "$1" ] || return 1
     case "$2" in
@@ -650,9 +650,18 @@ integration_same_file() (
         [ "$1" -ef "$2" ] 2>/dev/null
     fi
 )
-R2O_OWNERSHIP
+integration_wait_install_health() (
+    for _ in 1 2 3 4 5; do
+        "$1" update-health >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    "$1" update-health && return 0
+    echo 'r2o: службы или HTTP API панели не подтвердили готовность' >&2
+    return 1
 )
-eval "$INTEGRATION_OWNERSHIP_HELPERS"
+R2O_LEGACY_HELPERS
+)
+eval "$INTEGRATION_LEGACY_HELPERS"
 # END EMBEDDED OWNERSHIP CHECKS
 
 # BEGIN LEGACY ADAPTER
@@ -660,7 +669,8 @@ integration_run_adapter() (
     integration_adapter=$1
     shift
     integration_library=${integration_adapter%/*}/integration.sh
-    if ! stat -c '%u:%a' "$integration_adapter" >/dev/null 2>&1 &&
+    if { [ "${integration_adapter##*/}" = install.sh ] ||
+        ! stat -c '%u:%a' "$integration_adapter" >/dev/null 2>&1; } &&
         integration_regular "$integration_library" &&
         integration_hash=$(sha256sum "$integration_library"); then
         # Старые официальные выпуски требуют stat. Подменяем только проверки в частной копии.
@@ -677,13 +687,16 @@ integration_run_adapter() (
                 fi
                 integration_compat=$(mktemp -d "${TMPDIR:-/tmp}/r2o-adapter.XXXXXX") || return 1
                 trap 'rm -rf "$integration_compat"' EXIT
-                { cat "$integration_library" && printf '\n%s\n' "$INTEGRATION_OWNERSHIP_HELPERS"; } \
+                { cat "$integration_library" && printf '\n%s\n' "$INTEGRATION_LEGACY_HELPERS"; } \
                     > "$integration_compat/integration.sh" || return 1
                 if [ "$integration_name" = install.sh ]; then
                     # Оставляем проверенный пакет на месте, перенаправляем только загрузку помощника.
-                    sed 's|^\. "\$BUNDLE/router/integration\.sh"$|. "$R2O_LEGACY_INTEGRATION"|' \
+                    sed -e 's|^\. "\$BUNDLE/router/integration\.sh"$|. "$R2O_LEGACY_INTEGRATION"|' \
+                        -e 's|^    "\$INIT_SHIM" start$|    "$INIT_SHIM" start\
+    integration_wait_install_health "$INIT_SHIM"|' \
                         "$integration_adapter" > "$integration_compat/install.sh" &&
-                        grep -Fxq '. "$R2O_LEGACY_INTEGRATION"' "$integration_compat/install.sh" || return 1
+                        grep -Fxq '. "$R2O_LEGACY_INTEGRATION"' "$integration_compat/install.sh" &&
+                        grep -Fxq '    integration_wait_install_health "$INIT_SHIM"' "$integration_compat/install.sh" || return 1
                 else
                     cp "$integration_adapter" "$integration_compat/uninstall.sh" || return 1
                 fi
@@ -719,7 +732,7 @@ show_failed_install_logs() {
     log_dir=$ROOT/log
     shown=0
     if [ -d "$log_dir" ] && [ ! -L "$log_dir" ]; then
-        for file in "$log_dir"/r2o-datapath*.log "$log_dir"/r2o-controller*.log; do
+        for file in "$log_dir"/r2o-datapath*.log "$log_dir"/r2o-controller*.log "$log_dir/panel.log"; do
             [ -s "$file" ] && [ ! -L "$file" ] || continue
             printf 'r2o: журнал запуска %s (последние 80 строк, до отката):\n' "$file" >&2
             tail -n 80 "$file" >&2 || true
@@ -837,18 +850,29 @@ if [ -n "$CURRENT_RELEASE" ]; then
         die 'менеджер установленного выпуска недоступен'
     runtime_config "${R2O_CONFIG:-$ROOT/config}"
     check_runtime_dependencies
+    repair_integration=0
     if [ -e "$ROOT/.integration/pending" ] || [ -L "$ROOT/.integration/pending" ]; then
+        integration_directory "$ROOT/.integration" && integration_directory "$ROOT/.integration/pending" ||
+            die 'небезопасный каталог восстановления файлов интеграции'
+        repair_integration=1
+    elif [ ! -e "$INIT_DIR/S99r2o" ] && [ ! -L "$INIT_DIR/S99r2o" ] &&
+        [ ! -e "$ROOT/state/update-pending.json" ] && [ ! -L "$ROOT/state/update-pending.json" ]; then
+        # После отката первой установки слот может оставаться рядом с данными пользователя.
+        repair_integration=1
+    fi
+    if [ "$repair_integration" = 1 ]; then
         active_bundle=$ROOT/releases/$CURRENT_RELEASE
-        for active_dir in "$ROOT" "$ROOT/.integration" "$ROOT/.integration/pending" \
-            "$ROOT/releases" "$active_bundle" "$active_bundle/router"; do
+        for active_dir in "$ROOT" "$ROOT/releases" "$active_bundle" "$active_bundle/router"; do
             integration_directory "$active_dir" || die "небезопасный каталог восстановления: $active_dir"
         done
         integration_regular "$active_bundle/router/install.sh" &&
             integration_regular "$active_bundle/router/integration.sh" ||
             die 'безопасный адаптер для восстановления установки недоступен'
         say 'возобновляю интеграцию уже активированного выпуска'
-        run_router_install "$active_bundle" "$CURRENT_RELEASE" ||
+        if ! run_router_install "$active_bundle" "$CURRENT_RELEASE"; then
+            show_failed_install_logs || true
             die 'не удалось завершить предыдущую установку'
+        fi
         exit 0
     fi
     cleanup

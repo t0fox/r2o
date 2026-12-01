@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$work/scripts" "$work/bin" "$work/router"
 cp "$ROOT/scripts/bootstrap.sh" "$ROOT/scripts/bootstrap-pins.py" "$ROOT/scripts/uninstall.sh" "$work/scripts/"
-cp "$ROOT/router/integration.sh" "$work/router/"
+cp "$ROOT/router/integration.sh" "$ROOT/router/uninstall.sh" "$work/router/"
 cat > "$work/scripts/install.sh" <<'SH'
 #!/bin/sh
 # BEGIN EMBEDDED OWNERSHIP CHECKS

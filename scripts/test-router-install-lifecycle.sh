@@ -399,6 +399,17 @@ fi
 grep -Fxq 'данные владельца' "$TEMP/foreign-root/config"
 rm "$INSTALL_ROOT"
 
+# Предыдущие выпуски ещё не содержали помощника и аварийный комплект.
+install_release r2o-without-uninstall-library
+rm "$INSTALL_ROOT/releases/r2o-without-uninstall-library/router/integration.sh"
+mv "$INSTALL_ROOT/.integration" "$TEMP/no-legacy-rescue"
+sh "$ROOT/scripts/uninstall.sh" --yes
+[ ! -e "$INSTALL_ROOT" ] && [ ! -e "$INIT_DIR/S99r2o" ]
+install_release r2o-after-legacy-removal
+sh "$ROOT/scripts/uninstall.sh" --yes
+[ ! -e "$INSTALL_ROOT" ] && [ ! -e "$INIT_DIR/S99r2o" ]
+echo 'Проверены удаление старого выпуска без помощника и повторная установка'
+
 if [ -n "${R2O_OLD_INTEGRATION:-}" ]; then
     for location in active rescue; do
         release=r2o-install-old-$location
