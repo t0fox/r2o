@@ -1359,7 +1359,12 @@
     var workload = this.$("workload-meta");
     if (workload) {
       var text = m.hunting ? (m.hunting - m.queued.length) + " в работе" + (m.queued.length ? " · " + m.queued.length + " ждут" : "") : "очередь пуста";
-      if (!m.hunting && m.running.some(function (s) { return s.completed_at; })) text = "Последние результаты";
+      var now = this.serverNow();
+      var recent = m.running.some(function (s) {
+        var at = searchResultTime(s);
+        return at && now - at < SEARCH_RESULT_MS;
+      });
+      if (!m.hunting && recent) text = "Последние результаты";
       if (workload.textContent !== text) workload.textContent = text;
     }
     var tm = this.$("telegram-meta");
@@ -2283,7 +2288,9 @@
   };
 
   function searchResultTime(search) {
-    return search.outcome === "saved" || search.outcome === "partial" ? parseTime(search.completed_at) : null;
+    /* Завершённый поиск уходит из «Живых поисков» независимо от исхода:
+       неудачный подбор тоже результат, а не вечно идущая задача. */
+    return parseTime(search.completed_at);
   }
 
   App.prototype.renderSearches = function (m) {
@@ -2323,9 +2330,13 @@
     }).sort(function (a, b) { return (searchResultTime(b) || 0) - (searchResultTime(a) || 0); });
     var empty = !running.length && !m.queued.length;
     var outgoing = empty && listNode.__r2oKey === "live" ? listNode.getBoundingClientRect().height : 0;
-    if (empty && !outgoing) {
-      showEmpty(0);
-      return;
+    if (empty) {
+      /* Если строк уже нет, а высота осталась от прошлого списка, пустое
+         состояние нужно показать сразу: иначе остаётся пустая область. */
+      if (!outgoing || !listNode.children.length) {
+        showEmpty(outgoing);
+        return;
+      }
     }
     var idleHeight = 0;
     if (listNode.__r2oKey === "none" || (listNode.__r2oKey && listNode.__r2oKey.indexOf("absent:") === 0)) {

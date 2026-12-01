@@ -997,7 +997,9 @@ esac
       && details.querySelector('.candidate-facts').textContent.includes('План пробы');
   })()`), "рецепт выбран, исполнение пробы не завершает поиск");
   Object.assign(closed, {
-    phase: "подбор завершился без сохранения плана", outcome: "closed", completed_at: new Date().toISOString(),
+    phase: "подбор завершился без сохранения плана", outcome: "closed",
+    /* Пока проверяем подробности, результат не должен истечь по пятисекундному окну. */
+    completed_at: new Date(Date.now() + 60000).toISOString(),
     candidate: "", plan: "", probe_applied: false,
     last_result: "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)"
   });
@@ -1053,7 +1055,12 @@ esac
     return +style.opacity > 0 && +style.opacity < 1 && new DOMMatrixReadOnly(style.transform).m42 < 0;
   })()`), "готовый результат гаснет и уходит вверх с первой позиции");
   await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=saved]')"), "завершённая карточка удалена из списка");
-  assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 3, "оставшиеся активные карточки видны");
+  Object.assign(closed, { completed_at: new Date().toISOString() });
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+  await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=closed]') !== null"), "неудачный поиск показывается как свежий результат");
+  await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=closed]')"), "неудачный поиск скрывается после завершения, а не остаётся навсегда");
+  assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 2, "оставшиеся активные карточки видны");
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   for (const [name, width, height] of [
     ["телефон", 320, 740],
