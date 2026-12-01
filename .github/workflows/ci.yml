@@ -3,9 +3,9 @@ name: Проверки R2O
 on:
   push:
     branches: [main]
-    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE', '.changes/**']
   pull_request:
-    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE']
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE', '.changes/**']
   workflow_dispatch:
 
 concurrency:
