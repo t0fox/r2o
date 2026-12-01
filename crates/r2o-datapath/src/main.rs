@@ -10,10 +10,11 @@ mod app {
         EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST,
         EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT,
         EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT,
-        EVENT_R2O_TCP_STALL, EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED, EVENT_STATS, Frame,
-        HttpPortalEvent, HttpResponseEvent, PROTOCOL_VERSION, R2oTcpCleanHandshakeEvent,
-        R2oTcpEarlyRstEvent, R2oTcpExchangeEvent as R2oTcpExchangeControlEvent,
-        R2oTcpFinRetryEvent, R2oTcpRepeatEvent, R2oTcpRstCutSignalEvent, RELEASE_ID, RefusedEvent,
+        EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN, EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED,
+        EVENT_STATS, Frame, HttpPortalEvent, HttpResponseEvent, PROTOCOL_VERSION,
+        R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent,
+        R2oTcpExchangeEvent as R2oTcpExchangeControlEvent, R2oTcpFinRetryEvent, R2oTcpRepeatEvent,
+        R2oTcpRstCutSignalEvent, R2oTcpSynEvent, RELEASE_ID, RefusedEvent,
         decode_set_tcp_stall_budgets,
     };
     use r2k_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
@@ -1850,6 +1851,7 @@ mod app {
         let mut pending_applied = HashMap::<FlowTicket, PendingApplied>::new();
         let mut pending_udp_releases = HashMap::<FlowTicket, PendingUdpRelease>::new();
         let mut holding = HoldTable::default();
+        let mut syn_events: HashMap<[u8; r2k_core::control::KEY_LEN], Instant> = HashMap::new();
         let mut tcp_sessions = TcpSessions::try_with_capacity(options.flow_capacity)?;
         let mut conntrack = None;
         let mut ct_up = false;
@@ -3288,6 +3290,37 @@ mod app {
                             .and_then(|view| view.tcp_segment(bytes))
                             .map(|tcp| (tcp.source_port, tcp.destination_port))
                             .unwrap_or((0, 0));
+                        if !controller_probe
+                            && packet_mode == RuntimeMode::Apply
+                            && tls_destination_port == 443
+                            && let Some(view) = packet_view.as_ref()
+                            && let Some(tcp) = view.tcp_segment(bytes)
+                            && tcp.flags & 0x02 != 0
+                            && tcp.flags & 0x10 == 0
+                            && let Some(key) =
+                                r2o_datapath::control::flow_journal_key_for_packet(bytes)
+                        {
+                            if syn_events.len() >= 256 {
+                                syn_events.retain(|_, seen| {
+                                    now.saturating_duration_since(*seen)
+                                        < std::time::Duration::from_secs(10)
+                                });
+                            }
+                            if syn_events.len() < 256 && !syn_events.contains_key(&key) {
+                                syn_events.insert(key, now);
+                                let low_port = u16::from_be_bytes([key[33], key[34]]);
+                                let event = R2oTcpSynEvent {
+                                    key,
+                                    client_is_low: tcp.source_port == low_port,
+                                };
+                                if let Some(body) = event.event_body()
+                                    && let Some(control) =
+                                        control.as_mut().filter(|control| control.is_connected())
+                                {
+                                    let _ = control.try_send_event(EVENT_R2O_TCP_SYN, &body);
+                                }
+                            }
+                        }
                         let tls_host = tcp_hello_from_packet(bytes).and_then(|hello| hello.host);
                         let tls_address = packet_view.as_ref().map(|view| view.dst);
                         let tls_record_candidate = tls_destination_port != 0

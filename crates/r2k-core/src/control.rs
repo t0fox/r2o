@@ -894,6 +894,24 @@ pub struct R2oTcpSilenceEvent {
 
 /// Чистое TCP-рукопожатие без применённого плана.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct R2oTcpSynEvent {
+    pub key: [u8; KEY_LEN],
+    pub client_is_low: bool,
+}
+
+impl R2oTcpSynEvent {
+    pub fn event_body(&self) -> Option<Vec<u8>> {
+        if !valid_flow_key(&self.key) || self.key[37] != 6 {
+            return None;
+        }
+        let mut body = Vec::with_capacity(KEY_LEN + 1);
+        body.extend_from_slice(&self.key);
+        body.push(u8::from(self.client_is_low));
+        Some(body)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oTcpCleanHandshakeEvent {
     pub key: [u8; KEY_LEN],
 }
@@ -3770,6 +3788,23 @@ pub fn decode_r2o_tcp_silence(frame: &Frame) -> Result<R2oTcpSilenceEvent, &'sta
     })
 }
 
+pub fn decode_r2o_tcp_syn(frame: &Frame) -> Result<R2oTcpSynEvent, &'static str> {
+    if frame.kind != EVENT_R2O_TCP_SYN || frame.body.len() != KEY_LEN + 1 {
+        return Err("неверный размер события первого SYN");
+    }
+    let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]
+        .try_into()
+        .map_err(|_| "неверный ключ события первого SYN")?;
+    let client_is_low = frame.body[KEY_LEN];
+    if !valid_flow_key(&key) || key[37] != 6 || client_is_low > 1 {
+        return Err("событие первого SYN содержит неверный TCP-поток");
+    }
+    Ok(R2oTcpSynEvent {
+        key,
+        client_is_low: client_is_low == 1,
+    })
+}
+
 pub fn decode_r2o_tcp_clean_handshake(
     frame: &Frame,
 ) -> Result<R2oTcpCleanHandshakeEvent, &'static str> {
@@ -3811,6 +3846,8 @@ pub fn decode_r2o_tcp_early_rst(frame: &Frame) -> Result<R2oTcpEarlyRstEvent, &'
 /// A companion to APPLIED and the TCP exchange/recheck events. Its absence
 /// leaves client evidence unknown, including with v22 and older datapaths.
 pub const EVENT_R2O_CLIENT_TLS: u16 = 0x0026;
+/// Первый SYN клиентского TCP-потока до ClientHello.
+pub const EVENT_R2O_TCP_SYN: u16 = 0x0027;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -4353,6 +4390,50 @@ mod clean_handshake_event_tests {
             R2oTcpCleanHandshakeEvent { key: udp_key }
                 .event_body()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tcp_syn_event_tests {
+    use super::{EVENT_R2O_TCP_SYN, Frame, KEY_LEN, R2oTcpSynEvent, decode_r2o_tcp_syn};
+
+    fn key() -> [u8; KEY_LEN] {
+        let mut key = [0; KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 10]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 80]);
+        key[33..35].copy_from_slice(&45_000_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+        key[37] = 6;
+        key
+    }
+
+    #[test]
+    fn tcp_syn_event_roundtrip_and_rejects_invalid_body() {
+        let event = R2oTcpSynEvent {
+            key: key(),
+            client_is_low: true,
+        };
+        let frame = Frame {
+            kind: EVENT_R2O_TCP_SYN,
+            body: event.event_body().unwrap(),
+        };
+        assert_eq!(decode_r2o_tcp_syn(&frame), Ok(event));
+
+        let mut bad_flag = frame.clone();
+        bad_flag.body[KEY_LEN] = 2;
+        assert!(decode_r2o_tcp_syn(&bad_flag).is_err());
+
+        let mut udp_key = key();
+        udp_key[37] = 17;
+        assert!(
+            R2oTcpSynEvent {
+                key: udp_key,
+                client_is_low: false,
+            }
+            .event_body()
+            .is_none()
         );
     }
 }
