@@ -84,7 +84,9 @@ pub async fn check_meta_edge(
     .map_err(|_| "истёк тайм-аут проверки Meta через TLS".to_string())?
 }
 
-pub(crate) struct MetaTls(TlsConnector);
+pub(crate) struct MetaTls {
+    ca_bundle: Option<std::path::PathBuf>,
+}
 
 pub(crate) struct MetaEdgeEvidence {
     pub certificate_names: Vec<String>,
@@ -93,26 +95,49 @@ pub(crate) struct MetaEdgeEvidence {
 
 impl MetaTls {
     pub fn new(ca_bundle: Option<&Path>) -> Result<Self, String> {
-        let roots = match ca_bundle {
-            Some(path) => root_certs(path)?,
-            None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        };
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(Self(TlsConnector::from(Arc::new(config))))
+        if let Some(path) = ca_bundle {
+            root_certs(path)?;
+        }
+        Ok(Self {
+            ca_bundle: ca_bundle.map(Path::to_path_buf),
+        })
     }
 
     pub async fn check(&self, host: &str, peer: SocketAddr) -> Result<MetaEdgeEvidence, String> {
-        let name = ServerName::try_from(host.to_owned())
+        // Точный SNI может вырезать ТСПУ, хотя адрес и сертификат исправны.
+        // Поэтому после обычной проверки повторяем рукопожатие с нейтральным
+        // SNI, а сертификат по-прежнему привязываем к точному имени.
+        match self.check_with(host, peer, host, None).await {
+            Ok(evidence) => Ok(evidence),
+            Err(exact) => self
+                .check_with(host, peer, NEUTRAL_SNI, Some(host))
+                .await
+                .map_err(|neutral| {
+                    format!("{exact}; резервная проверка с нейтральным SNI: {neutral}")
+                }),
+        }
+    }
+
+    async fn check_with(
+        &self,
+        host: &str,
+        peer: SocketAddr,
+        sni: &str,
+        bound_name: Option<&str>,
+    ) -> Result<MetaEdgeEvidence, String> {
+        let config = tls_config_optional(self.ca_bundle.as_deref(), bound_name)?;
+        let name = ServerName::try_from(sni.to_owned())
             .map_err(|error| format!("недопустимое имя Meta: {error}"))?;
         let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(peer))
             .await
             .map_err(|_| "TCP: тайм-аут".to_string())?
             .map_err(|error| format!("TCP: {error}"))?;
+        stream
+            .set_nodelay(true)
+            .map_err(|error| format!("TCP: {error}"))?;
         let mut tls = timeout(
             TOTAL_TIMEOUT - CONNECT_TIMEOUT,
-            self.0.connect(name, stream),
+            TlsConnector::from(Arc::new(config)).connect(name, stream),
         )
         .await
         .map_err(|_| "TLS: тайм-аут".to_string())?
@@ -236,7 +261,23 @@ fn root_certs(ca_bundle: &Path) -> Result<RootCertStore, String> {
 }
 
 fn tls_config(ca_bundle: &Path, verify_name: &str) -> Result<rustls::ClientConfig, String> {
-    let standard = WebPkiServerVerifier::builder(Arc::new(root_certs(ca_bundle)?))
+    tls_config_optional(Some(ca_bundle), Some(verify_name))
+}
+
+fn tls_config_optional(
+    ca_bundle: Option<&Path>,
+    bound_name: Option<&str>,
+) -> Result<rustls::ClientConfig, String> {
+    let roots = match ca_bundle {
+        Some(path) => root_certs(path)?,
+        None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    };
+    let Some(verify_name) = bound_name else {
+        return Ok(rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth());
+    };
+    let standard = WebPkiServerVerifier::builder(Arc::new(roots))
         .build()
         .map_err(|error| format!("не удалось создать проверку сертификатов Meta: {error}"))?;
     let expected_name = verify_name.to_owned();
