@@ -22,7 +22,7 @@ const R2O_IRQ_HOT_CORE_PCT: u64 = 90;
 const R2O_IRQ_BUSY_PCT: u64 = 50;
 const R2O_PRESSURE_RECOVERY_MS: u64 = 2 * R2O_CPU_SAMPLE_INTERVAL_MS;
 const CPU_PPM: u64 = 1_000_000;
-const R2O_MEMORY_RESERVE_MIN_KB: u64 = 32 * 1024;
+const R2O_MEMORY_RESERVE_MIN_KB: u64 = 24 * 1024;
 const R2O_MEMORY_RESERVE_PERCENT: u64 = 20;
 const R2O_CONNTRACK_LIMIT_PERCENT: u64 = 60;
 const R2O_LIMIT_LOG_STABLE_MS: u64 = 10_000;
@@ -629,6 +629,11 @@ impl R2oAdaptiveLimit {
         let memory_short = self
             .memory
             .is_some_and(|memory| memory.available_kb < memory.reserve_kb());
+        // Пока не хватает запаса на стек ещё одного потока, рост лимита
+        // опередил бы фактическую возможность запустить следующий замер.
+        let memory_hold = self
+            .memory
+            .is_some_and(|memory| memory.extra_worker_stacks() == 0);
         let conntrack_short = self.conntrack.is_some_and(|stats| {
             u128::from(stats.count) * 100
                 >= u128::from(stats.max) * u128::from(R2O_CONNTRACK_LIMIT_PERCENT)
@@ -648,6 +653,7 @@ impl R2oAdaptiveLimit {
             if !cpu_hold
                 && !irq_hold
                 && !nfqueue_hold
+                && !memory_hold
                 && (self.grow_pending || (active >= self.limit && queued > 0))
                 && self.limit < self.max_slots
             {
@@ -667,7 +673,7 @@ impl R2oAdaptiveLimit {
         if cpu_shrink || cpu_hold {
             limiter |= R2O_MEASUREMENT_LIMIT_CPU;
         }
-        if memory_short {
+        if memory_hold {
             limiter |= R2O_MEASUREMENT_LIMIT_MEMORY;
         }
         if conntrack_short {
@@ -1971,9 +1977,51 @@ mod tests {
     #[test]
     fn worker_slots_are_bounded_by_stack_reservation() {
         assert_eq!(r2o_measurement_worker_cap(Some(1_048_576)), 64);
-        assert_eq!(r2o_measurement_worker_cap(Some(65_536)), 32);
-        assert_eq!(r2o_measurement_worker_cap(Some(32_768)), 1);
+        assert_eq!(r2o_measurement_worker_cap(Some(65_536)), 40);
+        assert_eq!(r2o_measurement_worker_cap(Some(32_768)), 8);
+        assert_eq!(r2o_measurement_worker_cap(Some(24_576)), 1);
         assert_eq!(r2o_measurement_worker_cap(None), 64);
+    }
+
+    #[test]
+    fn memory_pressure_distinguishes_draining_from_waiting_for_one_more_stack() {
+        let mut limit = R2oAdaptiveLimit::new(4);
+        limit.cpu_previous = Some(R2oCpuCounters { busy: 0, total: 0 });
+        let tick = |limit: &mut R2oAdaptiveLimit, second: u64, available_kb, active| {
+            let _ = limit.r2o_sample(
+                second * 1000,
+                R2oResourceReading {
+                    cpu: Some(R2oCpuCounters {
+                        busy: second * 3,
+                        total: second * 100,
+                    }),
+                    memory: Some(R2oMemoryStats {
+                        total_kb: 128 * 1024,
+                        available_kb,
+                    }),
+                    ..R2oResourceReading::default()
+                },
+                active,
+                1,
+            );
+        };
+        tick(&mut limit, 1, 25 * 1024, 2);
+        assert_eq!(
+            (limit.limit(), limit.limiter),
+            (1, super::R2O_MEASUREMENT_LIMIT_MEMORY)
+        );
+        tick(&mut limit, 2, 26 * 1024, 1);
+        assert_eq!(
+            (limit.limit(), limit.limiter),
+            (1, super::R2O_MEASUREMENT_LIMIT_MEMORY)
+        );
+        tick(&mut limit, 3, 27 * 1024, 1);
+        assert_eq!((limit.limit(), limit.limiter), (2, 0));
+        tick(&mut limit, 4, 26 * 1024, 2);
+        assert_eq!(
+            (limit.limit(), limit.limiter),
+            (2, super::R2O_MEASUREMENT_LIMIT_MEMORY)
+        );
     }
 
     #[test]
@@ -2035,7 +2083,7 @@ mod tests {
         state.adaptive.limit = 10;
         state.adaptive.memory = Some(R2oMemoryStats {
             total_kb: 65_536,
-            available_kb: 34_816,
+            available_kb: 26_624,
         });
         drop(state);
         assert_eq!(gate.r2o_discovery_thread_budget(2, 16), 4);
