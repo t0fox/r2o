@@ -2037,6 +2037,70 @@ mod tests {
     }
 
     #[test]
+    fn queued_measurements_resume_in_order_when_memory_recovers() {
+        let gate = R2oMeasurementGate::new(4);
+        let reading = |tick: u64, available_kb| R2oResourceReading {
+            cpu: Some(cpu_counts(tick * 3, tick * 100)),
+            memory: Some(R2oMemoryStats {
+                available_kb,
+                total_kb: 128 * 1024,
+            }),
+            ..R2oResourceReading::default()
+        };
+        {
+            let mut state = gate.shared.state.lock().unwrap();
+            state.last_sample = Some(Instant::now() + Duration::from_secs(60));
+            state.adaptive.cpu_previous = Some(cpu_counts(0, 0));
+            state
+                .adaptive
+                .r2o_sample(1_000, reading(1, 10 * 1024), 0, 0);
+        }
+        let running = gate.r2o_try_acquire_queued().unwrap();
+        assert!(gate.r2o_try_acquire_queued().is_none());
+
+        let (first, second) = {
+            let mut state = gate.shared.state.lock().unwrap();
+            let first = r2o_queue_measurement_waiter(
+                &mut state,
+                R2oMeasurementWaiterKind::Other,
+                false,
+                None,
+            );
+            let second = r2o_queue_measurement_waiter(
+                &mut state,
+                R2oMeasurementWaiterKind::Other,
+                false,
+                None,
+            );
+            assert_eq!(state.adaptive.limit(), 1);
+            let active = state.active;
+            let queued = state.waiters.len();
+            state
+                .adaptive
+                .r2o_sample(2_000, reading(2, 27 * 1024), active, queued);
+            (first, second)
+        };
+        assert!(gate.r2o_try_acquire_queued().is_none());
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let first = gate
+            .r2o_wait_for_measurement_turn(first, &cancel, Some(deadline))
+            .unwrap();
+        let occupied = gate.r2o_live_snapshot();
+        assert_eq!(
+            (occupied.active, occupied.limit, occupied.queued),
+            (2, 2, 1)
+        );
+        drop(first);
+        let second = gate
+            .r2o_wait_for_measurement_turn(second, &cancel, Some(deadline))
+            .unwrap();
+        assert_eq!(gate.r2o_live_snapshot().queued, 0);
+        drop((running, second));
+        assert_eq!(gate.r2o_live_snapshot().active, 0);
+    }
+
+    #[test]
     fn scheduler_uses_the_d2o_measurement_start_gap() {
         let gate = R2oMeasurementGate::r2o_with_start_gap(64);
         assert_eq!(gate.r2o_max_slots(), 64);
