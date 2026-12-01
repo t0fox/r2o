@@ -15493,6 +15493,17 @@ impl R2oDiscoverySearches {
         }
     }
 
+    fn update_resolved_target(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+    ) -> Option<u64> {
+        let search = self.entries.get_mut(&r2o_discovery_task_key(target))?;
+        if search.target != *target {
+            search.target = target.clone();
+        }
+        search.report_id
+    }
+
     fn update_recipe_use(
         &mut self,
         key: &R2oDiscoveryTaskKey,
@@ -17448,12 +17459,21 @@ impl R2oDiscoveryQueue {
                 .entries
                 .iter()
                 .any(|entry| r2o_discovery_transport(&entry.target) == 6);
+        // Пока задача ждёт меньше половины срока, свежие сигналы важнее.
+        // После этого ставим давно ожидающие задачи в порядок поступления.
+        let priority_cutoff = now.checked_sub(R2O_DISCOVERY_TASK_LIFETIME / 2);
         let selected = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| !prefer_tcp || r2o_discovery_transport(&entry.target) == 6)
-            .min_by_key(|(_, entry)| (std::cmp::Reverse(entry.hot_event), entry.queued_event))
+            .min_by_key(|(_, entry)| {
+                if priority_cutoff.is_some_and(|cutoff| entry.queued_at <= cutoff) {
+                    (false, entry.queued_event, 0)
+                } else {
+                    (true, u64::MAX - entry.hot_event, entry.queued_event)
+                }
+            })
             .map(|(index, _)| index);
         let Some(selected) = selected else {
             return (expired, None);
@@ -19219,16 +19239,11 @@ impl DiscoveryWorker {
             let runner_deadline = runner_started + R2O_DISCOVERY_TASK_LIFETIME;
             let trial_policy = R2oCandidateTrialPolicy::until(&cancel, runner_deadline);
             let recipe_task_key = r2o_discovery_task_key(&target);
-            let recipe_report_id = {
-                let mut searches = runner_searches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                searches.update(&target, "распознаём поведение", 0, 0, "", "");
-                searches
-                    .entries
-                    .get(&recipe_task_key)
-                    .and_then(|task| task.report_id)
-            };
+            // Слот уже выдан. Резолв мог уточнить адрес той же задачи.
+            let recipe_report_id = runner_searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_resolved_target(&target);
             let note_recipe = |path, progress| {
                 if let Some(id) = recipe_report_id {
                     runner_searches
@@ -22382,13 +22397,6 @@ group_block_proven: false,
                                 r2o_controller::r2o_resource_limit::R2oWorkerType::ClassifyTcp
                             };
                             let cpu_sample = permit.r2o_begin_discovery_cpu(worker_type);
-                            {
-                                let mut searches = worker_searches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                searches.update(&target, "распознаём поведение", 0, 0, "", "");
-                                searches.set_asking(&target, true);
-                            }
                             let task_key = r2o_discovery_task_key(&target);
                             let task_cancel = task_cancels
                                 .lock()
@@ -22399,6 +22407,13 @@ group_block_proven: false,
                                     Arc::new(AtomicBool::new(worker_cancel.load(Ordering::Relaxed)))
                                 });
                             let outcome = loop {
+                                {
+                                    let mut searches = worker_searches
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    searches.update(&target, "распознаём поведение", 0, 0, "", "");
+                                    searches.set_asking(&target, true);
+                                }
                                 let outcome = if task_cancel.load(Ordering::Relaxed) {
                                     DiscoveryOutcome {
                                         target: target.clone(),
@@ -67479,6 +67494,66 @@ group_block_proven: false,
         assert!(queue.enqueue(target("fresh.example"), now));
 
         assert_eq!(queue.pop(now).1.unwrap().host, "fresh.example");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_discovery_queue_gives_waiting_targets_a_turn_under_continuous_arrivals() {
+        let start = std::time::Instant::now();
+        let priority_age = super::R2O_DISCOVERY_TASK_LIFETIME / 2;
+        let step = priority_age / 3;
+        let target = |index: u8| r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 0,
+            host: format!("target-{index}.example"),
+            endpoint: format!("198.51.100.{index}:443"),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let mut queue = super::R2oDiscoveryQueue::default();
+        assert!(queue.enqueue(target(1), start));
+        assert!(queue.enqueue(target(2), start + step));
+        let before_priority = start + priority_age - std::time::Duration::from_secs(1);
+        assert!(queue.enqueue(target(3), before_priority));
+        assert_eq!(queue.pop(before_priority), (Vec::new(), Some(target(3))));
+
+        let priority = start + priority_age + step;
+        assert!(queue.enqueue(target(4), priority));
+        assert!(queue.promote(&target(2)));
+        assert_eq!(queue.pop(priority), (Vec::new(), Some(target(1))));
+        assert!(queue.enqueue(target(5), priority));
+        assert_eq!(queue.pop(priority), (Vec::new(), Some(target(2))));
+        assert_eq!(queue.pop(priority), (Vec::new(), Some(target(5))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_discovery_keeps_admission_report_when_runner_resolves_address() {
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 0,
+            host: "target.example".into(),
+            endpoint: "0.0.0.0:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let mut searches = super::R2oDiscoverySearches::default();
+        searches.update(&target, "ожидает безопасного слота замера", 0, 0, "", "");
+        let report_id = searches.record_admission(&target, Some(3)).unwrap();
+        searches.update(&target, "распознаём поведение", 0, 0, "", "");
+        let key = super::r2o_discovery_task_key(&target);
+        let queued_at = searches.entries[&key].queued_at;
+        let started_at = searches.entries[&key].started_at.unwrap();
+        let resolved = r2o_controller::discovery::DiscoveryTarget {
+            endpoint: "198.51.100.1:443".into(),
+            ..target
+        };
+
+        assert_eq!(searches.update_resolved_target(&resolved), Some(report_id));
+        let search = &searches.entries[&key];
+        assert_eq!(search.target, resolved);
+        assert_eq!(search.queued_at, queued_at);
+        assert_eq!(search.started_at, Some(started_at));
+        assert_eq!(search.trigger_code, 3);
+        assert!(searches.pending_reports.is_empty());
     }
 
     #[cfg(unix)]
