@@ -16551,6 +16551,25 @@ fn r2o_discovery_task_key(
     )
 }
 
+#[cfg(unix)]
+fn r2o_discovery_matches_task_key(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    key: &R2oDiscoveryTaskKey,
+) -> bool {
+    if target.family != key.2 || r2o_discovery_transport(target) != key.1 {
+        return false;
+    }
+    let Some(suffix) = key.0.strip_prefix(&target.host) else {
+        return false;
+    };
+    if let Some(endpoint) = suffix.strip_prefix('@') {
+        endpoint == target.endpoint
+            && (target.shape == SHAPE_VOICE || target.address_key().is_some())
+    } else {
+        suffix.is_empty() && target.shape != SHAPE_VOICE && target.address_key().is_none()
+    }
+}
+
 /// Реальное окно C `T_TRIAL_SETTLE`: пробный план уже принят датапатом, но
 /// зонд ещё не завершился. Метка ставится вокруг сетевой пробы и снимается
 /// guard'ом, поэтому live-секция видит именно состояние конвейера, а не
@@ -17310,7 +17329,7 @@ impl R2oDiscoveryQueue {
         queued_at: std::time::Instant,
         trigger_planned: bool,
     ) -> bool {
-        if self.promote_with_planned(&target, trigger_planned) {
+        if self.promote_with_planned(&r2o_discovery_task_key(&target), trigger_planned) {
             return true;
         }
         if self.entries.len() >= R2O_DISCOVERY_TASK_CAPACITY {
@@ -17400,18 +17419,14 @@ impl R2oDiscoveryQueue {
 
     #[cfg(test)]
     fn promote(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) -> bool {
-        self.promote_with_planned(target, false)
+        self.promote_with_planned(&r2o_discovery_task_key(target), false)
     }
 
-    fn promote_with_planned(
-        &mut self,
-        target: &r2o_controller::discovery::DiscoveryTarget,
-        trigger_planned: bool,
-    ) -> bool {
+    fn promote_with_planned(&mut self, key: &R2oDiscoveryTaskKey, trigger_planned: bool) -> bool {
         let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| r2o_discovery_task_key(&entry.target) == r2o_discovery_task_key(target))
+            .find(|entry| r2o_discovery_matches_task_key(&entry.target, key))
         else {
             return false;
         };
@@ -23698,12 +23713,12 @@ group_block_proven: false,
             return false;
         }
         let task_key = r2o_discovery_task_key(&target);
-        if let Some(active_target) = self.active.get(&task_key).cloned() {
+        if self.active.contains_key(&task_key) {
             let (queue, wake) = &*self.jobs;
             let promoted = queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .promote_with_planned(&active_target, trigger_planned);
+                .promote_with_planned(&task_key, trigger_planned);
             if promoted {
                 wake.notify_one();
             }
@@ -67467,6 +67482,44 @@ group_block_proven: false,
             queue.r2o_expire(queued_at + lifetime + std::time::Duration::from_nanos(1)),
             vec![target]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_discovery_queue_matches_the_canonical_task_key() {
+        use r2o_controller::discovery::DiscoveryTarget;
+
+        let target = |host: &str, endpoint: &str, family, shape| DiscoveryTarget {
+            tcp_profile: 0,
+            host: host.into(),
+            endpoint: endpoint.into(),
+            family,
+            shape,
+        };
+        let targets = [
+            target("host.example", "192.0.2.1:443", 4, SHAPE_MODERN),
+            target("host.example", "192.0.2.2:8443", 4, SHAPE_MODERN),
+            target("host.example", "[2001:db8::1]:443", 6, SHAPE_MODERN),
+            target("host.example", "192.0.2.1:443", 4, SHAPE_QUIC),
+            target("host.example", "192.0.2.1:443", 4, SHAPE_VOICE),
+            target("host.example", "192.0.2.2:8443", 4, SHAPE_VOICE),
+            target("192.0.2.1", "192.0.2.1:443", 4, SHAPE_MODERN),
+            target("192.0.2.1", "192.0.2.1:8443", 4, SHAPE_MODERN),
+            target("192.0.2.1", "192.0.2.2:443", 4, SHAPE_MODERN),
+            target("2001:db8::1", "[2001:db8::1]:443", 6, SHAPE_MODERN),
+            target("host.example@192.0.2.1:443", "192.0.2.1:443", 4, SHAPE_QUIC),
+        ];
+        for queued in &targets {
+            let queued_key = super::r2o_discovery_task_key(queued);
+            for incoming in &targets {
+                let key = super::r2o_discovery_task_key(incoming);
+                assert_eq!(
+                    super::r2o_discovery_matches_task_key(queued, &key),
+                    queued_key == key,
+                    "queued={queued:?}, incoming={incoming:?}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
