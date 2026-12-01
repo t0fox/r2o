@@ -764,7 +764,7 @@
       pretty(number(last.worker_start_failures)) + " / " + pretty(number(last.worker_join_failures)) : "—");
     var firstRow = allMemoryRows[0], lastRow = allMemoryRows[allMemoryRows.length - 1];
     setText(doc, "diagnostic-workers-trend", firstRow && lastRow && firstRow.tasks !== null && lastRow.tasks !== null && firstRow.workers_live !== null && lastRow.workers_live !== null ?
-      "задачи " + pretty(firstRow.tasks) + "→" + pretty(lastRow.tasks) + " · workers " + pretty(firstRow.workers_live) + "→" + pretty(lastRow.workers_live) : "—");
+      "задачи " + pretty(firstRow.tasks) + "→" + pretty(lastRow.tasks) + " · потоки " + pretty(firstRow.workers_live) + "→" + pretty(lastRow.workers_live) : "—");
     var catalogBytes = firstDefined([lastRow && lastRow.catalog, last && last.catalog_bytes]);
     var snapshotBytes = firstDefined([lastRow && lastRow.snapshot, last && last.snapshot_bytes]);
     var haveCatalogCounts = hasMeasurements(last, ["boxes", "bindings", "plans"]);

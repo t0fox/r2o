@@ -13899,6 +13899,66 @@ impl std::ops::Deref for R2oDiscoveryWorkOutcome {
 }
 
 #[cfg(unix)]
+#[derive(Clone)]
+struct R2oDiscoveryOutcomeSender {
+    sender: SyncSender<R2oDiscoveryWorkOutcome>,
+    pending: Arc<AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl R2oDiscoveryOutcomeSender {
+    fn send(&self, outcome: R2oDiscoveryWorkOutcome) -> bool {
+        // Результат готов, даже если канал пока занят предыдущими результатами.
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        if self.sender.send(outcome).is_err() {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(unix)]
+struct R2oDiscoveryOutcomes {
+    receiver: Receiver<R2oDiscoveryWorkOutcome>,
+    pending: Arc<AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl R2oDiscoveryOutcomes {
+    fn try_recv(&self) -> Option<R2oDiscoveryWorkOutcome> {
+        let outcome = self.receiver.try_recv().ok()?;
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        Some(outcome)
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<R2oDiscoveryWorkOutcome, mpsc::RecvTimeoutError> {
+        let outcome = self.receiver.recv_timeout(timeout)?;
+        self.pending.fetch_sub(1, Ordering::Relaxed);
+        Ok(outcome)
+    }
+}
+
+#[cfg(unix)]
+fn r2o_discovery_outcome_channel(
+    capacity: usize,
+) -> (R2oDiscoveryOutcomeSender, R2oDiscoveryOutcomes) {
+    let (sender, receiver) = mpsc::sync_channel(capacity);
+    let pending = Arc::new(AtomicUsize::new(0));
+    (
+        R2oDiscoveryOutcomeSender {
+            sender,
+            pending: Arc::clone(&pending),
+        },
+        R2oDiscoveryOutcomes { receiver, pending },
+    )
+}
+
+#[cfg(unix)]
 type R2oDiscoveryRunner = dyn Fn(r2o_controller::discovery::DiscoveryTarget, bool, Arc<AtomicBool>) -> DiscoveryOutcome
     + Send
     + Sync;
@@ -17866,7 +17926,7 @@ struct DiscoveryWorker {
     active_cancels: Arc<std::sync::Mutex<HashMap<R2oDiscoveryTaskKey, Arc<AtomicBool>>>>,
     catalog_refreshes: Arc<std::sync::Mutex<HashSet<R2oDiscoveryTaskKey>>>,
     searches: Arc<std::sync::Mutex<R2oDiscoverySearches>>,
-    outcomes: Receiver<R2oDiscoveryWorkOutcome>,
+    outcomes: R2oDiscoveryOutcomes,
     network_whitelist_updates: Arc<std::sync::Mutex<VecDeque<R2oNetworkWhitelistUpdate>>>,
     cancel: Arc<AtomicBool>,
     seen: HashSet<r2o_controller::discovery::DiscoveryTarget>,
@@ -22264,7 +22324,7 @@ group_block_proven: false,
             std::sync::Mutex::new(R2oDiscoveryQueue::default()),
             std::sync::Condvar::new(),
         ));
-        let (outcome_sender, outcomes) = mpsc::sync_channel(8);
+        let (outcome_sender, outcomes) = r2o_discovery_outcome_channel(8);
         let cancel = Arc::new(AtomicBool::new(false));
         let active_cancels = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let catalog_refreshes = Arc::new(std::sync::Mutex::new(HashSet::new()));
@@ -22370,34 +22430,30 @@ group_block_proven: false,
                             let Some(mut permit) = permit else {
                                 break;
                             };
-                            R2O_DISCOVERY_WORKERS_STARTED.fetch_add(1, Ordering::Relaxed);
                             for target in expired {
-                                if worker_outcomes
-                                    .send(R2oDiscoveryWorkOutcome {
-                                        requested_target: target.clone(),
-                                        outcome: DiscoveryOutcome {
-                                            target,
-                                            plan_text: None,
-                                            detail: "подозрение устарело в очереди".into(),
-                                            queue_expired: true,
-                                            address_failure: false,
-                                            address_recheck_acknowledged: false,
-                                            address_recheck_probes: 0,
-                                            direct_clear: false,
-                                            volume_recovery: false,
-                                            budget_mark: 0,
-                                            group_block_proven: false,
-                                            transferred_own_plan: false,
-                                            bound_plan_id: None,
-                                            ech_origin: None,
-                                            volume_fingerprint: None,
-                                            volume_box_id: None,
-                                            retry_after: None,
-                                        },
-                                        trigger_planned: false,
-                                    })
-                                    .is_err()
-                                {
+                                if !worker_outcomes.send(R2oDiscoveryWorkOutcome {
+                                    requested_target: target.clone(),
+                                    outcome: DiscoveryOutcome {
+                                        target,
+                                        plan_text: None,
+                                        detail: "подозрение устарело в очереди".into(),
+                                        queue_expired: true,
+                                        address_failure: false,
+                                        address_recheck_acknowledged: false,
+                                        address_recheck_probes: 0,
+                                        direct_clear: false,
+                                        volume_recovery: false,
+                                        budget_mark: 0,
+                                        group_block_proven: false,
+                                        transferred_own_plan: false,
+                                        bound_plan_id: None,
+                                        ech_origin: None,
+                                        volume_fingerprint: None,
+                                        volume_box_id: None,
+                                        retry_after: None,
+                                    },
+                                    trigger_planned: false,
+                                }) {
                                     return;
                                 }
                             }
@@ -22518,14 +22574,15 @@ group_block_proven: false,
                                 .remove(&task_key);
                             outcome
                         };
-                        if worker_outcomes.send(outcome).is_err() {
+                        if !worker_outcomes.send(outcome) {
                             break;
                         }
-                        R2O_DISCOVERY_WORKERS_JOINED.fetch_add(1, Ordering::Relaxed);
                     }
                 });
                 if spawned.is_err() {
                     live_for_failure.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    R2O_DISCOVERY_WORKERS_STARTED.fetch_add(1, Ordering::Relaxed);
                 }
                 spawned
             })
@@ -22593,6 +22650,8 @@ group_block_proven: false,
                 let thread = self.threads.swap_remove(index);
                 if thread.join().is_err() {
                     R2O_DISCOVERY_WORKERS_JOIN_FAILURES.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    R2O_DISCOVERY_WORKERS_JOINED.fetch_add(1, Ordering::Relaxed);
                 }
             } else {
                 index += 1;
@@ -24697,7 +24756,7 @@ group_block_proven: false,
 
     fn try_outcome(&mut self) -> Option<DiscoveryOutcome> {
         self.r2o_schedule_pending_rechecks();
-        let work = self.outcomes.try_recv().ok()?;
+        let work = self.outcomes.try_recv()?;
         let outcome = &work.outcome;
         let task_key = r2o_discovery_task_key(&outcome.target);
         let history = self
@@ -25414,10 +25473,10 @@ impl Drop for DiscoveryWorker {
         self.jobs.1.notify_all();
         for thread in self.threads.drain(..) {
             while !thread.is_finished() {
-                while self.outcomes.try_recv().is_ok() {}
+                while self.outcomes.try_recv().is_some() {}
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            while self.outcomes.try_recv().is_ok() {}
+            while self.outcomes.try_recv().is_some() {}
             let _ = thread.join();
         }
         // Каждому незакрытому поиску — один `shutdown` (активные, ждущие
@@ -29198,8 +29257,15 @@ impl ControlClient {
                             tracked_quic_bytes: tracked_quic,
                             tracked_tls_bytes: tracked_tls,
                             workers_running: measurements.active as u64,
-                            workers_live: (measurements.active + measurements.queued) as u64,
-                            workers_result_pending: measurements.queued as u64,
+                            workers_live: discovery.as_ref().map_or(0, |(worker, _, _, _)| {
+                                worker.worker_live.load(Ordering::Acquire) as u64
+                            }),
+                            workers_result_pending: discovery.as_ref().map_or(
+                                0,
+                                |(worker, _, _, _)| {
+                                    worker.outcomes.pending.load(Ordering::Relaxed) as u64
+                                },
+                            ),
                             workers_join_pending: discovery
                                 .as_ref()
                                 .map_or(0, |(worker, _, _, _)| {
@@ -51612,7 +51678,7 @@ mod tests {
     }
 
     fn r2o_test_discovery_worker_without_threads() -> super::DiscoveryWorker {
-        let (_sender, outcomes) = std::sync::mpsc::sync_channel(8);
+        let (_sender, outcomes) = super::r2o_discovery_outcome_channel(8);
         super::DiscoveryWorker {
             jobs: std::sync::Arc::new((
                 std::sync::Mutex::new(super::R2oDiscoveryQueue::default()),
@@ -66901,34 +66967,34 @@ group_block_proven: false,
                 )
             ));
             if mode == 1 {
-                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                let (sender, receiver) = super::r2o_discovery_outcome_channel(1);
                 worker.outcomes = receiver;
-                sender
-                    .send(super::R2oDiscoveryWorkOutcome {
-                        requested_target: target.clone(),
-                        outcome: super::DiscoveryOutcome {
-                            target: target.clone(),
-                            plan_text: None,
-                            detail: String::new(),
-                            queue_expired: false,
-                            address_failure: false,
-                            address_recheck_acknowledged: false,
-                            address_recheck_probes: 0,
-                            direct_clear: false,
-                            volume_recovery: false,
-                            budget_mark: 0,
-                            group_block_proven: false,
-                            transferred_own_plan: false,
-                            bound_plan_id: None,
-                            ech_origin: None,
-                            volume_fingerprint: None,
-                            volume_box_id: None,
-                            retry_after: None,
-                        },
-                        trigger_planned: true,
-                    })
-                    .unwrap();
+                assert!(sender.send(super::R2oDiscoveryWorkOutcome {
+                    requested_target: target.clone(),
+                    outcome: super::DiscoveryOutcome {
+                        target: target.clone(),
+                        plan_text: None,
+                        detail: String::new(),
+                        queue_expired: false,
+                        address_failure: false,
+                        address_recheck_acknowledged: false,
+                        address_recheck_probes: 0,
+                        direct_clear: false,
+                        volume_recovery: false,
+                        budget_mark: 0,
+                        group_block_proven: false,
+                        transferred_own_plan: false,
+                        bound_plan_id: None,
+                        ech_origin: None,
+                        volume_fingerprint: None,
+                        volume_box_id: None,
+                        retry_after: None,
+                    },
+                    trigger_planned: true,
+                }));
+                assert_eq!(worker.outcomes.pending.load(Ordering::Relaxed), 1);
                 assert!(worker.try_outcome().is_none());
+                assert_eq!(worker.outcomes.pending.load(Ordering::Relaxed), 0);
                 assert_eq!(
                     worker.client_hellos.lock().unwrap().get(&key),
                     Some(&event.client_hello)
@@ -67021,33 +67087,31 @@ group_block_proven: false,
             assert!(r2o_handle_client_shape_event(&mut worker, &event).is_some());
             assert!(cancel.load(Ordering::Relaxed));
 
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let (sender, receiver) = super::r2o_discovery_outcome_channel(1);
             worker.outcomes = receiver;
-            sender
-                .send(super::R2oDiscoveryWorkOutcome {
-                    requested_target: target.clone(),
-                    outcome: super::DiscoveryOutcome {
-                        target: target.clone(),
-                        plan_text: None,
-                        detail: String::new(),
-                        queue_expired: false,
-                        address_failure: false,
-                        address_recheck_acknowledged: false,
-                        address_recheck_probes: 0,
-                        direct_clear: false,
-                        volume_recovery: true,
-                        budget_mark: 0,
-                        group_block_proven: false,
-                        transferred_own_plan: false,
-                        bound_plan_id: None,
-                        ech_origin: None,
-                        volume_fingerprint: None,
-                        volume_box_id: None,
-                        retry_after: None,
-                    },
-                    trigger_planned: false,
-                })
-                .unwrap();
+            assert!(sender.send(super::R2oDiscoveryWorkOutcome {
+                requested_target: target.clone(),
+                outcome: super::DiscoveryOutcome {
+                    target: target.clone(),
+                    plan_text: None,
+                    detail: String::new(),
+                    queue_expired: false,
+                    address_failure: false,
+                    address_recheck_acknowledged: false,
+                    address_recheck_probes: 0,
+                    direct_clear: false,
+                    volume_recovery: true,
+                    budget_mark: 0,
+                    group_block_proven: false,
+                    transferred_own_plan: false,
+                    bound_plan_id: None,
+                    ech_origin: None,
+                    volume_fingerprint: None,
+                    volume_box_id: None,
+                    retry_after: None,
+                },
+                trigger_planned: false,
+            }));
             assert!(worker.try_outcome().is_none());
             let mut volume_searches = worker.volume_searches.lock().unwrap();
             let carried = volume_searches
@@ -74300,7 +74364,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn подтверждённый_отказ_повторно_ставит_цель_без_учёта_старого_охлаждения() {
-        use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool, mpsc};
+        use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
@@ -74310,7 +74374,7 @@ group_block_proven: false,
             shape: SHAPE_MODERN,
         };
         let failure_key = super::r2o_discovery_failure_key(&target);
-        let (outcome_sender, outcomes) = mpsc::sync_channel(1);
+        let (outcome_sender, outcomes) = super::r2o_discovery_outcome_channel(1);
         drop(outcome_sender);
         let mut worker = super::DiscoveryWorker {
             jobs: Arc::new((
