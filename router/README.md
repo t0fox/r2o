@@ -120,12 +120,12 @@ firewall для событий `nat` и `mangle`; при удалении неи
 firewall. Его состояние отображается в `status`.
 
 Остановить службы можно командой `/opt/etc/init.d/S99r2o stop`; команда
-`restart` запускает их снова. Для полного удаления запустите сценарий удаления
-от `root`:
+`restart` запускает их снова.
 
-```sh
-wget -qO- https://raw.githubusercontent.com/t0fox/r2o/main/scripts/uninstall.sh | sh
-```
+## Удаление
+
+Для полного удаления выполните команду из основного README в консоли роутера
+от `root`. [Команда удаления](../README.md#удаление)
 
 Сценарий использует текущие проверки удаления и запрашивает подтверждение
 в терминале. Он остановит службы R2O через доступный адаптер, удалит правила R2O и
@@ -138,17 +138,7 @@ Telegram, затем runtime и весь `/opt/r2o`, включая конфиг
 официальных выпусков. Установленные через `opkg` или `apk` системные пакеты
 остаются. Скопируйте нужные настройки и каталог решений до удаления.
 
-Если установлен `curl`, ту же команду можно выполнить так:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/t0fox/r2o/main/scripts/uninstall.sh | sh
-```
-
-Для автоматического запуска без вопроса добавьте `--yes`:
-
-```sh
-wget -qO- https://raw.githubusercontent.com/t0fox/r2o/main/scripts/uninstall.sh | sh -s -- --yes
-```
+## Платформы и конфигурация
 
 Для OpenWrt MIPS32r2 с musl укажите `mipsel-openwrt-musl` вместо `mipsel`.
 Для OpenWrt ARM64 с musl укажите `aarch64-openwrt-musl`. Установщик сохраняет

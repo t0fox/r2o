@@ -35,6 +35,12 @@ case "$1" in
         cat "$R2O_BOOTSTRAP_TEST/get"
         exit
         ;;
+    https://t0fox.github.io/r2o/uninstall)
+        [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" = empty ] && exit 0
+        cp "$R2O_BOOTSTRAP_TEST/scripts/uninstall.sh" "${output:?}"
+        [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" = ok ] || exit 18
+        exit 0
+        ;;
     https://raw.githubusercontent.com/*)
         [ "${R2O_TEST_OFFLINE:-0}" = 0 ] || exit 28
         url=$1 ;;
@@ -94,3 +100,22 @@ sh -c "$entry"
 grep -q '^apk -U add curl ca-bundle$' "$work/packages"
 grep -q '^opkg install curl ca-bundle$' "$work/packages"
 printf '%s\n' 'проверены команда README, обе платформы, две закреплённые суммы и резервные источники'
+
+entry=$(awk '/^\(export .*t0fox\.github\.io\/r2o\/uninstall/{print; exit}' "$ROOT/README.md")
+[ -n "$entry" ]
+entry_yes="${entry%')'} --yes)"
+export R2O_DIR="$work/r2o" R2O_RUNTIME_DIR="$work/runtime/r2o"
+export R2O_INIT_DIR="$work/init" R2O_OPENWRT_INIT_DIR="$work/openwrt-init" R2O_NDM_DIR="$work/ndm"
+mkdir -p "$R2O_DIR/.integration"
+printf 'R2O-RELEASE-SLOTS-1\ntest\n-\n' > "$R2O_DIR/release-slots"
+printf '%s\n' R2O-INTEGRATION-STOPPED-1 > "$R2O_DIR/.integration/stopped"
+for response in empty incomplete; do
+    if R2O_TEST_UNINSTALL_RESPONSE="$response" sh -c "$entry_yes"; then
+        echo 'удаление запустилось после неуспешной загрузки' >&2
+        exit 1
+    fi
+    [ -d "$R2O_DIR" ]
+done
+sh -c "$entry_yes"
+[ ! -e "$R2O_DIR" ]
+printf '%s\n' 'проверены команда удаления из README и отказ при ошибке загрузки'

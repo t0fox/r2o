@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-if [ -x /opt/bin/opkg ]; then
-    # Штатная консоль KeeneticOS не всегда добавляет команды Entware в PATH.
+if [ -d /opt/bin ]; then
+    # Команды Entware нужны и при частичном удалении, когда opkg уже отсутствует.
     export PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}:/opt/bin:/opt/sbin:/opt/usr/bin:/opt/usr/sbin"
 fi
 ROOT=${R2O_DIR:-/opt/r2o}

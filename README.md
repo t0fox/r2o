@@ -198,17 +198,15 @@ R2O использует собственную подписанную лент�
 
 ## Удаление
 
-```sh
-wget -qO- https://raw.githubusercontent.com/t0fox/r2o/main/scripts/uninstall.sh | sh
-```
-
-Удаление требует подтверждения, останавливает службы и очищает принадлежащие R2O правила и файлы, включая конфигурацию, найденные стратегии и логи. Системные пакеты остаются. Для автоматического подтверждения добавьте `--yes`:
+Сохраните нужные настройки и стратегии. На Keenetic с Entware и на OpenWrt скопируйте команду в консоль роутера от `root`.
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/t0fox/r2o/main/scripts/uninstall.sh | sh -s -- --yes
+(export PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}:/opt/bin:/opt/usr/bin"; f=$(mktemp /tmp/r2o-uninstall.XXXXXX) || exit 1; trap 'rm -f "$f"' EXIT; curl -qfsS -o "$f" https://t0fox.github.io/r2o/uninstall && [ -s "$f" ] && /bin/sh "$f")
 ```
 
-Сохраните нужные данные перед удалением. [Подробная инструкция](router/README.md).
+Сценарий запрашивает подтверждение, останавливает службы и удаляет файлы и правила R2O, включая конфигурацию, найденные стратегии и логи. Системные пакеты остаются. Для запуска без подтверждения замените `/bin/sh "$f"` на `/bin/sh "$f" --yes`.
+
+[Подробная инструкция](router/README.md#удаление)
 
 ## Архитектура
 
