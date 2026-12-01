@@ -886,13 +886,15 @@ impl NamePlans {
         // Временная endpoint-проба, установленная по SYN до ClientHello, должна
         // применяться и к потоку с SNI: иначе первый ClientHello успевает уйти
         // без плана и DPI запоминает адрес как неудачный.
-        if let Some(plan) = self.find_tcp_endpoint_probe(
-            view.dst,
-            view.family,
-            shape,
-            tcp.source_port,
-            tcp.destination_port,
-        ) {
+        if sni.is_none()
+            && let Some(plan) = self.find_tcp_endpoint_probe(
+                view.dst,
+                view.family,
+                shape,
+                tcp.source_port,
+                tcp.destination_port,
+            )
+        {
             return Some(plan);
         }
         let Some(sni) = sni else {
