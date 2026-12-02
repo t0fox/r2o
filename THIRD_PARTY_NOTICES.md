@@ -28,6 +28,18 @@ Rust-алгоритмы прокси и его тестовые сценарии
 платформенного адаптера; дополнительно сохранены модули локальной идентичности
 и прямого Meta DNS. Исходный репозиторий и его рабочая копия не изменялись.
 
+## Cloudflare Worker для Telegram
+
+- [`docs/telegram-cloudflare/worker.js`](docs/telegram-cloudflare/worker.js) —
+  неизменённый исходник из D2O, ревизия `267d719f1ff1fa7f631c0171ced6b3f3adab3459`,
+  путь `telegram/cloudflare/worker.js`, blob `e600ab7fda2092a7d4727e9c682f38c13d4255a4`.
+- Исходник основан на [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/EN/CfWorker.md), MIT, Copyright (c) 2026 Flowseal.
+  Полное уведомление сохранено в самом JS-файле.
+- Скриншоты в [гайде](docs/telegram-cloudflare/README.md) подключены по исходным ссылкам
+  из [руководства Flowseal](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfWorker.md);
+  [лицензия источника](https://github.com/Flowseal/tg-ws-proxy/blob/main/LICENSE) — MIT.
+- Worker развёртывается пользователем отдельно; в сборку роутера он не включается.
+
 ## Поведенческий эталон r2o
 
 - Исходный репозиторий: `t0fox/r2o`, ревизия
