@@ -79,6 +79,29 @@ mod app {
     static R2O_EMITTED_LATE: R2oAtomicU64 = R2oAtomicU64::new(0);
     static R2O_STALE_DEFERRED: R2oAtomicU64 = R2oAtomicU64::new(0);
 
+    const R2O_SYN_EVENT_CAPACITY: usize = 256;
+    const R2O_SYN_EVENT_TTL: Duration = Duration::from_secs(10);
+    type R2oSynEventKey = ([u8; r2k_core::control::KEY_LEN], u32);
+
+    fn r2o_remember_syn_notification(
+        events: &mut HashMap<R2oSynEventKey, Instant>,
+        key: R2oSynEventKey,
+        now: Instant,
+        send: impl FnOnce() -> bool,
+    ) {
+        // Возраст совпадения учитывается и в неполном кэше.
+        let fresh = |seen: Instant| now.saturating_duration_since(seen) < R2O_SYN_EVENT_TTL;
+        if events.get(&key).is_some_and(|&seen| fresh(seen)) {
+            return;
+        }
+        if events.len() >= R2O_SYN_EVENT_CAPACITY {
+            events.retain(|_, seen| fresh(*seen));
+        }
+        if events.len() < R2O_SYN_EVENT_CAPACITY && send() {
+            events.insert(key, now);
+        }
+    }
+
     fn r2o_note_counter(counter: &R2oAtomicU64, by: u64) {
         counter.fetch_add(by, Ordering::Relaxed);
     }
@@ -1851,7 +1874,7 @@ mod app {
         let mut pending_applied = HashMap::<FlowTicket, PendingApplied>::new();
         let mut pending_udp_releases = HashMap::<FlowTicket, PendingUdpRelease>::new();
         let mut holding = HoldTable::default();
-        let mut syn_events: HashMap<[u8; r2k_core::control::KEY_LEN], Instant> = HashMap::new();
+        let mut syn_events = HashMap::new();
         let mut tcp_sessions = TcpSessions::try_with_capacity(options.flow_capacity)?;
         let mut conntrack = None;
         let mut ct_up = false;
@@ -3332,33 +3355,34 @@ mod app {
                         if !controller_probe
                             && packet_mode == RuntimeMode::Apply
                             && tls_destination_port == 443
+                            && options.control_wire == r2k_core::control::WireProfile::V48
                             && let Some(view) = packet_view.as_ref()
                             && let Some(tcp) = view.tcp_segment(bytes)
                             && tcp.flags & 0x02 != 0
                             && tcp.flags & 0x10 == 0
+                            && let Some(control) =
+                                control.as_mut().filter(|control| control.is_connected())
                             && let Some(key) =
                                 r2o_datapath::control::flow_journal_key_for_packet(bytes)
                         {
-                            if syn_events.len() >= 256 {
-                                syn_events.retain(|_, seen| {
-                                    now.saturating_duration_since(*seen)
-                                        < std::time::Duration::from_secs(10)
-                                });
-                            }
-                            if syn_events.len() < 256 && !syn_events.contains_key(&key) {
-                                syn_events.insert(key, now);
-                                let low_port = u16::from_be_bytes([key[33], key[34]]);
-                                let event = R2oTcpSynEvent {
-                                    key,
-                                    client_is_low: tcp.source_port == low_port,
-                                };
-                                if let Some(body) = event.event_body()
-                                    && let Some(control) =
-                                        control.as_mut().filter(|control| control.is_connected())
-                                {
-                                    let _ = control.try_send_event(EVENT_R2O_TCP_SYN, &body);
-                                }
-                            }
+                            r2o_remember_syn_notification(
+                                &mut syn_events,
+                                (key, tcp.sequence),
+                                now,
+                                || {
+                                    let low_port = u16::from_be_bytes([key[33], key[34]]);
+                                    let event = R2oTcpSynEvent {
+                                        key,
+                                        client_is_low: tcp.source_port == low_port,
+                                    };
+                                    event.event_body().is_some_and(|body| {
+                                        matches!(
+                                            control.try_send_event(EVENT_R2O_TCP_SYN, &body),
+                                            Ok(true)
+                                        )
+                                    })
+                                },
+                            );
                         }
                         let tls_host = tcp_hello_from_packet(bytes).and_then(|hello| hello.host);
                         let tls_address = packet_view.as_ref().map(|view| view.dst);
@@ -7695,6 +7719,66 @@ mod app {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn syn_notification_cache_uses_the_sequence_and_expires_below_capacity() {
+            use super::{Duration, HashMap, Instant, r2o_remember_syn_notification};
+
+            let now = Instant::now();
+            let flow = [0; r2k_core::control::KEY_LEN];
+            let first = (flow, 3000);
+            let second = (flow, 3001);
+            let mut events = HashMap::new();
+
+            r2o_remember_syn_notification(&mut events, first, now, || true);
+            r2o_remember_syn_notification(&mut events, first, now + Duration::from_secs(9), || {
+                panic!("повтор того же SYN ещё в кэше")
+            });
+            r2o_remember_syn_notification(
+                &mut events,
+                second,
+                now + Duration::from_secs(9),
+                || true,
+            );
+            assert_eq!(events[&second], now + Duration::from_secs(9));
+            r2o_remember_syn_notification(
+                &mut events,
+                first,
+                now + Duration::from_secs(10),
+                || true,
+            );
+            assert_eq!(events[&first], now + Duration::from_secs(10));
+        }
+
+        #[test]
+        fn syn_notification_cache_retries_rejected_frames_and_respects_capacity() {
+            use super::{
+                Duration, HashMap, Instant, R2O_SYN_EVENT_CAPACITY, r2o_remember_syn_notification,
+            };
+
+            let now = Instant::now();
+            let flow = [0; r2k_core::control::KEY_LEN];
+            let first = (flow, 0);
+            let mut events = HashMap::new();
+            r2o_remember_syn_notification(&mut events, first, now, || false);
+            assert!(events.is_empty());
+            r2o_remember_syn_notification(&mut events, first, now, || true);
+            assert_eq!(events[&first], now);
+            for sequence in 1..R2O_SYN_EVENT_CAPACITY as u32 {
+                events.insert((flow, sequence), now);
+            }
+
+            let next = (flow, R2O_SYN_EVENT_CAPACITY as u32);
+            r2o_remember_syn_notification(&mut events, next, now + Duration::from_secs(9), || {
+                panic!("свежие записи заняли все места")
+            });
+            assert_eq!(events.len(), R2O_SYN_EVENT_CAPACITY);
+            r2o_remember_syn_notification(&mut events, next, now + Duration::from_secs(10), || {
+                true
+            });
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[&next], now + Duration::from_secs(10));
+        }
+
         #[test]
         fn nfq_latency_reports_upper_bounds_for_nearest_ranks() {
             let mut latency = super::NfqLatency::new();
