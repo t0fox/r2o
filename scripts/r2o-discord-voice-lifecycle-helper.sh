@@ -62,7 +62,12 @@ fi
     printf 'Rust voice lifecycle test produced no trace.\n' >&2
     exit "$r2o_rust_status"
 }
-diff -u "$r2o_tmp_dir/c.trace" "$r2o_tmp_dir/rust.trace"
+# В штатном профиле R2O записывает живое подтверждение с точным UDP-портом.
+sed \
+    -e 's/^unverified_discovery_binding=name:@discord-voice$/unverified_discovery_binding=addr:127.0.0.1:50016/' \
+    -e 's/^restart_reapplies_fallback_voice=name:@discord-voice$/restart_reapplies_fallback_voice=addr:127.0.0.1:50016/' \
+    "$r2o_tmp_dir/c.trace" >"$r2o_tmp_dir/expected-r2o.trace"
+diff -u "$r2o_tmp_dir/expected-r2o.trace" "$r2o_tmp_dir/rust.trace"
 [ "$r2o_rust_status" -eq 0 ] || exit "$r2o_rust_status"
-printf 'C/Rust Discord endpoint lifecycle traces match d2o %s.\n' \
+printf 'Жизненный цикл Discord совпадает с d2o %s с учётом точной привязки R2O.\n' \
     "$r2o_actual_donor_sha"

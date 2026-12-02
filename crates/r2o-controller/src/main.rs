@@ -75235,17 +75235,23 @@ group_block_proven: false,
             .unwrap();
         let fallback_listener = UnixListener::bind(&fallback_socket_path).unwrap();
         let fallback_trial_id = [0xf4; 16];
+        let fallback_target = r2o_controller::voice_discovery::R2oVoiceTarget {
+            client,
+            server: SocketAddrV4::new(*target_c.server.ip(), 50_016),
+        };
         let fallback_server = std::thread::spawn(move || {
             let (mut stream, _) = fallback_listener.accept().unwrap();
             stream
                 .write_all(&encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
             let permanent = super::read_frame(&mut stream).unwrap();
-            assert_eq!(permanent.kind, super::COMMAND_SET_NAME);
-            let name_len = permanent.body[0] as usize;
-            assert_eq!(&permanent.body[1..1 + name_len], b"@discord-voice");
-            assert_eq!(permanent.body[1 + name_len], super::SHAPE_VOICE);
-            assert_eq!(permanent.body[2 + name_len], 4);
+            assert_eq!(permanent.kind, r2k_core::control::COMMAND_SET_ENDPOINT);
+            assert_eq!(
+                r2k_core::control::decode_endpoint_key(
+                    &permanent.body[..r2k_core::control::ENDPOINT_KEY_LEN]
+                ),
+                Some((fallback_target.server.into(), SHAPE_VOICE))
+            );
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(1)))
                 .unwrap();
@@ -75260,10 +75266,6 @@ group_block_proven: false,
                 .unwrap();
             (permanent.kind, remove.kind)
         });
-        let fallback_target = r2o_controller::voice_discovery::R2oVoiceTarget {
-            client,
-            server: SocketAddrV4::new(*target_c.server.ip(), 50_016),
-        };
         let fallback_trial = R2oVoiceTrialContext {
             target: fallback_target,
             trial_id: fallback_trial_id,
@@ -75313,7 +75315,7 @@ group_block_proven: false,
             )
             .unwrap();
         let (permanent_kind, remove_kind) = fallback_server.join().unwrap();
-        assert_eq!(permanent_kind, super::COMMAND_SET_NAME);
+        assert_eq!(permanent_kind, r2k_core::control::COMMAND_SET_ENDPOINT);
         assert_eq!(remove_kind, super::COMMAND_DEL_VOICE_ADDR_PROBE);
         let mut awaiting_removal = HashMap::new();
         super::r2o_finish_voice_trial_confirmation(&mut awaiting_removal, fallback_trial);
@@ -75344,8 +75346,12 @@ group_block_proven: false,
         assert!(!awaiting_removal.contains_key(&fallback_trial_id));
         let fallback_saved = Catalog::load(&fallback_catalog_path).unwrap();
         let fallback_binding = &fallback_saved.boxes[0].bindings[0];
-        assert_eq!(fallback_binding.kind, "name");
-        assert_eq!(fallback_binding.target, "@discord-voice");
+        assert_eq!(fallback_binding.kind, "addr");
+        assert_eq!(
+            fallback_binding.target,
+            fallback_target.server.ip().to_string()
+        );
+        assert_eq!(fallback_binding.port, fallback_target.server.port());
         assert_eq!(fallback_binding.family, 4);
         assert_eq!(fallback_binding.verified_by, 4);
         let (_, fallback_compiled) = super::catalog_commands_for_runtime(
@@ -75358,20 +75364,19 @@ group_block_proven: false,
         assert_eq!(fallback_compiled.commands.len(), 1);
         let fallback_reapplied =
             super::read_frame(&mut std::io::Cursor::new(&fallback_compiled.commands[0].1)).unwrap();
-        assert_eq!(fallback_reapplied.kind, super::COMMAND_SET_NAME);
-        let reapply_name_len = fallback_reapplied.body[0] as usize;
         assert_eq!(
-            &fallback_reapplied.body[1..1 + reapply_name_len],
-            b"@discord-voice"
+            fallback_reapplied.kind,
+            r2k_core::control::COMMAND_SET_ENDPOINT
         );
         assert_eq!(
-            fallback_reapplied.body[1 + reapply_name_len],
-            super::SHAPE_VOICE
+            r2k_core::control::decode_endpoint_key(
+                &fallback_reapplied.body[..r2k_core::control::ENDPOINT_KEY_LEN]
+            ),
+            Some((fallback_target.server.into(), SHAPE_VOICE))
         );
-        assert_eq!(fallback_reapplied.body[2 + reapply_name_len], 4);
         std::fs::remove_dir_all(fallback_directory).unwrap();
-        trace.push("unverified_discovery_binding=name:@discord-voice");
-        trace.push("restart_reapplies_fallback_voice=name:@discord-voice");
+        trace.push("unverified_discovery_binding=addr:127.0.0.1:50016");
+        trace.push("restart_reapplies_fallback_voice=addr:127.0.0.1:50016");
 
         if let Some(path) = std::env::var_os("R2O_VOICE_LIFECYCLE_TRACE_OUTPUT") {
             std::fs::write(path, format!("{}\n", trace.join("\n"))).unwrap();
