@@ -47,9 +47,36 @@ pub fn r2o_save_confirmed_voice_binding(
         r2o_catalog,
         "addr",
         &r2o_server.to_string(),
+        0,
         r2o_text,
         r2o_now,
         r2o_verified_by,
+    )
+}
+
+pub fn r2o_save_confirmed_voice_endpoint_binding(
+    catalog: &mut crate::catalog::Catalog,
+    server: std::net::SocketAddrV4,
+    text: &str,
+    now: i64,
+    verified_by: u8,
+) -> Result<String, String> {
+    if server.port() == 0 {
+        return Err("точная голосовая привязка требует ненулевой UDP-порт".into());
+    }
+    if crate::discovery::has_confirmed_voice_endpoint_matching(catalog, server.into(), |binding| {
+        binding.input != 2
+    }) {
+        return Err("на этом UDP-порту уже подтверждён отдельный голосовой план".into());
+    }
+    r2o_save_confirmed_voice_binding_for_target(
+        catalog,
+        "addr",
+        &server.ip().to_string(),
+        server.port(),
+        text,
+        now,
+        verified_by,
     )
 }
 
@@ -63,10 +90,22 @@ pub fn r2o_save_confirmed_voice_name_binding(
         r2o_catalog,
         "name",
         "@discord-voice",
+        0,
         r2o_text,
         r2o_now,
         r2o_verified_by,
     )
+}
+
+pub fn r2o_legacy_auto_voice_binding(binding: &crate::catalog::Binding) -> bool {
+    binding.port == 0
+        && binding.transport == 17
+        && binding.family == 4
+        && binding.shape == r2k_core::control::SHAPE_VOICE
+        && binding.input == 2
+        && matches!(binding.verified_by, 3..=5)
+        && (binding.kind == "addr"
+            || (binding.kind == "name" && binding.target == "@discord-voice"))
 }
 
 pub fn r2o_voice_binding_address_scoped(
@@ -87,6 +126,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
     r2o_catalog: &mut crate::catalog::Catalog,
     r2o_kind: &str,
     r2o_target: &str,
+    port: u16,
     r2o_text: &str,
     r2o_now: i64,
     r2o_verified_by: u8,
@@ -142,6 +182,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
         for r2o_binding in &r2o_box.bindings {
             if r2o_binding.kind == r2o_kind
                 && r2o_binding.target == r2o_target
+                && r2o_binding.port == port
                 && r2o_binding.transport == 17
                 && r2o_binding.family == 4
                 && r2o_binding.shape == r2k_core::control::SHAPE_VOICE
@@ -153,6 +194,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
         r2o_box.bindings.retain(|r2o_binding| {
             !(r2o_binding.kind == r2o_kind
                 && r2o_binding.target == r2o_target
+                && r2o_binding.port == port
                 && r2o_binding.transport == 17
                 && r2o_binding.family == 4
                 && r2o_binding.shape == r2k_core::control::SHAPE_VOICE
@@ -190,6 +232,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
         confirmed: r2o_now,
         successes: r2o_prior_successes.saturating_add(1),
         enabled: true,
+        port,
         transport: 17,
         family: 4,
         shape: r2k_core::control::SHAPE_VOICE,

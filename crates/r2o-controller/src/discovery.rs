@@ -2316,6 +2316,9 @@ pub fn add_confirmed_stun_endpoint_binding(
     if now < 0 {
         return Err("недопустимое время подтверждения STUN".into());
     }
+    if has_confirmed_voice_endpoint_matching(catalog, endpoint, |binding| binding.input == 2) {
+        return Err("на этом UDP-порту уже подтверждён голосовой план Discovery".into());
+    }
     let family = if endpoint.is_ipv4() { 4 } else { 6 };
     let canonical = canonical_plan_text(source_text)?;
     let plan_id = stable_plan_id(family, shape, &canonical);
@@ -2347,7 +2350,15 @@ pub fn add_confirmed_stun_endpoint_binding(
     Ok(plan_id)
 }
 
-pub fn has_confirmed_stun_endpoint(catalog: &Catalog, endpoint: std::net::SocketAddr) -> bool {
+pub fn has_confirmed_voice_endpoint(catalog: &Catalog, endpoint: std::net::SocketAddr) -> bool {
+    has_confirmed_voice_endpoint_matching(catalog, endpoint, |_| true)
+}
+
+pub(crate) fn has_confirmed_voice_endpoint_matching(
+    catalog: &Catalog,
+    endpoint: std::net::SocketAddr,
+    matches_source: impl Fn(&Binding) -> bool,
+) -> bool {
     let target = endpoint.ip().to_string();
     let family = if endpoint.is_ipv4() { 4 } else { 6 };
     catalog.boxes.iter().any(|record| {
@@ -2361,7 +2372,8 @@ pub fn has_confirmed_stun_endpoint(catalog: &Catalog, endpoint: std::net::Socket
                 && binding.port != 0
                 && binding.enabled
                 && binding.level >= 3
-                && binding.verified_by == 3
+                && matches!(binding.verified_by, 3 | 4)
+                && matches_source(binding)
                 && binding.recheck_since.unwrap_or(0) == 0
                 && record
                     .plans

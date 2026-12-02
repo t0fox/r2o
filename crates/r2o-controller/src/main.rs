@@ -4521,6 +4521,12 @@ fn catalog_commands_with_send_cap(
             if binding.kind == "raw" {
                 continue;
             }
+            if r2o_control_wire() == control::WireProfile::V48
+                && r2o_controller::voice_discovery::r2o_legacy_auto_voice_binding(binding)
+            {
+                // Старый автоматический результат не содержит подтверждённого порта.
+                continue;
+            }
             if binding.kind == "tcpord" {
                 let Some(saved) = plans_by_id.get(binding.plan_id.as_str()) else {
                     skipped += 1;
@@ -19410,9 +19416,14 @@ impl Drop for R2oVoiceDiscoveryWorker {
 #[cfg(unix)]
 fn r2o_known_voice_discovery_prefix(
     catalog: &Catalog,
-    server: std::net::Ipv4Addr,
+    endpoint: std::net::SocketAddrV4,
 ) -> Option<[u8; 20]> {
-    let server = server.to_string();
+    let server = endpoint.ip().to_string();
+    let port = if r2o_control_wire() == control::WireProfile::V48 {
+        endpoint.port()
+    } else {
+        0
+    };
     catalog.boxes.iter().find_map(|box_record| {
         box_record.bindings.iter().find_map(|binding| {
             if !binding.enabled
@@ -19421,6 +19432,7 @@ fn r2o_known_voice_discovery_prefix(
                 || binding.level < 3
                 || binding.kind != "addr"
                 || binding.target != server
+                || binding.port != port
                 || binding.transport != 17
                 || binding.family != 4
                 || binding.shape != SHAPE_VOICE
@@ -28699,12 +28711,22 @@ impl ControlClient {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        let address_scoped = r2o_controller::voice_discovery::r2o_voice_binding_address_scoped(
-            verified_by,
-            trial.discovery_verified,
-        )
-        .map_err(|error| format!("не удалось сохранить голосовую привязку: {error}"))?;
-        let plan_id = if address_scoped {
+        let endpoint_scoped = r2o_control_wire() == control::WireProfile::V48;
+        let address_scoped = !endpoint_scoped
+            && r2o_controller::voice_discovery::r2o_voice_binding_address_scoped(
+                verified_by,
+                trial.discovery_verified,
+            )
+            .map_err(|error| format!("не удалось сохранить голосовую привязку: {error}"))?;
+        let plan_id = if endpoint_scoped {
+            r2o_controller::voice_discovery::r2o_save_confirmed_voice_endpoint_binding(
+                &mut updated,
+                trial.target.server,
+                &trial.plan_text,
+                now,
+                verified_by,
+            )
+        } else if address_scoped {
             r2o_controller::voice_discovery::r2o_save_confirmed_voice_binding(
                 &mut updated,
                 *trial.target.server.ip(),
@@ -28722,7 +28744,9 @@ impl ControlClient {
         }
         .map_err(|error| format!("не удалось сохранить голосовую привязку: {error}"))?;
         let plan_records = compile_text(&trial.plan_text)?;
-        let command = if address_scoped {
+        let command = if endpoint_scoped {
+            control::encode_set_endpoint(trial.target.server.into(), SHAPE_VOICE, &plan_records)?
+        } else if address_scoped {
             encode_set_voice_addr(*trial.target.server.ip(), &plan_records)?
         } else {
             encode_set_name("@discord-voice", SHAPE_VOICE, 4, &plan_records)?
@@ -28758,7 +28782,9 @@ impl ControlClient {
         };
         println!(
             "Ответ {proof_name} подтверждён: {} план {plan_id} сохранён; качество и слышимость аудио отдельно не измерялись",
-            if address_scoped {
+            if endpoint_scoped {
+                format!("точный для {}", trial.target.server)
+            } else if address_scoped {
                 format!("адресный для {}", trial.target.server.ip())
             } else {
                 "общий @discord-voice".into()
@@ -28791,12 +28817,12 @@ impl ControlClient {
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
         use r2o_controller::discovery::{
-            add_confirmed_stun_endpoint_binding, has_confirmed_stun_endpoint,
+            add_confirmed_stun_endpoint_binding, has_confirmed_voice_endpoint,
         };
 
         let (_lock, previous) =
             locked_catalog_for_persistence(path, catalog, persistence.as_deref())?;
-        if has_confirmed_stun_endpoint(&previous, server) {
+        if has_confirmed_voice_endpoint(&previous, server) {
             *catalog = previous;
             return Ok(());
         }
@@ -31536,9 +31562,13 @@ impl ControlClient {
                         r2o_finish_voice_trial_removal(&mut r2o_voice_trials, ack);
                         continue;
                     }
-                    if ack.command == COMMAND_SET_VOICE_ADDR && !ack.ok {
+                    if matches!(
+                        ack.command,
+                        COMMAND_SET_VOICE_ADDR | control::COMMAND_SET_ENDPOINT
+                    ) && !ack.ok
+                    {
                         eprintln!(
-                            "датапат отказал в постоянном адресном voice-плане ({}); привязка сохранена для повтора",
+                            "датапат отказал в постоянной адресной привязке ({}); сохранённый план можно применить повторно",
                             ack_reason_text(ack.reason)
                         );
                     }
@@ -31763,7 +31793,7 @@ impl ControlClient {
                         && *measure_mark != probe_mark
                         && control::encode_delete_endpoint(client, SHAPE_VOICE).is_ok()
                         && control::encode_delete_endpoint(server, SHAPE_VOICE).is_ok()
-                        && !r2o_controller::discovery::has_confirmed_stun_endpoint(catalog, server)
+                        && !r2o_controller::discovery::has_confirmed_voice_endpoint(catalog, server)
                         && !stun_trials.values().any(|trial| trial.server == server)
                         && !stun_pending
                             .iter()
@@ -31877,10 +31907,8 @@ impl ControlClient {
                             if let (Some(r2o_worker), Some((_, catalog, _, _))) =
                                 (&mut voice_discovery, &discovery)
                             {
-                                let r2o_known_prefix = r2o_known_voice_discovery_prefix(
-                                    catalog,
-                                    *r2o_target.server.ip(),
-                                );
+                                let r2o_known_prefix =
+                                    r2o_known_voice_discovery_prefix(catalog, r2o_target.server);
                                 r2o_worker.queue_after_new_session_with_flow(
                                     r2o_target,
                                     r2o_known_prefix,
@@ -31917,7 +31945,7 @@ impl ControlClient {
                             Err(VoiceAdmissionRejection::ActiveTrial)
                         } else {
                             let r2o_known_prefix =
-                                r2o_known_voice_discovery_prefix(catalog, *r2o_target.server.ip());
+                                r2o_known_voice_discovery_prefix(catalog, r2o_target.server);
                             r2o_worker.queue_after_new_session_with_flow(
                                 r2o_target,
                                 r2o_known_prefix,
@@ -47049,11 +47077,11 @@ mod tests {
     };
     use r2k_core::control::{
         Ack, BindingContext, COMMAND_DEL_NAME_PROBE, COMMAND_DEL_VOICE_ADDR_PROBE,
-        COMMAND_SET_NAME, COMMAND_SET_NAME_BOUND, COMMAND_SET_NAME_PROBE, COMMAND_SET_VOICE_ADDR,
-        EVENT_APPLIED, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_VOICE_SUSPECT, Frame,
-        HelloEvent, HttpResponseEvent, KEY_LEN, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_HTTP,
-        SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE, encode_ack, encode_ack_for_trial,
-        encode_frame, encode_greeting, read_frame,
+        COMMAND_SET_NAME, COMMAND_SET_NAME_BOUND, COMMAND_SET_NAME_PROBE, EVENT_APPLIED,
+        EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_VOICE_SUSPECT, Frame, HelloEvent,
+        HttpResponseEvent, KEY_LEN, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_HTTP, SHAPE_LEGACY,
+        SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE, encode_ack, encode_ack_for_trial, encode_frame,
+        encode_greeting, read_frame,
     };
     use r2k_core::plan::{PLAN_MAGIC, Plan};
     use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Fingerprint, Signal};
@@ -73744,10 +73772,11 @@ group_block_proven: false,
     fn каталог_собирает_подтверждённую_адресную_voice_привязку() {
         let prefix = r2k_core::stun::binding_request([0x35; 12]);
         let text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
+        let endpoint: std::net::SocketAddrV4 = "198.51.100.21:50004".parse().unwrap();
         let mut catalog = Catalog::default();
-        r2o_controller::voice_discovery::r2o_save_confirmed_voice_binding(
+        r2o_controller::voice_discovery::r2o_save_confirmed_voice_endpoint_binding(
             &mut catalog,
-            "198.51.100.21".parse().unwrap(),
+            endpoint,
             &text,
             1_800_000_001,
             4,
@@ -73758,18 +73787,20 @@ group_block_proven: false,
         assert_eq!(compiled.skipped, 0);
         assert_eq!(compiled.commands.len(), 1);
         let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
-        assert_eq!(command.kind, r2k_core::control::COMMAND_SET_ADDR);
-        assert_eq!(command.body[0], 4);
-        assert_eq!(&command.body[1..5], &[198, 51, 100, 21]);
-        assert_eq!(command.body[17], SHAPE_VOICE);
-        let plan = Plan::parse(&command.body[18..]).unwrap();
+        assert_eq!(command.kind, r2k_core::control::COMMAND_SET_ENDPOINT);
+        let (key, records) = command.body.split_at(r2k_core::control::ENDPOINT_KEY_LEN);
+        assert_eq!(
+            r2k_core::control::decode_endpoint_key(key),
+            Some((endpoint.into(), SHAPE_VOICE))
+        );
+        let plan = Plan::parse(records).unwrap();
         assert_eq!(plan.transport, 17);
         assert_eq!(plan.proto, r2k_core::plan::PROTO_VOICE);
     }
 
     #[cfg(unix)]
     #[test]
-    fn каталог_восстанавливает_явную_voice_форму_как_donor() {
+    fn каталог_не_устанавливает_старую_автоматическую_voice_привязку_без_порта() {
         let prefix = r2k_core::stun::binding_request([0x94; 12]);
         let text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
 
@@ -73786,6 +73817,12 @@ group_block_proven: false,
             catalog.boxes[0].bindings[0].verified_by = verified_by;
 
             let compiled = catalog_commands(&catalog).unwrap();
+            assert!(compiled.commands.is_empty());
+            assert_eq!(compiled.skipped, 0);
+            assert_eq!(catalog.boxes[0].bindings.len(), 1);
+
+            catalog.boxes[0].bindings[0].input = 1;
+            let compiled = catalog_commands(&catalog).unwrap();
             assert_eq!(compiled.commands.len(), 1);
             assert_eq!(compiled.skipped, 0);
             let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
@@ -73795,6 +73832,20 @@ group_block_proven: false,
             assert_eq!(plan.transport, 17);
             assert_eq!(plan.proto, r2k_core::plan::PROTO_VOICE);
         }
+        let mut catalog = Catalog::default();
+        r2o_controller::voice_discovery::r2o_save_confirmed_voice_name_binding(
+            &mut catalog,
+            &text,
+            1_800_000_001,
+            4,
+        )
+        .unwrap();
+        assert!(catalog_commands(&catalog).unwrap().commands.is_empty());
+        catalog.boxes[0].bindings[0].input = 1;
+        let compiled = catalog_commands(&catalog).unwrap();
+        assert_eq!(compiled.commands.len(), 1);
+        let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
+        assert_eq!(command.kind, COMMAND_SET_NAME);
     }
 
     #[cfg(unix)]
@@ -73802,20 +73853,35 @@ group_block_proven: false,
     fn известный_voice_discovery_prefix_принимает_только_подтверждение_discovery() {
         let prefix = r2k_core::stun::binding_request([0xa7; 12]);
         let text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
-        let server = "198.51.100.22".parse().unwrap();
+        let server: std::net::SocketAddrV4 = "198.51.100.22:50004".parse().unwrap();
         let mut catalog = Catalog::default();
         r2o_controller::voice_discovery::r2o_save_confirmed_voice_binding(
             &mut catalog,
-            server,
+            *server.ip(),
             &text,
             1_800_000_002,
+            4,
+        )
+        .unwrap();
+        assert!(super::r2o_known_voice_discovery_prefix(&catalog, server).is_none());
+
+        r2o_controller::voice_discovery::r2o_save_confirmed_voice_endpoint_binding(
+            &mut catalog,
+            server,
+            &text,
+            1_800_000_003,
             4,
         )
         .unwrap();
 
         let mut normalized = String::new();
         for verified_by in [3, 4, 5] {
-            catalog.boxes[0].bindings[0].verified_by = verified_by;
+            catalog.boxes[0]
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.port == server.port())
+                .unwrap()
+                .verified_by = verified_by;
             let found = super::r2o_known_voice_discovery_prefix(&catalog, server).is_some();
             normalized.push_str(&format!("{verified_by}={}\n", u8::from(found)));
             assert_eq!(
@@ -73827,6 +73893,103 @@ group_block_proven: false,
         if let Some(path) = std::env::var_os("R2O_VOICE_KNOWN_PREFIX_DIFF_OUTPUT") {
             std::fs::write(path, normalized).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn известный_голосовой_план_не_переносит_точный_результат_на_другой_порт() {
+        use r2o_controller::voice_discovery::{
+            r2o_save_confirmed_voice_binding, r2o_save_confirmed_voice_endpoint_binding,
+            r2o_voice_arm_plan_text,
+        };
+        let endpoint: std::net::SocketAddrV4 = "198.51.100.22:50004".parse().unwrap();
+        let other_port = "198.51.100.22:50005".parse().unwrap();
+        let other_ip = "198.51.100.23:50004".parse().unwrap();
+        let old = r2k_core::stun::binding_request([0x20; 12]);
+        let exact = r2k_core::stun::binding_request([0x30; 12]);
+        let mut catalog = Catalog::default();
+        r2o_save_confirmed_voice_binding(
+            &mut catalog,
+            *endpoint.ip(),
+            &r2o_voice_arm_plan_text(&old),
+            1_800_000_000,
+            4,
+        )
+        .unwrap();
+        r2o_save_confirmed_voice_endpoint_binding(
+            &mut catalog,
+            endpoint,
+            &r2o_voice_arm_plan_text(&exact),
+            1_800_000_001,
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            super::r2o_known_voice_discovery_prefix(&catalog, endpoint),
+            Some(exact)
+        );
+        assert_eq!(
+            super::r2o_known_voice_discovery_prefix(&catalog, other_port),
+            None
+        );
+        assert_eq!(
+            super::r2o_known_voice_discovery_prefix(&catalog, other_ip),
+            None
+        );
+
+        r2o_save_confirmed_voice_endpoint_binding(
+            &mut catalog,
+            other_port,
+            &r2o_voice_arm_plan_text(&old),
+            1_800_000_002,
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            super::r2o_known_voice_discovery_prefix(&catalog, endpoint),
+            Some(exact)
+        );
+        assert_eq!(
+            super::r2o_known_voice_discovery_prefix(&catalog, other_port),
+            Some(old)
+        );
+
+        use r2o_controller::discovery::{
+            add_confirmed_stun_endpoint_binding, has_confirmed_voice_endpoint,
+        };
+        let stun_port: std::net::SocketAddrV4 = "198.51.100.22:50006".parse().unwrap();
+        assert!(has_confirmed_voice_endpoint(&catalog, endpoint.into()));
+        assert!(!has_confirmed_voice_endpoint(&catalog, stun_port.into()));
+        assert!(
+            add_confirmed_stun_endpoint_binding(
+                &mut catalog,
+                endpoint.into(),
+                super::STUN_ADDRESS_PLAN,
+                1_800_000_003
+            )
+            .is_err()
+        );
+        add_confirmed_stun_endpoint_binding(
+            &mut catalog,
+            stun_port.into(),
+            super::STUN_ADDRESS_PLAN,
+            1_800_000_003,
+        )
+        .unwrap();
+        assert!(
+            r2o_save_confirmed_voice_endpoint_binding(
+                &mut catalog,
+                stun_port,
+                &r2o_voice_arm_plan_text(&exact),
+                1_800_000_004,
+                4
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::r2o_known_voice_discovery_prefix(&catalog, endpoint),
+            Some(exact)
+        );
     }
 
     #[cfg(unix)]
@@ -74443,13 +74606,33 @@ group_block_proven: false,
         assert!(catalog.boxes.is_empty());
         assert!(Catalog::load(&catalog_path).unwrap().boxes.is_empty());
 
+        let mut other_port = proof.clone();
+        other_port.key[35..37].copy_from_slice(&50_005_u16.to_be_bytes());
+        assert!(
+            client
+                .confirm_r2o_voice_trial(
+                    trial.clone(),
+                    &other_port,
+                    &mut catalog,
+                    &catalog_path,
+                    None
+                )
+                .is_err()
+        );
+        assert!(Catalog::load(&catalog_path).unwrap().boxes.is_empty());
+
         client
             .confirm_r2o_voice_trial(trial, &proof, &mut catalog, &catalog_path, None)
             .unwrap();
 
         let (permanent_kind, permanent_body, remove_kind, remove_body) = server.join().unwrap();
-        assert_eq!(permanent_kind, COMMAND_SET_VOICE_ADDR);
-        assert_eq!(&permanent_body[..4], &[198, 51, 100, 20]);
+        assert_eq!(permanent_kind, r2k_core::control::COMMAND_SET_ENDPOINT);
+        assert_eq!(
+            r2k_core::control::decode_endpoint_key(
+                &permanent_body[..r2k_core::control::ENDPOINT_KEY_LEN]
+            ),
+            Some((target.server.into(), SHAPE_VOICE))
+        );
         assert_eq!(remove_kind, COMMAND_DEL_VOICE_ADDR_PROBE);
         assert_eq!(&remove_body[..4], &[192, 0, 2, 10]);
         assert_eq!(&remove_body[4..8], &[198, 51, 100, 20]);
@@ -74458,6 +74641,7 @@ group_block_proven: false,
         let saved = Catalog::load(&catalog_path).unwrap();
         assert_eq!(saved.boxes[0].bindings[0].verified_by, 4);
         assert_eq!(saved.boxes[0].bindings[0].target, "198.51.100.20");
+        assert_eq!(saved.boxes[0].bindings[0].port, 50_004);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -74900,14 +75084,15 @@ group_block_proven: false,
         std::fs::create_dir(&directory).unwrap();
         let catalog_path = directory.join("catalog.json");
         let mut catalog = Catalog::default();
-        let saved_plan = r2o_controller::voice_discovery::r2o_save_confirmed_voice_binding(
-            &mut catalog,
-            *target_c.server.ip(),
-            &plan_text,
-            1_800_000_000,
-            4,
-        )
-        .unwrap();
+        let saved_plan =
+            r2o_controller::voice_discovery::r2o_save_confirmed_voice_endpoint_binding(
+                &mut catalog,
+                target_c.server,
+                &plan_text,
+                1_800_000_000,
+                4,
+            )
+            .unwrap();
         assert_eq!(
             saved_plan,
             plan_id
@@ -74919,17 +75104,18 @@ group_block_proven: false,
         let restored = Catalog::load(&catalog_path).unwrap();
         assert_eq!(restored.boxes[0].bindings[0].target, "127.0.0.1");
         assert_eq!(restored.boxes[0].bindings[0].verified_by, 4);
-        let restored_plan = &restored.boxes[0].plans[0];
-        let reapplied = super::encode_set_voice_addr(
-            *target_c.server.ip(),
-            &r2o_controller::plan_text::compile_text(&restored_plan.text).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(restored.boxes[0].bindings[0].port, target_c.server.port());
+        let reapplied = &super::catalog_commands(&restored).unwrap().commands[0].1;
         assert_eq!(
             u16::from_be_bytes([reapplied[4], reapplied[5]]),
-            super::COMMAND_SET_VOICE_ADDR
+            r2k_core::control::COMMAND_SET_ENDPOINT
         );
-        assert_eq!(&reapplied[6..10], &target_c.server.ip().octets());
+        assert_eq!(
+            r2k_core::control::decode_endpoint_key(
+                &reapplied[6..6 + r2k_core::control::ENDPOINT_KEY_LEN]
+            ),
+            Some((target_c.server.into(), SHAPE_VOICE))
+        );
         std::fs::remove_dir_all(directory).unwrap();
 
         let nak_directory = std::env::temp_dir().join(format!(
@@ -74978,7 +75164,7 @@ group_block_proven: false,
         let (permanent_kind, remove_kind) = nak_server.join().unwrap();
         let persisted_after_nak = Catalog::load(&nak_catalog_path).unwrap();
         let binding_retained = confirm_result.is_ok()
-            && permanent_kind == super::COMMAND_SET_VOICE_ADDR
+            && permanent_kind == r2k_core::control::COMMAND_SET_ENDPOINT
             && remove_kind == Some(super::COMMAND_DEL_VOICE_ADDR_PROBE)
             && !nak_catalog.boxes.is_empty()
             && !persisted_after_nak.boxes.is_empty();
@@ -74990,12 +75176,10 @@ group_block_proven: false,
 
         let mut reapply_succeeded = false;
         if binding_retained {
-            let persisted_plan = &persisted_after_nak.boxes[0].plans[0];
-            let reapply = super::encode_set_voice_addr(
-                *target_c.server.ip(),
-                &r2o_controller::plan_text::compile_text(&persisted_plan.text).unwrap(),
-            )
-            .unwrap();
+            let reapply = &super::catalog_commands(&persisted_after_nak)
+                .unwrap()
+                .commands[0]
+                .1;
             let reapply_socket_path = nak_directory.join("restart.sock");
             let reapply_listener = UnixListener::bind(&reapply_socket_path).unwrap();
             let reapply_server = std::thread::spawn(move || {
@@ -75011,11 +75195,13 @@ group_block_proven: false,
             });
             let mut restarted_client = ControlClient::connect(reapply_socket_path).unwrap();
             let reapply_result =
-                restarted_client.send_command(&reapply, super::COMMAND_SET_VOICE_ADDR);
+                restarted_client.send_command(reapply, r2k_core::control::COMMAND_SET_ENDPOINT);
             let (reapply_kind, reapply_body) = reapply_server.join().unwrap();
             reapply_succeeded = reapply_result.is_ok()
-                && reapply_kind == super::COMMAND_SET_VOICE_ADDR
-                && reapply_body[..4] == target_c.server.ip().octets();
+                && reapply_kind == r2k_core::control::COMMAND_SET_ENDPOINT
+                && r2k_core::control::decode_endpoint_key(
+                    &reapply_body[..r2k_core::control::ENDPOINT_KEY_LEN],
+                ) == Some((target_c.server.into(), SHAPE_VOICE));
         }
         trace.push(if reapply_succeeded {
             "restart reapplies C"

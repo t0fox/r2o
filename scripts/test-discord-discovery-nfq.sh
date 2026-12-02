@@ -264,7 +264,7 @@ else
     exit 1
 fi
 
-python3 - "$WORK/catalog.json" <<'PY'
+python3 - "$WORK/catalog.json" "$SERVER_PORT" <<'PY'
 import json
 import sys
 
@@ -278,6 +278,7 @@ bindings = [
 if not any(
     binding.get("kind") == "addr"
     and binding.get("target") == "127.0.0.1"
+    and binding.get("port") == int(sys.argv[2])
     and binding.get("transport") == 17
     and binding.get("verified_by") == 4
     for binding in bindings

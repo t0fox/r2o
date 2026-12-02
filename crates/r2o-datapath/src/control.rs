@@ -1495,6 +1495,16 @@ impl NamePlans {
                 true,
             ));
         }
+        // Постоянный план Discovery относится к точному серверному порту.
+        // Фрагментация STUN остаётся в ветке обычного Binding Request.
+        if r2o_source_port != 0
+            && r2k_core::stun::is_discord_ip_discovery_request(r2o_payload)
+            && let Some(entry) = self.endpoint_entry(view.dst, SHAPE_VOICE, r2o_destination_port)
+            && entry.plan.ipfrag == 0
+        {
+            Self::touch(entry, self.next_plan_clock());
+            return Some((&entry.plan, [0; 16], entry.generation, false));
+        }
         let r2o_plan = self.voice_addr_plans.get(&r2o_server)?;
         Some((&r2o_plan.plan, [0; 16], r2o_plan.generation, false))
     }
@@ -3120,13 +3130,17 @@ impl NamePlans {
     }
 
     fn find_endpoint(&self, address: Address, shape: u8, port: u16) -> Option<&Plan> {
-        let entry = self.addr_plans.get(&AddrPlanKey {
+        let entry = self.endpoint_entry(address, shape, port)?;
+        Self::touch(entry, self.next_plan_clock());
+        Some(&entry.plan)
+    }
+
+    fn endpoint_entry(&self, address: Address, shape: u8, port: u16) -> Option<&InstalledPlan> {
+        self.addr_plans.get(&AddrPlanKey {
             address,
             shape,
             port,
-        })?;
-        Self::touch(entry, self.next_plan_clock());
-        Some(&entry.plan)
+        })
     }
 
     fn find_addr(&self, address: Address, shape: u8) -> Option<&Plan> {
@@ -6834,6 +6848,67 @@ mod tests {
         let mut r2o_other_server = r2o_packet;
         r2o_other_server[16..20].copy_from_slice(&[203, 0, 113, 5]);
         assert!(plans.select(&r2o_other_server).is_none());
+    }
+
+    #[test]
+    fn точный_voice_endpoint_учитывает_порт_и_тип_запроса() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let client = Ipv4Addr::new(192, 0, 2, 1);
+        let server = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 2), 50_004);
+        let mut plans = NamePlans::default();
+        let records = |id, fragment| {
+            let mut records = if fragment {
+                plan_header(7, 3)
+            } else {
+                plan_header(1, 2)
+            };
+            records.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
+            records.extend_from_slice(&[id; 16]);
+            records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+            if fragment {
+                records.extend_from_slice(&[0x01, 0x0c, 0x00, 0x01, 1]);
+            }
+            records
+        };
+        let install = |plans: &mut NamePlans, command| {
+            let frame = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+            assert!(plans.handle(&frame).ok);
+        };
+        let mut discovery = [0; 74];
+        discovery[..4].copy_from_slice(&[0, 1, 0, 70]);
+        let request = udp_packet(&discovery, server.port());
+
+        install(
+            &mut plans,
+            control::encode_set_endpoint(server.into(), SHAPE_VOICE, &records(0x24, false))
+                .unwrap(),
+        );
+        assert_eq!(plans.select(&request).unwrap().id, [0x24; 16]);
+        assert!(plans.select(&udp_packet(&discovery, 50_005)).is_none());
+        let mut other_server = request.clone();
+        other_server[16..20].copy_from_slice(&[203, 0, 113, 5]);
+        assert!(plans.select(&other_server).is_none());
+
+        let trial_id = [0x72; 16];
+        install(
+            &mut plans,
+            encode_set_voice_addr_probe(client, server, 120_000, &records(0x26, false), trial_id)
+                .unwrap(),
+        );
+        assert_eq!(plans.select(&request).unwrap().id, [0x26; 16]);
+        install(
+            &mut plans,
+            control::encode_delete_voice_addr_probe(client, server, trial_id).unwrap(),
+        );
+
+        install(
+            &mut plans,
+            control::encode_set_endpoint(server.into(), SHAPE_VOICE, &records(0x25, true)).unwrap(),
+        );
+        assert!(plans.select(&request).is_none());
+        let stun = udp_packet(&r2k_core::stun::binding_request([7; 12]), server.port());
+        assert_eq!(plans.select(&stun).unwrap().id, [0x25; 16]);
     }
 
     #[test]
