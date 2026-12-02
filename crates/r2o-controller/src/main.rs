@@ -13565,6 +13565,7 @@ const R2O_SYN_CANDIDATES: usize = 6;
 #[cfg(unix)]
 struct R2oSynProbe {
     trial_id: [u8; 16],
+    plan_id: [u8; 16],
     flow_key: [u8; r2k_core::control::KEY_LEN],
     host: String,
     family: u8,
@@ -33462,12 +33463,6 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_CLEAN_HANDSHAKE {
                     let event = decode_r2o_tcp_clean_handshake(&frame)
                         .map_err(|error| format!("чистое TCP-рукопожатие: {error}"))?;
-                    if let Some(probe) = syn_probes.iter().find(|probe| probe.flow_key == event.key)
-                    {
-                        let choice = syn_choices.entry(probe.host.clone()).or_default();
-                        choice.confirmed = Some(probe.candidate);
-                        choice.next = probe.candidate;
-                    }
                     let now = std::time::Instant::now();
                     // C `on_exchange`: имя берётся через `recall` из кольца
                     // последних потоков, а не из TTL-кэша ClientHello.
@@ -33614,14 +33609,7 @@ impl ControlClient {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .props_observe_exchange(&event);
                     }
-                    if event.server_hello
-                        && let Some(probe) =
-                            syn_probes.iter().find(|probe| probe.flow_key == event.key)
-                    {
-                        let choice = syn_choices.entry(probe.host.clone()).or_default();
-                        choice.confirmed = Some(probe.candidate);
-                        choice.next = probe.candidate;
-                    }
+                    self.r2o_note_syn_probe_exchange(&event, &syn_probes, &mut syn_choices);
                     continue;
                 }
                 if frame.kind == r2k_core::control::EVENT_META_DNS_NAME {
@@ -34413,6 +34401,38 @@ impl ControlClient {
     }
 
     #[cfg(unix)]
+    fn r2o_note_syn_probe_exchange(
+        &self,
+        event: &control::R2oTcpExchangeEvent,
+        pending: &[R2oSynProbe],
+        choices: &mut HashMap<String, R2oSynChoice>,
+    ) {
+        if !event.server_hello || !event.planned {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let Some(probe) = pending
+            .iter()
+            .find(|probe| probe.flow_key == event.key && now < probe.deadline)
+        else {
+            return;
+        };
+        // APPLIED мог прийти при ожидании другой управляющей команды.
+        if !self.pending_applied_events.iter().rev().any(|applied| {
+            applied.execution_id != 0
+                && applied.binding.is_known()
+                && applied.binding.temporary
+                && applied.binding.family == probe.family
+                && r2o_ask_applied_matches(applied, &probe.flow_key, probe.plan_id, probe.trial_id)
+        }) {
+            return;
+        }
+        let choice = choices.entry(probe.host.clone()).or_default();
+        choice.confirmed = Some(probe.candidate);
+        choice.next = probe.candidate;
+    }
+
+    #[cfg(unix)]
     fn r2o_install_syn_probe(
         &mut self,
         event: &r2k_core::control::R2oTcpSynEvent,
@@ -34482,6 +34502,7 @@ impl ControlClient {
         }
         pending.push(R2oSynProbe {
             trial_id,
+            plan_id: prepared.plan_id,
             flow_key: event.key,
             host,
             family: event.key[0],
@@ -64018,6 +64039,81 @@ group_block_proven: false,
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].port, 41_002);
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ответ_на_постоянный_план_не_подтверждает_временную_syn_пробу() {
+        use std::time::Instant;
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+        };
+        let key = super::r2o_ask_flow_key(
+            "192.0.2.10".parse().unwrap(),
+            51_776,
+            "198.51.100.80:443".parse().unwrap(),
+        );
+        let pending = [super::R2oSynProbe {
+            trial_id: [0xc3; 16],
+            plan_id: [0x77; 16],
+            flow_key: key,
+            host: "198.51.100.80:443".into(),
+            family: 4,
+            port: 51_776,
+            shape: 0,
+            candidate: 1,
+            deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
+        }];
+        let exchange = super::control::R2oTcpExchangeEvent {
+            key,
+            first_record_type: 22,
+            bytes_after_client_hello: 1_257,
+            record_types: 4,
+            server_hello: true,
+            planned: true,
+        };
+        let mut choices = std::collections::HashMap::new();
+        let mut applied = super::control::AppliedEvent {
+            key,
+            plan_id: [0x43; 16],
+            trial_id: [0; 16],
+            execution_id: 6,
+            binding: super::control::BindingContext {
+                generation: 1,
+                kind: 1,
+                family: 4,
+                shape: 9,
+                temporary: false,
+                epoch: [1; 16],
+            },
+        };
+        client.remember_applied_event(applied.clone());
+        client.r2o_note_syn_probe_exchange(&exchange, &pending, &mut choices);
+        assert!(choices.is_empty());
+
+        applied.plan_id = pending[0].plan_id;
+        applied.trial_id = pending[0].trial_id;
+        applied.binding.shape = pending[0].shape;
+        applied.binding.temporary = true;
+        client.remember_applied_event(applied);
+        let mut direct_exchange = exchange;
+        direct_exchange.planned = false;
+        client.r2o_note_syn_probe_exchange(&direct_exchange, &pending, &mut choices);
+        assert!(choices.is_empty());
+
+        client.r2o_note_syn_probe_exchange(&exchange, &pending, &mut choices);
+        let choice = &choices[&pending[0].host];
+        assert_eq!(choice.confirmed, Some(1));
+        assert_eq!(choice.next, 1);
     }
 
     #[cfg(unix)]
