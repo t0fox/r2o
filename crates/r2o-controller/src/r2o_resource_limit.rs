@@ -22,8 +22,11 @@ const R2O_IRQ_HOT_CORE_PCT: u64 = 90;
 const R2O_IRQ_BUSY_PCT: u64 = 50;
 const R2O_PRESSURE_RECOVERY_MS: u64 = 2 * R2O_CPU_SAMPLE_INTERVAL_MS;
 const CPU_PPM: u64 = 1_000_000;
-const R2O_MEMORY_RESERVE_MIN_KB: u64 = 24 * 1024;
-const R2O_MEMORY_RESERVE_PERCENT: u64 = 20;
+const R2O_MEMORY_RESERVE_MIN_KB: u64 = 16 * 1024;
+const R2O_WORKER_STACK_KB: u64 = (R2O_DISCOVERY_WORKER_STACK_BYTES / 1024) as u64;
+// Оценка нового замера включает стек и временные выделения. В полевом
+// замере D2K один поток с сокетами занимал 1–2 МиБ (6178b33).
+const R2O_MEMORY_MEASUREMENT_ESTIMATE_KB: u64 = R2O_WORKER_STACK_KB + 1024;
 const R2O_CONNTRACK_LIMIT_PERCENT: u64 = 60;
 const R2O_LIMIT_LOG_STABLE_MS: u64 = 10_000;
 const R2O_MEASUREMENT_LIMIT_CPU: u8 = 1;
@@ -42,7 +45,8 @@ pub(crate) fn limiter_thresholds() -> serde_json::Value {
         "cpu":{"shrink_reserve_ppm":R2O_CPU_SHRINK_FREE,"growth_reserve_ppm":R2O_CPU_GROW_FREE,
             "critical_reserve_ppm":R2O_CPU_CRITICAL_FREE,"min_low_windows":2},
         "irq":{"core_busy_pct":R2O_IRQ_HOT_CORE_PCT,"irq_and_softirq_pct":R2O_IRQ_BUSY_PCT,"min_busy_windows":2},
-        "memory":{"reserve_min_kib":R2O_MEMORY_RESERVE_MIN_KB,"reserve_pct":R2O_MEMORY_RESERVE_PERCENT,
+        "memory":{"reserve_min_kib":R2O_MEMORY_RESERVE_MIN_KB,
+            "next_measurement_estimate_kib":R2O_MEMORY_MEASUREMENT_ESTIMATE_KB,
             "next_worker_stack_bytes":R2O_DISCOVERY_WORKER_STACK_BYTES},
         "conntrack":{"occupancy_pct":R2O_CONNTRACK_LIMIT_PERCENT},
         "nfqueue":{"max_timing_age_ms":NFQUEUE_STATS_MAX_AGE_MS,"busy_p95_us_upper_bound":NFQUEUE_BUSY_P95_US,
@@ -180,15 +184,9 @@ struct R2oMemoryStats {
 }
 
 impl R2oMemoryStats {
-    fn extra_worker_stacks(self) -> usize {
-        let available = self.available_kb.saturating_sub(self.reserve_kb());
-        (available / (R2O_DISCOVERY_WORKER_STACK_BYTES / 1024) as u64)
-            .min(R2O_MAX_MEASUREMENT_WORKERS as u64) as usize
-    }
-
-    fn reserve_kb(self) -> u64 {
-        R2O_MEMORY_RESERVE_MIN_KB
-            .max(self.total_kb.saturating_mul(R2O_MEMORY_RESERVE_PERCENT) / 100)
+    fn extra_workers(self, cost_kb: u64) -> usize {
+        let available = self.available_kb.saturating_sub(R2O_MEMORY_RESERVE_MIN_KB);
+        (available / cost_kb).min(R2O_MAX_MEASUREMENT_WORKERS as u64) as usize
     }
 }
 
@@ -386,7 +384,7 @@ fn r2o_measurement_worker_cap(total_memory_kb: Option<u64>) -> usize {
             available_kb: total_kb,
         };
         memory
-            .extra_worker_stacks()
+            .extra_workers(R2O_WORKER_STACK_KB)
             .clamp(1, R2O_MAX_MEASUREMENT_WORKERS)
     })
 }
@@ -655,12 +653,13 @@ impl R2oAdaptiveLimit {
         let irq_hold = self.irq_busy_windows >= 2;
         let memory_short = self
             .memory
-            .is_some_and(|memory| memory.available_kb < memory.reserve_kb());
-        // Пока не хватает запаса на стек ещё одного потока, рост лимита
-        // опередил бы фактическую возможность запустить следующий замер.
-        let memory_hold = self
+            .is_some_and(|memory| memory.available_kb < R2O_MEMORY_RESERVE_MIN_KB);
+        // Резидентная память начатых и приостановленных работ уже учтена
+        // в MemAvailable. Оцениваем только стоимость новых замеров.
+        let extra_measurements = self
             .memory
-            .is_some_and(|memory| memory.extra_worker_stacks() == 0);
+            .map(|memory| memory.extra_workers(R2O_MEMORY_MEASUREMENT_ESTIMATE_KB));
+        let memory_hold = extra_measurements == Some(0);
         let conntrack_short = self.conntrack.is_some_and(|stats| {
             u128::from(stats.count) * 100
                 >= u128::from(stats.max) * u128::from(R2O_CONNTRACK_LIMIT_PERCENT)
@@ -688,6 +687,17 @@ impl R2oAdaptiveLimit {
             }
             self.grow_pending = false;
         }
+        let memory_capped = extra_measurements.is_some_and(|extra| {
+            // Сохраняем один слот для последовательной работы при низкой памяти.
+            let cap = if memory_short {
+                1
+            } else {
+                active.saturating_add(extra).max(1)
+            };
+            let capped = self.limit > cap;
+            self.limit = self.limit.min(cap);
+            capped
+        });
 
         let mut limiter = if nfqueue_hold {
             R2O_MEASUREMENT_LIMIT_NFQUEUE
@@ -700,7 +710,7 @@ impl R2oAdaptiveLimit {
         if cpu_shrink || cpu_hold {
             limiter |= R2O_MEASUREMENT_LIMIT_CPU;
         }
-        if memory_hold {
+        if memory_hold || memory_capped {
             limiter |= R2O_MEASUREMENT_LIMIT_MEMORY;
         }
         if conntrack_short {
@@ -1021,6 +1031,7 @@ pub struct R2oLimiterEvidence {
     low_cpu_windows: u8,
     busy_irq_windows: u8,
     memory_extra_worker_stacks: Option<usize>,
+    memory_extra_measurements: Option<usize>,
     nfqueue: [Option<R2oNfqueueReading>; 2],
     cpu_hold_remaining_ms: u64,
     nfqueue_hold_remaining_ms: u64,
@@ -1252,7 +1263,9 @@ impl R2oMeasurementGate {
                 next_measurement_millicores: state.adaptive.discovery_cost_millicores,
                 low_cpu_windows: state.adaptive.cpu_low_windows,
                 busy_irq_windows: state.adaptive.irq_busy_windows,
-                memory_extra_worker_stacks: memory.map(|m| m.extra_worker_stacks()),
+                memory_extra_worker_stacks: memory.map(|m| m.extra_workers(R2O_WORKER_STACK_KB)),
+                memory_extra_measurements: memory
+                    .map(|m| m.extra_workers(R2O_MEMORY_MEASUREMENT_ESTIMATE_KB)),
                 nfqueue: state.nfqueue_readings,
                 cpu_hold_remaining_ms: state.adaptive.cpu_recovery_until_ms.saturating_sub(now_ms),
                 nfqueue_hold_remaining_ms: state
@@ -1261,8 +1274,13 @@ impl R2oMeasurementGate {
                     .saturating_sub(now_ms),
             },
             limiter_mask: state.adaptive.limiter,
-            memory_kb: memory
-                .map(|memory| (memory.available_kb, memory.total_kb, memory.reserve_kb())),
+            memory_kb: memory.map(|memory| {
+                (
+                    memory.available_kb,
+                    memory.total_kb,
+                    R2O_MEMORY_RESERVE_MIN_KB,
+                )
+            }),
             conntrack: state
                 .adaptive
                 .conntrack
@@ -1312,7 +1330,7 @@ impl R2oMeasurementGate {
                 1
             };
             desired
-                .min(live + memory.extra_worker_stacks() / families)
+                .min(live + memory.extra_workers(R2O_WORKER_STACK_KB) / families)
                 .max(1)
         });
         if parked != 0
@@ -2051,14 +2069,14 @@ mod tests {
     #[test]
     fn worker_slots_are_bounded_by_stack_reservation() {
         assert_eq!(r2o_measurement_worker_cap(Some(1_048_576)), 64);
-        assert_eq!(r2o_measurement_worker_cap(Some(65_536)), 40);
-        assert_eq!(r2o_measurement_worker_cap(Some(32_768)), 8);
-        assert_eq!(r2o_measurement_worker_cap(Some(24_576)), 1);
+        assert_eq!(r2o_measurement_worker_cap(Some(65_536)), 48);
+        assert_eq!(r2o_measurement_worker_cap(Some(32_768)), 16);
+        assert_eq!(r2o_measurement_worker_cap(Some(16_384)), 1);
         assert_eq!(r2o_measurement_worker_cap(None), 64);
     }
 
     #[test]
-    fn memory_pressure_distinguishes_draining_from_waiting_for_one_more_stack() {
+    fn memory_pressure_distinguishes_draining_from_waiting_for_one_more_measurement() {
         let mut limit = R2oAdaptiveLimit::new(4);
         limit.cpu_previous = Some(cpu_counts(0, 0));
         let tick = |limit: &mut R2oAdaptiveLimit, second: u64, available_kb, active| {
@@ -2076,23 +2094,120 @@ mod tests {
                 1,
             );
         };
-        tick(&mut limit, 1, 25 * 1024, 2);
+        tick(&mut limit, 1, 16 * 1024 - 1, 2);
         assert_eq!(
             (limit.limit(), limit.limiter),
             (1, super::R2O_MEASUREMENT_LIMIT_MEMORY)
         );
-        tick(&mut limit, 2, 26 * 1024, 1);
+        tick(&mut limit, 2, 18 * 1024 - 1, 1);
         assert_eq!(
             (limit.limit(), limit.limiter),
             (1, super::R2O_MEASUREMENT_LIMIT_MEMORY)
         );
-        tick(&mut limit, 3, 27 * 1024, 1);
+        tick(&mut limit, 3, 18 * 1024, 1);
         assert_eq!((limit.limit(), limit.limiter), (2, 0));
-        tick(&mut limit, 4, 26 * 1024, 2);
+        tick(&mut limit, 4, 16 * 1024, 2);
         assert_eq!(
             (limit.limit(), limit.limiter),
             (2, super::R2O_MEASUREMENT_LIMIT_MEMORY)
         );
+    }
+
+    #[test]
+    fn measurement_limit_recovers_on_a_489_mib_router_with_24_mib_available() {
+        let mut limit = R2oAdaptiveLimit::new(8);
+        limit.limit = 1;
+        limit.cpu_previous = Some(cpu_counts(0, 0));
+        for active in 1..=4 {
+            let _ = limit.r2o_sample(
+                active as u64 * 1000,
+                R2oResourceReading {
+                    cpu: Some(cpu_counts(active as u64 * 3, active as u64 * 100)),
+                    memory: Some(R2oMemoryStats {
+                        total_kb: 489 * 1024,
+                        available_kb: 24 * 1024,
+                    }),
+                    ..R2oResourceReading::default()
+                },
+                active,
+                1,
+            );
+            assert_eq!((limit.limit(), limit.limiter), (active + 1, 0));
+        }
+    }
+
+    #[test]
+    fn memory_headroom_limits_shared_slots_with_work_already_in_progress() {
+        use super::R2oWorkerType;
+
+        let gate = R2oMeasurementGate::new(8);
+        let ipv4 = gate.r2o_dual_stack_family(false);
+        let ipv6 = gate.r2o_dual_stack_family(true);
+        {
+            let mut state = gate.shared.state.lock().unwrap();
+            state.last_sample = Some(Instant::now() + Duration::from_secs(60));
+            state.adaptive.limit = 8;
+            state.adaptive.cpu_previous = Some(cpu_counts(0, 0));
+        }
+        let voice = ipv4.r2o_try_acquire_worker(R2oWorkerType::Voice).unwrap();
+        let http = ipv6.r2o_try_acquire_worker(R2oWorkerType::Verify).unwrap();
+        let quic = ipv4
+            .r2o_try_acquire_worker(R2oWorkerType::ClassifyQuic)
+            .unwrap();
+        {
+            let mut state = gate.shared.state.lock().unwrap();
+            let active = state.active;
+            let _ = state.adaptive.r2o_sample(
+                1000,
+                R2oResourceReading {
+                    cpu: Some(cpu_counts(3, 100)),
+                    memory: Some(R2oMemoryStats {
+                        total_kb: 489 * 1024,
+                        available_kb: 18 * 1024,
+                    }),
+                    ..R2oResourceReading::default()
+                },
+                active,
+                1,
+            );
+        }
+        let snapshot = ipv4.r2o_live_snapshot();
+        assert_eq!((snapshot.active, snapshot.limit), (3, 4));
+        let other_family = ipv6.r2o_live_snapshot();
+        assert_eq!((other_family.active, other_family.limit), (3, 4));
+        assert_eq!(other_family.memory_kb, snapshot.memory_kb);
+        assert_eq!(snapshot.limiter_mask, super::R2O_MEASUREMENT_LIMIT_MEMORY);
+        assert_eq!(snapshot.limiter_evidence.memory_extra_measurements, Some(1));
+        assert_eq!(snapshot.memory_kb, Some((18 * 1024, 489 * 1024, 16 * 1024)));
+        let tcp = ipv6
+            .r2o_try_acquire_worker(R2oWorkerType::ClassifyTcp)
+            .unwrap();
+        assert!(ipv4.r2o_try_acquire().is_none());
+        {
+            let mut state = gate.shared.state.lock().unwrap();
+            let active = state.active;
+            let _ = state.adaptive.r2o_sample(
+                2000,
+                R2oResourceReading {
+                    cpu: Some(cpu_counts(6, 200)),
+                    memory: Some(R2oMemoryStats {
+                        total_kb: 489 * 1024,
+                        available_kb: 10 * 1024,
+                    }),
+                    ..R2oResourceReading::default()
+                },
+                active,
+                1,
+            );
+        }
+        let pressured = gate.r2o_live_snapshot();
+        assert_eq!((pressured.active, pressured.limit), (4, 1));
+        assert!(ipv6.r2o_try_acquire().is_none());
+        drop((voice, http, quic, tcp));
+        assert_eq!(gate.r2o_live_snapshot().active, 0);
+        let single = ipv4.r2o_try_acquire().unwrap();
+        assert!(ipv6.r2o_try_acquire().is_none());
+        drop(single);
     }
 
     #[test]
@@ -2136,7 +2251,7 @@ mod tests {
             let queued = state.waiters.len();
             state
                 .adaptive
-                .r2o_sample(2_000, reading(2, 27 * 1024), active, queued);
+                .r2o_sample(2_000, reading(2, 18 * 1024), active, queued);
             (first, second)
         };
         assert!(gate.r2o_try_acquire_queued().is_none());
@@ -2194,7 +2309,7 @@ mod tests {
             let mut state = gate.shared.state.lock().unwrap();
             state.adaptive.memory = Some(R2oMemoryStats {
                 total_kb: 64 * 1024,
-                available_kb: 32 * 1024,
+                available_kb: 16 * 1024,
             });
             r2o_queue_measurement_waiter(
                 &mut state,
@@ -2218,7 +2333,7 @@ mod tests {
         state.adaptive.limit = 10;
         state.adaptive.memory = Some(R2oMemoryStats {
             total_kb: 65_536,
-            available_kb: 26_624,
+            available_kb: 18 * 1024,
         });
         drop(state);
         assert_eq!(gate.r2o_discovery_thread_budget(2, 16), 4);
@@ -2897,7 +3012,7 @@ mod tests {
                 cpu_cores: Vec::new(),
                 cpu: Some(cpu_counts(300, 3000)),
                 memory: Some(R2oMemoryStats {
-                    available_kb: 100_000,
+                    available_kb: 10_000,
                     total_kb: 512_000,
                 }),
                 conntrack: Some(R2oConntrackStats {
@@ -3070,17 +3185,17 @@ mod tests {
         );
         assert!(
             limit
-                .r2o_sample(2000, reading(300, 3000, 100_000), 0, 0)
+                .r2o_sample(2000, reading(300, 3000, 10_000), 0, 0)
                 .is_none()
         );
         assert!(
             limit
-                .r2o_sample(11_999, reading(400, 4000, 100_000), 0, 0)
+                .r2o_sample(11_999, reading(400, 4000, 10_000), 0, 0)
                 .is_none()
         );
         assert!(
             limit
-                .r2o_sample(12_000, reading(500, 5000, 100_000), 0, 0)
+                .r2o_sample(12_000, reading(500, 5000, 10_000), 0, 0)
                 .is_some()
         );
     }
