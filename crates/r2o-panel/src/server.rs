@@ -803,7 +803,9 @@ fn api_diagnostics(config: &Config, request: &Request<'_>) -> Response {
             .header("X-R2O-Diagnostics-Paused", diagnostics_paused(&dir));
     }
     let paused = diagnostics_paused(&dir);
-    let Some(report) = diagnostic_export::collect(&dir, request.query == "download", paused == "true") else {
+    let Some(report) =
+        diagnostic_export::collect(&dir, request.query == "download", paused == "true")
+    else {
         return diagnostic_response(503, b"{\"enabled\":true,\"pending\":true}".to_vec())
             .header("X-R2O-Diagnostics-Paused", paused);
     };
@@ -927,7 +929,17 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
             remove(dir, &["enabled.next"])?;
             create(&dir.join("enabled.next"))?;
             fs::rename(dir.join("enabled.next"), dir.join("enabled"))?;
-            remove(dir, &["report.json", "report.new", "report6.json", "report6.new", "runtime.json", "refresh.request"])
+            remove(
+                dir,
+                &[
+                    "report.json",
+                    "report.new",
+                    "report6.json",
+                    "report6.new",
+                    "runtime.json",
+                    "refresh.request",
+                ],
+            )
         }
         "disable" => remove(
             dir,

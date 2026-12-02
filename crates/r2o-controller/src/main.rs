@@ -15444,7 +15444,10 @@ impl R2oDiscoverySearches {
             search.diagnostic_phase = None;
             search.recipe_use = recipe_use::Task::default();
         }
-        if self.diagnostic_capture.unwrap_or_else(r2o_controller::diagnostics::memory_active) {
+        if self
+            .diagnostic_capture
+            .unwrap_or_else(r2o_controller::diagnostics::memory_active)
+        {
             if let Some(timing) = search.diagnostic_phase {
                 if phase != search.phase {
                     search.diagnostic_phase = Some(timing.elapsed(search.phase, now));
@@ -15918,7 +15921,10 @@ impl R2oDiscoverySearches {
                 summary
             };
             search.candidate = r2o_discovery_plan_candidate(plan_text);
-            if self.diagnostic_capture.unwrap_or_else(r2o_controller::diagnostics::memory_active) {
+            if self
+                .diagnostic_capture
+                .unwrap_or_else(r2o_controller::diagnostics::memory_active)
+            {
                 search.diagnostic_plan_id = r2o_catalog_plan_id(plan_text);
             }
             search.source = source.to_owned();
@@ -25471,7 +25477,11 @@ group_block_proven: false,
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .report_terminal(
                     &outcome.target,
-                    if outcome.direct_clear { "direct-clear" } else { "failed" },
+                    if outcome.direct_clear {
+                        "direct-clear"
+                    } else {
+                        "failed"
+                    },
                     None,
                     Some(outcome.detail.as_str()),
                     std::time::Instant::now(),
@@ -28837,7 +28847,8 @@ impl ControlClient {
                 Arc::clone(outcome_stats.as_ref().expect("опыт Discovery загружен")),
             );
             worker.r2o_set_installed_groups(&active_groups);
-            worker.searches
+            worker
+                .searches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .diagnostic_capture = Some(false);
@@ -29199,17 +29210,28 @@ impl ControlClient {
                         let mem = measurements.memory_kb;
                         let conntrack = measurements.conntrack;
                         let outcome_diagnostics = outcome_stats.as_ref().map(|outcomes| {
-                            outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).diagnostics()
+                            outcomes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .diagnostics()
                         });
                         let family_counts = r2o_controller::diagnostics::Counts {
-                            tasks: worker.map_or(0, |worker| worker.r2o_outstanding_task_count(now)),
-                            discovery_queued: worker.map_or(0, DiscoveryWorker::r2o_queued_task_count),
+                            tasks: worker
+                                .map_or(0, |worker| worker.r2o_outstanding_task_count(now)),
+                            discovery_queued: worker
+                                .map_or(0, DiscoveryWorker::r2o_queued_task_count),
                             workers_running: measurements.active as u64,
-                            workers_live: worker.map_or(0, |worker| worker.worker_live.load(Ordering::Acquire) as u64),
-                            workers_result_pending: worker.map_or(0, |worker| worker.outcomes.pending.load(Ordering::Relaxed) as u64),
-                            workers_join_pending: worker.map_or(0, |worker| worker.r2o_finishing_thread_count() as u64),
+                            workers_live: worker.map_or(0, |worker| {
+                                worker.worker_live.load(Ordering::Acquire) as u64
+                            }),
+                            workers_result_pending: worker.map_or(0, |worker| {
+                                worker.outcomes.pending.load(Ordering::Relaxed) as u64
+                            }),
+                            workers_join_pending: worker
+                                .map_or(0, |worker| worker.r2o_finishing_thread_count() as u64),
                             discovery_signals_received,
-                            charged_probes: outcome_diagnostics.map(|outcomes| outcomes.charged_probes),
+                            charged_probes: outcome_diagnostics
+                                .map(|outcomes| outcomes.charged_probes),
                             measurement_limit: measurements.limit as u64,
                             measurement_slots: measurement_gate.r2o_max_slots() as u64,
                             limiter_mask: u32::from(measurements.limiter_mask),
@@ -29217,7 +29239,8 @@ impl ControlClient {
                             grow_pending: measurements.grow_pending,
                             resource_sequence: measurements.resource_sequence,
                             limit_sequence: measurements.limit_sequence,
-                            resources_valid: measurements.scheduler_cpu_reserve_pct.is_some() && mem.is_some(),
+                            resources_valid: measurements.scheduler_cpu_reserve_pct.is_some()
+                                && mem.is_some(),
                             cpu_valid: measurements.scheduler_cpu_reserve_pct.is_some(),
                             cpu_free_pct: measurements.scheduler_cpu_reserve_pct,
                             mem_valid: mem.is_some(),
@@ -29433,7 +29456,8 @@ impl ControlClient {
                     if diagnostics.enabled() != was_recording
                         && let Some((worker, _, _, _)) = &discovery
                     {
-                        let mut searches = worker.searches
+                        let mut searches = worker
+                            .searches
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         searches.diagnostic_capture = Some(diagnostics.enabled());
@@ -29921,12 +29945,19 @@ impl ControlClient {
                         } else {
                             "inconclusive"
                         };
-                        let terminal = diagnostic["terminal_already_reported"].as_bool() != Some(true);
+                        let terminal =
+                            diagnostic["terminal_already_reported"].as_bool() != Some(true);
                         diagnostic["terminal"] = serde_json::json!(terminal);
-                        diagnostic["event_kind"] = serde_json::json!(if terminal { "terminal" } else { "measurement" });
-                        diagnostic["outcome"] = serde_json::json!(if terminal { result } else { "measurement-completed" });
+                        diagnostic["event_kind"] =
+                            serde_json::json!(if terminal { "terminal" } else { "measurement" });
+                        diagnostic["outcome"] = serde_json::json!(if terminal {
+                            result
+                        } else {
+                            "measurement-completed"
+                        });
                         diagnostic["measurement_result"] = serde_json::json!(result);
-                        if let Some(id) = outcome.plan_text.as_deref().and_then(r2o_catalog_plan_id) {
+                        if let Some(id) = outcome.plan_text.as_deref().and_then(r2o_catalog_plan_id)
+                        {
                             diagnostic["plan_id"] = serde_json::json!(id);
                         }
                         diagnostic["reason"] = serde_json::Value::String(outcome.detail.clone());

@@ -39,7 +39,8 @@ printf '%s\n' \
     router/r2o-ppe-deoffload.sh \
     router/001-r2o.sh \
     router/select-panel-ip.sh | sort > "$TEMP/expected"
-printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 router/controller-applets >> "$TEMP/expected"
+printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 \
+    router/controller-applets router/diagnostic-manifest.json >> "$TEMP/expected"
 printf '%s\n' router/licenses/ router/licenses/dfw.txt router/licenses/nlink.txt \
     router/licenses/rust-iptables.txt router/licenses/tailscale.txt >> "$TEMP/expected"
 sort -o "$TEMP/expected" "$TEMP/expected"
@@ -74,6 +75,19 @@ with tarfile.open(sys.argv[2]) as package:
     assert names.index("router/controller-applets") < names.index("builds/r2o-controller-linux-mipsel")
     assert names.index("builds/r2o-controller-linux-mipsel") < names.index("builds/r2o-manager-linux-mipsel")
     assert asset["expanded"] == sum(item.size for item in members if item.isfile())
+    diagnostic_path = "router/diagnostic-manifest.json"
+    diagnostic = json.load(package.extractfile(diagnostic_path))
+    assert diagnostic["schema"] == 1
+    assert diagnostic["release"] == manifest["release_id"]
+    assert diagnostic["version"] == manifest["version"]
+    assert diagnostic["git_sha"] == manifest["metadata"]["commit"]
+    assert diagnostic["architecture"] == "mipsel"
+    expected_hashes = {
+        item.name.removeprefix("builds/"): hashlib.sha256(package.extractfile(item).read()).hexdigest()
+        for item in members
+        if item.isfile() and item.name.count("/") == 1 and item.name != diagnostic_path
+    }
+    assert diagnostic["sha256"] == expected_hashes
     for name in ("router/r2o-remove-legacy-rt.sh",):
         item = package.getmember(name)
         assert item.isfile() and item.mode == 0o755, name

@@ -1100,13 +1100,18 @@ pub fn cli(args: &[String]) -> Result<()> {
             let ipv6 = platform.use_ipv6();
             let expected = optional(&platform.run.join(RULES)).ok().flatten();
             let fingerprint = platform.fingerprint(ipv6);
-            let fingerprint_matches = expected.as_ref().zip(fingerprint.as_ref().ok())
+            let fingerprint_matches = expected
+                .as_ref()
+                .zip(fingerprint.as_ref().ok())
                 .map(|(expected, observed)| expected == observed);
-            let peers = [4, 6].map(|family| (family == 4 || ipv6).then(|| platform.peer(family).is_ok()));
+            let peers =
+                [4, 6].map(|family| (family == 4 || ipv6).then(|| platform.peer(family).is_ok()));
             let offload = match (platform.kind, platform.backend) {
                 (Kind::OpenWrt, Backend::Nft) => match nft::admission_status() {
                     Ok(state) => json!({"status":"ok","fw4_admission":state}),
-                    Err(error) => json!({"status":"unavailable","reason":limit_health_error(&error.to_string())}),
+                    Err(error) => {
+                        json!({"status":"unavailable","reason":limit_health_error(&error.to_string())})
+                    }
                 },
                 (Kind::Keenetic, _) => json!({
                     "status":"ok","details":keenetic::offload_status(&platform, ipv6),
@@ -1115,28 +1120,31 @@ pub fn cli(args: &[String]) -> Result<()> {
                 }),
                 _ => json!({"status":"unsupported"}),
             };
-            println!("{}", json!({
-                "status": match fingerprint_matches {
-                    Some(true) => "ok", Some(false) => "verification_failed", None => "unavailable",
-                },
-                "reason":fingerprint.as_ref().err().map(|error| limit_health_error(&error.to_string()))
-                    .or_else(|| if expected.is_none() { Some("отсутствует ожидаемый отпечаток правил".into()) } else { None }),
-                "observed_rules_sha256":fingerprint.ok(),
-                "rules_match":fingerprint_matches,
-                "nfqueue_peers":peers,
-                "probe_pid":std::process::id(),
-                "platform":match platform.kind {
-                    Kind::Keenetic => "keenetic", Kind::OpenWrt => "openwrt", Kind::Linux => "linux",
-                },
-                "backend":match platform.backend { Backend::Iptables => "iptables", Backend::Nft => "nft" },
-                "active_marker":platform.run.join(ACTIVE).is_file(),
-                "ipv6": {"configured":platform.ipv6,"available":ipv6},
-                "offload":offload,
-                "offload_error":optional(&platform.run.join("platform.offload-error")).ok().flatten()
-                    .map(|s| limit_health_error(&s)),
-                "conntrack_accounting":platform.accounting(false).is_ok(),
-                "routing":{"ipv6_policy": ipv6.then(|| linux::ipv6_policy(&platform.proc))},
-            }));
+            println!(
+                "{}",
+                json!({
+                    "status": match fingerprint_matches {
+                        Some(true) => "ok", Some(false) => "verification_failed", None => "unavailable",
+                    },
+                    "reason":fingerprint.as_ref().err().map(|error| limit_health_error(&error.to_string()))
+                        .or_else(|| if expected.is_none() { Some("отсутствует ожидаемый отпечаток правил".into()) } else { None }),
+                    "observed_rules_sha256":fingerprint.ok(),
+                    "rules_match":fingerprint_matches,
+                    "nfqueue_peers":peers,
+                    "probe_pid":std::process::id(),
+                    "platform":match platform.kind {
+                        Kind::Keenetic => "keenetic", Kind::OpenWrt => "openwrt", Kind::Linux => "linux",
+                    },
+                    "backend":match platform.backend { Backend::Iptables => "iptables", Backend::Nft => "nft" },
+                    "active_marker":platform.run.join(ACTIVE).is_file(),
+                    "ipv6": {"configured":platform.ipv6,"available":ipv6},
+                    "offload":offload,
+                    "offload_error":optional(&platform.run.join("platform.offload-error")).ok().flatten()
+                        .map(|s| limit_health_error(&s)),
+                    "conntrack_accounting":platform.accounting(false).is_ok(),
+                    "routing":{"ipv6_policy": ipv6.then(|| linux::ipv6_policy(&platform.proc))},
+                })
+            );
         }
         Some("status") => {
             let _lock = platform.lock()?;

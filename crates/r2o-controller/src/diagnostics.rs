@@ -42,7 +42,10 @@ impl TestDir {
         let name = format!(
             "r2o-diagnostics-{}-{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         );
         let dir = std::env::temp_dir().join(name);
         fs::create_dir(&dir).unwrap();
@@ -804,13 +807,22 @@ impl Recorder {
                 PathBuf::from,
             );
             self.runtime = runtime::RuntimeSampler::start(
-                self.dir.clone(), self.proc_dir.clone(), self.run_dir.clone(), self.health_dir.clone(), root,
-            ).ok();
+                self.dir.clone(),
+                self.proc_dir.clone(),
+                self.run_dir.clone(),
+                self.health_dir.clone(),
+                root,
+            )
+            .ok();
         }
     }
 
     fn report_names(&self) -> (&'static str, &'static str) {
-        if self.secondary { ("report6.json", "report6.new") } else { ("report.json", "report.new") }
+        if self.secondary {
+            ("report6.json", "report6.new")
+        } else {
+            ("report.json", "report.new")
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -841,13 +853,25 @@ impl Recorder {
             object.insert("id".into(), json!(self.event_total));
         }
         object.insert("at".into(), json!(unix_seconds()));
-        object.insert("recorder_elapsed_ms".into(), json!(self.started.elapsed().as_millis() as u64));
+        object.insert(
+            "recorder_elapsed_ms".into(),
+            json!(self.started.elapsed().as_millis() as u64),
+        );
         object.insert("controller_pid".into(), json!(std::process::id()));
-        object.insert("controller_start_ticks".into(), json!(self.process_start_ticks));
+        object.insert(
+            "controller_start_ticks".into(),
+            json!(self.process_start_ticks),
+        );
         object.insert("record_sequence".into(), json!(self.event_total));
-        if let Some(reason) = object.get("reason").filter(|reason| {
-            reason.is_object() || reason.is_array() || reason.as_str().is_some_and(|text| text.len() > 255)
-        }).cloned() {
+        if let Some(reason) = object
+            .get("reason")
+            .filter(|reason| {
+                reason.is_object()
+                    || reason.is_array()
+                    || reason.as_str().is_some_and(|text| text.len() > 255)
+            })
+            .cloned()
+        {
             object.entry("reason_detail").or_insert(reason);
         }
         for (key, limit) in [
@@ -875,8 +899,12 @@ impl Recorder {
             return;
         }
         while self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES {
-            let Some(old) = self.events.pop_front() else { break };
-            self.event_bytes = self.event_bytes.saturating_sub(serde_json::to_vec(&old).map_or(0, |bytes| bytes.len()));
+            let Some(old) = self.events.pop_front() else {
+                break;
+            };
+            self.event_bytes = self
+                .event_bytes
+                .saturating_sub(serde_json::to_vec(&old).map_or(0, |bytes| bytes.len()));
         }
         self.events.push_back(event);
         self.event_bytes += length;
@@ -963,10 +991,13 @@ impl Recorder {
             }
         }
         let recording = session.is_some() && !self.dir.join("paused").is_file();
-        if self.enabled && recording && let Some(last) = previous_check {
-            self.collection_active_ms = self.collection_active_ms.saturating_add(
-                now.saturating_duration_since(last).as_millis() as u64,
-            );
+        if self.enabled
+            && recording
+            && let Some(last) = previous_check
+        {
+            self.collection_active_ms = self
+                .collection_active_ms
+                .saturating_add(now.saturating_duration_since(last).as_millis() as u64);
         }
         if self.enabled != recording {
             self.enabled = recording;
@@ -1297,10 +1328,12 @@ impl Recorder {
                 .min(u64::MAX as u128) as u64
         });
         let process_totals = evidence::process_totals(&processes);
-        let datapath_identity = datapath.each_ref().map(|(family, _, health, _, _)| {
-            datapath_identity(&self.proc_dir, *family, health)
-        });
-        let datapath_flows = datapath.iter().zip(datapath_identity)
+        let datapath_identity = datapath
+            .each_ref()
+            .map(|(family, _, health, _, _)| datapath_identity(&self.proc_dir, *family, health));
+        let datapath_flows = datapath
+            .iter()
+            .zip(datapath_identity)
             .filter(|((_, _, _, fresh, _), identity)| *fresh && *identity == Some(true))
             .filter_map(|((_, _, value, _, _), _)| value["flows"].as_u64())
             .reduce(u64::saturating_add);
@@ -1402,10 +1435,23 @@ impl Recorder {
             runtime_health(&self.health_dir.join("platform-start-health.json"));
         let (firewall_age, firewall_state, firewall_source, firewall_reason) =
             if worker_age.is_some_and(|worker| start_age.is_none_or(|start| worker <= start)) {
-                (worker_age, worker_state, "platform-health.json", worker_reason)
+                (
+                    worker_age,
+                    worker_state,
+                    "platform-health.json",
+                    worker_reason,
+                )
             } else {
-                (start_age, start_state, "platform-start-health.json",
-                    if start_reason != "missing" { start_reason } else { worker_reason })
+                (
+                    start_age,
+                    start_state,
+                    "platform-start-health.json",
+                    if start_reason != "missing" {
+                        start_reason
+                    } else {
+                        worker_reason
+                    },
+                )
             };
         let state = self.dir.parent();
         let current = json!({
@@ -1795,14 +1841,19 @@ fn lock_diagnostics_dir(dir: &Path) -> std::io::Result<File> {
 }
 
 fn datapath_identity(proc: &Path, family: u64, health: &Value) -> Option<bool> {
-    if health["family"].as_u64().is_some_and(|observed| observed != family) {
+    if health["family"]
+        .as_u64()
+        .is_some_and(|observed| observed != family)
+    {
         return Some(false);
     }
     let pid = health["pid"].as_u64()?;
     let ticks = health["start_ticks"].as_u64()?;
     let base = proc.join(pid.to_string());
-    Some(process_memory::start_ticks(&base) == Some(ticks)
-        && process_comm_matches(&base, "r2o-datapath"))
+    Some(
+        process_memory::start_ticks(&base) == Some(ticks)
+            && process_comm_matches(&base, "r2o-datapath"),
+    )
 }
 
 fn runtime_health(path: &Path) -> (Option<u64>, Value, &'static str) {
@@ -1816,7 +1867,11 @@ fn runtime_health(path: &Path) -> (Option<u64>, Value, &'static str) {
             options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
         let file = options.open(path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound { "missing" } else { "open_failed" }
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "missing"
+            } else {
+                "open_failed"
+            }
         })?;
         let metadata = file.metadata().map_err(|_| "stat_failed")?;
         if !metadata.is_file() {
@@ -1825,9 +1880,14 @@ fn runtime_health(path: &Path) -> (Option<u64>, Value, &'static str) {
         if metadata.len() > MAX_BYTES {
             return Err("snapshot_too_large");
         }
-        let age = metadata.modified().map_err(|_| "mtime_unavailable")?
-            .elapsed().map_err(|_| "clock_before_snapshot")?.as_secs();
-        let contents = read_bounded(file, MAX_BYTES).map_err(|_| "read_failed_or_snapshot_too_large")?;
+        let age = metadata
+            .modified()
+            .map_err(|_| "mtime_unavailable")?
+            .elapsed()
+            .map_err(|_| "clock_before_snapshot")?
+            .as_secs();
+        let contents =
+            read_bounded(file, MAX_BYTES).map_err(|_| "read_failed_or_snapshot_too_large")?;
         let value: Value = serde_json::from_slice(&contents).map_err(|_| "invalid_json")?;
         if !value.is_object() {
             return Err("invalid_snapshot");
@@ -1911,9 +1971,8 @@ fn process_pid(spec: &ProcessSpec, proc_dir: &Path, run_dir: &Path) -> Option<u6
 
 fn process_comm_matches(base: &Path, expected: &str) -> bool {
     // Ядро усекает имя процесса до 15 символов.
-    fs::read_to_string(base.join("comm")).is_ok_and(|comm| {
-        comm.trim_end_matches(['\r', '\n']).starts_with(expected)
-    })
+    fs::read_to_string(base.join("comm"))
+        .is_ok_and(|comm| comm.trim_end_matches(['\r', '\n']).starts_with(expected))
 }
 
 fn status_number(status: &str, key: &str) -> Option<u64> {

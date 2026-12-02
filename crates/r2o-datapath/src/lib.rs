@@ -41,5 +41,7 @@ pub mod raw_discovery;
 
 /// Нижняя оценка зарезервированной памяти под пары ключей и значений.
 pub fn diagnostic_map_slot_bytes<K, V, S>(table: &std::collections::HashMap<K, V, S>) -> usize {
-    table.capacity().saturating_mul(std::mem::size_of::<(K, V)>())
+    table
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(K, V)>())
 }

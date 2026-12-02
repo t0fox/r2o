@@ -1216,7 +1216,9 @@ impl R2oMeasurementGate {
                 r2o_worker_type(worker.worker_type),
             )
         });
-        let now_ms = now.saturating_duration_since(self.shared.started).as_millis() as u64;
+        let now_ms = now
+            .saturating_duration_since(self.shared.started)
+            .as_millis() as u64;
         R2oMeasurementSnapshot {
             active: state.active,
             limit: state.adaptive.limit,
@@ -1240,7 +1242,9 @@ impl R2oMeasurementGate {
             cpu_cores: state.adaptive.core_loads.clone(),
             nfqueue: state.nfqueue_readings,
             limiter_evidence: R2oLimiterEvidence {
-                sample_age_ms: state.last_sample.map(|time| now.saturating_duration_since(time).as_millis() as u64),
+                sample_age_ms: state
+                    .last_sample
+                    .map(|time| now.saturating_duration_since(time).as_millis() as u64),
                 limiter_age_ms: now_ms.saturating_sub(state.adaptive.limit_since_ms),
                 cpu_reserve_ppm: state.adaptive.cpu_free_u,
                 available_millicores: state.adaptive.available_millicores,
@@ -1251,7 +1255,10 @@ impl R2oMeasurementGate {
                 memory_extra_worker_stacks: memory.map(|m| m.extra_worker_stacks()),
                 nfqueue: state.nfqueue_readings,
                 cpu_hold_remaining_ms: state.adaptive.cpu_recovery_until_ms.saturating_sub(now_ms),
-                nfqueue_hold_remaining_ms: state.adaptive.nfqueue_recovery_until_ms.saturating_sub(now_ms),
+                nfqueue_hold_remaining_ms: state
+                    .adaptive
+                    .nfqueue_recovery_until_ms
+                    .saturating_sub(now_ms),
             },
             limiter_mask: state.adaptive.limiter,
             memory_kb: memory
