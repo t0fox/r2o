@@ -30,8 +30,20 @@ while [ "$#" -gt 1 ]; do
     esac
 done
 case "$1" in
-    --version) exit 0 ;;
+    --version)
+        [ "${R2O_TEST_NO_CURL:-0}" = 0 ] || [ -e "$R2O_BOOTSTRAP_TEST/curl-installed" ]
+        exit
+        ;;
     https://t0fox.github.io/r2o/get)
+        case "${R2O_TEST_DNS:-ok}" in
+            always) exit 6 ;;
+            once)
+                if [ ! -e "$R2O_BOOTSTRAP_TEST/dns-failed" ]; then
+                    touch "$R2O_BOOTSTRAP_TEST/dns-failed"
+                    exit 6
+                fi
+                ;;
+        esac
         cat "$R2O_BOOTSTRAP_TEST/get"
         exit
         ;;
@@ -71,11 +83,12 @@ SH
 cat > "$work/bin/apk" <<'SH'
 #!/bin/sh
 printf 'apk %s\n' "$*" >> "$R2O_BOOTSTRAP_TEST/packages"
-[ "${R2O_TEST_OPENWRT:-0}" = 1 ]
+[ "${R2O_TEST_OPENWRT:-0}" = 1 ] && touch "$R2O_BOOTSTRAP_TEST/curl-installed"
 SH
 cat > "$work/bin/opkg" <<'SH'
 #!/bin/sh
 printf 'opkg %s\n' "$*" >> "$R2O_BOOTSTRAP_TEST/packages"
+[ "$1" != install ] || touch "$R2O_BOOTSTRAP_TEST/curl-installed"
 SH
 chmod 755 "$work/bin/"*
 export PATH="$work/bin:$PATH" R2O_BOOTSTRAP_TEST="$work"
@@ -91,11 +104,25 @@ if R2O_TEST_OFFLINE=1 R2O_GITHUB_MIRRORS='https://bad-installer.test/' sh "$work
     echo 'установщик с неверной суммой оказался запущен' >&2
     exit 1
 fi
-entry=$(awk '/^\(apk .*t0fox\.github\.io\/r2o\/get/{print; exit}' "$ROOT/README.md")
+entry=$(awk '
+    /^### Установка по SSH$/ { section=1 }
+    section && /^\x60\x60\x60sh$/ { code=1; next }
+    code && /^\x60\x60\x60$/ { exit }
+    code { print }
+' "$ROOT/README.md")
 [ -n "$entry" ]
-R2O_TEST_OPENWRT=1 sh -c "$entry"
-sh -c "$entry"
-[ "$(wc -l < "$work/ran")" -eq 6 ]
+R2O_TEST_OPENWRT=1 R2O_TEST_NO_CURL=1 sh -c "$entry"
+rm "$work/curl-installed"
+R2O_TEST_NO_CURL=1 sh -c "$entry"
+packages_before=$(wc -l < "$work/packages")
+R2O_TEST_DNS=once sh -c "$entry"
+[ -e "$work/dns-failed" ]
+[ "$(wc -l < "$work/packages")" -eq "$packages_before" ]
+dns_status=0
+R2O_TEST_DNS=always sh -c "$entry" > "$work/dns.log" 2>&1 || dns_status=$?
+[ "$dns_status" -eq 6 ]
+grep -Fq 'DNS роутера не разрешает t0fox.github.io' "$work/dns.log"
+[ "$(wc -l < "$work/ran")" -eq 7 ]
 [ "$(sed -n '1,4p' "$work/ran")" = "$(printf 'direct\nraw\nencoded\nautomatic\n')" ]
 grep -q '^apk -U add curl ca-bundle$' "$work/packages"
 grep -q '^opkg install curl ca-bundle$' "$work/packages"

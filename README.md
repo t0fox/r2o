@@ -30,7 +30,24 @@ Datapath, контроллер и протокол стратегий реали
 Скопируйте команду целиком и вставьте в консоль роутера, открытую по SSH от `root`.
 
 ```sh
-(apk -U add curl ca-bundle || (opkg update && opkg install curl ca-bundle)) && r2o=$(curl -qfsS https://t0fox.github.io/r2o/get) && sh -c "$r2o"
+(
+  export PATH="/opt/bin:/opt/usr/bin:${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}"
+  if ! curl --version >/dev/null 2>&1 || { [ ! -s /etc/ssl/cert.pem ] && [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /opt/etc/ssl/certs/ca-certificates.crt ]; }; then
+    (apk -U add curl ca-bundle || (opkg update && opkg install curl ca-bundle)) || exit 1
+  fi
+  for attempt in 1 2 3; do
+    if r2o=$(curl -qfsS --proto '=https' --connect-timeout 8 --max-time 20 https://t0fox.github.io/r2o/get); then
+      [ -n "$r2o" ] && exec sh -c "$r2o"
+      exit 1
+    else
+      code=$?
+    fi
+    [ "$code" -eq 6 ] || exit "$code"
+    [ "$attempt" -eq 3 ] || sleep 1
+  done
+  printf '%s\n' 'r2o: DNS роутера не разрешает t0fox.github.io (curl 6)' >&2
+  exit 6
+)
 ```
 
 Установщик автоматически определяет платформу и ABI, устанавливает зависимости, проверяет Ed25519-подпись манифеста и SHA-256 архива. Выпуск активируется после проверок; при недостатке места установка прерывается до небезопасного переключения слотов.

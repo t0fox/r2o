@@ -20,6 +20,7 @@ output=
 url=
 head=0
 if [ "${1:-}" = --version ]; then
+    [ "${TEST_MISSING_CURL:-0}" = 0 ] || exit 127
     [ "${TEST_MISSING_BOOTSTRAP:-0}" = 0 ] || [ -e "$R2O_TEST_INSTALLED/curl" ]
     exit $?
 fi
@@ -38,6 +39,17 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$url" ] || exit 2
 original_url=$url
+if [ "${url##*/}" = latest.json ]; then
+    case "${R2O_TEST_DNS:-ok}" in
+        always) exit 6 ;;
+        once)
+            if [ ! -e "$R2O_TEST_FIXTURES/dns-failed" ]; then
+                touch "$R2O_TEST_FIXTURES/dns-failed"
+                exit 6
+            fi
+            ;;
+    esac
+fi
 case "$url" in
     https://partial.test/*) exit 28 ;;
     https://bad-signature.test/*)
@@ -316,6 +328,7 @@ case "$command_name" in
             esac
         done
         if [ "$command_name" = install-archive ]; then
+            [ ! -e "${0%/*}/r2o-datapath-linux-$architecture" ]
             openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in "$manifest" -sigfile "$signature" >/dev/null
             release=$(sed -n 's/.*"release_id":"\([^"]*\)".*/\1/p' "$manifest")
         fi
@@ -440,6 +453,11 @@ new_case() {
     mkdir "$CASE/installed"
 }
 
+ready_kernel() {
+    touch "$CASE/proc/net/netfilter/nfnetlink_queue"
+    mkdir "$CASE/sys/module/nft_queue" "$CASE/sys/module/nf_conntrack_netlink"
+}
+
 run_install() {
     R2O_OPENWRT_RELEASE="${TEST_OPENWRT_RELEASE:-$CASE/openwrt_release}" \
     R2O_MEMINFO_FILE="$CASE/meminfo" \
@@ -480,6 +498,18 @@ if run_install > "$CASE/out" 2>&1; then fail 'damaged Ed25519 signature was acce
 grep -q 'подпись' "$CASE/out" || fail 'bad signature was not rejected at signature verification'
 grep -q 'r2o-mipsel-openwrt-musl.tar.gz' "$CASE/fetch.log" && fail 'archive downloaded before signature verification'
 [ ! -e "$CASE/opt/r2o" ] || fail 'bad signature created the installation root'
+
+new_case dns-briefly-unavailable
+R2O_TEST_DNS=once run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'manifest lookup was not retried after curl 6'; }
+[ -e "$CASE/fixtures/dns-failed" ] && [ -s "$CASE/manager.log" ] ||
+    fail 'transient DNS failure did not reach the manager'
+
+new_case dns-unavailable
+if R2O_TEST_DNS=always run_install > "$CASE/out" 2>&1; then fail 'manifest was installed without DNS'; fi
+grep -Fq 'сбой DNS роутера' "$CASE/out" || fail 'missing DNS diagnostics'
+grep -Fq 'не удалось загрузить манифест и подпись' "$CASE/out" || fail 'missing manifest download diagnostics'
+[ ! -e "$CASE/opt/r2o" ] || fail 'DNS failure created the installation root'
 
 new_case damaged-archive
 printf x | dd of="$CASE/fixtures/r2o-mipsel-openwrt-musl.tar.gz" bs=1 seek=0 conv=notrunc 2>/dev/null
@@ -717,25 +747,79 @@ TEST_TMPFS=1 TEST_FREE_KB=30000 run_install > "$CASE/out" 2>&1 ||
 archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
 case "$archive_output" in "$CASE/tmp"/*) ;; *) fail 'archive was staged outside tmpfs' ;; esac
 
+new_case tmpfs-from-mountinfo
+mkdir -p "$CASE/proc/self"
+printf '21 20 0:19 / %s rw - tmpfs tmpfs rw\n' "$CASE/tmp" > "$CASE/proc/self/mountinfo"
+TEST_FREE_KB=30000 run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'mountinfo did not identify tmpfs'; }
+archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
+case "$archive_output" in "$CASE/tmp"/*) ;; *) fail 'mountinfo staging did not use tmpfs' ;; esac
+
 new_case low-ram-disk-staging
 sed -e '/^MemAvailable:/d' \
-    -e 's/MemFree: 120000 kB/MemFree: 16384 kB/' \
+    -e 's/MemFree: 120000 kB/MemFree: 8192 kB/' \
     -e 's/Buffers: 1000 kB/Buffers: 0 kB/' \
     -e 's/Cached: 5000 kB/Cached: 0 kB/' \
     -e 's/Shmem: 500 kB/Shmem: 0 kB/' "$CASE/meminfo" > "$CASE/meminfo.new"
 mv "$CASE/meminfo.new" "$CASE/meminfo"
-TEST_FREE_KB=200000 run_install > "$CASE/out" 2>&1 || { cat "$CASE/out" >&2; fail 'low-RAM flash staging did not install'; }
+ready_kernel
+TEST_TMPFS=1 TEST_FREE_KB=200000 run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'low-RAM flash staging did not install'; }
 archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
 case "$archive_output" in "$CASE/tmp"/*) fail 'compressed archive was staged in tmpfs without enough available RAM' ;; esac
 
 new_case low-space-single-unpack
-sed 's/^MemAvailable:.*/MemAvailable: 34196 kB/' "$CASE/meminfo" > "$CASE/meminfo.new"
+sed 's/^MemAvailable:.*/MemAvailable: 30000 kB/' "$CASE/meminfo" > "$CASE/meminfo.new"
 mv "$CASE/meminfo.new" "$CASE/meminfo"
 TEST_FREE_KB=40912 run_install > "$CASE/out" 2>&1 ||
     { cat "$CASE/out" >&2; fail 'single-unpack install failed within limited RAM and flash'; }
 grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'low-space install copied the unpacked bundle'
 grep -Fq 'на flash будет только одна распакованная копия выпуска' "$CASE/out" ||
     fail 'single-unpack mode was not reported'
+
+new_case signed-large-bundle-reinstall
+# Размер подписанного выпуска превышает 24 МиБ. Архив и пробные файлы
+# одновременно не помещаются в tmpfs с сохранением резерва в 8 МиБ.
+dd if=/dev/urandom of="$CASE/fixtures/builds/padding" bs=1048576 count=3 2>/dev/null
+dd if=/dev/zero of="$CASE/fixtures/builds/expanded" bs=1048576 count=19 2>/dev/null
+dd if=/dev/zero of="$CASE/fixtures/router/preflight-padding" bs=1048576 count=3 2>/dev/null
+large_archive=$CASE/fixtures/r2o-mipsel-openwrt-musl.tar.gz
+tar --owner=1001 --group=1001 --numeric-owner -czf "$large_archive" -C "$CASE/fixtures" builds router
+large_sha=$(sha256sum "$large_archive" | awk '{print $1}')
+large_bytes=$(wc -c < "$large_archive" | tr -d ' ')
+large_expanded=$(tar -tvzf "$large_archive" | awk '/^-/ { sum += $3 } END { print sum }')
+[ "$large_expanded" -gt 25165824 ]
+printf '{"release_id":"r2o-bootstrap-test","version":"1","notes":"","assets":{"mipsel-openwrt-musl":{"sha256":"%s","bytes":%s,"expanded":%s}}}\n' \
+    "$large_sha" "$large_bytes" "$large_expanded" > "$CASE/fixtures/latest.json"
+openssl pkeyutl -sign -inkey "$TEMP/test-key.pem" -rawin -in "$CASE/fixtures/latest.json" \
+    -out "$CASE/fixtures/latest.json.sig"
+sed -i 's/^MemAvailable:.*/MemAvailable: 10240 kB/' "$CASE/meminfo"
+ready_kernel
+for pass in 1 2; do
+    TEST_TMPFS=1 TEST_FREE_KB=40912 run_install > "$CASE/out" 2>&1 ||
+        { cat "$CASE/out" >&2; fail "signed release failed with low RAM on pass $pass"; }
+    grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" ||
+        fail 'signed release did not use a single unpack'
+    [ -x "$CASE/opt/r2o/releases/r2o-bootstrap-test/builds/r2o-datapath-linux-mipsel-openwrt-musl" ] ||
+        fail 'the active release did not retain the datapath'
+    [ ! -s "$CASE/packages.log" ] || fail 'already installed dependencies were downloaded again'
+    R2O_OPENWRT_RELEASE="$CASE/openwrt_release" R2O_DIR="$CASE/opt/r2o" \
+        R2O_INIT_DIR="$CASE/opt/etc/init.d" R2O_NDM_DIR="$CASE/opt/etc/ndm/netfilter.d" \
+        R2O_OPENWRT_INIT_DIR="$CASE/etc/init.d" R2O_RUNTIME_DIR="$CASE/tmp/r2o" R2O_PLATFORM=openwrt \
+        sh "$ROOT/scripts/uninstall.sh" --yes > "$CASE/uninstall.out" 2>&1 ||
+        { cat "$CASE/uninstall.out" >&2; fail "signed release did not uninstall on pass $pass"; }
+    [ ! -e "$CASE/opt/r2o" ] && [ ! -e "$CASE/etc/init.d/r2o" ] ||
+        fail 'owned files blocked the next installation'
+done
+
+new_case excessive-signed-size
+printf '{"release_id":"r2o-bootstrap-test","version":"1","notes":"","assets":{"mipsel-openwrt-musl":{"sha256":"%s","bytes":%s,"expanded":268435457}}}\n' \
+    "$ARCHIVE_SHA" "$ARCHIVE_SIZE" > "$CASE/fixtures/latest.json"
+openssl pkeyutl -sign -inkey "$TEMP/test-key.pem" -rawin -in "$CASE/fixtures/latest.json" \
+    -out "$CASE/fixtures/latest.json.sig"
+if run_install > "$CASE/out" 2>&1; then fail 'signed size exceeded the manager bound'; fi
+grep -Fq 'недопустимый подписанный размер' "$CASE/out" || fail 'missing signed size diagnostics'
+if grep -q 'r2o-mipsel-openwrt-musl.tar.gz' "$CASE/fetch.log"; then fail 'oversized archive was downloaded'; fi
 
 new_case foreign-init
 printf '#!/bin/sh\necho another owner\n' > "$CASE/opt/etc/init.d/S99r2o"
@@ -870,7 +954,7 @@ touch -t 200001010000 "$CASE/opt/.r2o-install.stale"
 R2O_LOCAL_MANIFEST="$CASE/fixtures/latest.json" \
 R2O_LOCAL_SIGNATURE="$CASE/fixtures/latest.json.sig" \
 R2O_LOCAL_ARCHIVE="$CASE/fixtures/r2o-mipsel-openwrt-musl.tar.gz" \
-    run_install > "$CASE/out" 2>&1 ||
+    TEST_MISSING_CURL=1 run_install > "$CASE/out" 2>&1 ||
     { cat "$CASE/out" >&2; fail 'local signed install failed'; }
 grep -q 'использую локальный подписанный манифест' "$CASE/out" ||
     fail 'local manifest mode was not reported'

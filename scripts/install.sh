@@ -26,8 +26,10 @@ PROC_DIR=${R2O_PROC_DIR:-/proc}
 NFQUEUE_STATUS_FILE=${R2O_NFQUEUE_STATUS_FILE:-$PROC_DIR/net/netfilter/nfnetlink_queue}
 MODULE_DIR=${R2O_SYS_MODULE_DIR:-/sys/module}
 MAX_ARCHIVE_BYTES=67108864
-MAX_EXPANDED_KB=24576
-RAM_RESERVE_KB=16384
+MAX_EXPANDED_BYTES=268435456
+LEGACY_EXPANDED_KB=24576
+RAM_RESERVE_KB=8192
+PACKAGE_RAM_RESERVE_KB=16384
 DEPENDENCY_RESERVE_KB=2048
 LOCAL_MANIFEST=${R2O_LOCAL_MANIFEST:-}
 LOCAL_SIGNATURE=${R2O_LOCAL_SIGNATURE:-}
@@ -161,6 +163,30 @@ free_kb() {
     echo "$free_value"
 }
 
+temporary_in_memory() (
+    tmp_type=$(df -PT "$TMP" 2>/dev/null | awk 'NR == 2 { print $2 }')
+    case "$tmp_type" in tmpfs|ramfs|rootfs) exit 0 ;; esac
+    # В штатном BusyBox может не быть df -T и stat.
+    tmp_path=$(CDPATH='' cd "$TMP" && pwd -P) || exit 1
+    if awk -v path="$tmp_path" '
+        {
+            mount=$5
+            gsub(/\\040/, " ", mount)
+            if (mount != "/" && path != mount && index(path, mount "/") != 1) next
+            if (length(mount) < deepest) next
+            for (i=7; i<NF; i++) if ($i == "-") {
+                deepest=length(mount)
+                type=$(i+1)
+                break
+            }
+        }
+        END { exit !(type == "tmpfs" || type == "ramfs" || type == "rootfs") }
+    ' "$PROC_DIR/self/mountinfo" 2>/dev/null; then
+        exit 0
+    fi
+    [ "$(stat -f -c '%t' "$TMP" 2>/dev/null || true)" = 1021994 ]
+)
+
 memory_available_kb() {
     [ -r "$MEMINFO" ] || die "не удалось прочитать $MEMINFO для проверки RAM"
     memory_value=$(awk '
@@ -183,10 +209,8 @@ memory_available_kb() {
 }
 
 check_install_resources() {
-    minimum_flash=$DEPENDENCY_RESERVE_KB
-    [ -n "$CURRENT_RELEASE" ] || minimum_flash=$((MAX_EXPANDED_KB + DEPENDENCY_RESERVE_KB))
-    [ "$(free_kb "$STORAGE_PATH")" -ge "$minimum_flash" ] ||
-        die "нужно не менее $minimum_flash КиБ места во flash для выпуска и зависимостей"
+    [ "$(free_kb "$STORAGE_PATH")" -ge "$DEPENDENCY_RESERVE_KB" ] ||
+        die "нужно не менее $DEPENDENCY_RESERVE_KB КиБ места на разделе установки"
     [ "$(memory_available_kb)" -ge "$RAM_RESERVE_KB" ] ||
         die "для установки нужно не менее $RAM_RESERVE_KB КиБ свободной RAM; освободите память и повторите запуск"
 }
@@ -194,6 +218,8 @@ check_install_resources() {
 install_packages() {
     [ "$#" -gt 0 ] || return 0
     check_install_resources
+    [ "$(memory_available_kb)" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
+        die "для установки зависимостей нужно не менее $PACKAGE_RAM_RESERVE_KB КиБ свободной RAM"
     say "устанавливаю зависимости: $*"
     if [ -n "$APK" ]; then
         "$APK" -U add "$@" || die "apk не установил зависимости. Проверьте репозитории своей прошивки и выполните: $APK update && $APK add $*"
@@ -210,12 +236,16 @@ install_packages() {
 install_bootstrap_dependencies() {
     bootstrap=
     openssl version >/dev/null 2>&1 || bootstrap="$bootstrap openssl-util"
-    curl --version >/dev/null 2>&1 || bootstrap="$bootstrap curl"
-    have_ca=0
-    for ca_file in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /opt/etc/ssl/certs/ca-certificates.crt; do
-        [ ! -s "$ca_file" ] || have_ca=1
-    done
-    if [ "$have_ca" -eq 0 ]; then install_packages ca-bundle; fi
+    network_needed=0
+    if [ -z "$LOCAL_MANIFEST" ] || [ -z "$LOCAL_ARCHIVE" ]; then
+        network_needed=1
+        curl --version >/dev/null 2>&1 || bootstrap="$bootstrap curl"
+        have_ca=0
+        for ca_file in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /opt/etc/ssl/certs/ca-certificates.crt; do
+            [ ! -s "$ca_file" ] || have_ca=1
+        done
+        if [ "$have_ca" -eq 0 ]; then install_packages ca-bundle; fi
+    fi
     if [ -n "$bootstrap" ]; then
         # На OpenWrt с apk эти пакеты нужны только до передачи управления менеджеру.
         # shellcheck disable=SC2086
@@ -227,7 +257,9 @@ install_bootstrap_dependencies() {
         fi
     fi
     openssl version >/dev/null || die 'openssl не запускается; переустановите openssl-util'
-    curl --version >/dev/null || die 'curl не запускается; переустановите curl'
+    if [ "$network_needed" -eq 1 ]; then
+        curl --version >/dev/null || die 'curl не запускается; переустановите curl'
+    fi
 }
 
 runtime_config() {
@@ -515,10 +547,21 @@ fetch_one() (
     file_blocks=$((($3 + 511) / 512))
     [ "$file_blocks" -ge 128 ] || file_blocks=128
     ulimit -f "$file_blocks" 2>/dev/null || true
-    curl -q -fL "$progress" --globoff --proto '=https' --proto-redir '=https' \
-        --connect-timeout 8 --max-time "$4" --max-redirs 5 --max-filesize "$3" \
-        -o "$2" -- "$1" &&
-        [ "$(wc -c < "$2")" -le "$3" ]
+    for dns_attempt in 1 2 3; do
+        if curl -q -fL "$progress" --globoff --proto '=https' --proto-redir '=https' \
+            --connect-timeout 8 --max-time "$4" --max-redirs 5 --max-filesize "$3" \
+            -o "$2" -- "$1"; then
+            [ "$(wc -c < "$2")" -le "$3" ]
+            exit $?
+        else
+            curl_status=$?
+        fi
+        [ "$curl_status" -eq 6 ] || exit "$curl_status"
+        [ "$dns_attempt" -eq 3 ] || sleep 1
+    done
+    dns_host=${1#https://}
+    echo "r2o: сбой DNS роутера при загрузке с ${dns_host%%/*} (curl 6)" >&2
+    exit 6
 )
 
 fetch_url() (
@@ -903,10 +946,10 @@ command -v tar >/dev/null 2>&1 || die 'не найдена команда tar'
 command -v awk >/dev/null 2>&1 || die 'не найдена команда awk'
 command -v df >/dev/null 2>&1 || die 'не найдена команда df'
 command -v sha256sum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 || die 'не найден sha256sum или openssl'
-command -v curl >/dev/null 2>&1 || die 'curl отсутствует после установки зависимостей'
 
 say 'загружаю подписанный манифест'
 printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$PUBLIC_KEY_B64" '-----END PUBLIC KEY-----' > "$TMP/release-public.pem"
+manifest_received=0
 if [ -n "$LOCAL_MANIFEST" ]; then
     [ -f "$LOCAL_MANIFEST" ] && [ ! -L "$LOCAL_MANIFEST" ] ||
         die "локальный манифест не найден или является ссылкой: $LOCAL_MANIFEST"
@@ -915,21 +958,22 @@ if [ -n "$LOCAL_MANIFEST" ]; then
         die "локальная подпись не найдена или является ссылкой: $LOCAL_SIGNATURE"
     cp "$LOCAL_MANIFEST" "$TMP/latest.json" || die 'не удалось скопировать локальный манифест'
     cp "$LOCAL_SIGNATURE" "$TMP/latest.json.sig" || die 'не удалось скопировать локальную подпись'
+    manifest_received=1
     say "использую локальный подписанный манифест: $LOCAL_MANIFEST"
 else
     set -f
     for manifest_route in $(github_routes); do
         if fetch_one "$(github_url "$manifest_route" "$LATEST/latest.json")" "$TMP/latest.json" 65536 15 &&
-            fetch_one "$(github_url "$manifest_route" "$LATEST/latest.json.sig")" "$TMP/latest.json.sig" 64 15 &&
-            verify_downloaded_manifest; then
-            break
+            fetch_one "$(github_url "$manifest_route" "$LATEST/latest.json.sig")" "$TMP/latest.json.sig" 64 15; then
+            manifest_received=1
+            if verify_downloaded_manifest; then break; fi
         fi
         rm -f "$TMP/latest.json" "$TMP/latest.json.sig"
     done
     set +f
 fi
-verify_downloaded_manifest ||
-    die 'Ed25519 подпись манифеста не совпадает с закреплённым ключом R2O или манифест недоступен'
+[ "$manifest_received" -eq 1 ] || die 'не удалось загрузить манифест и подпись'
+verify_downloaded_manifest || die 'Ed25519 подпись манифеста не совпадает с закреплённым ключом R2O'
 TARGET_RELEASE=$(sed -n 's/.*"release_id":"\([A-Za-z0-9][A-Za-z0-9._-]*\)".*/\1/p' "$TMP/latest.json")
 [ -n "$TARGET_RELEASE" ] || die 'в подписанном манифесте нет безопасного release_id'
 expected_sha=$(awk -v architecture="$ARCH" '
@@ -949,23 +993,23 @@ case "$expected_sha" in ''|*[!0-9a-f]*) die "в манифесте нет SHA-25
 ASSET=r2o-$ARCH.tar.gz
 LATEST=https://github.com/$REPO/releases/download/$TARGET_RELEASE
 
-# Статическая сборка Keenetic может занимать больше места, чем общий лимит.
-# Для выбора staging используем размер из подписанного манифеста.
-expanded_limit_kb=$MAX_EXPANDED_KB
-if [ "$PLATFORM" = keenetic ] && [ "$ARCH" = mipsel ]; then
-    expanded_limit_kb=32768
-fi
-expanded_bound_kb=$MAX_EXPANDED_KB
+# Размер подписанного выпуска определяет требования к месту на обеих платформах.
+# Верхняя граница совпадает с ограничением менеджера при проверке манифеста.
+expanded_bound_kb=$LEGACY_EXPANDED_KB
 signed_expanded=$(sed -n "s/.*\"$ARCH\":{\"sha256\":\"$expected_sha\",\"bytes\":[0-9][0-9]*,\"expanded\":\([0-9][0-9]*\).*/\1/p" "$TMP/latest.json")
 if [ -n "$signed_expanded" ]; then
-    [ "$signed_expanded" -gt 0 ] && [ "$signed_expanded" -le "$((expanded_limit_kb * 1024))" ] ||
-        die "подписанный размер распаковки выпуска превышает лимит $expanded_limit_kb КиБ"
+    [ "$signed_expanded" -gt 0 ] && [ "$signed_expanded" -le "$MAX_EXPANDED_BYTES" ] ||
+        die "недопустимый подписанный размер распаковки выпуска: предел $MAX_EXPANDED_BYTES байт"
     expanded_bound_kb=$(((signed_expanded + 1023) / 1024))
 fi
 
-archive_bytes=
+signed_archive_bytes=$(sed -n "s/.*\"$ARCH\":{\"sha256\":\"$expected_sha\",\"bytes\":\([0-9][0-9]*\).*/\1/p" "$TMP/latest.json")
+if [ -n "$signed_archive_bytes" ]; then
+    [ "$signed_archive_bytes" -gt 0 ] && [ "$signed_archive_bytes" -le "$MAX_ARCHIVE_BYTES" ] ||
+        die "недопустимый подписанный размер актива $ASSET"
+fi
+archive_bytes=$signed_archive_bytes
 if [ -z "$LOCAL_ARCHIVE" ]; then
-    archive_bytes=$(sed -n "s/.*\"$ARCH\":{\"sha256\":\"$expected_sha\",\"bytes\":\([0-9][0-9]*\).*/\1/p" "$TMP/latest.json")
     # Для старых выпусков без подписанного размера используем только GitHub.
     if [ -z "$archive_bytes" ] && fetch_one "$RELEASE_API/$TARGET_RELEASE" "$TMP/release-api.json" 1048576 12; then
         archive_bytes=$(asset_size_from_api "$ASSET" "$TMP/release-api.json")
@@ -1005,63 +1049,52 @@ elif [ -z "$archive_bytes" ]; then
 fi
 [ "$archive_bytes" -gt 0 ] && [ "$archive_bytes" -le "$MAX_ARCHIVE_BYTES" ] ||
     die "недопустимый размер актива $ASSET: $archive_bytes байт"
+[ -z "$signed_archive_bytes" ] || [ "$archive_bytes" -eq "$signed_archive_bytes" ] ||
+    die "размер актива $ASSET не совпал с подписанным манифестом"
 archive_kb=$(((archive_bytes + 1023) / 1024))
 
 memory_kb=$(memory_available_kb)
 flash_kb=$(free_kb "$STORAGE_PATH")
 tmpfs_kb=0
-tmpfs_type=$(df -PT "$TMP" 2>/dev/null | awk 'NR == 2 { print $2 }')
-if [ "$tmpfs_type" = tmpfs ] || [ "$(stat -f -c '%t' "$TMP" 2>/dev/null || true)" = 1021994 ]; then
+tmp_in_ram=0
+if temporary_in_memory; then
+    tmp_in_ram=1
     tmpfs_kb=$(free_kb "$TMP")
 fi
 extra_archive_kb=$archive_kb
 [ "$archive_downloaded" -eq 0 ] || extra_archive_kb=0
-ram_archive_kb=$extra_archive_kb
-[ -z "$LOCAL_ARCHIVE" ] || ram_archive_kb=$archive_kb
-ram_both_need=$((ram_archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
+ram_both_need=$((extra_archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
 ram_bundle_need=$((expanded_bound_kb + RAM_RESERVE_KB))
-ram_archive_need=$((ram_archive_kb + RAM_RESERVE_KB))
+ram_archive_need=$((extra_archive_kb + RAM_RESERVE_KB))
 flash_one=$((expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 flash_archive_one=$((extra_archive_kb + expanded_bound_kb + DEPENDENCY_RESERVE_KB))
-flash_two=$((expanded_bound_kb * 2 + DEPENDENCY_RESERVE_KB))
-flash_archive_two=$((extra_archive_kb + expanded_bound_kb * 2 + DEPENDENCY_RESERVE_KB))
 if [ "$memory_kb" -ge "$ram_both_need" ] && [ "$flash_kb" -ge "$flash_one" ] &&
-        [ "$tmpfs_kb" -ge "$((ram_archive_kb + expanded_bound_kb))" ]; then
-    ARCHIVE_IN_RAM=1; BUNDLE_IN_RAM=1
+        [ "$tmpfs_kb" -ge "$((extra_archive_kb + expanded_bound_kb))" ]; then
+    ARCHIVE_IN_RAM=1
+elif [ "$extra_archive_kb" -gt 0 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
+        [ "$flash_kb" -ge "$flash_one" ] && [ "$tmpfs_kb" -ge "$extra_archive_kb" ]; then
+    ARCHIVE_IN_RAM=1
+    INSTALL_FROM_ARCHIVE=1
 elif [ "$memory_kb" -ge "$ram_bundle_need" ] && [ "$flash_kb" -ge "$flash_archive_one" ] &&
         [ "$tmpfs_kb" -ge "$expanded_bound_kb" ]; then
-    ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=1
-elif [ "$ram_archive_kb" -gt 0 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
-        [ "$flash_kb" -ge "$flash_two" ] && [ "$tmpfs_kb" -ge "$ram_archive_kb" ]; then
-    ARCHIVE_IN_RAM=1; BUNDLE_IN_RAM=0
-elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_two" ]; then
-    ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=0
+    ARCHIVE_IN_RAM=0
 elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
     # Менеджер распакует подписанный архив сразу на том установки.
-    ARCHIVE_IN_RAM=0; BUNDLE_IN_RAM=0; INSTALL_FROM_ARCHIVE=1
+    ARCHIVE_IN_RAM=0
+    INSTALL_FROM_ARCHIVE=1
 else
     die "не хватает ресурсов до установки: RAM ${memory_kb} КиБ; flash ${flash_kb} КиБ; архив до ${archive_kb} КиБ, распаковка до ${expanded_bound_kb} КиБ"
 fi
-if [ "$ARCHIVE_IN_RAM" -eq 1 ]; then
-    if [ -n "$LOCAL_ARCHIVE" ]; then
-        cp "$ARCHIVE" "$TMP/$ASSET" || die 'не удалось скопировать локальный архив в приватный tmpfs'
+if [ "$archive_downloaded" -eq 0 ]; then
+    if [ "$ARCHIVE_IN_RAM" -eq 1 ]; then
         ARCHIVE=$TMP/$ASSET
-    elif [ "$archive_downloaded" -eq 0 ]; then
-        ARCHIVE=$TMP/$ASSET
+    else
+        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
+            die "не удалось создать staging на $STORAGE_PATH"
+        ARCHIVE=$DISK_TMP/$ASSET
     fi
 fi
-if { [ "$ARCHIVE_IN_RAM" -eq 0 ] && [ "$archive_downloaded" -eq 0 ]; } ||
-    { [ "$BUNDLE_IN_RAM" -eq 0 ] && [ "$INSTALL_FROM_ARCHIVE" -eq 0 ]; }; then
-    [ -n "$DISK_TMP" ] ||
-        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
-        die "не удалось создать staging на $STORAGE_PATH"
-fi
-[ -n "$ARCHIVE" ] || ARCHIVE=$DISK_TMP/$ASSET
-if [ "$BUNDLE_IN_RAM" -eq 1 ] || [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
-    BUNDLE=$TMP/bundle
-else
-    BUNDLE=$DISK_TMP/bundle
-fi
+BUNDLE=$TMP/bundle
 say "ресурсы проверены: свободно ${memory_kb} КиБ RAM и ${flash_kb} КиБ flash; архив и распаковка размещены безопасно"
 
 if [ "$archive_downloaded" -eq 0 ]; then
@@ -1077,28 +1110,30 @@ verify_archive_listing
 # Recheck exact sizes after authentication and before unpacking or activation.
 flash_kb=$(free_kb "$STORAGE_PATH")
 exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
-if [ "$BUNDLE_IN_RAM" -eq 0 ] && [ "$INSTALL_FROM_ARCHIVE" -eq 0 ]; then
-    exact_flash_need=$((exact_flash_need + EXPANDED_KB))
-fi
 [ "$flash_kb" -ge "$exact_flash_need" ] || die "после загрузки не хватает flash под распаковку и откат: нужно $exact_flash_need КиБ, свободно $flash_kb КиБ"
 memory_kb=$(memory_available_kb)
-exact_ram_need=$RAM_RESERVE_KB
 bootstrap_manager=builds/r2o-manager-linux-$ARCH
 bootstrap_datapath=builds/r2o-datapath-linux-$ARCH
-bundle_ram_kb=0
-if [ "$BUNDLE_IN_RAM" -eq 1 ]; then
-    bundle_ram_kb=$EXPANDED_KB
-elif [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
+bundle_kb=$EXPANDED_KB
+if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
     bootstrap_bytes=$(awk -v manager="$bootstrap_manager" -v datapath="$bootstrap_datapath" '
         substr($0, 1, 1) == "-" && ($NF ~ /^router\// || $NF == manager || $NF == datapath) { total += $3 }
         END { print total+0 }
     ' "$TMP/archive-listing")
-    bundle_ram_kb=$(((bootstrap_bytes + 1023) / 1024))
+    bundle_kb=$(((bootstrap_bytes + 1023) / 1024))
 fi
-if [ "$bundle_ram_kb" -gt 0 ]; then
-    exact_ram_need=$((exact_ram_need + bundle_ram_kb))
-    [ "$(free_kb "$TMP")" -ge "$bundle_ram_kb" ] ||
-        die "после загрузки не хватает места для проверки выпуска ($bundle_ram_kb КиБ)"
+exact_ram_need=$RAM_RESERVE_KB
+if [ "$tmp_in_ram" -eq 1 ]; then
+    exact_ram_need=$((RAM_RESERVE_KB + bundle_kb))
+fi
+if [ "$memory_kb" -lt "$exact_ram_need" ] || [ "$(free_kb "$TMP")" -lt "$bundle_kb" ]; then
+    [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ] ||
+        die "не хватает ресурсов для предварительной проверки: нужно $exact_ram_need КиБ RAM или ещё $bundle_kb КиБ на разделе установки"
+    [ -n "$DISK_TMP" ] ||
+        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
+        die "не удалось создать staging на $STORAGE_PATH"
+    BUNDLE=$DISK_TMP/bundle
+    exact_ram_need=$RAM_RESERVE_KB
 fi
 [ "$memory_kb" -ge "$exact_ram_need" ] || die "после проверки осталось мало RAM: нужно $exact_ram_need КиБ, доступно $memory_kb КиБ"
 
@@ -1137,6 +1172,10 @@ else
 fi
 check_runtime_dependencies
 check_datapath "$datapath"
+if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
+    # Для активации менеджеру нужны архив и скрипты, а проверка ядра уже завершена.
+    rm -f "$datapath" || die 'не удалось освободить место после проверки ядра'
+fi
 # Пакеты могут занять место, отведённое для следующего слота.
 [ "$(free_kb "$STORAGE_PATH")" -ge "$exact_flash_need" ] ||
     die "после установки зависимостей не хватает места для релиза и отката ($exact_flash_need КиБ)"
