@@ -10,6 +10,7 @@
     <a href="#установка-по-ssh">Установка</a> ·
     <a href="#возможности">Возможности</a> ·
     <a href="#веб-панель-r2o">Панель</a> ·
+    <a href="docs/telegram-cloudflare/README.md">Telegram Worker</a> ·
     <a href="docs/README.md">Документация</a> ·
     <a href="https://github.com/t0fox/r2o/releases">Релизы</a>
   </p>
