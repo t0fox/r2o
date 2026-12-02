@@ -94,6 +94,7 @@ enum R2oVoiceObservation {
     Silent { packets: i32 },
     Young { packets: i32 },
     Unseen,
+    ExactFlowAbsent,
     ConntrackReadError(std::io::ErrorKind),
 }
 
@@ -270,7 +271,10 @@ pub fn r2o_measure_voice_for_flow(
         r2o_read_exact_voice_target(r2o_options.conntrack_path.as_deref(), r2o_flow)
             .map_err(|error| error.kind());
     let r2o_observation = match &r2o_current_target {
-        Ok(target) => r2o_voice_observation(r2o_address, Some(r2o_flow), target.as_slice()),
+        Ok(Some(target)) => {
+            r2o_voice_observation(r2o_address, Some(r2o_flow), std::slice::from_ref(target))
+        }
+        Ok(None) => R2oVoiceObservation::ExactFlowAbsent,
         Err(error) => R2oVoiceObservation::ConntrackReadError(*error),
     };
     let measurement = r2o_evaluate_voice(
@@ -515,6 +519,11 @@ where
                     "; СОКЕТ НЕ ПОМЕЧЕН — зонд шёл через наш же обход, замер не про коробку провайдера",
                 );
             }
+        }
+        R2oVoiceObservation::ExactFlowAbsent => {
+            r2o_result.reason = format!(
+                "точный UDP-поток к {r2o_address} отсутствует в conntrack; исход клиентского соединения неизвестен"
+            );
         }
         R2oVoiceObservation::ConntrackReadError(error) => {
             let error = std::io::Error::from(error);
@@ -1575,6 +1584,41 @@ mod tests {
                 .measurement
                 .reason
                 .contains("не удалось прочитать таблицу conntrack")
+        );
+    }
+
+    #[test]
+    fn пустой_conntrack_завершает_автоматический_замер_без_зондов() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let flow = R2oVoiceTarget {
+            server_port: receiver.local_addr().unwrap().port(),
+            ..r2o_flow([127, 0, 0, 1], [192, 0, 2, 1], 50_001, 3, false)
+        };
+        let path = std::env::temp_dir().join(format!(
+            "r2o-voice-no-flow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::File::create_new(&path).unwrap();
+        let options = R2oVoiceOptions {
+            conntrack_path: Some(path.clone()),
+            wait: Duration::from_millis(30),
+            ..R2oVoiceOptions::default()
+        };
+        let result = super::r2o_measure_voice_for_flow(&options, flow);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(result.observed.unwrap(), None);
+        assert_eq!(result.measurement.verdict, R2oVoiceVerdict::Unmeasured);
+        assert_eq!(result.measurement.probes, 0);
+        assert!(result.measurement.reason.contains("точный UDP-поток"));
+        assert_eq!(
+            receiver.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
