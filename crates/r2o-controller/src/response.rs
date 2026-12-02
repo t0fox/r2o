@@ -14,6 +14,7 @@ use crate::hello::legacy_client_hello;
 use serde::{Deserialize, Serialize};
 
 const PROBE_SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_CANCEL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scan12 {
@@ -976,19 +977,33 @@ pub(crate) fn probe_trigger(
         }
     }
 
-    match poll_once(fd, libc::POLLIN, deadline) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Ok(ProbeOutcome::Rejected.with_mark_status(marked));
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    loop {
+        if cancelled() {
+            return Err(ProbeError::Local("context canceled".into()));
         }
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-            // d2o's blocking recv returns silence when a signal interrupts it.
-            return Ok(ProbeOutcome::Rejected.with_mark_status(marked));
+        let wait_until = if cancel.is_some() {
+            deadline.min(Instant::now() + PROBE_CANCEL_INTERVAL)
+        } else {
+            deadline
+        };
+        let readiness = poll_once(fd, libc::POLLIN, wait_until);
+        if cancelled() {
+            return Err(ProbeError::Local("context canceled".into()));
         }
-        Err(error) => {
-            return Err(ProbeError::Local(format!(
-                "ошибка ожидания ответа: {error}"
-            )));
+        match readiness {
+            Ok(true) => break,
+            Ok(false) if wait_until < deadline => continue,
+            Ok(false) => return Ok(ProbeOutcome::Rejected.with_mark_status(marked)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                // Как в D2O, системное прерывание ожидания считается молчанием.
+                return Ok(ProbeOutcome::Rejected.with_mark_status(marked));
+            }
+            Err(error) => {
+                return Err(ProbeError::Local(format!(
+                    "ошибка ожидания ответа: {error}"
+                )));
+            }
         }
     }
     let mut bytes = [0_u8; 512];
@@ -1626,9 +1641,10 @@ mod tcp_split_transport_tests {
     use crate::classify::{Accept, ProbeError, ProbeOutcome, ProbeTarget, Trigger};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     #[cfg(target_os = "linux")]
@@ -1670,6 +1686,7 @@ mod tcp_split_transport_tests {
             accept: Accept::ServerHello,
         };
 
+        let cancelled = AtomicBool::new(false);
         let result = probe_trigger(
             &target,
             &trigger,
@@ -1679,7 +1696,7 @@ mod tcp_split_transport_tests {
             Some(0),
             true,
             None,
-            None,
+            Some(&cancelled),
         );
 
         let outcome = result.unwrap();
@@ -1734,6 +1751,54 @@ mod tcp_split_transport_tests {
 
         assert!(matches!(result, Err(ProbeError::Local(error)) if error == "context canceled"));
         assert_eq!(server.join().unwrap(), b"AB");
+    }
+
+    #[test]
+    fn отмена_прерывает_ожидание_ответа_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let server_cancelled = Arc::clone(&cancelled);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, *b"PING");
+            thread::sleep(Duration::from_millis(80));
+            let cancelled_at = Instant::now();
+            server_cancelled.store(true, Ordering::Relaxed);
+            assert_eq!(stream.read(&mut request).unwrap(), 0);
+            cancelled_at.elapsed()
+        });
+        let target = ProbeTarget {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let trigger = Trigger {
+            name: "fixture".into(),
+            payload: b"PING".to_vec(),
+            accept: Accept::ServerHello,
+        };
+
+        let result = probe_trigger(
+            &target,
+            &trigger,
+            &[],
+            Duration::ZERO,
+            Duration::from_secs(6),
+            Some(0),
+            true,
+            None,
+            Some(&cancelled),
+        );
+        let remaining = server.join().unwrap();
+
+        println!("TCP_CANCEL_CLOSE_MS={}", remaining.as_millis());
+        assert!(matches!(result, Err(ProbeError::Local(error)) if error == "context canceled"));
+        assert!(remaining < Duration::from_secs(2), "{remaining:?}");
     }
 
     #[test]
