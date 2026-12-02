@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use time::format_description::well_known::Rfc3339;
@@ -578,12 +578,17 @@ impl Catalog {
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CatalogError> {
         let path = path.as_ref();
-        let metadata = fs::metadata(path)
+        let file = File::open(path)
+            .map_err(|error| CatalogError::new(format!("{}: {error}", path.display())))?;
+        let metadata = file
+            .metadata()
             .map_err(|error| CatalogError::new(format!("{}: {error}", path.display())))?;
         if metadata.len() > MAX_CATALOG_BYTES {
             return Err(CatalogError::new("catalog file exceeds 64 MiB"));
         }
-        let bytes = fs::read(path)
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_CATALOG_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|error| CatalogError::new(format!("{}: {error}", path.display())))?;
         Self::parse(&bytes)
     }
@@ -629,7 +634,8 @@ impl Catalog {
                 "импортированный каталог превышает предел 64 МиБ",
             ));
         }
-        write_new_catalog(destination, content.as_bytes())
+        let sequence = NEXT_DONOR_IMPORT.fetch_add(1, Ordering::Relaxed);
+        write_new_catalog(destination, content.as_bytes(), sequence)
     }
 
     /// C `d2k_catalog_memory_bytes`: in-memory размер записей/планов/привязок.
@@ -942,7 +948,7 @@ fn destination_exists(path: &Path) -> Result<bool, CatalogError> {
     }
 }
 
-fn write_new_catalog(path: &Path, content: &[u8]) -> Result<bool, CatalogError> {
+fn write_new_catalog(path: &Path, content: &[u8], sequence: usize) -> Result<bool, CatalogError> {
     if path.to_string_lossy().len() > MAX_CATALOG_PATH_BYTES {
         return Err(CatalogError::new("путь целевого каталога длиннее 255 байт"));
     }
@@ -955,7 +961,6 @@ fn write_new_catalog(path: &Path, content: &[u8]) -> Result<bool, CatalogError> 
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)
         .map_err(|error| CatalogError::new(format!("не создать каталог состояния: {error}")))?;
-    let sequence = NEXT_DONOR_IMPORT.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .ok_or_else(|| CatalogError::new("у целевого каталога нет имени файла"))?;
@@ -969,10 +974,10 @@ fn write_new_catalog(path: &Path, content: &[u8]) -> Result<bool, CatalogError> 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| CatalogError::new(format!("не создать временный каталог: {error}")))?;
     let result = (|| {
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| CatalogError::new(format!("не создать временный каталог: {error}")))?;
         file.write_all(content)
             .map_err(|error| CatalogError::new(format!("не записать каталог: {error}")))?;
         file.sync_all()
@@ -995,6 +1000,32 @@ fn write_new_catalog(path: &Path, content: &[u8]) -> Result<bool, CatalogError> 
     })();
     let _ = fs::remove_file(&temporary);
     result
+}
+
+#[cfg(test)]
+#[test]
+fn импорт_не_удаляет_файл_который_ему_не_удалось_создать() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("r2o-import-temp-{}-{nonce}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("catalog.json");
+    let sequence = usize::MAX;
+    let occupied = path.with_file_name(format!(
+        "catalog.json.import.{}.{sequence}",
+        std::process::id()
+    ));
+    let another_snapshot = "снимок другой операции".as_bytes();
+    fs::write(&occupied, another_snapshot).unwrap();
+
+    assert!(write_new_catalog(&path, br#"{"boxes":[]}"#, sequence).is_err());
+    assert_eq!(fs::read(&occupied).unwrap(), another_snapshot);
+    assert!(!path.exists());
+    fs::remove_file(occupied).unwrap();
+    fs::remove_dir(directory).unwrap();
 }
 
 fn merge_optional<T: Clone + PartialEq>(

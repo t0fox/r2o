@@ -1594,14 +1594,14 @@ pub fn write_snapshot(path: &Path, value: &Value) -> Result<(), CatalogError> {
     let mut temporary_name = file_name.to_os_string();
     temporary_name.push(format!(".new.{}.{}", std::process::id(), nonce));
     let temporary_path: PathBuf = path.with_file_name(temporary_name);
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary_path)
+        .map_err(|error| CatalogError::new(format!("{}: {error}", temporary_path.display())))?;
     let result = (|| {
-        let bytes = serde_json::to_vec(value)
-            .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary_path)
-            .map_err(|error| CatalogError::new(format!("{}: {error}", temporary_path.display())))?;
         file.write_all(&bytes)
             .map_err(|error| CatalogError::new(format!("write live snapshot: {error}")))?;
         drop(file);

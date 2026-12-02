@@ -1313,6 +1313,7 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
 pub struct Persistence {
     path: PathBuf,
     last_write: Instant,
+    load_error: Option<String>,
 }
 
 impl Persistence {
@@ -1327,15 +1328,24 @@ impl Persistence {
     pub fn load(catalog: &Path, ipv6: Option<bool>, now: Instant) -> (Self, Outcomes) {
         let path = Self::snapshot_path(catalog, ipv6);
         let mut outcomes = Outcomes::default();
-        if let Ok(file) = std::fs::File::open(&path) {
-            let mut bytes = Vec::new();
-            if file
-                .take(MAX_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .is_ok()
-                && bytes.len() as u64 <= MAX_FILE_BYTES
-                && let Ok((mut entries, invalid_generated)) = decode_snapshot(&bytes)
-            {
+        let snapshot = match std::fs::File::open(&path) {
+            Ok(file) => (|| {
+                let mut bytes = Vec::new();
+                file.take(MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                if bytes.len() as u64 > MAX_FILE_BYTES {
+                    return Err("снимок опыта превышает допустимый размер".into());
+                }
+                decode_snapshot(&bytes)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let load_error = match snapshot {
+            Ok(Some((mut entries, invalid_generated))) => {
                 // При неоднозначном запрете не восстанавливаем положительные подсказки.
                 let invalid = entries
                     .iter()
@@ -1377,14 +1387,19 @@ impl Persistence {
                 outcomes.dirty = duplicates != 0 || invalid != 0 || invalid_generated || excess;
                 outcomes.entries = entries;
                 outcomes.rebuild_recipe_index();
-            } else {
-                outcomes.diagnostics.recipe.invalid_snapshots = 1;
+                None
             }
-        }
+            Ok(None) => None,
+            Err(error) => {
+                outcomes.diagnostics.recipe.invalid_snapshots = 1;
+                Some(error)
+            }
+        };
         (
             Self {
                 path,
                 last_write: now,
+                load_error,
             },
             outcomes,
         )
@@ -1405,6 +1420,19 @@ impl Persistence {
             let mut outcomes = outcomes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(error) = &self.load_error {
+                if !outcomes.dirty {
+                    return Ok(());
+                }
+                // Опыт этого запуска неполон без старого снимка. Сохраняем
+                // его в памяти и не заменяем файл поверх ошибки чтения.
+                outcomes.diagnostics.save_errors =
+                    outcomes.diagnostics.save_errors.saturating_add(1);
+                return Err(CatalogError::new(format!(
+                    "не заменяю непрочитанный снимок опыта {}: {error}",
+                    self.path.display()
+                )));
+            }
             let previous_len = outcomes.entries.len();
             outcomes.entries.retain(|entry| {
                 let recent = entry.recent();
@@ -1955,6 +1983,47 @@ mod tests {
         assert!(oversized.len() as u64 <= MAX_FILE_BYTES);
         let error = decode_snapshot(oversized.as_bytes()).unwrap_err();
         assert!(error.to_string().contains("invalid length 65"), "{error}");
+    }
+
+    #[test]
+    fn ошибка_чтения_не_позволяет_затереть_снимок_опыта() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("r2o-outcomes-read-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let catalog = directory.join("catalog.json");
+        let snapshot = Persistence::snapshot_path(&catalog, Some(false));
+        let mut previous = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut previous, 100);
+        let previous_bytes = serde_json::to_vec(&previous.entries).unwrap();
+
+        std::fs::create_dir(&snapshot).unwrap();
+        let now = Instant::now();
+        let (mut persistence, mut outcomes) = Persistence::load(&catalog, Some(false), now);
+        assert_eq!(outcomes.diagnostics.recipe.invalid_snapshots, 1);
+        std::fs::remove_dir(&snapshot).unwrap();
+        std::fs::write(&snapshot, &previous_bytes).unwrap();
+
+        Completion::new(Observation {
+            plan: 42,
+            ..observation(ResultKind::Application)
+        })
+        .commit(&mut outcomes, 101);
+        let outcomes = std::sync::Mutex::new(outcomes);
+        assert!(persistence.save(&outcomes, now, 101, true).is_err());
+        assert!(outcomes.lock().unwrap().dirty);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), previous_bytes);
+
+        let (mut persistence, restored) = Persistence::load(&catalog, Some(false), now);
+        assert_eq!(restored.entries.len(), 1);
+        let restored = std::sync::Mutex::new(restored);
+        persistence.save(&restored, now, 101, true).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), previous_bytes);
+        std::fs::remove_file(snapshot).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

@@ -601,12 +601,12 @@ impl HttpsProbeWorker {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let mut temporary = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .map_err(|error| format!("{}: {error}", temporary_path.display()))?;
         let result = (|| {
-            let mut temporary = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary_path)
-                .map_err(|error| format!("{}: {error}", temporary_path.display()))?;
             temporary
                 .write_all(&bytes)
                 .map_err(|error| format!("не удалось записать кэш HTTPS: {error}"))?;
