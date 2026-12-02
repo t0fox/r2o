@@ -242,7 +242,7 @@ pub fn r2o_measure_voice(r2o_options: &R2oVoiceOptions) -> R2oVoiceMeasurement {
         r2o_options,
         r2o_address,
         r2o_observation,
-        r2o_control,
+        || r2o_control,
         |r2o_server, r2o_wait, r2o_mark, r2o_arm| {
             r2o_ask_voice_with_arm(r2o_server, r2o_wait, r2o_mark, r2o_arm)
         },
@@ -259,14 +259,13 @@ pub fn r2o_measure_voice_for_flow(
     r2o_flow: R2oVoiceTarget,
 ) -> R2oVoiceMeasurement {
     let r2o_address = r2o_voice_target_address(&r2o_flow);
-    let r2o_control = r2o_resolve_voice_control(&r2o_options.control);
     let r2o_current_targets = r2o_read_voice_targets(r2o_options.conntrack_path.as_deref());
     let r2o_observation = r2o_voice_observation(r2o_address, Some(r2o_flow), &r2o_current_targets);
     r2o_evaluate_voice(
         r2o_options,
         r2o_address,
         r2o_observation,
-        r2o_control,
+        || r2o_resolve_voice_control(&r2o_options.control),
         |r2o_server, r2o_wait, r2o_mark, r2o_arm| {
             r2o_ask_voice_with_arm(r2o_server, r2o_wait, r2o_mark, r2o_arm)
         },
@@ -365,7 +364,7 @@ fn r2o_evaluate_voice<F>(
     r2o_options: &R2oVoiceOptions,
     r2o_address: SocketAddrV4,
     r2o_observation: R2oVoiceObservation,
-    r2o_control: Option<SocketAddrV4>,
+    r2o_resolve_control: impl FnOnce() -> Option<SocketAddrV4>,
     mut r2o_ask: F,
 ) -> R2oVoiceMeasurement
 where
@@ -414,7 +413,7 @@ where
                     "прямой STUN-зонд к {r2o_address} не ушёл ({} из {} — местная ошибка сокета/отправки): измерение не закончено",
                     r2o_direct.errors, R2O_VOICE_REPEATS
                 );
-            } else if let Some(r2o_control_address) = r2o_control {
+            } else if let Some(r2o_control_address) = r2o_resolve_control() {
                 let r2o_control_tally = r2o_ask(
                     r2o_control_address,
                     r2o_options.wait,
@@ -1545,7 +1544,7 @@ mod tests {
             &r2o_options,
             r2o_address,
             R2oVoiceObservation::Answers,
-            None,
+            || panic!("ответы на живом потоке не требуют контрольной точки"),
             |_, _, _, _| {
                 r2o_calls += 1;
                 R2oVoiceTally::default()
@@ -1562,11 +1561,12 @@ mod tests {
         let r2o_result = r2o_evaluate_voice(
             &R2oVoiceOptions::default(),
             SocketAddrV4::new(Ipv4Addr::new(35, 217, 0, 67), 50_004),
-            R2oVoiceObservation::Young { packets: 2 },
-            None,
+            R2oVoiceObservation::Young { packets: 3 },
+            || panic!("молодой поток не должен ждать разрешения контрольного адреса"),
             |_, _, _, _| panic!("молодой поток не должен запускать зонды"),
         );
         assert_eq!(r2o_result.verdict, R2oVoiceVerdict::Unmeasured);
+        assert_eq!(r2o_result.probes, 0);
     }
 
     #[test]
@@ -1576,7 +1576,7 @@ mod tests {
             &R2oVoiceOptions::default(),
             r2o_address,
             R2oVoiceObservation::Unseen,
-            None,
+            || panic!("точка без живого потока проверяется прямым зондом"),
             |r2o_server, _, _, r2o_arm| {
                 assert_eq!(r2o_server, r2o_address);
                 assert!(r2o_arm.is_none());
@@ -1595,7 +1595,7 @@ mod tests {
             &R2oVoiceOptions::default(),
             r2o_address,
             R2oVoiceObservation::Silent { packets: 4 },
-            None,
+            || panic!("прямой ответ не требует контрольной точки"),
             |_, _, _, r2o_arm| {
                 r2o_calls += 1;
                 assert!(r2o_arm.is_none());
@@ -1614,7 +1614,7 @@ mod tests {
             &R2oVoiceOptions::default(),
             SocketAddrV4::new(Ipv4Addr::new(35, 217, 0, 67), 50_004),
             R2oVoiceObservation::Unseen,
-            None,
+            || panic!("частичный ответ не требует контрольной точки"),
             |_, _, _, _| r2o_tally(1, 0),
         );
         assert_eq!(r2o_result.verdict, R2oVoiceVerdict::Flaky);
@@ -1626,7 +1626,7 @@ mod tests {
             &R2oVoiceOptions::default(),
             SocketAddrV4::new(Ipv4Addr::new(35, 217, 0, 67), 50_004),
             R2oVoiceObservation::Silent { packets: 4 },
-            Some(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 3478)),
+            || panic!("локальная ошибка прямого зонда не запускает контроль"),
             |_, _, _, _| r2o_tally(0, R2O_VOICE_REPEATS),
         );
         assert_eq!(r2o_result.verdict, R2oVoiceVerdict::Unmeasured);
@@ -1637,12 +1637,17 @@ mod tests {
     fn молчание_цели_и_контроля_означает_отказ_udp() {
         let r2o_control = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 3478);
         let mut r2o_calls = Vec::new();
+        let r2o_direct_sent = std::cell::Cell::new(false);
         let r2o_result = r2o_evaluate_voice(
             &R2oVoiceOptions::default(),
             SocketAddrV4::new(Ipv4Addr::new(35, 217, 0, 67), 50_004),
             R2oVoiceObservation::Silent { packets: 4 },
-            Some(r2o_control),
+            || {
+                assert!(r2o_direct_sent.get());
+                Some(r2o_control)
+            },
             |r2o_server, _, _, r2o_arm| {
+                r2o_direct_sent.set(true);
                 r2o_calls.push((r2o_server, r2o_arm.is_some()));
                 R2oVoiceTally {
                     marked: true,
@@ -1668,7 +1673,7 @@ mod tests {
             },
             SocketAddrV4::new(Ipv4Addr::new(35, 217, 0, 67), 50_004),
             R2oVoiceObservation::Silent { packets: 5 },
-            Some(r2o_control),
+            || Some(r2o_control),
             |r2o_server, _, _, r2o_arm| {
                 r2o_calls.push((
                     r2o_server,
@@ -1722,7 +1727,7 @@ mod tests {
             &R2oVoiceOptions::default(),
             SocketAddrV4::new(Ipv4Addr::new(35, 217, 0, 67), 50_004),
             R2oVoiceObservation::Silent { packets: 4 },
-            Some(r2o_control),
+            || Some(r2o_control),
             |r2o_server, _, _, r2o_arm| {
                 if r2o_arm.is_none() && r2o_server == r2o_control {
                     r2o_tally(1, 0)
