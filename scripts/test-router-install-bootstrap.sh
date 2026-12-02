@@ -976,7 +976,9 @@ run_install > "$CASE/out" 2>&1 || { cat "$CASE/out" >&2; fail 'valid signed rele
 grep -qx 'MODE=apply' "$CASE/opt/r2o/config" || fail 'first install did not initialize configuration'
 mkdir -p "$CASE/opt/r2o/state"
 printf '%s\n' '{"schema":1,"boxes":[{"id":"kept"}]}' > "$CASE/opt/r2o/state/catalog.json"
-install_count=$(grep -c '^install-local ' "$CASE/manager.log")
+install_count=$(grep -Ec '^install-(local|archive) ' "$CASE/manager.log") ||
+    fail 'first install did not call a manager activation command'
+[ "$install_count" -eq 1 ] || fail 'first install activated the release more than once'
 printf '#!/bin/sh\nexit 31\n' > "$CASE/opt/r2o/releases/r2o-bootstrap-test/router/install.sh"
 chmod 0755 "$CASE/opt/r2o/releases/r2o-bootstrap-test/router/install.sh"
 fetch_count=$(wc -l < "$CASE/fetch.log")
@@ -985,7 +987,8 @@ TEST_DATAPATH_FAIL=7 R2O_GITHUB_MIRRORS=https://example.test/ run_install > "$CA
 [ "$(wc -l < "$CASE/fetch.log")" -eq "$fetch_count" ] || fail 'bootstrap downloaded before calling the Rust updater'
 grep -q '^update-install --root .* --service ' "$CASE/manager.log" || fail 'Rust updater was not invoked'
 grep -Fxq 'mirrors https://example.test/' "$CASE/manager.log" || fail 'Rust updater did not inherit the mirror'
-[ "$(grep -c '^install-local ' "$CASE/manager.log")" -eq "$install_count" ] || fail 'repeat install reactivated an already current release'
+[ "$(grep -Ec '^install-(local|archive) ' "$CASE/manager.log")" -eq "$install_count" ] ||
+    fail 'repeat install reactivated an already current release'
 printf '%s\n' '{"schema":1,"boxes":[{"id":"kept"}]}' > "$CASE/expected-catalog.json"
 cmp -s "$CASE/opt/r2o/state/catalog.json" "$CASE/expected-catalog.json" ||
     fail 'repeat install changed the state catalog'
