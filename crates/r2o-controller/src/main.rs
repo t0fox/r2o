@@ -33361,7 +33361,7 @@ impl ControlClient {
                             path,
                             catalog_persistence.as_mut(),
                             &mut syn_probes,
-                            &mut syn_choices,
+                            &syn_choices,
                             &mut syn_candidates,
                         );
                     }
@@ -34139,7 +34139,7 @@ impl ControlClient {
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
         pending: &mut Vec<R2oSynProbe>,
-        choices: &mut HashMap<String, R2oSynChoice>,
+        choices: &HashMap<String, R2oSynChoice>,
         candidates: &mut [Option<PreparedCandidate>],
     ) -> bool {
         let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
@@ -34150,8 +34150,9 @@ impl ControlClient {
         if pending.len() >= R2O_SYN_PROBE_SLOTS || pending.iter().any(|probe| probe.host == host) {
             return false;
         }
-        let choice = choices.entry(host.clone()).or_default();
-        let index = choice.confirmed.unwrap_or(choice.next);
+        let index = choices
+            .get(&host)
+            .map_or(0, |choice| choice.confirmed.unwrap_or(choice.next));
         let Some(slot) = candidates.get_mut(index) else {
             return false;
         };
