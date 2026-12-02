@@ -30183,7 +30183,7 @@ impl ControlClient {
                             }
                             let bootstrap = outcome.bootstrap;
                             let queued = discovery.as_mut().is_some_and(|(worker, _, _, _)| {
-                                worker.queue_after_confirmed_failure(outcome.target.clone())
+                                self.r2o_queue_after_family_failure(worker, outcome.target.clone())
                             });
                             println!(
                                 "сохранённые планы {} не подтвердились для {}: {}; {}",
@@ -34971,6 +34971,40 @@ impl ControlClient {
             r2o_handle_outer_appdata_followup(worker, event, recent_tcp_names);
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+
+    fn r2o_queue_after_family_failure(
+        &mut self,
+        worker: &mut DiscoveryWorker,
+        target: r2o_controller::discovery::DiscoveryTarget,
+    ) -> bool {
+        let captured = matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
+            && !worker.is_active(&target)
+            && worker.family_client_hello(&target).is_none()
+            && self
+                .r2o_capture_client_shape(&target)
+                .ok()
+                .flatten()
+                .is_some_and(|snapshot| {
+                    worker.remember_client_snapshot(
+                        &target,
+                        &snapshot.client_hello,
+                        snapshot.tcp_has_timestamp,
+                    )
+                });
+        if !captured {
+            return worker.queue_after_confirmed_failure(target);
+        }
+
+        let queued = worker.queue_after_confirmed_failure(target.clone());
+        if queued {
+            worker
+                .client_snapshot_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(target);
+        }
+        queued
     }
 
     fn r2o_queue_tcp_suspect(
@@ -59868,6 +59902,80 @@ mod tests {
                 .is_none()
         );
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn при_отказе_семейных_проб_классификация_получает_точный_client_hello() {
+        use r2k_core::control;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let host = "new.example.com";
+        let mut key = [0; control::KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 10]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 3]);
+        key[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+        key[37] = 6;
+        let event = control::ClientShapeEvent {
+            key,
+            host: host.as_bytes().to_vec(),
+            shape: SHAPE_MODERN,
+            client_hello: r2o_controller::hello::modern_client_hello(host).unwrap(),
+            tcp_has_timestamp: Some(false),
+            tcp_client_is_low: Some(true),
+        };
+        let target = r2o_controller::discovery::DiscoveryTarget::from_client_shape(&event).unwrap();
+        let task_key = super::r2o_discovery_task_key(&target);
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let expected = event.client_hello.clone();
+        let responder = std::thread::spawn(move || {
+            let Ok(command) = control::read_frame(&mut peer) else {
+                return false;
+            };
+            assert_eq!(command.kind, control::COMMAND_ARM_SHAPE);
+            peer.write_all(&control::encode_ack(command.kind, true, control::ACK_OK).unwrap())
+                .unwrap();
+            let wrong_profile = control::ClientShapeEvent {
+                tcp_has_timestamp: Some(true),
+                ..event.clone()
+            };
+            for snapshot in [wrong_profile, event] {
+                let body = snapshot.event_body().unwrap();
+                peer.write_all(&control::encode_frame(control::EVENT_CLIENT_SHAPE, &body).unwrap())
+                    .unwrap();
+            }
+            true
+        });
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+        };
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        assert!(client.r2o_queue_after_family_failure(&mut worker, target));
+        drop(client);
+        let requested = responder.join().unwrap();
+
+        assert!(requested, "контроллер не запросил снимок");
+        assert_eq!(
+            worker.client_hellos.lock().unwrap().get(&task_key),
+            Some(&expected)
+        );
+        assert_eq!(
+            worker.client_tcp_timestamps.lock().unwrap().get(&task_key),
+            Some(&false)
+        );
     }
 
     #[cfg(unix)]
