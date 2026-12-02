@@ -1,6 +1,6 @@
 //! Честное измерение активного Discord voice-потока.
 
-use crate::voice_targets::{R2oVoiceTarget, r2o_read_voice_targets};
+use crate::voice_targets::{R2oVoiceTarget, r2o_read_exact_voice_target, r2o_read_voice_targets};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -259,8 +259,10 @@ pub fn r2o_measure_voice_for_flow(
     r2o_flow: R2oVoiceTarget,
 ) -> R2oVoiceMeasurement {
     let r2o_address = r2o_voice_target_address(&r2o_flow);
-    let r2o_current_targets = r2o_read_voice_targets(r2o_options.conntrack_path.as_deref());
-    let r2o_observation = r2o_voice_observation(r2o_address, Some(r2o_flow), &r2o_current_targets);
+    let r2o_current_target =
+        r2o_read_exact_voice_target(r2o_options.conntrack_path.as_deref(), r2o_flow);
+    let r2o_observation =
+        r2o_voice_observation(r2o_address, Some(r2o_flow), r2o_current_target.as_slice());
     r2o_evaluate_voice(
         r2o_options,
         r2o_address,

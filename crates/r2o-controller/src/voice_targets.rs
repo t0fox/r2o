@@ -17,13 +17,20 @@ pub struct R2oVoiceTarget {
 pub fn r2o_parse_voice_targets(r2o_contents: &str) -> Vec<R2oVoiceTarget> {
     let mut r2o_targets = Vec::new();
     for r2o_line in r2o_contents.lines() {
-        r2o_add_voice_target(r2o_line, &mut r2o_targets);
+        r2o_add_voice_target(r2o_line, &mut r2o_targets, None);
     }
     r2o_sort_voice_targets(&mut r2o_targets);
     r2o_targets
 }
 
 pub fn r2o_read_voice_targets(r2o_path: Option<&Path>) -> Vec<R2oVoiceTarget> {
+    r2o_read_voice_targets_matching(r2o_path, None)
+}
+
+fn r2o_read_voice_targets_matching(
+    r2o_path: Option<&Path>,
+    r2o_flow: Option<R2oVoiceTarget>,
+) -> Vec<R2oVoiceTarget> {
     let r2o_path = r2o_path.unwrap_or_else(|| Path::new("/proc/net/nf_conntrack"));
     let Ok(r2o_file) = std::fs::File::open(r2o_path) else {
         return Vec::new();
@@ -44,10 +51,28 @@ pub fn r2o_read_voice_targets(r2o_path: Option<&Path>) -> Vec<R2oVoiceTarget> {
         if r2o_bytes == 0 {
             break;
         }
-        r2o_add_voice_target(&String::from_utf8_lossy(&r2o_line), &mut r2o_targets);
+        r2o_add_voice_target(
+            &String::from_utf8_lossy(&r2o_line),
+            &mut r2o_targets,
+            r2o_flow,
+        );
     }
     r2o_sort_voice_targets(&mut r2o_targets);
     r2o_targets
+}
+
+pub(crate) fn r2o_read_exact_voice_target(
+    r2o_path: Option<&Path>,
+    r2o_flow: R2oVoiceTarget,
+) -> Option<R2oVoiceTarget> {
+    r2o_read_voice_targets_matching(r2o_path, Some(r2o_flow)).pop()
+}
+
+fn r2o_same_voice_flow(r2o_left: R2oVoiceTarget, r2o_right: R2oVoiceTarget) -> bool {
+    r2o_left.server_ip == r2o_right.server_ip
+        && r2o_left.server_port == r2o_right.server_port
+        && r2o_left.client_ip == r2o_right.client_ip
+        && r2o_left.client_port == r2o_right.client_port
 }
 
 pub fn r2o_format_voice_targets(r2o_targets: &[R2oVoiceTarget]) -> String {
@@ -75,7 +100,11 @@ pub fn r2o_format_voice_targets(r2o_targets: &[R2oVoiceTarget]) -> String {
     r2o_output
 }
 
-fn r2o_add_voice_target(r2o_line: &str, r2o_targets: &mut Vec<R2oVoiceTarget>) {
+fn r2o_add_voice_target(
+    r2o_line: &str,
+    r2o_targets: &mut Vec<R2oVoiceTarget>,
+    r2o_flow: Option<R2oVoiceTarget>,
+) {
     if !r2o_line.contains("udp") {
         return;
     }
@@ -108,23 +137,25 @@ fn r2o_add_voice_target(r2o_line: &str, r2o_targets: &mut Vec<R2oVoiceTarget>) {
         .unwrap_or(0);
     let r2o_replied = !r2o_line.contains("[UNREPLIED]");
 
-    if let Some(r2o_existing) = r2o_targets.iter_mut().find(|r2o_existing| {
-        r2o_existing.server_ip == r2o_server_ip
-            && r2o_existing.server_port == r2o_server_port
-            && r2o_existing.client_ip == r2o_client_ip
-            && r2o_existing.client_port == r2o_client_port
-    }) {
+    let r2o_target = R2oVoiceTarget {
+        server_ip: r2o_server_ip,
+        server_port: r2o_server_port,
+        client_ip: r2o_client_ip,
+        client_port: r2o_client_port,
+        packets: r2o_packets,
+        replied: r2o_replied,
+    };
+    if r2o_flow.is_some_and(|r2o_flow| !r2o_same_voice_flow(r2o_target, r2o_flow)) {
+        return;
+    }
+    if let Some(r2o_existing) = r2o_targets
+        .iter_mut()
+        .find(|r2o_existing| r2o_same_voice_flow(**r2o_existing, r2o_target))
+    {
         r2o_existing.packets = r2o_existing.packets.saturating_add(r2o_packets);
         r2o_existing.replied |= r2o_replied;
     } else if r2o_targets.len() < R2O_VOICE_MAX_TARGETS {
-        r2o_targets.push(R2oVoiceTarget {
-            server_ip: r2o_server_ip,
-            server_port: r2o_server_port,
-            client_ip: r2o_client_ip,
-            client_port: r2o_client_port,
-            packets: r2o_packets,
-            replied: r2o_replied,
-        });
+        r2o_targets.push(r2o_target);
     }
 }
 
@@ -174,7 +205,8 @@ fn r2o_sort_voice_targets(r2o_targets: &mut [R2oVoiceTarget]) {
 mod tests {
     use super::{
         R2O_VOICE_MAX_TARGETS, R2oVoiceTarget, r2o_format_voice_targets, r2o_is_private,
-        r2o_is_voice_port, r2o_parse_voice_targets, r2o_read_voice_targets,
+        r2o_is_voice_port, r2o_parse_voice_targets, r2o_read_exact_voice_target,
+        r2o_read_voice_targets,
     };
     use std::net::Ipv4Addr;
 
@@ -225,6 +257,43 @@ mod tests {
         assert_eq!(r2o_targets.len(), R2O_VOICE_MAX_TARGETS);
         assert_eq!(r2o_targets[0].client_ip, Ipv4Addr::new(192, 0, 2, 1));
         assert_eq!(r2o_targets[7].client_ip, Ipv4Addr::new(192, 0, 2, 8));
+    }
+
+    #[test]
+    fn точный_голосовой_поток_находится_за_пределами_общего_списка() {
+        let r2o_path = std::env::temp_dir().join(format!(
+            "r2o-voice-exact-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut r2o_contents = String::new();
+        for r2o_port in 51_000..51_008 {
+            r2o_contents.push_str(&format!(
+                "udp src=192.0.2.10 dst=198.51.100.40 sport={r2o_port} dport=50004 packets=12\n"
+            ));
+        }
+        r2o_contents.push_str(
+            "udp src=192.0.2.10 dst=198.51.100.40 sport=51008 dport=50004 packets=3 [UNREPLIED]\n",
+        );
+        let r2o_expected = R2oVoiceTarget {
+            server_ip: Ipv4Addr::new(198, 51, 100, 40),
+            server_port: 50_004,
+            client_ip: Ipv4Addr::new(192, 0, 2, 10),
+            client_port: 51_008,
+            packets: 3,
+            replied: false,
+        };
+        std::fs::write(&r2o_path, r2o_contents).unwrap();
+        let r2o_targets = r2o_read_voice_targets(Some(&r2o_path));
+        let r2o_exact = r2o_read_exact_voice_target(Some(&r2o_path), r2o_expected);
+        std::fs::remove_file(r2o_path).unwrap();
+
+        assert_eq!(r2o_targets.len(), R2O_VOICE_MAX_TARGETS);
+        assert!(r2o_targets.iter().all(|target| target.replied));
+        assert_eq!(r2o_exact, Some(r2o_expected));
     }
 
     #[test]
