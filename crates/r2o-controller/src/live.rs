@@ -571,12 +571,9 @@ pub fn snapshot_with_areas_and_dns(
                 let recheck = binding
                     .get("recheck_since")
                     .is_some_and(|value| !value.is_null());
-                // Точный C-набор `write_live`: внутренние поля каталога
-                // (профиль/input/путь/ECH/budget/recheck_since) панель не
-                // получает.
+                // Профиль TCP и источник подтверждения нужны для карточки плана.
+                // Остальные служебные поля привязки в панель не передаём.
                 for key in [
-                    "tcp_profile",
-                    "verified_by",
                     "input",
                     "probe_path",
                     "ech_origin",
@@ -741,7 +738,6 @@ struct RecipeFamilyStats {
 /// выводится из `Plan.text` только для чтения; исполняемый текст и payload в
 /// JSON не копируются.
 pub struct ExperienceSnapshot {
-    recipes: Vec<crate::discovery::outcomes::RecipeSnapshot>,
     history: Vec<crate::discovery::outcomes::HistorySnapshot>,
     diagnostics: crate::discovery::outcomes::Diagnostics,
 }
@@ -749,7 +745,6 @@ pub struct ExperienceSnapshot {
 impl ExperienceSnapshot {
     pub fn capture(outcomes: &Outcomes, now: u64) -> Self {
         Self {
-            recipes: outcomes.recipe_snapshots(now),
             history: outcomes.history_snapshots(now),
             diagnostics: outcomes.diagnostics(),
         }
@@ -762,18 +757,29 @@ impl ExperienceSnapshot {
 
 fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
     let ExperienceSnapshot {
-        recipes: snapshots,
         history: history_snapshots,
         diagnostics,
     } = snapshot;
     let mut plans =
         HashMap::with_capacity(catalog.boxes.iter().map(|record| record.plans.len()).sum());
+    let mut by_program = HashMap::<u64, Option<u64>>::new();
     let mut families = BTreeMap::<&'static str, RecipeFamilyStats>::new();
     for record in &catalog.boxes {
         for plan in &record.plans {
             let family = PlanModel::catalog_family(&plan.text, &plan.proto);
+            let key = plan_key(&plan.id);
+            if !history_snapshots.is_empty() {
+                by_program
+                    .entry(program_key(&plan.text))
+                    .and_modify(|candidate| {
+                        if *candidate != Some(key) {
+                            *candidate = None;
+                        }
+                    })
+                    .or_insert(Some(key));
+            }
             plans.insert(
-                plan_key(&plan.id),
+                key,
                 PanelPlan {
                     id: &plan.id,
                     text: &plan.text,
@@ -816,12 +822,18 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
         }
     }
 
+    // У старой строки после объединения может остаться прежний ID. Программу
+    // связываем с каталогом только при однозначном совпадении.
+    let owner_key = |plan, program| by_program.get(&program).copied().flatten().unwrap_or(plan);
     let mut unique = HashSet::new();
     let mut fresh = HashSet::new();
-    let rows = snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let plan = plans.get(&snapshot.plan);
+    let rows = history_snapshots
+        .iter()
+        .filter_map(|snapshot| {
+            let parameters = snapshot.recipe?;
+            let plan = plans
+                .get(&snapshot.plan)
+                .or_else(|| plans.get(&owner_key(snapshot.plan, snapshot.program)));
             let matching_plan = plan.filter(|plan| plan.matches_program(snapshot.program));
             let family = matching_plan
                 .map(|plan| plan.family)
@@ -839,12 +851,12 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                 Some(_) if !snapshot.fresh => "stale",
                 Some(_) => "confirmed",
             };
-            let id = format!("{:016x}", snapshot.recipe.id());
+            let id = format!("{:016x}", parameters.id());
             unique.insert(id.clone());
             if state == "confirmed" {
                 fresh.insert(id.clone());
             }
-            json!({
+            Some(json!({
                 "id": id,
                 "plan_hash": format!("{:016x}", snapshot.plan),
                 "program_hash": format!("{:016x}", snapshot.program),
@@ -860,22 +872,22 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
                 "successes": snapshot.successes,
                 "average_ms": snapshot.average_ms,
                 "average_probes": snapshot.average_probes,
-                "anchor": snapshot.recipe.anchor_name(),
-                "offset": snapshot.recipe.offset(),
-                "order": snapshot.recipe.order_name(),
-                "pace_us": snapshot.recipe.pace_us(),
-                "descriptor_version": (snapshot.recipe.id() >> 56) as u8,
-                "queue_variant": match snapshot.recipe.generated() {
+                "anchor": parameters.anchor_name(),
+                "offset": parameters.offset(),
+                "order": parameters.order_name(),
+                "pace_us": parameters.pace_us(),
+                "descriptor_version": (parameters.id() >> 56) as u8,
+                "queue_variant": match parameters.generated() {
                     Some(crate::discovery::generated_recipe::GeneratedRecipe::TcpQueue { index, .. }) => Some(index),
                     _ => None,
                 },
                 "automatic_reuse": snapshot.scope.shape != crate::discovery::outcomes::GREASE_HISTORY_SHAPE,
-                "measured_overlap_bytes": match snapshot.recipe.generated() {
+                "measured_overlap_bytes": match parameters.generated() {
                     Some(crate::discovery::generated_recipe::GeneratedRecipe::MeasuredOverlap(length)) => Some(length),
                     _ => None,
                 },
                 "state": state,
-            })
+            }))
         })
         .collect::<Vec<_>>();
 
@@ -885,7 +897,12 @@ fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
     let history = history_snapshots
         .into_iter()
         .map(|snapshot| {
-            let mut plan = plans.get_mut(&snapshot.plan);
+            let key = if plans.contains_key(&snapshot.plan) {
+                snapshot.plan
+            } else {
+                owner_key(snapshot.plan, snapshot.program)
+            };
+            let mut plan = plans.get_mut(&key);
             let known = plan.is_some();
             let program_match = plan.as_deref_mut().is_some_and(|plan| {
                 let matches = plan.matches_program(snapshot.program);
@@ -1766,7 +1783,7 @@ mod tests {
         assert_eq!(dns["bindings"], 2);
         assert_eq!(dns["outcomes"]["protocol_response"], 2);
         assert!(outcomes.history_snapshots(51).is_empty());
-        assert!(outcomes.recipe_snapshots(51).is_empty());
+        assert!(!outcomes.has_recipes());
     }
 
     /// C/Rust differential: C-стенд вызывает production `level_name`
@@ -1861,7 +1878,7 @@ mod tests {
             }],
             ..Catalog::default()
         };
-        let recipe: crate::tcp_order::Recipe =
+        let recipe: crate::discovery::plan_model::PlanParameters =
             serde_json::from_str("\"010203ffff00ea60\"").unwrap();
         let scope = ProbeScope {
             path: [7; 16],

@@ -1492,11 +1492,11 @@ main { min-width: 0; }
 }
 
 .experience-tabs {
-  position: relative; grid-template-columns: repeat(4, minmax(0, 1fr));
+  position: relative; grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .experience-tabs::after {
   content: ""; position: absolute; inset-inline-start: 0; bottom: 0;
-  width: 25%; height: 2px; border-radius: 2px; background: var(--bronze);
+  width: calc(100% / 3); height: 2px; border-radius: 2px; background: var(--bronze);
   transform: translateX(calc(var(--experience-tab, 0) * 100%)); pointer-events: none;
 }
 .experience-tabs button {
@@ -1545,6 +1545,7 @@ main { min-width: 0; }
 .experience-table th { color: var(--ink-2); font-size: .75rem; font-weight: 650; }
 .experience-table tbody tr:last-child td { border: 0; }
 .experience-table td > small { display: block; margin-top: 3px; color: var(--ink-2); font-size: .73rem; }
+.experience-plans .c-model details small { display: block; }
 .experience-table .tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .experience-table td > :is(b, .tag) + .tag { margin-inline-start: 4px; }
 .experience-table td > .tag { margin-bottom: 2px; }
@@ -1563,11 +1564,6 @@ main { min-width: 0; }
 .experience-history .c-scope { width: 27%; }
 .experience-history .c-when { width: 13%; }
 .experience-history .c-state { width: 15%; }
-.experience-recipes .c-recipe { width: 23%; }
-.experience-recipes .c-scope { width: 25%; }
-.experience-recipes .c-plan { width: 24%; }
-.experience-recipes .c-when { width: 14%; }
-.experience-recipes .c-state { width: 14%; }
 .experience-bindings .c-plan { width: 42%; }
 .experience-bindings .c-bindings { width: 16%; }
 .experience-bindings .c-ech { width: 12%; }

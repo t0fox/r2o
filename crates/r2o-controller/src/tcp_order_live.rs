@@ -202,35 +202,36 @@ fn tcp_order_nfq_lifecycle() {
             }
             client
         });
-        let record = |text: &str,
-                      fetch: &Result<r2o_controller::fetch::FetchResult, String>,
-                      applied: bool,
-                      evidence: R2oCandidateTrialEvidence,
-                      probes: usize,
-                      started: Instant,
-                      route: Option<discovery_outcomes::ProbeScope>,
-                      recipe: Option<r2o_controller::tcp_order::Recipe>| {
-            let result = r2o_discovery_attempt_result(fetch, applied, evidence, true);
-            let scope = routes.confirm(route, lookup_route);
-            let id = r2o_catalog_plan_id(text).unwrap();
-            discovery_outcomes::Completion::for_candidate(
-                discovery_outcomes::Observation {
-                    scope,
-                    plan: 0,
-                    program: 0,
-                    target: 0,
-                    evidence: Evidence::new(result, applied, evidence.transport_established),
-                    probes,
-                    elapsed: started.elapsed(),
-                },
-                &id,
-                text,
-                &target,
-                control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile()),
-            )
-            .with_recipe(recipe)
-            .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
-        };
+        let record =
+            |text: &str,
+             fetch: &Result<r2o_controller::fetch::FetchResult, String>,
+             applied: bool,
+             evidence: R2oCandidateTrialEvidence,
+             probes: usize,
+             started: Instant,
+             route: Option<discovery_outcomes::ProbeScope>,
+             recipe: Option<r2o_controller::discovery::plan_model::PlanParameters>| {
+                let result = r2o_discovery_attempt_result(fetch, applied, evidence, true);
+                let scope = routes.confirm(route, lookup_route);
+                let id = r2o_catalog_plan_id(text).unwrap();
+                discovery_outcomes::Completion::for_candidate(
+                    discovery_outcomes::Observation {
+                        scope,
+                        plan: 0,
+                        program: 0,
+                        target: 0,
+                        evidence: Evidence::new(result, applied, evidence.transport_established),
+                        probes,
+                        elapsed: started.elapsed(),
+                    },
+                    &id,
+                    text,
+                    &target,
+                    control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile()),
+                )
+                .with_recipe(recipe)
+                .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
+            };
         let mut saved_selection = recipe_use::Selection::default();
         let saved_recipe = new_target
             .then(|| {
@@ -528,13 +529,13 @@ fn generated_tcp_queue_nfq() {
                     .materialize_overlap(&target, &hello, send_cap)
                     .unwrap();
                 let recipe = GeneratedRecipe::measured_overlap(&target, &hello, &text)
-                    .map(r2o_controller::tcp_order::Recipe::from_generated);
+                    .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated);
                 (recipe, text)
             } else {
                 let (index, text) = cold.next_candidate(target.shape, send_cap).unwrap();
                 let family = PlanFamily::classify(&text);
                 let recipe = GeneratedRecipe::tcp_queue(index, family)
-                    .map(r2o_controller::tcp_order::Recipe::from_generated);
+                    .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated);
                 (recipe, text)
             };
             attempts += 1;

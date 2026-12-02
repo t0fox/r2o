@@ -3,14 +3,14 @@ use super::*;
 use crate::catalog::{BoxRecord, Catalog};
 use std::{fs, sync::Mutex};
 
-fn recipe(pace: u16) -> Recipe {
+fn recipe(pace: u16) -> PlanParameters {
     serde_json::from_str(&format!(
         r#"{{"pace":{pace},"offset":0,"anchor":"middle","order":"mixed"}}"#
     ))
     .unwrap()
 }
 
-fn record(h: &mut Outcomes, plan: u64, r: Option<Recipe>, kind: ResultKind, wall: u64) {
+fn record(h: &mut Outcomes, plan: u64, r: Option<PlanParameters>, kind: ResultKind, wall: u64) {
     let mut c = Completion::new(Observation {
         plan,
         ..observation(kind)
@@ -243,7 +243,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
         shape: 11,
         profile: 2,
     };
-    let r: Recipe =
+    let r: PlanParameters =
         serde_json::from_str(r#"{"pace":60000,"anchor":"middle","order":"reverse","offset":-252}"#)
             .unwrap();
     for i in 0..CAPACITY {
@@ -257,7 +257,7 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
         .commit(&mut h, u64::MAX);
         let e = &mut h.entries[i];
         if i < 8 {
-            e.recipe = Slot::Veto(r);
+            e.recipe = Slot::veto(r);
         }
         e.average_ms = u16::MAX;
         e.average_probes = u8::MAX;
@@ -311,8 +311,8 @@ fn full_snapshot_with_maximum_width_fields_fits_both_limits() {
     eprintln!(
         "entry={} descriptor={} index={} diagnostics={} full_snapshot={}",
         std::mem::size_of::<Entry>(),
-        std::mem::size_of::<Recipe>(),
-        std::mem::size_of::<recipes::Index>(),
+        std::mem::size_of::<PlanParameters>(),
+        std::mem::size_of_val(&h.parameter_rows),
         std::mem::size_of::<RecipeDiagnostics>(),
         bytes.len()
     );
@@ -516,7 +516,7 @@ fn generated_recipe_survives_restart_and_reuses_the_existing_queue() {
         .unwrap();
     assert!(attempts > 6);
     let generated = GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake).unwrap();
-    let recipe_generated = Recipe::from_generated(generated);
+    let recipe_generated = PlanParameters::from_generated(generated);
     let now = Instant::now();
     let directory =
         std::env::temp_dir().join(format!("r2o-generated-recipe-{}", std::process::id()));
@@ -624,7 +624,7 @@ fn grease_recipe_is_persisted_without_entering_the_ordinary_queue() {
     };
     let text = crate::r2o_fallback::plan(7, SCOPE.shape, 1500).unwrap();
     let family = PlanFamily::classify(&text);
-    let recipe = Recipe::from_generated(GeneratedRecipe::tcp_queue(7, family).unwrap());
+    let recipe = PlanParameters::from_generated(GeneratedRecipe::tcp_queue(7, family).unwrap());
     let mut outcomes = Outcomes::default();
     let observe = |outcomes: &mut Outcomes, scope, result| {
         Completion::new(Observation {
@@ -646,7 +646,7 @@ fn grease_recipe_is_persisted_without_entering_the_ordinary_queue() {
     observe(&mut outcomes, grease, ResultKind::Handshake);
     assert!(outcomes.entries.is_empty());
     observe(&mut outcomes, grease, ResultKind::Application);
-    assert_eq!(outcomes.recipe_snapshots(101).len(), 1);
+    assert_eq!(outcomes.parameter_entries().count(), 1);
     assert!(!outcomes.has_generated_recipes());
     for scope in [SCOPE, grease] {
         assert!(
@@ -746,7 +746,7 @@ fn stale_recipe_does_not_borrow_an_unlabeled_success_after_recent_rejection() {
 #[test]
 fn measured_composite_round_trips_alongside_the_existing_queue() {
     use crate::discovery::{generated_recipe::GeneratedRecipe, plan_model::PlanModel};
-    let descriptor = Recipe::from_generated(GeneratedRecipe::MeasuredOverlap(178));
+    let descriptor = PlanParameters::from_generated(GeneratedRecipe::MeasuredOverlap(178));
     let text = crate::r2o_fallback::r2o_pad64_seed_with_len(1, 1500, 178).unwrap();
     let mut outcomes = Outcomes::default();
     let mut note = |result| {
@@ -763,8 +763,9 @@ fn measured_composite_round_trips_alongside_the_existing_queue() {
         .with_plan_model(PlanModel::tag_from_text(&text))
         .with_recipe(Some(descriptor))
         .commit(&mut outcomes, 100);
-    let queued =
-        Recipe::from_generated(GeneratedRecipe::tcp_queue(0, PlanFamily::MeasuredSplit).unwrap());
+    let queued = PlanParameters::from_generated(
+        GeneratedRecipe::tcp_queue(0, PlanFamily::MeasuredSplit).unwrap(),
+    );
     let queued_text = crate::r2o_fallback::plan(0, 1, 1500).unwrap();
     Completion::new(Observation {
         plan: 12,
@@ -840,18 +841,19 @@ fn recipe_eviction_and_expiry_preserve_other_fresh_history_after_reload() {
         .save(&Mutex::new(outcomes), now, 18, true)
         .unwrap();
     let (mut persistence, restored) = Persistence::load(&catalog, None, now);
-    let rows = restored.recipe_snapshots(18);
+    let rows = restored
+        .history_snapshots(18)
+        .into_iter()
+        .filter(|row| row.recipe.is_some())
+        .collect::<Vec<_>>();
     assert_eq!(rows.len(), recipes::LIMIT);
-    assert!(!rows.iter().any(|row| row.recipe == recipe(1)));
+    assert!(!rows.iter().any(|row| row.recipe == Some(recipe(1))));
     let after_ttl = MAX_AGE + 12;
     persistence
         .save(&Mutex::new(restored), now + SAVE_INTERVAL, after_ttl, false)
         .unwrap();
     let (_, restored) = Persistence::load(&catalog, None, now);
-    assert_eq!(
-        restored.recipe_snapshots(after_ttl).len(),
-        recipes::LIMIT - 1
-    );
+    assert_eq!(restored.parameter_entries().count(), recipes::LIMIT - 1);
     assert_eq!(restored.diagnostics().records, recipes::LIMIT - 1);
     fs::remove_dir_all(directory).unwrap();
 }

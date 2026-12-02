@@ -1,6 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -184,6 +184,111 @@ pub struct Plan {
     pub added: i64,
     pub successes: i32,
     pub enabled: bool,
+}
+
+impl Plan {
+    fn has_explicit_wire_id(&self) -> bool {
+        crate::discovery::valid_plan_id(&self.id)
+            && self
+                .text
+                .lines()
+                .find_map(|line| line.strip_prefix("id "))
+                .is_some_and(|id| id == self.id)
+    }
+
+    fn same_program(&self, other: &Self) -> bool {
+        self.proto == other.proto
+            && self.enabled == other.enabled
+            && crate::discovery::same_plan_program(&self.text, &other.text)
+    }
+}
+
+impl BoxRecord {
+    fn fold_plan_aliases(&mut self, globally_referenced: &HashSet<&str>) {
+        if self.plans.len() < 2 {
+            return;
+        }
+        let aliases = {
+            let mut ids = HashSet::new();
+            let mut repeated_ids = HashSet::new();
+            for plan in &self.plans {
+                if !ids.insert(plan.id.as_str()) {
+                    repeated_ids.insert(plan.id.as_str());
+                }
+            }
+            let mut representatives: HashMap<u64, Vec<usize>> = HashMap::new();
+            let mut aliases = Vec::new();
+            for (index, plan) in self.plans.iter().enumerate() {
+                if !plan.has_explicit_wire_id() || repeated_ids.contains(plan.id.as_str()) {
+                    continue;
+                }
+                let bucket = representatives
+                    .entry(crate::discovery::outcomes::program_key(&plan.text))
+                    .or_default();
+                if !globally_referenced.contains(plan.id.as_str())
+                    && let Some(&representative) = bucket
+                        .iter()
+                        .find(|&&candidate| plan.same_program(&self.plans[candidate]))
+                {
+                    aliases.push((index, representative));
+                } else {
+                    bucket.push(index);
+                }
+            }
+            aliases
+        };
+        if aliases.is_empty() {
+            return;
+        }
+        // При последующем слиянии каталога ключ привязки включает ID плана и
+        // контекст. Сохраняем обе программы, если их привязки иначе совпадут.
+        let mut occupied = HashSet::new();
+        let mut remaps = HashMap::new();
+        let mut removed = HashSet::new();
+        let mut confirmations = Vec::new();
+        for binding in &self.bindings {
+            occupied.insert(binding_merge_key(binding));
+        }
+        for (alias, representative) in aliases {
+            let old = &self.plans[alias];
+            let new = &self.plans[representative];
+            let mut keys = HashSet::new();
+            if self
+                .bindings
+                .iter()
+                .filter(|binding| binding.plan_id == old.id)
+                .any(|binding| {
+                    let mut key = binding_merge_key(binding);
+                    key.2 = &new.id;
+                    occupied.contains(&key) || !keys.insert(key)
+                })
+            {
+                continue;
+            }
+            occupied.extend(keys);
+            remaps.insert(old.id.as_str(), new.id.as_str());
+            removed.insert(alias);
+            confirmations.push((representative, old.added, old.successes));
+        }
+        drop(occupied);
+        for binding in &mut self.bindings {
+            if let Some(&id) = remaps.get(binding.plan_id.as_str()) {
+                binding.plan_id = id.to_owned();
+            }
+        }
+        drop(remaps);
+        for (index, added, successes) in confirmations {
+            let plan = &mut self.plans[index];
+            plan.added = plan.added.min(added);
+            plan.successes = plan.successes.saturating_add(successes);
+        }
+        let mut index = 0;
+        self.plans.retain(|_| {
+            let keep = !removed.contains(&index);
+            index += 1;
+            keep
+        });
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -451,6 +556,24 @@ impl Catalog {
         }
         catalog.prune_unavailable_domain_groups();
         Ok(catalog)
+    }
+
+    /// Убирает одинаковые программы до установки привязок в datapath.
+    pub fn fold_equivalent_plans(&mut self) -> usize {
+        let globally_referenced = self
+            .domain_state
+            .iter()
+            .flat_map(|state| &state.observations)
+            .map(|observation| observation.plan_id.as_str())
+            .collect();
+        self.boxes
+            .iter_mut()
+            .map(|record| {
+                let before = record.plans.len();
+                record.fold_plan_aliases(&globally_referenced);
+                before - record.plans.len()
+            })
+            .sum()
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CatalogError> {

@@ -8,6 +8,84 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+#[cfg(unix)]
+fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
+    let first = "11111111111111111111111111111111";
+    let second = "22222222222222222222222222222222";
+    let different = "33333333333333333333333333333333";
+    let conflicting = "44444444444444444444444444444444";
+    let plan = |id: &str, pace, successes| Plan {
+        id: id.into(),
+        proto: "tls".into(),
+        text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\npace {pace}\n"),
+        successes,
+        enabled: true,
+        ..Plan::default()
+    };
+    let binding = |id: &str, target: &str, port, profile| Binding {
+        kind: "name".into(),
+        target: target.into(),
+        plan_id: id.into(),
+        port,
+        tcp_profile: profile,
+        transport: 6,
+        family: 4,
+        enabled: true,
+        ..Binding::default()
+    };
+    let base = Catalog {
+        boxes: vec![BoxRecord {
+            id: "local".into(),
+            plans: vec![
+                plan(first, 20, 2),
+                plan(second, 20, 3),
+                plan(different, 21, 1),
+                plan(conflicting, 20, 1),
+            ],
+            bindings: vec![
+                binding(first, "one.test", 443, 1),
+                binding(second, "two.test", 8443, 2),
+                binding(different, "three.test", 443, 1),
+                binding(conflicting, "one.test", 443, 2),
+            ],
+            ..BoxRecord::default()
+        }],
+        ..Catalog::default()
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "r2o-plan-alias-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("catalog.json");
+    base.save_atomic(&path, 100).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut migrated = Catalog::load(&path).unwrap();
+    assert_eq!(migrated.fold_equivalent_plans(), 1);
+    assert_eq!(migrated.fold_equivalent_plans(), 0);
+    let record = &migrated.boxes[0];
+    assert_eq!(record.plans.len(), 3);
+    assert_eq!(record.plans[0], plan(first, 20, 5));
+    assert_eq!(record.plans[1..], base.boxes[0].plans[2..]);
+    let mut expected = base.boxes[0].bindings.clone();
+    expected[1].plan_id = first.into();
+    assert_eq!(record.bindings, expected);
+
+    assert!(migrated.save_atomic(&path, i64::MAX).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    migrated.save_atomic(&path, 101).unwrap();
+    assert_eq!(Catalog::load(&path).unwrap(), migrated);
+    let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["boxes"][0]["plans"].as_array().unwrap().len(), 3);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn concurrent_merge_keeps_first_duplicate_and_stable_order() {
     let binding = |target: &str, successes| Binding {
         kind: "name".into(),

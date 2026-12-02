@@ -4,7 +4,7 @@ mod client;
 #[cfg(test)]
 mod recipe_tests;
 mod recipes;
-use crate::tcp_order::Recipe;
+use crate::discovery::plan_model::PlanParameters;
 pub use client::{ClientDiagnostics, applies_to_client_tls};
 use recipes::Slot;
 pub use recipes::{RecipeDiagnostics, RecipeRejection};
@@ -365,27 +365,9 @@ pub struct HistorySnapshot {
     pub rejection_fresh: bool,
     pub average_ms: u16,
     pub average_probes: u8,
-    pub recipe: Option<Recipe>,
+    pub recipe: Option<PlanParameters>,
     pub vetoed: bool,
     pub plan_model: u16,
-}
-
-/// Одна строка ограниченного индекса рецептов. Это представление только для
-/// чтения: оно не создаёт вторую историю и не меняет формат outcomes.
-#[derive(Clone, Copy, Debug)]
-pub struct RecipeSnapshot {
-    pub recipe: Recipe,
-    pub plan: u64,
-    pub program: u64,
-    pub plan_model: u16,
-    pub scope: ProbeScope,
-    pub successes: u16,
-    pub success_at: u64,
-    pub rejected_at: u64,
-    pub average_ms: u16,
-    pub average_probes: u8,
-    pub fresh: bool,
-    pub vetoed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -448,6 +430,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn fresh_success(&self, now: u64) -> bool {
+        self.successes != 0 && fresh(self.success_at, now)
+    }
+
     fn rejected_here(&self, target: u64, now: u64) -> bool {
         self.rejected_target == target && fresh(self.rejected_at, now)
             || self
@@ -500,7 +486,8 @@ fn blend_cost(average: u16, sample: u16, fraction: u8, previous_weight: i32) -> 
 #[derive(Default)]
 pub struct Outcomes {
     entries: Vec<Entry>,
-    recipes: recipes::Index,
+    // Номера строк с параметрами по трём существующим режимам подготовки плана.
+    parameter_rows: [u64; 3],
     client: client::ClientFlows,
     diagnostics: Diagnostics,
     dirty: bool,
@@ -553,7 +540,7 @@ impl Observation {
 #[derive(Default)]
 pub struct Completion {
     observation: Option<Observation>,
-    recipe: Option<Recipe>,
+    recipe: Option<PlanParameters>,
     family: PlanFamily,
     recipe_skip: Option<RecipeSkip>,
     tls_mode: Option<TlsEvidenceMode>,
@@ -611,7 +598,7 @@ impl Completion {
         self.family
     }
 
-    pub fn with_recipe(mut self, recipe: Option<Recipe>) -> Self {
+    pub fn with_recipe(mut self, recipe: Option<PlanParameters>) -> Self {
         self.recipe = recipe;
         self
     }
@@ -781,7 +768,7 @@ impl Outcomes {
     fn record(
         &mut self,
         observation: Observation,
-        recipe: Option<Recipe>,
+        recipe: Option<PlanParameters>,
         family: PlanFamily,
         recipe_skip: Option<RecipeSkip>,
         legacy_program: Option<u64>,
@@ -859,7 +846,7 @@ impl Outcomes {
                 rejected_at: 0,
                 rejected_target: 0,
                 client_strike: None,
-                recipe: Slot::Empty,
+                recipe: Slot::EMPTY,
             });
         // Старая строка с хешем «сырого» текста мигрирует на канонический
         // program при следующем терминальном событии.
@@ -879,8 +866,8 @@ impl Outcomes {
         });
         if result == Application {
             if let Some(r) = recipe {
-                entry.recipe = Slot::Valid(r);
-            } else if let Slot::Valid(previous) = entry.recipe
+                entry.recipe = Slot::valid(r);
+            } else if let Some(previous) = entry.recipe.confirmed()
                 && !fresh(entry.success_at, now)
             {
                 // Успех без дескриптора сохраняет свежий рецепт. Просроченный
@@ -889,16 +876,16 @@ impl Outcomes {
                     && fresh(entry.rejected_at, now))
                     || entry.client_strike.is_some_and(|strike| strike.fresh(now))
                 {
-                    Slot::Veto(previous)
+                    Slot::veto(previous)
                 } else {
-                    Slot::Empty
+                    Slot::EMPTY
                 };
             }
         } else if let Some(r) = recipe
-            && !matches!(entry.recipe, Slot::Valid(previous) if previous == r)
+            && entry.recipe.confirmed() != Some(r)
         {
             // This rejection must never borrow a prior unlabeled success.
-            entry.recipe = Slot::Veto(r);
+            entry.recipe = Slot::veto(r);
         }
         match result {
             Application => {
@@ -930,8 +917,8 @@ impl Outcomes {
             self.entries.push(entry);
             self.entries.len() - 1
         };
-        if self.recipes.update(&mut self.entries, index) {
-            d.recipe.evicted = d.recipe.evicted.saturating_add(1);
+        if self.update_plan_parameters(index) {
+            self.diagnostics.recipe.evicted = self.diagnostics.recipe.evicted.saturating_add(1);
         }
         self.dirty = true;
     }
@@ -939,7 +926,7 @@ impl Outcomes {
     pub fn ranking(&self, scope: ProbeScope, target: u64, now: u64) -> Ranking {
         let mut ranking = Ranking::default();
         for entry in &self.entries {
-            if entry.scope != scope || entry.successes == 0 || !fresh(entry.success_at, now) {
+            if entry.scope != scope || !entry.fresh_success(now) {
                 continue;
             }
             // A rejection only withdraws our extra preference for the same
@@ -972,31 +959,6 @@ impl Outcomes {
         }
     }
 
-    /// Ограниченный снимок индекса рецептов для панели. Порядок и число строк
-    /// совпадают с существующим `recipes::Index`; исходные `Entry` не копируются.
-    pub fn recipe_snapshots(&self, now: u64) -> Vec<RecipeSnapshot> {
-        self.recipes
-            .rows()
-            .filter_map(|row| {
-                let entry = self.entries.get(row)?;
-                Some(RecipeSnapshot {
-                    recipe: entry.recipe.get()?,
-                    plan: entry.plan,
-                    program: entry.program,
-                    plan_model: entry.plan_model,
-                    scope: entry.scope,
-                    successes: entry.successes,
-                    success_at: entry.success_at,
-                    rejected_at: entry.rejected_at,
-                    average_ms: entry.average_ms,
-                    average_probes: entry.average_probes,
-                    fresh: fresh(entry.success_at, now),
-                    vetoed: matches!(entry.recipe, Slot::Veto(_)),
-                })
-            })
-            .collect()
-    }
-
     /// Все сохранённые строки истории, включая записи без рецепта и без
     /// текущего плана. Порядок остаётся ограниченным существующим capacity.
     pub fn history_snapshots(&self, now: u64) -> Vec<HistorySnapshot> {
@@ -1014,7 +976,7 @@ impl Outcomes {
                 average_ms: entry.average_ms,
                 average_probes: entry.average_probes,
                 recipe: entry.recipe.get(),
-                vetoed: matches!(entry.recipe, Slot::Veto(_)),
+                vetoed: entry.recipe.is_veto(),
                 plan_model: entry.plan_model,
             })
             .collect()
@@ -1024,7 +986,7 @@ impl Outcomes {
 const MODELS_PREFIX: &str = "1:";
 const COST_PREFIX: &str = "1:";
 
-fn matches_recipe_model(recipe: Recipe, family: PlanFamily, tag: u16) -> bool {
+fn matches_recipe_model(recipe: PlanParameters, family: PlanFamily, tag: u16) -> bool {
     recipe.generated().is_none_or(|descriptor| {
         descriptor.family() == family
             && super::plan_model::decode_tag(tag).is_some_and(|model| model.family == family)
@@ -1170,7 +1132,7 @@ fn encode_generated(entries: &[Entry]) -> [Option<String>; 3] {
         if *used == bytes.len() {
             return [None, None, None];
         }
-        bytes[*used] = index as u8 | (u8::from(matches!(entry.recipe, Slot::Veto(_))) << 7);
+        bytes[*used] = index as u8 | (u8::from(entry.recipe.is_veto()) << 7);
         bytes[*used + 1..*used + RECORD_SIZE].copy_from_slice(&recipe.id().to_le_bytes());
         *used += RECORD_SIZE;
     }
@@ -1189,7 +1151,7 @@ fn apply_generated(entries: &mut [Entry], encoded: &str, store: GeneratedStore) 
     if used > recipes::LIMIT * RECORD_SIZE || used % RECORD_SIZE != 0 {
         return false;
     }
-    let mut updated = [(0_u8, Slot::Empty); recipes::LIMIT];
+    let mut updated = [(0_u8, Slot::EMPTY); recipes::LIMIT];
     let mut seen = 0_u64;
     for (output, chunk) in updated
         .iter_mut()
@@ -1207,7 +1169,7 @@ fn apply_generated(entries: &mut [Entry], encoded: &str, store: GeneratedStore) 
         )) else {
             return false;
         };
-        let recipe = Recipe::from_generated(decoded);
+        let recipe = PlanParameters::from_generated(decoded);
         if seen & (1_u64 << index) != 0
             || generated_store(entry.scope, decoded) != store
             || !recipes::compatible_descriptor(entry.scope, recipe)
@@ -1219,9 +1181,9 @@ fn apply_generated(entries: &mut [Entry], encoded: &str, store: GeneratedStore) 
         *output = (
             index,
             if chunk[0] & 0x80 != 0 {
-                Slot::Veto(recipe)
+                Slot::veto(recipe)
             } else {
-                Slot::Valid(recipe)
+                Slot::valid(recipe)
             },
         );
     }
@@ -1378,7 +1340,7 @@ impl Persistence {
                 let invalid = entries
                     .iter()
                     .filter(|e| {
-                        matches!(e.recipe, Slot::PendingInvalid)
+                        e.recipe == Slot::INVALID
                             || e.recipe.get().is_some_and(|recipe| {
                                 !recipes::compatible_descriptor(e.scope, recipe)
                             })
@@ -1409,7 +1371,7 @@ impl Persistence {
                 outcomes.diagnostics.recipe.duplicate_snapshots = u32::from(ambiguous);
                 if invalid != 0 || excess || ambiguous {
                     for e in &mut entries {
-                        e.recipe = Slot::Empty;
+                        e.recipe = Slot::EMPTY;
                     }
                 }
                 outcomes.dirty = duplicates != 0 || invalid != 0 || invalid_generated || excess;
@@ -1849,7 +1811,7 @@ mod tests {
     #[test]
     fn a_later_application_without_recipe_keeps_the_existing_descriptor() {
         let mut outcomes = Outcomes::default();
-        let recipe: Recipe = serde_json::from_str("\"010203ffff00ea60\"").unwrap();
+        let recipe: PlanParameters = serde_json::from_str("\"010203ffff00ea60\"").unwrap();
         Completion::new(observation(ResultKind::Application))
             .with_recipe(Some(recipe))
             .commit(&mut outcomes, 50);
@@ -2055,7 +2017,7 @@ mod tests {
         persistence.save(&outcomes, now, start, true).unwrap();
 
         let (mut persistence, restored) = Persistence::load(&catalog, None, now);
-        assert!(restored.recipe_snapshots(start).is_empty());
+        assert!(restored.parameter_entries().next().is_none());
         let restored = std::sync::Mutex::new(restored);
         let boundary = start + MAX_AGE;
         persistence

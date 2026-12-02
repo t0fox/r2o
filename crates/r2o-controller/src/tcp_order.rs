@@ -1,10 +1,10 @@
-mod recipe;
 use crate::catalog::{Binding, Catalog};
 use crate::discovery::DiscoveryTarget;
+pub use crate::discovery::plan_model::Order;
+pub(crate) use crate::discovery::plan_model::compatible_profile;
+use crate::discovery::plan_model::{Anchor, PlanParameters};
 use r2k_core::control::{self, SHAPE_LEGACY, SHAPE_MODERN};
 use r2k_core::plan::{Plan, TCP_ORDER_EXEC, TCP_ORDER_MAX_PARTS};
-pub(crate) use recipe::compatible_profile;
-pub use recipe::{Order, Recipe};
 use std::fmt::Write;
 use std::net::SocketAddr;
 
@@ -124,15 +124,15 @@ impl<'a> Experiment<'a> {
         })
     }
 
-    /// Structural parameters only. The caller supplies the outcome and its scope separately.
-    pub fn recipe(&self, order: Order) -> Option<Recipe> {
-        use recipe::Anchor::{End, Middle, Start};
+    /// Возвращает параметры плана. Исход и область проверки передаются отдельно.
+    pub fn recipe(&self, order: Order) -> Option<PlanParameters> {
+        use Anchor::{End, Middle, Start};
         if self.cut_count != 1 {
             return None;
         }
         let cut = self.cuts[0];
         let sni = &self.layout.sni;
-        // Convert a payload-relative measurement only when a portable descriptor is requested.
+        // Для переноса переводим измеренную позицию в смещение относительно имени.
         let anchor = match self.split_anchor {
             0 => [Middle, Start, End]
                 .into_iter()
@@ -143,7 +143,7 @@ impl<'a> Experiment<'a> {
             _ => return None,
         };
         let offset = i16::try_from(cut as isize - anchor.position(sni) as isize).ok()?;
-        Recipe::new(self.layout.pace, offset, anchor, order)
+        PlanParameters::new(self.layout.pace, offset, anchor, order)
     }
 
     pub fn control(&self, reverse: bool) -> Option<String> {
@@ -167,6 +167,66 @@ impl<'a> Experiment<'a> {
         let order = numbered_order(&mut parts, cuts.len());
         order.swap(cuts.len() - 1, cuts.len());
         self.layout.text(cuts, order)
+    }
+}
+
+impl PlanParameters {
+    pub fn materialize(
+        self,
+        target: &DiscoveryTarget,
+        hello: &[u8],
+        send_cap: usize,
+    ) -> Option<String> {
+        Self::materializer(target, hello, send_cap)?(self)
+    }
+
+    /// Использует один ClientHello и предел отправки для проверки нескольких вариантов плана.
+    pub fn materializer<'a>(
+        target: &'a DiscoveryTarget,
+        hello: &'a [u8],
+        send_cap: usize,
+    ) -> Option<impl Fn(Self) -> Option<String> + 'a> {
+        if !compatible_profile(target.shape, target.tcp_profile())
+            || !matches!(target.family, 4 | 6)
+        {
+            return None;
+        }
+        let (sni, endpoint) = measured_sni(target, hello)?;
+        if !r2k_core::plan::TcpOrder::valid_scope(endpoint, &target.host) {
+            return None;
+        }
+        let segment = if send_cap == 0 {
+            1400
+        } else {
+            send_cap.checked_sub(100)?
+        };
+        if !(1..=usize::from(u16::MAX)).contains(&segment) {
+            return None;
+        }
+        Some(move |recipe: Self| {
+            let recipe = recipe.measured()?;
+            let cut = recipe
+                .anchor
+                .position(&sni)
+                .checked_add_signed(isize::from(recipe.offset))?;
+            if cut <= sni.start || cut >= sni.end {
+                return None;
+            }
+            let cuts = [cut, sni.end];
+            let layout = Layout {
+                target,
+                hello,
+                sni: sni.clone(),
+                segment,
+                pace: u32::from(recipe.pace),
+            };
+            match recipe.order {
+                Order::Forward => layout.text(&cuts[..1], &[1, 2]),
+                Order::Reverse => layout.text(&cuts[..1], &[2, 1]),
+                Order::Mixed if cuts[1] < hello.len() => layout.text(&cuts, &[1, 3, 2]),
+                Order::Mixed => None,
+            }
+        })
     }
 }
 

@@ -2,8 +2,8 @@ use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan};
 use r2o_controller::discovery::outcomes::{
     Completion, Evidence, Observation, Outcomes, ProbeScope, ResultKind, plan_key, program_key,
 };
+use r2o_controller::discovery::plan_model::PlanParameters;
 use r2o_controller::discovery::{DiscoveryTarget, OwnFirstBatches};
-use r2o_controller::tcp_order::Recipe;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -177,7 +177,7 @@ fn main() {
         shape: SCOPE.shape,
         tcp_profile: SCOPE.profile,
     };
-    let descriptors: [Recipe; 8] = std::array::from_fn(|i| {
+    let descriptors: [PlanParameters; 8] = std::array::from_fn(|i| {
         serde_json::from_str(&format!(
             r#"{{"pace":{},"offset":0,"anchor":"middle","order":"mixed"}}"#,
             i + 1

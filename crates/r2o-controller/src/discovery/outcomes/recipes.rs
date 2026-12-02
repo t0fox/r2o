@@ -1,25 +1,37 @@
-//! A bounded index into the existing outcome rows. Only compaction moves rows.
-use super::{Entry, Outcomes, ProbeScope, evidence_rank, fresh};
+//! Параметры исполнения для подготовки нового кандидата из истории планов.
+use super::{Entry, Outcomes, ProbeScope, evidence_rank};
 use crate::discovery::DiscoveryTarget;
-use crate::tcp_order::Recipe;
+use crate::discovery::plan_model::PlanParameters;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Reverse;
 use std::time::Instant;
 
 pub(super) const LIMIT: usize = 8;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) enum Slot {
-    #[default]
-    Empty,
-    PendingInvalid,
-    Valid(Recipe),
-    Veto(Recipe),
-}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Slot(u64);
+
+const VETO_BIT: u64 = 1 << 63;
 
 impl Slot {
+    pub(super) const EMPTY: Self = Self(0);
+    pub(super) const INVALID: Self = Self(1);
+
+    pub(super) fn valid(recipe: PlanParameters) -> Self {
+        debug_assert_eq!(recipe.id() & VETO_BIT, 0);
+        Self(recipe.id())
+    }
+
+    pub(super) fn veto(recipe: PlanParameters) -> Self {
+        Self(Self::valid(recipe).0 | VETO_BIT)
+    }
+
+    pub(super) fn is_veto(self) -> bool {
+        self.0 & VETO_BIT != 0
+    }
+
     pub(super) fn empty(&self) -> bool {
-        matches!(self, Self::Empty)
+        *self == Self::EMPTY
     }
     pub(super) fn absent_from_legacy(&self) -> bool {
         self.empty()
@@ -28,44 +40,51 @@ impl Slot {
                 .is_some_and(|recipe| recipe.generated().is_some())
     }
 
-    pub(super) fn get(self) -> Option<Recipe> {
-        match self {
-            Self::Valid(r) | Self::Veto(r) => Some(r),
-            Self::Empty | Self::PendingInvalid => None,
-        }
+    pub(super) fn get(self) -> Option<PlanParameters> {
+        (self != Self::EMPTY && self != Self::INVALID)
+            .then(|| PlanParameters::from_checked_id(self.0 & !VETO_BIT))
+    }
+
+    pub(super) fn confirmed(self) -> Option<PlanParameters> {
+        self.get().filter(|_| !self.is_veto())
     }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Veto {
-    veto: Recipe,
+    veto: PlanParameters,
 }
 
 impl Serialize for Slot {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match *self {
-            Self::Veto(veto) => Veto { veto }.serialize(s),
-            _ => self.get().serialize(s),
+        if self.is_veto() {
+            return Veto {
+                veto: self.get().unwrap(),
+            }
+            .serialize(s);
         }
+        self.get().serialize(s)
     }
 }
 
 impl<'de> Deserialize<'de> for Slot {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = <&serde_json::value::RawValue>::deserialize(d)?;
-        Ok(match serde_json::from_str::<Option<Recipe>>(raw.get()) {
-            Ok(Some(r)) => Self::Valid(r),
-            Ok(None) => Self::Empty,
-            Err(_) => match serde_json::from_str::<Veto>(raw.get()) {
-                Ok(v) => Self::Veto(v.veto),
-                Err(_) => Self::PendingInvalid,
+        Ok(
+            match serde_json::from_str::<Option<PlanParameters>>(raw.get()) {
+                Ok(Some(r)) => Self::valid(r),
+                Ok(None) => Self::EMPTY,
+                Err(_) => match serde_json::from_str::<Veto>(raw.get()) {
+                    Ok(v) => Self::veto(v.veto),
+                    Err(_) => Self::INVALID,
+                },
             },
-        })
+        )
     }
 }
 
-pub(super) fn compatible_descriptor(s: ProbeScope, recipe: Recipe) -> bool {
+pub(super) fn compatible_descriptor(s: ProbeScope, recipe: PlanParameters) -> bool {
     if s.shape == super::GREASE_HISTORY_SHAPE {
         return compatible(ProbeScope {
             shape: r2k_core::control::SHAPE_MODERN,
@@ -88,7 +107,7 @@ pub(super) fn compatible(s: ProbeScope) -> bool {
         && crate::tcp_order::compatible_profile(s.shape, s.profile)
 }
 
-fn queue_recipe(recipe: Recipe) -> bool {
+fn queue_recipe(recipe: PlanParameters) -> bool {
     use crate::discovery::generated_recipe::GeneratedRecipe;
     matches!(
         recipe.generated(),
@@ -136,146 +155,92 @@ pub enum RecipeRejection {
     Inapplicable,
 }
 
-#[derive(Default)]
-pub(super) struct Index {
-    rows: [IndexedRow; LIMIT],
-    len: u8,
+const _: () = assert!(super::CAPACITY <= u64::BITS as usize);
+const MEASURED: usize = 0;
+const GENERATED: usize = 1;
+const GREASE: usize = 2;
+
+fn row_indices(mut bits: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let next = bits.trailing_zeros();
+        if next == u64::BITS {
+            return None;
+        }
+        bits &= bits - 1;
+        Some(next as usize)
+    })
 }
 
-// Младшие шесть бит указывают на строку, следующие два хранят класс.
-// За ними идут параметры цели и два байта ключа маршрута.
-const ROW_MASK: u64 = 63;
-const ENDPOINT_MASK: u64 = 0x0000_ffff_ffff_ffc0;
-const _: () = assert!(super::CAPACITY <= ROW_MASK as usize + 1);
-const MEASURED: u8 = 0;
-const GENERATED: u8 = 1;
-const GREASE: u8 = 2;
-
-#[derive(Clone, Copy, Default)]
-struct IndexedRow(u64);
-
-impl IndexedRow {
-    fn index(self) -> usize {
-        (self.0 & ROW_MASK) as usize
+impl Outcomes {
+    fn parameterized_rows(&self) -> u64 {
+        self.parameter_rows[MEASURED] | self.parameter_rows[GENERATED] | self.parameter_rows[GREASE]
     }
 
-    fn class(self) -> u8 {
-        (self.0 as u8) >> 6
-    }
-
-    fn key(scope: ProbeScope, class: u8) -> u64 {
-        let [port_hi, port_lo] = scope.port.to_be_bytes();
-        u64::from_be_bytes([
-            scope.path[0],
-            scope.path[1],
-            scope.family,
-            scope.shape,
-            scope.profile,
-            port_hi,
-            port_lo,
-            class << 6,
-        ])
-    }
-}
-
-impl Index {
-    fn indexed(&self) -> &[IndexedRow] {
-        &self.rows[..usize::from(self.len)]
-    }
-
-    pub(super) fn rows(&self) -> impl Iterator<Item = usize> + '_ {
-        self.indexed().iter().map(|row| row.index())
-    }
-
-    pub(super) fn update(&mut self, entries: &mut [Entry], row: usize) -> bool {
-        let existing = self.rows().position(|index| index == row);
-        let Some(recipe) = entries[row].recipe.get() else {
-            if let Some(slot) = existing {
-                self.len -= 1;
-                self.rows[slot] = self.rows[usize::from(self.len)];
-            }
+    pub(super) fn update_plan_parameters(&mut self, row: usize) -> bool {
+        let bit = 1_u64 << row;
+        for rows in &mut self.parameter_rows {
+            *rows &= !bit;
+        }
+        let Some(parameters) = self.entries[row].recipe.get() else {
             return false;
         };
-        let scope = entries[row].scope;
-        let class = if scope.shape == super::GREASE_HISTORY_SHAPE {
+        let class = if self.entries[row].scope.shape == super::GREASE_HISTORY_SHAPE {
             GREASE
-        } else if queue_recipe(recipe) {
+        } else if queue_recipe(parameters) {
             GENERATED
         } else {
             MEASURED
         };
-        let indexed = IndexedRow(IndexedRow::key(scope, class) | row as u64);
-        if let Some(slot) = existing {
-            self.rows[slot] = indexed;
+        self.parameter_rows[class] |= bit;
+        let rows = self.parameterized_rows();
+        if rows.count_ones() as usize <= LIMIT {
             return false;
         }
-        if usize::from(self.len) < LIMIT {
-            self.rows[usize::from(self.len)] = indexed;
-            self.len += 1;
-            return false;
-        }
-
-        let priority = |r: usize| {
-            let e = &entries[r];
-            (e.recent(), e.plan, e.program, e.scope)
-        };
-        let (slot, old) = self
-            .rows()
-            .enumerate()
-            .min_by_key(|&(_, r)| priority(r))
+        let evicted = row_indices(rows)
+            .min_by_key(|&index| {
+                let entry = &self.entries[index];
+                (entry.recent(), entry.plan, entry.program, entry.scope)
+            })
             .unwrap();
-        let evicted = if priority(old) < priority(row) {
-            self.rows[slot] = indexed;
-            old
-        } else {
-            row
-        };
-        entries[evicted].recipe = Slot::Empty;
+        for rows in &mut self.parameter_rows {
+            *rows &= !(1_u64 << evicted);
+        }
+        self.entries[evicted].recipe = Slot::EMPTY;
         true
     }
-}
 
-impl Outcomes {
+    #[cfg(test)]
+    pub(super) fn parameter_entries(&self) -> impl Iterator<Item = &Entry> {
+        row_indices(self.parameterized_rows()).map(|index| &self.entries[index])
+    }
+
     pub fn has_recipes(&self) -> bool {
-        self.recipes.len != 0
+        self.parameterized_rows() != 0
     }
 
     pub fn has_measured_recipes(&self) -> bool {
-        self.recipes.indexed().iter().any(|r| r.class() == MEASURED)
+        self.parameter_rows[MEASURED] != 0
     }
 
     pub fn has_generated_recipes(&self) -> bool {
-        self.recipes
-            .indexed()
-            .iter()
-            .any(|r| r.class() == GENERATED)
+        self.parameter_rows[GENERATED] != 0
     }
 
     /// Проверка параметров цели перед обращением к таблице маршрутов.
     pub fn has_recipe_for(&self, target: &DiscoveryTarget, generated: bool) -> bool {
-        let any = if generated {
-            self.has_generated_recipes()
-        } else {
-            self.has_measured_recipes()
-        };
-        if !any {
+        let rows = self.parameter_rows[usize::from(generated)];
+        if rows == 0 {
             return false;
         }
         let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
             return false;
         };
-        let scope = ProbeScope {
-            path: [0; 16],
-            port: endpoint.port(),
-            family: target.family,
-            shape: target.shape,
-            profile: target.tcp_profile(),
-        };
-        let key = IndexedRow::key(scope, u8::from(generated));
-        self.recipes
-            .indexed()
-            .iter()
-            .any(|r| r.0 & ENDPOINT_MASK == key)
+        let profile = target.tcp_profile();
+        row_indices(rows).any(|index| {
+            let scope = self.entries[index].scope;
+            (scope.port, scope.family, scope.shape, scope.profile)
+                == (endpoint.port(), target.family, target.shape, profile)
+        })
     }
 
     /// Чтение измеренного рецепта без увеличения счётчика назначенных проб.
@@ -284,7 +249,7 @@ impl Outcomes {
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
-    ) -> Result<Recipe, RecipeRejection> {
+    ) -> Result<PlanParameters, RecipeRejection> {
         self.preferred_recipe_inner(scope, target, now, Some, false, false)
             .map(|(recipe, _)| recipe)
     }
@@ -296,8 +261,8 @@ impl Outcomes {
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
-        apply: impl FnMut(Recipe) -> Option<T>,
-    ) -> Result<(Recipe, T), RecipeRejection> {
+        apply: impl FnMut(PlanParameters) -> Option<T>,
+    ) -> Result<(PlanParameters, T), RecipeRejection> {
         self.preferred_recipe_inner(scope, target, now, apply, true, false)
     }
 
@@ -306,8 +271,8 @@ impl Outcomes {
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
-        apply: impl FnMut(Recipe) -> Option<T>,
-    ) -> Result<(Recipe, T), RecipeRejection> {
+        apply: impl FnMut(PlanParameters) -> Option<T>,
+    ) -> Result<(PlanParameters, T), RecipeRejection> {
         self.preferred_recipe_inner(scope, target, now, apply, true, true)
     }
 
@@ -316,18 +281,20 @@ impl Outcomes {
         scope: Option<ProbeScope>,
         target: u64,
         now: u64,
-        mut apply: impl FnMut(Recipe) -> Option<T>,
+        mut apply: impl FnMut(PlanParameters) -> Option<T>,
         count_selected: bool,
         generated: bool,
-    ) -> Result<(Recipe, T), RecipeRejection> {
+    ) -> Result<(PlanParameters, T), RecipeRejection> {
         let started = Instant::now();
+        let empty = !self.has_recipes();
+        let rows = self.parameter_rows[usize::from(generated)];
         let d = &mut self.diagnostics.recipe;
         d.lookups = d.lookups.saturating_add(1);
         d.last_rows = 0;
         d.last_candidates = 0;
         d.last_applicable = 0;
         let result = (|| {
-            if self.recipes.len == 0 {
+            if empty {
                 return Err(RecipeRejection::Empty);
             }
             let scope = scope.ok_or(RecipeRejection::UnknownRoute)?;
@@ -336,15 +303,11 @@ impl Outcomes {
             }
             type Rank = (u32, u64, u64);
             let mut blocked = [0; LIMIT];
-            let mut eligible: [Option<(Rank, Recipe)>; LIMIT] = [None; LIMIT];
+            let mut eligible: [Option<(Rank, PlanParameters)>; LIMIT] = [None; LIMIT];
             let mut blocked_count = 0;
             let mut eligible_count = 0;
-            let key = IndexedRow::key(scope, u8::from(generated));
-            for &row in self.recipes.indexed() {
-                if row.0 & !ROW_MASK != key {
-                    continue;
-                }
-                let e = &self.entries[row.index()];
+            for index in row_indices(rows) {
+                let e = &self.entries[index];
                 if e.scope != scope {
                     continue;
                 }
@@ -354,10 +317,7 @@ impl Outcomes {
                     blocked[blocked_count] = r.id();
                     blocked_count += 1;
                 }
-                if matches!(e.recipe, Slot::Valid(_))
-                    && e.successes != 0
-                    && fresh(e.success_at, now)
-                {
+                if !e.recipe.is_veto() && e.fresh_success(now) {
                     let rank = (evidence_rank(e, now), e.success_at, r.id());
                     if let Some(index) = eligible[..eligible_count]
                         .iter()
@@ -430,17 +390,17 @@ impl Outcomes {
     }
     pub fn recipe_diagnostics(&self) -> RecipeDiagnostics {
         RecipeDiagnostics {
-            records: self.recipes.len,
-            state_bytes: std::mem::size_of::<Index>()
+            records: self.parameterized_rows().count_ones() as u8,
+            state_bytes: std::mem::size_of_val(&self.parameter_rows)
                 + self.entries.capacity() * std::mem::size_of::<Entry>(),
             ..self.diagnostics.recipe
         }
     }
     pub(super) fn rebuild_recipe_index(&mut self) {
-        self.recipes = Index::default();
+        self.parameter_rows = [0; 3];
         for i in 0..self.entries.len() {
             if self.entries[i].recipe.get().is_some() {
-                self.recipes.update(&mut self.entries, i);
+                self.update_plan_parameters(i);
             }
         }
     }

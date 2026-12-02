@@ -2148,12 +2148,18 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     } else {
         (0..catalog.boxes.len()).collect()
     };
-    let plan_id = plan_search_boxes
+    let proto = if target.shape == SHAPE_HTTP {
+        "http"
+    } else {
+        "tls"
+    };
+    let mut plan_id = plan_search_boxes
         .iter()
         .filter_map(|index| catalog.boxes.get(*index))
         .find_map(|box_record| {
             box_record.plans.iter().find(|plan| {
                 plan.enabled
+                    && plan.proto == proto
                     && (observed_fingerprint.is_some()
                         || box_record.bindings.iter().any(|binding| {
                             binding.enabled
@@ -2167,7 +2173,27 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         })
         .map(|plan| plan.id.clone())
         .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text));
-    let plan_text = text_with_id(&canonical_text, &plan_id)?;
+    let mut plan_text = text_with_id(&canonical_text, &plan_id)?;
+    let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, preferred_box_id);
+    // У программы может быть несколько независимо подтверждённых контекстов
+    // в одной коробке. Повторно используем её ID, сохраняя контекст привязки.
+    if let Some(saved) = catalog
+        .boxes
+        .iter()
+        .find(|record| record.id == box_id)
+        .and_then(|record| {
+            record.plans.iter().find(|saved| {
+                saved.enabled
+                    && saved.proto == proto
+                    && valid_plan_id(&saved.id)
+                    && matches_canonical_plan_text(&saved.text, &canonical_text)
+            })
+        })
+        && saved.id != plan_id
+    {
+        plan_id.clone_from(&saved.id);
+        plan_text = text_with_id(&canonical_text, &plan_id)?;
+    }
     let compiled = crate::plan_text::compile_plan(&plan_text)?;
     let plan = compiled.plan();
     if !usable_runtime_plan(plan, target.shape) {
@@ -2176,7 +2202,6 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     r2o_datapath::engine::validate_runtime_plan(plan)
         .map_err(|error| format!("r2o-datapath runtime rejected measured plan: {error}"))?;
 
-    let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, preferred_box_id);
     let box_index = if let Some(index) = catalog
         .boxes
         .iter()
@@ -2198,11 +2223,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         &box_id,
         &plan_id,
         &plan_text,
-        if target.shape == SHAPE_HTTP {
-            "http"
-        } else {
-            "tls"
-        },
+        proto,
         &target.host,
         target.binding_kind(),
         6,
@@ -2635,7 +2656,7 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
 
 const ZERO_ID_DIRECTIVE: &str = "id 00000000000000000000000000000000";
 
-fn valid_plan_id(id: &str) -> bool {
+pub(crate) fn valid_plan_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -2692,6 +2713,13 @@ fn matches_canonical_plan_text(text: &str, canonical: &str) -> bool {
         }
     }
     found && expected.next().is_none()
+}
+
+pub(crate) fn same_plan_program(left: &str, right: &str) -> bool {
+    let Ok(canonical) = canonical_plan_text(right) else {
+        return false;
+    };
+    matches_canonical_plan_text(left, &canonical)
 }
 
 fn zero_id_offset(canonical: &str) -> Result<usize, String> {

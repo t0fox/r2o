@@ -4,6 +4,11 @@
 //! модель описывает состав плана без копирования полезной нагрузки.
 //! В ограниченной истории остаётся 16-битный тег.
 
+mod parameters;
+
+pub(crate) use parameters::{Anchor, compatible_profile};
+pub use parameters::{Order, PlanParameters};
+
 use super::outcomes::PlanFamily;
 use crate::plan_text::{
     MAX_DIRECTIVES, MAX_FAKES, MAX_LINE_BYTES, MAX_PAYLOADS, MAX_POISONS, MAX_SPLITS, anchor,

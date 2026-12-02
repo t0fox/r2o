@@ -1,7 +1,7 @@
 //! Учёт использования рецептов в пределах задачи и сессии контроллера.
 
 use super::outcomes::{RecipeDiagnostics, RecipeRejection, ResultKind};
-use crate::tcp_order::Recipe;
+use crate::discovery::plan_model::PlanParameters;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use std::time::Duration;
 
@@ -157,7 +157,7 @@ impl Selection {
     }
 
     pub fn lookup(
-        result: Result<Recipe, RecipeRejection>,
+        result: Result<PlanParameters, RecipeRejection>,
         diagnostics: RecipeDiagnostics,
         route: Duration,
     ) -> Self {

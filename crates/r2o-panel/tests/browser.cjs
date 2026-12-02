@@ -474,7 +474,9 @@ esac
   assert.equal(familyCells[0][0], "composite");
   assert.match(familyCells[0][2], /История TCP влияет на порядок проб/);
   assert.match(familyCells[0][3], /полный обмен 1/);
-  assert.match(familyCells[1][2], /Рецепт возможен/);
+  assert.match(familyCells[1][2], /Поддерживает параметры/);
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#experience-tabs [role=tab] span')].map(tab => tab.textContent)"),
+    ["Планы", "История", "Привязки"]);
   assert.match(familyCells[1][3], /Проб пока нет/);
   assert.match(familyCells[2][2], /Отдельный учёт протокола/);
   await evaluate("document.querySelector('#recipes-heading').focus()");

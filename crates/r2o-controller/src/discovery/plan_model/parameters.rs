@@ -1,5 +1,4 @@
-//! Portable parameters of a single measured split inside the server name.
-use super::{DiscoveryTarget, Layout, measured_sni};
+//! Компактные параметры исполнения, привязанные к измеренному исходу плана.
 use crate::discovery::generated_recipe::GeneratedRecipe;
 use serde::de::{Error, MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
@@ -7,14 +6,14 @@ use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Anchor {
+pub(crate) enum Anchor {
     Start = 1,
     Middle = 2,
     End = 3,
 }
 
 impl Anchor {
-    pub(super) fn position(self, range: &std::ops::Range<usize>) -> usize {
+    pub(crate) fn position(self, range: &std::ops::Range<usize>) -> usize {
         match self {
             Self::Start => range.start,
             Self::Middle => range.start + range.len() / 2,
@@ -48,7 +47,7 @@ fn legacy_version() -> u8 {
     VERSION
 }
 
-impl TryFrom<Descriptor> for Recipe {
+impl TryFrom<Descriptor> for PlanParameters {
     type Error = &'static str;
 
     fn try_from(d: Descriptor) -> Result<Self, Self::Error> {
@@ -60,30 +59,30 @@ impl TryFrom<Descriptor> for Recipe {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Recipe(u64);
+pub struct PlanParameters(u64);
 
 #[derive(Clone, Copy)]
-struct Measured {
-    pace: u16,
-    offset: i16,
-    anchor: Anchor,
-    order: Order,
+pub(crate) struct Measured {
+    pub(crate) pace: u16,
+    pub(crate) offset: i16,
+    pub(crate) anchor: Anchor,
+    pub(crate) order: Order,
 }
 
-impl Serialize for Recipe {
+impl Serialize for PlanParameters {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(&format_args!("{:016x}", self.id()))
     }
 }
-impl<'de> Deserialize<'de> for Recipe {
+impl<'de> Deserialize<'de> for PlanParameters {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V1;
         impl<'de> Visitor<'de> for V1 {
-            type Value = Recipe;
+            type Value = PlanParameters;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a versioned 16-digit recipe ID or legacy descriptor")
             }
-            fn visit_str<E: Error>(self, s: &str) -> Result<Recipe, E> {
+            fn visit_str<E: Error>(self, s: &str) -> Result<PlanParameters, E> {
                 let bad = || E::custom("invalid recipe ID");
                 if s.len() != 16
                     || !s
@@ -93,10 +92,10 @@ impl<'de> Deserialize<'de> for Recipe {
                     return Err(bad());
                 }
                 let id = u64::from_str_radix(s, 16).map_err(|_| bad())?;
-                let r = Recipe(id);
+                let r = PlanParameters(id);
                 let measured = r.measured().ok_or_else(bad)?;
                 // Повторная упаковка проверяет резервные биты и допустимость параметров.
-                Recipe::new(
+                PlanParameters::new(
                     u32::from(measured.pace),
                     measured.offset,
                     measured.anchor,
@@ -105,7 +104,7 @@ impl<'de> Deserialize<'de> for Recipe {
                 .filter(|decoded| *decoded == r)
                 .ok_or_else(bad)
             }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Recipe, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<PlanParameters, A::Error> {
                 Descriptor::deserialize(MapAccessDeserializer::new(map))?
                     .try_into()
                     .map_err(A::Error::custom)
@@ -125,8 +124,8 @@ pub(crate) fn compatible_profile(shape: u8, profile: u8) -> bool {
         && (embedded == 0 || embedded == profile)
 }
 
-impl Recipe {
-    pub(super) fn new(pace: u32, offset: i16, anchor: Anchor, order: Order) -> Option<Self> {
+impl PlanParameters {
+    pub(crate) fn new(pace: u32, offset: i16, anchor: Anchor, order: Order) -> Option<Self> {
         if pace > 60_000
             || !(-252..=252).contains(&offset)
             || (anchor == Anchor::Start && offset <= 0)
@@ -147,6 +146,10 @@ impl Recipe {
         self.0
     }
 
+    pub(crate) fn from_checked_id(id: u64) -> Self {
+        Self(id)
+    }
+
     pub fn from_generated(recipe: GeneratedRecipe) -> Self {
         Self(recipe.id())
     }
@@ -155,7 +158,7 @@ impl Recipe {
         GeneratedRecipe::from_id(self.0)
     }
 
-    fn measured(self) -> Option<Measured> {
+    pub(crate) fn measured(self) -> Option<Measured> {
         if (self.0 >> 56) as u8 != VERSION {
             return None;
         }
@@ -204,80 +207,23 @@ impl Recipe {
             Order::Mixed => "mixed",
         })
     }
-
-    pub fn materialize(
-        self,
-        target: &DiscoveryTarget,
-        hello: &[u8],
-        send_cap: usize,
-    ) -> Option<String> {
-        Self::materializer(target, hello, send_cap)?(self)
-    }
-
-    /// Reuse the current ClientHello and send cap when checking several recipes.
-    pub fn materializer<'a>(
-        target: &'a DiscoveryTarget,
-        hello: &'a [u8],
-        send_cap: usize,
-    ) -> Option<impl Fn(Self) -> Option<String> + 'a> {
-        if !compatible_profile(target.shape, target.tcp_profile())
-            || !matches!(target.family, 4 | 6)
-        {
-            return None;
-        }
-        let (sni, endpoint) = measured_sni(target, hello)?;
-        if !r2k_core::plan::TcpOrder::valid_scope(endpoint, &target.host) {
-            return None;
-        }
-        let segment = if send_cap == 0 {
-            1400
-        } else {
-            send_cap.checked_sub(100)?
-        };
-        if !(1..=usize::from(u16::MAX)).contains(&segment) {
-            return None;
-        }
-        Some(move |recipe: Self| {
-            let recipe = recipe.measured()?;
-            let cut = recipe
-                .anchor
-                .position(&sni)
-                .checked_add_signed(isize::from(recipe.offset))?;
-            if cut <= sni.start || cut >= sni.end {
-                return None;
-            }
-            let cuts = [cut, sni.end];
-            let layout = Layout {
-                target,
-                hello,
-                sni: sni.clone(),
-                segment,
-                pace: u32::from(recipe.pace),
-            };
-            match recipe.order {
-                Order::Forward => layout.text(&cuts[..1], &[1, 2]),
-                Order::Reverse => layout.text(&cuts[..1], &[2, 1]),
-                Order::Mixed if cuts[1] < hello.len() => layout.text(&cuts, &[1, 3, 2]),
-                Order::Mixed => None,
-            }
-        })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::DiscoveryTarget;
     use r2k_core::control::{SHAPE_MODERN, SHAPE_MODERN_TS};
     use r2k_core::plan::Plan;
 
     #[test]
     fn wire_identity_is_canonical_and_legacy_parameters_are_checked() {
         let legacy = r#"{"pace":60000,"offset":-1,"anchor":"middle","order":"mixed"}"#;
-        let r: Recipe = serde_json::from_str(legacy).unwrap();
+        let r: PlanParameters = serde_json::from_str(legacy).unwrap();
         let wire = serde_json::to_string(&r).unwrap();
         assert_eq!(wire, r#""010203ffff00ea60""#);
-        assert_eq!(serde_json::from_str::<Recipe>(&wire).unwrap(), r);
-        assert_eq!(std::mem::size_of::<Recipe>(), 8);
+        assert_eq!(serde_json::from_str::<PlanParameters>(&wire).unwrap(), r);
+        assert_eq!(std::mem::size_of::<PlanParameters>(), 8);
         for bad in [
             wire.to_uppercase(),
             wire.replace("0102", "0202"),
@@ -297,7 +243,10 @@ mod tests {
             legacy.replace("{", "{\"v\":2,"),
             legacy.replace("{", "{\"extra\":1,"),
         ] {
-            assert!(serde_json::from_str::<Recipe>(&bad).is_err(), "{bad}");
+            assert!(
+                serde_json::from_str::<PlanParameters>(&bad).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -323,7 +272,7 @@ mod tests {
                     (Order::Reverse, &[2, 1][..]),
                     (Order::Mixed, &[1, 3, 2][..]),
                 ] {
-                    let r = Recipe::new(56, offset, anchor, order).unwrap();
+                    let r = PlanParameters::new(56, offset, anchor, order).unwrap();
                     let text = r.materialize(&target, &hello, 1331).unwrap();
                     let plan =
                         Plan::parse(&crate::plan_text::compile_text(&text).unwrap()).unwrap();
@@ -338,7 +287,7 @@ mod tests {
                     assert_eq!(plan.tcp_order.unwrap().host, name);
                 }
             }
-            let r = Recipe::new(0, 0, Anchor::Middle, Order::Mixed).unwrap();
+            let r = PlanParameters::new(0, 0, Anchor::Middle, Order::Mixed).unwrap();
             for cap in [1, 100, 101, usize::MAX] {
                 assert!(r.materialize(&target, &hello, cap).is_none());
             }

@@ -2288,6 +2288,28 @@ fn r2o_new_measurement_gate() -> r2o_controller::r2o_resource_limit::R2oMeasurem
 }
 
 #[cfg(unix)]
+fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::catalog::CatalogError> {
+    let Ok(_lock) = CatalogLock::acquire(path) else {
+        return Catalog::load(path);
+    };
+    let mut catalog = Catalog::load(path)?;
+    let Some(now) = r2o_wall_now_unix() else {
+        return Ok(catalog);
+    };
+    let removed = catalog.fold_equivalent_plans();
+    if removed == 0 {
+        return Ok(catalog);
+    }
+    if let Err(error) = catalog.save_atomic(path, now) {
+        eprintln!("Не удалось сохранить объединённые планы Discovery: {error}");
+        // После ошибки перечитываем последний доступный целостный снимок.
+        return Catalog::load(path);
+    }
+    println!("Discovery: удалено повторяющихся записей плана: {removed}");
+    Ok(catalog)
+}
+
+#[cfg(unix)]
 fn serve_catalog(
     socket_path: PathBuf,
     catalog_path: PathBuf,
@@ -2330,7 +2352,7 @@ fn serve_catalog(
     };
     // C `d2kc main`: отсутствие каталога — первый запуск, а не отказ;
     // битый существующий файл — отказ с причиной.
-    let catalog = match Catalog::load(&catalog_path) {
+    let catalog = match load_catalog_for_service(&catalog_path) {
         Ok(catalog) => catalog,
         Err(_error) if !catalog_path.exists() => {
             println!(
@@ -11883,7 +11905,7 @@ fn r2o_recipe_from_measured(
     text: &str,
     send_cap: usize,
     order: r2o_controller::tcp_order::Order,
-) -> Option<r2o_controller::tcp_order::Recipe> {
+) -> Option<r2o_controller::discovery::plan_model::PlanParameters> {
     let hello = hello?;
     r2o_controller::tcp_order::Experiment::from_measured(target, hello, text, send_cap)?
         .recipe(order)
@@ -11917,7 +11939,7 @@ fn r2o_preferred_discovery_recipe(
     trace: &mut recipe_use::Selection,
     sample_route: impl FnOnce() -> Option<discovery_outcomes::ProbeScope>,
 ) -> Option<(
-    r2o_controller::tcp_order::Recipe,
+    r2o_controller::discovery::plan_model::PlanParameters,
     String,
     discovery_outcomes::ProbeScope,
 )> {
@@ -11942,7 +11964,9 @@ fn r2o_preferred_discovery_recipe(
             } else {
                 let materialize = materializer
                     .get_or_init(|| {
-                        r2o_controller::tcp_order::Recipe::materializer(target, hello, send_cap)
+                        r2o_controller::discovery::plan_model::PlanParameters::materializer(
+                            target, hello, send_cap,
+                        )
                     })
                     .as_ref()?;
                 materialize(recipe)?
@@ -11971,7 +11995,7 @@ type R2oOrderAttemptRecorder<'a> = dyn Fn(
         usize,
         std::time::Instant,
         Option<discovery_outcomes::ProbeScope>,
-        Option<r2o_controller::tcp_order::Recipe>,
+        Option<r2o_controller::discovery::plan_model::PlanParameters>,
     ) + 'a;
 
 /// Два строгих контроля используют тот же измеренный разрез; только
@@ -11996,7 +12020,7 @@ fn r2o_run_tcp_order_experiment(
 ) -> Option<(
     String,
     r2o_controller::fetch::FetchResult,
-    Option<r2o_controller::tcp_order::Recipe>,
+    Option<r2o_controller::discovery::plan_model::PlanParameters>,
 )> {
     use r2o_controller::tcp_order::Order;
     let destination = target.endpoint.parse().ok()?;
@@ -19575,7 +19599,9 @@ impl DiscoveryWorker {
                                   probes: usize,
                                   started: std::time::Instant,
                                   route_before: Option<discovery_outcomes::ProbeScope>,
-                                  recipe: Option<r2o_controller::tcp_order::Recipe>,
+                                  recipe: Option<
+                r2o_controller::discovery::plan_model::PlanParameters,
+            >,
                                   verify_route: bool| {
                 if probes == 0 {
                     return None;
@@ -19635,7 +19661,7 @@ impl DiscoveryWorker {
                                 &target,
                                 client_hello.as_deref()?,
                                 text,
-                            ).map(r2o_controller::tcp_order::Recipe::from_generated)
+                            ).map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
                         }
                         PlanFamily::Seqovl => {
                             r2o_controller::discovery::generated_recipe::GeneratedRecipe::saved_seqovl(
@@ -19643,7 +19669,7 @@ impl DiscoveryWorker {
                                 client_hello.as_deref()?,
                                 text,
                                 runner_send_cap.load(Ordering::Relaxed),
-                            ).map(r2o_controller::tcp_order::Recipe::from_generated)
+                            ).map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
                         }
                         _ => None,
                     }
@@ -20202,7 +20228,7 @@ group_block_proven: false,
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
                         let recipe = queue_arm.filter(|_| learn_tls && route_before.is_some()).and_then(|arm| {
                             r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake)
-                                .map(r2o_controller::tcp_order::Recipe::from_generated)
+                                .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
                         });
                         record_attempt(
                             &id,
@@ -20721,7 +20747,7 @@ group_block_proven: false,
                         .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
                     let recipe = text.lines().find_map(|line| {
                         let tail = line.strip_prefix("tls-record-split ")?.parse().ok()?;
-                        Some(r2o_controller::tcp_order::Recipe::from_generated(
+                        Some(r2o_controller::discovery::plan_model::PlanParameters::from_generated(
                             r2o_controller::discovery::generated_recipe::GeneratedRecipe::TlsRecord(
                                 tail,
                             ),
@@ -20931,7 +20957,7 @@ group_block_proven: false,
                     arm?,
                     PlanFamily::classify(text),
                 )
-                .map(r2o_controller::tcp_order::Recipe::from_generated)
+                .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
             };
             let primary_recipe = if primary_from_owned_fallback {
                 queue_recipe(primary_queue_arm, plan_text)
@@ -21237,36 +21263,32 @@ group_block_proven: false,
                             )
                     {
                         let mut order_probes = 0;
-                        let record_order_attempt = |text: &str,
-                                                    result: &Result<
-                            r2o_controller::fetch::FetchResult,
-                            String,
-                        >,
-                                                    applied: bool,
-                                                    evidence: R2oCandidateTrialEvidence,
-                                                    probes: usize,
-                                                    started: std::time::Instant,
-                                                    route_before: Option<
-                            discovery_outcomes::ProbeScope,
-                        >,
-                                                    recipe: Option<
-                            r2o_controller::tcp_order::Recipe,
-                        >| {
-                            if let Some(id) = r2o_catalog_plan_id(text) {
-                                record_attempt(
-                                    &id,
-                                    text,
-                                    result,
-                                    applied,
-                                    evidence,
-                                    probes,
-                                    started,
-                                    route_before,
-                                    recipe,
-                                    true,
-                                );
-                            }
-                        };
+                        let record_order_attempt =
+                            |text: &str,
+                             result: &Result<r2o_controller::fetch::FetchResult, String>,
+                             applied: bool,
+                             evidence: R2oCandidateTrialEvidence,
+                             probes: usize,
+                             started: std::time::Instant,
+                             route_before: Option<discovery_outcomes::ProbeScope>,
+                             recipe: Option<
+                                r2o_controller::discovery::plan_model::PlanParameters,
+                            >| {
+                                if let Some(id) = r2o_catalog_plan_id(text) {
+                                    record_attempt(
+                                        &id,
+                                        text,
+                                        result,
+                                        applied,
+                                        evidence,
+                                        probes,
+                                        started,
+                                        route_before,
+                                        recipe,
+                                        true,
+                                    );
+                                }
+                            };
                         let ordered = r2o_run_tcp_order_experiment(
                             &target,
                             &experiment,
