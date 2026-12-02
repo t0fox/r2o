@@ -18955,7 +18955,12 @@ impl R2oVoiceDiscoveryWorker {
         }
     }
 
-    fn release_pending(&mut self, can_start: bool) -> bool {
+    fn release_pending(&mut self, trials: &HashMap<[u8; 16], R2oVoiceTrialContext>) -> bool {
+        let can_start = self.schedule.pending.as_ref().is_some_and(|job| {
+            trials
+                .values()
+                .all(|trial| trial.response_confirmed && trial.target != job.target)
+        });
         let Some(r2o_job) = self.schedule.take_pending_if_idle(can_start) else {
             return false;
         };
@@ -29829,7 +29834,7 @@ impl ControlClient {
                             job.target.server
                         );
                     }
-                    r2o_worker.release_pending(r2o_voice_trials.is_empty());
+                    r2o_worker.release_pending(&r2o_voice_trials);
                 }
                 let mut https_cache_changed = false;
                 while let Some(result) = https_probe.try_result() {
@@ -74071,7 +74076,10 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn новая_voice_сессия_снимает_cooldown_и_ставится_за_текущей_проверкой() {
-        use super::{R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryWorker, R2oVoiceLatestQueue};
+        use super::{
+            R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryWorker, R2oVoiceLatestQueue,
+            R2oVoiceTrialContext,
+        };
         use std::net::{Ipv4Addr, SocketAddrV4};
         use std::sync::mpsc;
         use std::time::Instant;
@@ -74082,8 +74090,9 @@ group_block_proven: false,
         };
         let (_outcome_sender, outcomes) = mpsc::sync_channel::<R2oVoiceDiscoveryOutcome>(1);
         let (_expired_sender, expired) = mpsc::channel();
+        let (jobs, queued) = mpsc::sync_channel(1);
         let mut worker = R2oVoiceDiscoveryWorker {
-            jobs: None,
+            jobs: Some(jobs),
             outcomes,
             expired,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -74109,6 +74118,34 @@ group_block_proven: false,
             !worker.r2o_seen.r2o_contains(&target, now),
             "fresh voice session may retry before the old 120-second cooldown ends"
         );
+
+        let trial_id = [1; 16];
+        let mut trials = std::collections::HashMap::from([(
+            trial_id,
+            R2oVoiceTrialContext {
+                target,
+                trial_id,
+                plan_text: String::new(),
+                voice_flow_key: None,
+                started_at: now,
+                renew_at: now,
+                expires_at: now + super::R2O_VOICE_TRIAL_TASK_LIFETIME,
+                discovery_verified: true,
+                response_confirmed: true,
+                diagnostic: None,
+            },
+        )]);
+        assert!(!worker.release_pending(&trials));
+
+        let other_trial = trials.get_mut(&trial_id).unwrap();
+        other_trial.target.server.set_port(50_005);
+        other_trial.response_confirmed = false;
+        assert!(!worker.release_pending(&trials));
+
+        trials.get_mut(&trial_id).unwrap().response_confirmed = true;
+        assert!(worker.release_pending(&trials));
+        assert_eq!(queued.try_recv().unwrap().target, target);
+        assert!(trials.contains_key(&trial_id));
     }
 
     #[cfg(unix)]
