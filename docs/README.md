@@ -27,7 +27,7 @@
 
 ## История аудитов
 
-Детальные пофункциональные таблицы старого сравнения D2O и R2O и повторные аудиты исключены из текущего дерева: они относятся к фиксированным ранним ревизиям. Полные материалы остаются в [историческом снимке docs](https://github.com/t0fox/r2o/tree/752fd0fe2c3fc2efc6ff58e775bb92cb7e088253/docs).
+Детальные пофункциональные таблицы сравнения ранних реализаций и повторные аудиты исключены из текущего дерева: они относятся к фиксированным ранним ревизиям. Полные материалы остаются в [историческом снимке docs](https://github.com/t0fox/r2o/tree/752fd0fe2c3fc2efc6ff58e775bb92cb7e088253/docs).
 
 Старые скрипты в `scripts/audit/` и `scripts/audit-header-inline-mapping.py`, которым нужны удалённые таблицы, следует запускать из рабочего дерева этой исторической ревизии (с соответствующими внешними исходниками и срезами). Например:
 
@@ -37,7 +37,7 @@ git worktree add --detach ../r2o-audit-history 752fd0fe2c3fc2efc6ff58e775bb92cb7
 
 Эти аудиты не заменяют проверку текущего кода, тестов и измерений.
 
-[Контракт DNS D2O](https://github.com/t0fox/r2o/blob/debf0e8b54ab32dd1681fe4da201fecd109231b9/docs/audit/dns-services-contract.md) и
+[Исторический контракт DNS](https://github.com/t0fox/r2o/blob/debf0e8b54ab32dd1681fe4da201fecd109231b9/docs/audit/dns-services-contract.md) и
 [исследование Geneva C](https://github.com/t0fox/r2o/blob/debf0e8b54ab32dd1681fe4da201fecd109231b9/docs/geneva-c-adoption.md)
 доступны в истории проекта.
 

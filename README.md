@@ -156,13 +156,13 @@ STUN и голосовой UDP-трафик обрабатываются отд�
 
 ## Telegram
 
-Локальный MTProto/WSS-прокси основан на [z2kOW](https://github.com/t0fox/z2kOW). При включённом прозрачном перенаправлении ручная настройка MTProxy на устройствах LAN не требуется.
+В R2O встроен собственный локальный MTProto/WSS-прокси на Rust. При включённом прозрачном перенаправлении ручная настройка MTProxy на устройствах LAN не требуется.
 
 Поддерживаются выбор DC, маршруты через Cloudflare Worker и CF Proxy, резервный TCP и опциональный прямой WSS. Прямой WSS по умолчанию отключён; настройка доступна через `TG_DIRECT_WSS`.
 
 В панели отображаются сессии, маршруты и результаты проверок DC1–DC5. Рабочий локальный listener не равнозначен подтверждённому подключению к DC.
 
-**[Как создать свой Cloudflare Worker для Telegram](docs/telegram-cloudflare/README.md)** — пошаговый гайд со скриншотами и готовым [скриптом Worker](docs/telegram-cloudflare/worker.js) из D2O.
+**[Как создать свой Cloudflare Worker для Telegram](docs/telegram-cloudflare/README.md)** — пошаговый гайд со скриншотами и готовым [скриптом Worker](docs/telegram-cloudflare/worker.js).
 
 ## Совместимость и ускорение
 
