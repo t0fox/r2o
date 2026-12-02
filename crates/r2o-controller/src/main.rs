@@ -6024,6 +6024,8 @@ fn matching_domain_recovery_candidates(
     };
     let mut candidates = Vec::new();
     for group_pass in [true, false] {
+        // План группы сохраняет приоритет, а другая форма требует своей пробы.
+        let group_plan = group_pass && group.key.shape == target.shape;
         for observation in &state.observations {
             if observation.evidence & 1 == 0
                 || observation.evidence & (2 | 4) != 0
@@ -6081,9 +6083,9 @@ fn matching_domain_recovery_candidates(
                 };
                 candidates.push(R2oFamilyRecoveryCandidate {
                     plan_id: prepared.plan_id,
-                    prepared: (!group_pass).then_some(prepared),
+                    prepared: (!group_plan).then_some(prepared),
                     plan_text: saved_plan.text.clone(),
-                    group_plan: group_pass,
+                    group_plan,
                     probe_path: group_path(group.key.transport, &group.key.probe_path).into(),
                 });
                 break;
@@ -37600,10 +37602,12 @@ impl ControlClient {
             "автопоиск подтвердил план {} и обновил каталог; синхронизация каталога поставлена в очередь для {} ({shape}), доказательство: {evidence}, прикладной результат LAN не измерялся",
             plan_id,
             outcome.target.host,
-            shape = if outcome.target.shape == SHAPE_MODERN {
-                "TLS 1.3"
-            } else {
-                "TLS 1.2"
+            shape = match control::r2k_link_shape_tcp_base(outcome.target.shape) {
+                SHAPE_LEGACY => "TLS 1.2",
+                SHAPE_MODERN => "TLS 1.3",
+                SHAPE_ECH_TCP => "ECH/TLS 1.3",
+                SHAPE_QUIC => "QUIC",
+                _ => "неизвестная форма",
             }
         );
         Ok(Some(compiled))
@@ -62284,6 +62288,16 @@ group_block_proven: false,
                 .iter()
                 .all(|candidate| candidate.probe_path == "/css/site.css")
         );
+
+        let ech_target = DiscoveryTarget {
+            shape: SHAPE_ECH_TCP,
+            ..target.clone()
+        };
+        let ech_candidates = matching_domain_recovery_candidates(&catalog, &ech_target);
+        assert_eq!(ech_candidates.len(), 3);
+        assert_eq!(ech_candidates[0].plan_id, [1; 16]);
+        assert!(!ech_candidates[0].group_plan);
+        assert!(ech_candidates[0].prepared.is_some());
 
         // Цель — базовая форма 1: профиль «не измерен» (0). Измеренные 1/2
         // не должны давать кандидатов, пока профиль цели неизвестен.
