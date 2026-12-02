@@ -1984,9 +1984,10 @@ async fn r2o_quic_http3_wait_with_stall<F: Future>(
     future: F,
 ) -> Result<F::Output, R2oQuicHttp3StallEnd> {
     tokio::pin!(future);
-    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    let period = Duration::from_millis(200);
+    // Уже готовые данные можно прочитать до первой проверки зависания.
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    interval.tick().await;
     loop {
         tokio::select! {
             output = &mut future => return Ok(output),
