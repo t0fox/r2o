@@ -56944,24 +56944,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let catalog_path = directory.join("catalog.json");
+        let plans_path = directory.join("http-plans.txt");
         super::r2o_write_http_plans(&catalog_path, &catalog, 1_800_000_000);
-        let loaded =
-            r2o_controller::http_search::load_http_plans(&directory.join("http-plans.txt"))
-                .unwrap();
+        let loaded = r2o_controller::http_search::load_http_plans(&plans_path).unwrap();
         assert_eq!(loaded.loaded, 1);
         assert_eq!(loaded.records[0].host, "confirmed.example");
         assert_eq!(loaded.records[0].key, "split");
         // Первое подтверждение сохраняется, повторная запись не переписывает.
         assert_eq!(loaded.records[0].wall, 1_700_000_000);
 
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let inode = std::fs::metadata(&plans_path).unwrap().ino();
+        let expected = std::fs::read(&plans_path).unwrap();
+        super::r2o_write_http_plans(&catalog_path, &catalog, 1_800_000_001);
+        assert_eq!(std::fs::metadata(&plans_path).unwrap().ino(), inode);
+
+        std::fs::write(&plans_path, &expected[..expected.len() - 1]).unwrap();
+        super::r2o_write_http_plans(&catalog_path, &catalog, 1_800_000_002);
+        assert_eq!(std::fs::read(&plans_path).unwrap(), expected);
+
+        let other = directory.join("other.txt");
+        std::fs::rename(&plans_path, &other).unwrap();
+        symlink(&other, &plans_path).unwrap();
+        super::r2o_write_http_plans(&catalog_path, &catalog, 1_800_000_003);
+        assert!(plans_path.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read(&plans_path).unwrap(), expected);
+        assert_eq!(std::fs::read(&other).unwrap(), expected);
+
         // Выключенная привязка не попадает в файл; существующий файл
         // очищается пустым списком.
         catalog.boxes[0].bindings[0].enabled = false;
         super::r2o_write_http_plans(&catalog_path, &catalog, 1_900_000_000);
-        let loaded =
-            r2o_controller::http_search::load_http_plans(&directory.join("http-plans.txt"))
-                .unwrap();
+        let loaded = r2o_controller::http_search::load_http_plans(&plans_path).unwrap();
         assert_eq!(loaded.loaded, 0);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

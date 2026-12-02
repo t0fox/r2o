@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
 use std::io::{self, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -21,6 +21,7 @@ const TTL_SLACK: u8 = 2;
 pub(crate) const VOLUME_SLACK: i64 = 4;
 pub const FINGERPRINT_METHOD: i32 = 2;
 static NEXT_DONOR_IMPORT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_ATOMIC_REPLACEMENT: AtomicUsize = AtomicUsize::new(0);
 
 struct CatalogFileWriter<W> {
     inner: W,
@@ -743,20 +744,47 @@ pub(crate) fn write_atomic(
     if path_bytes > MAX_CATALOG_PATH_BYTES {
         return Err(CatalogError::new("catalog path exceeds 255 bytes"));
     }
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| CatalogError::new("catalog path has no file name"))?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| CatalogError::new(format!("system clock: {error}")))?
-        .as_nanos();
-    let mut temporary_name = file_name.to_os_string();
-    temporary_name.push(format!(".new.{}.{}", std::process::id(), nonce));
-    let temporary_path: PathBuf = path.with_file_name(temporary_name);
+    replace_file_atomic(path, private, |file| {
+        let mut writer = CatalogFileWriter {
+            inner: BufWriter::with_capacity(buffer, file),
+            remaining: limit,
+        };
+        write(&mut writer)?;
+        writer
+            .flush()
+            .map_err(|error| CatalogError::new(format!("write catalog: {error}")))?;
+        writer
+            .inner
+            .get_ref()
+            .sync_all()
+            .map_err(|error| CatalogError::new(format!("sync catalog: {error}")))
+    })?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| CatalogError::new(format!("sync catalog directory: {error}")))
+}
+
+pub(crate) fn replace_file_atomic(
+    path: &Path,
+    private: bool,
+    write: impl FnOnce(File) -> Result<(), CatalogError>,
+) -> Result<(), CatalogError> {
+    if path.file_name().is_none() {
+        return Err(CatalogError::new("нет имени файла для записи"));
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| CatalogError::new(format!("system clock: {error}")))?
+        .as_nanos();
+    let sequence = NEXT_ATOMIC_REPLACEMENT.fetch_add(1, Ordering::Relaxed);
+    let temporary_path = path.with_file_name(format!(
+        ".r2o-new.{}.{nonce}.{sequence}",
+        std::process::id()
+    ));
 
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -770,28 +798,10 @@ pub(crate) fn write_atomic(
     let file = options
         .open(&temporary_path)
         .map_err(|error| CatalogError::new(format!("{}: {error}", temporary_path.display())))?;
-    let result = (|| {
-        let mut writer = CatalogFileWriter {
-            inner: BufWriter::with_capacity(buffer, file),
-            remaining: limit,
-        };
-        write(&mut writer)?;
-        writer
-            .flush()
-            .map_err(|error| CatalogError::new(format!("write catalog: {error}")))?;
-        writer
-            .inner
-            .get_ref()
-            .sync_all()
-            .map_err(|error| CatalogError::new(format!("sync catalog: {error}")))?;
-        drop(writer);
+    let result = write(file).and_then(|()| {
         fs::rename(&temporary_path, path)
-            .map_err(|error| CatalogError::new(format!("replace catalog: {error}")))?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| CatalogError::new(format!("sync catalog directory: {error}")))?;
-        Ok(())
-    })();
+            .map_err(|error| CatalogError::new(format!("не заменить {}: {error}", path.display())))
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary_path);
     }

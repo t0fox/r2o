@@ -1573,10 +1573,9 @@ pub fn save_http_plans(
     records: &mut [R2oHttpPlanRecord],
     wall_s: i64,
 ) -> Result<(), String> {
-    let path_text = path.to_string_lossy().into_owned();
-    let tmp = format!("{path_text}.tmp");
-    if tmp.len() >= 1100 {
-        return Err(format!("путь длиннее {}", 1100));
+    // Сохраняем предел длины пути формата D2K с исходным суффиксом.
+    if path.to_string_lossy().len() + ".tmp".len() >= 1100 {
+        return Err("путь длиннее 1100".into());
     }
     let mut text = String::with_capacity(HTTP_PLANS_HEADER.len() + records.len() * 64);
     text.push_str(HTTP_PLANS_HEADER);
@@ -1593,21 +1592,44 @@ pub fn save_http_plans(
             record.host, record.family, record.key, record.wall
         ));
     }
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{tmp}: {error}"));
+    let bytes = text.as_bytes();
+    if http_plans_unchanged(path, bytes) {
+        return Ok(());
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("{path_text}: rename"));
+    crate::catalog::replace_file_atomic(path, false, |mut file| {
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                crate::catalog::CatalogError::new(format!("не записать планы HTTP: {error}"))
+            })
+    })
+    .map_err(|error| error.to_string())
+}
+
+fn http_plans_unchanged(path: &std::path::Path, expected: &[u8]) -> bool {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(())
+    let is_expected_file =
+        |metadata: std::fs::Metadata| metadata.is_file() && metadata.len() == expected.len() as u64;
+    if !path.symlink_metadata().is_ok_and(is_expected_file) {
+        return false;
+    }
+    let Ok(mut file) = options.open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(is_expected_file) {
+        return false;
+    }
+    let mut buffer = [0; 4096];
+    expected.chunks(buffer.len()).all(|chunk| {
+        let current = &mut buffer[..chunk.len()];
+        file.read_exact(current).is_ok() && current == chunk
+    }) && matches!(file.read(&mut buffer[..1]), Ok(0))
 }
 
 /// Результат C `d2k_httpsearch_load`: записи в порядке появления и счётчик
