@@ -6,7 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$work/scripts" "$work/bin" "$work/router"
-cp "$ROOT/scripts/bootstrap.sh" "$ROOT/scripts/bootstrap-pins.py" "$ROOT/scripts/uninstall.sh" "$work/scripts/"
+cp "$ROOT/scripts/bootstrap.sh" "$ROOT/scripts/bootstrap-pins.py" \
+    "$ROOT/scripts/uninstall.sh" "$ROOT/scripts/uninstall-bootstrap.sh" "$work/scripts/"
 cp "$ROOT/router/integration.sh" "$ROOT/router/uninstall.sh" "$work/router/"
 cat > "$work/scripts/install.sh" <<'SH'
 #!/bin/sh
@@ -20,6 +21,7 @@ printf '%s\n' '#!/bin/sh' 'echo не_должно_запуститься >&2' 'e
 ref=0123456789abcdef0123456789abcdef01234567
 python3 "$work/scripts/bootstrap-pins.py" --write
 python3 "$work/scripts/bootstrap-pins.py" --pages "$ref" "$work/get"
+python3 "$work/scripts/bootstrap-pins.py" --uninstall-pages "$work/uninstall"
 cat > "$work/bin/curl" <<'SH'
 #!/bin/sh
 set -eu
@@ -51,8 +53,16 @@ case "$1" in
         ;;
     https://t0fox.github.io/r2o/uninstall)
         [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" = empty ] && exit 0
-        cat "$R2O_BOOTSTRAP_TEST/scripts/uninstall.sh"
-        [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" = ok ] || exit 18
+        cat "$R2O_BOOTSTRAP_TEST/uninstall"
+        [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" != incomplete ] || exit 18
+        exit 0
+        ;;
+    https://t0fox.github.io/r2o/uninstall-script?v=*)
+        case "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" in
+            missing) exit 22 ;;
+            corrupt) printf '%s\n' 'touch "$R2O_BOOTSTRAP_TEST/unverified-ran"' > "${output:?}" ;;
+            *) cp "$R2O_BOOTSTRAP_TEST/scripts/uninstall.sh" "${output:?}" ;;
+        esac
         exit 0
         ;;
     https://raw.githubusercontent.com/*)
@@ -138,16 +148,28 @@ entry=$(awk '/^\(export .*t0fox\.github\.io\/r2o\/uninstall/{print; exit}' "$ROO
 [ -n "$entry" ]
 export R2O_DIR="$work/r2o" R2O_RUNTIME_DIR="$work/runtime/r2o"
 export R2O_INIT_DIR="$work/init" R2O_OPENWRT_INIT_DIR="$work/openwrt-init" R2O_NDM_DIR="$work/ndm"
-mkdir -p "$R2O_DIR/.integration"
+export TMPDIR="$work/downloads"
+mkdir -p "$R2O_DIR/releases/test/router" "$TMPDIR"
 printf 'R2O-RELEASE-SLOTS-1\ntest\n-\n' > "$R2O_DIR/release-slots"
-printf '%s\n' R2O-INTEGRATION-STOPPED-1 > "$R2O_DIR/.integration/stopped"
-for response in empty incomplete; do
+cat > "$R2O_DIR/releases/test/router/S99r2o" <<'SH'
+#!/bin/sh
+set -eu
+# Старый адаптер мог принять родительский sh -c за сторожа.
+parent=$(awk '/^PPid:/ { print $2 }' "/proc/$$/status")
+if tr '\000' ' ' < "/proc/$parent/cmdline" | grep -q 'r2o-telegram-watchdog.sh'; then
+    exit 143
+fi
+printf '%s\n' "$1" >> "$R2O_BOOTSTRAP_TEST/uninstall-stop.log"
+SH
+chmod 755 "$R2O_DIR/releases/test/router/S99r2o"
+for response in empty incomplete missing corrupt; do
     if R2O_TEST_UNINSTALL_RESPONSE="$response" sh -c "$entry" </dev/null > "$work/uninstall.log" 2>&1 ||
         grep -Fq '[y/N]' "$work/uninstall.log"; then
         echo 'удаление запустилось после неуспешной загрузки' >&2
         exit 1
     fi
     [ -d "$R2O_DIR" ]
+    [ ! -e "$work/unverified-ran" ]
 done
 
 python3 - "$entry" <<'PY'
@@ -171,4 +193,6 @@ for answer, expected in ((b"\n", 1), (b"y\n", 0)):
         sys.stderr.buffer.write(process.stdout)
         raise SystemExit("команда из README не обработала подтверждение удаления")
 PY
+[ "$(cat "$work/uninstall-stop.log")" = stop ]
+[ -z "$(ls -A "$TMPDIR")" ]
 printf '%s\n' 'проверены запрос подтверждения, отмена, удаление и отказ при ошибке загрузки'

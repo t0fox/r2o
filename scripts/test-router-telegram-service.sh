@@ -6,9 +6,16 @@ TG_BIN=${R2O_TG_TEST_BINARY:-$ROOT/target/release/r2o-telegram}
 [ -x "$TG_BIN" ] || { echo "требуется release-бинарный файл r2o-telegram: $TG_BIN" >&2; exit 2; }
 fail() { echo "ОШИБКА: $*" >&2; exit 1; }
 TEMP=$(mktemp -d)
+fake_pid=
+inline_pid=
+outside_pid=
 cleanup() {
     result=$?
     trap - EXIT HUP INT TERM
+    for pid in $fake_pid $inline_pid $outside_pid; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
     env R2O_DIR="$TEMP/root" R2O_CONFIG="$TEMP/root/config" \
         R2O_MANAGER="$TEMP/manager" R2O_TG_TEST_BINARY="$TEMP/root/releases/test/builds/r2o-telegram-linux-test" \
         R2O_TG_FIREWALL="$TEMP/tg-firewall" R2O_INIT="$TEMP/init-wrapper" \
@@ -219,11 +226,20 @@ printf '#!/bin/sh\nwhile :; do sleep 1; done\n' > "$fake_watchdog"
 chmod 0755 "$fake_watchdog"
 sh "$fake_watchdog" >/dev/null 2>&1 &
 fake_pid=$!
+# Имя сторожа бывает в исходнике sh -c и в путях чужих скриптов.
+sh -c ': r2o-telegram-watchdog.sh; while :; do sleep 1; done' &
+inline_pid=$!
+cp "$fake_watchdog" "$TEMP/r2o-telegram-watchdog.sh"
+sh "$TEMP/r2o-telegram-watchdog.sh" &
+outside_pid=$!
 sleep 0.1
 rm -f "$TEMP/root/run/r2o-telegram-watchdog.pid"
 run_service telegram-disable
-wait "$fake_pid" 2>/dev/null || true
 kill -0 "$fake_pid" 2>/dev/null && fail "сторож без pid-файла пережил остановку Telegram"
+wait "$fake_pid" 2>/dev/null || true
+fake_pid=
+kill -0 "$inline_pid" 2>/dev/null || fail "остановка убила оболочку с текстом команды"
+kill -0 "$outside_pid" 2>/dev/null || fail "остановка убила сторонний скрипт с тем же именем"
 [ ! -e "$TEMP/root/run/r2o-telegram-watchdog.pid" ] || fail "остановка оставила pid-файл сторожа"
 
 echo "Проверка запуска и готовности службы Telegram прошла"

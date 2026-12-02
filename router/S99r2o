@@ -918,14 +918,31 @@ firewall_watchdog_stop() {
     rm -f "$FW_WD_PID"
 }
 
+telegram_watchdog_script() (
+    # У запущенного через shebang сторожа второй аргумент — путь к скрипту.
+    # У sh -c это -c, даже если исходник команды содержит имя сторожа.
+    watchdog_script=$(tr '\000' '\n' 2>/dev/null < "$PROC/$1/cmdline" | sed -n '2{p;q;}')
+    case "$watchdog_script" in
+        "$TG_WATCHDOG") ;;
+        "$ROOT"/releases/*/router/r2o-telegram-watchdog.sh)
+            watchdog_release=${watchdog_script#"$ROOT/releases/"}
+            watchdog_release=${watchdog_release%/router/r2o-telegram-watchdog.sh}
+            case "$watchdog_release" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+            ;;
+        *) return 1 ;;
+    esac
+    watchdog_exe=$(readlink "$PROC/$1/exe" 2>/dev/null) || return 1
+    watchdog_exe=${watchdog_exe%" (deleted)"}
+    case "${watchdog_exe##*/}" in ash|bash|busybox|dash|sh) ;; *) return 1 ;; esac
+    printf '%s\n' "$watchdog_script"
+)
+
 telegram_watchdog_pids() {
     for link in "$PROC"/[0-9]*/cmdline; do
         [ -r "$link" ] || continue
-        cmdline=$(tr '\000' ' ' < "$link" 2>/dev/null) || continue
-        case "$cmdline" in *r2o-telegram-watchdog.sh*) ;; *) continue ;; esac
         pid=${link#"$PROC"/}
         pid=${pid%/cmdline}
-        printf '%s\n' "$pid"
+        if telegram_watchdog_script "$pid" >/dev/null; then printf '%s\n' "$pid"; fi
     done
 }
 
@@ -938,8 +955,7 @@ telegram_watchdog_running() {
 
 telegram_watchdog_current_running() {
     for pid in $(telegram_watchdog_pids); do
-        cmdline=$(tr '\000' ' ' < "$PROC/$pid/cmdline" 2>/dev/null) || continue
-        case "$cmdline" in *"$TG_WATCHDOG"*) return 0 ;; esac
+        if [ "$(telegram_watchdog_script "$pid")" = "$TG_WATCHDOG" ]; then return 0; fi
     done
     return 1
 }
@@ -958,7 +974,9 @@ telegram_watchdog_start() {
 telegram_watchdog_stop() {
     pids=$(telegram_watchdog_pids)
     if [ -n "$pids" ]; then
-        for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
+        for pid in $pids; do
+            telegram_watchdog_script "$pid" >/dev/null && kill -TERM "$pid" 2>/dev/null || true
+        done
         attempt=0
         while [ "$attempt" -lt 50 ]; do
             alive=0
@@ -970,7 +988,7 @@ telegram_watchdog_stop() {
             attempt=$((attempt + wait_ticks))
         done
         for pid in $pids; do
-            service_pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+            telegram_watchdog_script "$pid" >/dev/null && kill -KILL "$pid" 2>/dev/null || true
         done
     fi
     rm -f "$TG_WD_PID"
