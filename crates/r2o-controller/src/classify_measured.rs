@@ -86,8 +86,9 @@ pub fn plan_for_poison(
     decoy: Option<&[u8]>,
     send_cap: usize,
 ) -> Result<Plan, String> {
-    let bytes = plan_bytes_for_poison(poison, trigger, decoy, send_cap)?;
-    Plan::parse(&bytes).map_err(|error| format!("compiled R2OP plan rejected: {error}"))
+    let text = plan_text_for_poison(poison, trigger, decoy, send_cap)?;
+    let (_, plan) = crate::plan_text::compile_plan(&text)?.into_parts();
+    Ok(plan)
 }
 
 fn measured_plan_text(
