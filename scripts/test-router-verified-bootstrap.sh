@@ -35,8 +35,10 @@ case "$1" in
         exit
         ;;
     https://t0fox.github.io/r2o/get)
+        [ "${R2O_TEST_NO_CURL:-0}" = 0 ] || [ -e "$R2O_BOOTSTRAP_TEST/curl-installed" ] || exit 127
+        [ "${R2O_TEST_NO_CA:-0}" = 0 ] || [ -e "$R2O_BOOTSTRAP_TEST/ca-installed" ] || exit 77
         case "${R2O_TEST_DNS:-ok}" in
-            always) exit 6 ;;
+            always) echo 'curl: (6) Could not resolve host: t0fox.github.io' >&2; exit 6 ;;
             once)
                 if [ ! -e "$R2O_BOOTSTRAP_TEST/dns-failed" ]; then
                     touch "$R2O_BOOTSTRAP_TEST/dns-failed"
@@ -49,7 +51,7 @@ case "$1" in
         ;;
     https://t0fox.github.io/r2o/uninstall)
         [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" = empty ] && exit 0
-        cp "$R2O_BOOTSTRAP_TEST/scripts/uninstall.sh" "${output:?}"
+        cat "$R2O_BOOTSTRAP_TEST/scripts/uninstall.sh"
         [ "${R2O_TEST_UNINSTALL_RESPONSE:-ok}" = ok ] || exit 18
         exit 0
         ;;
@@ -83,12 +85,13 @@ SH
 cat > "$work/bin/apk" <<'SH'
 #!/bin/sh
 printf 'apk %s\n' "$*" >> "$R2O_BOOTSTRAP_TEST/packages"
-[ "${R2O_TEST_OPENWRT:-0}" = 1 ] && touch "$R2O_BOOTSTRAP_TEST/curl-installed"
+[ "${R2O_TEST_OPENWRT:-0}" = 1 ] &&
+    touch "$R2O_BOOTSTRAP_TEST/curl-installed" "$R2O_BOOTSTRAP_TEST/ca-installed"
 SH
 cat > "$work/bin/opkg" <<'SH'
 #!/bin/sh
 printf 'opkg %s\n' "$*" >> "$R2O_BOOTSTRAP_TEST/packages"
-[ "$1" != install ] || touch "$R2O_BOOTSTRAP_TEST/curl-installed"
+[ "$1" != install ] || touch "$R2O_BOOTSTRAP_TEST/curl-installed" "$R2O_BOOTSTRAP_TEST/ca-installed"
 SH
 chmod 755 "$work/bin/"*
 export PATH="$work/bin:$PATH" R2O_BOOTSTRAP_TEST="$work"
@@ -111,9 +114,12 @@ entry=$(awk '
     code { print }
 ' "$ROOT/README.md")
 [ -n "$entry" ]
+[ "$(printf '%s\n' "$entry" | wc -l)" -eq 1 ]
 R2O_TEST_OPENWRT=1 R2O_TEST_NO_CURL=1 sh -c "$entry"
 rm "$work/curl-installed"
 R2O_TEST_NO_CURL=1 sh -c "$entry"
+rm "$work/ca-installed"
+R2O_TEST_OPENWRT=1 R2O_TEST_NO_CA=1 sh -c "$entry"
 packages_before=$(wc -l < "$work/packages")
 R2O_TEST_DNS=once sh -c "$entry"
 [ -e "$work/dns-failed" ]
@@ -121,8 +127,8 @@ R2O_TEST_DNS=once sh -c "$entry"
 dns_status=0
 R2O_TEST_DNS=always sh -c "$entry" > "$work/dns.log" 2>&1 || dns_status=$?
 [ "$dns_status" -eq 6 ]
-grep -Fq 'DNS роутера не разрешает t0fox.github.io' "$work/dns.log"
-[ "$(wc -l < "$work/ran")" -eq 7 ]
+grep -Fq 'Could not resolve host: t0fox.github.io' "$work/dns.log"
+[ "$(wc -l < "$work/ran")" -eq 8 ]
 [ "$(sed -n '1,4p' "$work/ran")" = "$(printf 'direct\nraw\nencoded\nautomatic\n')" ]
 grep -q '^apk -U add curl ca-bundle$' "$work/packages"
 grep -q '^opkg install curl ca-bundle$' "$work/packages"

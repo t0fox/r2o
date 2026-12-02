@@ -30,24 +30,7 @@ Datapath, контроллер и протокол стратегий реали
 Скопируйте команду целиком и вставьте в консоль роутера, открытую по SSH от `root`.
 
 ```sh
-(
-  export PATH="/opt/bin:/opt/usr/bin:${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}"
-  if ! curl --version >/dev/null 2>&1 || { [ ! -s /etc/ssl/cert.pem ] && [ ! -s /etc/ssl/certs/ca-certificates.crt ] && [ ! -s /opt/etc/ssl/certs/ca-certificates.crt ]; }; then
-    (apk -U add curl ca-bundle || (opkg update && opkg install curl ca-bundle)) || exit 1
-  fi
-  for attempt in 1 2 3; do
-    if r2o=$(curl -qfsS --proto '=https' --connect-timeout 8 --max-time 20 https://t0fox.github.io/r2o/get); then
-      [ -n "$r2o" ] && exec sh -c "$r2o"
-      exit 1
-    else
-      code=$?
-    fi
-    [ "$code" -eq 6 ] || exit "$code"
-    [ "$attempt" -eq 3 ] || sleep 1
-  done
-  printf '%s\n' 'r2o: DNS роутера не разрешает t0fox.github.io (curl 6)' >&2
-  exit 6
-)
+(export PATH="/opt/bin:/opt/usr/bin:$PATH"; for i in 1 2 3; do r=$(curl -qfsS -m 20 https://t0fox.github.io/r2o/get) && { [ -n "$r" ] && exec sh -c "$r"; exit 1; }; c=$?; case $c:$i in 6:1|6:2) sleep 1;; 60:1|77:1|127:1) apk -U add curl ca-bundle || (opkg update && opkg install curl ca-bundle) || exit 1;; *) exit "$c";; esac; done)
 ```
 
 Установщик автоматически определяет платформу и ABI, устанавливает зависимости, проверяет Ed25519-подпись манифеста и SHA-256 архива. Выпуск активируется после проверок; при недостатке места установка прерывается до небезопасного переключения слотов.
@@ -218,7 +201,7 @@ R2O использует собственную подписанную лент�
 Скопируйте команду целиком и вставьте в консоль Keenetic с Entware или OpenWrt, открытую от `root`.
 
 ```sh
-(export PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}:/opt/bin:/opt/usr/bin"; f=$(mktemp /tmp/r2o-uninstall.XXXXXX) || exit 1; trap 'rm -f "$f"' EXIT; curl -qfsS -o "$f" https://t0fox.github.io/r2o/uninstall && [ -s "$f" ] && /bin/sh "$f")
+(export PATH="/opt/bin:/opt/usr/bin:$PATH"; r=$(curl -qfsS -m 20 https://t0fox.github.io/r2o/uninstall) && [ -n "$r" ] && exec sh -c "$r")
 ```
 
 В ответ на запрос введите `y` и нажмите Enter, чтобы удалить R2O вместе с настройками, найденными стратегиями и логами. Чтобы отменить удаление, нажмите Enter. Системные пакеты остаются.
