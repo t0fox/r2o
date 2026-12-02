@@ -14,6 +14,30 @@ use rustls::{ProtocolVersion, RootCertStore, StreamOwned};
 
 const SO_MARK: libc::c_int = 36;
 pub const R2O_D2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок сетевой проверки Discovery";
+
+#[derive(Clone, Copy)]
+pub struct R2oFetchPhaseBudget {
+    pub timeout: Duration,
+    pub deadline: Option<Instant>,
+}
+
+impl From<Duration> for R2oFetchPhaseBudget {
+    fn from(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: None,
+        }
+    }
+}
+
+impl R2oFetchPhaseBudget {
+    fn phase_end(self, started: Instant) -> Option<Instant> {
+        let end = started.checked_add(self.timeout)?;
+        Some(self.deadline.map_or(end, |deadline| deadline.min(end)))
+    }
+}
+
 const R2O_VOLUME_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const R2O_VOLUME_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const R2O_VOLUME_TX_STEPS: usize = 10;
@@ -1111,8 +1135,24 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_timeout_and_encoding(
     phase_timeout: Option<Duration>,
     encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
+        options,
+        stream,
+        packet_budget,
+        phase_timeout.map(Into::into),
+        encoding,
+    )
+}
+
+pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
+    options: &FetchOptions,
+    stream: TcpStream,
+    packet_budget: Option<u32>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+    encoding: R2oFetchEncoding,
+) -> Result<FetchResult, String> {
     options.validate()?;
-    if phase_timeout.is_some_and(|timeout| timeout.is_zero()) {
+    if phase_budget.is_some_and(|budget| budget.timeout.is_zero()) {
         return Err("срок шага должен быть больше нуля".into());
     }
     if packet_budget == Some(0) {
@@ -1138,7 +1178,7 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_timeout_and_encoding(
         roots,
         None,
         packet_budget,
-        phase_timeout,
+        phase_budget,
     )
 }
 
@@ -1181,29 +1221,7 @@ pub fn r2o_fetch_ech_connected_stream(
     stream: TcpStream,
     ech: &rustls::client::EchConfig,
 ) -> Result<FetchResult, String> {
-    options.validate()?;
-    let address = resolve_target(options)?;
-    let peer = stream
-        .peer_addr()
-        .map_err(|error| format!("не удалось проверить адрес ECH-зонда: {error}"))?;
-    if peer != address {
-        return Err(format!(
-            "TCP-сокет подключён к {peer}, ожидался HTTPS-адрес {address}"
-        ));
-    }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_connected_stream_with_roots_and_encoding(
-        options,
-        stream,
-        address,
-        Instant::now(),
-        R2oFetchEncoding::Identity,
-        roots,
-        Some(ech),
-        None,
-        None,
-    )
+    r2o_fetch_ech_connected_stream_with_phase_budget(options, stream, ech, None)
 }
 
 /// Выполнить ECH-проверку с отдельным донорским сроком на TLS и HTTP.
@@ -1213,8 +1231,22 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_timeout(
     ech: &rustls::client::EchConfig,
     phase_timeout: Duration,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_ech_connected_stream_with_phase_budget(
+        options,
+        stream,
+        ech,
+        Some(phase_timeout.into()),
+    )
+}
+
+pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
+    options: &FetchOptions,
+    stream: TcpStream,
+    ech: &rustls::client::EchConfig,
+    phase_budget: Option<R2oFetchPhaseBudget>,
+) -> Result<FetchResult, String> {
     options.validate()?;
-    if phase_timeout.is_zero() {
+    if phase_budget.is_some_and(|budget| budget.timeout.is_zero()) {
         return Err("срок шага должен быть больше нуля".into());
     }
     let address = resolve_target(options)?;
@@ -1237,7 +1269,7 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_timeout(
         roots,
         Some(ech),
         None,
-        Some(phase_timeout),
+        phase_budget,
     )
 }
 
@@ -1852,7 +1884,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         roots,
         None,
         None,
-        phase_timeout,
+        phase_timeout.map(Into::into),
     )
     .map_err(Into::into)
 }
@@ -1866,7 +1898,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
     roots: RootCertStore,
     ech: Option<&rustls::client::EchConfig>,
     packet_budget: Option<u32>,
-    phase_timeout: Option<Duration>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
 ) -> Result<FetchResult, String> {
     r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         options,
@@ -1877,7 +1909,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
         roots,
         ech,
         packet_budget,
-        phase_timeout,
+        phase_budget,
         None,
         |socket| r2o_tcp_counters(socket).data_packets,
     )
@@ -1892,15 +1924,22 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
     roots: RootCertStore,
     ech: Option<&rustls::client::EchConfig>,
     packet_budget: Option<u32>,
-    phase_timeout: Option<Duration>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
     order_connection: Option<rustls::ClientConnection>,
     mut packet_counter: impl FnMut(&TcpStream) -> Option<u32>,
 ) -> Result<FetchResult, String> {
-    let deadline = match phase_timeout {
-        Some(timeout) => Instant::now().checked_add(timeout),
+    let deadline = match phase_budget {
+        Some(budget) => budget.phase_end(Instant::now()),
         None => started.checked_add(options.deadline),
     }
     .ok_or_else(|| "срок ожидания слишком велик".to_owned())?;
+    let application_deadline = || {
+        phase_budget
+            .map_or(Some(deadline), |budget| budget.phase_end(Instant::now()))
+            .ok_or_else(|| "срок HTTP-шага слишком велик".to_owned())
+    };
+    let overall_deadline = phase_budget.and_then(|budget| budget.deadline);
+    let overall_elapsed = || overall_deadline.is_some_and(|end| Instant::now() >= end);
     socket
         .set_nodelay(true)
         .map_err(|error| format!("не удалось настроить TCP-сокет: {error}"))?;
@@ -1933,20 +1972,16 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         match session {
             crate::dns_health::DohTls::Http1(stream) => (stream.conn, stream.sock),
             crate::dns_health::DohTls::Http2(stream) => {
-                let deadline = match phase_timeout {
-                    Some(timeout) => Instant::now()
-                        .checked_add(timeout)
-                        .ok_or("срок HTTP-шага слишком велик")?,
-                    None => deadline,
-                };
                 let exchange = stream.exchange(
                     &options.name,
                     options.port,
                     doh_path.as_deref().unwrap_or(&options.path),
                     query,
-                    deadline,
+                    application_deadline()?,
                 );
                 let health = exchange.health;
+                let local_limit = overall_elapsed();
+                let confirmed = health.dns_reply && !local_limit;
                 let local_port = health
                     .local_endpoint
                     .ok_or("не удалось получить местный порт DoH-зонда")?
@@ -1974,14 +2009,18 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     location: String::new(),
                     chunked: false,
                     gzip: false,
-                    complete: health.dns_reply,
-                    application_verified: health.dns_reply,
+                    complete: confirmed,
+                    application_verified: confirmed,
                     handshake_verified: false,
                     connection_close: false,
                     dns_probe: Some(DnsTcpProtocol::Doh),
-                    dns_reply: health.dns_reply,
+                    dns_reply: confirmed,
                     elapsed: started.elapsed(),
-                    reason: Some(health.reason),
+                    reason: Some(if local_limit {
+                        R2O_DISCOVERY_EXCHANGE_DEADLINE.into()
+                    } else {
+                        health.reason
+                    }),
                     r2o_volume_observation: crate::r2o_volume::R2oVolumeObservation {
                         stage: if status == 0 {
                             crate::r2o_volume::R2oVolumeProbeStage::Handshake
@@ -1991,7 +2030,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         name_valid: negotiated_tls.is_some(),
                         negotiated_tls,
                         status,
-                        body_complete: health.dns_reply,
+                        local_limit,
+                        body_complete: confirmed,
                         body_bytes,
                         body_expected: body_expected.unwrap_or(0),
                         body_has_length: body_expected.is_some(),
@@ -2138,7 +2178,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 .map_err(|error| format!("DoT: ответ не дочитан: {error}"))?;
             Ok(body)
         })();
-        let dns_reply = match exchange {
+        let mut dns_reply = match exchange {
             Ok(body) => {
                 body_bytes = body.len() as u64;
                 let id = frame
@@ -2158,7 +2198,11 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 false
             }
         };
-        if dns_reply {
+        let local_limit = overall_elapsed();
+        if local_limit {
+            dns_reply = false;
+            reason = Some(R2O_DISCOVERY_EXCHANGE_DEADLINE.into());
+        } else if dns_reply {
             reason = Some("DoT: получен корректный DNS-ответ".into());
         } else if reason.is_none() {
             reason = Some("DoT: нет подтверждённого DNS-ответа".into());
@@ -2195,6 +2239,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 stage: crate::r2o_volume::R2oVolumeProbeStage::Handshake,
                 name_valid: negotiated_tls.is_some(),
                 negotiated_tls,
+                local_limit,
                 status: 0,
                 body_complete: dns_reply,
                 body_bytes,
@@ -2222,12 +2267,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         && root_probe
         && (options.name.eq_ignore_ascii_case("gateway.discord.gg") || voice_websocket)
     {
-        let gateway_deadline = match phase_timeout {
-            Some(timeout) => Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| "срок HTTP-шага слишком велик".to_owned())?,
-            None => deadline,
-        };
+        let gateway_deadline = application_deadline()?;
         let voice_request;
         let (request, hello_op) = if voice_websocket {
             voice_request = format!(
@@ -2242,6 +2282,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         };
         let r2o_gateway =
             r2o_gateway_websocket_exchange(&mut stream, gateway_deadline, request, hello_op);
+        let local_limit = overall_elapsed();
+        let complete = r2o_gateway.complete && !local_limit;
         let r2o_negotiated_tls = match tls {
             Some("1.3") => Some(0x0304),
             Some("1.2") => Some(0x0303),
@@ -2267,21 +2309,25 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             location: String::new(),
             chunked: false,
             gzip: false,
-            complete: r2o_gateway.complete,
-            application_verified: r2o_gateway.complete
-                && (!voice_websocket || peer_name_ok == Some(true)),
+            complete,
+            application_verified: complete && (!voice_websocket || peer_name_ok == Some(true)),
             handshake_verified: false,
             connection_close: false,
             dns_probe: None,
             dns_reply: false,
             elapsed: started.elapsed(),
-            reason: Some(r2o_gateway.reason),
+            reason: Some(if local_limit {
+                R2O_DISCOVERY_EXCHANGE_DEADLINE.into()
+            } else {
+                r2o_gateway.reason
+            }),
             r2o_volume_observation: crate::r2o_volume::R2oVolumeObservation {
                 stage: r2o_stage,
                 name_valid: r2o_negotiated_tls.is_some(),
                 negotiated_tls: r2o_negotiated_tls,
                 status: r2o_gateway.status,
-                body_complete: r2o_gateway.complete,
+                local_limit,
+                body_complete: complete,
                 packet_budget: crate::r2o_volume::R2oVolumePacketBudget::NotApplicable,
                 ..Default::default()
             },
@@ -2290,28 +2336,29 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         });
     }
     loop {
-        let response_deadline = match phase_timeout {
-            Some(timeout) => Instant::now()
-                .checked_add(timeout)
-                .ok_or_else(|| "срок HTTP-шага слишком велик".to_owned())?,
-            None => deadline,
-        };
+        let response_deadline = application_deadline()?;
         let request = build_request(
             authority.as_deref().unwrap_or(&options.name),
             &request_path,
             r2o_encoding,
             doh_query,
         );
-        set_deadline(&stream.sock.socket, response_deadline)?;
-        stream
-            .write_all(&request)
-            .and_then(|()| stream.flush())
-            .map_err(|error| format!("не удалось отправить HTTP-запрос: {error}"))?;
+        let write_result = set_deadline(&stream.sock.socket, response_deadline).and_then(|()| {
+            stream
+                .write_all(&request)
+                .and_then(|()| stream.flush())
+                .map_err(|error| format!("не удалось отправить HTTP-запрос: {error}"))
+        });
+        let mut reason = if overall_elapsed() {
+            Some(R2O_DISCOVERY_EXCHANGE_DEADLINE.into())
+        } else {
+            write_result?;
+            None
+        };
 
         let mut parser = HttpResponseParser::with_verify_header_capacity(false, 65_536);
         let _r2o_http_buffer = R2oHttpResponseBufferTracking::new();
         let mut buffer = [0_u8; 16 * 1024];
-        let mut reason = None;
         let mut r2o_framing_valid = true;
         let mut r2o_local_limit = false;
         let mut r2o_body_expected_at_eof = None;
@@ -2322,7 +2369,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         let mut r2o_resource_tap: Option<crate::r2o_resource::R2oResourceBodyTap> = None;
         let mut r2o_reply_body_tap: Option<crate::r2o_resource::R2oResourceBodyTap> = None;
         let mut r2o_doh_body_tap: Option<crate::r2o_resource::R2oResourceBodyTap> = None;
-        loop {
+        while reason.is_none() {
             if parser.is_complete() || parser.is_invalid() || parser.is_halted() {
                 break;
             }
@@ -2471,7 +2518,13 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         let location_valid = location_count <= 1
             && (location.is_empty() || !location.bytes().any(|byte| byte <= 0x20 || byte == 0x7f));
         r2o_framing_valid &= location_valid;
-        let complete = parser.is_complete() && !parser.is_invalid() && location_valid;
+        let response_late = overall_elapsed();
+        if response_late {
+            r2o_local_limit = true;
+            reason = Some(R2O_DISCOVERY_EXCHANGE_DEADLINE.into());
+        }
+        let complete =
+            parser.is_complete() && !parser.is_invalid() && location_valid && !response_late;
         let http_reply = r2o_http_reply_classify(
             parser.status(),
             location.as_bytes(),
@@ -2512,7 +2565,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             && parser.headers_complete()
             && (parser.status() != 200 || !css_content_type);
         let mut request_page_response = None;
-        if doh_query.is_none() {
+        if doh_query.is_none() && !response_late {
             // C `request_page_budget`: уже разобранный ответ решает
             // level/complete/reason; IO-повторы бюджета добавляются ниже.
             let read_error = reason.as_deref().map_or_else(String::new, |text| {
@@ -2621,13 +2674,11 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             {
                 let outcome = r2o_measure_http_packet_budget(
                     &mut stream,
-                    options,
-                    r2o_encoding,
                     &request,
-                    // C `budget_tcp` получает тот же `deadline_ms`, что и
-                    // `read_status_rd`, и каждый повтор читает с полным
-                    // сроком, а не с остатком общего.
-                    options.deadline,
+                    R2oFetchPhaseBudget {
+                        timeout: options.deadline,
+                        deadline: overall_deadline,
+                    },
                     need,
                     r2o_http_connection_closes(parser.headers()),
                     &mut packet_counter,
@@ -2651,6 +2702,10 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                             reason = Some(page_outcome.reason);
                         }
                     }
+                }
+                if overall_elapsed() {
+                    r2o_local_limit = true;
+                    reason = Some(R2O_DISCOVERY_EXCHANGE_DEADLINE.into());
                 }
                 (page_budget, Some(outcome.note))
             } else {
@@ -4412,10 +4467,8 @@ fn r2o_budget_say(
 
 fn r2o_measure_http_packet_budget(
     stream: &mut StreamOwned<rustls::ClientConnection, R2oTlsTcpStream>,
-    _options: &FetchOptions,
-    _encoding: R2oFetchEncoding,
     request: &[u8],
-    read_timeout: Duration,
+    budget: R2oFetchPhaseBudget,
     need: u32,
     mut connection_close: bool,
     packet_counter: &mut impl FnMut(&TcpStream) -> Option<u32>,
@@ -4433,6 +4486,9 @@ fn r2o_measure_http_packet_budget(
         );
     };
     loop {
+        if budget.deadline.is_some_and(|end| Instant::now() >= end) {
+            return r2o_budget_say(Budget::NotMeasured, R2O_DISCOVERY_EXCHANGE_DEADLINE);
+        }
         match state.r2o_step(Some(packets), connection_close) {
             R2oBudgetTcpAction::Uncountable => {
                 return r2o_budget_say(
@@ -4458,15 +4514,22 @@ fn r2o_measure_http_packet_budget(
             R2oBudgetTcpAction::Repeat => {}
         }
 
-        let repeat_deadline = Instant::now()
-            .checked_add(read_timeout)
+        let repeat_deadline = budget
+            .phase_end(Instant::now())
             .unwrap_or_else(Instant::now);
+        let timed_out = |requests, packets, detail| {
+            if budget.deadline == Some(repeat_deadline) {
+                r2o_budget_say(Budget::NotMeasured, R2O_DISCOVERY_EXCHANGE_DEADLINE)
+            } else {
+                r2o_budget_say(
+                    Budget::Cut,
+                    r2o_budget_cut_note(requests, packets, need, detail),
+                )
+            }
+        };
         let remaining = repeat_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return r2o_budget_say(
-                Budget::Cut,
-                r2o_budget_cut_note(state.requests, packets, need, "истёк срок ожидания повтора"),
-            );
+            return timed_out(state.requests, packets, "истёк срок ожидания повтора");
         }
         if stream
             .sock
@@ -4497,10 +4560,7 @@ fn r2o_measure_http_packet_budget(
         while !parser.is_complete() && !parser.is_invalid() && !parser.is_halted() {
             let remaining = repeat_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return r2o_budget_say(
-                    Budget::Cut,
-                    r2o_budget_cut_note(state.requests, packets, need, "тайм-аут чтения повтора"),
-                );
+                return timed_out(state.requests, packets, "тайм-аут чтения повтора");
             }
             let silent_after = repeat_deadline
                 .checked_sub(Duration::from_millis(20))
@@ -4541,15 +4601,7 @@ fn r2o_measure_http_packet_budget(
                             ),
                         );
                     }
-                    return r2o_budget_say(
-                        Budget::Cut,
-                        r2o_budget_cut_note(
-                            state.requests,
-                            packets,
-                            need,
-                            "тайм-аут чтения повтора",
-                        ),
-                    );
+                    return timed_out(state.requests, packets, "тайм-аут чтения повтора");
                 }
                 Err(error) => {
                     return r2o_budget_say(
@@ -6303,6 +6355,133 @@ mod tests {
         assert_eq!(result.http_outcome, R2oFetchHttpOutcome::Positive);
         assert!(result.complete);
         assert!(result.application_verified);
+    }
+
+    #[test]
+    fn https_ответ_после_общего_срока_не_подтверждает_план() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let config = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        for (limited, repeat, redirect, late_counter) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, false, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = Arc::clone(&config);
+            let server = thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let connection = ServerConnection::new(config).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
+                let read_request = |stream: &mut StreamOwned<_, _>| {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+                };
+                thread::sleep(Duration::from_millis(450));
+                read_request(&mut stream);
+                if repeat {
+                    stream.write_all(response).unwrap();
+                    read_request(&mut stream);
+                }
+                if redirect {
+                    stream
+                        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /landing\r\nContent-Length: 4\r\n\r\n")
+                        .unwrap();
+                }
+                if !late_counter {
+                    thread::sleep(Duration::from_millis(950));
+                }
+                let _ = stream.write_all(if redirect { b"page" } else { response });
+                if redirect {
+                    assert!(
+                        !matches!(stream.read(&mut [0]), Ok(1)),
+                        "клиент повторил запрос после истечения срока"
+                    );
+                }
+            });
+            let options = FetchOptions {
+                name: "localhost".into(),
+                port: address.port(),
+                ip: Some(address.ip()),
+                path: "/".into(),
+                deadline: Duration::from_secs(1),
+                tls12: false,
+                wire_len: None,
+                mark: None,
+            };
+            let socket = TcpStream::connect(address).unwrap();
+            let started = Instant::now();
+            let mut counter_calls = 0;
+            let result = r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
+                &options,
+                socket,
+                address,
+                started,
+                R2oFetchEncoding::Identity,
+                roots.clone(),
+                None,
+                repeat.then_some(5),
+                Some(R2oFetchPhaseBudget {
+                    timeout: Duration::from_secs(2),
+                    deadline: limited.then(|| started + options.deadline),
+                }),
+                None,
+                |_| {
+                    counter_calls += 1;
+                    if late_counter && counter_calls == 2 {
+                        thread::sleep(Duration::from_millis(950));
+                        return Some(100);
+                    }
+                    Some(1)
+                },
+            )
+            .unwrap();
+            server.join().unwrap();
+
+            assert!(result.tls.is_some());
+            if redirect {
+                assert_eq!(result.status, 302);
+            }
+            assert_eq!(result.complete, !limited || repeat);
+            assert_eq!(result.application_verified, !limited || repeat);
+            assert_eq!(result.r2o_volume_observation.local_limit, limited);
+            assert_eq!(
+                result.r2o_volume_observation.packet_budget,
+                crate::r2o_volume::R2oVolumePacketBudget::NotMeasured
+            );
+            eprintln!(
+                "ограничение={limited}, повтор={repeat}, перенаправление={redirect}, поздний_счётчик={late_counter}, обмен={:?}",
+                result.elapsed
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

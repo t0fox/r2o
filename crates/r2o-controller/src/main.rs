@@ -10442,6 +10442,13 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             })
         };
         let step_timeout = r2o_controller::fetch::R2O_D2O_VERIFY_STEP_TIMEOUT;
+        let phase_budget = || r2o_controller::fetch::R2oFetchPhaseBudget {
+            timeout: remaining(step_timeout),
+            deadline: match budget {
+                R2oFamilyTrialBudget::Discovery(deadline) => Some(deadline),
+                _ => None,
+            },
+        };
         let probe_key = target.probe_key();
         let address_alpn = if !is_dns && target.address_key().is_some() {
             let trigger = r2o_discovery_trigger(target, client_hello, None)?;
@@ -10582,18 +10589,18 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                                 remaining(step_timeout),
                             )
                         } else if let Some(config) = ech_tls.as_ref() {
-                            r2o_controller::fetch::r2o_fetch_ech_connected_stream_with_phase_timeout(
+                            r2o_controller::fetch::r2o_fetch_ech_connected_stream_with_phase_budget(
                                 &options,
                                 stream,
                                 config,
-                                remaining(step_timeout),
+                                Some(phase_budget()),
                             )
                         } else {
-                            r2o_controller::fetch::r2o_fetch_connected_stream_with_packet_budget_phase_timeout_and_encoding(
+                            r2o_controller::fetch::r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
                                 &options,
                                 stream,
                                 packet_budget,
-                                (!transfer).then(|| remaining(step_timeout)),
+                                (!transfer).then(phase_budget),
                                 request_encoding,
                             )
                         }
