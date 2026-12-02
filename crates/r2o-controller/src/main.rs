@@ -192,6 +192,8 @@ const R2O_QUIC_DISCOVERY_FAILURE_COOLDOWN: std::time::Duration =
 
 #[cfg(unix)]
 const CONTROL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(unix)]
+const CLIENT_SHAPE_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 const D2O_TRIAL_SETTLE_MS: u64 = 50;
 
 static R2O_CONTROL_WIRE: std::sync::OnceLock<r2k_core::control::WireProfile> =
@@ -34647,12 +34649,22 @@ impl ControlClient {
         timeout: std::time::Duration,
         expected: Option<&r2o_controller::discovery::DiscoveryTarget>,
     ) -> Result<Option<r2k_core::control::ClientShapeEvent>, Box<dyn Error>> {
-        let matches = |event: &r2k_core::control::ClientShapeEvent| {
-            r2o_client_shape_request_matches(event, host, family, expected)
-        };
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .ok_or("срок захвата ClientHello слишком велик")?;
+        self.wait_for_client_shape_until(host, family, deadline, expected)
+    }
+
+    fn wait_for_client_shape_until(
+        &mut self,
+        host: &str,
+        family: u8,
+        deadline: std::time::Instant,
+        expected: Option<&r2o_controller::discovery::DiscoveryTarget>,
+    ) -> Result<Option<r2k_core::control::ClientShapeEvent>, Box<dyn Error>> {
+        let matches = |event: &r2k_core::control::ClientShapeEvent| {
+            r2o_client_shape_request_matches(event, host, family, expected)
+        };
         loop {
             let queued = self.pending_events.len();
             for _ in 0..queued {
@@ -34703,6 +34715,20 @@ impl ControlClient {
         } else {
             Err(format!("датапат отверг ARM_SHAPE для {host} (код {})", ack.reason).into())
         }
+    }
+
+    fn request_client_shape_until(
+        &mut self,
+        host: &str,
+        family: u8,
+        deadline: std::time::Instant,
+    ) -> Result<(), Box<dyn Error>> {
+        let command =
+            encode_arm_shape(host, 6, family).map_err(|error| format!("ARM_SHAPE: {error}"))?;
+        // ACK команды не содержит цели и может прийти после готового снимка.
+        // В цикле Discovery результатом запроса считается сам снимок нужной цели.
+        self.write_command_until(&command, deadline)?;
+        Ok(())
     }
 
     /// Обработать C-событие SUSPECT (0x0002) в v22-профиле.
@@ -34824,7 +34850,10 @@ impl ControlClient {
                         (target.clone(), None, false),
                     );
                 }
-                if let Err(error) = self.arm_client_shape(&target.probe_key(), target.family) {
+                let deadline = std::time::Instant::now() + CLIENT_SHAPE_CAPTURE_TIMEOUT;
+                if let Err(error) =
+                    self.request_client_shape_until(&target.probe_key(), target.family, deadline)
+                {
                     println!(
                         "v22 SUSPECT {}: подтверждённая цель подозревается без плана, снимок формы не запрошен: {error}",
                         target.host
@@ -35102,20 +35131,14 @@ impl ControlClient {
             return Ok(None);
         }
         let probe_key = target.probe_key();
-        self.arm_client_shape(&probe_key, target.family)
+        let deadline = std::time::Instant::now() + CLIENT_SHAPE_CAPTURE_TIMEOUT;
+        self.request_client_shape_until(&probe_key, target.family, deadline)
             .map_err(|error| format!("не удалось запросить ClientHello: {error}"))?;
         let Some(snapshot) = self
-            .wait_for_client_shape(
-                &probe_key,
-                target.family,
-                std::time::Duration::from_millis(150),
-                Some(target),
-            )
+            .wait_for_client_shape_until(&probe_key, target.family, deadline, Some(target))
             .map_err(|error| format!("ошибка получения ClientHello: {error}"))?
         else {
-            return Err(format!(
-                "датапат подтвердил ARM_SHAPE, но ClientHello не пришёл за 150 мс"
-            ));
+            return Err("датапат не прислал снимок ClientHello за 150 мс".to_owned());
         };
         Ok(Some(snapshot))
     }
@@ -59933,13 +59956,12 @@ mod tests {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let expected = event.client_hello.clone();
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             let Ok(command) = control::read_frame(&mut peer) else {
                 return false;
             };
             assert_eq!(command.kind, control::COMMAND_ARM_SHAPE);
-            peer.write_all(&control::encode_ack(command.kind, true, control::ACK_OK).unwrap())
-                .unwrap();
             let wrong_profile = control::ClientShapeEvent {
                 tcp_has_timestamp: Some(true),
                 ..event.clone()
@@ -59949,7 +59971,22 @@ mod tests {
                 peer.write_all(&control::encode_frame(control::EVENT_CLIENT_SHAPE, &body).unwrap())
                     .unwrap();
             }
-            true
+            let queued_without_ack = queued_rx.recv_timeout(Duration::from_millis(650)).is_ok();
+            peer.write_all(
+                &control::encode_ack(command.kind, false, control::ACK_BAD_ARGS).unwrap(),
+            )
+            .unwrap();
+            if queued_without_ack {
+                let capture = control::read_frame(&mut peer).unwrap();
+                assert_eq!(capture.kind, control::COMMAND_ARM_SHAPE);
+                let next_command = control::read_frame(&mut peer).unwrap();
+                assert_eq!(next_command.kind, control::COMMAND_CLEAR);
+                peer.write_all(
+                    &control::encode_ack(next_command.kind, true, control::ACK_OK).unwrap(),
+                )
+                .unwrap();
+            }
+            queued_without_ack
         });
         let mut client = ControlClient {
             socket,
@@ -59963,11 +60000,39 @@ mod tests {
             http_acknowledged_bindings: Default::default(),
         };
         let mut worker = r2o_test_discovery_worker_without_threads();
-        assert!(client.r2o_queue_after_family_failure(&mut worker, target));
+        let started = std::time::Instant::now();
+        assert!(client.r2o_queue_after_family_failure(&mut worker, target.clone()));
+        let _ = queued_tx.send(());
+        println!(
+            "Постановка с точным ClientHello: {} мс",
+            started.elapsed().as_millis()
+        );
+        let started = std::time::Instant::now();
+        let missing = client.r2o_capture_client_shape(&target).unwrap_err();
+        let capture_elapsed = started.elapsed();
+        println!(
+            "Запрос без снимка или ACK: {} мс",
+            capture_elapsed.as_millis()
+        );
+        assert!(
+            missing.contains("не прислал снимок ClientHello"),
+            "{missing}"
+        );
+        assert!(capture_elapsed < Duration::from_millis(650));
+        let clear = control::encode_frame(control::COMMAND_CLEAR, &[]).unwrap();
+        assert!(
+            client
+                .exchange_command(&clear, control::COMMAND_CLEAR)
+                .unwrap()
+                .ok
+        );
+        let queued_without_ack = responder.join().unwrap();
         drop(client);
-        let requested = responder.join().unwrap();
 
-        assert!(requested, "контроллер не запросил снимок");
+        assert!(
+            queued_without_ack,
+            "контроллер ждал ACK после точного снимка"
+        );
         assert_eq!(
             worker.client_hellos.lock().unwrap().get(&task_key),
             Some(&expected)
