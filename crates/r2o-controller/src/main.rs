@@ -34471,12 +34471,13 @@ impl ControlClient {
             reply,
         };
         let result = self.service_http_search_command(install, catalog, catalog_path, persistence);
-        let ack = receiver.recv_timeout(std::time::Duration::from_millis(200));
+        // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
+        let ack = receiver.try_recv();
         println!(
             "SYN {server}: временная endpoint-проба #{index} source_port={} ack={ack:?}",
             client.port()
         );
-        if result.is_err() {
+        if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {
             return false;
         }
         pending.push(R2oSynProbe {
@@ -63945,6 +63946,78 @@ group_block_proven: false,
         assert_eq!(client.pending_events.len(), super::MAX_PENDING_EVENTS);
         assert!(client.pending_events.iter().all(|frame| frame == &hello));
         assert!(client.queue_async_frame(hello).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn отказ_установки_syn_пробы_не_блокирует_следующий_клиентский_порт() {
+        use std::io::Write;
+        use std::time::Duration;
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let server = std::thread::spawn(move || {
+            for ok in [false, true] {
+                let frame = read_frame(&mut peer).unwrap();
+                assert_eq!(frame.kind, COMMAND_SET_NAME_PROBE);
+                let command = encode_frame(frame.kind, &frame.body).unwrap();
+                let trial_id = super::control_command_trial_id(&command, frame.kind).unwrap();
+                let reason = if ok {
+                    0
+                } else {
+                    r2k_core::control::ACK_BAD_ARGS
+                };
+                peer.write_all(
+                    &encode_ack_for_trial(frame.kind, ok, reason, Some(trial_id)).unwrap(),
+                )
+                .unwrap();
+            }
+        });
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+        };
+        let event = |port| r2k_core::control::R2oTcpSynEvent {
+            key: super::r2o_ask_flow_key(
+                "192.0.2.10".parse().unwrap(),
+                port,
+                "198.51.100.80:443".parse().unwrap(),
+            ),
+            client_is_low: true,
+        };
+        let mut catalog = Catalog::default();
+        let mut pending = Vec::new();
+        let choices = std::collections::HashMap::new();
+        let mut candidates = [None];
+        let path = std::path::Path::new("catalog.json");
+        assert!(!client.r2o_install_syn_probe(
+            &event(41_001),
+            &mut catalog,
+            path,
+            None,
+            &mut pending,
+            &choices,
+            &mut candidates,
+        ));
+        assert!(pending.is_empty());
+        assert!(client.r2o_install_syn_probe(
+            &event(41_002),
+            &mut catalog,
+            path,
+            None,
+            &mut pending,
+            &choices,
+            &mut candidates,
+        ));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].port, 41_002);
+        server.join().unwrap();
     }
 
     #[cfg(unix)]
