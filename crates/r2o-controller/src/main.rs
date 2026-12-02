@@ -18685,11 +18685,19 @@ fn r2o_add_voice_measurement_diagnostics(
             "candidate": trace.candidate_probes.iter().map(probe).collect::<Vec<_>>(),
         },
         "client_conntrack": fallback.map(|fallback| {
+            let read_status = match &fallback.observed {
+                Ok(Some(_)) => "matched",
+                Ok(None) => "not-found",
+                Err(_) => "io-error",
+            };
+            let readable = fallback.observed.as_ref().ok();
+            let flow = readable.and_then(Option::as_ref);
             json!({
                 "port": fallback.client_port,
-                "found": fallback.observed.is_some(),
-                "packets": fallback.observed.map(|flow| flow.packets),
-                "replied": fallback.observed.map(|flow| flow.replied),
+                "read_status": read_status,
+                "found": readable.map(Option::is_some),
+                "packets": flow.map(|flow| flow.packets),
+                "replied": flow.map(|flow| flow.replied),
             })
         }),
         "fallback_probes": fallback.map(|fallback| fallback.measurement.probes),
@@ -18793,21 +18801,28 @@ fn голосовой_отчёт_различает_зонд_роутера_и_�
             arm: None,
         },
         client_port: observation.client_port,
-        observed: Some(observation),
+        observed: Ok(Some(observation)),
     });
     r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
     assert_eq!(event["measurement_probes"], 1);
     assert_eq!(event["reason"], "Отправлено три пакета, ответов пока нет");
     assert_eq!(
         event["voice_measurement"]["client_conntrack"],
-        json!({"port": 51_234, "found": true, "packets": 3, "replied": false}),
+        json!({"port": 51_234, "read_status": "matched", "found": true, "packets": 3, "replied": false}),
     );
 
-    outcome.fallback.as_mut().unwrap().observed = None;
+    outcome.fallback.as_mut().unwrap().observed = Ok(None);
     r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
     assert_eq!(
         event["voice_measurement"]["client_conntrack"],
-        json!({"port": 51_234, "found": false, "packets": null, "replied": null}),
+        json!({"port": 51_234, "read_status": "not-found", "found": false, "packets": null, "replied": null}),
+    );
+
+    outcome.fallback.as_mut().unwrap().observed = Err(std::io::ErrorKind::PermissionDenied);
+    r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
+    assert_eq!(
+        event["voice_measurement"]["client_conntrack"],
+        json!({"port": 51_234, "read_status": "io-error", "found": null, "packets": null, "replied": null}),
     );
 }
 
@@ -73916,7 +73931,7 @@ group_block_proven: false,
                     arm: None,
                 },
                 client_port: flow.client_port,
-                observed: Some(flow),
+                observed: Ok(Some(flow)),
             }
         });
         assert_eq!(

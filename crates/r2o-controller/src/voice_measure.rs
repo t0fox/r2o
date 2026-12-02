@@ -54,7 +54,7 @@ pub struct R2oVoiceMeasurement {
 pub struct R2oVoiceFlowMeasurement {
     pub measurement: R2oVoiceMeasurement,
     pub client_port: u16,
-    pub observed: Option<R2oVoiceTarget>,
+    pub observed: Result<Option<R2oVoiceTarget>, std::io::ErrorKind>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +94,7 @@ enum R2oVoiceObservation {
     Silent { packets: i32 },
     Young { packets: i32 },
     Unseen,
+    ConntrackReadError(std::io::ErrorKind),
 }
 
 pub fn r2o_parse_voice_options(
@@ -266,9 +267,12 @@ pub fn r2o_measure_voice_for_flow(
 ) -> R2oVoiceFlowMeasurement {
     let r2o_address = r2o_voice_target_address(&r2o_flow);
     let r2o_current_target =
-        r2o_read_exact_voice_target(r2o_options.conntrack_path.as_deref(), r2o_flow);
-    let r2o_observation =
-        r2o_voice_observation(r2o_address, Some(r2o_flow), r2o_current_target.as_slice());
+        r2o_read_exact_voice_target(r2o_options.conntrack_path.as_deref(), r2o_flow)
+            .map_err(|error| error.kind());
+    let r2o_observation = match &r2o_current_target {
+        Ok(target) => r2o_voice_observation(r2o_address, Some(r2o_flow), target.as_slice()),
+        Err(error) => R2oVoiceObservation::ConntrackReadError(*error),
+    };
     let measurement = r2o_evaluate_voice(
         r2o_options,
         r2o_address,
@@ -511,6 +515,12 @@ where
                     "; СОКЕТ НЕ ПОМЕЧЕН — зонд шёл через наш же обход, замер не про коробку провайдера",
                 );
             }
+        }
+        R2oVoiceObservation::ConntrackReadError(error) => {
+            let error = std::io::Error::from(error);
+            r2o_result.reason = format!(
+                "не удалось прочитать таблицу conntrack для потока к {r2o_address}: {error}"
+            );
         }
     }
     // C `say_reason`/`add_reason`: `char reason[D2K_REASON_MAX]` (384),
@@ -1545,6 +1555,26 @@ mod tests {
         assert_eq!(
             r2o_voice_observation(r2o_address, Some(r2o_selected_flow), &[r2o_answered]),
             R2oVoiceObservation::Answers
+        );
+    }
+
+    #[test]
+    fn ошибка_открытия_conntrack_завершает_голосовой_замер_без_зондов() {
+        let flow = r2o_flow([127, 0, 0, 1], [192, 168, 1, 2], 50_001, 3, false);
+        let options = R2oVoiceOptions {
+            conntrack_path: Some(std::env::current_exe().unwrap().join("conntrack")),
+            wait: Duration::ZERO,
+            ..R2oVoiceOptions::default()
+        };
+        let result = super::r2o_measure_voice_for_flow(&options, flow);
+        assert!(result.observed.is_err());
+        assert_eq!(result.measurement.verdict, R2oVoiceVerdict::Unmeasured);
+        assert_eq!(result.measurement.probes, 0);
+        assert!(
+            result
+                .measurement
+                .reason
+                .contains("не удалось прочитать таблицу conntrack")
         );
     }
 

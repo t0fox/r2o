@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -24,48 +24,51 @@ pub fn r2o_parse_voice_targets(r2o_contents: &str) -> Vec<R2oVoiceTarget> {
 }
 
 pub fn r2o_read_voice_targets(r2o_path: Option<&Path>) -> Vec<R2oVoiceTarget> {
-    r2o_read_voice_targets_matching(r2o_path, None)
-}
-
-fn r2o_read_voice_targets_matching(
-    r2o_path: Option<&Path>,
-    r2o_flow: Option<R2oVoiceTarget>,
-) -> Vec<R2oVoiceTarget> {
-    let r2o_path = r2o_path.unwrap_or_else(|| Path::new("/proc/net/nf_conntrack"));
-    let Ok(r2o_file) = std::fs::File::open(r2o_path) else {
-        return Vec::new();
-    };
-
-    let mut r2o_reader = BufReader::new(r2o_file);
     let mut r2o_targets = Vec::new();
-    let mut r2o_line = Vec::with_capacity(2047);
-    loop {
-        r2o_line.clear();
-        let r2o_bytes = match (&mut r2o_reader)
-            .take(2047)
-            .read_until(b'\n', &mut r2o_line)
-        {
-            Ok(r2o_bytes) => r2o_bytes,
-            Err(_) => break,
-        };
-        if r2o_bytes == 0 {
-            break;
-        }
-        r2o_add_voice_target(
-            &String::from_utf8_lossy(&r2o_line),
-            &mut r2o_targets,
-            r2o_flow,
-        );
+    if let Ok(r2o_reader) = r2o_open_voice_targets(r2o_path) {
+        let _ = r2o_scan_voice_targets(r2o_reader, None, &mut r2o_targets);
     }
     r2o_sort_voice_targets(&mut r2o_targets);
     r2o_targets
 }
 
+fn r2o_open_voice_targets(r2o_path: Option<&Path>) -> io::Result<BufReader<std::fs::File>> {
+    let r2o_path = r2o_path.unwrap_or_else(|| Path::new("/proc/net/nf_conntrack"));
+    std::fs::File::open(r2o_path).map(BufReader::new)
+}
+
+fn r2o_scan_voice_targets(
+    mut r2o_reader: impl BufRead,
+    r2o_flow: Option<R2oVoiceTarget>,
+    r2o_targets: &mut Vec<R2oVoiceTarget>,
+) -> io::Result<()> {
+    let mut r2o_line = Vec::with_capacity(2047);
+    loop {
+        r2o_line.clear();
+        let r2o_bytes = (&mut r2o_reader)
+            .take(2047)
+            .read_until(b'\n', &mut r2o_line)?;
+        if r2o_bytes == 0 {
+            return Ok(());
+        }
+        r2o_add_voice_target(&String::from_utf8_lossy(&r2o_line), r2o_targets, r2o_flow);
+    }
+}
+
 pub(crate) fn r2o_read_exact_voice_target(
     r2o_path: Option<&Path>,
     r2o_flow: R2oVoiceTarget,
-) -> Option<R2oVoiceTarget> {
-    r2o_read_voice_targets_matching(r2o_path, Some(r2o_flow)).pop()
+) -> io::Result<Option<R2oVoiceTarget>> {
+    r2o_exact_voice_target_from_reader(r2o_open_voice_targets(r2o_path)?, r2o_flow)
+}
+
+fn r2o_exact_voice_target_from_reader(
+    r2o_reader: impl BufRead,
+    r2o_flow: R2oVoiceTarget,
+) -> io::Result<Option<R2oVoiceTarget>> {
+    let mut r2o_targets = Vec::new();
+    r2o_scan_voice_targets(r2o_reader, Some(r2o_flow), &mut r2o_targets)?;
+    Ok(r2o_targets.pop())
 }
 
 fn r2o_same_voice_flow(r2o_left: R2oVoiceTarget, r2o_right: R2oVoiceTarget) -> bool {
@@ -293,7 +296,29 @@ mod tests {
 
         assert_eq!(r2o_targets.len(), R2O_VOICE_MAX_TARGETS);
         assert!(r2o_targets.iter().all(|target| target.replied));
-        assert_eq!(r2o_exact, Some(r2o_expected));
+        assert_eq!(r2o_exact.unwrap(), Some(r2o_expected));
+    }
+
+    #[test]
+    fn точный_голосовой_поток_не_подтверждается_частичным_чтением() {
+        use std::io::{self, BufReader, Cursor, Read};
+
+        struct ОшибкаЧтения;
+        impl Read for ОшибкаЧтения {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("ошибка источника"))
+            }
+        }
+
+        let row = "udp src=192.0.2.10 dst=198.51.100.40 sport=51008 dport=50004 packets=3\n";
+        let target = r2o_parse_voice_targets(row)[0];
+        let incomplete = BufReader::new(Cursor::new(row).chain(ОшибкаЧтения));
+        let failure = super::r2o_exact_voice_target_from_reader(incomplete, target).unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            super::r2o_exact_voice_target_from_reader(Cursor::new(""), target).unwrap(),
+            None
+        );
     }
 
     #[test]
