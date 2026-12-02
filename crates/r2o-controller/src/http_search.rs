@@ -282,6 +282,17 @@ mod tests {
     }
 
     #[test]
+    fn ответ_206_без_запроса_range_не_подтверждает_стратегию() {
+        let bytes = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/9\r\nContent-Length: 3\r\n\r\nabc";
+        let mut reader = Cursor::new(bytes.as_slice());
+        let response = read_probe_response(&mut reader, None, 0, Instant::now()).unwrap();
+
+        assert_ne!(response.answer, Answer::Real);
+        assert_ne!(response.answer, Answer::Cut);
+        assert_eq!(response.status, 206);
+    }
+
+    #[test]
     fn response_reader_marks_a_short_chunked_body_as_a_reproducible_cut() {
         let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
         let mut reader = Cursor::new(bytes.as_slice());
@@ -628,6 +639,9 @@ pub fn read_probe_response(
     // только из REAL; EARLY/DECOY/INJECTED/GARBAGE сохраняют свой исход.
     let answer = if reply.outcome == crate::fetch::R2oFetchHttpOutcome::Blocked {
         Answer::Injected
+    } else if judged == Answer::Real && response.status == 206 {
+        // HTTP-зонд не отправлял Range, поэтому 206 не подтверждает его запрос.
+        Answer::Garbage
     } else if judged == Answer::Real && !complete {
         Answer::Cut
     } else {

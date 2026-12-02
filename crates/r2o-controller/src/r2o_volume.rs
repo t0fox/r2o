@@ -103,7 +103,9 @@ pub fn r2o_volume_rx_pair_agrees(
     if first_is_wire {
         first.negotiated_tls == second.negotiated_tls
     } else {
-        first.body_has_length == second.body_has_length && first.body_chunked == second.body_chunked
+        first.body_has_length == second.body_has_length
+            && first.body_chunked == second.body_chunked
+            && r2o_volume_rx_range_agrees(first, second)
     }
 }
 
@@ -116,7 +118,15 @@ pub fn r2o_volume_rx_layered_repeat_agrees(
         && r2o_volume_rx_partial(second)
         && first.body_has_length == second.body_has_length
         && first.body_chunked == second.body_chunked
+        && r2o_volume_rx_range_agrees(first, second)
         && first.body_bytes.abs_diff(second.body_bytes) <= R2O_VOLUME_BYTE_SLACK
+}
+
+fn r2o_volume_rx_range_agrees(first: &R2oVolumeObservation, second: &R2oVolumeObservation) -> bool {
+    if first.status != 206 && second.status != 206 {
+        return true;
+    }
+    first.status == second.status && first.body_expected == second.body_expected
 }
 
 /// Запрашивает третий identity-замер только при противоречии двух первых.
@@ -222,6 +232,7 @@ fn r2o_volume_rx_body_evidence(
         || second.body_bytes < R2O_VOLUME_MIN_BYTES
         || first.body_has_length != second.body_has_length
         || first.body_chunked != second.body_chunked
+        || !r2o_volume_rx_range_agrees(first, second)
         || first.body_has_length == first.body_chunked
         || first.body_has_length && first.body_expected <= first.body_bytes
         || first.body_has_length && second.body_expected <= second.body_bytes
@@ -301,4 +312,52 @@ fn r2o_volume_min_known_packets(first: u32, second: u32) -> u32 {
 
 fn r2o_volume_kilobytes(bytes: u64) -> u32 {
     (bytes / 1024).min(i32::MAX as u64) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn повтор_206_подтверждает_только_тот_же_диапазон() {
+        let first = R2oVolumeObservation {
+            status: 206,
+            body_encoding: R2oVolumeRxEncoding::Identity,
+            body_framing_valid: true,
+            body_has_length: true,
+            body_bytes: 16 * 1024,
+            body_expected: 24 * 1024,
+            ..Default::default()
+        };
+        let gzip = R2oVolumeObservation {
+            body_encoding: R2oVolumeRxEncoding::Gzip,
+            body_complete: true,
+            body_bytes: 4 * 1024,
+            body_expected: 4 * 1024,
+            ..first
+        };
+        assert!(r2o_volume_rx_evidence(&first, &first, &gzip).is_some());
+        for failed_repeat in [
+            R2oVolumeObservation {
+                body_expected: 20 * 1024,
+                ..first
+            },
+            R2oVolumeObservation {
+                status: 200,
+                ..first
+            },
+            R2oVolumeObservation {
+                resource_mismatch: true,
+                ..first
+            },
+            R2oVolumeObservation {
+                local_limit: true,
+                ..first
+            },
+        ] {
+            assert!(!r2o_volume_rx_pair_agrees(&first, &failed_repeat));
+            assert!(!r2o_volume_rx_layered_repeat_agrees(&first, &failed_repeat));
+            assert!(r2o_volume_rx_evidence(&first, &failed_repeat, &gzip).is_none());
+        }
+    }
 }

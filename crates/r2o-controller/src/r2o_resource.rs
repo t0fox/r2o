@@ -1,4 +1,5 @@
-const R2O_RESOURCE_LIMIT: usize = 2;
+const R2O_RESOURCE_KIND_LIMIT: usize = 2;
+const R2O_RESOURCE_LIMIT: usize = R2O_RESOURCE_KIND_LIMIT * 2;
 const R2O_RESOURCE_BODY_LIMIT: usize = 32_768;
 const R2O_RESOURCE_TAG_LIMIT: usize = 2048;
 const R2O_RESOURCE_URL_LIMIT: usize = 600;
@@ -39,6 +40,15 @@ impl R2oResourceMemory {
         if hints.len() > R2O_RESOURCE_LIMIT {
             return;
         }
+        let stylesheets = hints
+            .iter()
+            .filter(|hint| r2o_stylesheet_path_ok(&hint.path))
+            .count();
+        if stylesheets > R2O_RESOURCE_KIND_LIMIT
+            || hints.len() - stylesheets > R2O_RESOURCE_KIND_LIMIT
+        {
+            return;
+        }
         for hint in hints {
             if hint.host.is_empty() || !r2o_resource_path_ok(&hint.path) {
                 continue;
@@ -49,7 +59,11 @@ impl R2oResourceMemory {
                 .position(|entry| entry.as_ref().is_some_and(|entry| entry.host == hint.host));
             if existing.is_some_and(|slot| {
                 self.entries[slot].as_ref().is_some_and(|entry| {
-                    entry.proven && entry.expires > now && entry.path != hint.path
+                    entry.expires > now
+                        && entry.path != hint.path
+                        && (entry.proven
+                            || (r2o_stylesheet_path_ok(&entry.path)
+                                && !r2o_stylesheet_path_ok(&hint.path)))
                 })
             }) {
                 continue;
@@ -127,6 +141,7 @@ pub struct R2oResourceScan {
     url_active: bool,
     resources: Vec<R2oResourceHint>,
     document: Option<(String, String)>,
+    scan_head: bool,
 }
 
 impl Default for R2oResourceScan {
@@ -142,6 +157,7 @@ impl Default for R2oResourceScan {
             url_active: false,
             resources: Vec::with_capacity(R2O_RESOURCE_LIMIT),
             document: None,
+            scan_head: true,
         }
     }
 }
@@ -161,7 +177,9 @@ impl R2oResourceScan {
                 break;
             }
             self.seen += 1;
-            self.r2o_feed_url(byte);
+            if self.scan_head {
+                self.r2o_feed_url(byte);
+            }
             if !self.active {
                 if byte == b'<' {
                     self.active = true;
@@ -229,12 +247,13 @@ impl R2oResourceScan {
     }
 
     fn r2o_finish_tag(&mut self) {
-        let tag = self
-            .tag
-            .split(|byte| *byte == 0)
-            .next()
-            .unwrap_or_default()
-            .to_vec();
+        let tag = std::mem::take(&mut self.tag);
+        self.r2o_parse_resource_tag(&tag);
+        self.tag = tag;
+    }
+
+    fn r2o_parse_resource_tag(&mut self, tag: &[u8]) {
+        let tag = tag.split(|byte| *byte == 0).next().unwrap_or_default();
         let name_start = usize::from(tag.starts_with(b"/"));
         let name_len = tag[name_start..]
             .iter()
@@ -250,6 +269,12 @@ impl R2oResourceScan {
             }
             return;
         }
+        let takes_src = [b"script".as_slice(), b"img", b"video", b"audio", b"source"]
+            .iter()
+            .any(|element| r2o_resource_word(name, element));
+        if takes_src && let Some(src) = r2o_tag_resource_attr(tag, name_len, b"src", false) {
+            self.r2o_add_resource_ref(src, true);
+        }
         if r2o_resource_word(name, b"script") {
             self.raw = 1;
             return;
@@ -259,7 +284,7 @@ impl R2oResourceScan {
             return;
         }
         if r2o_resource_word(name, b"body") {
-            self.seen = R2O_RESOURCE_BODY_LIMIT;
+            self.scan_head = false;
             return;
         }
         if r2o_resource_word(name, b"base") {
@@ -267,28 +292,34 @@ impl R2oResourceScan {
             self.document = None;
             return;
         }
-        if !r2o_resource_word(name, b"link") {
-            return;
+        if self.scan_head
+            && r2o_resource_word(name, b"link")
+            && let Some(href) = r2o_tag_resource_attr(tag, name_len, b"href", true)
+        {
+            self.r2o_add_resource_ref(href, false);
         }
-        if let Some(href) = r2o_link_stylesheet_href(&tag, name_len) {
-            if href.starts_with(b"https://") || href.starts_with(b"//") {
-                self.r2o_add_url_bytes(href);
-            } else if let Some((host, directory)) = &self.document {
-                let path = if href.starts_with(b"/") {
-                    std::borrow::Cow::Borrowed(href)
-                } else {
-                    std::borrow::Cow::Owned([directory.as_bytes(), href].concat())
-                };
+    }
+
+    fn r2o_add_resource_ref(&mut self, href: &[u8], asset: bool) {
+        if href.starts_with(b"https://") || href.starts_with(b"//") {
+            self.r2o_add_url_bytes(href, asset);
+        } else if let Some((host, directory)) = &self.document {
+            let path = if href.starts_with(b"/") {
+                std::borrow::Cow::Borrowed(href)
+            } else {
+                std::borrow::Cow::Owned([directory.as_bytes(), href].concat())
+            };
+            if self.r2o_resource_kind_allowed(&path, asset) {
                 Self::r2o_add_resource(&mut self.resources, host.as_bytes(), &path);
             }
         }
     }
 
     fn r2o_add_url(&mut self) {
-        self.r2o_add_url_bytes(&self.url.clone());
+        self.r2o_add_url_bytes(&self.url.clone(), false);
     }
 
-    fn r2o_add_url_bytes(&mut self, url: &[u8]) {
+    fn r2o_add_url_bytes(&mut self, url: &[u8], asset: bool) {
         let host_start = if let Some(host) = url.strip_prefix(b"https://") {
             host
         } else if let Some(host) = url.strip_prefix(b"//") {
@@ -300,7 +331,17 @@ impl R2oResourceScan {
             return;
         };
         let (host, path) = host_start.split_at(path_start);
-        Self::r2o_add_resource(&mut self.resources, host, path);
+        if self.r2o_resource_kind_allowed(path, asset) {
+            Self::r2o_add_resource(&mut self.resources, host, path);
+        }
+    }
+
+    fn r2o_resource_kind_allowed(&self, path: &[u8], asset: bool) -> bool {
+        if r2o_stylesheet_path(path) {
+            self.scan_head
+        } else {
+            asset
+        }
     }
 
     fn r2o_add_resource(resources: &mut Vec<R2oResourceHint>, host: &[u8], path: &[u8]) {
@@ -319,23 +360,54 @@ impl R2oResourceScan {
             }
             normalized_host.push(byte.to_ascii_lowercase());
         }
-        if resources
+        let stylesheet = r2o_stylesheet_path(path);
+        // Ссылки на медиа не вытесняют таблицы стилей из ограниченного списка.
+        let stylesheets = resources
             .iter()
-            .any(|resource| resource.host.as_bytes() == normalized_host.as_slice())
-        {
+            .take_while(|resource| r2o_stylesheet_path_ok(&resource.path))
+            .count();
+        let kind_count = if stylesheet {
+            stylesheets
+        } else {
+            resources.len() - stylesheets
+        };
+        if kind_count >= R2O_RESOURCE_KIND_LIMIT {
             return;
+        }
+        let existing = resources
+            .iter()
+            .position(|resource| resource.host.as_bytes() == normalized_host.as_slice());
+        if let Some(index) = existing {
+            if !stylesheet || index < stylesheets {
+                return;
+            }
+            resources.remove(index);
         }
         if let (Ok(host), Ok(path)) = (
             String::from_utf8(normalized_host),
             String::from_utf8(path.to_vec()),
         ) {
-            resources.push(R2oResourceHint { host, path });
+            let index = if stylesheet {
+                stylesheets
+            } else {
+                resources.len()
+            };
+            resources.insert(index, R2oResourceHint { host, path });
         }
     }
 }
 
 pub fn r2o_resource_path_ok(path: &str) -> bool {
     r2o_resource_path_bytes_ok(path.as_bytes())
+}
+
+pub(crate) fn r2o_stylesheet_path_ok(path: &str) -> bool {
+    r2o_resource_path_ok(path) && r2o_stylesheet_path(path.as_bytes())
+}
+
+fn r2o_stylesheet_path(path: &[u8]) -> bool {
+    let path = path.split(|byte| *byte == b'?').next().unwrap_or(path);
+    path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(b".css")
 }
 
 fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
@@ -361,9 +433,8 @@ fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
     {
         return false;
     }
-    path.len() >= 4
-        && path[path.len() - 4..].eq_ignore_ascii_case(b".css")
-        && query.is_none_or(|query| {
+    if r2o_stylesheet_path(path) {
+        return query.is_none_or(|query| {
             let Some(index) = query.iter().position(|byte| *byte == b'=') else {
                 return false;
             };
@@ -374,13 +445,24 @@ fn r2o_resource_path_bytes_ok(path: &[u8]) -> bool {
                 && version
                     .iter()
                     .all(|byte| byte.is_ascii_digit() || matches!(*byte, b'.' | b'-'))
-        })
+        });
+    }
+    query.is_none()
+        && !path.windows(2).any(|part| part == b"//")
+        && path
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .is_some_and(|segment| !segment.is_empty() && segment[0] != b'.')
 }
 
-fn r2o_link_stylesheet_href(tag: &[u8], name_len: usize) -> Option<&[u8]> {
+fn r2o_tag_resource_attr<'a>(
+    tag: &'a [u8],
+    name_len: usize,
+    attr: &[u8],
+    require_stylesheet: bool,
+) -> Option<&'a [u8]> {
     let mut cursor = name_len;
-    let mut href = None;
-    let mut href_seen = false;
+    let mut found = None;
     let mut rel_seen = false;
     let mut stylesheet = false;
     while cursor < tag.len() {
@@ -398,10 +480,16 @@ fn r2o_link_stylesheet_href(tag: &[u8], name_len: usize) -> Option<&[u8]> {
             cursor += 1;
         }
         let key_end = cursor;
+        let key = &tag[key_start..key_end];
         while cursor < tag.len() && r2o_resource_space(tag[cursor]) {
             cursor += 1;
         }
         if cursor == tag.len() || tag[cursor] != b'=' {
+            if r2o_resource_word(key, attr)
+                || (require_stylesheet && r2o_resource_word(key, b"rel"))
+            {
+                return None;
+            }
             if key_start == cursor {
                 cursor += 1;
             }
@@ -434,14 +522,12 @@ fn r2o_link_stylesheet_href(tag: &[u8], name_len: usize) -> Option<&[u8]> {
         if quote.is_some() {
             cursor += 1;
         }
-        let key = &tag[key_start..key_end];
-        if r2o_resource_word(key, b"href") {
-            if href_seen || value.len() >= 1024 {
+        if r2o_resource_word(key, attr) {
+            if found.is_some() || value.is_empty() || value.len() >= 1024 {
                 return None;
             }
-            href_seen = true;
-            href = Some(value);
-        } else if r2o_resource_word(key, b"rel") {
+            found = Some(value);
+        } else if require_stylesheet && r2o_resource_word(key, b"rel") {
             if rel_seen {
                 return None;
             }
@@ -449,7 +535,11 @@ fn r2o_link_stylesheet_href(tag: &[u8], name_len: usize) -> Option<&[u8]> {
             stylesheet = r2o_resource_word(value, b"stylesheet");
         }
     }
-    if stylesheet && href_seen { href } else { None }
+    if !require_stylesheet || stylesheet {
+        found
+    } else {
+        None
+    }
 }
 
 fn r2o_resource_word(value: &[u8], word: &[u8]) -> bool {
@@ -677,6 +767,46 @@ mod tests {
             "/site.css?v=1%0d%0a",
             "/../site.css?v=1",
             "//other.test/site.css?v=1",
+        ] {
+            assert!(!r2o_resource_path_ok(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn публичные_ресурсы_без_query_не_вытесняют_css() {
+        let mut tap = R2oResourceBodyTap::for_document(false, "example.test", "/index");
+        tap.feed(
+            b"<script src='https://styles.example.net/earlier.js'></script>\
+              <link rel=stylesheet href='https://styles.example.net/site.css?v=3'>\
+              <body><a href='https://nav.example.net/article'>read</a>\
+              https://text.example.net/unloaded.js\
+              <!-- <img src='https://comment.example.net/unloaded.png'> -->\
+              <video src='https://media.example.net/clip.mp4'></video>\
+              <script src='https://code.example.net/public/player'></script>\
+              <img src='https://extra.example.net/extra.png'>",
+        );
+        assert_eq!(
+            tap.resources(),
+            [
+                hint("styles.example.net", "/site.css?v=3"),
+                hint("media.example.net", "/clip.mp4"),
+                hint("code.example.net", "/public/player"),
+            ]
+        );
+        let now = Instant::now();
+        let mut memory = R2oResourceMemory::default();
+        memory.remember_hints(tap.resources(), now);
+        assert_eq!(
+            memory.paths_for_host("media.example.net", now),
+            (None, Some("/clip.mp4".into()))
+        );
+        for invalid in [
+            "/clip.mp4?v=3",
+            "/private//clip.mp4",
+            "/private/..",
+            "/private/./clip.mp4",
+            "/private/",
+            "/",
         ] {
             assert!(!r2o_resource_path_ok(invalid), "{invalid}");
         }

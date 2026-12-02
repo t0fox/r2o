@@ -334,6 +334,7 @@ pub struct R2oRequestPageResponse {
     pub body_expected: u64,
     pub complete: bool,
     pub framing_valid: bool,
+    pub range_expected: Option<u64>,
     pub css_content_type: bool,
     pub cloudflare_challenge: bool,
     pub location: String,
@@ -370,6 +371,7 @@ pub enum R2oRequestPageDecision {
 pub struct R2oRequestPageBudgetState<'a> {
     pub host: &'a str,
     pub initial_path: Option<&'a str>,
+    pub requested_range: bool,
     pub redirects: u32,
     pub tls12: bool,
     pub response: &'a R2oRequestPageResponse,
@@ -447,17 +449,35 @@ pub fn r2o_request_page_budget_from_state(
         );
     }
     if (300..400).contains(&response.status) {
+        if state.requested_range {
+            return r2o_request_page_final(
+                state,
+                R2oRequestPageLevel::Handshake,
+                "перенаправление не подтверждает диапазон исходного ресурса".into(),
+            );
+        }
         let same_origin = r2o_fetch_same_origin_redirect(&response.location, state.host);
         if response.framing_valid
             && state.redirects < 3
             && let Some(next_path) = same_origin.as_ref()
         {
-            if state.initial_path.is_some() && !crate::r2o_resource::r2o_resource_path_ok(next_path)
-            {
+            let stylesheet = state
+                .initial_path
+                .is_some_and(crate::r2o_resource::r2o_stylesheet_path_ok);
+            let valid_path = if stylesheet {
+                crate::r2o_resource::r2o_stylesheet_path_ok(next_path)
+            } else {
+                crate::r2o_resource::r2o_resource_path_ok(next_path)
+            };
+            if state.initial_path.is_some() && !valid_path {
                 return r2o_request_page_final(
                     state,
                     R2oRequestPageLevel::Handshake,
-                    "stylesheet перенаправлен не на ресурс; не подтверждено".into(),
+                    if stylesheet {
+                        "stylesheet перенаправлен не на ресурс; не подтверждено".into()
+                    } else {
+                        "ресурс перенаправлен на неподтверждённый путь".into()
+                    },
                 );
             }
             return R2oRequestPageDecision::Follow(next_path.clone());
@@ -489,8 +509,8 @@ pub fn r2o_request_page_budget_from_state(
         && response.framing_valid
         && state
             .initial_path
-            .is_some_and(crate::r2o_resource::r2o_resource_path_ok)
-        && (response.status != 200 || !response.css_content_type)
+            .is_some_and(crate::r2o_resource::r2o_stylesheet_path_ok)
+        && (!matches!(response.status, 200 | 206) || !response.css_content_type)
     {
         return r2o_request_page_final(
             state,
@@ -498,7 +518,12 @@ pub fn r2o_request_page_budget_from_state(
             format!("HTTP {}: таблица стилей не получена", response.status),
         );
     }
-    if response.status != 0 && response.complete {
+    if response.status != 0
+        && response.complete
+        && response.framing_valid
+        && (!state.requested_range || matches!(response.status, 200 | 206))
+        && (response.status != 206 || response.range_expected == Some(response.body_bytes))
+    {
         return r2o_request_page_final(
             state,
             R2oRequestPageLevel::Application,
@@ -812,6 +837,7 @@ pub fn r2o_fetch_result_is_direct_complete(result: &FetchResult) -> bool {
     (200..300).contains(&result.status)
         && result.complete
         && result.application_verified
+        && !result.r2o_volume_observation.resource_mismatch
         && !matches!(
             result.http_outcome,
             R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
@@ -821,6 +847,7 @@ pub fn r2o_fetch_result_is_direct_complete(result: &FetchResult) -> bool {
 /// Проверяет, можно ли сохранить ресурсы ответа как подсказки планировщика.
 pub fn r2o_fetch_result_can_remember_resources(result: &FetchResult) -> bool {
     (200..300).contains(&result.status)
+        && result.status != 206
         && result.complete
         && !matches!(
             result.http_outcome,
@@ -858,6 +885,25 @@ pub enum R2oFetchEncoding {
     Identity,
     Gzip,
     GzipDeflate,
+    IdentityRange(u64),
+    GzipRange(u64),
+}
+
+impl R2oFetchEncoding {
+    pub fn with_range(self, bytes: Option<u64>) -> Self {
+        match (self, bytes.filter(|&bytes| bytes > 0)) {
+            (Self::Identity, Some(bytes)) => Self::IdentityRange(bytes),
+            (Self::Gzip, Some(bytes)) => Self::GzipRange(bytes),
+            _ => self,
+        }
+    }
+
+    pub fn range_bytes(self) -> Option<u64> {
+        match self {
+            Self::IdentityRange(bytes) | Self::GzipRange(bytes) if bytes > 0 => Some(bytes),
+            _ => None,
+        }
+    }
 }
 
 /// Обычный verifier d2o использует gzip, deflate без выбранного пути.
@@ -901,6 +947,7 @@ pub struct R2oFetchVolumeRxResult {
     pub rx_unmeasured: bool,
     pub rx_tls_unavailable: bool,
     pub measured_path: Option<String>,
+    pub range_bytes: Option<u64>,
     pub retry_path: Option<String>,
     pub failures: Vec<String>,
     pub reason: String,
@@ -1221,7 +1268,13 @@ pub fn r2o_fetch_ech_connected_stream(
     stream: TcpStream,
     ech: &rustls::client::EchConfig,
 ) -> Result<FetchResult, String> {
-    r2o_fetch_ech_connected_stream_with_phase_budget(options, stream, ech, None)
+    r2o_fetch_ech_connected_stream_with_phase_budget(
+        options,
+        stream,
+        ech,
+        None,
+        R2oFetchEncoding::Identity,
+    )
 }
 
 /// Выполнить ECH-проверку с отдельным донорским сроком на TLS и HTTP.
@@ -1236,6 +1289,7 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_timeout(
         stream,
         ech,
         Some(phase_timeout.into()),
+        R2oFetchEncoding::Identity,
     )
 }
 
@@ -1244,6 +1298,7 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
     stream: TcpStream,
     ech: &rustls::client::EchConfig,
     phase_budget: Option<R2oFetchPhaseBudget>,
+    encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
     options.validate()?;
     if phase_budget.is_some_and(|budget| budget.timeout.is_zero()) {
@@ -1265,7 +1320,7 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
         stream,
         address,
         Instant::now(),
-        R2oFetchEncoding::Identity,
+        encoding,
         roots,
         Some(ech),
         None,
@@ -2518,13 +2573,39 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         let location_valid = location_count <= 1
             && (location.is_empty() || !location.bytes().any(|byte| byte <= 0x20 || byte == 0x7f));
         r2o_framing_valid &= location_valid;
+        let requested_range = r2o_encoding.range_bytes().filter(|_| doh_query.is_none());
+        let is_partial_response = parser.status() == 206;
+        let range_expected = if is_partial_response {
+            requested_range.and_then(|bytes| {
+                r2o_fetch_content_range(
+                    headers,
+                    bytes,
+                    body_expected.filter(|_| r2o_body_has_length),
+                )
+            })
+        } else {
+            None
+        };
+        let range_valid = !is_partial_response
+            || range_expected.is_some_and(|expected| {
+                if parser.is_complete() {
+                    parser.body_bytes() == expected
+                } else {
+                    parser.body_bytes() < expected
+                }
+            });
+        r2o_framing_valid &= range_valid;
+        if !range_valid && reason.is_none() {
+            reason = Some("HTTP 206 не соответствует запрошенному диапазону".into());
+        }
+        let body_expected = range_expected.or(body_expected);
         let response_late = overall_elapsed();
         if response_late {
             r2o_local_limit = true;
             reason = Some(R2O_DISCOVERY_EXCHANGE_DEADLINE.into());
         }
         let complete =
-            parser.is_complete() && !parser.is_invalid() && location_valid && !response_late;
+            parser.is_complete() && !parser.is_invalid() && r2o_framing_valid && !response_late;
         let http_reply = r2o_http_reply_classify(
             parser.status(),
             location.as_bytes(),
@@ -2559,11 +2640,15 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             Some(options.path.as_str())
         };
         let stylesheet_probe = doh_query.is_none()
-            && request_page_initial_path.is_some_and(crate::r2o_resource::r2o_resource_path_ok);
+            && request_page_initial_path.is_some_and(crate::r2o_resource::r2o_stylesheet_path_ok);
         let css_content_type = stylesheet_probe && r2o_fetch_css_content_type(headers);
-        let resource_mismatch = stylesheet_probe
-            && parser.headers_complete()
-            && (parser.status() != 200 || !css_content_type);
+        let resource_mismatch = !range_valid
+            || (requested_range.is_some()
+                && parser.headers_complete()
+                && !matches!(parser.status(), 200 | 206))
+            || (stylesheet_probe
+                && parser.headers_complete()
+                && (!matches!(parser.status(), 200 | 206) || !css_content_type));
         let mut request_page_response = None;
         if doh_query.is_none() && !response_late {
             // C `request_page_budget`: уже разобранный ответ решает
@@ -2581,6 +2666,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 body_expected: body_expected.unwrap_or(0),
                 complete,
                 framing_valid: r2o_framing_valid,
+                range_expected,
                 css_content_type,
                 cloudflare_challenge,
                 location: location.clone(),
@@ -2593,6 +2679,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             let page_state = R2oRequestPageBudgetState {
                 host: &options.name,
                 initial_path: request_page_initial_path,
+                requested_range: requested_range.is_some(),
                 redirects,
                 tls12: options.tls12,
                 response: &page_response,
@@ -2688,6 +2775,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     let page_state = R2oRequestPageBudgetState {
                         host: &options.name,
                         initial_path: request_page_initial_path,
+                        requested_range: requested_range.is_some(),
                         redirects,
                         tls12: options.tls12,
                         response: page_response,
@@ -2782,6 +2870,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
 
 fn r2o_fetch_resource_scan_allowed(status: u16, headers: &[u8]) -> bool {
     (200..300).contains(&status)
+        && status != 206
         && header_value(headers, b"content-type").is_some_and(|value| {
             value
                 .split(|byte| *byte == b';')
@@ -2800,6 +2889,54 @@ fn r2o_fetch_css_content_type(headers: &[u8]) -> bool {
             .next()
             .is_some_and(|media_type| trim_ascii(media_type).eq_ignore_ascii_case(b"text/css"))
     }) && types.next().is_none()
+}
+
+fn r2o_fetch_content_range(
+    headers: &[u8],
+    requested: u64,
+    content_length: Option<u64>,
+) -> Option<u64> {
+    let mut ranges = header_values(headers, b"content-range");
+    let range = ranges.next()?;
+    if ranges.next().is_some()
+        || header_values(headers, b"content-type").any(|value| {
+            value
+                .split(|byte| *byte == b';')
+                .next()
+                .is_some_and(|media_type| {
+                    trim_ascii(media_type).eq_ignore_ascii_case(b"multipart/byteranges")
+                })
+        })
+    {
+        return None;
+    }
+    let (unit, range) = std::str::from_utf8(range).ok()?.split_once(' ')?;
+    let (positions, total) = range.split_once('/')?;
+    let (start, end) = positions.split_once('-')?;
+    let decimal = |value: &str| {
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            value.parse::<u64>().ok()
+        } else {
+            None
+        }
+    };
+    if !unit.eq_ignore_ascii_case("bytes") || decimal(start)? != 0 {
+        return None;
+    }
+    let length = decimal(end)?.checked_add(1)?;
+    let total = if total == "*" {
+        None
+    } else {
+        Some(decimal(total)?)
+    };
+    if length > requested
+        || (length != requested && total != Some(length))
+        || total.is_some_and(|total| total < length)
+        || content_length.is_some_and(|content_length| content_length != length)
+    {
+        return None;
+    }
+    Some(length)
 }
 
 fn r2o_fetch_is_cloudflare_challenge(headers: &[u8]) -> bool {
@@ -3203,9 +3340,15 @@ fn r2o_fetch_measure_rx_volume_once(
     }
     let mut r2o_options = options.clone();
     r2o_options.deadline = R2O_D2O_VOLUME_RX_TIMEOUT;
+    let range = (crate::r2o_resource::r2o_resource_path_ok(&options.path)
+        && !crate::r2o_resource::r2o_stylesheet_path_ok(&options.path))
+    .then_some(2 * crate::r2o_volume::R2O_VOLUME_MIN_BYTES);
+    let identity = R2oFetchEncoding::Identity.with_range(range);
+    let gzip = R2oFetchEncoding::Gzip.with_range(range);
+    r2o_result.range_bytes = range;
     let mut r2o_first = match r2o_fetch_rx_probe(
         &r2o_options,
-        R2oFetchEncoding::Identity,
+        identity,
         roots.clone(),
         connect_timeout,
         phase_timeout,
@@ -3245,7 +3388,7 @@ fn r2o_fetch_measure_rx_volume_once(
     std::thread::sleep(R2O_VOLUME_RX_PROBE_GAP);
     let r2o_second = match r2o_fetch_rx_probe(
         &r2o_options,
-        R2oFetchEncoding::Identity,
+        identity,
         roots.clone(),
         connect_timeout,
         phase_timeout,
@@ -3278,7 +3421,7 @@ fn r2o_fetch_measure_rx_volume_once(
         std::thread::sleep(R2O_VOLUME_RX_PROBE_GAP);
         let r2o_third = match r2o_fetch_rx_probe(
             &r2o_options,
-            R2oFetchEncoding::Identity,
+            identity,
             roots.clone(),
             connect_timeout,
             phase_timeout,
@@ -3308,20 +3451,15 @@ fn r2o_fetch_measure_rx_volume_once(
     }
 
     std::thread::sleep(R2O_VOLUME_RX_PROBE_GAP);
-    let r2o_gzip = match r2o_fetch_rx_probe(
-        &r2o_options,
-        R2oFetchEncoding::Gzip,
-        roots,
-        connect_timeout,
-        phase_timeout,
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            r2o_result.failures.push(error.clone());
-            r2o_result.reason = format!("gzip-контроль не завершился: {error}");
-            return r2o_result;
-        }
-    };
+    let r2o_gzip =
+        match r2o_fetch_rx_probe(&r2o_options, gzip, roots, connect_timeout, phase_timeout) {
+            Ok(result) => result,
+            Err(error) => {
+                r2o_result.failures.push(error.clone());
+                r2o_result.reason = format!("gzip-контроль не завершился: {error}");
+                return r2o_result;
+            }
+        };
     r2o_result.evidence = crate::r2o_volume::r2o_volume_rx_evidence(
         &r2o_first_observation,
         &r2o_confirming_observation,
@@ -3969,10 +4107,13 @@ fn build_request(
     request.extend_from_slice(name.as_bytes());
     request.extend_from_slice(b"\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nAccept-Encoding: ");
     request.extend_from_slice(match encoding {
-        R2oFetchEncoding::Identity => b"identity",
-        R2oFetchEncoding::Gzip => b"gzip",
+        R2oFetchEncoding::Identity | R2oFetchEncoding::IdentityRange(_) => b"identity",
+        R2oFetchEncoding::Gzip | R2oFetchEncoding::GzipRange(_) => b"gzip",
         R2oFetchEncoding::GzipDeflate => b"gzip, deflate",
     });
+    if let Some(bytes) = encoding.range_bytes() {
+        request.extend_from_slice(format!("\r\nRange: bytes=0-{}", bytes - 1).as_bytes());
+    }
     request.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
     request
 }
@@ -6048,7 +6189,7 @@ mod tests {
             .map(|encoding| match encoding {
                 R2oFetchEncoding::Identity => "identity",
                 R2oFetchEncoding::Gzip => "gzip",
-                R2oFetchEncoding::GzipDeflate => panic!("неожиданное кодирование layered RX"),
+                other => panic!("неожиданное кодирование layered RX: {other:?}"),
             })
             .collect::<Vec<_>>()
             .join(",");
@@ -6280,6 +6421,196 @@ mod tests {
             r2o_http_reply_classify(301, b"", true, &[], 0).outcome,
             R2oFetchHttpOutcome::Neutral
         );
+    }
+
+    #[test]
+    fn content_range_проверяет_границы_и_длину_представления() {
+        let parse = |value: &str, content_length| {
+            let headers = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: {value}\r\n\r\n");
+            super::r2o_fetch_content_range(headers.as_bytes(), 8, content_length)
+        };
+        assert_eq!(parse("Bytes 0-7/20", Some(8)), Some(8));
+        assert_eq!(parse("bytes 0-7/*", None), Some(8));
+        assert_eq!(parse("bytes 0-3/4", Some(4)), Some(4));
+        for invalid in [
+            "bytes 0-3/*",
+            "bytes 0-3/20",
+            "bytes 1-7/20",
+            "bytes 0-8/20",
+            "bytes 0-7/7",
+            "bytes 0-7/0",
+            "bytes 0-7/+8",
+            "bytes 0-18446744073709551615/*",
+            "bytes 0-7/20, bytes 0-7/20",
+            "bytes 0-7/20\r\nContent-Range: bytes 0-7/20",
+            "bytes 0-7/20\r\nContent-Type: multipart/byteranges; boundary=range",
+        ] {
+            assert_eq!(parse(invalid, None), None, "{invalid}");
+        }
+        assert_eq!(parse("bytes 0-7/20", Some(7)), None);
+    }
+
+    #[test]
+    fn ошибка_отправки_исключает_прикладное_подтверждение() {
+        let response = super::R2oRequestPageResponse {
+            status: 206,
+            body_bytes: 8,
+            body_expected: 8,
+            complete: true,
+            framing_valid: true,
+            range_expected: Some(8),
+            css_content_type: false,
+            cloudflare_challenge: false,
+            location: String::new(),
+            outcome: R2oFetchHttpOutcome::Positive,
+            evidence: String::new(),
+            connection_close: false,
+            local_limit: false,
+            read_error: String::new(),
+        };
+        let state = super::R2oRequestPageBudgetState {
+            host: "localhost",
+            initial_path: Some("/clip.mp4"),
+            requested_range: true,
+            redirects: 0,
+            tls12: false,
+            response: &response,
+            budget: None,
+            write_error: None,
+        };
+        let verdict = |state: &super::R2oRequestPageBudgetState<'_>| {
+            let super::R2oRequestPageDecision::Final(verdict) =
+                super::r2o_request_page_budget_from_state(state)
+            else {
+                panic!("ожидался итог прикладной проверки");
+            };
+            verdict
+        };
+        assert_eq!(
+            verdict(&state).level,
+            super::R2oRequestPageLevel::Application
+        );
+        let failed = verdict(&super::R2oRequestPageBudgetState {
+            write_error: Some("TCP-поток закрылся при записи"),
+            ..state
+        });
+        assert_eq!(failed.level, super::R2oRequestPageLevel::NotMeasured);
+        assert_eq!(
+            failed.budget,
+            crate::r2o_volume::R2oVolumePacketBudget::NotMeasured
+        );
+        assert!(failed.reason.contains("запрос не ушёл"));
+    }
+
+    #[test]
+    fn https_range_требует_свой_запрос_и_полное_тело() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::{net::TcpListener, sync::Arc, thread};
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let server_config = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let full = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/20\r\nContent-Length: 8\r\n\r\n12345678";
+        let cases = [
+            (None, full, 206, false, true),
+            (Some(8), full, 206, true, false),
+            (
+                Some(8),
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/20\r\nContent-Length: 8\r\n\r\n123",
+                206,
+                false,
+                false,
+            ),
+            (
+                Some(8),
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/20\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n0\r\n\r\n",
+                206,
+                true,
+                false,
+            ),
+            (
+                Some(8),
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/20\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n0\r\n\r\n",
+                206,
+                false,
+                true,
+            ),
+            (
+                Some(8),
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n123456789",
+                200,
+                true,
+                false,
+            ),
+            (
+                Some(8),
+                "HTTP/1.1 302 Found\r\nLocation: /another.mp4\r\nContent-Length: 0\r\n\r\n",
+                302,
+                false,
+                true,
+            ),
+        ];
+        let server = thread::spawn(move || {
+            for (range, response, _, _, _) in cases {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut stream = StreamOwned::new(
+                    ServerConnection::new(server_config.clone()).unwrap(),
+                    socket,
+                );
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = std::str::from_utf8(&request).unwrap();
+                assert!(request.starts_with("GET /clip.mp4 HTTP/1.1\r\n"));
+                assert_eq!(
+                    request.contains("\r\nRange: bytes=0-7\r\n"),
+                    range.is_some()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                if response.starts_with("HTTP/1.1 302") {
+                    assert!(!matches!(stream.read(&mut byte), Ok(1)));
+                }
+            }
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            ip: Some(address.ip()),
+            port: address.port(),
+            path: "/clip.mp4".into(),
+            deadline: Duration::from_secs(3),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        for (range, _, status, verified, mismatch) in cases {
+            let encoding = R2oFetchEncoding::Identity.with_range(range);
+            let result = r2o_fetch_with_roots_and_encoding(&options, encoding, roots.clone())
+                .expect("прочитать ответ локального HTTPS-сервера");
+            assert_eq!(result.status, status);
+            assert_eq!(result.application_verified, verified, "{result:?}");
+            assert_eq!(result.r2o_volume_observation.resource_mismatch, mismatch);
+        }
+        server.join().unwrap();
     }
 
     #[test]
@@ -8532,6 +8863,7 @@ mod tests {
                 body_expected,
                 complete,
                 framing_valid,
+                range_expected: None,
                 css_content_type: false,
                 cloudflare_challenge,
                 location: location.into(),
@@ -8562,6 +8894,7 @@ mod tests {
             let state = R2oRequestPageBudgetState {
                 host: "budget.example",
                 initial_path,
+                requested_range: false,
                 redirects: 0,
                 tls12: false,
                 response,

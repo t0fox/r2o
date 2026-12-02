@@ -9704,6 +9704,53 @@ fn r2o_named_https_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool 
 }
 
 #[cfg(unix)]
+fn r2o_discovery_verifies_ranged_transfer(
+    fetch: &r2o_controller::fetch::FetchResult,
+    rx: &r2o_controller::fetch::R2oFetchVolumeRxResult,
+) -> bool {
+    use r2o_controller::r2o_volume::{R2oVolumeRxDomain, R2oVolumeRxEncoding};
+
+    let (Some(range), Some(evidence)) = (rx.range_bytes, rx.evidence.as_ref()) else {
+        return false;
+    };
+    if !r2o_named_https_verified(fetch)
+        || !matches!(fetch.status, 200 | 206)
+        || fetch.r2o_volume_observation.body_encoding != R2oVolumeRxEncoding::Identity
+    {
+        return false;
+    }
+
+    let cut = u64::from(evidence.cut_kb) * 1024;
+    let partials = [&rx.first, &rx.second, &rx.third]
+        .into_iter()
+        .flatten()
+        .filter(|probe| {
+            r2o_controller::r2o_volume::r2o_volume_rx_partial(&probe.r2o_volume_observation)
+        });
+    match evidence.domain {
+        R2oVolumeRxDomain::HttpBody => {
+            let cut_bytes = partials
+                .clone()
+                .map(|probe| probe.body_bytes)
+                .max()
+                .unwrap_or(cut);
+            let expected = partials
+                .filter_map(|probe| probe.body_expected)
+                .max()
+                .map_or(range, |expected| expected.min(range));
+            fetch.body_bytes > cut_bytes && fetch.body_bytes >= expected
+        }
+        R2oVolumeRxDomain::TlsWire => {
+            let cut_bytes = partials
+                .map(|probe| probe.r2o_volume_observation.rx_tls_wire_bytes)
+                .max()
+                .unwrap_or(cut);
+            fetch.r2o_volume_observation.rx_tls_wire_bytes > cut_bytes
+        }
+    }
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_decision(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     applied: bool,
@@ -10597,6 +10644,11 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                                 stream,
                                 config,
                                 Some(phase_budget()),
+                                if request_encoding.range_bytes().is_some() {
+                                    request_encoding
+                                } else {
+                                    r2o_controller::fetch::R2oFetchEncoding::Identity
+                                },
                             )
                         } else {
                             r2o_controller::fetch::r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
@@ -11730,6 +11782,7 @@ fn r2o_discovery_layered_rx_candidate_trials<T>(
     let first_encoding = if layered_rx {
         r2o_controller::fetch::r2o_d2o_layered_rx_candidate_encoding(0)
             .expect("d2o layered RX identity phase")
+            .with_range(request_encoding.range_bytes())
     } else {
         request_encoding
     };
@@ -11748,7 +11801,8 @@ fn r2o_discovery_layered_rx_candidate_trials<T>(
 
     wait_before_next();
     let identity = r2o_controller::fetch::r2o_d2o_layered_rx_candidate_encoding(1)
-        .expect("d2o layered RX repeat phase");
+        .expect("d2o layered RX repeat phase")
+        .with_range(request_encoding.range_bytes());
     let second = run_trial(identity);
     attempts += 1;
     let second_observation = observation(&second);
@@ -11766,7 +11820,8 @@ fn r2o_discovery_layered_rx_candidate_trials<T>(
 
     wait_before_next();
     let gzip = r2o_controller::fetch::r2o_d2o_layered_rx_candidate_encoding(2)
-        .expect("d2o layered RX gzip phase");
+        .expect("d2o layered RX gzip phase")
+        .with_range(request_encoding.range_bytes());
     trial = run_trial(gzip);
     attempts += 1;
     let evidence = observation(&trial).and_then(|gzip| {
@@ -26272,8 +26327,18 @@ fn r2o_discovery_volume_recovery(
     let rx_body_cut = search.rx.evidence.as_ref().is_some_and(|evidence| {
         evidence.domain == r2o_controller::r2o_volume::R2oVolumeRxDomain::HttpBody
     });
+    let range = search
+        .rx
+        .range_bytes
+        .filter(|_| search.rx.evidence.is_some());
+    let verifies_range = |fetch: &r2o_controller::fetch::FetchResult| {
+        range.is_none() || r2o_discovery_verifies_ranged_transfer(fetch, &search.rx)
+    };
     let verifies_transfer = |result: &Result<r2o_controller::fetch::FetchResult, String>,
                              applied| {
+        if range.is_some() && !result.as_ref().is_ok_and(verifies_range) {
+            return false;
+        }
         if rx_body_cut {
             applied && result.as_ref().is_ok_and(r2o_named_https_verified)
         } else {
@@ -26308,7 +26373,8 @@ fn r2o_discovery_volume_recovery(
     let candidate_request_encoding = r2o_controller::fetch::r2o_d2o_volume_candidate_encoding(
         &candidate_probe_path,
         search.rx.evidence.is_some(),
-    );
+    )
+    .with_range(range);
     if rx_body_cut
         && r2o_control_wire() == control::WireProfile::V48
         && !cancel.load(Ordering::Relaxed)
@@ -26333,7 +26399,7 @@ fn r2o_discovery_volume_recovery(
             resource_memory,
             probe_counts.remaining(probe_cap),
             None,
-            r2o_controller::fetch::R2oFetchEncoding::Identity,
+            candidate_request_encoding,
             trial_policy,
         );
         probe_counts.candidates = probe_counts.candidates.saturating_add(trial.probes);
@@ -26354,6 +26420,9 @@ fn r2o_discovery_volume_recovery(
             .max();
         let verified = trial.applied
             && trial.result.as_ref().is_ok_and(|fetch| {
+                if range.is_some() {
+                    return verifies_range(fetch);
+                }
                 r2o_named_https_verified(fetch)
                     && !fetch.gzip
                     && (200..300).contains(&fetch.status)
@@ -26767,6 +26836,7 @@ fn r2o_discovery_volume_recovery(
             tx_ladder_requires_packet_budget,
         ) == R2oFamilyRecoveryDecision::Verified
             && ladder_gate.is_none()
+            && (range.is_none() || result.as_ref().is_ok_and(verifies_range))
             && (!rx_body_cut || result.as_ref().is_ok_and(r2o_named_https_verified));
         live_searches
             .lock()
@@ -47611,9 +47681,7 @@ mod tests {
             .map(|encoding| match encoding {
                 r2o_controller::fetch::R2oFetchEncoding::Identity => "identity",
                 r2o_controller::fetch::R2oFetchEncoding::Gzip => "gzip",
-                r2o_controller::fetch::R2oFetchEncoding::GzipDeflate => {
-                    panic!("обычное кодирование в layered RX")
-                }
+                other => panic!("неожиданное кодирование layered RX: {other:?}"),
             })
             .collect::<Vec<_>>()
             .join(",");
