@@ -698,6 +698,29 @@ pub struct Counts {
     pub worker_oldest_type: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceAdmissionRejection {
+    SameCurrent,
+    SamePending,
+    WorkerBusy,
+    WorkerUnavailable,
+    ActiveTrial,
+    PreviousTrialRetained,
+    Disabled,
+}
+
+const VOICE_REJECTION_CAPACITY: usize = 8;
+
+#[derive(serde::Serialize)]
+struct VoiceAdmissionSample {
+    at: u64,
+    recorder_elapsed_ms: u64,
+    client_port: Option<u16>,
+    server: std::net::SocketAddrV4,
+    reason: VoiceAdmissionRejection,
+}
+
 pub struct Recorder {
     dir: PathBuf,
     run_dir: PathBuf,
@@ -720,6 +743,8 @@ pub struct Recorder {
     events: VecDeque<Value>,
     event_bytes: usize,
     oversized_events: u64,
+    voice_rejection_total: u64,
+    voice_rejections: VecDeque<VoiceAdmissionSample>,
     client_http: VecDeque<Value>,
     samples: VecDeque<Box<RawValue>>,
     limit_total: u64,
@@ -766,6 +791,8 @@ impl Recorder {
             events: VecDeque::new(),
             event_bytes: 0,
             oversized_events: 0,
+            voice_rejection_total: 0,
+            voice_rejections: VecDeque::new(),
             client_http: VecDeque::new(),
             samples: VecDeque::new(),
             limit_total: 0,
@@ -839,6 +866,29 @@ impl Recorder {
 
     pub fn reset_madvise(&mut self) {
         self.madvise = MadviseStats::default();
+    }
+
+    pub fn record_voice_rejection(
+        &mut self,
+        client_port: Option<u16>,
+        server: std::net::SocketAddrV4,
+        reason: VoiceAdmissionRejection,
+    ) {
+        if !self.enabled || self.dir.join("paused").is_file() {
+            return;
+        }
+        self.voice_rejection_total = self.voice_rejection_total.saturating_add(1);
+        if self.voice_rejections.len() == VOICE_REJECTION_CAPACITY {
+            self.voice_rejections.pop_front();
+        }
+        // Пропуски допуска не вытесняют завершённые измерения из основного журнала.
+        self.voice_rejections.push_back(VoiceAdmissionSample {
+            at: unix_seconds(),
+            recorder_elapsed_ms: self.started.elapsed().as_millis() as u64,
+            client_port,
+            server,
+            reason,
+        });
     }
 
     pub fn record(&mut self, mut event: Value) {
@@ -970,6 +1020,8 @@ impl Recorder {
             self.process_growth = std::array::from_fn(|_| Growth::default());
             self.process_cpu = std::array::from_fn(|_| ProcessCpu::default());
             self.event_total = 0;
+            self.voice_rejection_total = 0;
+            self.voice_rejections = VecDeque::new();
             self.sample_total = 0;
             self.limit_total = 0;
             self.memory_total = 0;
@@ -1495,6 +1547,10 @@ impl Recorder {
             "anomalies_overwritten": self.anomaly_total.saturating_sub(self.anomalies.len() as u64),
             "diagnostic_write_failures": self.write_failures,
             "observation_pipeline": {
+                "voice_admission_rejections": {
+                    "total": self.voice_rejection_total,
+                    "recent": self.voice_rejections,
+                },
                 "families": datapath.into_iter().zip(datapath_identity).map(|((family, age, mut value, fresh, reason), identity)| {
                     if let Some(state) = value.as_object_mut() {
                         state.remove("flow_evidence");
@@ -2923,6 +2979,53 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn пропуски_голосовых_замеров_не_вытесняют_результаты_и_сохраняют_порт() {
+        use super::{VOICE_REJECTION_CAPACITY, VoiceAdmissionRejection};
+        use std::time::SystemTime;
+
+        let nonce = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "r2o-voice-admission-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut recorder = Recorder::new(dir.clone(), dir.join("run"));
+        let server = "198.51.100.40:50004".parse().unwrap();
+        recorder.record_voice_rejection(Some(40_001), server, VoiceAdmissionRejection::SameCurrent);
+        assert!(recorder.voice_rejections.is_empty());
+
+        recorder.enabled = true;
+        recorder.record(json!({"outcome":"confirmed"}));
+        for port in 40_010..40_022 {
+            recorder.record_voice_rejection(
+                Some(port),
+                server,
+                VoiceAdmissionRejection::WorkerBusy,
+            );
+        }
+        recorder.record_voice_rejection(Some(40_022), server, VoiceAdmissionRejection::SamePending);
+        fs::write(dir.join("paused"), b"").unwrap();
+        recorder.record_voice_rejection(Some(40_023), server, VoiceAdmissionRejection::SameCurrent);
+
+        assert_eq!(recorder.voice_rejection_total, 13);
+        assert_eq!(recorder.voice_rejections.len(), VOICE_REJECTION_CAPACITY);
+        assert_eq!(recorder.events.len(), 1);
+        assert_eq!(recorder.events[0]["outcome"], "confirmed");
+        let first = serde_json::to_value(recorder.voice_rejections.front().unwrap()).unwrap();
+        let last = serde_json::to_value(recorder.voice_rejections.back().unwrap()).unwrap();
+        assert_eq!(first["client_port"], 40_015);
+        assert_eq!(last["client_port"], 40_022);
+        assert_eq!(last["server"], "198.51.100.40:50004");
+        assert_eq!(last["reason"], "same_pending");
+        assert!(last.get("client").is_none());
+        fs::remove_file(dir.join("paused")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn records_only_while_enabled_and_exports_d2o_ring_shape() {
@@ -2959,6 +3062,11 @@ mod tests {
             recorder.record(json!({"target":format!("target-{id}"),"outcome":"inconclusive"}));
         }
         recorder.record(json!({"target":"я".repeat(200),"outcome":"plan-found"}));
+        recorder.record_voice_rejection(
+            Some(51_002),
+            "198.51.100.40:50004".parse().unwrap(),
+            super::VoiceAdmissionRejection::SameCurrent,
+        );
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
         assert_eq!(report["schema"], 2);
@@ -2982,6 +3090,10 @@ mod tests {
         assert_eq!(report["events"].as_array().unwrap().len(), 64);
         assert_eq!(report["events_overwritten"], 1);
         assert_eq!(report["events"][63]["target"].as_str().unwrap().len(), 254);
+        let voice = &report["observation_pipeline"]["voice_admission_rejections"];
+        assert_eq!(voice["total"], 1);
+        assert_eq!(voice["recent"][0]["reason"], "same_current");
+        assert_eq!(voice["recent"][0]["client_port"], 51_002);
         fs::remove_dir_all(dir).unwrap();
     }
 

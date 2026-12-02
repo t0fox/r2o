@@ -164,6 +164,9 @@ fn install_r2o_controller_signal_handlers() -> std::io::Result<()> {
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 
 #[cfg(unix)]
+use r2o_controller::diagnostics::VoiceAdmissionRejection;
+
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -19083,33 +19086,36 @@ impl R2oVoiceDiscoveryWorker {
         }
     }
 
-    fn queue_with_flow(
+    fn queue_after_new_session_with_flow(
         &mut self,
         target: r2o_controller::voice_discovery::R2oVoiceTarget,
         known_prefix: Option<[u8; 20]>,
         flow: Option<r2o_controller::voice_targets::R2oVoiceTarget>,
         can_start: bool,
-    ) -> bool {
+    ) -> Result<(), VoiceAdmissionRejection> {
+        self.r2o_seen.r2o_remove(&target);
         let r2o_now = std::time::Instant::now();
-        if self.r2o_seen.r2o_contains(&target, r2o_now)
-            || self
-                .schedule
-                .current
-                .as_ref()
-                .is_some_and(|current| current.target == target)
-            || self
-                .schedule
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.target == target)
+        if self
+            .schedule
+            .current
+            .as_ref()
+            .is_some_and(|current| current.target == target)
         {
-            return false;
+            return Err(VoiceAdmissionRejection::SameCurrent);
+        }
+        if self
+            .schedule
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.target == target)
+        {
+            return Err(VoiceAdmissionRejection::SamePending);
         }
         if self
             .schedule
             .should_discard_new_endpoint_while_measuring(!can_start)
         {
-            return false;
+            return Err(VoiceAdmissionRejection::WorkerBusy);
         }
         let r2o_diagnostic_target = r2o_voice_diagnostic_target(&target);
         let mut searches = self
@@ -19139,42 +19145,30 @@ impl R2oVoiceDiscoveryWorker {
             },
         };
         let Some(r2o_dispatch) = self.schedule.offer(r2o_job, can_start) else {
-            return self
-                .schedule
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.target == target);
+            return Ok(());
         };
-        self.r2o_dispatch_voice_job(r2o_dispatch)
+        self.r2o_dispatch_voice_job(r2o_dispatch).map(|_| ())
     }
 
-    fn queue_after_new_session_with_flow(
+    fn r2o_dispatch_voice_job(
         &mut self,
-        target: r2o_controller::voice_discovery::R2oVoiceTarget,
-        known_prefix: Option<[u8; 20]>,
-        flow: Option<r2o_controller::voice_targets::R2oVoiceTarget>,
-        can_start: bool,
-    ) -> bool {
-        self.r2o_seen.r2o_remove(&target);
-        self.queue_with_flow(target, known_prefix, flow, can_start)
-    }
-
-    fn r2o_dispatch_voice_job(&mut self, r2o_job: R2oVoiceDiscoveryJob) -> bool {
+        r2o_job: R2oVoiceDiscoveryJob,
+    ) -> Result<bool, VoiceAdmissionRejection> {
         match self
             .jobs
             .as_ref()
             .expect("живой поток поиска Discord Discovery")
             .try_send(r2o_job)
         {
-            Ok(()) => true,
+            Ok(()) => Ok(true),
             Err(TrySendError::Full(r2o_job)) => {
                 self.schedule.complete(&r2o_job.target);
                 self.schedule.pending = Some(r2o_job);
-                false
+                Ok(false)
             }
             Err(TrySendError::Disconnected(r2o_job)) => {
                 self.schedule.complete(&r2o_job.target);
-                false
+                Err(VoiceAdmissionRejection::WorkerUnavailable)
             }
         }
     }
@@ -19195,7 +19189,7 @@ impl R2oVoiceDiscoveryWorker {
             self.schedule.complete(&r2o_job.target);
             return false;
         }
-        self.r2o_dispatch_voice_job(r2o_job)
+        self.r2o_dispatch_voice_job(r2o_job) == Ok(true)
     }
 
     fn expire_pending(&mut self, now: std::time::Instant) -> Option<R2oVoiceDiscoveryJob> {
@@ -31840,6 +31834,22 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     };
+                    let r2o_flow =
+                        r2o_controller::voice_discovery::r2o_voice_observed_flow_from_event(&event);
+                    let record_rejection =
+                        |diagnostics: &mut Option<r2o_controller::diagnostics::Recorder>,
+                         admission: Result<(), VoiceAdmissionRejection>| {
+                            if let Err(reason) = admission
+                                && let Some(recorder) = diagnostics.as_mut()
+                            {
+                                recorder.record_voice_rejection(
+                                    r2o_flow.map(|flow| flow.client_port),
+                                    r2o_target.server,
+                                    reason,
+                                );
+                            }
+                            admission.is_ok()
+                        };
                     if let Some(r2o_trial) =
                         r2o_take_silent_voice_trial(&mut r2o_voice_trials, &event.key, &r2o_target)
                     {
@@ -31863,7 +31873,7 @@ impl ControlClient {
                                 false
                             }
                         };
-                        let r2o_queued = if r2o_retired {
+                        let admission = if r2o_retired {
                             if let (Some(r2o_worker), Some((_, catalog, _, _))) =
                                 (&mut voice_discovery, &discovery)
                             {
@@ -31871,10 +31881,6 @@ impl ControlClient {
                                     catalog,
                                     *r2o_target.server.ip(),
                                 );
-                                let r2o_flow =
-                                    r2o_controller::voice_discovery::r2o_voice_observed_flow_from_event(
-                                        &event,
-                                    );
                                 r2o_worker.queue_after_new_session_with_flow(
                                     r2o_target,
                                     r2o_known_prefix,
@@ -31882,11 +31888,12 @@ impl ControlClient {
                                     r2o_voice_trial_can_start_search(&r2o_voice_trials),
                                 )
                             } else {
-                                false
+                                Err(VoiceAdmissionRejection::Disabled)
                             }
                         } else {
-                            false
+                            Err(VoiceAdmissionRejection::PreviousTrialRetained)
                         };
+                        let r2o_queued = record_rejection(&mut diagnostics, admission);
                         println!(
                             "голосовой приём не пробил поток {} -> {}:{}; {}",
                             r2o_target.client,
@@ -31903,18 +31910,14 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     }
-                    let r2o_queued = if let (Some(r2o_worker), Some((_, catalog, _, _))) =
+                    let admission = if let (Some(r2o_worker), Some((_, catalog, _, _))) =
                         (&mut voice_discovery, &discovery)
                     {
                         if r2o_voice_target_has_active_trial(&r2o_voice_trials, &r2o_target) {
-                            false
+                            Err(VoiceAdmissionRejection::ActiveTrial)
                         } else {
                             let r2o_known_prefix =
                                 r2o_known_voice_discovery_prefix(catalog, *r2o_target.server.ip());
-                            let r2o_flow =
-                                r2o_controller::voice_discovery::r2o_voice_observed_flow_from_event(
-                                    &event,
-                                );
                             r2o_worker.queue_after_new_session_with_flow(
                                 r2o_target,
                                 r2o_known_prefix,
@@ -31923,8 +31926,9 @@ impl ControlClient {
                             )
                         }
                     } else {
-                        false
+                        Err(VoiceAdmissionRejection::Disabled)
                     };
+                    let r2o_queued = record_rejection(&mut diagnostics, admission);
                     println!(
                         "обнаружен Discord voice {} -> {}:{}; {}",
                         r2o_target.client,
@@ -74540,9 +74544,26 @@ group_block_proven: false,
             thread: None,
         };
         let now = Instant::now();
+        let flow = |client_port| {
+            Some(r2o_controller::voice_targets::R2oVoiceTarget {
+                client_ip: target.client,
+                client_port,
+                server_ip: *target.server.ip(),
+                server_port: target.server.port(),
+                packets: 3,
+                replied: false,
+            })
+        };
         worker.r2o_seen.r2o_insert(target, now);
 
-        assert!(worker.queue_after_new_session_with_flow(target, None, None, false));
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(target, None, flow(51_001), false),
+            Ok(())
+        );
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(target, None, flow(51_002), false),
+            Err(super::VoiceAdmissionRejection::SamePending)
+        );
         assert!(
             worker
                 .schedule
@@ -74580,8 +74601,47 @@ group_block_proven: false,
 
         trials.get_mut(&trial_id).unwrap().response_confirmed = true;
         assert!(worker.release_pending(&trials));
-        assert_eq!(queued.try_recv().unwrap().target, target);
+        let dispatched = queued.try_recv().unwrap();
+        assert_eq!(dispatched.target, target);
+        assert_eq!(dispatched.flow.unwrap().client_port, 51_001);
         assert!(trials.contains_key(&trial_id));
+
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(target, None, flow(51_003), true),
+            Err(super::VoiceAdmissionRejection::SameCurrent)
+        );
+        let mut other = target;
+        other.server.set_port(target.server.port() + 1);
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(other, None, None, true),
+            Err(super::VoiceAdmissionRejection::WorkerBusy)
+        );
+        assert!(queued.try_recv().is_err());
+        assert!(worker.schedule.complete(&target));
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(other, None, None, true),
+            Ok(())
+        );
+        assert_eq!(queued.try_recv().unwrap().target, other);
+
+        assert!(worker.schedule.complete(&other));
+        worker.jobs.as_ref().unwrap().try_send(dispatched).unwrap();
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(target, None, flow(51_004), true),
+            Ok(())
+        );
+        assert!(worker.schedule.current.is_none());
+        assert_eq!(queued.try_recv().unwrap().flow.unwrap().client_port, 51_001);
+        assert!(worker.release_pending(&trials));
+        assert_eq!(queued.try_recv().unwrap().flow.unwrap().client_port, 51_004);
+
+        assert!(worker.schedule.complete(&target));
+        drop(queued);
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(target, None, flow(51_005), true),
+            Err(super::VoiceAdmissionRejection::WorkerUnavailable)
+        );
+        assert!(worker.schedule.current.is_none());
     }
 
     #[cfg(unix)]
