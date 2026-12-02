@@ -72,7 +72,8 @@ use r2o_controller::response::{HttpsProbeState, ResponseOptions, ResponseVerdict
 use r2o_controller::sched_log::r2o_sched_say;
 #[cfg(unix)]
 use r2o_controller::voice_measure::{
-    R2oVoiceMeasurement, R2oVoiceOptions, R2oVoiceVerdict, r2o_measure_voice_for_flow,
+    R2oVoiceFlowMeasurement, R2oVoiceMeasurement, R2oVoiceOptions, R2oVoiceVerdict,
+    r2o_measure_voice_for_flow,
 };
 use r2o_controller::voice_measure::{
     r2o_format_voice_measurement, r2o_measure_voice, r2o_parse_voice_options,
@@ -18554,7 +18555,7 @@ struct R2oVoiceDiscoveryOutcome {
     started_at: std::time::Instant,
     known_prefix: bool,
     result: r2o_controller::voice_discovery::R2oDiscoverySearchResult,
-    fallback: Option<R2oVoiceMeasurement>,
+    fallback: Option<R2oVoiceFlowMeasurement>,
     diagnostic: R2oVoiceDiagnosticContext,
     measured_probe_units: usize,
 }
@@ -18573,13 +18574,71 @@ fn r2o_voice_discovery_probe_units(
 }
 
 #[cfg(unix)]
+fn r2o_add_voice_measurement_diagnostics(
+    event: &mut serde_json::Value,
+    outcome: &R2oVoiceDiscoveryOutcome,
+) {
+    use r2o_controller::voice_discovery::{R2oDiscoveryProbe, R2oDiscoveryVerdict};
+    use serde_json::json;
+
+    let result = &outcome.result;
+    let (verdict, reason) = match &result.verdict {
+        R2oDiscoveryVerdict::Continue => ("continue", "Зонд роутера не получил ответа"),
+        R2oDiscoveryVerdict::Clear => ("clear", "Зонд роутера получил полную серию ответов"),
+        R2oDiscoveryVerdict::Flaky => ("flaky", "Граница обрыва на зондах роутера не повторилась"),
+        R2oDiscoveryVerdict::Unmeasured => (
+            "unmeasured",
+            result
+                .error
+                .as_deref()
+                .unwrap_or("Не удалось измерить обмен зонда роутера"),
+        ),
+        R2oDiscoveryVerdict::Blocked { .. } => ("blocked", "Зонд подтвердил кандидата"),
+    };
+    let probe = |probe: &R2oDiscoveryProbe| {
+        json!({
+            "sent": probe.sent,
+            "protocol_replies": probe.received,
+            "local_error": probe.local_error,
+            "marked": probe.marked,
+        })
+    };
+    let trace = &result.trace;
+    let fallback = outcome.fallback.as_ref();
+    let router_sent = r2o_voice_discovery_probe_units(trace);
+    let fallback_probes = fallback.map_or(0, |fallback| fallback.measurement.probes);
+    event["measurement_probes"] = json!(router_sent.saturating_add(fallback_probes as usize));
+    event["reason"] =
+        json!(fallback.map_or(reason, |fallback| fallback.measurement.reason.as_str()));
+    event["reason_source"] = json!("voice-measurement");
+    event["voice_measurement"] = json!({
+        "router_probe": {
+            "verdict": verdict,
+            "sent": router_sent,
+            "known_prefix": trace.known_prefix_probe.as_ref().map(probe),
+            "direct": trace.direct_probes.iter().map(probe).collect::<Vec<_>>(),
+            "candidate": trace.candidate_probes.iter().map(probe).collect::<Vec<_>>(),
+        },
+        "client_conntrack": fallback.map(|fallback| {
+            json!({
+                "port": fallback.client_port,
+                "found": fallback.observed.is_some(),
+                "packets": fallback.observed.map(|flow| flow.packets),
+                "replied": fallback.observed.map(|flow| flow.replied),
+            })
+        }),
+        "fallback_probes": fallback.map(|fallback| fallback.measurement.probes),
+    });
+}
+
+#[cfg(unix)]
 fn r2o_voice_fallback_after_discovery<F>(
     r2o_result: &r2o_controller::voice_discovery::R2oDiscoverySearchResult,
     r2o_flow: Option<r2o_controller::voice_targets::R2oVoiceTarget>,
     r2o_fallback: F,
-) -> Option<R2oVoiceMeasurement>
+) -> Option<R2oVoiceFlowMeasurement>
 where
-    F: FnOnce(r2o_controller::voice_targets::R2oVoiceTarget) -> R2oVoiceMeasurement,
+    F: FnOnce(r2o_controller::voice_targets::R2oVoiceTarget) -> R2oVoiceFlowMeasurement,
 {
     if !matches!(
         r2o_result.verdict,
@@ -18588,6 +18647,103 @@ where
         return None;
     }
     Some(r2o_fallback(r2o_flow?))
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn голосовой_отчёт_различает_зонд_роутера_и_ответ_клиенту() {
+    use r2o_controller::voice_discovery::{
+        R2oDiscoveryProbe, R2oDiscoverySearchResult, R2oDiscoveryTrace, R2oDiscoveryVerdict,
+        R2oVoiceTarget,
+    };
+    use serde_json::json;
+
+    let now = std::time::Instant::now();
+    let target = R2oVoiceTarget {
+        client: "192.0.2.10".parse().unwrap(),
+        server: "198.51.100.40:50004".parse().unwrap(),
+    };
+    let mut outcome = R2oVoiceDiscoveryOutcome {
+        target,
+        started_at: now,
+        known_prefix: false,
+        result: R2oDiscoverySearchResult {
+            trace: R2oDiscoveryTrace {
+                known_prefix: None,
+                known_prefix_probe: None,
+                direct_probes: vec![R2oDiscoveryProbe {
+                    sent: 12,
+                    received: 11,
+                    marked: true,
+                    local_error: false,
+                }],
+                candidate_prefix: None,
+                candidate_probes: vec![],
+            },
+            verdict: R2oDiscoveryVerdict::Flaky,
+            error: None,
+        },
+        fallback: None,
+        diagnostic: R2oVoiceDiagnosticContext {
+            report_id: None,
+            queued_at: now,
+            started_at: Some(now),
+            probe_units: 0,
+        },
+        measured_probe_units: 0,
+    };
+    let mut event =
+        json!({"outcome": "inconclusive", "probe_units": 0, "client_application_result": null});
+    r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
+    assert_eq!(event["measurement_probes"], 12);
+    assert_eq!(event["probe_units"], 0);
+    assert_eq!(event["outcome"], "inconclusive");
+    assert!(event["client_application_result"].is_null());
+    assert!(event["voice_measurement"]["client_conntrack"].is_null());
+    assert_eq!(
+        event["voice_measurement"]["router_probe"]["direct"][0]["protocol_replies"],
+        11
+    );
+
+    outcome.result.verdict = R2oDiscoveryVerdict::Continue;
+    outcome.result.trace.direct_probes[0].sent = 1;
+    outcome.result.trace.direct_probes[0].received = 0;
+    let observation = r2o_controller::voice_targets::R2oVoiceTarget {
+        server_ip: *target.server.ip(),
+        server_port: target.server.port(),
+        client_ip: target.client,
+        client_port: 51_234,
+        packets: 3,
+        replied: false,
+    };
+    outcome.fallback = Some(R2oVoiceFlowMeasurement {
+        measurement: R2oVoiceMeasurement {
+            verdict: R2oVoiceVerdict::Unmeasured,
+            reason: "Отправлено три пакета, ответов пока нет".into(),
+            address: Some(target.server),
+            probes: 0,
+            marked: true,
+            discovery_verified: false,
+            discovery_prefix: None,
+            arm: None,
+        },
+        client_port: observation.client_port,
+        observed: Some(observation),
+    });
+    r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
+    assert_eq!(event["measurement_probes"], 1);
+    assert_eq!(event["reason"], "Отправлено три пакета, ответов пока нет");
+    assert_eq!(
+        event["voice_measurement"]["client_conntrack"],
+        json!({"port": 51_234, "found": true, "packets": 3, "replied": false}),
+    );
+
+    outcome.fallback.as_mut().unwrap().observed = None;
+    r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
+    assert_eq!(
+        event["voice_measurement"]["client_conntrack"],
+        json!({"port": 51_234, "found": false, "packets": null, "replied": null}),
+    );
 }
 
 #[cfg(unix)]
@@ -18838,9 +18994,9 @@ impl R2oVoiceDiscoveryWorker {
                     (
                         r2o_controller::voice_discovery::R2oDiscoveryVerdict::Continue,
                         Some(fallback),
-                    ) if fallback.verdict == R2oVoiceVerdict::Blocked => {
+                    ) if fallback.measurement.verdict == R2oVoiceVerdict::Blocked => {
                         r2o_voice_discovery_probe_units(&r2o_result.trace)
-                            .saturating_add(fallback.probes as usize)
+                            .saturating_add(fallback.measurement.probes as usize)
                     }
                     _ => 0,
                 };
@@ -19013,14 +19169,20 @@ impl R2oVoiceDiscoveryWorker {
             .searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        r2o_voice_outcome_diagnostic_event(
+        let mut event = r2o_voice_outcome_diagnostic_event(
             &searches,
             &outcome.target,
             outcome.known_prefix,
             &outcome.result.verdict,
-            outcome.fallback.as_ref(),
+            outcome
+                .fallback
+                .as_ref()
+                .map(|fallback| &fallback.measurement),
             std::time::Instant::now(),
-        )
+        )?;
+        drop(searches);
+        r2o_add_voice_measurement_diagnostics(&mut event, outcome);
+        Some(event)
     }
 }
 
@@ -30346,7 +30508,11 @@ impl ControlClient {
                         r2o_outcome.result.verdict,
                         r2o_controller::voice_discovery::R2oDiscoveryVerdict::Continue
                     ) {
-                        if let Some(r2o_fallback) = r2o_outcome.fallback.as_ref() {
+                        if let Some(r2o_fallback) = r2o_outcome
+                            .fallback
+                            .as_ref()
+                            .map(|fallback| &fallback.measurement)
+                        {
                             if r2o_fallback.verdict == R2oVoiceVerdict::Blocked {
                                 if let Some(r2o_arm) = r2o_fallback.arm {
                                     if r2o_voice_trials
@@ -73469,19 +73635,23 @@ group_block_proven: false,
         let calls = AtomicUsize::new(0);
         let fallback = super::r2o_voice_fallback_after_discovery(&discovery, Some(flow), |_| {
             calls.fetch_add(1, Ordering::Relaxed);
-            r2o_controller::voice_measure::R2oVoiceMeasurement {
-                verdict: r2o_controller::voice_measure::R2oVoiceVerdict::Blocked,
-                reason: "target STUN silent; public control answers".into(),
-                address: Some("198.51.100.20:50004".parse().unwrap()),
-                probes: 6,
-                marked: true,
-                discovery_verified: false,
-                discovery_prefix: None,
-                arm: None,
+            r2o_controller::voice_measure::R2oVoiceFlowMeasurement {
+                measurement: r2o_controller::voice_measure::R2oVoiceMeasurement {
+                    verdict: r2o_controller::voice_measure::R2oVoiceVerdict::Blocked,
+                    reason: "target STUN silent; public control answers".into(),
+                    address: Some("198.51.100.20:50004".parse().unwrap()),
+                    probes: 6,
+                    marked: true,
+                    discovery_verified: false,
+                    discovery_prefix: None,
+                    arm: None,
+                },
+                client_port: flow.client_port,
+                observed: Some(flow),
             }
         });
         assert_eq!(
-            fallback.map(|result| result.verdict),
+            fallback.map(|result| result.measurement.verdict),
             Some(r2o_controller::voice_measure::R2oVoiceVerdict::Blocked)
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);

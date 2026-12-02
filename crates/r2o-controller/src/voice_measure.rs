@@ -51,6 +51,12 @@ pub struct R2oVoiceMeasurement {
     pub arm: Option<R2oVoiceArm>,
 }
 
+pub struct R2oVoiceFlowMeasurement {
+    pub measurement: R2oVoiceMeasurement,
+    pub client_port: u16,
+    pub observed: Option<R2oVoiceTarget>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oVoiceOptions {
     pub address: Option<SocketAddrV4>,
@@ -257,13 +263,13 @@ pub fn r2o_measure_voice(r2o_options: &R2oVoiceOptions) -> R2oVoiceMeasurement {
 pub fn r2o_measure_voice_for_flow(
     r2o_options: &R2oVoiceOptions,
     r2o_flow: R2oVoiceTarget,
-) -> R2oVoiceMeasurement {
+) -> R2oVoiceFlowMeasurement {
     let r2o_address = r2o_voice_target_address(&r2o_flow);
     let r2o_current_target =
         r2o_read_exact_voice_target(r2o_options.conntrack_path.as_deref(), r2o_flow);
     let r2o_observation =
         r2o_voice_observation(r2o_address, Some(r2o_flow), r2o_current_target.as_slice());
-    r2o_evaluate_voice(
+    let measurement = r2o_evaluate_voice(
         r2o_options,
         r2o_address,
         r2o_observation,
@@ -271,7 +277,12 @@ pub fn r2o_measure_voice_for_flow(
         |r2o_server, r2o_wait, r2o_mark, r2o_arm| {
             r2o_ask_voice_with_arm(r2o_server, r2o_wait, r2o_mark, r2o_arm)
         },
-    )
+    );
+    R2oVoiceFlowMeasurement {
+        measurement,
+        client_port: r2o_flow.client_port,
+        observed: r2o_current_target,
+    }
 }
 
 pub fn r2o_measured_voice_arm_plan_text(r2o_arm: R2oVoiceArm) -> Result<String, String> {
