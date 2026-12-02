@@ -264,7 +264,12 @@ fn connect_socket(fd: libc::c_int, address: SocketAddr) -> io::Result<libc::c_in
     }
 }
 
-fn connect_until(fd: libc::c_int, address: SocketAddr, timeout: Duration) -> io::Result<bool> {
+fn connect_until(
+    fd: libc::c_int,
+    address: SocketAddr,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<bool> {
     if connect_socket(fd, address)? == 0 {
         return Ok(true);
     }
@@ -276,7 +281,7 @@ fn connect_until(fd: libc::c_int, address: SocketAddr, timeout: Duration) -> io:
         return Err(error);
     }
     let deadline = Instant::now() + timeout;
-    if !poll_until(fd, libc::POLLOUT, deadline)? {
+    if !poll_until(fd, libc::POLLOUT, deadline, cancel)? {
         return Ok(false);
     }
     let mut socket_error: libc::c_int = 0;
@@ -597,7 +602,7 @@ fn https_socket(
         return Err(HttpsProbeState::Unconfirmed);
     }
     let stream = TcpStream::from(socket);
-    match connect_until(stream.as_raw_fd(), address, timeout) {
+    match connect_until(stream.as_raw_fd(), address, timeout, None) {
         Ok(true) => {}
         Ok(false) => return Err(HttpsProbeState::Unconfirmed),
         Err(error) => {
@@ -774,7 +779,7 @@ fn dial_marked_mode(
     mark: Option<u32>,
     require_mark: bool,
 ) -> Result<(OwnedFd, SocketAddr), ProbeError> {
-    dial_probe_target_mode(target, timeout, mark, require_mark)
+    dial_probe_target_mode(target, timeout, mark, require_mark, None)
 }
 
 /// C `dial_marked`: режим без обязательной метки.
@@ -784,15 +789,16 @@ fn dial_marked(
     timeout: Duration,
     mark: Option<u32>,
 ) -> Result<(OwnedFd, SocketAddr), ProbeError> {
-    dial_probe_target_mode(target, timeout, mark, false)
+    dial_probe_target_mode(target, timeout, mark, false, None)
 }
 
 fn dial_probe_target(
     target: &ProbeTarget,
     timeout: Duration,
     mark: Option<u32>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(OwnedFd, SocketAddr), ProbeError> {
-    dial_probe_target_mode(target, timeout, mark, false)
+    dial_probe_target_mode(target, timeout, mark, false, cancel)
 }
 
 /// C `dial_marked_mode`: `require_mark` различает отказ `SO_MARK` от отказа
@@ -802,13 +808,21 @@ fn dial_probe_target_mode(
     timeout: Duration,
     mark: Option<u32>,
     require_mark: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(OwnedFd, SocketAddr), ProbeError> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(ProbeError::Local("context canceled".into()));
+    }
     let ipv6 = target.host.contains(':');
     let addresses = (&target.host[..], target.port)
         .to_socket_addrs()
         .map_err(|error| ProbeError::Transport(format!("dial tcp: {error}")))?;
     let mut last_failure = None;
     for address in addresses.filter(|address| address.is_ipv6() == ipv6) {
+        if cancelled() {
+            return Err(ProbeError::Local("context canceled".into()));
+        }
         let socket =
             match probe_socket_with_mark(address, mark.unwrap_or(BYPASS_MARK), require_mark) {
                 Ok(socket) => socket,
@@ -817,7 +831,11 @@ fn dial_probe_target_mode(
                     continue;
                 }
             };
-        match connect_until(socket.as_raw_fd(), address, timeout) {
+        let connected = connect_until(socket.as_raw_fd(), address, timeout, cancel);
+        if cancelled() {
+            return Err(ProbeError::Local("context canceled".into()));
+        }
+        match connected {
             Ok(true) => return Ok((socket, address)),
             Ok(false) => last_failure = Some(Ok(())),
             Err(error) => last_failure = Some(Err(error)),
@@ -874,7 +892,7 @@ pub(crate) fn probe_tcp_control_peer(
         host: peer.ip().to_string(),
         port: peer.port(),
     };
-    let _ = dial_probe_target(&target, timeout, mark)?;
+    let _ = dial_probe_target(&target, timeout, mark, None)?;
     Ok(())
 }
 
@@ -914,7 +932,9 @@ pub(crate) fn probe_trigger(
         );
     }
 
-    let (socket, _) = dial_probe_target(target, timeout, mark)?;
+    // У разрезанной пробы отмена между фрагментами сохраняет уже отправленную часть.
+    let connect_cancel = if cuts.is_empty() { cancel } else { None };
+    let (socket, _) = dial_probe_target(target, timeout, mark, connect_cancel)?;
     let fd = socket.as_raw_fd();
     let expected_mark = mark.unwrap_or(BYPASS_MARK);
     let marked =
@@ -1043,7 +1063,7 @@ pub(crate) fn probe_neutral_ack(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let (socket, _) = dial_probe_target(target, timeout, mark)?;
+        let (socket, _) = dial_probe_target(target, timeout, mark, None)?;
         let fd = socket.as_raw_fd();
         unacked_bytes(fd)
             .map_err(|error| ProbeError::Local(format!("очередь отправки не читается: {error}")))?;
@@ -1073,6 +1093,7 @@ pub(crate) fn probe_neutral_ack(
                 fd,
                 libc::POLLIN,
                 Instant::now() + remaining.min(Duration::from_millis(20)),
+                None,
             )
             .map_err(|error| ProbeError::Local(format!("ошибка ожидания TCP ACK: {error}")))?
             {
@@ -1113,36 +1134,24 @@ fn unacked_bytes(fd: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-fn poll_until(fd: libc::c_int, events: libc::c_short, deadline: Instant) -> io::Result<bool> {
+fn poll_until(
+    fd: libc::c_int,
+    events: libc::c_short,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<bool> {
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Ok(false);
         }
-        let millis = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(i32::MAX as u128) as i32;
-        let mut descriptor = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut descriptor, 1, millis) };
-        if result == 0 {
-            return Ok(false);
+        let wait_until = cancel.map_or(deadline, |_| {
+            deadline.min(Instant::now() + PROBE_CANCEL_INTERVAL)
+        });
+        match poll_once(fd, events, wait_until) {
+            Ok(false) if wait_until < deadline => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if descriptor.revents & libc::POLLNVAL != 0 {
-            return Err(io::Error::other("poll reported an invalid socket"));
-        }
-        return Ok(true);
     }
 }
 
@@ -1802,6 +1811,57 @@ mod tcp_split_transport_tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn отмена_прерывает_ожидание_tcp_подключения() {
+        use std::net::TcpStream;
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = TcpStream::connect(address).unwrap();
+        let saturated = TcpStream::connect_timeout(&address, Duration::from_millis(150));
+        assert_eq!(saturated.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+
+        let cancelled = AtomicBool::new(false);
+        let (result, delay) = thread::scope(|scope| {
+            let cancel = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(200));
+                let at = Instant::now();
+                cancelled.store(true, Ordering::Relaxed);
+                at
+            });
+            let result = probe_trigger(
+                &ProbeTarget {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                },
+                &Trigger {
+                    name: "fixture".into(),
+                    payload: b"PING".to_vec(),
+                    accept: Accept::Any,
+                },
+                &[],
+                Duration::ZERO,
+                Duration::from_secs(6),
+                Some(0),
+                true,
+                None,
+                Some(&cancelled),
+            );
+            let completed = Instant::now();
+            (
+                result,
+                completed.saturating_duration_since(cancel.join().unwrap()),
+            )
+        });
+
+        println!("TCP_CONNECT_CANCEL_MS={}", delay.as_millis());
+        assert!(matches!(result, Err(ProbeError::Local(error)) if error == "context canceled"));
+        assert!(delay < Duration::from_secs(2), "{delay:?}");
+    }
+
+    #[test]
     fn socket_split_gap_counts_against_the_donor_probe_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2147,19 +2207,24 @@ mod connect_bounded_tests {
         let mut output = String::new();
 
         let fd = socket();
-        let success = connect_until(fd.as_raw_fd(), address, Duration::from_millis(1000))
+        let success = connect_until(fd.as_raw_fd(), address, Duration::from_millis(1000), None)
             .is_ok_and(|connected| connected);
         output.push_str(&format!("success {}\n", u8::from(success)));
         drop(fd);
         drop(listener);
 
         let refused_fd = socket();
-        let refused = connect_until(refused_fd.as_raw_fd(), address, Duration::from_millis(1000))
-            .is_ok_and(|connected| connected);
+        let refused = connect_until(
+            refused_fd.as_raw_fd(),
+            address,
+            Duration::from_millis(1000),
+            None,
+        )
+        .is_ok_and(|connected| connected);
         output.push_str(&format!("refused {}\n", if refused { 1 } else { -1 }));
         drop(refused_fd);
 
-        let badfd = connect_until(-1, address, Duration::from_millis(1000))
+        let badfd = connect_until(-1, address, Duration::from_millis(1000), None)
             .is_ok_and(|connected| connected);
         output.push_str(&format!("badfd {}\n", if badfd { 1 } else { -1 }));
 
