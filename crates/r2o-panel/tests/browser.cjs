@@ -991,13 +991,13 @@ esac
     const row = [...document.querySelectorAll('.search')].find(item => item.querySelector('.search-target')?.textContent === 'failed.example');
     const details = row.querySelector('.search-plan-details');
     return row.dataset.callState === 'running' && row.dataset.stage === '5'
-      && row.querySelector('.search-phase').textContent === 'Проверяем рецепт'
-      && row.querySelector('.search-meta').textContent.includes('Рецепт из истории')
+      && row.querySelector('.search-phase').textContent === 'Проверяем план по сохранённым параметрам'
+      && row.querySelector('.search-meta').textContent.includes('Параметры плана из истории')
       && row.querySelector('.search-stage-code').hidden
       && details.dataset.label === 'Исполнен на пробе' && !details.open
       && details.querySelector('.search-plan-summary').textContent === 'Заполнение · Наложение TCP'
       && details.querySelector('.candidate-facts').textContent.includes('План пробы');
-  })()`), "рецепт выбран, исполнение пробы не завершает поиск");
+  })()`), "выбраны параметры из истории, исполнение пробы не завершает поиск");
   Object.assign(closed, {
     phase: "подбор завершился без сохранения плана", outcome: "closed", completed_at: new Date().toISOString(),
     candidate: "", plan: "", probe_applied: false,

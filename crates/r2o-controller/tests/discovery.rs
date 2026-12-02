@@ -212,17 +212,28 @@ fn repeated_measurement_updates_one_binding_and_keeps_other_shapes_independent()
     let legacy_id = add_measured_binding(&mut catalog, &legacy, PLAN_TEXT, 1_800_000_002).unwrap();
 
     assert_eq!(modern_id, same_id);
-    assert_ne!(modern_id, legacy_id);
+    assert_eq!(modern_id, legacy_id);
     assert!(has_usable_binding(&catalog, &modern));
     assert!(has_usable_binding(&catalog, &legacy));
     assert_eq!(catalog.boxes.len(), 1);
     let record = &catalog.boxes[0];
-    assert_eq!(record.plans.len(), 2);
+    assert_eq!(record.plans.len(), 1);
+    assert_eq!(record.plans[0].id, modern_id);
+    assert_eq!(record.plans[0].successes, 3);
     assert_eq!(record.bindings.len(), 2);
-    for (shape, id) in [(SHAPE_MODERN, &modern_id), (SHAPE_LEGACY, &legacy_id)] {
-        assert!(record.bindings.iter().any(|binding| {
-            binding.enabled && binding.shape == shape && &binding.plan_id == id
-        }));
+    for (shape, successes, confirmed) in [
+        (SHAPE_MODERN, 2, 1_800_000_001),
+        (SHAPE_LEGACY, 1, 1_800_000_002),
+    ] {
+        let binding = record
+            .bindings
+            .iter()
+            .find(|binding| binding.shape == shape)
+            .unwrap();
+        assert!(binding.enabled);
+        assert_eq!(binding.plan_id, modern_id);
+        assert_eq!(binding.successes, successes);
+        assert_eq!(binding.confirmed, confirmed);
     }
 }
 
