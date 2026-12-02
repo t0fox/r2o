@@ -18419,22 +18419,22 @@ fn r2o_discovery_failure_retry_due_after(
 #[cfg(unix)]
 fn r2o_run_with_deadline<T>(
     worker_cancel: Arc<AtomicBool>,
-    lifetime: std::time::Duration,
+    r2o_deadline: std::time::Instant,
     run: impl FnOnce(Arc<AtomicBool>) -> T,
 ) -> (T, bool) {
-    let r2o_deadline = std::time::Instant::now() + lifetime;
+    let expired = std::time::Instant::now() >= r2o_deadline;
+    if expired || worker_cancel.load(Ordering::Relaxed) {
+        let result = run(Arc::new(AtomicBool::new(true)));
+        return (result, expired && !worker_cancel.load(Ordering::Relaxed));
+    }
     let r2o_task_cancel = Arc::new(AtomicBool::new(false));
     let r2o_watch_cancel = Arc::clone(&r2o_task_cancel);
     let r2o_worker_cancel = Arc::clone(&worker_cancel);
     let (r2o_stop_sender, r2o_stop_receiver) = std::sync::mpsc::channel();
     let r2o_watch = std::thread::spawn(move || {
         loop {
-            if r2o_worker_cancel.load(Ordering::Relaxed) {
-                r2o_watch_cancel.store(true, Ordering::Relaxed);
-                break;
-            }
             let r2o_now = std::time::Instant::now();
-            if r2o_now > r2o_deadline {
+            if r2o_worker_cancel.load(Ordering::Relaxed) || r2o_now >= r2o_deadline {
                 r2o_watch_cancel.store(true, Ordering::Relaxed);
                 break;
             }
@@ -18448,9 +18448,13 @@ fn r2o_run_with_deadline<T>(
         }
     });
 
+    // Срок может истечь, пока ОС запускает поток таймера.
+    if worker_cancel.load(Ordering::Relaxed) || std::time::Instant::now() >= r2o_deadline {
+        r2o_task_cancel.store(true, Ordering::Relaxed);
+    }
     let r2o_result = run(Arc::clone(&r2o_task_cancel));
     let r2o_timed_out =
-        std::time::Instant::now() > r2o_deadline && !worker_cancel.load(Ordering::Relaxed);
+        std::time::Instant::now() >= r2o_deadline && !worker_cancel.load(Ordering::Relaxed);
     let _ = r2o_stop_sender.send(());
     let _ = r2o_watch.join();
     (r2o_result, r2o_timed_out)
@@ -19920,10 +19924,8 @@ impl DiscoveryWorker {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .begin_ask_run(&target);
-                let (base, _) = r2o_run_with_deadline(
-                    Arc::clone(&cancel),
-                    runner_deadline.saturating_duration_since(std::time::Instant::now()),
-                    |task_cancel| {
+                let (base, _) =
+                    r2o_run_with_deadline(Arc::clone(&cancel), runner_deadline, |task_cancel| {
                         let mut options = base_options;
                         options.cancel = Some(task_cancel);
                         r2o_controller::classify::run_base_with_backend_progress(
@@ -19933,8 +19935,7 @@ impl DiscoveryWorker {
                             &mut r2o_controller::classify::TcpProbeBackend,
                             &mut progress,
                         )
-                    },
-                );
+                    });
                 base_probes = base.probes;
                 runner_searches
                     .lock()
@@ -27130,24 +27131,20 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
     let bridge_trigger = bridge.trigger.expect("bridge_input успешен без trigger");
     let bridge_addr = bridge.addr;
     let bridge_options = bridge.options;
-    let (mut result, timed_out) = r2o_run_with_deadline(
-        cancel,
-        deadline.saturating_duration_since(std::time::Instant::now()),
-        |task_cancel| {
-            let mut options = bridge_options;
-            options.cancel = Some(task_cancel);
-            options.seed_whole = seed_whole;
-            options.run_checkpoint = run_checkpoint;
-            options.probe_limit = probe_limit;
-            classify_run_with_progress(
-                &bridge_addr,
-                &bridge_trigger,
-                options,
-                &mut r2o_controller::classify::TcpProbeBackend,
-                progress,
-            )
-        },
-    );
+    let (mut result, timed_out) = r2o_run_with_deadline(cancel, deadline, |task_cancel| {
+        let mut options = bridge_options;
+        options.cancel = Some(task_cancel);
+        options.seed_whole = seed_whole;
+        options.run_checkpoint = run_checkpoint;
+        options.probe_limit = probe_limit;
+        classify_run_with_progress(
+            &bridge_addr,
+            &bridge_trigger,
+            options,
+            &mut r2o_controller::classify::TcpProbeBackend,
+            progress,
+        )
+    });
     let out_of_probes = result.probes >= probe_limit;
     let timed_out = timed_out || out_of_probes;
     let raw_evidence = result
@@ -71083,7 +71080,7 @@ group_block_proven: false,
         let worker_cancel = std::sync::Arc::new(AtomicBool::new(false));
         let (cancelled, expired) = super::r2o_run_with_deadline(
             std::sync::Arc::clone(&worker_cancel),
-            Duration::from_millis(20),
+            Instant::now() + Duration::from_millis(20),
             |task_cancel| {
                 let limit = Instant::now() + Duration::from_secs(1);
                 while !task_cancel.load(Ordering::Relaxed) && Instant::now() < limit {
@@ -71095,6 +71092,27 @@ group_block_proven: false,
 
         assert!(cancelled);
         assert!(expired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_новый_замер_сразу_видит_отмену_или_истёкший_срок() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        for (worker_stopped, deadline, expected_expired) in [
+            (false, now, true),
+            (true, now + Duration::from_secs(5), false),
+        ] {
+            let worker_cancel = std::sync::Arc::new(AtomicBool::new(worker_stopped));
+            let (cancelled_at_entry, expired) =
+                super::r2o_run_with_deadline(worker_cancel, deadline, |task_cancel| {
+                    task_cancel.load(Ordering::Relaxed)
+                });
+            assert!(cancelled_at_entry);
+            assert_eq!(expired, expected_expired);
+        }
     }
 
     #[cfg(unix)]
@@ -71111,7 +71129,7 @@ group_block_proven: false,
         });
         let (cancelled, expired) = super::r2o_run_with_deadline(
             std::sync::Arc::clone(&worker_cancel),
-            Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(1),
             |task_cancel| {
                 let limit = Instant::now() + Duration::from_secs(2);
                 while !task_cancel.load(Ordering::Relaxed) && Instant::now() < limit {
