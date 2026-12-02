@@ -81,29 +81,53 @@ pub struct KnownPlanCandidate {
     pub text: String,
 }
 
-/// Return the plan bound to the exact name/TCP/family/shape slot, using the
-/// same winner selection as `core/sched.c::bound_plan_here`.
+/// Выбирает сохранённый план в области привязки цели по правилам
+/// `core/sched.c::bound_plan_here`.
+#[inline]
 pub fn own_first_bound_plan_id(
     catalog: &Catalog,
     target: &DiscoveryTarget,
     shape: u8,
 ) -> Option<String> {
+    if catalog.boxes.is_empty() {
+        return None;
+    }
+    find_bound_plan(catalog, target, shape)
+}
+
+#[inline(never)]
+fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Option<String> {
     let target_transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
-    let mut broad = None;
+    let target_port = target.address_endpoint().map(|endpoint| endpoint.port());
+    let target_kind = if target_port.is_some() {
+        "addr"
+    } else {
+        "name"
+    };
+    let target_tcp_profile = target.tcp_profile();
+    let can_select = |binding: &Binding| target_transport != 17 || binding.verified_by != 2;
+    // При равном ранге клиентское подтверждение QUIC не вытесняет привязку зонда.
+    let rank = |binding: &Binding| {
+        (
+            binding_budget_rank(binding.budget),
+            binding.confirmed,
+            can_select(binding),
+        )
+    };
+    let mut exact: Option<&Binding> = None;
+    let mut legacy: Option<&Binding> = None;
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
                 || binding.recheck_since.is_some_and(|since| since != 0)
                 || binding.level > 0 && binding.level < 3
-                || binding.kind != target.binding_kind()
+                || binding.kind != target_kind
                 || binding.target != target.host
-                || !target.matches_binding_port(binding)
+                || (binding.port != 0 && Some(binding.port) != target_port)
                 || normalized_transport(binding.transport) != target_transport
                 || normalized_family(binding.family) != target.family
                 || binding.shape != shape
-                || (target_transport == 6 && binding.tcp_profile != target.tcp_profile())
-                || (target_transport == 17 && binding.verified_by == 2)
-                || newer_name_binding(catalog, binding)
+                || (target_transport == 6 && binding.tcp_profile != target_tcp_profile)
                 || !box_record
                     .plans
                     .iter()
@@ -111,14 +135,20 @@ pub fn own_first_bound_plan_id(
             {
                 continue;
             }
-            if binding.kind == "addr" && binding.port == 0 {
-                broad.get_or_insert(&binding.plan_id);
+            let winner = if target_port.is_some() && binding.port == 0 {
+                &mut legacy
             } else {
-                return Some(binding.plan_id.clone());
+                &mut exact
+            };
+            if winner.is_none_or(|current| rank(binding) > rank(current)) {
+                *winner = Some(binding);
             }
         }
     }
-    broad.cloned()
+    exact
+        .filter(|binding| can_select(binding))
+        .or_else(|| legacy.filter(|binding| can_select(binding)))
+        .map(|binding| binding.plan_id.clone())
 }
 
 fn normalized_transport(transport: u8) -> u8 {
@@ -135,38 +165,6 @@ fn binding_budget_rank(budget: u8) -> u8 {
         3 => 0, // D2K_CAT_BUDGET_CUT
         _ => 1,
     }
-}
-
-fn binding_beats(left: &Binding, right: &Binding) -> bool {
-    let left_budget = binding_budget_rank(left.budget);
-    let right_budget = binding_budget_rank(right.budget);
-    left_budget > right_budget || left_budget == right_budget && left.confirmed > right.confirmed
-}
-
-fn newer_name_binding(catalog: &Catalog, binding: &Binding) -> bool {
-    if binding.kind != "name"
-        && !(binding.kind == "addr" && binding.target.parse::<IpAddr>().is_ok())
-    {
-        return false;
-    }
-    catalog.boxes.iter().any(|box_record| {
-        box_record.bindings.iter().any(|other| {
-            !std::ptr::eq(other, binding)
-                && other.enabled
-                && other.recheck_since.is_none_or(|since| since == 0)
-                && !(other.level > 0 && other.level < 3)
-                && binding_beats(other, binding)
-                && other.kind == binding.kind
-                && other.target == binding.target
-                && other.port == binding.port
-                && normalized_transport(other.transport) == normalized_transport(binding.transport)
-                && normalized_family(other.family) == normalized_family(binding.family)
-                && other.shape == binding.shape
-                && (normalized_transport(other.transport) != 6
-                    || other.tcp_profile == binding.tcp_profile)
-                && box_record.plans.iter().any(|plan| plan.id == other.plan_id)
-        })
-    })
 }
 
 struct RankedOwnPlan {
@@ -2818,9 +2816,8 @@ mod tests {
 
     use super::{
         DiscoveryTarget, OwnFirstResultAction, SHAPE_QUIC, exact_key, has_covering_binding,
-        known_plans, newer_name_binding, own_first_bound_plan_id, own_first_plans,
-        own_first_result_action, r2o_ech_witness_candidates, r2o_ech_witness_challenge_order,
-        update_direct_clear_bindings,
+        known_plans, own_first_bound_plan_id, own_first_plans, own_first_result_action,
+        r2o_ech_witness_candidates, r2o_ech_witness_challenge_order, update_direct_clear_bindings,
     };
     use r2k_core::control::{
         BindingContext, HttpResponseEvent, KEY_LEN, SHAPE_ECH_TCP, SHAPE_HTTP, SHAPE_MODERN,
@@ -5556,12 +5553,19 @@ mod tests {
     }
 
     #[test]
-    fn newer_name_binding_requires_the_same_tcp_profile() {
+    fn own_first_bound_plan_id_ranks_only_same_profile_and_preserves_ties() {
         use crate::catalog::{Binding, BoxRecord, Catalog, Plan};
 
+        let target = DiscoveryTarget {
+            host: "profile.example".into(),
+            endpoint: "198.51.100.11:443".into(),
+            family: 4,
+            shape: 8,
+            tcp_profile: 1,
+        };
         let binding = Binding {
             kind: "name".into(),
-            target: "profile.example".into(),
+            target: target.host.clone(),
             plan_id: "old".into(),
             level: 3,
             enabled: true,
@@ -5578,28 +5582,31 @@ mod tests {
             confirmed: 20,
             ..binding.clone()
         };
-        let catalog = Catalog {
+        let mut catalog = Catalog {
             boxes: vec![BoxRecord {
                 id: "box".into(),
-                plans: vec![Plan {
-                    id: "new".into(),
-                    proto: "tls".into(),
-                    text: "plan".into(),
-                    enabled: true,
-                    ..Plan::default()
-                }],
-                bindings: vec![binding.clone(), newer],
+                plans: ["old", "new"]
+                    .into_iter()
+                    .map(|id| Plan {
+                        id: id.into(),
+                        ..Plan::default()
+                    })
+                    .collect(),
+                bindings: vec![binding, newer],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
         };
-        assert!(!newer_name_binding(&catalog, &catalog.boxes[0].bindings[0]));
-        let mut same_profile = catalog.clone();
-        same_profile.boxes[0].bindings[1].tcp_profile = 1;
-        assert!(newer_name_binding(
-            &same_profile,
-            &same_profile.boxes[0].bindings[0]
-        ));
+        let selected = |catalog: &Catalog| own_first_bound_plan_id(catalog, &target, target.shape);
+        assert_eq!(selected(&catalog).as_deref(), Some("old"));
+        catalog.boxes[0].bindings[1].tcp_profile = 1;
+        assert_eq!(selected(&catalog).as_deref(), Some("new"));
+        catalog.boxes[0].bindings[1].confirmed = 10;
+        assert_eq!(selected(&catalog).as_deref(), Some("old"));
+        catalog.boxes[0].bindings[1].budget = 1;
+        assert_eq!(selected(&catalog).as_deref(), Some("new"));
+        catalog.boxes[0].plans.pop();
+        assert_eq!(selected(&catalog).as_deref(), Some("old"));
     }
 
     #[test]
@@ -5644,6 +5651,17 @@ mod tests {
             Some("plan")
         );
         catalog.boxes[0].bindings[0].verified_by = 2;
+        assert!(own_first_bound_plan_id(&catalog, &target, SHAPE_QUIC).is_none());
+        let probe = Binding {
+            verified_by: 1,
+            ..catalog.boxes[0].bindings[0].clone()
+        };
+        catalog.boxes[0].bindings.push(probe);
+        assert_eq!(
+            own_first_bound_plan_id(&catalog, &target, SHAPE_QUIC).as_deref(),
+            Some("plan")
+        );
+        catalog.boxes[0].bindings[0].confirmed = 1;
         assert!(own_first_bound_plan_id(&catalog, &target, SHAPE_QUIC).is_none());
         let output = "probe=plan\nclient_verified=none\n";
         if let Ok(path) = std::env::var("R2O_BOUND_PLAN_DIFF_OUTPUT") {
