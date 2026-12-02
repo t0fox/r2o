@@ -37931,6 +37931,7 @@ impl ControlClient {
                 | EVENT_R2O_QUIC_SUSPECT
                 | control::EVENT_R2O_STUN_SUSPECT
                 | control::EVENT_R2O_STUN_EXCHANGE
+                | EVENT_R2O_TCP_SYN
                 | EVENT_R2O_TCP_SILENT
                 | EVENT_R2O_TCP_STALL
                 | EVENT_R2O_TCP_FIN_RETRY
@@ -37953,7 +37954,17 @@ impl ControlClient {
             return Ok(());
         }
         if self.pending_events.len() == MAX_PENDING_EVENTS {
-            return Err("очередь событий контроллера заполнена".into());
+            if frame.kind == EVENT_R2O_TCP_SYN {
+                return Ok(());
+            }
+            let Some(index) = self
+                .pending_events
+                .iter()
+                .rposition(|pending| pending.kind == EVENT_R2O_TCP_SYN)
+            else {
+                return Err("очередь событий контроллера заполнена".into());
+            };
+            self.pending_events.remove(index);
         }
         self.pending_events.push_back(frame);
         Ok(())
@@ -63390,6 +63401,88 @@ group_block_proven: false,
         assert_eq!(client.send_maxlen, 1500);
         assert_eq!(send_cap.load(Ordering::Relaxed), 1500);
         assert_eq!(client.pending_events, VecDeque::from([greeting]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ожидание_ack_сохраняет_первый_syn_другого_потока() {
+        use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+        };
+        let event = r2k_core::control::R2oTcpSynEvent {
+            key: super::r2o_ask_flow_key(
+                "192.0.2.10".parse().unwrap(),
+                41_001,
+                "198.51.100.80:443".parse().unwrap(),
+            ),
+            client_is_low: true,
+        };
+        let trial_id = [1; 16];
+        let plan = super::r2o_syn_probe_candidate(0).unwrap();
+        let command = super::encode_set_name_probe(
+            "198.51.100.20:443",
+            0,
+            4,
+            41_000,
+            &plan.wire_records,
+            trial_id,
+        )
+        .unwrap();
+        peer.write_all(
+            &encode_frame(super::EVENT_R2O_TCP_SYN, &event.event_body().unwrap()).unwrap(),
+        )
+        .unwrap();
+        peer.write_all(
+            &encode_ack_for_trial(COMMAND_SET_NAME_PROBE, true, 0, Some(trial_id)).unwrap(),
+        )
+        .unwrap();
+
+        let ack = client
+            .exchange_command_with_timeout(&command, COMMAND_SET_NAME_PROBE, Duration::from_secs(1))
+            .unwrap();
+
+        assert!(ack.ok);
+        assert_eq!(ack.trial_id, Some(trial_id));
+        assert_eq!(
+            client
+                .pending_events
+                .pop_front()
+                .as_ref()
+                .map(super::decode_r2o_tcp_syn),
+            Some(Ok(event)),
+        );
+
+        let hello = Frame {
+            kind: super::EVENT_HELLO,
+            body: Vec::new(),
+        };
+        let syn = Frame {
+            kind: super::EVENT_R2O_TCP_SYN,
+            body: event.event_body().unwrap(),
+        };
+        client
+            .pending_events
+            .resize(super::MAX_PENDING_EVENTS - 1, hello.clone());
+        client.queue_async_frame(syn.clone()).unwrap();
+        assert_eq!(client.pending_events.back(), Some(&syn));
+
+        client.queue_async_frame(syn).unwrap();
+        client.queue_async_frame(hello.clone()).unwrap();
+
+        assert_eq!(client.pending_events.len(), super::MAX_PENDING_EVENTS);
+        assert!(client.pending_events.iter().all(|frame| frame == &hello));
+        assert!(client.queue_async_frame(hello).is_err());
     }
 
     #[cfg(unix)]
