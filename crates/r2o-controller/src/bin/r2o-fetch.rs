@@ -21,6 +21,7 @@ fn r2o_vol_verdict_code(r2o_verdict: R2oFetchVolumeTxVerdict) -> &'static str {
 }
 
 pub(crate) fn main() {
+    r2k_core::memory_diagnostics::retain_build_identity();
     let code = match run() {
         Ok(code) => code,
         Err(error) => {

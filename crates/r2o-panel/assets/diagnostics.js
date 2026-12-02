@@ -677,13 +677,14 @@
   }
   var outcomeLabels = {
     "plan-found": "Найден план", "direct-clear": "Прямая проба прошла",
+    "measurement-completed": "Замер завершён",
     "stun-confirmed": "Получен STUN-ответ", "discovery-confirmed": "Получен ответ голосовой пробы",
     "failed": "Поиск завершился ошибкой", "inconclusive": "Исход не подтверждён",
     "unknown": "Исход неизвестен", "local-abort": "Поиск прерван",
     "queue-full": "Очередь заполнена", "queue-expired": "Истекло ожидание в очереди"
   };
   function unconfirmedEvent(event) {
-    return ["failed", "inconclusive", "unknown", "local-abort", "queue-full", "queue-expired"].includes(event.outcome);
+    return event.terminal !== false && ["failed", "inconclusive", "unknown", "local-abort", "queue-full", "queue-expired"].includes(event.outcome);
   }
   function renderEvents(doc, events) {
     var target = doc.getElementById("diagnostic-event-list"), empty = doc.getElementById("diagnostic-event-empty");
@@ -699,7 +700,7 @@
     target.dataset.events = key;
     var previous = new Map(Array.from(target.children).map(function (item) { return [item.firstElementChild.dataset.event, item]; }));
     var items = rows.map(function (event) {
-      var eventKey = JSON.stringify([event.id, event.target, event.at, event.outcome]);
+      var eventKey = JSON.stringify([event.family, event.controller_pid, event.controller_start_ticks, event.record_sequence, event.id, event.target, event.at, event.outcome]);
       var content = JSON.stringify(event), old = previous.get(eventKey);
       previous.delete(eventKey);
       if (old && old.__reportEvent === content) return old;
@@ -722,7 +723,9 @@
       if (number(event.elapsed_ms) !== null) facts.push("Всего " + formatAge(event.elapsed_ms));
       if (number(event.queue_ms) !== null) facts.push("В очереди " + formatAge(event.queue_ms));
       if (number(event.probe_units) !== null) facts.push("Проб: " + event.probe_units);
-      [event.reason, facts.join(" · ")].filter(Boolean).forEach(function (text) {
+      var reason = event.reason_detail || event.reason;
+      if (reason && typeof reason === "object") reason = JSON.stringify(reason);
+      [reason, facts.join(" · ")].filter(Boolean).forEach(function (text) {
         var line = doc.createElement("p");
         line.textContent = text;
         info.append(line);

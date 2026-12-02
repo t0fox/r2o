@@ -299,6 +299,7 @@ mod r2o_detect_applet;
 mod r2o_fetch_applet;
 
 fn main() {
+    r2k_core::memory_diagnostics::retain_build_identity();
     let program = std::env::args_os().next().unwrap_or_default();
     let filename = std::path::Path::new(&program)
         .file_name()
@@ -15168,6 +15169,7 @@ struct R2oDiscoverySearches {
     exhausted_tcp: VecDeque<R2oExhaustedTcp>,
     order: VecDeque<R2oDiscoveryTaskKey>,
     pending_reports: VecDeque<serde_json::Value>,
+    diagnostic_capture: Option<bool>,
     panel_results: VecDeque<(R2oDiscoveryTaskKey, std::time::Instant, serde_json::Value)>,
     datapath_events: u64,
     suspect_events: u64,
@@ -15300,6 +15302,7 @@ struct R2oDiscoverySearch {
     candidate: String,
     source: String,
     plan: String,
+    diagnostic_plan_id: Option<String>,
     application: String,
     last_result: String,
     verify: R2oDiscoveryVerify,
@@ -15408,6 +15411,7 @@ impl R2oDiscoverySearches {
                 candidate: String::new(),
                 source: String::new(),
                 plan: String::new(),
+                diagnostic_plan_id: None,
                 application: String::new(),
                 last_result: String::new(),
                 verify: R2oDiscoveryVerify::default(),
@@ -15429,6 +15433,7 @@ impl R2oDiscoverySearches {
             search.candidate.clear();
             search.source.clear();
             search.plan.clear();
+            search.diagnostic_plan_id = None;
             search.application.clear();
             search.last_result.clear();
             search.verify = R2oDiscoveryVerify::default();
@@ -15439,7 +15444,7 @@ impl R2oDiscoverySearches {
             search.diagnostic_phase = None;
             search.recipe_use = recipe_use::Task::default();
         }
-        if r2o_controller::diagnostics::memory_active() {
+        if self.diagnostic_capture.unwrap_or_else(r2o_controller::diagnostics::memory_active) {
             if let Some(timing) = search.diagnostic_phase {
                 if phase != search.phase {
                     search.diagnostic_phase = Some(timing.elapsed(search.phase, now));
@@ -15512,6 +15517,12 @@ impl R2oDiscoverySearches {
         if search.report_closed || search.report_id.is_none() {
             return false;
         }
+        if self.diagnostic_capture == Some(false) {
+            if let Some(search) = self.entries.get_mut(&key) {
+                search.report_closed = true;
+            }
+            return true;
+        }
         let verify_reason = search.verify.reason.clone();
         let mut event = r2o_discovery_diagnostic_event(self, target, now);
         if let Some(search) = self.entries.get_mut(&key) {
@@ -15522,6 +15533,8 @@ impl R2oDiscoverySearches {
             .map(str::to_owned)
             .unwrap_or_else(|| event["path"].as_str().unwrap_or("none").to_owned());
         event["outcome"] = serde_json::json!(outcome);
+        event["event_kind"] = serde_json::json!("terminal");
+        event["terminal"] = serde_json::json!(true);
         event["path"] = serde_json::json!(resolved_path);
         event["reason"] = serde_json::json!(reason.unwrap_or(&verify_reason));
         event["reason_source"] = serde_json::json!("last-classifier-context");
@@ -15905,6 +15918,9 @@ impl R2oDiscoverySearches {
                 summary
             };
             search.candidate = r2o_discovery_plan_candidate(plan_text);
+            if self.diagnostic_capture.unwrap_or_else(r2o_controller::diagnostics::memory_active) {
+                search.diagnostic_plan_id = r2o_catalog_plan_id(plan_text);
+            }
             search.source = source.to_owned();
             search.application = application.to_owned();
             search.last_result = last_result.to_owned();
@@ -16844,6 +16860,7 @@ fn r2o_discovery_diagnostic_event(
                 "verified": entry.verify.verified,
                 "level": entry.verify.level,
                 "status": entry.verify.status,
+                "reason": entry.verify.reason,
                 "dns_answer": entry.verify.dns_reply,
             })
         });
@@ -16854,6 +16871,11 @@ fn r2o_discovery_diagnostic_event(
         "elapsed_ms": elapsed_ms,
         "queue_ms": queue_ms,
         "probe_units": probes,
+        "candidate_probes": entry.map(|entry| entry.candidate_probes),
+        "measurement_probes": entry.map(|entry| entry.ask_probes),
+        "attempts": entry.map(|entry| entry.attempts),
+        "phase": entry.map(|entry| entry.phase),
+        "terminal_already_reported": entry.map(|entry| entry.report_closed),
         "target": target.host,
         "ip": endpoint.map(|address| address.ip().to_string()),
         "port": endpoint.map(|address| address.port()),
@@ -16861,8 +16883,21 @@ fn r2o_discovery_diagnostic_event(
         "verification": verification,
         "client_application_result": serde_json::Value::Null,
         "path": report_path,
+        "plan_source": (!source.is_empty()).then_some(source),
+        "plan_id": entry.and_then(|entry| entry.diagnostic_plan_id.as_deref()),
         "kind": if target.host.parse::<std::net::IpAddr>().is_ok() { "addr" } else { "name" },
         "shape": target.shape,
+        "tls_mode": if r2o_controller::discovery::is_ech_shape(target.shape) {
+            Some("ech-shape")
+        } else if protocol == "tcp" {
+            match r2k_core::control::r2k_link_shape_tcp_base(target.shape) {
+                SHAPE_LEGACY => Some("legacy-shape"),
+                SHAPE_MODERN => Some("modern-shape"),
+                _ => None,
+            }
+        } else {
+            None
+        },
         "protocol": protocol,
         "reason_source": "last-classifier-context"
     });
@@ -24050,10 +24085,16 @@ group_block_proven: false,
                     // C `search_report("queue-full")` закрывает report.
                     search.report_closed = true;
                 }
+                let capture = searches.diagnostic_capture != Some(false);
                 drop(searches);
 
+                if !capture {
+                    return false;
+                }
                 let mut report = self.r2o_diagnostic_event(&target);
                 report["outcome"] = serde_json::json!("queue-full");
+                report["event_kind"] = serde_json::json!("terminal");
+                report["terminal"] = serde_json::json!(true);
                 report["reason"] = serde_json::json!("");
                 report["elapsed_ms"] = serde_json::json!(0);
                 report["queue_ms"] = serde_json::json!(0);
@@ -25430,7 +25471,7 @@ group_block_proven: false,
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .report_terminal(
                     &outcome.target,
-                    "failed",
+                    if outcome.direct_clear { "direct-clear" } else { "failed" },
                     None,
                     Some(outcome.detail.as_str()),
                     std::time::Instant::now(),
@@ -28796,6 +28837,10 @@ impl ControlClient {
                 Arc::clone(outcome_stats.as_ref().expect("опыт Discovery загружен")),
             );
             worker.r2o_set_installed_groups(&active_groups);
+            worker.searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .diagnostic_capture = Some(false);
             (worker, catalog, path, mark)
         });
         let mut voice_discovery = discovery.as_ref().map(|(worker, _, _, mark)| {
@@ -28965,9 +29010,9 @@ impl ControlClient {
                 .as_ref()
                 .map(|(_, path)| path.with_file_name("live.json"))
         });
-        let mut diagnostics = if no_diagnostics {
-            // В объединённом процессе второй семейный serve-поток не должен
-            // конкурировать за один report.json; отчёт ведёт первый поток.
+        let secondary_diagnostics =
+            (no_diagnostics && ipv6 == Some(true)) || (!no_diagnostics && dns_family == Some(6));
+        let mut diagnostics = if no_diagnostics && !secondary_diagnostics {
             None
         } else {
             live_catalog
@@ -28979,10 +29024,12 @@ impl ControlClient {
                     let run_dir = std::env::var_os("R2O_RUN_DIR")
                         .map(PathBuf::from)
                         .unwrap_or_else(|| install_root.join("run"));
-                    r2o_controller::diagnostics::Recorder::new(
+                    let mut recorder = r2o_controller::diagnostics::Recorder::new(
                         state_dir.join("diagnostics"),
                         run_dir,
-                    )
+                    );
+                    recorder.configure_family(dns_family, secondary_diagnostics);
+                    recorder
                 })
         };
         let live_writer = live_path.as_ref().and_then(|path| {
@@ -29144,23 +29191,55 @@ impl ControlClient {
                     }
                 }
                 if let Some(diagnostics) = diagnostics.as_mut() {
+                    let was_recording = diagnostics.enabled();
                     diagnostics.tick(|| {
+                        let measurements = measurement_gate.r2o_live_snapshot();
+                        let worker = discovery.as_ref().map(|(worker, _, _, _)| worker);
+                        let now = std::time::Instant::now();
+                        let mem = measurements.memory_kb;
+                        let conntrack = measurements.conntrack;
+                        let outcome_diagnostics = outcome_stats.as_ref().map(|outcomes| {
+                            outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).diagnostics()
+                        });
+                        let family_counts = r2o_controller::diagnostics::Counts {
+                            tasks: worker.map_or(0, |worker| worker.r2o_outstanding_task_count(now)),
+                            discovery_queued: worker.map_or(0, DiscoveryWorker::r2o_queued_task_count),
+                            workers_running: measurements.active as u64,
+                            workers_live: worker.map_or(0, |worker| worker.worker_live.load(Ordering::Acquire) as u64),
+                            workers_result_pending: worker.map_or(0, |worker| worker.outcomes.pending.load(Ordering::Relaxed) as u64),
+                            workers_join_pending: worker.map_or(0, |worker| worker.r2o_finishing_thread_count() as u64),
+                            discovery_signals_received,
+                            charged_probes: outcome_diagnostics.map(|outcomes| outcomes.charged_probes),
+                            measurement_limit: measurements.limit as u64,
+                            measurement_slots: measurement_gate.r2o_max_slots() as u64,
+                            limiter_mask: u32::from(measurements.limiter_mask),
+                            limiter_evidence: Some(measurements.limiter_evidence),
+                            grow_pending: measurements.grow_pending,
+                            resource_sequence: measurements.resource_sequence,
+                            limit_sequence: measurements.limit_sequence,
+                            resources_valid: measurements.scheduler_cpu_reserve_pct.is_some() && mem.is_some(),
+                            cpu_valid: measurements.scheduler_cpu_reserve_pct.is_some(),
+                            cpu_free_pct: measurements.scheduler_cpu_reserve_pct,
+                            mem_valid: mem.is_some(),
+                            mem_avail_kb: mem.map_or(0, |(available, _, _)| available),
+                            mem_total_kb: mem.map_or(0, |(_, total, _)| total),
+                            mem_reserve_kb: mem.map_or(0, |(_, _, reserve)| reserve),
+                            conntrack_valid: conntrack.is_some(),
+                            conntrack_count: conntrack.map_or(0, |(count, _)| count),
+                            conntrack_max: conntrack.map_or(0, |(_, max)| max),
+                            ..Default::default()
+                        };
+                        if secondary_diagnostics {
+                            return family_counts;
+                        }
                         let catalog = discovery
                             .as_ref()
                             .map(|(_, catalog, _, _)| catalog)
                             .or_else(|| live_catalog.as_ref().map(|(catalog, _)| catalog));
-                        let measurements = measurement_gate.r2o_live_snapshot();
-                        let tasks = discovery
-                            .as_ref()
-                            .map(|(worker, _, _, _)| {
-                                worker.r2o_outstanding_task_count(std::time::Instant::now())
-                            })
-                            .unwrap_or_default();
                         let (workers_started, workers_joined, worker_start_failures) = discovery
                             .as_ref()
                             .map(|(worker, _, _, _)| worker.r2o_worker_counts())
                             .unwrap_or_default();
-                        let now = std::time::Instant::now();
                         let worker_join_failures = discovery
                             .as_ref()
                             .map_or(0, |(worker, _, _, _)| worker.r2o_worker_join_failures());
@@ -29169,9 +29248,6 @@ impl ControlClient {
                         let last_measurement_age_ms = discovery
                             .as_ref()
                             .and_then(|(worker, _, _, _)| worker.r2o_last_measurement_age(now));
-                        let limiter_mask = u32::from(measurements.limiter_mask);
-                        let mem = measurements.memory_kb;
-                        let conntrack = measurements.conntrack;
                         let (tracked_tcp, tracked_quic, tracked_tls) =
                             r2o_controller::diagnostics::tracked_memory_bytes();
                         let mut components = r2o_controller::diagnostics::Components {
@@ -29180,12 +29256,7 @@ impl ControlClient {
                                 .as_ref()
                                 .map(r2o_controller::raw_discovery::Trials::diagnostic_counts),
                             dns_inventory: dns_services.live.len(),
-                            discovery_probe_outcomes: outcome_stats.as_ref().map(|outcomes| {
-                                outcomes
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .diagnostics()
-                            }),
+                            discovery_probe_outcomes: outcome_diagnostics,
                             ..Default::default()
                         };
                         for (config, service) in
@@ -29285,7 +29356,6 @@ impl ControlClient {
                                 .map_or(0, |state| state.observations.len()),
                             active: measurements.active,
                             queued: measurements.queued,
-                            tasks,
                             snapshots: discovery
                                 .as_ref()
                                 .map(|(worker, _, _, _)| worker.r2o_diagnostic_snapshot_count())
@@ -29343,59 +29413,34 @@ impl ControlClient {
                                 .map_or(0, HttpSearchWorker::queue_alloc_failures),
                             catalog_bytes: catalog.map_or(0, Catalog::memory_bytes),
                             snapshot_bytes: snapshot_payload_bytes,
-                            measurement_limit: measurements.limit as u64,
-                            measurement_slots: measurement_gate.r2o_max_slots() as u64,
-                            limiter_mask,
-                            grow_pending: measurements.grow_pending,
-                            resource_sequence: measurements.resource_sequence,
-                            limit_sequence: measurements.limit_sequence,
-                            resources_valid: measurements.scheduler_cpu_reserve_pct.is_some()
-                                && mem.is_some(),
-                            cpu_valid: measurements.scheduler_cpu_reserve_pct.is_some(),
-                            cpu_free_pct: measurements.scheduler_cpu_reserve_pct,
                             cpu_usage_pct: measurements.cpu_usage_pct,
                             busiest_core_usage_pct: measurements.busiest_core_usage_pct,
                             scheduler_cpu_available_millicores: measurements
                                 .scheduler_cpu_available_millicores,
-                            discovery_queued: discovery
-                                .as_ref()
-                                .map_or(0, |(worker, _, _, _)| worker.r2o_queued_task_count()),
-                            mem_valid: mem.is_some(),
-                            mem_avail_kb: mem.map_or(0, |(available, _, _)| available),
-                            mem_total_kb: mem.map_or(0, |(_, total, _)| total),
-                            mem_reserve_kb: mem.map_or(0, |(_, _, reserve)| reserve),
-                            conntrack_valid: conntrack.is_some(),
-                            conntrack_count: conntrack.map_or(0, |(count, _)| count),
-                            conntrack_max: conntrack.map_or(0, |(_, max)| max),
                             tracked_tcp_bytes: tracked_tcp,
                             tracked_quic_bytes: tracked_quic,
                             tracked_tls_bytes: tracked_tls,
-                            workers_running: measurements.active as u64,
-                            workers_live: discovery.as_ref().map_or(0, |(worker, _, _, _)| {
-                                worker.worker_live.load(Ordering::Acquire) as u64
-                            }),
-                            workers_result_pending: discovery.as_ref().map_or(
-                                0,
-                                |(worker, _, _, _)| {
-                                    worker.outcomes.pending.load(Ordering::Relaxed) as u64
-                                },
-                            ),
-                            workers_join_pending: discovery
-                                .as_ref()
-                                .map_or(0, |(worker, _, _, _)| {
-                                    worker.r2o_finishing_thread_count() as u64
-                                }),
                             worker_oldest_age_ms,
                             last_measurement_age_ms,
                             workers_started,
                             workers_joined,
                             worker_start_failures,
-                            discovery_signals_received,
                             worker_join_failures,
                             worker_oldest_type,
-                            ..r2o_controller::diagnostics::Counts::default()
+                            ..family_counts
                         }
                     });
+                    if diagnostics.enabled() != was_recording
+                        && let Some((worker, _, _, _)) = &discovery
+                    {
+                        let mut searches = worker.searches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        searches.diagnostic_capture = Some(diagnostics.enabled());
+                        if !diagnostics.enabled() {
+                            searches.pending_reports.clear();
+                        }
+                    }
                 }
                 if r2o_scheduler_tick_pending && self.pending_events.is_empty() {
                     // Даём замерам ход до чтения следующей порции из сокета.
@@ -29867,18 +29912,23 @@ impl ControlClient {
                         diagnostics.as_mut().filter(|recorder| recorder.enabled())
                     {
                         let mut diagnostic = worker.r2o_diagnostic_event(&target);
-                        diagnostic["outcome"] = serde_json::Value::String(
-                            if outcome.plan_text.is_some() {
-                                "plan-found"
-                            } else if outcome.direct_clear {
-                                "direct-clear"
-                            } else if outcome.queue_expired {
-                                "queue-expired"
-                            } else {
-                                "inconclusive"
-                            }
-                            .into(),
-                        );
+                        let result = if outcome.plan_text.is_some() {
+                            "plan-found"
+                        } else if outcome.direct_clear {
+                            "direct-clear"
+                        } else if outcome.queue_expired {
+                            "queue-expired"
+                        } else {
+                            "inconclusive"
+                        };
+                        let terminal = diagnostic["terminal_already_reported"].as_bool() != Some(true);
+                        diagnostic["terminal"] = serde_json::json!(terminal);
+                        diagnostic["event_kind"] = serde_json::json!(if terminal { "terminal" } else { "measurement" });
+                        diagnostic["outcome"] = serde_json::json!(if terminal { result } else { "measurement-completed" });
+                        diagnostic["measurement_result"] = serde_json::json!(result);
+                        if let Some(id) = outcome.plan_text.as_deref().and_then(r2o_catalog_plan_id) {
+                            diagnostic["plan_id"] = serde_json::json!(id);
+                        }
                         diagnostic["reason"] = serde_json::Value::String(outcome.detail.clone());
                         diagnostics.record(diagnostic);
                     }
@@ -43124,6 +43174,7 @@ mod tests {
                     candidate: String::new(),
                     source: scenario.path.into(),
                     plan: String::new(),
+                    diagnostic_plan_id: None,
                     application: String::new(),
                     last_result: String::new(),
                     verify: R2oDiscoveryVerify::default(),
@@ -43245,6 +43296,7 @@ mod tests {
                     candidate: String::new(),
                     source: "none".into(),
                     plan: String::new(),
+                    diagnostic_plan_id: None,
                     application: String::new(),
                     last_result: String::new(),
                     verify: R2oDiscoveryVerify {
@@ -43512,6 +43564,7 @@ mod tests {
                     candidate: String::new(),
                     source: source.into(),
                     plan: String::new(),
+                    diagnostic_plan_id: None,
                     application: String::new(),
                     last_result: String::new(),
                     verify: R2oDiscoveryVerify {
@@ -44408,6 +44461,7 @@ mod tests {
             candidate: String::new(),
             source: String::new(),
             plan: String::new(),
+            diagnostic_plan_id: None,
             application: String::new(),
             last_result: String::new(),
             verify: Default::default(),
@@ -48835,6 +48889,7 @@ mod tests {
                     // Внутренние поля диагностики не входят в C live-схему;
                     // differential доказывает, что builder их не сериализует.
                     plan: "внутренний план".into(),
+                    diagnostic_plan_id: None,
                     application: "внутренний APPLIED".into(),
                     last_result: "внутренний результат".into(),
                     verify: R2oDiscoveryVerify::default(),

@@ -15,6 +15,14 @@ pub const BUILD: Build = Build {
     allocator: option_env!("R2O_BUILD_ALLOCATOR"),
 };
 
+// Метаданные внутри ELF читаются из /proc/PID/exe без запуска образа.
+pub const IDENTITY_START: &[u8] = b"\0R2O:BUILD:1\0";
+pub const IDENTITY_END: &[u8] = b"\0R2O:END:1\0";
+
+pub fn retain_build_identity() {
+    std::hint::black_box(include_bytes!(concat!(env!("OUT_DIR"), "/build-identity")));
+}
+
 /// Resolves malloc to its provider at runtime for dynamically linked binaries.
 pub fn linked_allocator() -> Option<String> {
     #[cfg(target_os = "linux")]

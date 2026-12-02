@@ -755,8 +755,8 @@ fn json_response(status: u16, value: &Value) -> Response {
     )
 }
 
-// Соответствует D2K_DIAG_REPORT_MAX в D2O (448 КиБ).
-const DIAGNOSTICS_REPORT_MAX: u64 = 448 * 1024;
+#[path = "diagnostic_export.rs"]
+mod diagnostic_export;
 
 fn diagnostic_response(status: u16, body: impl Into<Vec<u8>>) -> Response {
     Response::new(status, "application/json; charset=utf-8", body)
@@ -802,59 +802,13 @@ fn api_diagnostics(config: &Config, request: &Request<'_>) -> Response {
         return diagnostic_response(200, b"{\"enabled\":true}".to_vec())
             .header("X-R2O-Diagnostics-Paused", diagnostics_paused(&dir));
     }
-    let path = dir.join("report.json");
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return diagnostic_response(503, b"{\"enabled\":true,\"pending\":true}".to_vec())
-                    .header("X-R2O-Diagnostics-Paused", diagnostics_paused(&dir));
-            }
-            Err(_) => {
-                return Response::new(500, "text/plain; charset=utf-8", Vec::new())
-                    .header("Cache-Control", "no-store");
-            }
-        }
+    let paused = diagnostics_paused(&dir);
+    let Some(report) = diagnostic_export::collect(&dir, request.query == "download", paused == "true") else {
+        return diagnostic_response(503, b"{\"enabled\":true,\"pending\":true}".to_vec())
+            .header("X-R2O-Diagnostics-Paused", paused);
     };
-    #[cfg(not(unix))]
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return diagnostic_response(503, b"{\"enabled\":true,\"pending\":true}".to_vec())
-                .header("X-R2O-Diagnostics-Paused", diagnostics_paused(&dir));
-        }
-        Err(_) => {
-            return Response::new(500, "text/plain; charset=utf-8", Vec::new())
-                .header("Cache-Control", "no-store");
-        }
-    };
-    let Ok(metadata) = file.metadata() else {
-        return Response::new(500, "text/plain; charset=utf-8", Vec::new())
-            .header("Cache-Control", "no-store");
-    };
-    if !metadata.is_file() || metadata.len() > DIAGNOSTICS_REPORT_MAX {
-        return Response::new(500, "text/plain; charset=utf-8", Vec::new())
-            .header("Cache-Control", "no-store");
-    }
-    let mut body = Vec::with_capacity(metadata.len() as usize);
-    if file
-        .take(DIAGNOSTICS_REPORT_MAX + 1)
-        .read_to_end(&mut body)
-        .is_err()
-        || body.len() as u64 > DIAGNOSTICS_REPORT_MAX
-    {
-        return Response::new(503, "text/plain; charset=utf-8", Vec::new())
-            .header("Cache-Control", "no-store");
-    }
-    let response = Response::new(200, "application/json; charset=utf-8", body)
-        .header("Cache-Control", "no-store")
-        .header("X-R2O-Diagnostics-Paused", diagnostics_paused(&dir));
+    let response = diagnostic_response(200, serde_json::to_vec(&report).unwrap_or_default())
+        .header("X-R2O-Diagnostics-Paused", paused);
     if request.query == "download" {
         response.header(
             "Content-Disposition",
@@ -973,7 +927,7 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
             remove(dir, &["enabled.next"])?;
             create(&dir.join("enabled.next"))?;
             fs::rename(dir.join("enabled.next"), dir.join("enabled"))?;
-            remove(dir, &["report.json", "report.new"])
+            remove(dir, &["report.json", "report.new", "report6.json", "report6.new", "runtime.json", "refresh.request"])
         }
         "disable" => remove(
             dir,

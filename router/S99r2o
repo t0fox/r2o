@@ -522,8 +522,8 @@ start_datapath_both() {
     R2O_PLATFORM_RUNTIME=1 spawn_component r2o-datapath "$DP_PID" "$LOG/r2o-datapath.log" "$@"
 }
 
-# Один контроллер ведёт оба семейных serve-потока. Отчёт диагностики
-# пишет только первый поток, второй запускается с --no-diagnostics.
+# Один контроллер ведёт оба семейных serve-потока. Потоки записывают
+# раздельные журналы диагностики, системный снимок собирается один раз.
 start_controller_both() {
     r2o_ct_mark=$1
     set -- --serve-both --serve4 "$SOCK4" "$CATALOG" --discover --mark "$r2o_ct_mark" \

@@ -11,7 +11,6 @@ use report::{MemoryRow, Report};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_long};
-#[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -19,6 +18,48 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "linux")]
+mod identity;
+#[cfg(target_os = "linux")]
+mod runtime;
+
+fn read_bounded(reader: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::other("превышен размер снимка"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+struct TestDir(PathBuf);
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestDir {
+    fn new() -> Self {
+        let name = format!(
+            "r2o-diagnostics-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        );
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 pub const MEMORY_SITE_COUNT: usize = 6;
 /// C `D2K_DIAG_MEM_TCP_TLS_RX`: сайт HTTP/TLS receive buffer.
@@ -618,6 +659,7 @@ pub struct Counts {
     pub measurement_limit: u64,
     pub measurement_slots: u64,
     pub limiter_mask: u32,
+    pub limiter_evidence: Option<crate::r2o_resource_limit::R2oLimiterEvidence>,
     pub grow_pending: bool,
     pub resource_sequence: u64,
     pub limit_sequence: u64,
@@ -648,6 +690,7 @@ pub struct Counts {
     pub workers_joined: u64,
     pub worker_start_failures: u64,
     pub discovery_signals_received: u64,
+    pub charged_probes: Option<u64>,
     pub worker_join_failures: u64,
     pub worker_oldest_type: &'static str,
 }
@@ -659,13 +702,21 @@ pub struct Recorder {
     proc_dir: PathBuf,
     enabled: bool,
     secondary: bool,
+    family: Option<u8>,
+    process_start_ticks: Option<u64>,
+    #[cfg(target_os = "linux")]
+    runtime: Option<runtime::RuntimeSampler>,
     session: Option<(u64, u64, SystemTime)>,
+    collection_started_at: Option<u64>,
+    collection_active_ms: u64,
     started: Instant,
     checked: Option<Instant>,
     sampled: Option<Instant>,
     event_total: u64,
     sample_total: u64,
     events: VecDeque<Value>,
+    event_bytes: usize,
+    oversized_events: u64,
     client_http: VecDeque<Value>,
     samples: VecDeque<Box<RawValue>>,
     limit_total: u64,
@@ -697,13 +748,21 @@ impl Recorder {
             proc_dir: PathBuf::from("/proc"),
             enabled: false,
             secondary: std::env::var("R2O_DNS_DISCOVERY_FAMILY").as_deref() == Ok("6"),
+            family: None,
+            process_start_ticks: None,
+            #[cfg(target_os = "linux")]
+            runtime: None,
             session: None,
+            collection_started_at: None,
+            collection_active_ms: 0,
             started: Instant::now(),
             checked: None,
             sampled: None,
             event_total: 0,
             sample_total: 0,
             events: VecDeque::new(),
+            event_bytes: 0,
+            oversized_events: 0,
             client_http: VecDeque::new(),
             samples: VecDeque::new(),
             limit_total: 0,
@@ -724,6 +783,34 @@ impl Recorder {
             first_details: HashMap::new(),
             madvise: MadviseStats::default(),
         }
+    }
+
+    pub fn configure_family(&mut self, family: Option<u8>, secondary: bool) {
+        self.family = family;
+        self.secondary = secondary;
+        self.process_start_ticks = process_memory::start_ticks(&self.proc_dir.join("self"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_runtime_active(&mut self, active: bool) {
+        if self.secondary {
+            return;
+        }
+        if let Some(worker) = &self.runtime {
+            worker.set_active(active);
+        } else if active {
+            let root = std::env::var_os("R2O_DIR").map_or_else(
+                || self.run_dir.parent().unwrap_or(&self.run_dir).to_owned(),
+                PathBuf::from,
+            );
+            self.runtime = runtime::RuntimeSampler::start(
+                self.dir.clone(), self.proc_dir.clone(), self.run_dir.clone(), self.health_dir.clone(), root,
+            ).ok();
+        }
+    }
+
+    fn report_names(&self) -> (&'static str, &'static str) {
+        if self.secondary { ("report6.json", "report6.new") } else { ("report.json", "report.new") }
     }
 
     pub fn enabled(&self) -> bool {
@@ -754,6 +841,15 @@ impl Recorder {
             object.insert("id".into(), json!(self.event_total));
         }
         object.insert("at".into(), json!(unix_seconds()));
+        object.insert("recorder_elapsed_ms".into(), json!(self.started.elapsed().as_millis() as u64));
+        object.insert("controller_pid".into(), json!(std::process::id()));
+        object.insert("controller_start_ticks".into(), json!(self.process_start_ticks));
+        object.insert("record_sequence".into(), json!(self.event_total));
+        if let Some(reason) = object.get("reason").filter(|reason| {
+            reason.is_object() || reason.is_array() || reason.as_str().is_some_and(|text| text.len() > 255)
+        }).cloned() {
+            object.entry("reason_detail").or_insert(reason);
+        }
         for (key, limit) in [
             ("target", 255),
             ("protocol", 15),
@@ -771,10 +867,19 @@ impl Recorder {
                 .unwrap_or_default();
             object.insert(key.into(), json!(d2o_event_text(value, limit)));
         }
-        if self.events.len() == EVENT_CAPACITY {
-            self.events.pop_front();
+        const EVENT_LIMIT: usize = 16 * 1024;
+        const EVENT_BYTES: usize = 80 * 1024;
+        let length = serde_json::to_vec(&event).map_or(EVENT_LIMIT + 1, |bytes| bytes.len());
+        if length > EVENT_LIMIT {
+            self.oversized_events = self.oversized_events.saturating_add(1);
+            return;
+        }
+        while self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES {
+            let Some(old) = self.events.pop_front() else { break };
+            self.event_bytes = self.event_bytes.saturating_sub(serde_json::to_vec(&old).map_or(0, |bytes| bytes.len()));
         }
         self.events.push_back(event);
+        self.event_bytes += length;
     }
 
     /// Только ответ запроса с подтверждённой владельцем каталога привязкой.
@@ -797,6 +902,7 @@ impl Recorder {
             "family": response.key[0],
             "scope": "client-http-request",
             "execution_id": response.execution_id,
+            "plan_id": format!("{:032x}", u128::from_be_bytes(response.plan_id)),
             "binding_generation": response.binding.generation,
             "request_no": response.request_no,
             "observed_outcome_code": response.code,
@@ -815,25 +921,19 @@ impl Recorder {
         {
             return;
         }
-        self.checked = Some(now);
+        let previous_check = self.checked.replace(now);
         let session = diagnostics_session(&self.dir);
-        if self.secondary {
-            if session.is_some()
-                && !self.dir.join("paused").is_file()
-                && self
-                    .sampled
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
-                && let Some(ticks) = process_memory::start_ticks(&self.proc_dir.join("self"))
-            {
-                let path = self.health_dir.join("r2o-controller6.memory");
-                let _ = r2k_core::memory_diagnostics::publish(&path, ticks);
-                self.sampled = Some(now);
-            }
-            return;
-        }
         if session != self.session {
-            memory_enable(false);
+            if !self.secondary {
+                memory_enable(false);
+            }
+            #[cfg(target_os = "linux")]
+            if session.is_none() {
+                self.set_runtime_active(false);
+            }
             self.events = VecDeque::new();
+            self.event_bytes = 0;
+            self.oversized_events = 0;
             self.client_http = VecDeque::new();
             self.samples = VecDeque::new();
             self.limits = VecDeque::new();
@@ -854,6 +954,8 @@ impl Recorder {
             self.memory_epoch = 0;
             self.first_details = HashMap::new();
             self.sampled = None;
+            self.collection_started_at = None;
+            self.collection_active_ms = 0;
             self.session = session;
             self.enabled = false;
             if session.is_none() {
@@ -861,9 +963,18 @@ impl Recorder {
             }
         }
         let recording = session.is_some() && !self.dir.join("paused").is_file();
+        if self.enabled && recording && let Some(last) = previous_check {
+            self.collection_active_ms = self.collection_active_ms.saturating_add(
+                now.saturating_duration_since(last).as_millis() as u64,
+            );
+        }
         if self.enabled != recording {
             self.enabled = recording;
-            memory_enable(recording);
+            #[cfg(target_os = "linux")]
+            self.set_runtime_active(recording);
+            if !self.secondary {
+                memory_enable(recording);
+            }
         }
         if !self.enabled {
             return;
@@ -879,6 +990,35 @@ impl Recorder {
         self.sample_total = self.sample_total.saturating_add(1);
         let at = unix_seconds();
         let mono_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.collection_started_at.get_or_insert(at);
+
+        if self.secondary {
+            let ticks = process_memory::start_ticks(&self.proc_dir.join("self"));
+            if let Some(ticks) = ticks {
+                let path = self.health_dir.join("r2o-controller6.memory");
+                let _ = r2k_core::memory_diagnostics::publish(&path, ticks);
+            }
+            let current = json!({
+                "schema":2, "enabled":true, "secondary":true, "family":self.family,
+                "controller_pid":std::process::id(), "controller_start_ticks":ticks,
+                "captured_at":at, "collection":self.collection_json(mono_ms),
+                "counters": {
+                    "workers_running":counts.workers_running,"workers_live":counts.workers_live,
+                    "workers_result_pending":counts.workers_result_pending,"workers_join_pending":counts.workers_join_pending,
+                    "tasks":counts.tasks,"queued":counts.discovery_queued,"charged_probes":counts.charged_probes,
+                    "discovery_signals_received":counts.discovery_signals_received,
+                },
+                "limit":limit_event_json(at,mono_ms,&counts),
+                "limit_thresholds":crate::r2o_resource_limit::limiter_thresholds(),
+                "events_overwritten":self.event_total.saturating_sub(self.events.len() as u64),
+                "client_http":self.client_http,
+            });
+            let report = Report::new(self, current);
+            if let Err((stage, errno)) = self.publish_report(&report, 0) {
+                self.record_write_error(stage, errno);
+            }
+            return;
+        }
 
         // D2O пишет переход AIMD только при смене маски/лимита, а не каждый снимок.
         let limit_changed = self.last_counts.is_none_or(|previous| {
@@ -904,9 +1044,9 @@ impl Recorder {
         let mut processes = Vec::with_capacity(PROCESS_SPECS.len());
         let datapath = [4, 6].map(|family| {
             let name = format!("datapath-health.{family}.json");
-            let (age, value) = runtime_health(&self.health_dir.join(name));
+            let (age, value, reason) = runtime_health(&self.health_dir.join(name));
             let fresh = age.is_some_and(|age| age <= 20);
-            (family, age, value, fresh)
+            (family, age, value, fresh, reason)
         });
         let mut details = Vec::with_capacity(PROCESS_SPECS.len());
         for (index, spec) in PROCESS_SPECS.iter().enumerate() {
@@ -995,7 +1135,7 @@ impl Recorder {
                 })
             } else {
                 let mut tables = serde_json::Map::new();
-                for (family, _, health, fresh) in &datapath {
+                for (family, _, health, fresh, _) in &datapath {
                     if *fresh
                         && health["pid"].as_u64() == Some(pid)
                         && ticks.is_some()
@@ -1156,26 +1296,14 @@ impl Recorder {
                 .as_millis()
                 .min(u64::MAX as u128) as u64
         });
-        let datapath_flows = datapath
-            .iter()
-            .filter(|(_, _, _, fresh)| *fresh)
-            .filter_map(|(_, _, value, _)| value["flows"].as_u64())
-            .reduce(u64::saturating_add);
         let process_totals = evidence::process_totals(&processes);
-        let datapath_identity = datapath.each_ref().map(|(_, _, health, fresh)| {
-            if !fresh {
-                return None;
-            }
-            let pid = health["pid"].as_u64()?;
-            let ticks = health["start_ticks"].as_u64()?;
-            Some(processes.iter().any(|process| {
-                matches!(
-                    process["name"].as_str(),
-                    Some("r2o-datapath" | "r2o-datapath6")
-                ) && process["pid"].as_u64() == Some(pid)
-                    && process["start_ticks"].as_u64() == Some(ticks)
-            }))
+        let datapath_identity = datapath.each_ref().map(|(family, _, health, _, _)| {
+            datapath_identity(&self.proc_dir, *family, health)
         });
+        let datapath_flows = datapath.iter().zip(datapath_identity)
+            .filter(|((_, _, _, fresh, _), identity)| *fresh && *identity == Some(true))
+            .filter_map(|((_, _, value, _, _), _)| value["flows"].as_u64())
+            .reduce(u64::saturating_add);
         let telegram = processes.iter().find(|row| row["name"] == "r2o-telegram");
         let telegram = evidence::telegram(
             &self.health_dir,
@@ -1193,10 +1321,11 @@ impl Recorder {
             "mem_available_kib": mem_available_kib,
             "system_conntrack": conntrack_count,
             "datapath_flows": datapath_flows,
-            "datapath_packets_v4_v6": datapath.each_ref().map(|(_, _, value, fresh)| {
-                fresh.then(|| value["nfqueue"]["packets"].as_u64()).flatten()
-            }),
+            "datapath_packets_v4_v6": datapath.each_ref().into_iter().zip(datapath_identity).map(|((_, _, value, fresh, _), identity)| {
+                (*fresh && identity == Some(true)).then(|| value["nfqueue"]["packets"].as_u64()).flatten()
+            }).collect::<Vec<_>>(),
             "primary_controller_discovery_signals_received": counts.discovery_signals_received,
+            "charged_probes":counts.charged_probes,
             "http_records": counts.http_records,
             "http_queued": counts.http_queued,
             "boxes": counts.boxes,
@@ -1267,22 +1396,36 @@ impl Recorder {
         }
         self.samples.push_back(sample);
 
-        let (worker_age, worker_state) =
+        let (worker_age, worker_state, worker_reason) =
             runtime_health(&self.health_dir.join("platform-health.json"));
-        let (start_age, start_state) =
+        let (start_age, start_state, start_reason) =
             runtime_health(&self.health_dir.join("platform-start-health.json"));
-        let (firewall_age, firewall_state) =
+        let (firewall_age, firewall_state, firewall_source, firewall_reason) =
             if worker_age.is_some_and(|worker| start_age.is_none_or(|start| worker <= start)) {
-                (worker_age, worker_state)
+                (worker_age, worker_state, "platform-health.json", worker_reason)
             } else {
-                (start_age, start_state)
+                (start_age, start_state, "platform-start-health.json",
+                    if start_reason != "missing" { start_reason } else { worker_reason })
             };
         let state = self.dir.parent();
         let current = json!({
-            "schema": 1,
+            "schema": 2,
             "enabled": true,
             "controller_pid": std::process::id(),
+            "controller_start_ticks":primary_start_ticks.or_else(|| process_memory::start_ticks(&self.proc_dir.join("self"))),
+            "family": self.family,
+            "captured_at": at,
+            "collection": self.collection_json(mono_ms),
+            "limit":limit_event_json(at,mono_ms,&counts),
+            "limit_thresholds":crate::r2o_resource_limit::limiter_thresholds(),
+            "counters": {
+                "workers_running":counts.workers_running,"workers_live":counts.workers_live,
+                "workers_result_pending":counts.workers_result_pending,"workers_join_pending":counts.workers_join_pending,
+                "tasks":counts.tasks,"queued":counts.discovery_queued,"charged_probes":counts.charged_probes,
+                "discovery_signals_received":counts.discovery_signals_received,
+            },
             "release": option_env!("R2O_RELEASE_ID").unwrap_or("dev"),
+            "release_source":"controller_build",
             "ring_bytes": d2o_ring_bytes(),
             "event_capacity": EVENT_CAPACITY,
             "limit_transition_capacity": LIMIT_CAPACITY,
@@ -1306,15 +1449,38 @@ impl Recorder {
             "anomalies_overwritten": self.anomaly_total.saturating_sub(self.anomalies.len() as u64),
             "diagnostic_write_failures": self.write_failures,
             "observation_pipeline": {
-                "families": datapath.into_iter().zip(datapath_identity).map(|((family, age, value, fresh), identity)| json!({
-                    "family": family, "sample_age_s": age, "fresh": fresh,
+                "families": datapath.into_iter().zip(datapath_identity).map(|((family, age, mut value, fresh, reason), identity)| {
+                    if let Some(state) = value.as_object_mut() {
+                        state.remove("flow_evidence");
+                        state.remove("route_monitor");
+                        state.remove("keenetic");
+                    }
+                    json!({
+                    "family": family, "sample_age_s": age, "fresh": fresh && identity == Some(true),
                     "process_identity_confirmed": identity,
+                    "source": format!("datapath-health.{family}.json"),
+                    "captured_at_ms":value["captured_at_ms"],
+                    "status":match (age, fresh, identity) {
+                        (None,_,_) => "unavailable",
+                        (_,_,Some(false)) => "stale_process",
+                        (_,false,_) => "stale",
+                        (_,_,None) => "identity_unavailable",
+                        _ => "ok",
+                    },
+                    "reason": (reason != "ok").then_some(reason),
                     "datapath": value,
-                })).collect::<Vec<_>>(),
+                    "detail_source":"runtime.datapath",
+                })}).collect::<Vec<_>>(),
                 "kernel_nfqueue": kernel_nfqueue(&self.proc_dir),
                 "firewall": {
                     "active_marker": self.run_dir.join("platform.active").is_file(),
                     "sample_age_s": firewall_age,
+                    "source":firewall_source,"status":match firewall_age {
+                        Some(age) if age <= 30 => "ok",
+                        Some(_) => "stale",
+                        None => "unavailable",
+                    },
+                    "reason": (firewall_reason != "ok").then_some(firewall_reason),
                     "state": firewall_state,
                 },
             },
@@ -1350,10 +1516,19 @@ impl Recorder {
             return;
         };
         if diagnostics_session(&self.dir).is_none() {
-            for name in ["report.json", "report.new"] {
+            let (report, temporary) = self.report_names();
+            for name in [report, temporary] {
                 let _ = fs::remove_file(self.dir.join(name));
             }
         }
+    }
+
+    fn collection_json(&self, recorder_elapsed_ms: u64) -> Value {
+        json!({
+            "started_at":self.collection_started_at,"active_ms":self.collection_active_ms,
+            "recorder_elapsed_ms":recorder_elapsed_ms,"events_seen":self.event_total,
+            "oversized_events_dropped":self.oversized_events,"event_clock":"recorder_elapsed_ms",
+        })
     }
 
     fn record_anomaly(&mut self, anomaly: Value) {
@@ -1407,8 +1582,9 @@ impl Recorder {
         {
             return Ok(());
         }
-        let tmp = self.dir.join("report.new");
-        let path = self.dir.join("report.json");
+        let (report_name, tmp_name) = self.report_names();
+        let tmp = self.dir.join(tmp_name);
+        let path = self.dir.join(report_name);
         if let Err(err) = fs::remove_file(&tmp)
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -1523,6 +1699,7 @@ fn limit_event_json(at: u64, mono_ms: u64, counts: &Counts) -> Value {
         "conntrack_count": counts.conntrack_valid.then_some(counts.conntrack_count),
         "conntrack_max": counts.conntrack_valid.then_some(counts.conntrack_max),
         "limit_reason": limit_reason_values(counts),
+        "evidence":counts.limiter_evidence,
     })
 }
 
@@ -1617,21 +1794,47 @@ fn lock_diagnostics_dir(dir: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-fn runtime_health(path: &Path) -> (Option<u64>, Value) {
-    const MAX_BYTES: u64 = 12 * 1024;
+fn datapath_identity(proc: &Path, family: u64, health: &Value) -> Option<bool> {
+    if health["family"].as_u64().is_some_and(|observed| observed != family) {
+        return Some(false);
+    }
+    let pid = health["pid"].as_u64()?;
+    let ticks = health["start_ticks"].as_u64()?;
+    let base = proc.join(pid.to_string());
+    Some(process_memory::start_ticks(&base) == Some(ticks)
+        && process_comm_matches(&base, "r2o-datapath"))
+}
+
+fn runtime_health(path: &Path) -> (Option<u64>, Value, &'static str) {
+    const MAX_BYTES: u64 = 96 * 1024;
     let result = (|| {
-        let file = File::open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_BYTES {
-            return None;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
-        let age = metadata.modified().ok()?.elapsed().ok()?.as_secs();
-        let mut contents = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut contents).ok()?;
-        let value: Value = serde_json::from_slice(&contents).ok()?;
-        (value.is_object() && contents.len() as u64 <= MAX_BYTES).then_some((Some(age), value))
+        let file = options.open(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound { "missing" } else { "open_failed" }
+        })?;
+        let metadata = file.metadata().map_err(|_| "stat_failed")?;
+        if !metadata.is_file() {
+            return Err("not_regular");
+        }
+        if metadata.len() > MAX_BYTES {
+            return Err("snapshot_too_large");
+        }
+        let age = metadata.modified().map_err(|_| "mtime_unavailable")?
+            .elapsed().map_err(|_| "clock_before_snapshot")?.as_secs();
+        let contents = read_bounded(file, MAX_BYTES).map_err(|_| "read_failed_or_snapshot_too_large")?;
+        let value: Value = serde_json::from_slice(&contents).map_err(|_| "invalid_json")?;
+        if !value.is_object() {
+            return Err("invalid_snapshot");
+        }
+        Ok((Some(age), value, "ok"))
     })();
-    result.unwrap_or((None, Value::Null))
+    result.unwrap_or_else(|reason| (None, Value::Null, reason))
 }
 
 fn kernel_nfqueue(proc_dir: &Path) -> Value {
@@ -1701,13 +1904,16 @@ fn process_pid(spec: &ProcessSpec, proc_dir: &Path, run_dir: &Path) -> Option<u6
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .filter(|pid| *pid > 0 && *pid <= i32::MAX as u64)
+            .filter(|pid| process_comm_matches(&proc_dir.join(pid.to_string()), spec.comm))
     };
-    let pid = read_pid(spec.pidfile).or_else(|| spec.fallback_pidfile.and_then(read_pid))?;
+    read_pid(spec.pidfile).or_else(|| spec.fallback_pidfile.and_then(read_pid))
+}
+
+fn process_comm_matches(base: &Path, expected: &str) -> bool {
     // Ядро усекает имя процесса до 15 символов.
-    let comm = fs::read_to_string(proc_dir.join(pid.to_string()).join("comm")).ok()?;
-    comm.trim_end_matches(['\r', '\n'])
-        .starts_with(spec.comm)
-        .then_some(pid)
+    fs::read_to_string(base.join("comm")).is_ok_and(|comm| {
+        comm.trim_end_matches(['\r', '\n']).starts_with(expected)
+    })
 }
 
 fn status_number(status: &str, key: &str) -> Option<u64> {
@@ -2696,7 +2902,7 @@ mod tests {
         recorder.record(json!({"target":"я".repeat(200),"outcome":"plan-found"}));
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
-        assert_eq!(report["schema"], 1);
+        assert_eq!(report["schema"], 2);
         assert_eq!(report["event_capacity"], 64);
         assert_eq!(report["sample_capacity"], 120);
         assert_eq!(report["samples"][0]["bindings"], 3);

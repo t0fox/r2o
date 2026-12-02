@@ -16,6 +16,7 @@ const SIGNATURE_MAX: u64 = 64;
 const KEY_MAX: u64 = 4096;
 
 pub fn main() {
+    r2k_core::memory_diagnostics::retain_build_identity();
     if let Err(error) = run() {
         eprintln!("r2o-manager: {error}");
         std::process::exit(1);

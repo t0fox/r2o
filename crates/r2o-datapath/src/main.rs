@@ -1910,6 +1910,7 @@ mod app {
         let mut nfq_age = NfqLatency::new();
         let mut nfq_health_age = NfqLatency::new();
         let mut nfq_processing = NfqLatency::new();
+        let mut nfq_diagnostic_processing = NfqLatency::new();
         let mut next_ctl_stats = Instant::now() + Duration::from_secs(1);
         let diagnostics = std::env::var_os("R2O_META_STATE_DIR")
             .zip(std::env::var_os("R2O_RUNTIME_DIR").or_else(|| std::env::var_os("R2O_RUN_DIR")))
@@ -2106,9 +2107,17 @@ mod app {
                         (!control.as_ref().is_some_and(ControlServer::is_connected))
                             .then_some("controller-disconnected")
                     });
+                    let processing = if next_stats.is_some() {
+                        &nfq_processing
+                    } else {
+                        &nfq_diagnostic_processing
+                    };
                     let mut health = serde_json::json!({
                         "pid": std::process::id(),
                         "start_ticks": start_ticks,
+                        "family": if route_family == R2oRouteFamily::Ipv4 { 4 } else { 6 },
+                        "captured_at_ms": SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()),
+                        "boot_monotonic_ns": r2o_now_ns(),
                         "queue": queue,
                         "flows": tcp_sessions.len() + udp_stats.flows,
                         "tcp_flows": tcp_sessions.len(),
@@ -2121,6 +2130,15 @@ mod app {
                             "RPDB": [effective_routes.len(), effective_routes.capacity()],
                             "pending-applied": [pending_applied.len(), pending_applied.capacity()],
                             "pending-udp": [pending_udp_releases.len(), pending_udp_releases.capacity()],
+                        },
+                        "table_slot_bytes_lower_bound": {
+                            "TCP": tcp_sessions.diagnostic_slot_bytes(),
+                            "UDP": udp_sessions.diagnostic_slot_bytes(),
+                            "QUIC": quic_sessions.diagnostic_slot_bytes(),
+                            "conntrack": conntrack_gate.diagnostic_slot_bytes(),
+                            "RPDB": r2o_datapath::diagnostic_map_slot_bytes(&effective_routes),
+                            "pending-applied": r2o_datapath::diagnostic_map_slot_bytes(&pending_applied),
+                            "pending-udp": r2o_datapath::diagnostic_map_slot_bytes(&pending_udp_releases),
                         },
                         "journal_entries": flow_journal.count(),
                         "flow_evidence": diagnostic_evidence.snapshot(&flow_journal, r2o_now_ns()),
@@ -2142,9 +2160,20 @@ mod app {
                         "nfqueue": {
                             "packets": stats.packets, "bytes": stats.bytes,
                             "accepted": stats.accepted, "dropped": stats.dropped,
+                            "drop_verdicts": stats.dropped,
                             "no_payload": stats.no_payload, "no_header": stats.no_header,
                             "truncated": stats.truncated, "receive_errors": stats.receive_errors,
                             "verdict_failures": stats.verdict_failures,
+                            "timing": {
+                                "handler_samples": processing.samples,
+                                "handler_p95_us_upper_bound": processing.upper_micros(20),
+                                "handler_p99_us_upper_bound": processing.upper_micros(100),
+                                "handler_status": if processing.samples == 0 { "no_samples" } else { "ok" },
+                                "handler_sample_stride": if next_stats.is_some() { 1 } else { 64 },
+                                "queue_age_samples": nfq_health_age.samples,
+                                "queue_age_p95_us_upper_bound": nfq_health_age.upper_micros(20),
+                                "queue_age_status": if !nfq_health_enabled { "unsupported" } else if nfq_health_age.samples == 0 { "no_samples" } else { "ok" },
+                            },
                         },
                         "control": control.as_ref().map(|control| serde_json::json!({
                             "connected": control.is_connected(),
@@ -2216,6 +2245,7 @@ mod app {
                     }
                     diagnostic_write_failed = result.is_err();
                 }
+                nfq_diagnostic_processing = NfqLatency::new();
             }
             if let Some(control) = control.as_mut()
                 && now >= next_ctl_stats
@@ -2812,10 +2842,19 @@ mod app {
                         }
                     }
                     // По выходу из обработчика пакет может быть передан в отложенную очередь.
-                    let _timer = next_stats.is_some().then(|| NfqPacketTimer {
-                        started: Instant::now(),
-                        latency: &mut nfq_processing,
-                    });
+                    let _timer = if next_stats.is_some() {
+                        Some(NfqPacketTimer {
+                            started: Instant::now(),
+                            latency: &mut nfq_processing,
+                        })
+                    } else if diagnostic_evidence.enabled() && packet_id % 64 == 0 {
+                        Some(NfqPacketTimer {
+                            started: Instant::now(),
+                            latency: &mut nfq_diagnostic_processing,
+                        })
+                    } else {
+                        None
+                    };
                     socket.record_received_packet(
                         packet.payload.map(|bytes| bytes.len()),
                         packet.truncated,
@@ -11944,6 +11983,7 @@ mod app {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    r2k_core::memory_diagnostics::retain_build_identity();
     if let Err(error) = app::run() {
         eprintln!("r2o-datapath: {error}");
         std::process::exit(1);

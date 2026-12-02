@@ -171,6 +171,10 @@ impl R2oUdpSessions {
         (self.flows.len(), self.flows.capacity())
     }
 
+    pub fn diagnostic_slot_bytes(&self) -> usize {
+        crate::diagnostic_map_slot_bytes(&self.flows)
+    }
+
     pub fn new() -> Result<Self, TryReserveError> {
         Self::with_capacity(R2oFlowCapacity::default())
     }

@@ -179,6 +179,10 @@ impl R2oQuicSessions {
         (self.flows.len(), self.flows.capacity())
     }
 
+    pub fn diagnostic_slot_bytes(&self) -> usize {
+        crate::diagnostic_map_slot_bytes(&self.flows)
+    }
+
     /// Создать состояние с тем же пределом потоков, что и у UDP-таблицы.
     pub fn try_with_capacity(
         flow_capacity: R2oFlowCapacity,

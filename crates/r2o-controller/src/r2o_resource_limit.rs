@@ -37,6 +37,20 @@ const NFQUEUE_STATS_MAX_AGE_MS: u64 = 3_000;
 const NFQUEUE_BUSY_P95_US: u32 = 65_535;
 const NFQUEUE_MIN_TIMED_PACKETS: u32 = 20;
 
+pub(crate) fn limiter_thresholds() -> serde_json::Value {
+    serde_json::json!({
+        "cpu":{"shrink_reserve_ppm":R2O_CPU_SHRINK_FREE,"growth_reserve_ppm":R2O_CPU_GROW_FREE,
+            "critical_reserve_ppm":R2O_CPU_CRITICAL_FREE,"min_low_windows":2},
+        "irq":{"core_busy_pct":R2O_IRQ_HOT_CORE_PCT,"irq_and_softirq_pct":R2O_IRQ_BUSY_PCT,"min_busy_windows":2},
+        "memory":{"reserve_min_kib":R2O_MEMORY_RESERVE_MIN_KB,"reserve_pct":R2O_MEMORY_RESERVE_PERCENT,
+            "next_worker_stack_bytes":R2O_DISCOVERY_WORKER_STACK_BYTES},
+        "conntrack":{"occupancy_pct":R2O_CONNTRACK_LIMIT_PERCENT},
+        "nfqueue":{"max_timing_age_ms":NFQUEUE_STATS_MAX_AGE_MS,"busy_p95_us_upper_bound":NFQUEUE_BUSY_P95_US,
+            "min_timed_packets":NFQUEUE_MIN_TIMED_PACKETS,"busy_depth_fraction":0.5,"min_busy_windows":2},
+        "pressure_hold_ms":R2O_PRESSURE_RECOVERY_MS,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NfqueuePressure {
@@ -63,6 +77,9 @@ pub struct R2oNfqueueReading {
     userspace_drops: Option<u32>,
     p95_packet_age_us: Option<u32>,
     timed_packets: Option<u32>,
+    slow_windows: Option<u8>,
+    sustained_depth: bool,
+    losses_in_last_window: bool,
     pressure: NfqueuePressure,
 }
 
@@ -119,6 +136,9 @@ fn nfqueue_reading(
         userspace_drops,
         p95_packet_age_us: (fresh && stats.timed_packets != 0).then_some(stats.p95_packet_age_us),
         timed_packets: fresh.then_some(stats.timed_packets),
+        slow_windows: fresh.then_some(sample.slow_windows),
+        sustained_depth,
+        losses_in_last_window: lost_packets,
         pressure,
     })
 }
@@ -973,6 +993,7 @@ pub struct R2oMeasurementSnapshot {
     pub discovery_cost_millicores: Option<u16>,
     pub cpu_cores: Vec<R2oCpuCoreLoad>,
     pub nfqueue: [Option<R2oNfqueueReading>; 2],
+    pub limiter_evidence: R2oLimiterEvidence,
     pub limiter_mask: u8,
     pub memory_kb: Option<(u64, u64, u64)>,
     pub conntrack: Option<(u64, u64)>,
@@ -987,6 +1008,22 @@ pub struct R2oMeasurementSnapshot {
     pub worker_oldest_age_ms: Option<u64>,
     /// C `worker_oldest_type`: его тип (`TCP`/`QUIC`/…), пусто — живых нет.
     pub worker_oldest_type: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct R2oLimiterEvidence {
+    sample_age_ms: Option<u64>,
+    limiter_age_ms: u64,
+    cpu_reserve_ppm: Option<u64>,
+    available_millicores: Option<u64>,
+    headroom_millicores: Option<u64>,
+    next_measurement_millicores: Option<u16>,
+    low_cpu_windows: u8,
+    busy_irq_windows: u8,
+    memory_extra_worker_stacks: Option<usize>,
+    nfqueue: [Option<R2oNfqueueReading>; 2],
+    cpu_hold_remaining_ms: u64,
+    nfqueue_hold_remaining_ms: u64,
 }
 
 /// Время CPU относится к тому потоку, который начал отсчёт.
@@ -1179,6 +1216,7 @@ impl R2oMeasurementGate {
                 r2o_worker_type(worker.worker_type),
             )
         });
+        let now_ms = now.saturating_duration_since(self.shared.started).as_millis() as u64;
         R2oMeasurementSnapshot {
             active: state.active,
             limit: state.adaptive.limit,
@@ -1201,6 +1239,20 @@ impl R2oMeasurementGate {
             discovery_cost_millicores: state.adaptive.discovery_cost_millicores,
             cpu_cores: state.adaptive.core_loads.clone(),
             nfqueue: state.nfqueue_readings,
+            limiter_evidence: R2oLimiterEvidence {
+                sample_age_ms: state.last_sample.map(|time| now.saturating_duration_since(time).as_millis() as u64),
+                limiter_age_ms: now_ms.saturating_sub(state.adaptive.limit_since_ms),
+                cpu_reserve_ppm: state.adaptive.cpu_free_u,
+                available_millicores: state.adaptive.available_millicores,
+                headroom_millicores: state.adaptive.cpu_headroom_millicores,
+                next_measurement_millicores: state.adaptive.discovery_cost_millicores,
+                low_cpu_windows: state.adaptive.cpu_low_windows,
+                busy_irq_windows: state.adaptive.irq_busy_windows,
+                memory_extra_worker_stacks: memory.map(|m| m.extra_worker_stacks()),
+                nfqueue: state.nfqueue_readings,
+                cpu_hold_remaining_ms: state.adaptive.cpu_recovery_until_ms.saturating_sub(now_ms),
+                nfqueue_hold_remaining_ms: state.adaptive.nfqueue_recovery_until_ms.saturating_sub(now_ms),
+            },
             limiter_mask: state.adaptive.limiter,
             memory_kb: memory
                 .map(|memory| (memory.available_kb, memory.total_kb, memory.reserve_kb())),

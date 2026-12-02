@@ -107,6 +107,10 @@ impl R2oConntrackGate {
         (self.entries.len(), self.entries.capacity())
     }
 
+    pub fn diagnostic_slot_bytes(&self) -> usize {
+        crate::diagnostic_map_slot_bytes(&self.entries)
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         Self::with_idle_timeout(capacity, R2O_CONNTRACK_CACHE_IDLE)
     }

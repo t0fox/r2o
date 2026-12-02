@@ -512,6 +512,10 @@ impl TcpSessions {
         (self.flows.len(), self.flows.capacity())
     }
 
+    pub fn diagnostic_slot_bytes(&self) -> usize {
+        crate::diagnostic_map_slot_bytes(&self.flows)
+    }
+
     /// Создать таблицу TCP-потоков заданного размера с проверкой выделения памяти.
     pub fn try_with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
         let mut flows = HashMap::new();

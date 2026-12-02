@@ -11,6 +11,8 @@ export RELEASE_SEQUENCE
 ARCHES=${3:-mipsel}
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+RELEASE_SHA=${RELEASE_SHA:-$(git -C "$ROOT" rev-parse HEAD)}
+export RELEASE_SHA
 
 case "$RELEASE_ID" in
     r2o-[A-Za-z0-9._-]*) ;;
@@ -79,6 +81,35 @@ for ARCH do
     printf '%s\n' "${R2O_R2_PUBLIC_URL:-}" > "$STAGE/router/update-r2"
     chmod 0644 "$STAGE/router/update-sequence" "$STAGE/router/update-r2"
 
+    python3 - "$STAGE" "$RELEASE_ID" "$VERSION" "$ARCH" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+stage, release, version, architecture = sys.argv[1:]
+stage = Path(stage)
+files = {}
+for path in sorted((stage / "builds").iterdir()) + sorted((stage / "router").iterdir()):
+    if not path.is_file():
+        continue
+    with path.open("rb") as binary:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: binary.read(128 * 1024), b""):
+            digest.update(chunk)
+    key = path.name if path.parent.name == "builds" else f"router/{path.name}"
+    files[key] = digest.hexdigest()
+(stage / "router/diagnostic-manifest.json").write_text(json.dumps({
+    "schema": 1,
+    "release": release,
+    "version": version,
+    "git_sha": os.environ["RELEASE_SHA"],
+    "architecture": architecture,
+    "sha256": files,
+}, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+PY
+
     archive="$OUT/r2o-$ARCH.tar.gz"
     # Маркер applets должен быть прочитан до бинарников. Старые менеджеры
     # по-прежнему получают обычные tar-записи без ссылок и новый SHA-256.
@@ -98,8 +129,6 @@ for ARCH do
     printf 'собран выпуск %s (%s)\n' "$RELEASE_ID" "$ARCH"
 done
 
-RELEASE_SHA=${RELEASE_SHA:-$(git -C "$ROOT" rev-parse HEAD)}
-export RELEASE_SHA
 python3 - "$RELEASE_ID" "$VERSION" "$NOTES" "$ASSETS" "$OUT/latest.json" <<'PY'
 import json
 import os
