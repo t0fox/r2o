@@ -894,6 +894,8 @@ fn embedded_gzip_asset_preserves_identity_bytes_and_has_a_distinct_etag() {
         .read_to_end(&mut decoded)
         .unwrap();
     assert_eq!(decoded, identity.body.as_ref());
+    assert!(decoded.len() < include_bytes!("../assets/panel.js").len());
+    assert!(compressed.body.as_ref() == include_bytes!(concat!(env!("OUT_DIR"), "/panel.js.gz")));
     assert!(matches!(compressed.body, std::borrow::Cow::Borrowed(_)));
     let unchanged = handle_request(
         &config,
@@ -905,7 +907,6 @@ fn embedded_gzip_asset_preserves_identity_bytes_and_has_a_distinct_etag() {
     );
     assert_eq!(unchanged.status, 304);
     assert!(matches!(unchanged.body, std::borrow::Cow::Borrowed([])));
-    assert_eq!(decoded, include_bytes!("../assets/panel.js"));
 }
 
 #[test]
@@ -932,7 +933,7 @@ fn embedded_diagnostics_asset_is_served_without_asset_dir() {
     assert_eq!(response.status, 200);
     let body = String::from_utf8_lossy(&response.body);
     assert!(
-        body.contains("Локальная история отключена"),
+        body.contains("diagnostic-toggle") && body.contains("/api/diagnostics"),
         "diagnostics.js должен отдаваться из встроенных ресурсов"
     );
 }

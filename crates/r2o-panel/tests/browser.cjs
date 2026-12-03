@@ -787,10 +787,13 @@ esac
   assert.deepEqual(fs.readFileSync(serviceLog, "utf8").split("\n").filter(line => line.startsWith("meta-protection-product")), [
     "meta-protection-product instagram off", "meta-protection-product instagram on",
   ]);
+  const masterSwitchReady = masterSwitch + ".getAttribute('aria-disabled') === 'false'";
+  await waitFor(() => evaluate(masterSwitchReady), "завершение сохранения настройки Instagram");
   await evaluate(masterSwitch + ".click()");
   await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'false'"), "общий переключатель останавливает Meta Protection");
   assert.equal(await evaluate(metaDetailsHidden), true, "после выключения сервисы снова скрыты");
   assert.equal(await evaluate("document.querySelector('[data-family=facebook] [role=switch]').getAttribute('aria-checked')"), "true");
+  await waitFor(() => evaluate(masterSwitchReady), "завершение остановки Meta Protection");
   await evaluate(masterSwitch + ".click()");
   await waitFor(() => evaluate(masterSwitch + ".getAttribute('aria-checked') === 'true'"), "общий переключатель восстанавливает Meta Protection");
   assert.equal(await evaluate(metaDetailsHidden), false);
