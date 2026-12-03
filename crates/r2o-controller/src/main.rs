@@ -19071,18 +19071,75 @@ impl R2oVoiceDiscoverySeen {
 }
 
 #[cfg(unix)]
+const R2O_VOICE_APPLIED_FLOW_LIMIT: usize = 16;
+
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct R2oVoiceAppliedFlows {
+    keys: Vec<([u8; r2k_core::control::KEY_LEN], std::time::Instant)>,
+    untracked_until: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl R2oVoiceAppliedFlows {
+    fn note(&mut self, key: [u8; r2k_core::control::KEY_LEN], now: std::time::Instant) {
+        let expires_at = now + r2o_datapath::r2o_voice::VOICE_TRIAL_TTL;
+        self.keys.retain(|(_, expires)| *expires > now);
+        if let Some((_, expires)) = self.keys.iter_mut().find(|(flow, _)| *flow == key) {
+            *expires = expires_at;
+        } else if self.keys.len() < R2O_VOICE_APPLIED_FLOW_LIMIT {
+            self.keys.push((key, expires_at));
+        } else {
+            // После переполнения возможен ответ потока, ключ которого не поместился.
+            self.untracked_until = Some(expires_at);
+        }
+    }
+
+    fn contains(&self, key: &[u8; r2k_core::control::KEY_LEN]) -> bool {
+        self.keys
+            .iter()
+            .any(|(flow, _)| r2o_flow_keys_match(flow, key))
+    }
+
+    fn retire_after_silence(
+        &mut self,
+        key: &[u8; r2k_core::control::KEY_LEN],
+        now: std::time::Instant,
+    ) -> bool {
+        let Some(index) = self.keys.iter().position(|(flow, _)| flow == key) else {
+            return false;
+        };
+        self.keys.swap_remove(index);
+        self.keys.retain(|(_, expires)| *expires > now);
+        self.keys.is_empty() && self.untracked_until.is_none_or(|expires| expires <= now)
+    }
+}
+
+#[cfg(unix)]
 #[derive(Clone)]
 struct R2oVoiceTrialContext {
     target: r2o_controller::voice_discovery::R2oVoiceTarget,
     trial_id: [u8; 16],
     plan_text: String,
     discovery_verified: bool,
-    voice_flow_key: Option<[u8; r2k_core::control::KEY_LEN]>,
+    applied_flows: R2oVoiceAppliedFlows,
     started_at: std::time::Instant,
     renew_at: std::time::Instant,
     expires_at: std::time::Instant,
     response_confirmed: bool,
     diagnostic: Option<R2oVoiceDiagnosticContext>,
+}
+
+#[cfg(unix)]
+impl R2oVoiceTrialContext {
+    fn note_applied(&mut self, applied: &r2k_core::control::AppliedEvent, now: std::time::Instant) {
+        if !self.response_confirmed
+            && self.expires_at > now
+            && r2o_voice_applied_flow_matches(self, applied)
+        {
+            self.applied_flows.note(applied.key, now);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -19098,7 +19155,7 @@ fn r2o_take_voice_trial_on_nak(
 
 #[cfg(unix)]
 fn r2o_hold_voice_trial_until_expiry(trial: &mut R2oVoiceTrialContext) {
-    trial.voice_flow_key = None;
+    trial.applied_flows = R2oVoiceAppliedFlows::default();
     trial.renew_at = trial.expires_at;
 }
 
@@ -19578,11 +19635,12 @@ fn r2o_take_silent_voice_trial(
     trials: &mut HashMap<[u8; 16], R2oVoiceTrialContext>,
     key: &[u8; r2k_core::control::KEY_LEN],
     target: &r2o_controller::voice_discovery::R2oVoiceTarget,
+    now: std::time::Instant,
 ) -> Option<R2oVoiceTrialContext> {
-    let trial_id = trials
-        .iter()
-        .find(|(_, trial)| &trial.target == target && trial.voice_flow_key.as_ref() == Some(key))
-        .map(|(trial_id, _)| *trial_id)?;
+    let trial_id = trials.iter_mut().find_map(|(trial_id, trial)| {
+        (&trial.target == target && trial.applied_flows.retire_after_silence(key, now))
+            .then_some(*trial_id)
+    })?;
     trials.remove(&trial_id)
 }
 
@@ -28807,7 +28865,7 @@ impl ControlClient {
             trial_id,
             plan_text,
             discovery_verified,
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at,
             renew_at: now + R2O_VOICE_TRIAL_RENEW_INTERVAL,
             expires_at,
@@ -31964,10 +32022,7 @@ impl ControlClient {
                                 continue;
                             };
                             if let Some(outcomes) = outcome_stats.as_ref() {
-                                let applied = trial
-                                    .voice_flow_key
-                                    .as_ref()
-                                    .is_some_and(|key| r2o_flow_keys_match(key, &proof.key));
+                                let applied = trial.applied_flows.contains(&proof.key);
                                 r2o_note_session_result(
                                     outcomes,
                                     PlanFamily::Voice,
@@ -32134,9 +32189,12 @@ impl ControlClient {
                             }
                             admission.is_ok()
                         };
-                    if let Some(r2o_trial) =
-                        r2o_take_silent_voice_trial(&mut r2o_voice_trials, &event.key, &r2o_target)
-                    {
+                    if let Some(r2o_trial) = r2o_take_silent_voice_trial(
+                        &mut r2o_voice_trials,
+                        &event.key,
+                        &r2o_target,
+                        std::time::Instant::now(),
+                    ) {
                         r2o_record_voice_terminal_diagnostic(
                             &mut diagnostics,
                             &r2o_trial.target,
@@ -33394,11 +33452,8 @@ impl ControlClient {
                     {
                         trial.applied = Some(applied.clone());
                     }
-                    if let Some(r2o_trial) = r2o_voice_trials.get_mut(&applied.trial_id)
-                        && r2o_trial.expires_at > std::time::Instant::now()
-                        && r2o_voice_applied_flow_matches(r2o_trial, &applied)
-                    {
-                        r2o_trial.voice_flow_key = Some(applied.key);
+                    if let Some(r2o_trial) = r2o_voice_trials.get_mut(&applied.trial_id) {
+                        r2o_trial.note_applied(&applied, std::time::Instant::now());
                     }
                     if let Some((worker, _, _, _)) = &mut discovery {
                         worker
@@ -56194,7 +56249,7 @@ mod tests {
             trial_id,
             plan_text,
             discovery_verified: false,
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at: now,
             renew_at: now,
             expires_at: now,
@@ -75253,7 +75308,7 @@ group_block_proven: false,
                 },
                 trial_id: [0x42; 16],
                 plan_text: String::new(),
-                voice_flow_key: None,
+                applied_flows: Default::default(),
                 started_at: std::time::Instant::now() - std::time::Duration::from_secs(599),
                 renew_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 expires_at: std::time::Instant::now() + std::time::Duration::from_secs(1),
@@ -75287,7 +75342,7 @@ group_block_proven: false,
             },
             trial_id,
             plan_text: String::new(),
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at: Instant::now(),
             renew_at: Instant::now(),
             expires_at: Instant::now() + std::time::Duration::from_secs(60),
@@ -75357,7 +75412,7 @@ group_block_proven: false,
             target: r2o_target,
             trial_id: r2o_trial_id,
             plan_text: r2o_plan_text.clone(),
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at: r2o_started_at,
             renew_at: r2o_started_at + R2O_VOICE_TRIAL_RENEW_INTERVAL,
             expires_at: r2o_started_at + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -75507,7 +75562,7 @@ group_block_proven: false,
                         target: r2o_target,
                         trial_id: r2o_trial_id,
                         plan_text: r2o_plan_text.clone(),
-                        voice_flow_key: None,
+                        applied_flows: Default::default(),
                         started_at: r2o_started_at,
                         renew_at: r2o_started_at,
                         expires_at: r2o_started_at + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -75522,7 +75577,7 @@ group_block_proven: false,
                         target: r2o_other_target,
                         trial_id: [0x43; 16],
                         plan_text: r2o_plan_text.clone(),
-                        voice_flow_key: None,
+                        applied_flows: Default::default(),
                         started_at: r2o_started_at,
                         renew_at: r2o_started_at + R2O_VOICE_TRIAL_RENEW_INTERVAL * 2,
                         expires_at: r2o_started_at + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -75592,7 +75647,7 @@ group_block_proven: false,
             target,
             trial_id,
             plan_text: String::new(),
-            voice_flow_key: Some([0x55; KEY_LEN]),
+            applied_flows: Default::default(),
             started_at: now,
             renew_at: now + Duration::from_secs(60),
             expires_at: now + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -75600,12 +75655,13 @@ group_block_proven: false,
             response_confirmed: false,
             diagnostic: None,
         };
+        trial.applied_flows.note([0x55; KEY_LEN], now);
         r2o_hold_voice_trial_until_expiry(&mut trial);
         let expires_at = trial.expires_at;
         let mut trials = HashMap::from([(trial_id, trial)]);
 
         assert!(r2o_voice_target_has_active_trial(&trials, &target));
-        assert!(trials[&trial_id].voice_flow_key.is_none());
+        assert!(trials[&trial_id].applied_flows.keys.is_empty());
         assert!(
             r2o_take_due_voice_trial_renewals(&mut trials, expires_at - Duration::from_nanos(1),)
                 .is_empty()
@@ -75642,7 +75698,7 @@ group_block_proven: false,
             target,
             trial_id,
             plan_text,
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at: now,
             renew_at: now + Duration::from_secs(60),
             expires_at: now + Duration::from_secs(600),
@@ -75683,28 +75739,75 @@ group_block_proven: false,
         permanent.binding.temporary = false;
         assert!(r2o_voice_applied_flow_matches(&trial, &permanent));
 
-        let trial = R2oVoiceTrialContext {
-            voice_flow_key: Some(applied.key),
-            ..trial
-        };
+        let mut trial = trial;
+        trial.note_applied(&applied, now);
         let mut trials = HashMap::from([(trial_id, trial)]);
         let mut other_flow = applied.key;
         other_flow[33..35].copy_from_slice(&51_235_u16.to_be_bytes());
-        assert!(r2o_take_silent_voice_trial(&mut trials, &other_flow, &target).is_none());
+        assert!(r2o_take_silent_voice_trial(&mut trials, &other_flow, &target, now).is_none());
         assert!(trials.contains_key(&trial_id));
         let other_target = r2o_controller::voice_discovery::R2oVoiceTarget {
             client: "192.0.2.11".parse().unwrap(),
             server: target.server,
         };
-        assert!(r2o_take_silent_voice_trial(&mut trials, &applied.key, &other_target).is_none());
+        assert!(
+            r2o_take_silent_voice_trial(&mut trials, &applied.key, &other_target, now).is_none()
+        );
         assert!(trials.contains_key(&trial_id));
+        let other_applied = AppliedEvent {
+            key: other_flow,
+            ..applied.clone()
+        };
+        trials
+            .get_mut(&trial_id)
+            .unwrap()
+            .note_applied(&other_applied, now);
+        assert!(trials[&trial_id].applied_flows.contains(&applied.key));
+        assert!(trials[&trial_id].applied_flows.contains(&other_applied.key));
+        assert!(
+            r2o_take_silent_voice_trial(&mut trials, &other_applied.key, &target, now).is_none(),
+            "молчание второго порта не завершает пробу первого порта"
+        );
+        assert!(trials[&trial_id].applied_flows.contains(&applied.key));
+        assert!(!trials[&trial_id].applied_flows.contains(&other_applied.key));
         assert_eq!(
-            r2o_take_silent_voice_trial(&mut trials, &applied.key, &target)
+            r2o_take_silent_voice_trial(&mut trials, &applied.key, &target, now)
                 .unwrap()
                 .trial_id,
             trial_id
         );
         assert!(trials.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn переполнение_учёта_голосовых_портов_сохраняет_ожидание_ответа() {
+        use super::{R2O_VOICE_APPLIED_FLOW_LIMIT, R2oVoiceAppliedFlows};
+        use r2k_core::control::KEY_LEN;
+        use r2o_datapath::r2o_voice::VOICE_TRIAL_TTL;
+        use std::time::Instant;
+
+        let mut flows = R2oVoiceAppliedFlows::default();
+        let now = Instant::now();
+        let key = |offset: usize| {
+            let mut key = [0; KEY_LEN];
+            key[0] = 4;
+            key[33..35].copy_from_slice(&(51_234 + offset as u16).to_be_bytes());
+            key[37] = 17;
+            key
+        };
+        for offset in 0..=R2O_VOICE_APPLIED_FLOW_LIMIT {
+            flows.note(key(offset), now);
+        }
+        assert_eq!(flows.keys.len(), R2O_VOICE_APPLIED_FLOW_LIMIT);
+        for offset in 0..R2O_VOICE_APPLIED_FLOW_LIMIT {
+            assert!(!flows.retire_after_silence(&key(offset), now));
+        }
+        let expired_at = now + VOICE_TRIAL_TTL;
+        flows.note(key(0), expired_at);
+        flows.note(key(0), expired_at);
+        assert_eq!(flows.keys.len(), 1);
+        assert!(flows.retire_after_silence(&key(0), expired_at));
     }
 
     #[cfg(unix)]
@@ -75755,7 +75858,7 @@ group_block_proven: false,
             target,
             trial_id,
             plan_text: r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix),
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at: std::time::Instant::now(),
             renew_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
@@ -75957,7 +76060,7 @@ group_block_proven: false,
                 target,
                 trial_id,
                 plan_text: String::new(),
-                voice_flow_key: None,
+                applied_flows: Default::default(),
                 started_at: now,
                 renew_at: now,
                 expires_at: now + super::R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -76183,7 +76286,7 @@ group_block_proven: false,
                 target: target_a,
                 trial_id: trial_id_a,
                 plan_text: plan_text.clone(),
-                voice_flow_key: None,
+                applied_flows: Default::default(),
                 started_at: now,
                 renew_at: now + R2O_VOICE_TRIAL_RENEW_INTERVAL,
                 expires_at: now + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -76246,7 +76349,7 @@ group_block_proven: false,
             target: target_c,
             trial_id: trial_id_c,
             plan_text: plan_text.clone(),
-            voice_flow_key: Some(key),
+            applied_flows: Default::default(),
             started_at: now,
             renew_at: now + R2O_VOICE_TRIAL_RENEW_INTERVAL,
             expires_at: now + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -76470,7 +76573,7 @@ group_block_proven: false,
                 "pace 15000\n",
             )
             .into(),
-            voice_flow_key: None,
+            applied_flows: Default::default(),
             started_at: now,
             renew_at: now + R2O_VOICE_TRIAL_RENEW_INTERVAL,
             expires_at: now + R2O_VOICE_TRIAL_TASK_LIFETIME,
@@ -76604,7 +76707,7 @@ group_block_proven: false,
                     target: r2o_target,
                     trial_id: [1; 16],
                     plan_text: String::new(),
-                    voice_flow_key: None,
+                    applied_flows: Default::default(),
                     started_at: r2o_now - Duration::from_secs(601),
                     renew_at: r2o_now - Duration::from_secs(30),
                     expires_at: r2o_now - Duration::from_secs(1),
@@ -76619,7 +76722,7 @@ group_block_proven: false,
                     target: r2o_target,
                     trial_id: [2; 16],
                     plan_text: String::new(),
-                    voice_flow_key: None,
+                    applied_flows: Default::default(),
                     started_at: r2o_now - Duration::from_secs(599),
                     renew_at: r2o_now + Duration::from_secs(30),
                     expires_at: r2o_now + Duration::from_secs(1),
@@ -76661,7 +76764,7 @@ group_block_proven: false,
                 target: r2o_target,
                 trial_id: r2o_trial_id,
                 plan_text: String::new(),
-                voice_flow_key: None,
+                applied_flows: Default::default(),
                 renew_at: r2o_started_at + Duration::from_secs(60),
                 expires_at: r2o_started_at + Duration::from_secs(600),
                 started_at: r2o_started_at,

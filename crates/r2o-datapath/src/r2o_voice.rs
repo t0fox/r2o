@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 const VOICE_SILENCE: Duration = Duration::from_secs(2);
 const VOICE_IDLE: Duration = Duration::from_secs(120);
 const VOICE_TRIAL_LIMIT: usize = 1024;
-const VOICE_TRIAL_TTL: Duration = Duration::from_secs(120);
+/// Срок ожидания ответа после исполнения временного голосового плана.
+pub const VOICE_TRIAL_TTL: Duration = Duration::from_secs(120);
 const VOICE_RTP_PROOF_PACKETS: u8 = r2k_core::control::VOICE_RTP_PROOF_MIN_PACKETS;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
