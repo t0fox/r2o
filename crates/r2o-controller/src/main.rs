@@ -32444,14 +32444,7 @@ impl ControlClient {
                     let event = decode_r2o_tcp_silence(&frame)
                         .map_err(|error| format!("событие молчания TCP: {error}"))?;
                     let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
-                    if let Some(probe) = syn_probes.iter().find(|probe| probe.flow_key == event.key)
-                        && syn_choices
-                            .get(&probe.host)
-                            .is_none_or(|choice| choice.confirmed.is_none())
-                    {
-                        let choice = syn_choices.entry(probe.host.clone()).or_default();
-                        choice.next = (probe.candidate + 1) % R2O_SYN_CANDIDATES;
-                    }
+                    self.r2o_note_syn_probe_silence(&event, &syn_probes, &mut syn_choices);
                     if event.planned {
                         println!(
                             "наблюдение TCP: под применённым планом после ClientHello нет видимого ответа {client} -> {server} за {} мс",
@@ -34646,35 +34639,65 @@ impl ControlClient {
     }
 
     #[cfg(unix)]
+    fn r2o_executed_syn_probe<'a>(
+        &self,
+        key: &[u8; r2k_core::control::KEY_LEN],
+        pending: &'a [R2oSynProbe],
+    ) -> Option<&'a R2oSynProbe> {
+        let now = std::time::Instant::now();
+        let probe = pending
+            .iter()
+            .find(|probe| &probe.flow_key == key && now < probe.deadline)?;
+        // APPLIED мог прийти при ожидании другой управляющей команды.
+        self.pending_applied_events
+            .iter()
+            .rev()
+            .any(|applied| {
+                applied.execution_id != 0
+                    && applied.binding.is_known()
+                    && applied.binding.temporary
+                    && applied.binding.family == probe.family
+                    && r2o_ask_applied_matches(
+                        applied,
+                        &probe.flow_key,
+                        probe.plan_id,
+                        probe.trial_id,
+                    )
+            })
+            .then_some(probe)
+    }
+
+    #[cfg(unix)]
+    fn r2o_note_syn_probe_silence(
+        &self,
+        event: &control::R2oTcpSilenceEvent,
+        pending: &[R2oSynProbe],
+        choices: &mut HashMap<String, R2oSynChoice>,
+    ) {
+        if event.planned
+            && let Some(probe) = self.r2o_executed_syn_probe(&event.key, pending)
+        {
+            let choice = choices.entry(probe.host.clone()).or_default();
+            if choice.confirmed.is_none() && choice.next == probe.candidate {
+                choice.next = (probe.candidate + 1) % R2O_SYN_CANDIDATES;
+            }
+        }
+    }
+
+    #[cfg(unix)]
     fn r2o_note_syn_probe_exchange(
         &self,
         event: &control::R2oTcpExchangeEvent,
         pending: &[R2oSynProbe],
         choices: &mut HashMap<String, R2oSynChoice>,
     ) {
-        if !event.server_hello || !event.planned {
-            return;
+        if event.server_hello
+            && event.planned
+            && let Some(probe) = self.r2o_executed_syn_probe(&event.key, pending)
+        {
+            let choice = choices.entry(probe.host.clone()).or_default();
+            choice.next = *choice.confirmed.get_or_insert(probe.candidate);
         }
-        let now = std::time::Instant::now();
-        let Some(probe) = pending
-            .iter()
-            .find(|probe| probe.flow_key == event.key && now < probe.deadline)
-        else {
-            return;
-        };
-        // APPLIED мог прийти при ожидании другой управляющей команды.
-        if !self.pending_applied_events.iter().rev().any(|applied| {
-            applied.execution_id != 0
-                && applied.binding.is_known()
-                && applied.binding.temporary
-                && applied.binding.family == probe.family
-                && r2o_ask_applied_matches(applied, &probe.flow_key, probe.plan_id, probe.trial_id)
-        }) {
-            return;
-        }
-        let choice = choices.entry(probe.host.clone()).or_default();
-        choice.confirmed = Some(probe.candidate);
-        choice.next = probe.candidate;
     }
 
     #[cfg(unix)]
@@ -34693,7 +34716,14 @@ impl ControlClient {
             return false;
         }
         let host = server.to_string();
-        if pending.len() >= R2O_SYN_PROBE_SLOTS || pending.iter().any(|probe| probe.host == host) {
+        // Верхняя половина лимита нужна адресам без своей ожидающей пробы.
+        // В нижней половине датапат различает параллельные пробы по порту.
+        if pending.len() >= R2O_SYN_PROBE_SLOTS
+            || pending.iter().any(|probe| {
+                probe.host == host
+                    && (pending.len() >= R2O_SYN_PROBE_SLOTS / 2 || probe.port == client.port())
+            })
+        {
             return false;
         }
         let index = choices
@@ -64741,13 +64771,13 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn отказ_установки_syn_пробы_не_блокирует_следующий_клиентский_порт() {
+    fn базовые_syn_пробы_различают_порты_одного_адреса() {
         use std::io::Write;
         use std::time::Duration;
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let server = std::thread::spawn(move || {
-            for ok in [false, true] {
+            for ok in [false, true, true, true] {
                 let frame = read_frame(&mut peer).unwrap();
                 assert_eq!(frame.kind, COMMAND_SET_NAME_PROBE);
                 let command = encode_frame(frame.kind, &frame.body).unwrap();
@@ -64774,12 +64804,8 @@ group_block_proven: false,
             http_search_started: Default::default(),
             http_acknowledged_bindings: Default::default(),
         };
-        let event = |port| r2k_core::control::R2oTcpSynEvent {
-            key: super::r2o_ask_flow_key(
-                "192.0.2.10".parse().unwrap(),
-                port,
-                "198.51.100.80:443".parse().unwrap(),
-            ),
+        let event = |client, port| r2k_core::control::R2oTcpSynEvent {
+            key: super::r2o_ask_flow_key(client, port, "198.51.100.80:443".parse().unwrap()),
             client_is_low: true,
         };
         let mut catalog = Catalog::default();
@@ -64787,8 +64813,10 @@ group_block_proven: false,
         let choices = std::collections::HashMap::new();
         let mut candidates = [None];
         let path = std::path::Path::new("catalog.json");
+        let first = "192.0.2.10".parse().unwrap();
+        let other = "192.0.2.11".parse().unwrap();
         assert!(!client.r2o_install_syn_probe(
-            &event(41_001),
+            &event(first, 41_001),
             &mut catalog,
             path,
             None,
@@ -64798,7 +64826,7 @@ group_block_proven: false,
         ));
         assert!(pending.is_empty());
         assert!(client.r2o_install_syn_probe(
-            &event(41_002),
+            &event(first, 41_002),
             &mut catalog,
             path,
             None,
@@ -64808,12 +64836,87 @@ group_block_proven: false,
         ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].port, 41_002);
+        for duplicate in [event(first, 41_002), event(other, 41_002)] {
+            assert!(!client.r2o_install_syn_probe(
+                &duplicate,
+                &mut catalog,
+                path,
+                None,
+                &mut pending,
+                &choices,
+                &mut candidates,
+            ));
+        }
+        assert!(
+            client.r2o_install_syn_probe(
+                &event(first, 41_003),
+                &mut catalog,
+                path,
+                None,
+                &mut pending,
+                &choices,
+                &mut candidates,
+            ),
+            "первое соединение лишило другое своей SYN-пробы"
+        );
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[1].port, 41_003);
+        assert_ne!(pending[0].trial_id, pending[1].trial_id);
+        assert_ne!(pending[0].flow_key, pending[1].flow_key);
+        let first_key = pending[0].flow_key;
+        let extra_trial = pending[1].trial_id;
+        // Моделируем серию параллельных потоков до резерва для других адресов.
+        let parallel_limit = super::R2O_SYN_PROBE_SLOTS / 2;
+        for index in pending.len()..parallel_limit {
+            let port = 42_000 + u16::try_from(index).unwrap();
+            pending.push(super::R2oSynProbe {
+                trial_id: [u8::try_from(index + 1).unwrap(); 16],
+                plan_id: pending[0].plan_id,
+                flow_key: event(first, port).key,
+                host: pending[0].host.clone(),
+                family: 4,
+                port,
+                shape: 0,
+                candidate: 0,
+                deadline: std::time::Instant::now() + super::R2O_SYN_PROBE_TTL,
+            });
+        }
+        assert!(!client.r2o_install_syn_probe(
+            &event(first, 41_004),
+            &mut catalog,
+            path,
+            None,
+            &mut pending,
+            &choices,
+            &mut candidates,
+        ));
+        let new_address = r2k_core::control::R2oTcpSynEvent {
+            key: super::r2o_ask_flow_key(first, 41_005, "198.51.100.81:443".parse().unwrap()),
+            client_is_low: true,
+        };
+        assert!(client.r2o_install_syn_probe(
+            &new_address,
+            &mut catalog,
+            path,
+            None,
+            &mut pending,
+            &choices,
+            &mut candidates,
+        ));
+        assert_eq!(pending.len(), parallel_limit + 1);
+        assert!(pending.iter().any(|probe| probe.flow_key == first_key));
+        assert!(
+            pending
+                .iter()
+                .any(|probe| probe.flow_key == new_address.key)
+        );
+        assert!(pending.iter().any(|probe| probe.trial_id == extra_trial));
         server.join().unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn ответ_на_постоянный_план_не_подтверждает_временную_syn_пробу() {
+    fn выбор_syn_учитывает_только_исполненную_текущую_пробу() {
         use std::time::Instant;
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut client = ControlClient {
@@ -64832,7 +64935,7 @@ group_block_proven: false,
             51_776,
             "198.51.100.80:443".parse().unwrap(),
         );
-        let pending = [super::R2oSynProbe {
+        let mut pending = vec![super::R2oSynProbe {
             trial_id: [0xc3; 16],
             plan_id: [0x77; 16],
             flow_key: key,
@@ -64874,13 +64977,58 @@ group_block_proven: false,
         applied.trial_id = pending[0].trial_id;
         applied.binding.shape = pending[0].shape;
         applied.binding.temporary = true;
-        client.remember_applied_event(applied);
+        client.remember_applied_event(applied.clone());
         let mut direct_exchange = exchange;
         direct_exchange.planned = false;
         client.r2o_note_syn_probe_exchange(&direct_exchange, &pending, &mut choices);
         assert!(choices.is_empty());
 
+        let silence = |key| super::control::R2oTcpSilenceEvent {
+            key,
+            client_is_low: true,
+            planned: true,
+            elapsed_ms: 1_000,
+        };
+        let host = pending[0].host.clone();
+        choices.entry(host.clone()).or_default().next = 1;
+        client.r2o_note_syn_probe_silence(&silence(key), &pending, &mut choices);
+        assert_eq!(choices[&host].next, 2);
+
+        let later = super::R2oSynProbe {
+            trial_id: [0xd4; 16],
+            plan_id: [0x76; 16],
+            flow_key: super::r2o_ask_flow_key(
+                "192.0.2.10".parse().unwrap(),
+                51_777,
+                "198.51.100.80:443".parse().unwrap(),
+            ),
+            host: host.clone(),
+            family: 4,
+            port: 51_777,
+            shape: 0,
+            candidate: 2,
+            deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
+        };
+        let later_key = later.flow_key;
+        applied.key = later_key;
+        applied.plan_id = later.plan_id;
+        applied.trial_id = later.trial_id;
+        applied.execution_id += 1;
+        pending.push(later);
+        // Пока исполнения нового потока нет, молчание не подтверждает отказ.
+        client.r2o_note_syn_probe_silence(&silence(later_key), &pending, &mut choices);
+        assert_eq!(choices[&host].next, 2);
+        client.remember_applied_event(applied);
+        client.r2o_note_syn_probe_silence(&silence(later_key), &pending, &mut choices);
+        client.r2o_note_syn_probe_silence(&silence(key), &pending, &mut choices);
+        assert_eq!(choices[&host].next, 3);
+
         client.r2o_note_syn_probe_exchange(&exchange, &pending, &mut choices);
+        let later_exchange = super::control::R2oTcpExchangeEvent {
+            key: later_key,
+            ..exchange
+        };
+        client.r2o_note_syn_probe_exchange(&later_exchange, &pending, &mut choices);
         let choice = &choices[&pending[0].host];
         assert_eq!(choice.confirmed, Some(1));
         assert_eq!(choice.next, 1);

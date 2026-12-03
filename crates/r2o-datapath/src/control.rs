@@ -2100,6 +2100,14 @@ impl NamePlans {
         {
             return (false, control::ACK_BAD_PLAN);
         }
+        // Базовая проба по SYN не вытесняет действующие записи.
+        if self.exact_usage() >= self.exact_capacity
+            && shape == 0
+            && key.name.host.parse::<SocketAddr>().is_ok()
+            && !self.probes.contains_key(&key)
+        {
+            return (false, control::ACK_NO_ROOM);
+        }
         // D2O `set_name_trial` снимает прежнюю пробную запись того же
         // (name, family, port) и того же транспорта (`probe_transport`).
         let transport = r2o_probe_transport(&plan, shape);
@@ -5096,6 +5104,50 @@ mod tests {
             shape: SHAPE_MODERN,
             port: 0,
         }));
+    }
+
+    #[test]
+    fn базовая_syn_проба_не_вытесняет_привязку_из_полной_таблицы() {
+        let endpoint = "198.51.100.2:443";
+        let mut plans = NamePlans::with_capacity(2);
+        assert!(plans.handle(&set_name("saved.example")).ok);
+        let install = |source_port, id| {
+            let command = control::encode_set_name_probe(
+                endpoint,
+                0,
+                4,
+                source_port,
+                &tls_plan_records([id; 16]),
+                [id + 1; 16],
+            )
+            .unwrap();
+            control::read_frame(&mut std::io::Cursor::new(command)).unwrap()
+        };
+        assert!(plans.handle(&install(50_001, 1)).ok);
+        let ack = plans.handle(&install(50_002, 3));
+        assert_eq!(
+            ack.reason,
+            control::ACK_NO_ROOM,
+            "SYN-проба вытеснила действующую запись"
+        );
+        assert!(!ack.ok);
+        assert!(plans.select(&tcp_tls_packet("saved.example")).is_some());
+        assert_eq!(
+            plans
+                .find_tcp_endpoint_probe(
+                    endpoint
+                        .parse::<std::net::SocketAddr>()
+                        .unwrap()
+                        .ip()
+                        .into(),
+                    4,
+                    SHAPE_MODERN,
+                    50_001,
+                    443
+                )
+                .map(|plan| plan.id),
+            Some([1; 16])
+        );
     }
 
     #[test]
