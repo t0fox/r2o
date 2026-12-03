@@ -525,6 +525,11 @@ where
                 "точный UDP-поток к {r2o_address} отсутствует в conntrack; исход клиентского соединения неизвестен"
             );
         }
+        R2oVoiceObservation::ConntrackReadError(std::io::ErrorKind::InvalidData) => {
+            r2o_result.reason = format!(
+                "точному UDP-потоку к {r2o_address} соответствует несколько строк conntrack; исход клиентского соединения неизвестен"
+            );
+        }
         R2oVoiceObservation::ConntrackReadError(error) => {
             let error = std::io::Error::from(error);
             r2o_result.reason = format!(
@@ -1585,6 +1590,21 @@ mod tests {
                 .reason
                 .contains("не удалось прочитать таблицу conntrack")
         );
+    }
+
+    #[test]
+    fn неоднозначный_conntrack_завершает_голосовой_замер_без_зондов() {
+        let address = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 40), 50_004);
+        let result = super::r2o_evaluate_voice(
+            &R2oVoiceOptions::default(),
+            address,
+            super::R2oVoiceObservation::ConntrackReadError(std::io::ErrorKind::InvalidData),
+            || panic!("неоднозначный поток не требует контрольного адреса"),
+            |_, _, _, _| panic!("неоднозначный поток не допускает резервную отправку"),
+        );
+        assert_eq!(result.verdict, R2oVoiceVerdict::Unmeasured);
+        assert_eq!(result.probes, 0);
+        assert!(result.reason.contains("несколько строк conntrack"));
     }
 
     #[test]

@@ -18763,6 +18763,7 @@ fn r2o_add_voice_measurement_diagnostics(
             let read_status = match &fallback.observed {
                 Ok(Some(_)) => "matched",
                 Ok(None) => "not-found",
+                Err(std::io::ErrorKind::InvalidData) => "ambiguous",
                 Err(_) => "io-error",
             };
             let readable = fallback.observed.as_ref().ok();
@@ -18898,6 +18899,13 @@ fn голосовой_отчёт_различает_зонд_роутера_и_�
     assert_eq!(
         event["voice_measurement"]["client_conntrack"],
         json!({"port": 51_234, "read_status": "io-error", "found": null, "packets": null, "replied": null}),
+    );
+
+    outcome.fallback.as_mut().unwrap().observed = Err(std::io::ErrorKind::InvalidData);
+    r2o_add_voice_measurement_diagnostics(&mut event, &outcome);
+    assert_eq!(
+        event["voice_measurement"]["client_conntrack"],
+        json!({"port": 51_234, "read_status": "ambiguous", "found": null, "packets": null, "replied": null}),
     );
 }
 

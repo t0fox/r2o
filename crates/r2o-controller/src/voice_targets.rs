@@ -16,8 +16,8 @@ pub struct R2oVoiceTarget {
 
 pub fn r2o_parse_voice_targets(r2o_contents: &str) -> Vec<R2oVoiceTarget> {
     let mut r2o_targets = Vec::new();
-    for r2o_line in r2o_contents.lines() {
-        r2o_add_voice_target(r2o_line, &mut r2o_targets, None);
+    for r2o_target in r2o_contents.lines().filter_map(r2o_parse_voice_target) {
+        r2o_add_voice_target(&mut r2o_targets, r2o_target);
     }
     r2o_sort_voice_targets(&mut r2o_targets);
     r2o_targets
@@ -26,7 +26,10 @@ pub fn r2o_parse_voice_targets(r2o_contents: &str) -> Vec<R2oVoiceTarget> {
 pub fn r2o_read_voice_targets(r2o_path: Option<&Path>) -> Vec<R2oVoiceTarget> {
     let mut r2o_targets = Vec::new();
     if let Ok(r2o_reader) = r2o_open_voice_targets(r2o_path) {
-        let _ = r2o_scan_voice_targets(r2o_reader, None, &mut r2o_targets);
+        let _ = r2o_scan_voice_targets(r2o_reader, |r2o_target| {
+            r2o_add_voice_target(&mut r2o_targets, r2o_target);
+            Ok(())
+        });
     }
     r2o_sort_voice_targets(&mut r2o_targets);
     r2o_targets
@@ -39,8 +42,7 @@ fn r2o_open_voice_targets(r2o_path: Option<&Path>) -> io::Result<BufReader<std::
 
 fn r2o_scan_voice_targets(
     mut r2o_reader: impl BufRead,
-    r2o_flow: Option<R2oVoiceTarget>,
-    r2o_targets: &mut Vec<R2oVoiceTarget>,
+    mut r2o_observe: impl FnMut(R2oVoiceTarget) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut r2o_line = Vec::with_capacity(2047);
     loop {
@@ -51,7 +53,9 @@ fn r2o_scan_voice_targets(
         if r2o_bytes == 0 {
             return Ok(());
         }
-        r2o_add_voice_target(&String::from_utf8_lossy(&r2o_line), r2o_targets, r2o_flow);
+        if let Some(r2o_target) = r2o_parse_voice_target(&String::from_utf8_lossy(&r2o_line)) {
+            r2o_observe(r2o_target)?;
+        }
     }
 }
 
@@ -66,9 +70,18 @@ fn r2o_exact_voice_target_from_reader(
     r2o_reader: impl BufRead,
     r2o_flow: R2oVoiceTarget,
 ) -> io::Result<Option<R2oVoiceTarget>> {
-    let mut r2o_targets = Vec::new();
-    r2o_scan_voice_targets(r2o_reader, Some(r2o_flow), &mut r2o_targets)?;
-    Ok(r2o_targets.pop())
+    let mut r2o_target = None;
+    r2o_scan_voice_targets(r2o_reader, |r2o_current| {
+        if r2o_same_voice_flow(r2o_current, r2o_flow) && r2o_target.replace(r2o_current).is_some() {
+            // Событие датапата не указывает зону conntrack. Две строки могут описывать разные потоки.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "точному голосовому потоку соответствует несколько строк conntrack",
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(r2o_target)
 }
 
 fn r2o_same_voice_flow(r2o_left: R2oVoiceTarget, r2o_right: R2oVoiceTarget) -> bool {
@@ -103,34 +116,19 @@ pub fn r2o_format_voice_targets(r2o_targets: &[R2oVoiceTarget]) -> String {
     r2o_output
 }
 
-fn r2o_add_voice_target(
-    r2o_line: &str,
-    r2o_targets: &mut Vec<R2oVoiceTarget>,
-    r2o_flow: Option<R2oVoiceTarget>,
-) {
+fn r2o_parse_voice_target(r2o_line: &str) -> Option<R2oVoiceTarget> {
     if !r2o_line.contains("udp") {
-        return;
+        return None;
     }
 
-    let Some(r2o_server_ip) =
-        r2o_field(r2o_line, "dst").and_then(|r2o_value| r2o_value.parse().ok())
-    else {
-        return;
-    };
+    let r2o_server_ip = r2o_field(r2o_line, "dst")?.parse().ok()?;
     if r2o_is_private(r2o_server_ip) {
-        return;
+        return None;
     }
-    let Some(r2o_server_port) = r2o_field(r2o_line, "dport")
+    let r2o_server_port = r2o_field(r2o_line, "dport")
         .and_then(|r2o_value| r2o_value.parse::<u16>().ok())
-        .filter(|r2o_port| r2o_is_voice_port(*r2o_port))
-    else {
-        return;
-    };
-    let Some(r2o_client_ip) =
-        r2o_field(r2o_line, "src").and_then(|r2o_value| r2o_value.parse().ok())
-    else {
-        return;
-    };
+        .filter(|r2o_port| r2o_is_voice_port(*r2o_port))?;
+    let r2o_client_ip = r2o_field(r2o_line, "src")?.parse().ok()?;
 
     let r2o_client_port = r2o_field(r2o_line, "sport")
         .and_then(|r2o_value| r2o_value.parse::<u16>().ok())
@@ -140,23 +138,23 @@ fn r2o_add_voice_target(
         .unwrap_or(0);
     let r2o_replied = !r2o_line.contains("[UNREPLIED]");
 
-    let r2o_target = R2oVoiceTarget {
+    Some(R2oVoiceTarget {
         server_ip: r2o_server_ip,
         server_port: r2o_server_port,
         client_ip: r2o_client_ip,
         client_port: r2o_client_port,
         packets: r2o_packets,
         replied: r2o_replied,
-    };
-    if r2o_flow.is_some_and(|r2o_flow| !r2o_same_voice_flow(r2o_target, r2o_flow)) {
-        return;
-    }
+    })
+}
+
+fn r2o_add_voice_target(r2o_targets: &mut Vec<R2oVoiceTarget>, r2o_target: R2oVoiceTarget) {
     if let Some(r2o_existing) = r2o_targets
         .iter_mut()
         .find(|r2o_existing| r2o_same_voice_flow(**r2o_existing, r2o_target))
     {
-        r2o_existing.packets = r2o_existing.packets.saturating_add(r2o_packets);
-        r2o_existing.replied |= r2o_replied;
+        r2o_existing.packets = r2o_existing.packets.saturating_add(r2o_target.packets);
+        r2o_existing.replied |= r2o_target.replied;
     } else if r2o_targets.len() < R2O_VOICE_MAX_TARGETS {
         r2o_targets.push(r2o_target);
     }
@@ -319,6 +317,31 @@ mod tests {
             super::r2o_exact_voice_target_from_reader(Cursor::new(""), target).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn точный_голосовой_поток_не_объединяет_две_строки_conntrack() {
+        use std::io::{Cursor, ErrorKind};
+
+        let row = "udp src=192.0.2.10 dst=198.51.100.40 sport=51008 dport=50004 packets=3 [UNREPLIED] zone=0\n";
+        let target = r2o_parse_voice_targets(row)[0];
+        let another_port = row
+            .replace("sport=51008", "sport=51009")
+            .replace("[UNREPLIED] ", "");
+        let single = Cursor::new(format!("{row}{another_port}"));
+        assert_eq!(
+            super::r2o_exact_voice_target_from_reader(single, target).unwrap(),
+            Some(target)
+        );
+
+        for duplicate in [
+            row.replace("zone=0", "zone=1"),
+            row.replace("[UNREPLIED] ", ""),
+        ] {
+            let ambiguous = Cursor::new(format!("{row}{another_port}{duplicate}"));
+            let error = super::r2o_exact_voice_target_from_reader(ambiguous, target).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
     }
 
     #[test]
