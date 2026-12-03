@@ -23738,6 +23738,32 @@ group_block_proven: false,
             .remember_proven_path(host, path, now)
     }
 
+    fn finish_proven_late_rx(
+        &mut self,
+        outcome: R2oLateRxOutcome,
+        current_route: Option<[u8; 16]>,
+        now: std::time::Instant,
+    ) -> bool {
+        let R2oLateRxOutcome { key, input, result } = outcome;
+        if key.route.is_some() && key.route != current_route {
+            println!(
+                "парная RX-проверка {}: исходный маршрут больше не подтверждается, результат оставлен в диагностике",
+                key.target.host
+            );
+            return false;
+        }
+        if let Some(path) = result.measured_path.as_deref() {
+            self.remember_proven_resource(&input.options.name, path, now);
+        }
+        if key.route.is_some() {
+            self.volume_searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain_late_rx(key.clone(), &input, result, now);
+        }
+        self.submit_late_rx(&key)
+    }
+
     fn submit_late_rx(&mut self, key: &R2oLateRxKey) -> bool {
         let task = r2o_discovery_task_key(&key.target);
         let submitted = if let Some(active) = self.active.get(&task) {
@@ -31606,40 +31632,22 @@ impl ControlClient {
                 if let Some(outcome) = r2o_late_rx.as_mut().and_then(R2oLateRxWorker::try_outcome) {
                     let host = outcome.input.options.name.clone();
                     let discovery_target = outcome.input.discovery_target.as_ref();
-                    let measured_path = outcome.result.measured_path.clone();
                     if let Some(evidence) = outcome.result.evidence.as_ref() {
                         println!(
                             "парная RX-проверка {host}: обрыв подтверждён по identity/gzip, граница около {} КБ из {} КБ; событие не устанавливает план само по себе",
                             evidence.cut_kb, evidence.expected_kb
                         );
-                        if let (Some(path), Some((worker, _, _, _))) =
-                            (measured_path.as_deref(), &mut discovery)
-                        {
-                            worker.remember_proven_resource(&host, path, std::time::Instant::now());
-                        }
                         if let Some((worker, _, _, _)) = &mut discovery {
                             let key = &outcome.key;
-                            if key.route.is_some()
-                                && key.route
-                                    == r2o_local_probe_scope(&key.target, Some(key.mark))
-                                        .map(|s| s.path)
-                            {
-                                worker
-                                    .volume_searches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .retain_late_rx(
-                                        key.clone(),
-                                        &outcome.input,
-                                        outcome.result,
-                                        std::time::Instant::now(),
-                                    );
-                            }
-                            if worker.submit_late_rx(key) {
-                                println!(
-                                    "подтверждённый RX-обрыв передан классификации {}",
-                                    key.target.host
-                                );
+                            let route = key.route.and_then(|_| {
+                                r2o_local_probe_scope(&key.target, Some(key.mark)).map(|s| s.path)
+                            });
+                            if worker.finish_proven_late_rx(
+                                outcome,
+                                route,
+                                std::time::Instant::now(),
+                            ) {
+                                println!("подтверждённый RX-обрыв передан классификации {host}");
                             }
                         }
                     } else {
@@ -51004,6 +51012,131 @@ mod tests {
             }
             assert_eq!(cache.late_episode(&task, &varied, "/", now), None);
             assert_eq!(cache.late_episode(&task, &key, "/", now), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_rx_route_admission_keeps_effects_in_scope() {
+        use r2o_controller::fetch::{FetchOptions, R2oFetchVolumeRxResult};
+        use r2o_controller::r2o_late_rx::LateRxSignal;
+        use r2o_controller::r2o_resource_limit::R2oMeasurementGate;
+        use r2o_controller::r2o_volume::{R2oVolumeRxDomain, R2oVolumeRxEvidence};
+        use std::time::{Duration, Instant};
+
+        let target = DiscoveryTarget {
+            host: "origin.test".into(),
+            endpoint: "192.0.2.1:443".into(),
+            shape: SHAPE_LEGACY,
+            family: 4,
+            tcp_profile: 1,
+        };
+        let task = super::r2o_discovery_task_key(&target);
+        let endpoint = super::r2o_discovery_failure_key(&target);
+        let mut diagnostic = super::R2oLateRxWorker::new(R2oMeasurementGate::new(64));
+        let route_a = Some([1; 16]);
+        let route_b = Some([2; 16]);
+        for (requested_route, current_route, accepted) in [
+            (route_a, route_a, true),
+            (route_a, route_b, false),
+            (route_a, None, false),
+            (None, None, true),
+        ] {
+            let now = Instant::now();
+            let mut worker = r2o_test_discovery_worker_without_threads();
+            worker.remember_proven_resource(&target.host, "/existing.css", now);
+            worker.cooldown_ring.record_late_rst_only(
+                super::R2oDiscoveryCooldownKey::Endpoint(endpoint.clone()),
+                now + Duration::from_secs(60),
+                now,
+            );
+
+            let key = super::R2oLateRxKey {
+                target: target.clone(),
+                client: "192.0.2.2".parse().unwrap(),
+                signal: LateRxSignal::Reset,
+                planned: false,
+                wire_len: Some(227),
+                mark: 0,
+                route: requested_route,
+            };
+            let input = super::R2oLateRxInput {
+                options: FetchOptions {
+                    name: target.host.clone(),
+                    ip: Some("192.0.2.1".parse().unwrap()),
+                    port: 443,
+                    path: "/measured.css".into(),
+                    deadline: Duration::from_secs(1),
+                    tls12: true,
+                    wire_len: key.wire_len,
+                    mark: None,
+                },
+                discovery_target: Some(target.clone()),
+                alternate_path: None,
+                signal: key.signal,
+                planned: false,
+                client: key.client,
+            };
+            assert!(diagnostic.active.insert(key.clone()));
+            assert!(
+                diagnostic
+                    .outcome_sender
+                    .send(super::R2oLateRxOutcome {
+                        key: key.clone(),
+                        input,
+                        result: R2oFetchVolumeRxResult {
+                            evidence: Some(R2oVolumeRxEvidence {
+                                domain: R2oVolumeRxDomain::HttpBody,
+                                cut_kb: 16,
+                                expected_kb: 64,
+                                cut_packets: 0,
+                                compressed_complete: true,
+                                reason: String::new(),
+                            }),
+                            measured_path: Some("/measured.css".into()),
+                            ..Default::default()
+                        },
+                    })
+                    .is_ok()
+            );
+
+            let outcome = diagnostic.try_outcome().unwrap();
+            assert_eq!(
+                worker.finish_proven_late_rx(outcome, current_route, now),
+                accepted
+            );
+            assert!(!diagnostic.active.contains(&key));
+            assert_eq!(worker.active.contains_key(&task), accepted);
+            assert_eq!(
+                worker
+                    .cooldown_ring
+                    .endpoint_state(&endpoint, now)
+                    .is_none(),
+                accepted
+            );
+            let (proven, _) = worker
+                .resource_memory
+                .lock()
+                .unwrap()
+                .paths_for_host(&target.host, now);
+            assert_eq!(
+                proven.as_deref(),
+                Some(if accepted {
+                    "/measured.css"
+                } else {
+                    "/existing.css"
+                })
+            );
+            let episode = worker.volume_searches.lock().unwrap().late_episode(
+                &task,
+                &key,
+                "/measured.css",
+                now,
+            );
+            assert_eq!(
+                episode,
+                (accepted && requested_route.is_some()).then_some(true)
+            );
         }
     }
 
