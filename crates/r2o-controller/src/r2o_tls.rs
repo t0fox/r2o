@@ -609,6 +609,16 @@ pub(crate) fn r2o_tls_ech_connection(
     roots: Option<rustls::RootCertStore>,
     pin: Option<[u8; 32]>,
 ) -> Result<rustls::ClientConnection, String> {
+    r2o_tls_ech_mode_connection(name, ech.into(), wire_len, roots, pin)
+}
+
+pub(crate) fn r2o_tls_ech_mode_connection(
+    name: &str,
+    ech: rustls::client::EchMode,
+    wire_len: Option<usize>,
+    roots: Option<rustls::RootCertStore>,
+    pin: Option<[u8; 32]>,
+) -> Result<rustls::ClientConnection, String> {
     if name.is_empty() {
         return Err("ECH требует origin и конфигурацию".to_owned());
     }
@@ -621,7 +631,7 @@ pub(crate) fn r2o_tls_ech_connection(
     provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
     provider.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
     let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
-        .with_ech(rustls::client::EchMode::Enable(ech))
+        .with_ech(ech)
         .map_err(|error| format!("не удалось включить ECH: {error}"))?;
     let mut config = match (pin, roots) {
         (Some(pin), _) => {

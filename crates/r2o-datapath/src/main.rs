@@ -2323,7 +2323,8 @@ mod app {
                 }
                 next_stats = options.stats_interval.map(|interval| now + interval);
             }
-            if now >= next_session_sweep {
+            let session_sweep_due = now >= next_session_sweep;
+            if session_sweep_due {
                 if let Some(opaque) = opaque_flows.as_mut() {
                     opaque.expire(now);
                 }
@@ -2416,17 +2417,6 @@ mod app {
                         quic_sessions.mark_suspected(&event.key);
                     }
                 }
-                for event in voice_sessions.sweep(now, reverse_queue_visible) {
-                    if send_voice_suspect_event(
-                        &mut control,
-                        &mut voice_sessions,
-                        &mut flow_journal,
-                        &journal_origin,
-                        &event,
-                    ) {
-                        voice_sessions.mark_suspected(&event.key);
-                    }
-                }
                 for event in quic_sessions.sweep(now, reverse_queue_visible) {
                     if send_quic_suspect_event(
                         &mut control,
@@ -2453,6 +2443,25 @@ mod app {
                 udp_sessions.expire(now);
                 next_session_sweep = now + Duration::from_secs(1);
             }
+            if session_sweep_due
+                || voice_sessions
+                    .next_discovery_check()
+                    .is_some_and(|deadline| now >= deadline)
+            {
+                let reverse_queue_visible = options.reverse_queue_visible
+                    && control.as_ref().is_some_and(ControlServer::is_connected);
+                for event in voice_sessions.sweep(now, reverse_queue_visible) {
+                    if send_voice_suspect_event(
+                        &mut control,
+                        &mut voice_sessions,
+                        &mut flow_journal,
+                        &journal_origin,
+                        &event,
+                    ) {
+                        voice_sessions.mark_suspected(&event.key);
+                    }
+                }
+            }
             let stats_timeout = next_stats.map_or(200, |deadline| {
                 deadline.saturating_duration_since(now).as_millis().min(200) as i32
             });
@@ -2470,7 +2479,17 @@ mod app {
                         .as_millis()
                         .min(200) as i32
                 })
-                .min(stats_timeout);
+                .min(stats_timeout)
+                .min(
+                    voice_sessions
+                        .next_discovery_check()
+                        .map_or(200, |deadline| {
+                            deadline
+                                .saturating_duration_since(now)
+                                .as_millis()
+                                .clamp(1, 200) as i32
+                        }),
+                );
             // Один poll на NFQUEUE, route-watch и оба управляющих сокета.
             borrowed.clear();
             let mut register = |fd| {
@@ -3377,7 +3396,7 @@ mod app {
                             .unwrap_or((0, 0));
                         if !controller_probe
                             && packet_mode == RuntimeMode::Apply
-                            && tls_destination_port == 443
+                            && r2o_core::tls::is_discord_rtc_websocket_port(tls_destination_port)
                             && options.control_wire == r2o_core::control::WireProfile::V48
                             && let Some(view) = packet_view.as_ref()
                             && let Some(tcp) = view.tcp_segment(bytes)

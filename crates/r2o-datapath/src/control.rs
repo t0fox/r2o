@@ -879,6 +879,16 @@ impl NamePlans {
             SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
             _ => None,
         };
+        // На дополнительных портах форма ANY относится только к
+        // распознанному RTC ClientHello с предложением ECH.
+        let allow_syn_probe = controller_probe
+            || tcp.destination_port == 443
+            || !r2o_core::tls::is_discord_rtc_websocket_port(tcp.destination_port)
+            || tls.ech_offer
+                && !tls.extensions_truncated
+                && sni.is_some_and(|host| {
+                    r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
+                });
         let scoped_dns_endpoint = (hook == Some(crate::netlink::R2O_NF_INET_LOCAL_OUT)
             && tls.hello_middle.is_some()
             && !tls.extensions_truncated
@@ -891,6 +901,7 @@ impl NamePlans {
                 shape,
                 tcp.source_port,
                 tcp.destination_port,
+                allow_syn_probe,
             ) {
                 return Some(plan);
             }
@@ -938,6 +949,7 @@ impl NamePlans {
                 shape,
                 tcp.source_port,
                 tcp.destination_port,
+                allow_syn_probe,
             ) {
                 return Some(plan);
             }
@@ -1011,6 +1023,7 @@ impl NamePlans {
             shape,
             tcp.source_port,
             tcp.destination_port,
+            allow_syn_probe,
         ) {
             return Some(plan);
         }
@@ -2825,6 +2838,7 @@ impl NamePlans {
         seen_shape: u8,
         source_port: u16,
         destination_port: u16,
+        allow_syn_probe: bool,
     ) -> Option<&Plan> {
         // Как у именных проб, порт выделяет локальный сокет контроллера.
         // Адрес клиента и метка не входят в этот ключ; это не полная пятёрка потока.
@@ -2843,6 +2857,7 @@ impl NamePlans {
                 && key.name.family == family
                 && key.source_port == source_port
                 && key.name.shape != SHAPE_HTTP
+                && (key.name.shape != 0 || allow_syn_probe)
                 && (seen_shape == 0
                     || key.name.shape == 0
                     || key.name.shape == seen_shape
@@ -5246,7 +5261,8 @@ mod tests {
                     4,
                     SHAPE_MODERN,
                     50_001,
-                    443
+                    443,
+                    true,
                 )
                 .map(|plan| plan.id),
             Some([1; 16])
@@ -8285,6 +8301,54 @@ mod tests {
     }
 
     #[test]
+    fn alternate_syn_probe_requires_rtc_ech_and_yields_to_a_named_plan() {
+        let mut plans = NamePlans::default();
+        let source_port = 50_000;
+        let port = 2083_u16;
+        let candidate = [0x71; 16];
+        let binding = [0x73; 16];
+        let mut records = tls_plan_records(candidate);
+        records[6..8].copy_from_slice(&5_u16.to_be_bytes());
+        records[10..12].copy_from_slice(&4_u16.to_be_bytes());
+        records.extend_from_slice(&[1, 9, 0, 1, 1, 1, 10, 0, 0]);
+        let command = control::encode_set_name_probe(
+            "198.51.100.2:2083",
+            0,
+            4,
+            source_port,
+            &records,
+            [0x72; 16],
+        )
+        .unwrap();
+        let frame = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+        assert!(plans.handle(&frame).ok);
+        let packet = |host, ech| {
+            let mut packet = tcp_tls_packet_with_ech(host, ech);
+            packet[22..24].copy_from_slice(&port.to_be_bytes());
+            packet
+        };
+        let rtc = packet("test-voice.discord.media", true);
+        assert_eq!(plans.select(&rtc).map(|plan| plan.id), Some(candidate));
+        assert!(
+            plans
+                .select(&packet("test-voice.discord.media", false))
+                .is_none()
+        );
+        assert!(plans.select(&packet("example.test", true)).is_none());
+        assert!(plans.select(&packet("", true)).is_none());
+        assert!(
+            plans
+                .handle(&set_name_shape(
+                    "test-voice.discord.media",
+                    SHAPE_ECH_TCP,
+                    binding
+                ))
+                .ok
+        );
+        assert_eq!(plans.select(&rtc).map(|plan| plan.id), Some(binding));
+    }
+
+    #[test]
     fn measured_tls_endpoint_is_not_an_address_wide_rule() {
         use std::net::SocketAddr;
 
@@ -8896,6 +8960,10 @@ mod tests {
     }
 
     fn tcp_tls_packet(host: &str) -> Vec<u8> {
+        tcp_tls_packet_with_ech(host, false)
+    }
+
+    fn tcp_tls_packet_with_ech(host: &str, ech: bool) -> Vec<u8> {
         let host = host.as_bytes();
         let mut server_name = Vec::with_capacity(host.len() + 5);
         server_name.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
@@ -8910,6 +8978,10 @@ mod tests {
             extensions.extend_from_slice(&server_name);
         }
         extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+        if ech {
+            extensions
+                .extend_from_slice(&[0xfe, 0x0d, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xaa, 0xbb]);
+        }
 
         let mut hello = vec![0x03, 0x03];
         hello.extend_from_slice(&[0x42; 32]);

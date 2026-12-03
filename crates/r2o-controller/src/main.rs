@@ -164,6 +164,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 
 #[cfg(unix)]
 use r2o_controller::diagnostics::VoiceAdmissionRejection;
+#[cfg(unix)]
+use r2o_controller::fetch::R2oRtcProbe;
 
 #[cfg(unix)]
 use std::sync::Arc;
@@ -6356,29 +6358,43 @@ fn select_sibling_recovery_candidates(
             }
         }
     }
-    // Общие варианты заполняют свободные места после подтверждённых планов.
     let plan_shape = r2o_discovery_plan_shape(target_shape);
-    if matches!(plan_shape, SHAPE_MODERN | SHAPE_LEGACY) && !voice_suffix {
+    let allow_seed = if early_rtc {
+        candidates.is_empty()
+    } else {
+        !voice_suffix
+    };
+    if matches!(plan_shape, SHAPE_MODERN | SHAPE_LEGACY) && allow_seed {
         let seeds = if r2o_is_ech_shape(target_shape) {
             r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(plan_shape, 0)
         } else {
             r2o_controller::r2o_fallback::r2o_pad64_seeds(plan_shape, 0)
         };
-        for (index, text) in seeds
-            .into_iter()
-            .enumerate()
-            .take(max_candidates - candidates.len())
-        {
+        let seed_limit = if early_rtc {
+            seeds.len()
+        } else {
+            max_candidates - candidates.len()
+        };
+        for (index, text) in seeds.into_iter().enumerate().take(seed_limit) {
             let plan_id = [0x77_u8.saturating_sub(index as u8); 16];
-            if let Ok(text) = r2o_controller::discovery::plan_text_for_trial(&text, plan_id) {
-                candidates.push(R2oFamilyRecoveryCandidate {
-                    prepared: None,
-                    plan_id,
-                    plan_text: text,
-                    group_plan: false,
-                    probe_path: "/".into(),
-                });
-            }
+            let Ok(text) = r2o_controller::discovery::plan_text_for_trial(&text, plan_id) else {
+                continue;
+            };
+            let prepared = if early_rtc {
+                let Ok(prepared) = PreparedCandidate::prepare(&text, Some(target_shape)) else {
+                    continue;
+                };
+                Some(prepared)
+            } else {
+                None
+            };
+            candidates.push(R2oFamilyRecoveryCandidate {
+                prepared,
+                plan_id,
+                plan_text: text,
+                group_plan: false,
+                probe_path: "/".into(),
+            });
         }
     }
     candidates
@@ -9454,7 +9470,7 @@ struct R2oFamilyRecoveryOutcome {
     applied: bool,
     bootstrap: bool,
     mode: R2oFamilyRecoveryMode,
-    rtc_setup_confirmed: bool,
+    rtc_recheck_confirmed: bool,
     temporary_candidate: Option<R2oFamilyRecoveryCandidate>,
     client_input: bool,
 }
@@ -9462,7 +9478,8 @@ struct R2oFamilyRecoveryOutcome {
 #[cfg(unix)]
 impl R2oFamilyRecoveryOutcome {
     fn decision(&self) -> R2oFamilyRecoveryDecision {
-        if matches!(self.mode, R2oFamilyRecoveryMode::RtcRecheck(_)) && !self.rtc_setup_confirmed {
+        if matches!(self.mode, R2oFamilyRecoveryMode::RtcRecheck(_)) && !self.rtc_recheck_confirmed
+        {
             return R2oFamilyRecoveryDecision::Reclassify;
         }
         r2o_family_recovery_decision(&self.result, self.applied)
@@ -9662,8 +9679,8 @@ impl R2oFamilyRecoveryWorker {
             candidates.retain(|candidate| candidate.group_plan);
         }
         if matches!(mode, R2oFamilyRecoveryMode::RtcRecheck(_)) {
-            // Прямой WebSocket использует обычный ClientHello. Для
-            // специально собранного приветствия TCP Order пары нет.
+            // Для специально собранного приветствия TCP Order нет
+            // сопоставимой WebSocket-пробы.
             candidates.retain(|candidate| {
                 candidate
                     .prepared
@@ -9909,7 +9926,15 @@ fn r2o_family_applied_grace(
 #[cfg(unix)]
 fn r2o_family_transfer_applied_grace(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
+    rtc_probe: R2oRtcProbe,
 ) -> std::time::Duration {
+    if rtc_probe != R2oRtcProbe::Disabled
+        && !result.as_ref().is_ok_and(|fetch| {
+            fetch.rtc_transport == r2o_controller::fetch::R2oRtcTransport::TwoPongs
+        })
+    {
+        return std::time::Duration::ZERO;
+    }
     if r2o_family_recovery_decision(result, true) == R2oFamilyRecoveryDecision::Verified {
         r2o_family_applied_grace(result)
     } else {
@@ -10229,6 +10254,7 @@ fn r2o_family_recovery_fetch(
     probe_path: &str,
     wire_len: Option<usize>,
     deadline: std::time::Instant,
+    rtc_transport: R2oRtcProbe,
 ) -> Result<r2o_controller::fetch::FetchResult, String> {
     let endpoint = target
         .endpoint
@@ -10244,10 +10270,14 @@ fn r2o_family_recovery_fetch(
         wire_len,
         mark: confirm_mark,
     };
-    r2o_controller::fetch::r2o_fetch_with_encoding(
-        &options,
-        r2o_controller::fetch::r2o_verification_encoding(probe_path),
-    )
+    if rtc_transport != R2oRtcProbe::Disabled {
+        r2o_controller::fetch::r2o_fetch_rtc_transport(&options, rtc_transport)
+    } else {
+        r2o_controller::fetch::r2o_fetch_with_encoding(
+            &options,
+            r2o_controller::fetch::r2o_verification_encoding(probe_path),
+        )
+    }
     .map_err(|error| format!("проверка известного семейного плана не завершилась: {error}"))
 }
 
@@ -10262,10 +10292,19 @@ fn r2o_probe_time_left(
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct R2oRtcRecheckControl {
+    tls: &'static str,
+    transport_failure: Option<r2o_controller::fetch::R2oRtcTransport>,
+}
+
+#[cfg(unix)]
 fn r2o_rtc_recheck_control(
     result: Result<r2o_controller::fetch::FetchResult, String>,
     endpoint: std::net::SocketAddr,
-) -> Result<&'static str, String> {
+) -> Result<R2oRtcRecheckControl, String> {
+    use r2o_controller::fetch::R2oRtcTransport;
+
     let fetch = result?;
     if fetch.address != endpoint
         || fetch.dns_probe.is_some()
@@ -10275,27 +10314,37 @@ fn r2o_rtc_recheck_control(
     {
         return Err("нет сопоставимого прямого ответа на WebSocket Upgrade".into());
     }
-    if fetch.complete {
-        return Err(
-            "прямой WebSocket уже получает Hello; поздний обрыв этой пробой не проверяется".into(),
-        );
-    }
-    fetch
-        .tls
-        .ok_or_else(|| "в прямой пробе не подтверждён TLS".into())
+    let transport_failure = if fetch.complete {
+        match fetch.rtc_transport {
+            outcome @ (R2oRtcTransport::FirstPongTimeout | R2oRtcTransport::SecondPongTimeout) => {
+                Some(outcome)
+            }
+            R2oRtcTransport::TwoPongs => return Err("прямой WebSocket получил оба Pong".into()),
+            _ => return Err("нет сопоставимого измерения после WebSocket Hello".into()),
+        }
+    } else {
+        None
+    };
+    let tls = fetch.tls.ok_or("в прямой пробе не подтверждён TLS")?;
+    Ok(R2oRtcRecheckControl {
+        tls,
+        transport_failure,
+    })
 }
 
 #[cfg(unix)]
 fn r2o_rtc_recheck_candidate(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     endpoint: std::net::SocketAddr,
-    tls: &'static str,
+    control: R2oRtcRecheckControl,
 ) -> bool {
     result.as_ref().is_ok_and(|fetch| {
         fetch.address == endpoint
             && fetch.status == 101
-            && fetch.tls == Some(tls)
+            && fetch.tls == Some(control.tls)
             && r2o_named_https_verified(fetch)
+            && (control.transport_failure.is_none()
+                || fetch.rtc_transport == r2o_controller::fetch::R2oRtcTransport::TwoPongs)
     })
 }
 
@@ -10312,7 +10361,7 @@ fn r2o_family_recovery_run(
         applied: false,
         bootstrap: task.bootstrap,
         mode: task.mode,
-        rtc_setup_confirmed: false,
+        rtc_recheck_confirmed: false,
         temporary_candidate: None,
         client_input: false,
     };
@@ -10376,13 +10425,26 @@ fn r2o_family_recovery_run(
         };
         let wire_len =
             r2o_discovery_candidate_wire_len(&task.target, task.client_hello.as_deref(), None);
-        // Hello без входа подтверждает только начальный WebSocket-обмен.
-        // Сравниваем именно этот этап до и после кандидата на том же адресе.
+        let probe = if r2o_is_ech_shape(task.target.shape) {
+            use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
+            match R2oEchDnsContext::system(Some(mark)).and_then(|dns| dns.query(&task.target.host))
+            {
+                Ok(R2oEchDnsAnswer::NoConfig { .. }) => R2oRtcProbe::EchGrease,
+                _ => {
+                    outcome.result =
+                        Err("не подтверждена применимость ECH GREASE к WebSocket".into());
+                    return outcome;
+                }
+            }
+        } else {
+            R2oRtcProbe::Plain
+        };
+        // На одном адресе сравниваем одинаковый этап WebSocket до и после плана.
         match r2o_rtc_recheck_control(
-            r2o_family_recovery_fetch(&task.target, Some(mark), "/", wire_len, deadline),
+            r2o_family_recovery_fetch(&task.target, Some(mark), "/", wire_len, deadline, probe),
             destination,
         ) {
-            Ok(tls) => Some((mark, tls, wire_len)),
+            Ok(control) => Some((mark, control, wire_len, probe)),
             Err(error) => {
                 outcome.result = Err(error);
                 return outcome;
@@ -10390,6 +10452,14 @@ fn r2o_family_recovery_run(
         }
     } else {
         None
+    };
+    let rtc_transport = match rtc_before {
+        Some((_, control, _, probe))
+            if control.transport_failure.is_some() || probe == R2oRtcProbe::EchGrease =>
+        {
+            probe
+        }
+        _ => R2oRtcProbe::Disabled,
     };
 
     for (index, candidate) in task.candidates.into_iter().enumerate() {
@@ -10411,12 +10481,16 @@ fn r2o_family_recovery_run(
                 &candidate.probe_path,
                 None,
                 deadline,
+                rtc_transport,
             );
             let applied_started = std::time::Instant::now();
             let applied = r2o_collect_controller_applied_events_until(
                 commands,
                 [0; 16],
-                r2o_probe_time_left(Some(deadline), r2o_family_transfer_applied_grace(&result)),
+                r2o_probe_time_left(
+                    Some(deadline),
+                    r2o_family_transfer_applied_grace(&result, rtc_transport),
+                ),
                 |event| {
                     result.as_ref().is_ok_and(|fetch| {
                         r2o_family_applied_flow_matches(
@@ -10461,27 +10535,28 @@ fn r2o_family_recovery_run(
                 commands,
                 task.client_hello.as_deref(),
                 Some(deadline),
+                rtc_transport,
             )
         };
         outcome.result = trial.0;
         outcome.applied = trial.1;
-        if let Some((mark, tls, wire_len)) = rtc_before
+        if let Some((mark, baseline, wire_len, probe)) = rtc_before
             && outcome.applied
-            && r2o_rtc_recheck_candidate(&outcome.result, destination, tls)
+            && r2o_rtc_recheck_candidate(&outcome.result, destination, baseline)
             && !cancel.load(Ordering::Relaxed)
             && std::time::Instant::now() < deadline
         {
             let control = r2o_rtc_recheck_control(
-                r2o_family_recovery_fetch(&task.target, Some(mark), "/", wire_len, deadline),
+                r2o_family_recovery_fetch(&task.target, Some(mark), "/", wire_len, deadline, probe),
                 destination,
             );
             match control {
-                Ok(repeated_tls)
-                    if repeated_tls == tls
+                Ok(repeated)
+                    if repeated == baseline
                         && !cancel.load(Ordering::Relaxed)
                         && std::time::Instant::now() < deadline =>
                 {
-                    outcome.rtc_setup_confirmed = true;
+                    outcome.rtc_recheck_confirmed = true;
                 }
                 _ => {
                     outcome.result =
@@ -10524,6 +10599,7 @@ fn r2o_family_recovery_sibling_trial(
     commands: &dyn HttpSearchCommandSink,
     client_hello: Option<&[u8]>,
     probe_deadline: Option<std::time::Instant>,
+    rtc_transport: R2oRtcProbe,
 ) -> (Result<r2o_controller::fetch::FetchResult, String>, bool) {
     let ech = r2o_is_ech_shape(target.shape);
     if ech && client_hello.is_none() {
@@ -10565,16 +10641,19 @@ fn r2o_family_recovery_sibling_trial(
         wire_len,
         None,
         r2o_controller::fetch::r2o_verification_encoding(&candidate.probe_path),
-        probe_deadline.map_or(
-            R2oFamilyTrialBudget::Standalone,
-            R2oFamilyTrialBudget::Transfer,
-        ),
+        probe_deadline.map_or(R2oFamilyTrialBudget::Standalone, |deadline| {
+            if rtc_transport != R2oRtcProbe::Disabled {
+                R2oFamilyTrialBudget::RtcTransfer(deadline, rtc_transport)
+            } else {
+                R2oFamilyTrialBudget::Transfer(deadline)
+            }
+        }),
     );
     if r2o_budget_mark_from_result(&result) == R2O_CAT_BUDGET_CUT {
         return (Err("семейная проба не прошла бюджет потока".into()), false);
     }
     if r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified {
-        if ech {
+        if ech && rtc_transport != R2oRtcProbe::EchGrease {
             if let Ok(fetch) = &mut result {
                 fetch.r2o_volume_observation.replay_proof = fetch.handshake_verified;
             }
@@ -10588,7 +10667,11 @@ fn r2o_family_recovery_sibling_trial(
                 commands,
                 probe_deadline,
             ) {
-                Ok(true) => {}
+                Ok(true) => {
+                    if ech && let Ok(fetch) = &mut result {
+                        fetch.r2o_volume_observation.replay_proof = true;
+                    }
+                }
                 Ok(false) => {
                     return (
                         Err("семейный план не прошёл повтор ClientHello".into()),
@@ -10643,6 +10726,7 @@ enum R2oFamilyTrialBudget {
     Standalone,
     Discovery(std::time::Instant),
     Transfer(std::time::Instant),
+    RtcTransfer(std::time::Instant, R2oRtcProbe),
 }
 
 #[cfg(unix)]
@@ -10690,11 +10774,16 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
     r2o_controller::fetch::r2o_fetch_dot_query_set(dot_frame, pin);
     let probe_deadline = match budget {
         R2oFamilyTrialBudget::Standalone => None,
-        R2oFamilyTrialBudget::Discovery(deadline) | R2oFamilyTrialBudget::Transfer(deadline) => {
-            Some(deadline)
-        }
+        R2oFamilyTrialBudget::Discovery(deadline)
+        | R2oFamilyTrialBudget::Transfer(deadline)
+        | R2oFamilyTrialBudget::RtcTransfer(deadline, _) => Some(deadline),
     };
-    let transfer = matches!(budget, R2oFamilyTrialBudget::Transfer(_));
+    let rtc_transport = match budget {
+        R2oFamilyTrialBudget::RtcTransfer(_, probe) => probe,
+        _ => R2oRtcProbe::Disabled,
+    };
+    let transfer = rtc_transport != R2oRtcProbe::Disabled
+        || matches!(budget, R2oFamilyTrialBudget::Transfer(_));
     let trace = transfer || std::env::var_os("R2O_DEBUG_APPLIED").is_some();
     let result = (|| {
         let remaining = |limit| r2o_probe_time_left(probe_deadline, limit);
@@ -10710,9 +10799,11 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let phase_budget = || r2o_controller::fetch::R2oFetchPhaseBudget {
             timeout: remaining(step_timeout),
             deadline: match budget {
-                R2oFamilyTrialBudget::Discovery(deadline) => Some(deadline),
+                R2oFamilyTrialBudget::Discovery(deadline)
+                | R2oFamilyTrialBudget::RtcTransfer(deadline, _) => Some(deadline),
                 _ => None,
             },
+            rtc_transport,
         };
         let probe_key = target.probe_key();
         let address_alpn = if !is_dns && target.address_key().is_some() {
@@ -10792,7 +10883,10 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 client_hello.and_then(r2o_controller::r2o_tls::r2o_tls_client_hello_non_http_alpn)
             })
             .flatten();
-        let ech_snapshot_replay = (!is_dns && r2o_is_ech_shape(target.shape) && ech.is_none())
+        let ech_snapshot_replay = (!is_dns
+            && r2o_is_ech_shape(target.shape)
+            && ech.is_none()
+            && rtc_transport != R2oRtcProbe::EchGrease)
             .then_some(client_hello)
             .flatten();
         let fetch_result = match connected {
@@ -10877,7 +10971,8 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                                 &options,
                                 stream,
                                 packet_budget,
-                                (!transfer).then(phase_budget),
+                                (!transfer || rtc_transport != R2oRtcProbe::Disabled)
+                                    .then(phase_budget),
                                 request_encoding,
                             )
                         }
@@ -10889,7 +10984,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         };
         let exchange_us = phase_elapsed_us();
         let applied_grace = remaining(if transfer {
-            r2o_family_transfer_applied_grace(&fetch_result)
+            r2o_family_transfer_applied_grace(&fetch_result, rtc_transport)
         } else {
             r2o_family_applied_grace(&fetch_result)
         });
@@ -13823,6 +13918,7 @@ struct R2oSynProbe {
     port: u16,
     shape: u8,
     candidate: usize,
+    rtc_only: bool,
     deadline: std::time::Instant,
 }
 
@@ -33292,7 +33388,7 @@ impl ControlClient {
                         && target.endpoint.parse::<std::net::SocketAddr>().ok() == Some(server)
                     {
                         let deadline = *seen + R2O_FAMILY_RECOVERY_BUDGET;
-                        if !event.planned
+                        if (!event.planned || server.port() != 443)
                             && event.server_hello
                             && now < deadline
                             && let Some((worker, catalog, _, mark)) = discovery.as_mut()
@@ -35080,6 +35176,7 @@ impl ControlClient {
     ) {
         if event.planned
             && let Some(probe) = self.r2o_executed_syn_probe(&event.key, pending)
+            && !probe.rtc_only
         {
             let choice = choices.entry(probe.host.clone()).or_default();
             if choice.confirmed.is_none() && choice.next == probe.candidate {
@@ -35098,6 +35195,7 @@ impl ControlClient {
         if event.server_hello
             && event.planned
             && let Some(probe) = self.r2o_executed_syn_probe(&event.key, pending)
+            && !probe.rtc_only
         {
             let choice = choices.entry(probe.host.clone()).or_default();
             choice.next = *choice.confirmed.get_or_insert(probe.candidate);
@@ -35116,7 +35214,7 @@ impl ControlClient {
         candidates: &mut [Option<PreparedCandidate>],
     ) -> bool {
         let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
-        if server.port() != 443 {
+        if !r2o_core::tls::is_discord_rtc_websocket_port(server.port()) {
             return false;
         }
         let host = server.to_string();
@@ -35130,9 +35228,15 @@ impl ControlClient {
         {
             return false;
         }
-        let index = choices
-            .get(&host)
-            .map_or(0, |choice| choice.confirmed.unwrap_or(choice.next));
+        let index = if server.port() == 443 {
+            choices
+                .get(&host)
+                .map_or(0, |choice| choice.confirmed.unwrap_or(choice.next))
+        } else {
+            // На дополнительных RTC-портах начинаем со штатного ECH-кандидата,
+            // подтверждённого полными WebSocket-проверками при восстановлении.
+            1
+        };
         let Some(slot) = candidates.get_mut(index) else {
             return false;
         };
@@ -35188,6 +35292,7 @@ impl ControlClient {
             port: client.port(),
             shape: 0,
             candidate: index,
+            rtc_only: server.port() != 443,
             deadline: std::time::Instant::now() + R2O_SYN_PROBE_TTL,
         });
         true
@@ -51446,7 +51551,7 @@ mod tests {
                     applied,
                     bootstrap: false,
                     mode: Mode::Discovery,
-                    rtc_setup_confirmed: false,
+                    rtc_recheck_confirmed: false,
                     temporary_candidate: None,
                     client_input: false,
                 })
@@ -57994,6 +58099,7 @@ mod tests {
             gzip: false,
             complete: true,
             application_verified: true,
+            rtc_transport: r2o_controller::fetch::R2oRtcTransport::NotMeasured,
             handshake_verified: false,
             connection_close: false,
             dns_probe: None,
@@ -59663,7 +59769,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rtc_recheck_requires_an_incomplete_named_upgrade_to_compare() {
+    fn rtc_recheck_requires_the_same_stage_in_named_controls() {
+        use r2o_controller::fetch::R2oRtcTransport;
+
+        let setup = super::R2oRtcRecheckControl {
+            tls: "1.3",
+            transport_failure: None,
+        };
+        let transport = super::R2oRtcRecheckControl {
+            tls: "1.3",
+            transport_failure: Some(R2oRtcTransport::SecondPongTimeout),
+        };
+        let first = super::R2oRtcRecheckControl {
+            transport_failure: Some(R2oRtcTransport::FirstPongTimeout),
+            ..transport
+        };
         let mut reply = r2o_test_fetch_result();
         let endpoint = reply.address;
         reply.status = 101;
@@ -59671,20 +59791,60 @@ mod tests {
         assert!(super::r2o_rtc_recheck_candidate(
             &Ok(reply.clone()),
             endpoint,
-            "1.3"
+            setup
         ));
         assert!(super::r2o_rtc_recheck_control(Ok(reply.clone()), endpoint).is_err());
-
-        reply.complete = false;
-        reply.application_verified = false;
+        assert!(!super::r2o_rtc_recheck_candidate(
+            &Ok(reply.clone()),
+            endpoint,
+            transport
+        ));
+        reply.rtc_transport = R2oRtcTransport::Inconclusive;
+        assert!(super::r2o_rtc_recheck_control(Ok(reply.clone()), endpoint).is_err());
+        reply.rtc_transport = R2oRtcTransport::FirstPongTimeout;
         assert_eq!(
             super::r2o_rtc_recheck_control(Ok(reply.clone()), endpoint),
-            Ok("1.3")
+            Ok(first)
         );
         assert!(!super::r2o_rtc_recheck_candidate(
             &Ok(reply.clone()),
             endpoint,
-            "1.3"
+            first
+        ));
+        reply.rtc_transport = R2oRtcTransport::SecondPongTimeout;
+        assert_eq!(
+            super::r2o_rtc_recheck_control(Ok(reply.clone()), endpoint),
+            Ok(transport)
+        );
+        assert!(!super::r2o_rtc_recheck_candidate(
+            &Ok(reply.clone()),
+            endpoint,
+            transport
+        ));
+        reply.rtc_transport = R2oRtcTransport::TwoPongs;
+        assert!(super::r2o_rtc_recheck_control(Ok(reply.clone()), endpoint).is_err());
+        assert!(super::r2o_rtc_recheck_candidate(
+            &Ok(reply.clone()),
+            endpoint,
+            transport
+        ));
+        assert!(super::r2o_rtc_recheck_candidate(
+            &Ok(reply.clone()),
+            endpoint,
+            first
+        ));
+
+        reply.rtc_transport = R2oRtcTransport::NotMeasured;
+        reply.complete = false;
+        reply.application_verified = false;
+        assert_eq!(
+            super::r2o_rtc_recheck_control(Ok(reply.clone()), endpoint),
+            Ok(setup)
+        );
+        assert!(!super::r2o_rtc_recheck_candidate(
+            &Ok(reply.clone()),
+            endpoint,
+            setup
         ));
         assert!(
             super::r2o_rtc_recheck_control(Ok(reply.clone()), "198.51.100.21:443".parse().unwrap())
@@ -60245,17 +60405,36 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn family_transfer_waits_for_applied_only_when_the_response_can_confirm() {
+        use r2o_controller::fetch::R2oRtcTransport;
         use std::time::Duration;
         let complete = r2o_test_fetch_result();
         assert!(complete.tls.is_some());
         assert_eq!(
-            super::r2o_family_transfer_applied_grace(&Ok(complete.clone())),
+            super::r2o_family_transfer_applied_grace(
+                &Ok(complete.clone()),
+                super::R2oRtcProbe::Disabled
+            ),
+            Duration::from_secs(5),
+        );
+        let mut rtc = complete.clone();
+        rtc.status = 101;
+        rtc.rtc_transport = R2oRtcTransport::FirstPongTimeout;
+        assert_eq!(
+            super::r2o_family_transfer_applied_grace(
+                &Ok(rtc.clone()),
+                super::R2oRtcProbe::EchGrease
+            ),
+            Duration::ZERO,
+        );
+        rtc.rtc_transport = R2oRtcTransport::TwoPongs;
+        assert_eq!(
+            super::r2o_family_transfer_applied_grace(&Ok(rtc), super::R2oRtcProbe::EchGrease),
             Duration::from_secs(5),
         );
         let mut incomplete = complete;
         incomplete.complete = false;
         assert_eq!(
-            super::r2o_family_transfer_applied_grace(&Ok(incomplete)),
+            super::r2o_family_transfer_applied_grace(&Ok(incomplete), super::R2oRtcProbe::Disabled),
             Duration::ZERO,
         );
     }
@@ -60338,6 +60517,7 @@ mod tests {
             &commands,
             None,
             None,
+            super::R2oRtcProbe::Disabled,
         );
         assert!(!applied);
         assert!(result.unwrap_err().contains("чужой trial ID"));
@@ -60927,6 +61107,7 @@ mod tests {
             gzip: false,
             complete: true,
             application_verified: true,
+            rtc_transport: r2o_controller::fetch::R2oRtcTransport::NotMeasured,
             handshake_verified: false,
             connection_close: false,
             dns_probe: None,
@@ -61182,7 +61363,7 @@ mod tests {
             applied: false,
             bootstrap: false,
             mode: super::R2oFamilyRecoveryMode::Discovery,
-            rtc_setup_confirmed: false,
+            rtc_recheck_confirmed: false,
             temporary_candidate: Some(candidate),
             client_input: false,
         };
@@ -65035,6 +65216,7 @@ group_block_proven: false,
                 port,
                 shape: 0,
                 candidate: 0,
+                rtc_only: false,
                 deadline: std::time::Instant::now() + super::R2O_SYN_PROBE_TTL,
             });
         }
@@ -65101,6 +65283,7 @@ group_block_proven: false,
             port: 51_776,
             shape: 0,
             candidate: 1,
+            rtc_only: false,
             deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
         }];
         let exchange = super::control::R2oTcpExchangeEvent {
@@ -65135,6 +65318,10 @@ group_block_proven: false,
         applied.binding.shape = pending[0].shape;
         applied.binding.temporary = true;
         client.remember_applied_event(applied.clone());
+        pending[0].rtc_only = true;
+        client.r2o_note_syn_probe_exchange(&exchange, &pending, &mut choices);
+        assert!(choices.is_empty());
+        pending[0].rtc_only = false;
         let mut direct_exchange = exchange;
         direct_exchange.planned = false;
         client.r2o_note_syn_probe_exchange(&direct_exchange, &pending, &mut choices);
@@ -65164,6 +65351,7 @@ group_block_proven: false,
             port: 51_777,
             shape: 0,
             candidate: 2,
+            rtc_only: false,
             deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
         };
         let later_key = later.flow_key;
@@ -67392,6 +67580,7 @@ group_block_proven: false,
             &commands,
             None,
             Some(Instant::now() + Duration::from_secs(4)),
+            super::R2oRtcProbe::Disabled,
         );
         let elapsed = controller.join().unwrap();
         server.join().unwrap();
@@ -74754,8 +74943,24 @@ group_block_proven: false,
         other_service.boxes[0].bindings.remove(0);
         other_service.boxes[0].bindings[0].shape = SHAPE_MODERN;
         assert!(!matching_sibling_recovery_candidates(&other_service, &target).is_empty());
+        let cold = super::select_sibling_recovery_candidates(&other_service, &target, true);
+        assert!(!cold.is_empty());
+        assert!(cold.iter().all(|candidate| {
+            candidate.plan_id != [0x11; 16] && candidate.prepared.is_some() && !candidate.group_plan
+        }));
+        let cold_ech = super::select_sibling_recovery_candidates(
+            &Catalog::default(),
+            &r2o_controller::discovery::DiscoveryTarget {
+                shape: SHAPE_ECH_TCP,
+                ..target.clone()
+            },
+            true,
+        );
+        assert!(cold_ech.len() > 1);
         assert!(
-            super::select_sibling_recovery_candidates(&other_service, &target, true).is_empty()
+            cold_ech
+                .iter()
+                .all(|candidate| candidate.prepared.is_some())
         );
 
         // Чужая зона и точное имя не должны получать чужой план.

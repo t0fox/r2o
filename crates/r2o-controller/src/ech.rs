@@ -307,6 +307,13 @@ pub fn r2o_ech_tls_config(config: &R2oEchConfig) -> Result<rustls::client::EchCo
         .map_err(|error| format!("не удалось выбрать конфигурацию ECH: {error}"))
 }
 
+pub(crate) fn r2o_ech_grease_mode() -> Result<rustls::client::EchMode, String> {
+    let (placeholder, _) = R2O_ECH_HPKE
+        .generate_key_pair()
+        .map_err(|error| format!("не удалось создать ключ ECH GREASE: {error}"))?;
+    Ok(rustls::client::EchGreaseConfig::new(&R2O_ECH_HPKE, placeholder).into())
+}
+
 /// Найти в HTTPS RR конфигурацию, совместимую с TLS-клиентом донора.
 pub fn resolve_ech_config(name: &str, mark: Option<u32>) -> Result<R2oEchConfig, String> {
     resolve_ech_dns(name, mark)?.into_config()

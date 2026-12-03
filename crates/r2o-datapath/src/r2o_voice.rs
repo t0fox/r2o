@@ -11,6 +11,7 @@ use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 const VOICE_SILENCE: Duration = Duration::from_secs(2);
+const DISCOVERY_START_SILENCE: Duration = Duration::from_millis(500);
 const VOICE_IDLE: Duration = Duration::from_secs(120);
 const VOICE_TRIAL_LIMIT: usize = 1024;
 /// Срок ожидания ответа после исполнения временного голосового плана.
@@ -84,7 +85,7 @@ struct FlowState {
 enum DiscordDiscoveryObservation {
     Unavailable,
     RequestSeen,
-    RequestAccepted,
+    RequestAccepted(Option<Instant>),
     Tagged { generation: u64, connection: u64 },
 }
 
@@ -101,6 +102,7 @@ pub struct R2oVoiceSessions {
     flow_limit: usize,
     r2o_idle_timeout: Duration,
     next_observation_generation: u64,
+    next_discovery_check: Option<Instant>,
 }
 
 struct PendingVoiceProof {
@@ -549,6 +551,7 @@ impl R2oVoiceSessions {
             flow_limit,
             r2o_idle_timeout: VOICE_IDLE,
             next_observation_generation: 1,
+            next_discovery_check: None,
         })
     }
 
@@ -667,6 +670,11 @@ impl R2oVoiceSessions {
             flow.unanswered_since.get_or_insert(now);
         } else if source == flow.server && destination == flow.client {
             flow.unanswered_since = None;
+            if let DiscordDiscoveryObservation::RequestAccepted(deadline) =
+                &mut flow.discovery_observation
+            {
+                *deadline = None;
+            }
             if let DiscordDiscoveryObservation::Tagged { generation, .. } =
                 flow.discovery_observation
                 && view.fragment & 0x3fff == 0
@@ -701,7 +709,7 @@ impl R2oVoiceSessions {
         if flow.suspected
             || !matches!(
                 flow.discovery_observation,
-                DiscordDiscoveryObservation::RequestAccepted
+                DiscordDiscoveryObservation::RequestAccepted(_)
             )
         {
             return false;
@@ -738,7 +746,16 @@ impl R2oVoiceSessions {
         }
         match flow.discovery_observation {
             DiscordDiscoveryObservation::RequestSeen if packet.answer_generation.is_none() => {
-                flow.discovery_observation = DiscordDiscoveryObservation::RequestAccepted;
+                let deadline = flow
+                    .unanswered_since
+                    .map(|first| first + DISCOVERY_START_SILENCE);
+                flow.discovery_observation = DiscordDiscoveryObservation::RequestAccepted(deadline);
+                if let Some(deadline) = deadline {
+                    self.next_discovery_check = Some(
+                        self.next_discovery_check
+                            .map_or(deadline, |next| next.min(deadline)),
+                    );
+                }
                 None
             }
             DiscordDiscoveryObservation::Tagged {
@@ -759,6 +776,10 @@ impl R2oVoiceSessions {
         }
     }
 
+    pub fn next_discovery_check(&self) -> Option<Instant> {
+        self.next_discovery_check
+    }
+
     /// Выдать одно подозрение после наблюдаемого обратного пути и истёкшего окна молчания.
     pub fn sweep(
         &mut self,
@@ -766,14 +787,31 @@ impl R2oVoiceSessions {
         reverse_queue_visible: bool,
     ) -> Vec<R2oVoiceSuspectEvent> {
         let mut events = Vec::new();
+        self.next_discovery_check = None;
         if reverse_queue_visible {
             for (key, flow) in &mut self.flows {
-                if flow.suspected
-                    || !flow.has_followup
-                    || !flow.unanswered_since.is_some_and(|first_unanswered| {
-                        now.saturating_duration_since(first_unanswered) >= VOICE_SILENCE
-                    })
-                {
+                if flow.suspected {
+                    continue;
+                }
+                let deadline = match flow.discovery_observation {
+                    // Первый запрос уже отправлен. Замер можно начать до повтора клиента.
+                    DiscordDiscoveryObservation::RequestAccepted(Some(deadline)) => Some(deadline),
+                    _ if flow.has_followup => {
+                        flow.unanswered_since.map(|first| first + VOICE_SILENCE)
+                    }
+                    _ => None,
+                };
+                let Some(deadline) = deadline else { continue };
+                if now < deadline {
+                    if matches!(
+                        flow.discovery_observation,
+                        DiscordDiscoveryObservation::RequestAccepted(Some(_))
+                    ) {
+                        self.next_discovery_check = Some(
+                            self.next_discovery_check
+                                .map_or(deadline, |next| next.min(deadline)),
+                        );
+                    }
                     continue;
                 }
                 events.push(R2oVoiceSuspectEvent {
@@ -807,7 +845,7 @@ impl R2oVoiceSessions {
                 flow.discovery_observation,
                 DiscordDiscoveryObservation::Tagged { .. }
             ) {
-                flow.discovery_observation = DiscordDiscoveryObservation::RequestAccepted;
+                flow.discovery_observation = DiscordDiscoveryObservation::RequestAccepted(None);
             }
         }
     }
@@ -836,13 +874,17 @@ impl Default for R2oVoiceSessions {
             flow_limit: R2oFlowCapacity::default().limit(),
             r2o_idle_timeout: VOICE_IDLE,
             next_observation_generation: 1,
+            next_discovery_check: None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{R2oVoiceSessions, R2oVoiceTrialProofs, VOICE_SILENCE, VOICE_TRIAL_TTL};
+    use super::{
+        DISCOVERY_START_SILENCE, R2oVoiceSessions, R2oVoiceTrialProofs, VOICE_SILENCE,
+        VOICE_TRIAL_TTL,
+    };
     use crate::flow_capacity::R2oFlowCapacity;
     use r2o_core::control::{BindingContext, decode_r2o_voice_suspect};
     use r2o_core::stun::is_discord_ip_discovery_request;
@@ -1145,6 +1187,49 @@ mod tests {
                 .sweep(start + VOICE_SILENCE + Duration::from_secs(1), true)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn принятый_discovery_без_ответа_запускает_замер_до_повтора_клиента() {
+        let start = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let request = packet(
+            client,
+            server,
+            50_000,
+            50_004,
+            &discovery_request([1, 2, 3, 4]),
+        );
+        let mut sessions = R2oVoiceSessions::default();
+        let observed = sessions
+            .observe_packet_for_discovery(&request, start)
+            .unwrap();
+        let deadline = start + DISCOVERY_START_SILENCE;
+
+        assert!(sessions.sweep(deadline, true).is_empty());
+        assert_eq!(sessions.next_discovery_check(), None);
+        assert!(sessions.observe_accepted_discovery(observed, 1).is_none());
+        assert_eq!(sessions.next_discovery_check(), Some(deadline));
+        assert!(
+            sessions
+                .sweep(deadline - Duration::from_millis(1), true)
+                .is_empty()
+        );
+        let events = sessions.sweep(deadline, true);
+        assert_eq!(events.len(), 1);
+        sessions.mark_suspected(&events[0].key);
+        assert!(sessions.sweep(start + VOICE_SILENCE, true).is_empty());
+
+        let mut sessions = R2oVoiceSessions::default();
+        let observed = sessions
+            .observe_packet_for_discovery(&request, start)
+            .unwrap();
+        let _ = sessions.observe_accepted_discovery(observed, 1);
+        let reply = packet(server, client, 50_004, 50_000, b"reply");
+        sessions.observe_packet(&reply, start + Duration::from_millis(100));
+        assert!(sessions.sweep(deadline, true).is_empty());
+        assert_eq!(sessions.next_discovery_check(), None);
     }
 
     #[test]

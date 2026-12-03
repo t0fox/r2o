@@ -20,6 +20,15 @@ const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок с
 pub struct R2oFetchPhaseBudget {
     pub timeout: Duration,
     pub deadline: Option<Instant>,
+    pub rtc_transport: R2oRtcProbe,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum R2oRtcProbe {
+    #[default]
+    Disabled,
+    Plain,
+    EchGrease,
 }
 
 impl From<Duration> for R2oFetchPhaseBudget {
@@ -27,6 +36,7 @@ impl From<Duration> for R2oFetchPhaseBudget {
         Self {
             timeout,
             deadline: None,
+            rtc_transport: R2oRtcProbe::Disabled,
         }
     }
 }
@@ -252,6 +262,7 @@ pub struct FetchResult {
     pub gzip: bool,
     pub complete: bool,
     pub application_verified: bool,
+    pub rtc_transport: R2oRtcTransport,
     pub handshake_verified: bool,
     /// Сервер закроет соединение после ответа
     /// (HTTP/1.0, `Connection: close` или EOF). `verify_confirm` использует
@@ -267,6 +278,16 @@ pub struct FetchResult {
     /// C `budget_say`: заметка об исходе проверки бюджета пакетов.
     pub budget_note: Option<String>,
     pub r2o_resources: Vec<crate::r2o_resource::R2oResourceHint>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum R2oRtcTransport {
+    #[default]
+    NotMeasured,
+    Inconclusive,
+    FirstPongTimeout,
+    SecondPongTimeout,
+    TwoPongs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -767,6 +788,7 @@ fn r2o_verify_tls_connected_stream_with_alpn_inner(
         gzip: false,
         complete: false,
         application_verified: false,
+        rtc_transport: R2oRtcTransport::NotMeasured,
         handshake_verified: true,
         connection_close: false,
         dns_probe: None,
@@ -816,6 +838,7 @@ pub fn r2o_verify_tls_replayed_client_hello(
         gzip: false,
         complete: false,
         application_verified: false,
+        rtc_transport: R2oRtcTransport::NotMeasured,
         handshake_verified: proof,
         connection_close: false,
         dns_probe: None,
@@ -1740,6 +1763,30 @@ pub fn r2o_fetch_with_encoding(
     r2o_fetch_with_roots_and_encoding(options, r2o_encoding, roots)
 }
 
+/// Проверить двусторонний обмен WebSocket после Hello, сохранив общий срок зонда.
+pub fn r2o_fetch_rtc_transport(
+    options: &FetchOptions,
+    probe: R2oRtcProbe,
+) -> Result<FetchResult, String> {
+    let deadline = Instant::now()
+        .checked_add(options.deadline)
+        .ok_or_else(|| "срок проверки WebSocket слишком велик".to_owned())?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
+        options,
+        R2oFetchEncoding::Identity,
+        roots,
+        None,
+        Some(R2oFetchPhaseBudget {
+            timeout: options.deadline,
+            deadline: Some(deadline),
+            rtc_transport: probe,
+        }),
+    )
+    .map_err(|error| error.message)
+}
+
 /// Выполнить HTTPS GET и сохранить признак локального отказа SO_MARK для CLI.
 pub fn r2o_fetch_detailed(options: &FetchOptions) -> Result<FetchResult, R2oFetchError> {
     let mut roots = RootCertStore::empty();
@@ -1842,7 +1889,7 @@ fn r2o_verify_probe_with_encoding(
         encoding,
         roots,
         Some(R2O_VERIFY_STEP_TIMEOUT),
-        Some(R2O_VERIFY_STEP_TIMEOUT),
+        Some(R2O_VERIFY_STEP_TIMEOUT.into()),
     )
     .map_err(|error| error.message)
 }
@@ -1901,7 +1948,7 @@ pub fn r2o_fetch_with_phase_timeout(
         r2o_verification_encoding(&options.path),
         roots,
         Some(phase_timeout),
-        Some(phase_timeout),
+        Some(phase_timeout.into()),
     )
     .map_err(|error| error.message)
 }
@@ -1911,7 +1958,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
     r2o_encoding: R2oFetchEncoding,
     roots: RootCertStore,
     connect_timeout: Option<Duration>,
-    phase_timeout: Option<Duration>,
+    phase_budget: Option<R2oFetchPhaseBudget>,
 ) -> Result<FetchResult, R2oFetchError> {
     options.validate()?;
     let address = resolve_target(options)?;
@@ -1939,7 +1986,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         roots,
         None,
         None,
-        phase_timeout.map(Into::into),
+        phase_budget,
     )
     .map_err(Into::into)
 }
@@ -2066,6 +2113,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     gzip: false,
                     complete: confirmed,
                     application_verified: confirmed,
+                    rtc_transport: R2oRtcTransport::NotMeasured,
                     handshake_verified: false,
                     connection_close: false,
                     dns_probe: Some(DnsTcpProtocol::Doh),
@@ -2117,6 +2165,15 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &[b"dot".to_vec()],
                 std::sync::Arc::new(roots),
                 pin,
+            )?
+        } else if phase_budget.is_some_and(|budget| budget.rtc_transport == R2oRtcProbe::EchGrease)
+        {
+            crate::r2o_tls::r2o_tls_ech_mode_connection(
+                &options.name,
+                crate::ech::r2o_ech_grease_mode()?,
+                options.wire_len,
+                Some(roots),
+                None,
             )?
         } else {
             crate::r2o_tls::r2o_tls_client_connection(
@@ -2284,6 +2341,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             gzip: false,
             complete: dns_reply,
             application_verified: dns_reply,
+            rtc_transport: R2oRtcTransport::NotMeasured,
             handshake_verified: false,
             connection_close: false,
             dns_probe: Some(DnsTcpProtocol::Dot),
@@ -2335,8 +2393,15 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         } else {
             (R2O_GATEWAY_REQUEST, 10)
         };
-        let r2o_gateway =
-            r2o_gateway_websocket_exchange(&mut stream, gateway_deadline, request, hello_op);
+        let r2o_gateway = r2o_gateway_websocket_exchange(
+            &mut stream,
+            gateway_deadline,
+            request,
+            hello_op,
+            voice_websocket
+                && peer_name_ok == Some(true)
+                && phase_budget.is_some_and(|budget| budget.rtc_transport != R2oRtcProbe::Disabled),
+        );
         let local_limit = overall_elapsed();
         let complete = r2o_gateway.complete && !local_limit;
         let r2o_negotiated_tls = match tls {
@@ -2366,6 +2431,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             gzip: false,
             complete,
             application_verified: complete && (!voice_websocket || peer_name_ok == Some(true)),
+            rtc_transport: r2o_gateway.rtc_transport,
             handshake_verified: false,
             connection_close: false,
             dns_probe: None,
@@ -2765,6 +2831,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     R2oFetchPhaseBudget {
                         timeout: options.deadline,
                         deadline: overall_deadline,
+                        rtc_transport: R2oRtcProbe::Disabled,
                     },
                     need,
                     r2o_http_connection_closes(parser.headers()),
@@ -2855,6 +2922,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             gzip,
             complete,
             application_verified,
+            rtc_transport: R2oRtcTransport::NotMeasured,
             handshake_verified: false,
             connection_close: r2o_http_connection_closes(parser.headers()),
             dns_probe: doh_probe.then_some(DnsTcpProtocol::Doh),
@@ -3119,7 +3187,7 @@ fn r2o_fetch_with_roots_and_encoding_with_timeouts(
         encoding,
         roots,
         connect_timeout,
-        phase_timeout,
+        phase_timeout.map(Into::into),
     )
     .map_err(|error| error.message)
 }
@@ -3687,6 +3755,7 @@ struct R2oGatewayReply {
     status: u16,
     complete: bool,
     reason: String,
+    rtc_transport: R2oRtcTransport,
 }
 
 fn r2o_gateway_reply(status: u16, complete: bool, reason: impl Into<String>) -> R2oGatewayReply {
@@ -3694,6 +3763,7 @@ fn r2o_gateway_reply(status: u16, complete: bool, reason: impl Into<String>) -> 
         status,
         complete,
         reason: reason.into(),
+        rtc_transport: R2oRtcTransport::NotMeasured,
     }
 }
 
@@ -3859,22 +3929,37 @@ fn r2o_gateway_fill(
     buffer: &mut [u8],
     used: &mut usize,
     need: usize,
-) -> Result<(), String> {
+) -> io::Result<()> {
     while *used < need {
         if *used == buffer.len() {
-            return Err("WebSocket-ответ больше локального предела".into());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket-ответ больше локального предела",
+            ));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("тайм-аут WebSocket Gateway".into());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "тайм-аут WebSocket Gateway",
+            ));
         }
         stream
             .sock
             .socket
             .set_read_timeout(Some(remaining))
-            .map_err(|error| format!("не удалось установить срок WebSocket-чтения: {error}"))?;
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "не удалось установить срок WebSocket-чтения: {error}"
+                ))
+            })?;
         match stream.read(&mut buffer[*used..]) {
-            Ok(0) => return Err("Gateway закрыл WebSocket до Hello".into()),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Gateway закрыл WebSocket",
+                ));
+            }
             Ok(length) => *used += length,
             Err(error)
                 if matches!(
@@ -3882,22 +3967,99 @@ fn r2o_gateway_fill(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err("тайм-аут WebSocket Gateway".into());
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "тайм-аут WebSocket Gateway",
+                ));
             }
-            Err(error) => return Err(format!("ошибка чтения WebSocket Gateway: {error}")),
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "ошибка чтения WebSocket Gateway: {error}"
+                )));
+            }
         }
     }
     Ok(())
 }
 
-/// Перенести проверку D2O `request_gateway_websocket`: Upgrade/101,
-/// `Sec-WebSocket-Accept` и первый текстовый Hello-кадр с верхнеуровневым
-/// `op=10` для Gateway или `op=8` для голосового шлюза.
+fn r2o_gateway_rtc_transport(
+    stream: &mut StreamOwned<rustls::ClientConnection, R2oTlsTcpStream>,
+    deadline: Instant,
+    buffer: &mut [u8],
+    mut used: usize,
+    mut consumed: usize,
+) -> R2oRtcTransport {
+    const GAP: Duration = Duration::from_millis(50);
+    const PONG_TIMEOUT: Duration = Duration::from_millis(1_250);
+
+    for round in 0..2 {
+        let gap = if round == 0 { Duration::ZERO } else { GAP };
+        if Instant::now() + gap + PONG_TIMEOUT >= deadline {
+            return R2oRtcTransport::Inconclusive;
+        }
+        std::thread::sleep(gap);
+        buffer.copy_within(consumed..used, 0);
+        used -= consumed;
+
+        let mut frame = [0_u8; 14];
+        frame[..2].copy_from_slice(&[0x89, 0x88]);
+        if rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut frame[2..])
+            .is_err()
+        {
+            return R2oRtcTransport::Inconclusive;
+        }
+        let challenge: [u8; 8] = frame[6..].try_into().expect("длина данных Ping");
+        for index in 0..challenge.len() {
+            frame[6 + index] ^= frame[2 + index % 4];
+        }
+        if stream
+            .sock
+            .socket
+            .set_write_timeout(Some(
+                PONG_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+            ))
+            .and_then(|()| stream.write_all(&frame))
+            .and_then(|()| stream.flush())
+            .is_err()
+        {
+            return R2oRtcTransport::Inconclusive;
+        }
+
+        let pong_deadline = Instant::now() + PONG_TIMEOUT;
+        if pong_deadline >= deadline {
+            return R2oRtcTransport::Inconclusive;
+        }
+        if let Err(error) = r2o_gateway_fill(stream, pong_deadline, buffer, &mut used, 2) {
+            if used != 0 || error.kind() != io::ErrorKind::TimedOut {
+                return R2oRtcTransport::Inconclusive;
+            }
+            return if round == 0 {
+                R2oRtcTransport::FirstPongTimeout
+            } else {
+                R2oRtcTransport::SecondPongTimeout
+            };
+        }
+        // Посторонний или неполный кадр не подтверждает ни обмен, ни потерю ответа.
+        if buffer[..2] != [0x8a, 8]
+            || r2o_gateway_fill(stream, pong_deadline, buffer, &mut used, 10).is_err()
+            || buffer[2..10] != challenge
+        {
+            return R2oRtcTransport::Inconclusive;
+        }
+        consumed = 10;
+    }
+    R2oRtcTransport::TwoPongs
+}
+
+/// Проверяет Upgrade, контрольное значение и первый Hello-кадр шлюза.
 fn r2o_gateway_websocket_exchange(
     stream: &mut StreamOwned<rustls::ClientConnection, R2oTlsTcpStream>,
     deadline: Instant,
     request: &[u8],
     hello_op: u64,
+    measure_rtc_transport: bool,
 ) -> R2oGatewayReply {
     if let Err(error) = stream
         .sock
@@ -4034,11 +4196,18 @@ fn r2o_gateway_websocket_exchange(
         return r2o_gateway_reply(101, false, "Gateway Hello превышает предел или неполон");
     }
     match r2o_gateway_json_op(&buffer[payload_start..payload_end]) {
-        Some(opcode) if opcode == hello_op => r2o_gateway_reply(
-            101,
-            true,
-            format!("Gateway WebSocket принят, получен Hello op={hello_op}"),
-        ),
+        Some(opcode) if opcode == hello_op => {
+            let mut reply = r2o_gateway_reply(
+                101,
+                true,
+                format!("Gateway WebSocket принят, получен Hello op={hello_op}"),
+            );
+            if measure_rtc_transport {
+                reply.rtc_transport =
+                    r2o_gateway_rtc_transport(stream, deadline, &mut buffer, used, payload_end);
+            }
+            reply
+        }
         Some(opcode) => r2o_gateway_reply(
             101,
             false,
@@ -5413,6 +5582,7 @@ mod tests {
             gzip: false,
             complete,
             application_verified,
+            rtc_transport: R2oRtcTransport::NotMeasured,
             handshake_verified: false,
             connection_close: false,
             dns_probe: None,
@@ -6781,6 +6951,7 @@ mod tests {
                 Some(R2oFetchPhaseBudget {
                     timeout: Duration::from_secs(2),
                     deadline: limited.then(|| started + options.deadline),
+                    rtc_transport: R2oRtcProbe::Disabled,
                 }),
                 None,
                 |_| {
@@ -8774,7 +8945,19 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        for (payload, verified) in [(b"{\"op\":8}".as_slice(), true), (b"{\"op\":10}", false)] {
+        use R2oRtcProbe::{Disabled, EchGrease, Plain};
+        use R2oRtcTransport::{
+            FirstPongTimeout, Inconclusive, NotMeasured, SecondPongTimeout, TwoPongs,
+        };
+        for (payload, verified, probe, measurement) in [
+            (b"{\"op\":8}".as_slice(), true, Disabled, NotMeasured),
+            (b"{\"op\":10}".as_slice(), false, Disabled, NotMeasured),
+            (b"{\"op\":8}".as_slice(), true, Plain, TwoPongs),
+            (b"{\"op\":8}".as_slice(), true, EchGrease, TwoPongs),
+            (b"{\"op\":8}".as_slice(), true, Plain, FirstPongTimeout),
+            (b"{\"op\":8}".as_slice(), true, Plain, SecondPongTimeout),
+            (b"{\"op\":8}".as_slice(), true, Plain, Inconclusive),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let config = Arc::clone(&config);
@@ -8804,6 +8987,29 @@ mod tests {
                 response.extend_from_slice(&[0x81, payload.len() as u8]);
                 response.extend_from_slice(payload);
                 stream.write_all(&response).unwrap();
+                if measurement != NotMeasured {
+                    for round in 0..2 {
+                        let mut ping = [0; 14];
+                        stream.read_exact(&mut ping).unwrap();
+                        assert_eq!(ping[..2], [0x89, 0x88]);
+                        if matches!(
+                            (round, measurement),
+                            (0, FirstPongTimeout) | (1, SecondPongTimeout)
+                        ) {
+                            let _ = stream.read(&mut [0]);
+                            return;
+                        }
+                        let mut pong = [0_u8; 10];
+                        pong[..2].copy_from_slice(&[0x8a, 8]);
+                        for index in 0..8 {
+                            pong[2 + index] = ping[6 + index] ^ ping[2 + index % 4];
+                        }
+                        if round == 1 && measurement == Inconclusive {
+                            pong[9] ^= 1;
+                        }
+                        stream.write_all(&pong).unwrap();
+                    }
+                }
             });
             let socket = TcpStream::connect(address).unwrap();
             let result = r2o_fetch_connected_stream_with_roots_and_encoding(
@@ -8815,13 +9021,18 @@ mod tests {
                 roots.clone(),
                 None,
                 None,
-                None,
+                (measurement != NotMeasured).then_some(R2oFetchPhaseBudget {
+                    timeout: options.deadline,
+                    deadline: Some(Instant::now() + options.deadline),
+                    rtc_transport: probe,
+                }),
             )
             .unwrap();
             server.join().unwrap();
             assert_eq!(result.status, 101);
             assert_eq!(result.complete, verified);
             assert_eq!(result.application_verified, verified);
+            assert_eq!(result.rtc_transport, measurement);
         }
     }
 
