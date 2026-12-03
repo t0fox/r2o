@@ -15423,6 +15423,7 @@ impl R2oDiagnosticPhase {
     fn elapsed(mut self, phase: &str, now: std::time::Instant) -> Self {
         let index = match phase {
             "распознаём поведение"
+            | "проверяем целое приветствие"
             | "базовый вопрос перед своими планами"
             | "спрашиваем коробку о свойствах" => 0,
             "выводим планы" => 1,
@@ -15452,7 +15453,10 @@ fn diagnostic_phase_times_keep_saved_checks_and_verification_separate() {
         ms: [0; 5],
         complete_from_start: true,
     }
-    .elapsed("распознаём поведение", start + Duration::from_millis(40))
+    .elapsed(
+        "проверяем целое приветствие",
+        start + Duration::from_millis(40),
+    )
     .elapsed("проверяем свои планы", start + Duration::from_millis(130))
     .elapsed("выводим планы", start + Duration::from_millis(150))
     .elapsed(
@@ -15460,6 +15464,38 @@ fn diagnostic_phase_times_keep_saved_checks_and_verification_separate() {
         start + Duration::from_millis(200),
     );
     assert_eq!(phases.ms, [40, 20, 90, 50, 0]);
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn возврат_к_классификации_сохраняет_длительность_проверки_плана() {
+    let target = r2o_controller::discovery::DiscoveryTarget {
+        host: "example.com".into(),
+        endpoint: "192.0.2.1:443".into(),
+        shape: SHAPE_MODERN,
+        family: 4,
+        tcp_profile: control::TCP_PROFILE_TS,
+    };
+    let mut searches = R2oDiscoverySearches {
+        diagnostic_capture: Some(true),
+        ..Default::default()
+    };
+    searches.update(&target, "проверяем выведенный план", 1, 0, "", "");
+    let key = r2o_discovery_task_key(&target);
+    searches
+        .entries
+        .get_mut(&key)
+        .unwrap()
+        .diagnostic_phase
+        .as_mut()
+        .unwrap()
+        .since -= Duration::from_secs(2);
+    searches.update_probe_progress(&target, "whole", 0, 0, 0);
+    let search = &searches.entries[&key];
+    assert_eq!(search.phase, "распознаём поведение");
+    let timing = search.diagnostic_phase.unwrap();
+    assert!(timing.ms[3] >= 2_000);
+    assert_eq!(timing.ms[0], 0);
 }
 
 #[cfg(unix)]
@@ -15495,6 +15531,18 @@ struct R2oDiscoverySearch {
     props: R2oPropsState,
     diagnostic_phase: Option<R2oDiagnosticPhase>,
     recipe_use: recipe_use::Task,
+}
+
+#[cfg(unix)]
+impl R2oDiscoverySearch {
+    fn enter_phase(&mut self, phase: &'static str, now: std::time::Instant) {
+        if self.phase != phase {
+            if let Some(timing) = self.diagnostic_phase {
+                self.diagnostic_phase = Some(timing.elapsed(self.phase, now));
+            }
+            self.phase = phase;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -15631,11 +15679,8 @@ impl R2oDiscoverySearches {
             .diagnostic_capture
             .unwrap_or_else(r2o_controller::diagnostics::memory_active)
         {
-            if let Some(timing) = search.diagnostic_phase {
-                if phase != search.phase {
-                    search.diagnostic_phase = Some(timing.elapsed(search.phase, now));
-                }
-            } else if phase != "ожидает безопасного слота замера" {
+            if search.diagnostic_phase.is_none() && phase != "ожидает безопасного слота замера"
+            {
                 search.diagnostic_phase = Some(R2oDiagnosticPhase {
                     since: now,
                     ms: [0; 5],
@@ -15670,7 +15715,7 @@ impl R2oDiscoverySearches {
             search.verify = R2oDiscoveryVerify::default();
         }
         search.target = target.clone();
-        search.phase = phase;
+        search.enter_phase(phase, now);
         search.attempts = attempts;
         search.probes = search.probes.max(probes);
         // C `t->probes` растёт в install_next по кандидатам; фазовый update
@@ -16028,11 +16073,14 @@ impl R2oDiscoverySearches {
         let added_probes = probes.saturating_sub(search.probes);
         self.probes_used = self.probes_used.saturating_add(added_probes as u64);
         search.probes = search.probes.max(probes);
-        search.phase = if probe.starts_with("свойство:") || probe.starts_with("poison:") {
+        let phase = if probe.starts_with("свойство:") || probe.starts_with("poison:") {
             "спрашиваем коробку о свойствах"
         } else {
             "распознаём поведение"
         };
+        if search.phase != phase {
+            search.enter_phase(phase, std::time::Instant::now());
+        }
         // C `d2k_sched_progress_note`: сырой вопрос в ask_question (96 байт)
         // и pass+fail в ask_probes. Панельный формат counters остаётся
         // отдельным полем и в live.json не уходит.
@@ -20600,6 +20648,17 @@ group_block_proven: false,
                             .saturating_sub(base_probes.saturating_add(own_probes))
                             >= 2
                     {
+                        runner_searches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update(
+                                &target,
+                                "проверяем выведенный план",
+                                1,
+                                base_probes.saturating_add(own_probes),
+                                &r2o_discovery_plan_candidate(&candidate),
+                                source,
+                            );
                         r2o_discovery_record_plan_progress(
                             &runner_searches,
                             &target,
@@ -20676,14 +20735,12 @@ group_block_proven: false,
                         if verified
                             && r2o_budget_mark_from_result(&result) != R2O_D2K_CAT_BUDGET_CUT
                         {
-                            let early_verify = queue_arm.map(|_| {
-                                r2o_discovery_verify_snapshot(
-                                    &result,
-                                    applied,
-                                    true,
-                                    evidence.transport_established,
-                                )
-                            });
+                            let verify = r2o_discovery_verify_snapshot(
+                                &result,
+                                applied,
+                                true,
+                                evidence.transport_established,
+                            );
                             let outcome = r2o_confirm_discovery_outcome_checked(
                                 DiscoveryOutcome {
                                     plan_text: Some(candidate),
@@ -20705,12 +20762,11 @@ group_block_proven: false,
                                 &runner_searches,
                             );
                             if outcome.plan_text.is_some() {
-                                if let Some(verify) = early_verify
-                                    && let Some(search) = runner_searches
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .entries
-                                        .get_mut(&task_key)
+                                if let Some(search) = runner_searches
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .entries
+                                    .get_mut(&task_key)
                                 {
                                     search.verify = verify;
                                 }
