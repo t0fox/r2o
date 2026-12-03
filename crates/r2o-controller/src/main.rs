@@ -2374,6 +2374,10 @@ fn serve_catalog(
             );
         }
     };
+    // После подключения датапат уже может прислать событие первого SYN.
+    let first_syn_candidate = (discover && r2o_control_wire() == control::WireProfile::V48)
+        .then(|| r2o_syn_probe_candidate(0))
+        .flatten();
     let mut client = ControlClient::connect_serve(socket_path.clone())?;
     let (catalog, compiled) = catalog_commands_for_runtime(
         &catalog_path,
@@ -2419,6 +2423,7 @@ fn serve_catalog(
         measurement_gate,
         dns_endpoints,
         ipv6,
+        first_syn_candidate,
     );
     println!("r2o-controller: останавливаюсь");
     result
@@ -13559,6 +13564,7 @@ fn watch(socket_path: PathBuf) -> Result<(), Box<dyn Error>> {
         false,
         r2o_new_measurement_gate(),
         Vec::new(),
+        None,
         None,
     )
 }
@@ -29227,6 +29233,7 @@ impl ControlClient {
         measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
         plain_dns_endpoints: Vec<PlainDnsEndpoint>,
         ipv6: Option<bool>,
+        first_syn_candidate: Option<PreparedCandidate>,
     ) -> Result<(), Box<dyn Error>> {
         use std::io::Write;
 
@@ -29381,6 +29388,7 @@ impl ControlClient {
         let mut syn_choices: HashMap<String, R2oSynChoice> = HashMap::new();
         let mut syn_candidates: Vec<Option<PreparedCandidate>> =
             (0..R2O_SYN_CANDIDATES).map(|_| None).collect();
+        syn_candidates[0] = first_syn_candidate;
         let mut quic_discovery = discovery.as_ref().map(|(worker, _, _, _)| {
             let searches = Arc::clone(&worker.searches);
             let progress: Arc<R2oQuicDiscoveryProgress> = Arc::new(
@@ -73216,6 +73224,7 @@ group_block_proven: false,
                 super::r2o_new_measurement_gate(),
                 Vec::new(),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -73319,6 +73328,7 @@ group_block_proven: false,
                 super::r2o_new_measurement_gate(),
                 Vec::new(),
                 None,
+                None,
             )
             .unwrap_err();
         assert!(error.to_string().contains("подтверждение"));
@@ -73380,6 +73390,7 @@ group_block_proven: false,
                 true,
                 gate.clone(),
                 Vec::new(),
+                None,
                 None,
             )
             .unwrap_err();
