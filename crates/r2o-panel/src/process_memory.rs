@@ -1,7 +1,7 @@
 use super::{Config, read_regular_file};
 use r2k_core::process_diagnostics::{ProcStat, status_number};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::fmt::Write;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -34,7 +34,7 @@ const OPTIONAL: [(&str, &str, Role); 4] = [
 #[derive(Debug, Default)]
 pub(super) struct Cache {
     last: Option<(Instant, Value)>,
-    observed_optional: HashSet<&'static str>,
+    observed_optional: [bool; OPTIONAL.len()],
 }
 
 impl Cache {
@@ -67,7 +67,7 @@ impl Cache {
         let mut sample = Sample {
             proc,
             proc_available,
-            seen: HashSet::new(),
+            seen: Vec::with_capacity(11),
             components: Vec::with_capacity(5 + OPTIONAL.len()),
             total: None,
             complete: true,
@@ -76,7 +76,7 @@ impl Cache {
             "datapath",
             false,
             Role::Binary("r2o-datapath"),
-            [
+            &[
                 Some(config.engine_pid_path.as_path()),
                 config.engine_pid_fallback.as_deref(),
                 Some(&datapath6),
@@ -87,7 +87,7 @@ impl Cache {
             "controller",
             false,
             Role::Binary("r2o-controller"),
-            [
+            &[
                 Some(config.controller_pid_path.as_path()),
                 config.controller_pid_fallback.as_deref(),
                 Some(&controller6),
@@ -98,27 +98,19 @@ impl Cache {
             "telegram",
             false,
             Role::WithoutArgument("r2o-telegram", "--meta-dns-scheduler"),
-            [Some(config.telegram_pid_path.as_path())],
+            &[Some(config.telegram_pid_path.as_path())],
             None,
         );
-        sample.add("panel", false, Role::SelfProcess, [], Some(self_pid));
+        sample.add("panel", false, Role::SelfProcess, &[], Some(self_pid));
         sample.add(
             "manager",
             false,
             Role::Binary("r2o-manager"),
-            [Some(&manager)],
+            &[Some(&manager)],
             None,
         );
-        for (id, file, role) in OPTIONAL {
-            if sample.add(
-                id,
-                !self.observed_optional.contains(id),
-                role,
-                [Some(&run.join(file))],
-                None,
-            ) {
-                self.observed_optional.insert(id);
-            }
+        for ((id, file, role), observed) in OPTIONAL.into_iter().zip(&mut self.observed_optional) {
+            *observed |= sample.add(id, !*observed, role, &[Some(&run.join(file))], None);
         }
         json!({
             "components": sample.components,
@@ -131,47 +123,53 @@ impl Cache {
 struct Sample<'a> {
     proc: &'a Path,
     proc_available: bool,
-    seen: HashSet<u32>,
+    seen: Vec<u32>,
     components: Vec<Value>,
     total: Option<u64>,
     complete: bool,
 }
 
 impl Sample<'_> {
-    fn add<'a, const N: usize>(
+    fn add(
         &mut self,
         id: &str,
         omit_when_missing: bool,
         role: Role,
-        pidfiles: [Option<&'a Path>; N],
+        pidfiles: &[Option<&Path>],
         own_pid: Option<u32>,
     ) -> bool {
         let mut unknown = false;
         let mut ids = Vec::new();
         let mut rss = None::<u64>;
-        let mut checked = HashSet::new();
+        let mut checked = Vec::new();
+        let multiple = pidfiles.len() + usize::from(own_pid.is_some()) > 1;
         for pid in pidfiles
-            .into_iter()
+            .iter()
+            .copied()
             .flatten()
             .map(read_pid)
             .chain(own_pid.map(|pid| Ok(Some(pid))))
         {
             let pid = match pid {
-                Ok(Some(pid)) if checked.insert(pid) && !self.seen.contains(&pid) => pid,
+                Ok(Some(pid)) if !checked.contains(&pid) && !self.seen.contains(&pid) => pid,
                 Ok(_) => continue,
                 Err(()) => {
                     unknown = true;
                     continue;
                 }
             };
+            if multiple {
+                checked.push(pid);
+            }
             if !self.proc_available {
                 unknown = true;
                 continue;
             }
             match read_process(&self.proc.join(pid.to_string()), pid, role) {
                 Ok(Some((start_ticks, bytes))) => {
-                    self.seen.insert(pid);
-                    ids.push((pid, start_ticks));
+                    self.seen.push(pid);
+                    let position = ids.partition_point(|(id, _)| *id < pid);
+                    ids.insert(position, (pid, start_ticks));
                     if let Some(bytes) = bytes {
                         rss = Some(rss.unwrap_or(0).saturating_add(bytes));
                     } else {
@@ -194,12 +192,15 @@ impl Sample<'_> {
             "running"
         };
         let instance_count = ids.len();
-        ids.sort_unstable();
         let identity = (!ids.is_empty()).then(|| {
-            ids.into_iter()
-                .map(|(pid, ticks)| format!("{pid}:{ticks}"))
-                .collect::<Vec<_>>()
-                .join(",")
+            let mut identity = String::new();
+            for (pid, ticks) in ids {
+                if !identity.is_empty() {
+                    identity.push(',');
+                }
+                let _ = write!(&mut identity, "{pid}:{ticks}");
+            }
+            identity
         });
         if let Some(bytes) = rss {
             self.total = Some(self.total.unwrap_or(0).saturating_add(bytes));
@@ -245,7 +246,11 @@ enum Role {
 impl Role {
     fn matches(self, base: &Path, comm: &str) -> Result<bool, ()> {
         let binary = |name: &str| {
-            comm == name || comm.len() == 15 && format!("{name}-linux-").starts_with(comm)
+            comm == name
+                || comm.len() == 15
+                    && comm
+                        .strip_prefix(name)
+                        .is_some_and(|tail| "-linux-".starts_with(tail))
         };
         match self {
             Self::SelfProcess => Ok(true),
