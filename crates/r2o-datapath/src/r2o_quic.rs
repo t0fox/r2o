@@ -2,7 +2,8 @@
 
 #[cfg(target_os = "linux")]
 use crate::conntrack::{
-    R2oConntrackInfo, R2oConntrackTuple, r2o_conntrack_tuple_from_socket_addrs,
+    R2oConntrackBaseline, R2oConntrackObservation, R2oConntrackTuple,
+    r2o_conntrack_tuple_from_socket_addrs,
 };
 use crate::flow_capacity::R2oFlowCapacity;
 use crate::netlink::{
@@ -98,7 +99,7 @@ struct FlowState {
     #[cfg(target_os = "linux")]
     first_response_rtt: Option<Duration>,
     #[cfg(target_os = "linux")]
-    conntrack_mark: Option<R2oQuicConntrackMark>,
+    conntrack_mark: Option<Box<R2oConntrackBaseline>>,
     #[cfg(target_os = "linux")]
     quic_stall_excluded: bool,
     last_seen: Instant,
@@ -120,18 +121,11 @@ pub struct R2oUdpExchangeEvent {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy)]
-struct R2oQuicConntrackMark {
-    original_packets: u64,
-    reply_packets: u64,
-    at: Instant,
-}
-
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oQuicStallProbe {
     pub key: [u8; KEY_LEN],
     pub tuple: R2oConntrackTuple,
+    flow_key: FlowKey,
 }
 
 struct InitialDatagram {
@@ -795,37 +789,68 @@ impl R2oQuicSessions {
                 Some(R2oQuicStallProbe {
                     key: key.wire_key(),
                     tuple: r2o_conntrack_tuple_from_socket_addrs(client, server, 17)?,
+                    flow_key: *key,
                 })
             })
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn update_r2o_quic_stall(
+    #[cfg(all(target_os = "linux", test))]
+    fn update_r2o_quic_stall(
         &mut self,
         now: Instant,
         key: &[u8; KEY_LEN],
-        info: R2oConntrackInfo,
+        info: crate::conntrack::R2oConntrackInfo,
     ) -> Option<R2oQuicSuspectEvent> {
         let (flow_key, flow) = self
             .flows
             .iter_mut()
             .find(|(flow_key, _)| flow_key.wire_key() == *key)?;
+        let endpoint =
+            |side: Endpoint| std::net::SocketAddr::new(side.address.as_ip_addr(), side.port);
+        let reply = r2o_conntrack_tuple_from_socket_addrs(
+            endpoint(flow.server),
+            endpoint(flow.client),
+            17,
+        )?;
+        Self::observe_conntrack(
+            *flow_key,
+            flow,
+            now,
+            Some(R2oConntrackObservation {
+                info,
+                origin: crate::conntrack::R2oConntrackOrigin::Netlink { id: None, reply },
+            }),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn update_r2o_quic_stall_observed(
+        &mut self,
+        now: Instant,
+        probe: &R2oQuicStallProbe,
+        observation: Option<R2oConntrackObservation>,
+    ) -> Option<R2oQuicSuspectEvent> {
+        let flow = self.flows.get_mut(&probe.flow_key)?;
+        Self::observe_conntrack(probe.flow_key, flow, now, observation)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_conntrack(
+        flow_key: FlowKey,
+        flow: &mut FlowState,
+        now: Instant,
+        observation: Option<R2oConntrackObservation>,
+    ) -> Option<R2oQuicSuspectEvent> {
         if flow.suspected || flow.quic_stall_excluded || flow.last_reverse.is_none() {
             return None;
         }
-        if flow
-            .conntrack_mark
-            .is_none_or(|mark| mark.reply_packets != info.reply_packets)
-        {
-            flow.conntrack_mark = Some(R2oQuicConntrackMark {
-                original_packets: info.original_packets,
-                reply_packets: info.reply_packets,
-                at: now,
-            });
+        let Some(sample) = observation else {
+            flow.conntrack_mark = None;
             return None;
-        }
-        let mark = flow.conntrack_mark?;
+        };
+        let info = sample.info;
+        let mark = R2oConntrackBaseline::reconcile(&mut flow.conntrack_mark, sample, now)?;
         if info.reply_packets <= u64::from(flow.reverse_packets)
             || info.original_packets < mark.original_packets
             || info.original_packets - mark.original_packets < 3

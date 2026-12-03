@@ -1,305 +1,545 @@
-//! NAT-контекст из `/proc/net/nf_conntrack`, как в `d2o/datapath/nat.c`.
+//! Кортежи, NAT и счётчики из текстовой таблицы conntrack.
 
-use crate::conntrack::{R2oConntrackNatSource, R2oConntrackTuple};
+use crate::conntrack::{R2oConntrackInfo, R2oConntrackNatSource, R2oConntrackTuple};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::net::Ipv6Addr;
 use std::path::Path;
-use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+pub const PROC_CONNTRACK_PATH: &str = "/proc/net/nf_conntrack";
+const MAX_LINE_BYTES: usize = 4096;
+const MAX_TABLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TABLE_TIME: Duration = Duration::from_millis(12);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum R2oProcNatLookup {
-    /// `fopen` завершился ошибкой: таблицы нет, следовательно NAT-контекста нет.
     TableMissing,
-    /// Таблица есть, но записи потока в ней нет.
+    Unavailable,
+    Incomplete,
     Missing,
-    /// Нашлась запись, включая потоки без фактической трансляции.
+    Ambiguous,
     Found(R2oConntrackNatSource),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct R2oProcEntry {
+    pub reply: R2oConntrackTuple,
+    pub zones: [Option<u16>; 3],
+    pub info: Option<R2oConntrackInfo>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2oProcMatch {
+    TableMissing,
+    Unavailable,
+    Incomplete,
+    Missing,
+    Ambiguous,
+    Found(R2oProcEntry),
+}
+
+pub struct R2oProcSnapshot {
+    entries: HashMap<R2oConntrackTuple, R2oProcMatch>,
+    table_error: Option<R2oProcMatch>,
+}
+
+impl R2oProcSnapshot {
+    pub fn read(path: &Path, tuples: impl IntoIterator<Item = R2oConntrackTuple>) -> Self {
+        Self::read_with_limits(path, tuples, MAX_TABLE_BYTES, Some(MAX_TABLE_TIME))
+    }
+
+    fn read_with_limits(
+        path: &Path,
+        tuples: impl IntoIterator<Item = R2oConntrackTuple>,
+        byte_limit: usize,
+        time_limit: Option<Duration>,
+    ) -> Self {
+        let entries = tuples
+            .into_iter()
+            .map(|tuple| (tuple, R2oProcMatch::Missing))
+            .collect::<HashMap<_, _>>();
+        if entries.is_empty() {
+            return Self {
+                entries,
+                table_error: None,
+            };
+        }
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                let table_error = if error.kind() == io::ErrorKind::NotFound {
+                    R2oProcMatch::TableMissing
+                } else {
+                    R2oProcMatch::Unavailable
+                };
+                return Self {
+                    entries,
+                    table_error: Some(table_error),
+                };
+            }
+        };
+        Self::scan(
+            BufReader::new(file),
+            entries,
+            byte_limit,
+            time_limit.map(|duration| Instant::now() + duration),
+        )
+    }
+
+    fn scan(
+        mut reader: impl BufRead,
+        mut entries: HashMap<R2oConntrackTuple, R2oProcMatch>,
+        byte_limit: usize,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let mut line = Vec::new();
+        let mut read = 0;
+        let table_error = loop {
+            if deadline.is_some_and(|time| Instant::now() >= time) {
+                break Some(R2oProcMatch::Incomplete);
+            }
+            line.clear();
+            let limit = (byte_limit - read).min(MAX_LINE_BYTES) + 1;
+            let len = match reader
+                .by_ref()
+                .take(limit as u64)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(len) => len,
+                Err(_) => break Some(R2oProcMatch::Incomplete),
+            };
+            if deadline.is_some_and(|time| Instant::now() >= time) {
+                break Some(R2oProcMatch::Incomplete);
+            }
+            if len == 0 {
+                break None;
+            }
+            read += len;
+            if read > byte_limit || len > MAX_LINE_BYTES || line.last() != Some(&b'\n') {
+                break Some(R2oProcMatch::Incomplete);
+            }
+            match visit_line(&line, &mut entries) {
+                Ok(()) => {}
+                Err(()) => break Some(R2oProcMatch::Incomplete),
+            }
+        };
+        Self {
+            entries,
+            table_error,
+        }
+    }
+
+    pub fn get(&self, tuple: &R2oConntrackTuple) -> R2oProcMatch {
+        self.table_error
+            .or_else(|| self.entries.get(tuple).copied())
+            .unwrap_or(R2oProcMatch::Missing)
+    }
+}
+
 pub fn lookup(path: &Path, tuple: &R2oConntrackTuple) -> R2oProcNatLookup {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return R2oProcNatLookup::TableMissing,
-    };
-    if !matches!(tuple.family, 4 | 6) {
-        return R2oProcNatLookup::Missing;
+    // NAT подтверждает уникальность по всей таблице. Бюджет применяется к периодическому наблюдению.
+    match R2oProcSnapshot::read_with_limits(path, [*tuple], usize::MAX, None).get(tuple) {
+        R2oProcMatch::TableMissing => R2oProcNatLookup::TableMissing,
+        R2oProcMatch::Unavailable => R2oProcNatLookup::Unavailable,
+        R2oProcMatch::Incomplete => R2oProcNatLookup::Incomplete,
+        R2oProcMatch::Missing => R2oProcNatLookup::Missing,
+        R2oProcMatch::Ambiguous => R2oProcNatLookup::Ambiguous,
+        R2oProcMatch::Found(entry) => R2oProcNatLookup::Found(R2oConntrackNatSource {
+            family: entry.reply.family,
+            address: entry.reply.destination,
+            port: entry.reply.destination_port,
+        }),
     }
-    let protocol = match tuple.protocol {
-        6 => b"tcp".as_slice(),
-        17 => b"udp".as_slice(),
-        _ => return R2oProcNatLookup::Missing,
+}
+
+fn visit_line(
+    line: &[u8],
+    entries: &mut HashMap<R2oConntrackTuple, R2oProcMatch>,
+) -> Result<(), ()> {
+    let mut fields = line
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let family = match fields.next() {
+        Some(b"ipv4") => 4,
+        Some(b"ipv6") => 6,
+        _ => return Ok(()),
     };
-    let address_len = if tuple.family == 4 { 4 } else { 16 };
-    let mut best: Option<(i64, R2oConntrackNatSource)> = None;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        // C uses fgets(line, 1024) and drains a line that did not fit. Such a
-        // line is skipped whole; accepting its prefix could match another flow.
-        let content_len = line.len() - usize::from(line.last() == Some(&b'\n'));
-        if content_len > 1022 {
-            continue;
-        }
-        if !contains(&line, protocol) {
-            continue;
-        }
-        let fields = fields(&line);
-        let Some((src_at, src)) = field_after(&fields, 0, b"src") else {
-            continue;
-        };
-        let Some((dst_at, dst)) = field_after(&fields, src_at + 1, b"dst") else {
-            continue;
-        };
-        let Some((sport_at, sport)) = field_after(&fields, dst_at + 1, b"sport") else {
-            continue;
-        };
-        let Some((dport_at, dport)) = field_after(&fields, sport_at + 1, b"dport") else {
-            continue;
-        };
-        let Some(src) = parse_address(src, tuple.family) else {
-            continue;
-        };
-        let Some(dst) = parse_address(dst, tuple.family) else {
-            continue;
-        };
-        if src[..address_len] != tuple.source[..address_len]
-            || dst[..address_len] != tuple.destination[..address_len]
-            || c_atoi(sport) as u16 != tuple.source_port
-            || c_atoi(dport) as u16 != tuple.destination_port
-        {
-            continue;
-        }
-
-        let Some((reply_dst_at, reply_dst)) = field_after(&fields, dport_at + 1, b"dst") else {
-            break;
-        };
-        let Some((_, reply_dport)) = field_after(&fields, reply_dst_at + 1, b"dport") else {
-            break;
-        };
-        let Some(address) = parse_address(reply_dst, tuple.family) else {
-            continue;
-        };
-        let port = c_atoi(reply_dport) as u16;
-        let source = R2oConntrackNatSource {
-            family: tuple.family,
-            address,
-            port,
-        };
-        let ttl = third_number(&line).unwrap_or(-1);
-        if best.is_some_and(|(best_ttl, _)| ttl <= best_ttl) {
-            continue;
-        }
-        best = Some((ttl, source));
+    let family_id = fields.next();
+    let protocol = match fields.next() {
+        Some(b"tcp") => 6,
+        Some(b"udp") => 17,
+        _ => return Ok(()),
+    };
+    if family_id
+        != Some(if family == 4 {
+            b"2".as_slice()
+        } else {
+            b"10".as_slice()
+        })
+        || decimal(fields.next().ok_or(())?) != Some(protocol)
+    {
+        return Err(());
     }
 
-    best.map_or(R2oProcNatLookup::Missing, |(_, source)| {
-        R2oProcNatLookup::Found(source)
+    let mut tcp_state = None;
+    let original_source = fields
+        .find(|field| {
+            if field.starts_with(b"src=") {
+                return true;
+            }
+            if protocol == 6 {
+                tcp_state = tcp_state.or_else(|| parse_tcp_state(field));
+            }
+            false
+        })
+        .ok_or(())?;
+    let original = parse_tuple(original_source, &mut fields, family, protocol).ok_or(())?;
+    let Some(slot) = entries.get_mut(&original) else {
+        return Ok(());
+    };
+    let row = parse_reply(fields, family, protocol, tcp_state);
+    *slot = match (*slot, row) {
+        (R2oProcMatch::Incomplete, _) | (_, None) => R2oProcMatch::Incomplete,
+        (R2oProcMatch::Missing, Some(row)) => R2oProcMatch::Found(row),
+        // Даже одинаковые кортежи и счётчики могут относиться к разным записям ядра.
+        (_, Some(_)) => R2oProcMatch::Ambiguous,
+    };
+    Ok(())
+}
+
+fn parse_reply<'a>(
+    mut fields: impl Iterator<Item = &'a [u8]>,
+    family: u8,
+    protocol: u8,
+    tcp_state: Option<u8>,
+) -> Option<R2oProcEntry> {
+    let mut zones = [None; 3];
+    let mut direction = 0;
+    let mut counts = [None; 2];
+    let mut bytes = [None; 2];
+    let mut reply = None;
+    while let Some(field) = fields.next() {
+        if field.starts_with(b"src=") {
+            if direction == 1 {
+                return None;
+            }
+            reply = Some(parse_tuple(field, &mut fields, family, protocol)?);
+            direction = 1;
+            continue;
+        }
+
+        let zone_field = field
+            .strip_prefix(b"zone=")
+            .map(|value| (2, value))
+            .or_else(|| field.strip_prefix(b"zone-orig=").map(|value| (0, value)))
+            .or_else(|| field.strip_prefix(b"zone-reply=").map(|value| (1, value)));
+        if let Some((index, value)) = zone_field {
+            if zones[index].replace(decimal(value)?).is_some() {
+                return None;
+            }
+        } else if let Some(value) = field.strip_prefix(b"packets=") {
+            if counts[direction].replace(decimal(value)?).is_some() {
+                return None;
+            }
+        } else if let Some(value) = field.strip_prefix(b"bytes=") {
+            if bytes[direction].replace(decimal::<u64>(value)?).is_some() {
+                return None;
+            }
+        }
+    }
+
+    let info = match (counts, bytes) {
+        ([Some(original_packets), Some(reply_packets)], [Some(_), Some(_)]) => {
+            Some(R2oConntrackInfo {
+                original_packets,
+                reply_packets,
+                tcp_state,
+            })
+        }
+        // При выключенном учёте обе пары отсутствуют целиком.
+        ([None, None], [None, None]) => None,
+        _ => return None,
+    };
+    Some(R2oProcEntry {
+        reply: reply?,
+        zones,
+        info,
     })
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn parse_tuple<'a>(
+    source: &[u8],
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+    family: u8,
+    protocol: u8,
+) -> Option<R2oConntrackTuple> {
+    Some(R2oConntrackTuple {
+        family,
+        protocol,
+        source: parse_address(source.strip_prefix(b"src=")?, family)?,
+        destination: parse_address(fields.next()?.strip_prefix(b"dst=")?, family)?,
+        source_port: decimal(fields.next()?.strip_prefix(b"sport=")?)?,
+        destination_port: decimal(fields.next()?.strip_prefix(b"dport=")?)?,
+    })
 }
 
-fn fields(line: &[u8]) -> Vec<(&[u8], &[u8])> {
-    // C `field_after` завершает значение только на пробеле или переводе
-    // строки; прочие whitespace остаются частью значения и ломают разбор.
-    line.split(|byte| matches!(byte, b' ' | b'\n'))
-        .filter_map(|field| {
-            let equal = field.iter().position(|byte| *byte == b'=')?;
-            Some((&field[..equal], &field[equal + 1..]))
-        })
-        .collect()
-}
-
-fn field_after<'a>(
-    fields: &'a [(&'a [u8], &'a [u8])],
-    from: usize,
-    wanted: &[u8],
-) -> Option<(usize, &'a [u8])> {
-    fields
-        .iter()
-        .enumerate()
-        .skip(from)
-        .find_map(|(index, (name, value))| (*name == wanted).then_some((index, *value)))
+fn decimal<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(field).ok()?.parse().ok()
 }
 
 fn parse_address(text: &[u8], family: u8) -> Option<[u8; 16]> {
     let text = std::str::from_utf8(text).ok()?;
-    let mut address = [0; 16];
     match family {
-        4 => address[..4].copy_from_slice(&parse_ipv4(text)?),
-        6 => address = Ipv6Addr::from_str(text).ok()?.octets(),
+        4 => {
+            let mut address = [0; 16];
+            let mut parts = text.split('.');
+            for octet in &mut address[..4] {
+                *octet = decimal(parts.next()?.as_bytes())?;
+            }
+            parts.next().is_none().then_some(address)
+        }
+        6 => Some(text.parse::<Ipv6Addr>().ok()?.octets()),
+        _ => None,
+    }
+}
+
+fn parse_tcp_state(text: &[u8]) -> Option<u8> {
+    Some(match text {
+        b"NONE" => 0,
+        b"SYN_SENT" => 1,
+        b"SYN_RECV" => 2,
+        b"ESTABLISHED" => 3,
+        b"FIN_WAIT" => 4,
+        b"CLOSE_WAIT" => 5,
+        b"LAST_ACK" => 6,
+        b"TIME_WAIT" => 7,
+        b"CLOSE" => 8,
+        b"SYN_SENT2" => 9,
         _ => return None,
-    }
-    Some(address)
-}
-
-fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
-    let mut parts = text.split('.');
-    let mut address = [0; 4];
-    for byte in &mut address {
-        let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|digit| digit.is_ascii_digit()) {
-            return None;
-        }
-        let mut value = 0_u16;
-        for digit in part.bytes() {
-            value = value
-                .checked_mul(10)?
-                .checked_add(u16::from(digit - b'0'))?;
-            if value > 255 {
-                return None;
-            }
-        }
-        *byte = value as u8;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(address)
-}
-
-fn c_atoi(text: &[u8]) -> i32 {
-    let text = text.strip_prefix(b"+").unwrap_or(text);
-    let (negative, digits) = if let Some(digits) = text.strip_prefix(b"-") {
-        (true, digits)
-    } else {
-        (false, text)
-    };
-    let mut value = 0_i64;
-    let mut any = false;
-    for digit in digits.iter().copied().take_while(u8::is_ascii_digit) {
-        any = true;
-        value = value
-            .saturating_mul(10)
-            .saturating_add(i64::from(digit - b'0'));
-    }
-    if !any {
-        return 0;
-    }
-    let signed = if negative { -value } else { value };
-    signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-}
-
-fn third_number(line: &[u8]) -> Option<i64> {
-    let mut rest = line;
-    let mut numbers = 0;
-    while !rest.is_empty() {
-        rest = rest.strip_prefix(b" ").unwrap_or(rest);
-        if rest.first().is_some_and(u8::is_ascii_digit) {
-            let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-            let value = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
-            numbers += 1;
-            if numbers == 3 {
-                return Some(value);
-            }
-            rest = &rest[digits..];
-        } else if let Some(space) = rest.iter().position(|byte| *byte == b' ') {
-            rest = &rest[space..];
-        } else {
-            break;
-        }
-    }
-    None
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{R2oProcNatLookup, lookup};
-    use crate::conntrack::R2oConntrackTuple;
-    use std::path::Path;
+    use super::*;
+    use std::io::Cursor;
 
-    #[test]
-    fn отличает_отсутствие_таблицы_от_промаха_по_потоку() {
-        let tuple = R2oConntrackTuple {
-            family: 4,
-            protocol: 6,
-            source: [192, 168, 1, 117, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            destination: [157, 240, 205, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            source_port: 50759,
+    const TCP4: &[u8] = b"ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 packets=4 bytes=280 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 packets=2 bytes=120 [ASSURED] mark=0 zone=5 use=2\n";
+    const UDP6: &[u8] = b"ipv6 10 udp 17 20 src=2001:db8::1 dst=2001:db8::2 sport=53000 dport=443 zone-orig=7 packets=1 bytes=68 [UNREPLIED] src=2001:db8::2 dst=2001:db8:1::1 sport=443 dport=38000 packets=0 bytes=0 use=2\n";
+    const WITHOUT_COUNTERS: &[u8] = b"ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 mark=0 use=2\n";
+
+    fn tuple(family: u8, protocol: u8, source: &[u8], destination: &[u8]) -> R2oConntrackTuple {
+        R2oConntrackTuple {
+            family,
+            protocol,
+            source: parse_address(source, family).unwrap(),
+            destination: parse_address(destination, family).unwrap(),
+            source_port: 53000,
             destination_port: 443,
-        };
-        assert_eq!(
-            lookup(Path::new("/definitely/missing/d2o-nf-conntrack"), &tuple),
-            R2oProcNatLookup::TableMissing
-        );
-        let path = std::env::temp_dir().join(format!("r2o-nat-empty-{}", std::process::id()));
-        std::fs::write(&path, "").unwrap();
-        assert_eq!(lookup(&path, &tuple), R2oProcNatLookup::Missing);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn parse_ip4_and_address_match_c_nat_parser() {
-        use super::{parse_address, parse_ipv4};
-        // C `parse_ip4` не ограничивает число цифр, пока значение <= 255.
-        assert_eq!(parse_ipv4("010.0.0.1"), Some([10, 0, 0, 1]));
-        assert_eq!(parse_ipv4("001.002.003.004"), Some([1, 2, 3, 4]));
-        assert_eq!(parse_ipv4("0001.2.3.4"), Some([1, 2, 3, 4]));
-        assert_eq!(parse_ipv4("255.255.255.255"), Some([255, 255, 255, 255]));
-        for invalid in [
-            "",
-            "1.2.3",
-            "1.2.3.4.5",
-            "256.1.1.1",
-            "1..2.3",
-            "a.b.c.d",
-            "1.2.3.4 ",
-            "1.2.3.4\n",
-        ] {
-            assert_eq!(parse_ipv4(invalid), None, "{invalid:?}");
         }
+    }
 
-        let mut expected = [0; 16];
-        expected[..4].copy_from_slice(&[192, 168, 1, 117]);
-        assert_eq!(parse_address(b"192.168.1.117", 4), Some(expected));
-        assert_eq!(
-            parse_address(b"2001:db8::1", 6),
-            Some(
-                "2001:db8::1"
-                    .parse::<std::net::Ipv6Addr>()
-                    .unwrap()
-                    .octets()
-            )
-        );
-        // C `inet_pton` не принимает зону; семейство вне 4/6 отвергается.
-        assert_eq!(parse_address(b"fe80::1%eth0", 6), None);
-        assert_eq!(parse_address(b"192.168.1.1", 5), None);
+    fn tcp4() -> R2oConntrackTuple {
+        tuple(4, 6, b"192.0.2.1", b"198.51.100.1")
+    }
+
+    fn test_scan(
+        reader: impl BufRead,
+        tuples: &[R2oConntrackTuple],
+        max: usize,
+    ) -> R2oProcSnapshot {
+        R2oProcSnapshot::scan(
+            reader,
+            tuples
+                .iter()
+                .map(|tuple| (*tuple, R2oProcMatch::Missing))
+                .collect(),
+            max,
+            Some(Instant::now() + Duration::from_secs(2)),
+        )
     }
 
     #[test]
-    fn field_after_matches_c_word_boundary_and_continuation() {
-        use super::{field_after, fields};
-        let line = b"ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.1.117 dst=157.240.205.21 sport=50759 dport=443 src=157.240.205.21 dst=192.168.1.117 sport=443 dport=50759 [ASSURED] mark=0 use=1\n";
-        let parsed = fields(line);
-        let (src_at, src) = field_after(&parsed, 0, b"src").unwrap();
-        assert_eq!(src, b"192.168.1.117");
-        let (dst_at, dst) = field_after(&parsed, src_at + 1, b"dst").unwrap();
-        assert_eq!(dst, b"157.240.205.21");
-        let (sport_at, sport) = field_after(&parsed, dst_at + 1, b"sport").unwrap();
-        assert_eq!(sport, b"50759");
-        let (dport_at, dport) = field_after(&parsed, sport_at + 1, b"dport").unwrap();
-        assert_eq!(dport, b"443");
-        // C требует имя на границе слова: `port` не находится внутри `sport`.
-        assert!(field_after(&parsed, 0, b"port").is_none());
-        let (reply_src_at, reply_src) = field_after(&parsed, dport_at + 1, b"src").unwrap();
-        assert_eq!(reply_src, b"157.240.205.21");
-        let (_, reply_dport) = field_after(&parsed, reply_src_at + 1, b"dport").unwrap();
-        assert_eq!(reply_dport, b"50759");
+    fn таблица_отсутствие_и_промах_различаются() {
+        let path = Path::new("/definitely/missing/r2o-nf-conntrack");
+        assert_eq!(lookup(path, &tcp4()), R2oProcNatLookup::TableMissing);
+        assert_eq!(
+            test_scan(Cursor::new(b""), &[tcp4()], 0).get(&tcp4()),
+            R2oProcMatch::Missing
+        );
+    }
 
-        // C завершает значение только на пробеле/переводе строки: табуляция
-        // остаётся частью значения и ломает последующий разбор адреса.
-        let with_tab = fields(b"src=1\t2\n");
-        assert_eq!(with_tab[0], (&b"src"[..], &b"1\t2"[..]));
+    #[test]
+    fn большая_таблица_даёт_nat_и_превышает_бюджет_наблюдения() {
+        let path = std::env::temp_dir().join(format!("r2o-conntrack-large-{}", std::process::id()));
+        let mut input = TCP4.to_vec();
+        input.extend_from_slice(&UDP6.repeat(MAX_TABLE_BYTES / UDP6.len() + 1));
+        std::fs::write(&path, input).unwrap();
+        let tuple = tcp4();
+        assert!(
+            matches!(lookup(&path, &tuple), R2oProcNatLookup::Found(source) if source.port == 38000)
+        );
+        assert_eq!(
+            R2oProcSnapshot::read(&path, [tuple]).get(&tuple),
+            R2oProcMatch::Incomplete
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn читает_оба_направления_tcp_ipv4_и_udp_ipv6_за_один_проход() {
+        let tcp = tcp4();
+        let udp = tuple(6, 17, b"2001:db8::1", b"2001:db8::2");
+        let blob = [TCP4, UDP6].concat();
+        let reverse = R2oConntrackTuple {
+            source: tcp.destination,
+            destination: parse_address(b"203.0.113.1", 4).unwrap(),
+            source_port: tcp.destination_port,
+            destination_port: 38000,
+            ..tcp
+        };
+        let snapshot = test_scan(Cursor::new(&blob), &[tcp, udp, reverse], blob.len());
+        let R2oProcMatch::Found(tcp_row) = snapshot.get(&tcp) else {
+            panic!("потерян TCP")
+        };
+        assert_eq!(tcp_row.reply.destination_port, 38000);
+        assert_eq!(tcp_row.zones, [None, None, Some(5)]);
+        assert_eq!(
+            tcp_row.info,
+            Some(R2oConntrackInfo {
+                original_packets: 4,
+                reply_packets: 2,
+                tcp_state: Some(3),
+            })
+        );
+        let R2oProcMatch::Found(udp_row) = snapshot.get(&udp) else {
+            panic!("потерян UDP")
+        };
+        assert_eq!(udp_row.zones, [Some(7), None, None]);
+        assert_eq!(
+            udp_row.info,
+            Some(R2oConntrackInfo {
+                original_packets: 1,
+                reply_packets: 0,
+                tcp_state: None,
+            })
+        );
+        assert_eq!(snapshot.get(&reverse), R2oProcMatch::Missing);
+    }
+
+    #[test]
+    fn неоднозначность_сохраняется_при_обоих_порядках_и_без_учёта_в_одной_зоне() {
+        let other = std::str::from_utf8(TCP4)
+            .unwrap()
+            .replace("zone=5", "zone=8")
+            .replace("bytes=280", "bytes=5000000000")
+            .replace("bytes=120", "bytes=10000000000")
+            .replace("dport=38000", "dport=39999");
+        for (one, two) in [
+            (TCP4, other.as_bytes()),
+            (other.as_bytes(), TCP4),
+            (TCP4, WITHOUT_COUNTERS),
+            (WITHOUT_COUNTERS, TCP4),
+            (TCP4, TCP4),
+        ] {
+            let buffer = [one, two].concat();
+            assert_eq!(
+                test_scan(Cursor::new(&buffer), &[tcp4()], buffer.len()).get(&tcp4()),
+                R2oProcMatch::Ambiguous
+            );
+        }
+    }
+
+    #[test]
+    fn запись_без_учёта_остаётся_известным_кортежем() {
+        let snapshot = test_scan(
+            Cursor::new(WITHOUT_COUNTERS),
+            &[tcp4()],
+            WITHOUT_COUNTERS.len(),
+        );
+        let R2oProcMatch::Found(row) = snapshot.get(&tcp4()) else {
+            panic!("запись потеряна")
+        };
+        assert_eq!(row.info, None);
+        let invalid = std::str::from_utf8(TCP4).unwrap().replace(" bytes=120", "");
+        assert_eq!(
+            test_scan(Cursor::new(&invalid), &[tcp4()], invalid.len()).get(&tcp4()),
+            R2oProcMatch::Incomplete
+        );
+    }
+
+    #[test]
+    fn неполный_снимок_отбрасывает_даже_уже_прочитанное_совпадение() {
+        let repeated = [TCP4, TCP4].concat();
+        for (sample, limit) in [
+            (&repeated[..], TCP4.len()),
+            (&repeated[..repeated.len() - 1], repeated.len()),
+        ] {
+            assert_eq!(
+                test_scan(Cursor::new(sample), &[tcp4()], limit).get(&tcp4()),
+                R2oProcMatch::Incomplete
+            );
+        }
+        assert_eq!(
+            test_scan(
+                BufReader::new(Cursor::new(TCP4).chain(BrokenRead)),
+                &[tcp4()],
+                TCP4.len() * 2
+            )
+            .get(&tcp4()),
+            R2oProcMatch::Incomplete
+        );
+        let expired = R2oProcSnapshot::scan(
+            Cursor::new(TCP4),
+            HashMap::from([(tcp4(), R2oProcMatch::Missing)]),
+            TCP4.len(),
+            Some(Instant::now()),
+        );
+        assert_eq!(expired.get(&tcp4()), R2oProcMatch::Incomplete);
+    }
+
+    struct BrokenRead;
+
+    impl Read for BrokenRead {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("чтение прервано"))
+        }
+    }
+
+    #[test]
+    fn сравнивает_протокол_и_поля_целиком() {
+        let udp = std::str::from_utf8(WITHOUT_COUNTERS)
+            .unwrap()
+            .replace("tcp 6 80 ESTABLISHED", "udp 17 80")
+            .replace("mark=0", "helper=tcp");
+        assert_eq!(
+            test_scan(Cursor::new(&udp), &[tcp4()], udp.len()).get(&tcp4()),
+            R2oProcMatch::Missing
+        );
+        let outside_u16 = std::str::from_utf8(WITHOUT_COUNTERS)
+            .unwrap()
+            .replace("sport=53000", "sport=118536");
+        assert_eq!(
+            test_scan(Cursor::new(&outside_u16), &[tcp4()], outside_u16.len()).get(&tcp4()),
+            R2oProcMatch::Incomplete
+        );
+        assert_eq!(
+            parse_address(b"0001.002.003.004", 4).unwrap()[..4],
+            [1, 2, 3, 4]
+        );
+        for invalid in [
+            b"1..2.3".as_slice(),
+            b"256.1.1.1",
+            b"1.2.3.4.5",
+            b"1.2.3.4 ",
+        ] {
+            assert_eq!(parse_address(invalid, 4), None);
+        }
+        assert_eq!(parse_address(b"fe80::1%eth0", 6), None);
     }
 }

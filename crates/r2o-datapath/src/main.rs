@@ -19,7 +19,10 @@ mod app {
     };
     use r2k_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
     use r2o_datapath::capture::{tcp_hello_from_packet, tcp_http_hello_from_packet};
-    use r2o_datapath::conntrack::R2oConntrackClient;
+    use r2o_datapath::conntrack::{
+        R2oConntrackClient, R2oConntrackObservation, R2oConntrackOrigin, R2oConntrackTuple,
+        R2oConntrackWatchResult,
+    };
     use r2o_datapath::control::{ControlServer, NamePlans};
     use r2o_datapath::engine::{
         PacketDecision, R2oTcpExchangeEvent, R2oTcpRstCutEvent, R2oTcpRstEvent, TcpSessions,
@@ -34,6 +37,7 @@ mod app {
         MessageIter, NF_ACCEPT, NF_DROP, NFNL_SUBSYS_QUEUE, NFQNL_MSG_PACKET, QueuePacket,
     };
     use r2o_datapath::nfqueue::{QueueSocket, RECEIVE_CAPACITY, ReceiveError};
+    use r2o_datapath::proc_nat::{PROC_CONNTRACK_PATH, R2oProcMatch, R2oProcSnapshot};
     use r2o_datapath::r2o_conntrack_gate::{
         R2oConntrackGate, R2oConntrackPacket, guard_packet_decision,
     };
@@ -63,7 +67,7 @@ mod app {
     use std::collections::HashMap;
     use std::error::Error;
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2347,53 +2351,60 @@ mod app {
                         tcp_sessions.r2o_note_suspect(&event.key);
                     }
                 }
-                if ct_up && control.as_ref().is_some_and(ControlServer::is_connected) {
-                    for probe in tcp_sessions.tcp_stall_candidates() {
-                        // C `tcp_watch`: поток с меткой маршрутизатора не цель.
-                        if routed_flows.r2o_is_routed_key(&probe.wire_key()) {
-                            continue;
-                        }
-                        let Some(info) = conntrack
-                            .as_mut()
-                            .and_then(|client| client.query(&probe.tuple))
-                        else {
-                            continue;
-                        };
-                        let Some(event) = tcp_sessions.update_tcp_stall(now, &probe, info) else {
-                            continue;
-                        };
-                        if send_tcp_stall_event(
-                            &mut control,
-                            &mut flow_journal,
-                            &journal_origin,
-                            &event,
-                        ) {
-                            tcp_sessions.mark_tcp_stall(&event.key);
-                            tcp_sessions.r2o_note_suspect(&event.key);
-                        }
+                let mut tcp_probes = Vec::new();
+                if control.as_ref().is_some_and(ControlServer::is_connected) {
+                    tcp_probes = tcp_sessions.tcp_stall_candidates();
+                    tcp_probes.retain(|probe| !routed_flows.r2o_is_routed_key(&probe.wire_key()));
+                }
+                let quic_probes = if reverse_queue_visible {
+                    quic_sessions.r2o_quic_stall_candidates()
+                } else {
+                    Vec::new()
+                };
+                let observations = r2o_conntrack_observations(
+                    Path::new(PROC_CONNTRACK_PATH),
+                    tcp_probes
+                        .iter()
+                        .map(|probe| probe.tuple)
+                        .chain(quic_probes.iter().map(|probe| probe.tuple)),
+                    |tuple| match conntrack.as_mut().filter(|_| ct_up) {
+                        Some(client) => client.query_observation(tuple),
+                        None => Err(io::ErrorKind::Unsupported.into()),
+                    },
+                );
+                for probe in tcp_probes {
+                    let Some(event) = tcp_sessions.update_tcp_stall_observed(
+                        now,
+                        &probe,
+                        observations.get(&probe.tuple).copied(),
+                    ) else {
+                        continue;
+                    };
+                    if send_tcp_stall_event(
+                        &mut control,
+                        &mut flow_journal,
+                        &journal_origin,
+                        &event,
+                    ) {
+                        tcp_sessions.mark_tcp_stall(&event.key);
+                        tcp_sessions.r2o_note_suspect(&event.key);
                     }
                 }
-                if ct_up && reverse_queue_visible {
-                    for probe in quic_sessions.r2o_quic_stall_candidates() {
-                        let Some(info) = conntrack
-                            .as_mut()
-                            .and_then(|client| client.query(&probe.tuple))
-                        else {
-                            continue;
-                        };
-                        let Some(event) =
-                            quic_sessions.update_r2o_quic_stall(now, &probe.key, info)
-                        else {
-                            continue;
-                        };
-                        if send_quic_stall_event(
-                            &mut control,
-                            &mut flow_journal,
-                            &journal_origin,
-                            &event,
-                        ) {
-                            quic_sessions.mark_suspected(&event.key);
-                        }
+                for probe in quic_probes {
+                    let Some(event) = quic_sessions.update_r2o_quic_stall_observed(
+                        now,
+                        &probe,
+                        observations.get(&probe.tuple).copied(),
+                    ) else {
+                        continue;
+                    };
+                    if send_quic_stall_event(
+                        &mut control,
+                        &mut flow_journal,
+                        &journal_origin,
+                        &event,
+                    ) {
+                        quic_sessions.mark_suspected(&event.key);
                     }
                 }
                 for event in voice_sessions.sweep(now, reverse_queue_visible) {
@@ -5252,9 +5263,46 @@ mod app {
         R2O_HEALTH_LAST_MS.store(now_ms, Ordering::Relaxed);
     }
 
-    /// C `ct_probe` (`d2kd.c:570-595`): переходы up/down и одноразовый лог.
-    /// Проба сама по себе отделена, чтобы состояния можно было проверить
-    /// mock-замыканием без netlink/root.
+    fn r2o_conntrack_observations(
+        path: &Path,
+        tuples: impl IntoIterator<Item = R2oConntrackTuple>,
+        mut netlink: impl FnMut(&R2oConntrackTuple) -> io::Result<R2oConntrackWatchResult>,
+    ) -> HashMap<R2oConntrackTuple, R2oConntrackObservation> {
+        let mut observations = HashMap::new();
+        let mut unresolved = Vec::new();
+        for tuple in tuples {
+            match netlink(&tuple) {
+                Ok(R2oConntrackWatchResult::Observed(observation)) => {
+                    observations.insert(tuple, observation);
+                }
+                // Точный ответ ядра об отсутствии записи или учёта окончателен для этого GET.
+                Ok(R2oConntrackWatchResult::Missing | R2oConntrackWatchResult::NoCounters) => {}
+                Err(_) => unresolved.push(tuple),
+            }
+        }
+        if !unresolved.is_empty() {
+            let snapshot = R2oProcSnapshot::read(path, unresolved.iter().copied());
+            for tuple in unresolved {
+                if let R2oProcMatch::Found(entry) = snapshot.get(&tuple)
+                    && let Some(info) = entry.info
+                {
+                    observations.insert(
+                        tuple,
+                        R2oConntrackObservation {
+                            info,
+                            origin: R2oConntrackOrigin::Proc {
+                                reply: entry.reply,
+                                zones: entry.zones,
+                            },
+                        },
+                    );
+                }
+            }
+        }
+        observations
+    }
+
+    // Проверка доступности ctnetlink и журналирование изменений состояния.
     fn r2o_ct_probe_state(
         up: &mut bool,
         told_off: &mut bool,
@@ -5268,14 +5316,14 @@ mod app {
         if probe(if startup { 200 } else { 0 }) {
             *up = true;
             if *told_off {
-                log("ctnetlink появился — детекторы тишины QUIC и TCP включены");
+                log("счётчики TCP и QUIC снова доступны через ctnetlink");
             }
             return;
         }
         *up = false;
         if !*told_off {
             *told_off = true;
-            log("детекторы тишины QUIC и TCP выключены: нет ctnetlink");
+            log("ctnetlink недоступен — проверяем счётчики TCP и QUIC по таблице /proc");
         }
     }
 
@@ -9878,7 +9926,7 @@ mod app {
         }
 
         #[test]
-        fn ct_probe_transitions_match_d2kd_up_down_and_quiet_log() {
+        fn ct_probe_logs_only_changes_in_availability() {
             let mut up = false;
             let mut told_off = false;
             let mut logs = Vec::new();
@@ -9898,7 +9946,7 @@ mod app {
             assert!(told_off);
             assert_eq!(
                 logs,
-                ["детекторы тишины QUIC и TCP выключены: нет ctnetlink"]
+                ["ctnetlink недоступен — проверяем счётчики TCP и QUIC по таблице /proc"]
             );
 
             // Повторный down не повторяет строку и на обновлении ждёт 0 мс.
@@ -9930,8 +9978,8 @@ mod app {
             assert_eq!(
                 logs,
                 [
-                    "детекторы тишины QUIC и TCP выключены: нет ctnetlink",
-                    "ctnetlink появился — детекторы тишины QUIC и TCP включены"
+                    "ctnetlink недоступен — проверяем счётчики TCP и QUIC по таблице /proc",
+                    "счётчики TCP и QUIC снова доступны через ctnetlink"
                 ]
             );
             super::r2o_ct_probe_state(
@@ -9946,6 +9994,70 @@ mod app {
             );
             assert_eq!(probes, [200, 0, 0]);
             assert_eq!(logs.len(), 2);
+        }
+
+        #[test]
+        fn наблюдение_потока_берёт_proc_только_при_отказе_netlink() {
+            use r2o_datapath::conntrack::{
+                R2oConntrackInfo, R2oConntrackObservation, R2oConntrackOrigin, R2oConntrackTuple,
+                R2oConntrackWatchResult, tuple_from_socket_addrs,
+            };
+
+            let tuple = tuple_from_socket_addrs(
+                "192.0.2.1:53000".parse().unwrap(),
+                "198.51.100.1:443".parse().unwrap(),
+            )
+            .unwrap();
+            let path = std::env::temp_dir().join(format!("r2o-stall-proc-{}", std::process::id()));
+            let row = "ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 packets=4 bytes=280 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 packets=2 bytes=120 zone=5 use=2\n";
+            std::fs::write(&path, row).unwrap();
+            let disconnected = |_: &R2oConntrackTuple| Err(std::io::ErrorKind::Unsupported.into());
+            let observations = super::r2o_conntrack_observations(&path, [tuple], disconnected);
+            let sample = observations[&tuple];
+            assert_eq!(
+                sample.info,
+                R2oConntrackInfo {
+                    original_packets: 4,
+                    reply_packets: 2,
+                    tcp_state: Some(3),
+                }
+            );
+            assert!(matches!(
+                sample.origin,
+                R2oConntrackOrigin::Proc {
+                    zones: [None, None, Some(5)],
+                    ..
+                }
+            ));
+
+            for authoritative in [
+                R2oConntrackWatchResult::Missing,
+                R2oConntrackWatchResult::NoCounters,
+            ] {
+                assert!(
+                    super::r2o_conntrack_observations(&path, [tuple], |_| Ok(authoritative))
+                        .is_empty()
+                );
+            }
+            let direct = R2oConntrackObservation {
+                origin: R2oConntrackOrigin::Netlink {
+                    id: Some(23),
+                    reply: tuple,
+                },
+                info: R2oConntrackInfo {
+                    reply_packets: 50,
+                    ..sample.info
+                },
+            };
+            assert_eq!(
+                super::r2o_conntrack_observations(&path, [tuple], |_| {
+                    Ok(R2oConntrackWatchResult::Observed(direct))
+                })[&tuple],
+                direct
+            );
+            std::fs::write(&path, format!("{row}{}", row.replace("zone=5", "zone=8"))).unwrap();
+            assert!(super::r2o_conntrack_observations(&path, [tuple], disconnected).is_empty());
+            std::fs::remove_file(path).unwrap();
         }
 
         #[test]

@@ -14,7 +14,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use crate::conntrack::{R2oConntrackInfo, R2oConntrackTuple, tuple_from_socket_addrs};
+use crate::conntrack::{
+    R2oConntrackBaseline, R2oConntrackObservation, R2oConntrackTuple, tuple_from_socket_addrs,
+};
 use crate::flow_capacity::R2oFlowCapacity;
 use crate::tcp_state::TcpWindows;
 
@@ -189,9 +191,8 @@ struct TcpSession {
     forward_data_packets: u32,
     reverse_data_packets: u32,
     silence_reported: bool,
-    conntrack_reply_packets: Option<u64>,
-    conntrack_reply_at: Option<Instant>,
-    conntrack_original_mark: u64,
+    #[cfg(target_os = "linux")]
+    conntrack_baseline: Option<Box<R2oConntrackBaseline>>,
     stall_watch_off: bool,
     stall_reported: bool,
     pending_fin_at: Option<Instant>,
@@ -270,9 +271,8 @@ impl TcpSession {
             forward_data_packets: 0,
             reverse_data_packets: 0,
             silence_reported: false,
-            conntrack_reply_packets: None,
-            conntrack_reply_at: None,
-            conntrack_original_mark: 0,
+            #[cfg(target_os = "linux")]
+            conntrack_baseline: None,
             stall_watch_off: false,
             stall_reported: false,
             pending_fin_at: None,
@@ -1263,19 +1263,45 @@ impl TcpSessions {
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
-    pub fn update_tcp_stall(
+    #[cfg(all(target_os = "linux", test))]
+    fn update_tcp_stall(
         &mut self,
         now: Instant,
         probe: &R2oTcpStallProbe,
-        info: R2oConntrackInfo,
+        info: crate::conntrack::R2oConntrackInfo,
+    ) -> Option<R2oTcpStallEvent> {
+        self.update_tcp_stall_observed(
+            now,
+            probe,
+            Some(R2oConntrackObservation {
+                info,
+                origin: crate::conntrack::R2oConntrackOrigin::Netlink {
+                    id: None,
+                    reply: probe.tuple,
+                },
+            }),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn update_tcp_stall_observed(
+        &mut self,
+        now: Instant,
+        probe: &R2oTcpStallProbe,
+        observation: Option<R2oConntrackObservation>,
     ) -> Option<R2oTcpStallEvent> {
         let flow_key = probe.key;
         let session = self.flows.get_mut(&flow_key)?;
         if !session.r2o_tcp_watch() {
             return None;
         }
+        let Some(sample) = observation else {
+            session.conntrack_baseline = None;
+            return None;
+        };
+        let info = sample.info;
         let Some(state) = info.tcp_state else {
+            session.conntrack_baseline = None;
             return None;
         };
         if state != 3 {
@@ -1294,22 +1320,17 @@ impl TcpSessions {
             session.stall_watch_off = true;
             return None;
         }
-        if session.conntrack_reply_packets != Some(info.reply_packets) {
-            session.conntrack_reply_packets = Some(info.reply_packets);
-            session.conntrack_original_mark = info.original_packets;
-            session.conntrack_reply_at = Some(now);
-            return None;
-        }
+        let baseline =
+            R2oConntrackBaseline::reconcile(&mut session.conntrack_baseline, sample, now)?;
         if unseen == 0
             || info
                 .original_packets
-                .saturating_sub(session.conntrack_original_mark)
+                .saturating_sub(baseline.original_packets)
                 < 3
         {
             return None;
         }
-        let reply_at = session.conntrack_reply_at?;
-        let elapsed = now.checked_duration_since(reply_at)?;
+        let elapsed = now.checked_duration_since(baseline.at)?;
         let rto = session
             .rtt
             .map_or(Duration::ZERO, |rtt| rtt.saturating_mul(3))

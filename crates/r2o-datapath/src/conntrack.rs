@@ -5,6 +5,7 @@ use r2k_core::packet::PacketView;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
+use std::time::Instant;
 
 const NETLINK_NETFILTER: i32 = 12;
 const NFNL_SUBSYS_CTNETLINK: u16 = 1;
@@ -62,6 +63,7 @@ pub struct R2oConntrackEntry {
     pub id: Option<u32>,
     pub info: Option<R2oConntrackInfo>,
     pub nat_source: Option<R2oConntrackNatSource>,
+    original: Option<R2oConntrackTuple>,
     pub reply: Option<R2oConntrackTuple>,
     pub reply_window_scale: Option<u8>,
 }
@@ -76,6 +78,66 @@ pub struct R2oConntrackInfo {
 impl R2oConntrackInfo {
     pub fn is_established(self) -> bool {
         self.tcp_state == Some(TCP_CONNTRACK_ESTABLISHED)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2oConntrackOrigin {
+    Netlink {
+        id: Option<u32>,
+        reply: R2oConntrackTuple,
+    },
+    Proc {
+        reply: R2oConntrackTuple,
+        zones: [Option<u16>; 3],
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct R2oConntrackObservation {
+    pub info: R2oConntrackInfo,
+    pub origin: R2oConntrackOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum R2oConntrackWatchResult {
+    Missing,
+    NoCounters,
+    Observed(R2oConntrackObservation),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct R2oConntrackBaseline {
+    pub original_packets: u64,
+    pub at: Instant,
+    last_original_packets: u64,
+    reply_packets: u64,
+    origin: R2oConntrackOrigin,
+}
+
+impl R2oConntrackBaseline {
+    pub fn reconcile(
+        baseline: &mut Option<Box<Self>>,
+        sample: R2oConntrackObservation,
+        now: Instant,
+    ) -> Option<Self> {
+        if let Some(prior) = baseline.as_deref_mut()
+            && prior.origin == sample.origin
+            && prior.reply_packets == sample.info.reply_packets
+            && sample.info.original_packets >= prior.last_original_packets
+        {
+            prior.last_original_packets = sample.info.original_packets;
+            return Some(*prior);
+        }
+        let current = Self {
+            original_packets: sample.info.original_packets,
+            at: now,
+            last_original_packets: sample.info.original_packets,
+            reply_packets: sample.info.reply_packets,
+            origin: sample.origin,
+        };
+        **baseline.get_or_insert_with(|| Box::new(current)) = current;
+        None
     }
 }
 
@@ -286,14 +348,8 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
             .ok()?
             .and_then(|bytes| Some(u32::from_be_bytes(bytes.try_into().ok()?)));
         let nat_source = parse_reply_nat_source(reply_tuple).ok()?;
-        let original_packets = find_attribute(attributes, CTA_COUNTERS_ORIG)
-            .ok()
-            .flatten()
-            .and_then(parse_counter);
-        let reply_packets = find_attribute(attributes, CTA_COUNTERS_REPLY)
-            .ok()
-            .flatten()
-            .and_then(parse_counter);
+        let original_counter = find_attribute(attributes, CTA_COUNTERS_ORIG).ok()?;
+        let reply_counter = find_attribute(attributes, CTA_COUNTERS_REPLY).ok()?;
         let tcp = find_attribute(attributes, CTA_PROTOINFO)
             .ok()?
             .and_then(|protocol| find_attribute(protocol, CTA_PROTOINFO_TCP).ok()?);
@@ -315,51 +371,65 @@ pub fn decode_entry(bytes: &[u8], sequence: u32) -> Option<R2oConntrackEntry> {
                 .first()?;
             (scale <= 14).then_some(scale)
         });
-        let info = original_packets
-            .zip(reply_packets)
-            .map(|(original_packets, reply_packets)| R2oConntrackInfo {
-                original_packets,
-                reply_packets,
+        let info = match (original_counter, reply_counter) {
+            (Some(original), Some(reply)) => Some(R2oConntrackInfo {
+                original_packets: parse_counter(original)?,
+                reply_packets: parse_counter(reply)?,
                 tcp_state,
+            }),
+            (None, None) => None,
+            _ => return None,
+        };
+        let original = find_attribute(attributes, CTA_TUPLE_ORIG)
+            .ok()?
+            .and_then(|original| {
+                let destination = parse_reply_nat_source(original).ok()??;
+                parse_entry_tuple(original, destination)
             });
-        let reply = nat_source.and_then(|destination| {
-            let ip = find_attribute(reply_tuple, CTA_TUPLE_IP).ok()??;
-            let protocol = find_attribute(reply_tuple, CTA_TUPLE_PROTO).ok()??;
-            let kind = if destination.family == 4 {
-                CTA_IP_V4_SRC
-            } else {
-                CTA_IP_V6_SRC
-            };
-            let address = find_attribute(ip, kind).ok()??;
-            let mut source = [0; 16];
-            match destination.family {
-                4 if address.len() == 4 => source[..4].copy_from_slice(address),
-                6 if address.len() == 16 => source.copy_from_slice(address),
-                _ => return None,
-            }
-            Some(R2oConntrackTuple {
-                family: destination.family,
-                protocol: *find_attribute(protocol, CTA_PROTO_NUM).ok()??.first()?,
-                source,
-                destination: destination.address,
-                source_port: u16::from_be_bytes(
-                    find_attribute(protocol, CTA_PROTO_SRC_PORT)
-                        .ok()??
-                        .try_into()
-                        .ok()?,
-                ),
-                destination_port: destination.port,
-            })
-        });
+        let reply = nat_source.and_then(|destination| parse_entry_tuple(reply_tuple, destination));
         return Some(R2oConntrackEntry {
             id,
             info,
             nat_source,
+            original,
             reply,
             reply_window_scale,
         });
     }
     None
+}
+
+fn parse_entry_tuple(
+    attributes: &[u8],
+    destination: R2oConntrackNatSource,
+) -> Option<R2oConntrackTuple> {
+    let ip = find_attribute(attributes, CTA_TUPLE_IP).ok()??;
+    let protocol = find_attribute(attributes, CTA_TUPLE_PROTO).ok()??;
+    let kind = if destination.family == 4 {
+        CTA_IP_V4_SRC
+    } else {
+        CTA_IP_V6_SRC
+    };
+    let address = find_attribute(ip, kind).ok()??;
+    let mut source = [0; 16];
+    match destination.family {
+        4 if address.len() == 4 => source[..4].copy_from_slice(address),
+        6 if address.len() == 16 => source.copy_from_slice(address),
+        _ => return None,
+    }
+    Some(R2oConntrackTuple {
+        family: destination.family,
+        protocol: *find_attribute(protocol, CTA_PROTO_NUM).ok()??.first()?,
+        source,
+        destination: destination.address,
+        source_port: u16::from_be_bytes(
+            find_attribute(protocol, CTA_PROTO_SRC_PORT)
+                .ok()??
+                .try_into()
+                .ok()?,
+        ),
+        destination_port: destination.port,
+    })
 }
 
 fn parse_reply_nat_source(attributes: &[u8]) -> Result<Option<R2oConntrackNatSource>, ()> {
@@ -550,13 +620,52 @@ impl R2oConntrackClient {
             return R2oConntrackInfoParse::Error;
         }
         let parsed = self.receive_info_parse(sequence);
-        if r2o_note_missing_accounting(parsed, &mut self.told_accounting) {
+        self.note_accounting(parsed);
+        parsed
+    }
+
+    fn note_accounting(&mut self, result: R2oConntrackInfoParse) {
+        if r2o_note_missing_accounting(result, &mut self.told_accounting) {
             eprintln!(
                 "r2o-datapath: в записях conntrack нет счётчиков (nf_conntrack_acct выключен) — \
                  детекторы тишины QUIC и TCP ничего не видят"
             );
         }
-        parsed
+    }
+
+    pub fn query_observation(
+        &mut self,
+        tuple: &R2oConntrackTuple,
+    ) -> io::Result<R2oConntrackWatchResult> {
+        let Some(entry) = self.query_entry(tuple)? else {
+            return Ok(R2oConntrackWatchResult::Missing);
+        };
+        if entry.original.as_ref() != Some(tuple) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ответ другого потока conntrack",
+            ));
+        }
+        let Some(reply) = entry
+            .reply
+            .filter(|reply| reply.family == tuple.family && reply.protocol == tuple.protocol)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "неполный ответ conntrack",
+            ));
+        };
+        let Some(info) = entry.info else {
+            self.note_accounting(R2oConntrackInfoParse::NoCounters);
+            return Ok(R2oConntrackWatchResult::NoCounters);
+        };
+        Ok(R2oConntrackWatchResult::Observed(R2oConntrackObservation {
+            info,
+            origin: R2oConntrackOrigin::Netlink {
+                id: entry.id,
+                reply,
+            },
+        }))
     }
 
     pub fn query_entry(
@@ -661,11 +770,17 @@ impl R2oConntrackClient {
                     self.fd,
                     response.as_mut_ptr() as *mut libc::c_void,
                     response.len(),
-                    libc::MSG_DONTWAIT,
+                    libc::MSG_DONTWAIT | libc::MSG_TRUNC,
                 )
             };
             if read <= 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if read as usize > response.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "оборван ответ conntrack",
+                ));
             }
             let response = &response[..read as usize];
             match r2o_ct_reply_errno(response, sequence) {
@@ -789,6 +904,125 @@ mod tests {
     };
     use crate::netlink::MessageIter;
     use std::net::SocketAddr;
+
+    #[test]
+    fn базовый_отсчёт_сбрасывается_при_уменьшении_счётчика_или_смене_зоны() {
+        use super::{R2oConntrackBaseline, R2oConntrackObservation, R2oConntrackOrigin};
+        use std::time::{Duration, Instant};
+
+        let reply = tuple_from_socket_addrs(
+            "198.51.100.1:443".parse().unwrap(),
+            "192.0.2.1:53000".parse().unwrap(),
+        )
+        .unwrap();
+        let sample = |original_packets, zone| R2oConntrackObservation {
+            origin: R2oConntrackOrigin::Proc {
+                reply,
+                zones: [None, None, Some(zone)],
+            },
+            info: R2oConntrackInfo {
+                original_packets,
+                reply_packets: 2,
+                tcp_state: Some(3),
+            },
+        };
+        let start = Instant::now();
+        let at = |step| start + Duration::from_secs(step);
+        let mut baseline = None;
+        assert!(R2oConntrackBaseline::reconcile(&mut baseline, sample(10, 5), at(0)).is_none());
+        assert_eq!(
+            R2oConntrackBaseline::reconcile(&mut baseline, sample(20, 5), at(1))
+                .unwrap()
+                .at,
+            at(0)
+        );
+        assert!(R2oConntrackBaseline::reconcile(&mut baseline, sample(12, 5), at(2)).is_none());
+        let matched = R2oConntrackBaseline::reconcile(&mut baseline, sample(15, 5), at(3)).unwrap();
+        assert_eq!((matched.original_packets, matched.at), (12, at(2)));
+        assert!(R2oConntrackBaseline::reconcile(&mut baseline, sample(16, 8), at(4)).is_none());
+    }
+
+    #[test]
+    fn наблюдение_netlink_проверяет_направление_и_полноту_ответа() {
+        use super::{R2oConntrackClient, R2oConntrackWatchResult};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let tuple = super::r2o_conntrack_tuple_from_socket_addrs(
+            "192.0.2.1:53000".parse().unwrap(),
+            "198.51.100.20:443".parse().unwrap(),
+            17,
+        )
+        .unwrap();
+        let mirror = R2oConntrackTuple {
+            source: tuple.destination,
+            destination: tuple.source,
+            source_port: tuple.destination_port,
+            destination_port: tuple.source_port,
+            ..tuple
+        };
+        let original = |mut answer: Vec<u8>, identity: &R2oConntrackTuple| {
+            let request = encode_get(7, identity).unwrap();
+            let attribute = find_attribute(&request[20..], CTA_TUPLE_ORIG)
+                .unwrap()
+                .unwrap();
+            атрибут(&mut answer, CTA_TUPLE_ORIG | 0x8000, attribute);
+            let size = answer.len() as u32;
+            answer[..4].copy_from_slice(&size.to_ne_bytes());
+            answer
+        };
+        let query = |message: Vec<u8>| {
+            let mut fds = [-1; 2];
+            assert_eq!(
+                unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
+                0
+            );
+            let mut client = R2oConntrackClient::r2o_test_client(fds[0]);
+            let peer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            assert_eq!(
+                unsafe { libc::send(peer.as_raw_fd(), message.as_ptr().cast(), message.len(), 0) },
+                message.len() as isize
+            );
+            client.query_observation(&tuple)
+        };
+
+        let with_counters = ответ_conntrack(7, 22, 25, None);
+        let without_counters = ответ_conntrack_без_счётчиков(7);
+        assert!(matches!(
+            query(original(with_counters.clone(), &tuple)),
+            Ok(R2oConntrackWatchResult::Observed(_))
+        ));
+        assert!(matches!(
+            query(original(without_counters.clone(), &tuple)),
+            Ok(R2oConntrackWatchResult::NoCounters)
+        ));
+        assert!(matches!(
+            query(ошибка_conntrack(7, -libc::ENOENT)),
+            Ok(R2oConntrackWatchResult::Missing)
+        ));
+        let invalid = |result: std::io::Result<R2oConntrackWatchResult>| {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        };
+        invalid(query(original(with_counters, &mirror)));
+        let mut unmatched_counter = original(without_counters, &tuple);
+        let mut packet_count = Vec::new();
+        атрибут(
+            &mut packet_count,
+            CTA_COUNTERS_PACKETS,
+            &20_u64.to_be_bytes(),
+        );
+        атрибут(
+            &mut unmatched_counter,
+            CTA_COUNTERS_ORIG | 0x8000,
+            &packet_count,
+        );
+        let size = unmatched_counter.len() as u32;
+        unmatched_counter[..4].copy_from_slice(&size.to_ne_bytes());
+        invalid(query(unmatched_counter.clone()));
+        атрибут(&mut unmatched_counter, CTA_COUNTERS_REPLY | 0x8000, b"");
+        let size = unmatched_counter.len() as u32;
+        unmatched_counter[..4].copy_from_slice(&size.to_ne_bytes());
+        invalid(query(unmatched_counter));
+    }
 
     #[test]
     fn разбирает_счётчики_и_состояние_tcp_из_conntrack() {

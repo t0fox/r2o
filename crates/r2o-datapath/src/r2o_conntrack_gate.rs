@@ -2,14 +2,13 @@
 
 use crate::conntrack::{R2oConntrackNatSource, R2oConntrackTuple, tuple_from_packet};
 use crate::engine::{PacketDecision, WirePacket};
-use crate::proc_nat::R2oProcNatLookup;
+use crate::proc_nat::{PROC_CONNTRACK_PATH, R2oProcNatLookup};
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const R2O_CONNTRACK_CACHE_IDLE: Duration = Duration::from_secs(120);
 const R2O_CONNTRACK_LOOKUP_ATTEMPTS: usize = 3;
-const D2O_CONNTRACK_PATH: &str = "/proc/net/nf_conntrack";
 
 /// Пакет на время выбора и окончательной проверки одного решения.
 pub struct R2oConntrackPacket<'a> {
@@ -178,6 +177,9 @@ impl R2oConntrackGate {
                     return Confirmation::NoConntrackTable;
                 }
                 R2oProcNatLookup::Missing => continue,
+                R2oProcNatLookup::Unavailable
+                | R2oProcNatLookup::Incomplete
+                | R2oProcNatLookup::Ambiguous => break,
                 R2oProcNatLookup::Found(_) => {}
             }
             if attempt > 0 {
@@ -246,7 +248,7 @@ impl R2oConntrackGate {
             return true;
         }
         self.preflight_tuple(packet.tuple(), first_packet, tcp_syn_ack_seen, |tuple| {
-            crate::proc_nat::lookup(Path::new(D2O_CONNTRACK_PATH), tuple)
+            crate::proc_nat::lookup(Path::new(PROC_CONNTRACK_PATH), tuple)
         })
     }
 
@@ -320,7 +322,7 @@ pub fn guard_packet_decision(
         plan_id,
         first_packet,
         tcp_syn_ack_seen,
-        |tuple| crate::proc_nat::lookup(Path::new(D2O_CONNTRACK_PATH), tuple),
+        |tuple| crate::proc_nat::lookup(Path::new(PROC_CONNTRACK_PATH), tuple),
     )
 }
 
