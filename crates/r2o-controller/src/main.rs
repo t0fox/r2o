@@ -60327,7 +60327,8 @@ mod tests {
                 client_hello: Some(hello),
                 bootstrap: false,
                 mode: super::R2oFamilyRecoveryMode::Discovery,
-                confirm_mark: None,
+                // Локальный тест не требует SO_MARK и сетевых привилегий.
+                confirm_mark: Some(0),
                 queued_at: started,
                 deadline,
             },
