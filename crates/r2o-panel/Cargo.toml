@@ -13,6 +13,11 @@ time = { version = "0.3", features = ["formatting"] }
 
 [build-dependencies]
 flate2 = "1.1"
+oxc_allocator = "=0.159.0"
+oxc_codegen = "=0.159.0"
+oxc_minifier = "=0.159.0"
+oxc_parser = "=0.159.0"
+oxc_span = "=0.159.0"
 zopfli = { version = "0.8.4", default-features = false, features = ["gzip"] }
 
 [dev-dependencies]

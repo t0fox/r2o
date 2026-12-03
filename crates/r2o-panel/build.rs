@@ -1,4 +1,12 @@
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use oxc_allocator::Allocator;
+use oxc_codegen::{Codegen, CodegenOptions};
+use oxc_minifier::{
+    CompressOptions, CompressOptionsKeepNames, MangleOptions, MangleOptionsKeepNames, Minifier,
+    MinifierOptions,
+};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -33,6 +41,39 @@ fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
     } else {
         standard
     })
+}
+
+fn prepare_script(path: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    let allocator = Allocator::default();
+    let source = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    let parsed = Parser::new(&allocator, source, SourceType::unambiguous()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(io::Error::other(format!(
+            "не удалось разобрать {}: {:?}",
+            path.display(),
+            parsed.diagnostics
+        )));
+    }
+    let mut program = parsed.program;
+    // Имена функций, классов и полей сохраняются для диагностики и связи между модулями.
+    let options = MinifierOptions {
+        compress: Some(CompressOptions {
+            keep_names: CompressOptionsKeepNames::all_true(),
+            ..CompressOptions::default()
+        }),
+        mangle: Some(MangleOptions {
+            keep_names: MangleOptionsKeepNames::all_true(),
+            ..MangleOptions::default()
+        }),
+        mangle_properties: None,
+    };
+    let minified = Minifier::new(options).minify(&allocator, &mut program);
+    let generated = Codegen::new()
+        .with_options(CodegenOptions::minify())
+        .with_scoping(minified.scoping)
+        .with_private_member_mappings(minified.class_private_mappings)
+        .build(&program);
+    Ok(generated.code.into_bytes())
 }
 
 fn main() -> io::Result<()> {
@@ -77,7 +118,12 @@ fn main() -> io::Result<()> {
             .expect("ресурс находится в assets")
             .to_string_lossy()
             .replace('\\', "/");
-        let bytes = fs::read(&path)?;
+        let mut bytes = fs::read(&path)?;
+        if path.extension() == Some(OsStr::new("js"))
+            && !matches!(name.as_str(), "gsap.js" | "marked.js")
+        {
+            bytes = prepare_script(&path, bytes)?;
+        }
         let (payload, tag, plain) = if matches!(
             path.extension().and_then(OsStr::to_str),
             Some("html" | "css" | "js")
