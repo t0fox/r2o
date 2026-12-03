@@ -41,7 +41,7 @@ SUPERVISOR_DISABLED=$TEMP/supervisor-disabled
 . "$ROOT/router/r2o-openwrt-usb-rps.sh"
 USB_RPS_SYS=$TEMP/sys
 USB_RPS_RELEASE=$TEMP/openwrt_release
-USB_RPS_STATE=$TEMP/rps-state
+USB_RPS_STATE=$RUNTIME/rps-state
 USB_RPS_OPT_OUT=$TEMP/usb-rps.disabled
 case " $EXTRA_COMMANDS " in
     *" boot_wait "*) ;;
