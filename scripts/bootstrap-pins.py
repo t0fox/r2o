@@ -82,6 +82,15 @@ else:
         get = pin(boot, boot).replace(b"/scripts/install.sh", b"/scripts/bootstrap.sh", 1)
         get = get.replace(b"set -eu\n", b"set -eu\nexport R2O_BOOTSTRAP_REF=" + args[1].encode() + b"\n", 1)
         Path(args[2]).write_bytes(get)
+    elif len(args) == 2 and args[0] == "--uninstall-pages":
+        launcher = git_bytes(root / "scripts/uninstall-bootstrap.sh")
+        placeholder = b"@UNINSTALL_SHA256@"
+        if launcher.count(placeholder) != 1:
+            raise SystemExit("не найдена единственная метка закреплённой суммы удалятора")
+        digest = hashlib.sha256(public_uninstaller).hexdigest().encode()
+        Path(args[1]).write_bytes(launcher.replace(placeholder, digest))
     elif args:
-        raise SystemExit("использование: bootstrap-pins.py [--write | --pages COMMIT OUTPUT]")
+        raise SystemExit(
+            "использование: bootstrap-pins.py [--write | --pages COMMIT OUTPUT | --uninstall-pages OUTPUT]"
+        )
 print("SHA-256 установщика совпадает")

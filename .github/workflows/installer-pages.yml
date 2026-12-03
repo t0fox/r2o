@@ -12,6 +12,7 @@ on:
       - scripts/bootstrap.sh
       - scripts/install.sh
       - scripts/uninstall.sh
+      - scripts/uninstall-bootstrap.sh
       - .github/workflows/installer-pages.yml
   workflow_dispatch:
 
@@ -48,9 +49,11 @@ jobs:
           cp crates/r2o-panel/assets/fonts/unbounded-latin.woff2 site/unbounded.woff2
           cp crates/r2o-panel/assets/fonts/OFL-unbounded.txt site/OFL-unbounded.txt
           python3 -B scripts/bootstrap-pins.py --pages "$GITHUB_SHA" site/get
-          cp scripts/uninstall.sh site/uninstall
+          python3 -B scripts/bootstrap-pins.py --uninstall-pages site/uninstall
+          cp scripts/uninstall.sh site/uninstall-script
           sh -n site/get
           sh -n site/uninstall
+          sh -n site/uninstall-script
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b
       - id: upload
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # версия v5.0.0
