@@ -74,11 +74,9 @@ struct FlowState {
     client_is_low: bool,
     voice_ssrc: Option<[u8; 4]>,
     discovery_observation: DiscordDiscoveryObservation,
-    hello: Instant,
-    last_forward: Instant,
-    last_reverse: Option<Instant>,
+    unanswered_since: Option<Instant>,
     last_seen: Instant,
-    forward_after_hello: u32,
+    has_followup: bool,
     suspected: bool,
 }
 
@@ -608,11 +606,9 @@ impl R2oVoiceSessions {
                 } else {
                     DiscordDiscoveryObservation::Unavailable
                 },
-                hello: now,
-                last_forward: now,
-                last_reverse: None,
+                unanswered_since: Some(now),
                 last_seen: now,
-                forward_after_hello: 0,
+                has_followup: false,
                 suspected: false,
             };
             let flow = match self.flows.entry(key) {
@@ -639,8 +635,8 @@ impl R2oVoiceSessions {
                         if flow.voice_ssrc.is_none() {
                             flow.voice_ssrc = voice_ssrc;
                         }
-                        flow.forward_after_hello = flow.forward_after_hello.saturating_add(1);
-                        flow.last_forward = now;
+                        flow.has_followup = true;
+                        flow.unanswered_since.get_or_insert(now);
                         flow.last_seen = now;
                     } else {
                         flow.discovery_observation = DiscordDiscoveryObservation::Unavailable;
@@ -667,10 +663,10 @@ impl R2oVoiceSessions {
         let flow = self.flows.get_mut(&key).filter(|flow| !expired(flow))?;
         let mut answer = None;
         if source == flow.client && destination == flow.server {
-            flow.forward_after_hello = flow.forward_after_hello.saturating_add(1);
-            flow.last_forward = now;
+            flow.has_followup = true;
+            flow.unanswered_since.get_or_insert(now);
         } else if source == flow.server && destination == flow.client {
-            flow.last_reverse = Some(now);
+            flow.unanswered_since = None;
             if let DiscordDiscoveryObservation::Tagged { generation, .. } =
                 flow.discovery_observation
                 && view.fragment & 0x3fff == 0
@@ -773,11 +769,10 @@ impl R2oVoiceSessions {
         if reverse_queue_visible {
             for (key, flow) in &mut self.flows {
                 if flow.suspected
-                    || flow.forward_after_hello == 0
-                    || now.saturating_duration_since(flow.hello) < VOICE_SILENCE
-                    || flow
-                        .last_reverse
-                        .is_some_and(|last_reverse| last_reverse >= flow.last_forward)
+                    || !flow.has_followup
+                    || !flow.unanswered_since.is_some_and(|first_unanswered| {
+                        now.saturating_duration_since(first_unanswered) >= VOICE_SILENCE
+                    })
                 {
                     continue;
                 }
@@ -1236,6 +1231,48 @@ mod tests {
             start + Duration::from_millis(200),
         );
         assert!(sessions.sweep(start + VOICE_SILENCE, true).is_empty());
+    }
+
+    #[test]
+    fn после_ответа_окно_молчания_начинается_с_нового_пакета() {
+        let start = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let request = packet(
+            client,
+            server,
+            50_000,
+            50_004,
+            &discovery_request([1, 2, 3, 4]),
+        );
+        let forward = packet(client, server, 50_000, 50_004, b"media");
+        let reply = packet(server, client, 50_004, 50_000, b"reply");
+        let mut sessions = R2oVoiceSessions::default();
+        sessions.observe_packet(&request, start);
+        sessions.observe_packet(&reply, start + Duration::from_millis(50));
+
+        let heartbeat = start + Duration::from_secs(3);
+        sessions.observe_packet(&forward, heartbeat);
+        assert!(
+            sessions
+                .sweep(heartbeat + Duration::from_millis(10), true)
+                .is_empty()
+        );
+        sessions.observe_packet(&reply, heartbeat + Duration::from_millis(50));
+        assert!(sessions.sweep(heartbeat + VOICE_SILENCE, true).is_empty());
+
+        let interruption = heartbeat + Duration::from_secs(3);
+        sessions.observe_packet(&forward, interruption);
+        sessions.observe_packet(&forward, interruption + Duration::from_secs(1));
+        assert!(
+            sessions
+                .sweep(
+                    interruption + VOICE_SILENCE - Duration::from_millis(1),
+                    true
+                )
+                .is_empty()
+        );
+        assert_eq!(sessions.sweep(interruption + VOICE_SILENCE, true).len(), 1);
     }
 
     #[test]

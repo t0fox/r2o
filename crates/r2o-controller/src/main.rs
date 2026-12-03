@@ -18861,9 +18861,18 @@ struct R2oVoiceLatestQueue {
 
 #[cfg(unix)]
 impl R2oVoiceLatestQueue {
-    fn should_discard_new_endpoint_while_measuring(&self, has_active_trial: bool) -> bool {
-        // D2O drops other endpoints in T_VOICE_MEASURE; only an installed trial queues one.
-        self.current.is_some() && !has_active_trial
+    fn should_discard_new_endpoint(
+        &self,
+        has_active_trial: bool,
+        observed_discovery: bool,
+    ) -> bool {
+        // Пока измеряется одна медиаточка, запрос Discovery другой ждёт в общем слоте.
+        !observed_discovery
+            && ((self.current.is_some() && !has_active_trial)
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|job| job.observation.is_some()))
     }
 
     fn offer(
@@ -19553,10 +19562,10 @@ impl R2oVoiceDiscoveryWorker {
             }
             return Err(VoiceAdmissionRejection::SamePending);
         }
-        if self
-            .schedule
-            .should_discard_new_endpoint_while_measuring(!can_start)
-            && !replaces_cancelled
+        if self.schedule.should_discard_new_endpoint(
+            !can_start,
+            observation.as_ref().is_some_and(|start| !start.answered),
+        ) && !replaces_cancelled
         {
             return Err(VoiceAdmissionRejection::WorkerBusy);
         }
@@ -76195,13 +76204,43 @@ group_block_proven: false,
             worker.queue_after_new_session_with_flow(other, None, None, true, None),
             Err(super::VoiceAdmissionRejection::WorkerBusy)
         );
-        assert!(queued.try_recv().is_err());
-        assert!(worker.schedule.complete(&target));
+        let mut key = [0; super::control::KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&other.client.octets());
+        key[17..21].copy_from_slice(&other.server.ip().octets());
+        key[33..35].copy_from_slice(&51_006_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&other.server.port().to_be_bytes());
+        key[37] = 17;
+        let observation = super::control::R2oVoiceDiscoveryObservation {
+            flow: super::control::R2oVoiceSuspectEvent {
+                key,
+                client_is_low: true,
+            },
+            generation: 1,
+            answered: false,
+        };
         assert_eq!(
-            worker.queue_after_new_session_with_flow(other, None, None, true, None),
+            worker.queue_after_new_session_with_flow(
+                other,
+                None,
+                None,
+                true,
+                Some(observation.clone())
+            ),
             Ok(())
         );
-        assert_eq!(queued.try_recv().unwrap().target, other);
+        let mut unrelated = other;
+        unrelated.server.set_port(other.server.port() + 1);
+        assert_eq!(
+            worker.queue_after_new_session_with_flow(unrelated, None, None, true, None),
+            Err(super::VoiceAdmissionRejection::WorkerBusy)
+        );
+        assert!(queued.try_recv().is_err());
+        assert!(worker.schedule.complete(&target));
+        assert!(worker.release_pending(&Default::default()));
+        let other_job = queued.try_recv().unwrap();
+        assert_eq!(other_job.target, other);
+        assert_eq!(other_job.observation, Some(observation));
 
         assert!(worker.schedule.complete(&other));
         worker.jobs.as_ref().unwrap().try_send(dispatched).unwrap();
@@ -76618,7 +76657,7 @@ group_block_proven: false,
             Some(job(target_a))
         );
         trace.push("start A measurement");
-        assert!(measuring_queue.should_discard_new_endpoint_while_measuring(false));
+        assert!(measuring_queue.should_discard_new_endpoint(false, false));
         assert!(measuring_queue.pending.is_none());
         trace.push("discard B while A is measuring; no later retry");
         assert!(measuring_queue.complete(&target_a));
