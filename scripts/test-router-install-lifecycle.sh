@@ -267,7 +267,8 @@ grep -q '^# owner customization$' "$INIT_DIR/r2o-firewall-fw3-include.sh" || {
 echo "Проверены чистая установка, обновление, откат и удаление с сохранением изменённого NDM hook"
 
 rm "$NDM_DIR/001-r2o.sh" "$INIT_DIR/r2o-firewall-fw3-include.sh"
-cp "${R2O_OLD_OPENWRT_INIT:-$ROOT/router/openwrt-init}" "$OPENWRT_INIT_DIR/r2o"
+# Фиксируем байты опубликованного init для проверки миграции без старого слота.
+cp "${R2O_OLD_OPENWRT_INIT:-$ROOT/scripts/fixtures/openwrt-init-release-v2.txt}" "$OPENWRT_INIT_DIR/r2o"
 chmod 0755 "$OPENWRT_INIT_DIR/r2o"
 export R2O_DIR="$INSTALL_ROOT" R2O_INIT_DIR="$INIT_DIR" R2O_NDM_DIR="$NDM_DIR" R2O_CONFIG="$OFF_CONFIG"
 export R2O_PLATFORM=openwrt R2O_OPENWRT_INIT_DIR="$OPENWRT_INIT_DIR" R2O_OPENWRT_RC_DIR="$OPENWRT_RC_DIR"

@@ -15,6 +15,8 @@ scripts/install.sh text eol=lf
 scripts/uninstall.sh text eol=lf
 scripts/test-router-install-bootstrap.sh text eol=lf
 scripts/test-router-install-lifecycle.sh text eol=lf
+# Контрольная сумма старого init зависит от оригинальных байтов выпуска.
+scripts/fixtures/openwrt-init-release-v2.txt -text
 scripts/test-nfq-netns.sh text eol=lf
 scripts/r2o-quic-silence-netns.sh text eol=lf
 scripts/*.sh text eol=lf
