@@ -1152,6 +1152,22 @@ impl NamePlans {
             })
     }
 
+    pub fn has_syn_endpoint_probe(&self, endpoint: SocketAddr, source_port: u16) -> bool {
+        !self.probes.is_empty()
+            && source_port != 0
+            && self
+                .probes
+                .get(&NameProbeKey {
+                    name: NamePlanKey {
+                        host: endpoint.to_string(),
+                        family: if endpoint.is_ipv4() { 4 } else { 6 },
+                        shape: 0,
+                    },
+                    source_port,
+                })
+                .is_some_and(|probe| probe.plan.stream_input())
+    }
+
     pub fn has_tls_candidate(&self, family: u8) -> bool {
         self.plans.iter().any(|(key, entry)| {
             key.family == family
@@ -8322,6 +8338,10 @@ mod tests {
         .unwrap();
         let frame = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
         assert!(plans.handle(&frame).ok);
+        let endpoint = "198.51.100.2:2083".parse().unwrap();
+        assert!(plans.has_syn_endpoint_probe(endpoint, source_port));
+        assert!(!plans.has_syn_endpoint_probe(endpoint, source_port + 1));
+        assert!(!plans.has_syn_endpoint_probe("198.51.100.3:2083".parse().unwrap(), source_port));
         let packet = |host, ech| {
             let mut packet = tcp_tls_packet_with_ech(host, ech);
             packet[22..24].copy_from_slice(&port.to_be_bytes());
@@ -8329,6 +8349,36 @@ mod tests {
         };
         let rtc = packet("test-voice.discord.media", true);
         assert_eq!(plans.select(&rtc).map(|plan| plan.id), Some(candidate));
+        let part = |sequence: u32, flags, payload: &[u8]| {
+            let mut segment = rtc[..40].to_vec();
+            segment.extend_from_slice(payload);
+            let length = segment.len() as u16;
+            segment[2..4].copy_from_slice(&length.to_be_bytes());
+            segment[24..28].copy_from_slice(&sequence.to_be_bytes());
+            segment[33] = flags;
+            segment
+        };
+        let mut hold = crate::hold::HoldTable::default();
+        let now = std::time::Instant::now();
+        let allow_tls = plans.has_syn_endpoint_probe(endpoint, source_port);
+        hold.feed(1, &part(9_000, 0x02, &[]), now, 0, allow_tls, false);
+        let first = part(9_001, 0x18, &rtc[40..45]);
+        assert!(plans.select(&first).is_none());
+        assert_eq!(
+            hold.feed(2, &first, now, 0, allow_tls, false).outcome,
+            crate::hold::HoldOutcome::Waiting,
+        );
+        let last = part(9_006, 0x18, &rtc[45..]);
+        let crate::hold::HoldOutcome::Ready {
+            packet: assembled, ..
+        } = hold.feed(3, &last, now, 0, allow_tls, false).outcome
+        else {
+            panic!("ClientHello для ранней пробы должен быть собран");
+        };
+        assert_eq!(
+            plans.select(&assembled).map(|plan| plan.id),
+            Some(candidate)
+        );
         assert!(
             plans
                 .select(&packet("test-voice.discord.media", false))

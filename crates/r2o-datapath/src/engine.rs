@@ -1339,13 +1339,8 @@ impl TcpSessions {
             estimate.saturating_add(TCP_STALL_PACKET_SLACK) >= u64::from(*budget)
                 && estimate <= u64::from(*budget) + TCP_STALL_PACKET_SLACK
         });
-        let server_port = if session.initiator == flow_key.low {
-            flow_key.high.port
-        } else {
-            flow_key.low.port
-        };
         let early_discord_stall = session.discord_rtc
-            && (!session.plan_done || server_port != 443)
+            && !session.plan_done
             && session.reverse_server_hello
             && session.reverse_tls_app_data
             && session.hello_at.is_some_and(|hello| {

@@ -33388,7 +33388,7 @@ impl ControlClient {
                         && target.endpoint.parse::<std::net::SocketAddr>().ok() == Some(server)
                     {
                         let deadline = *seen + R2O_FAMILY_RECOVERY_BUDGET;
-                        if (!event.planned || server.port() != 443)
+                        if !event.planned
                             && event.server_hello
                             && now < deadline
                             && let Some((worker, catalog, _, mark)) = discovery.as_mut()

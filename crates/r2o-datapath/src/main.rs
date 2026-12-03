@@ -3457,11 +3457,29 @@ mod app {
                                     tls_destination_port,
                                 )
                             });
+                        // По неполному ClientHello ранний план ещё нельзя
+                        // выбрать. Точная проба по SYN разрешает штатную сборку.
+                        let rtc_syn_probe = !controller_probe
+                            && tls_destination_port != 443
+                            && r2o_core::tls::is_discord_rtc_websocket_port(tls_destination_port)
+                            && tls_host.as_deref().is_none_or(|host| {
+                                r2o_core::tls::is_discord_rtc_websocket(host, tls_destination_port)
+                            })
+                            && tls_address.is_some_and(|address| {
+                                name_plans.has_syn_endpoint_probe(
+                                    std::net::SocketAddr::new(
+                                        address.as_ip_addr(),
+                                        tls_destination_port,
+                                    ),
+                                    tls_source_port,
+                                )
+                            });
                         let allow_tls = r2o_inline_hold_allowed(
                             packet_mode,
                             controller_probe,
                             installed_tls_probe || tls_record_candidate,
                         ) && (controller_probe
+                            || rtc_syn_probe
                             || tls_record_candidate
                             || scoped_dns
                             || is_tls_plan(&plan)
