@@ -145,6 +145,14 @@ Rust-алгоритмы прокси и его тестовые сценарии
 - Шрифты Manrope, Unbounded и IBM Plex Mono
   сопровождаются текстами лицензий OFL в `crates/r2o-panel/assets/fonts/`.
 
+## Библиотеки инструментов сборки
+
+Архивы для роутеров содержат уведомления для стандартной библиотеки Rust
+([Apache-2.0](docs/licenses/rust-std-apache.txt) или [MIT](docs/licenses/rust-std-mit.txt)),
+[musl](docs/licenses/musl-copyright.txt) и [Zig](docs/licenses/zig-license.txt).
+Версии инструментов и варианты компоновки для каждого ABI указаны в
+`.github/workflows/ci.yml` и скриптах сборки.
+
 ## Платформенный firewall
 
 | Донор и ревизия | Использованные функции | Лицензия |

@@ -963,8 +963,7 @@ user mode. Сетевой стенд работал на x86_64. Полевая 
 Опоры для реализации: [рабочий цикл controller](../crates/r2o-controller/src/main.rs),
 [учёт исходов](../crates/r2o-controller/src/discovery/outcomes.rs),
 [индекс и выбор](../crates/r2o-controller/src/discovery/outcomes/recipes.rs),
-[измеренный эксперимент](../crates/r2o-controller/src/tcp_order.rs) и
-[пересчёт рецепта](../crates/r2o-controller/src/tcp_order/recipe.rs).
+[измеренный эксперимент и пересчёт рецепта](../crates/r2o-controller/src/tcp_order.rs).
 
 Выполнять небольшими изменениями: **3.2 → 3.3 → первые пользовательские замеры →
 3.4**. Изменение рейтинга отделить от подключения рабочего пути, чтобы сравнение
