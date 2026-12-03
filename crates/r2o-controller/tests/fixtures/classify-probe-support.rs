@@ -82,6 +82,7 @@ pub mod response {
         _: SocketAddr,
         _: Duration,
         _: Option<u32>,
+        _: Option<&AtomicBool>,
     ) -> Result<(), ProbeError> {
         Err(ProbeError::Unsupported(
             "isolated classifier differential fixture".into(),

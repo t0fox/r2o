@@ -100,6 +100,7 @@ impl ProbeBackend for Backend {
         _: SocketAddr,
         _: Duration,
         _: Option<u32>,
+        _: Option<&AtomicBool>,
     ) -> Result<(), ProbeError> {
         Err(ProbeError::Unsupported("not used".into()))
     }
@@ -371,6 +372,7 @@ impl ProbeBackend for TreeBackend {
         _: SocketAddr,
         _: Duration,
         _: Option<u32>,
+        _: Option<&AtomicBool>,
     ) -> Result<(), ProbeError> {
         Err(ProbeError::Unsupported("not used".into()))
     }

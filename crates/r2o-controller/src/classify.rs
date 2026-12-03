@@ -1087,6 +1087,7 @@ pub trait ProbeBackend {
         _peer: SocketAddr,
         _timeout: Duration,
         _mark: Option<u32>,
+        _cancel: Option<&AtomicBool>,
     ) -> Result<(), ProbeError> {
         Err(ProbeError::Unsupported(
             "TCP control fallback is unavailable in this probe backend".into(),
@@ -1168,8 +1169,9 @@ impl ProbeBackend for TcpProbeBackend {
         peer: SocketAddr,
         timeout: Duration,
         mark: Option<u32>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), ProbeError> {
-        crate::response::probe_tcp_control_peer(peer, timeout, mark)
+        crate::response::probe_tcp_control_peer(peer, timeout, mark, cancel)
     }
 
     fn raw_supported(&self) -> bool {
@@ -1921,7 +1923,12 @@ fn measure<B: ProbeBackend>(
                 terminal_transport_failure = true;
             } else {
                 result.probes += 1;
-                let control = backend.tcp_control_peer(peer, options.timeout, options.mark);
+                let control = backend.tcp_control_peer(
+                    peer,
+                    options.timeout,
+                    options.mark,
+                    options.cancel.as_deref(),
+                );
                 let control_error = control
                     .as_ref()
                     .err()
@@ -3058,6 +3065,7 @@ mod raw_connect_fallback_tests {
             peer: SocketAddr,
             timeout: Duration,
             mark: Option<u32>,
+            _cancel: Option<&AtomicBool>,
         ) -> Result<(), ProbeError> {
             self.controls.push((peer, timeout, mark));
             self.control_results.pop_front().unwrap_or(Ok(()))

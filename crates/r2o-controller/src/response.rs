@@ -887,12 +887,13 @@ pub(crate) fn probe_tcp_control_peer(
     peer: SocketAddr,
     timeout: Duration,
     mark: Option<u32>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), ProbeError> {
     let target = ProbeTarget {
         host: peer.ip().to_string(),
         port: peer.port(),
     };
-    let _ = dial_probe_target(&target, timeout, mark, None)?;
+    let _ = dial_probe_target(&target, timeout, mark, cancel)?;
     Ok(())
 }
 
@@ -1893,6 +1894,50 @@ mod tcp_split_transport_tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn отмена_прерывает_ожидание_tcp_подключения() {
+        проверка_отмены_tcp_при_полной_очереди(
+            |address, cancelled| {
+                probe_trigger(
+                    &ProbeTarget {
+                        host: address.ip().to_string(),
+                        port: address.port(),
+                    },
+                    &Trigger {
+                        name: "fixture".into(),
+                        payload: b"PING".to_vec(),
+                        accept: Accept::Any,
+                    },
+                    &[],
+                    Duration::ZERO,
+                    Duration::from_secs(6),
+                    Some(0),
+                    true,
+                    None,
+                    Some(cancelled),
+                )
+            },
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn отмена_прерывает_контрольное_tcp_подключение() {
+        проверка_отмены_tcp_при_полной_очереди(
+            |address, cancelled| {
+                crate::classify::ProbeBackend::tcp_control_peer(
+                    &mut crate::classify::TcpProbeBackend,
+                    address,
+                    Duration::from_secs(6),
+                    Some(0),
+                    Some(cancelled),
+                )
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn проверка_отмены_tcp_при_полной_очереди<T>(
+        run: impl FnOnce(std::net::SocketAddr, &AtomicBool) -> Result<T, ProbeError>,
+    ) {
         use std::net::TcpStream;
         use std::os::fd::AsRawFd;
 
@@ -1911,24 +1956,7 @@ mod tcp_split_transport_tests {
                 cancelled.store(true, Ordering::Relaxed);
                 at
             });
-            let result = probe_trigger(
-                &ProbeTarget {
-                    host: address.ip().to_string(),
-                    port: address.port(),
-                },
-                &Trigger {
-                    name: "fixture".into(),
-                    payload: b"PING".to_vec(),
-                    accept: Accept::Any,
-                },
-                &[],
-                Duration::ZERO,
-                Duration::from_secs(6),
-                Some(0),
-                true,
-                None,
-                Some(&cancelled),
-            );
+            let result = run(address, &cancelled);
             let completed = Instant::now();
             (
                 result,
