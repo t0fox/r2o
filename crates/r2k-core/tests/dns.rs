@@ -69,6 +69,23 @@ fn follows_cname_in_the_same_dns_reply() {
 }
 
 #[test]
+fn reports_nxdomain_only_for_the_matching_question() {
+    let query = build_a_query(0x1234, "example.com").unwrap();
+    let mut reply = answer_header(&query, 0);
+    reply[3] = (reply[3] & 0xf0) | 3;
+    assert_eq!(
+        parse_a_reply(&reply, &query, "example.com"),
+        Err(DnsError::NameNotFound)
+    );
+
+    reply[13] ^= 1;
+    assert_eq!(
+        parse_a_reply(&reply, &query, "example.com"),
+        Err(DnsError::Mismatch)
+    );
+}
+
+#[test]
 fn rejects_mismatched_truncated_and_forward_pointer_replies() {
     let query = build_a_query(0x1234, "instagram.com").unwrap();
     let mut message = answer_header(&query, 1);

@@ -43,6 +43,9 @@ pub trait MetaNetwork: Send + Sync {
     fn ordered_hosts(&self) -> Vec<String> {
         Vec::new()
     }
+    fn allows_family_fallback(&self, _host: &str) -> bool {
+        true
+    }
     fn resolve<'a>(&'a self) -> NetFuture<'a, Result<BTreeMap<String, Vec<IpAddr>>, String>>;
     fn verify<'a>(&'a self, host: &'a str, address: IpAddr) -> NetFuture<'a, bool>;
 }
@@ -72,6 +75,7 @@ pub struct DirectMetaNetwork {
     local_dns: std::sync::Mutex<BTreeMap<String, &'static str>>,
     saved: DnsAnswers,
     https_services: BTreeSet<String>,
+    family_fallback_hosts: BTreeSet<String>,
     known_dns: BTreeSet<String>,
     alias_targets: std::sync::Mutex<BTreeSet<String>>,
     dns_aliases: std::sync::Mutex<BTreeMap<String, Vec<DnsAliasPath>>>,
@@ -92,6 +96,7 @@ impl DirectMetaNetwork {
             local_dns: Default::default(),
             saved: Default::default(),
             https_services: META_HOSTS.iter().map(ToString::to_string).collect(),
+            family_fallback_hosts: META_HOSTS.iter().map(ToString::to_string).collect(),
             known_dns: Default::default(),
             alias_targets: Default::default(),
             dns_aliases: Default::default(),
@@ -107,6 +112,9 @@ impl DirectMetaNetwork {
             let Some(entry) = knowledge.hosts.get(host) else {
                 continue;
             };
+            if entry.allows_family_fallback(host) {
+                self.family_fallback_hosts.insert(host.clone());
+            }
             if !entry.dns_aliases.is_empty() {
                 self.known_dns.insert(host.clone());
             }
@@ -190,6 +198,19 @@ impl MetaNetwork for DirectMetaNetwork {
         self.hosts.clone()
     }
 
+    fn allows_family_fallback(&self, host: &str) -> bool {
+        // Соседний адрес имеет смысл для известного сервиса или после получения
+        // адреса этого имени в префиксах Meta из DNS.
+        self.family_fallback_hosts.contains(host)
+            || self
+                .candidates
+                .lock()
+                .expect("поток Meta DNS")
+                .range((host.to_owned(), IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))..)
+                .next()
+                .is_some_and(|((candidate, _), _)| candidate == host)
+    }
+
     fn resolve<'a>(&'a self) -> NetFuture<'a, Result<DnsAnswers, String>> {
         Box::pin(async move {
             let deadline = self
@@ -230,7 +251,8 @@ impl MetaNetwork for DirectMetaNetwork {
                             .into_iter()
                             .map(|ip| (ip, "сохранённый адрес"))
                             .collect();
-                        let replies = system_address_replies(resolver, &host).await;
+                        let (replies, name_not_found) =
+                            system_address_replies(resolver, &host).await;
                         for (ipv6, answer) in &replies {
                             // Локальная запись R2O может скрывать исходный CNAME.
                             if !answer.aliases.is_empty() || !self.saved.contains_key(&host) {
@@ -264,7 +286,9 @@ impl MetaNetwork for DirectMetaNetwork {
                             .flat_map(|(_, answer)| &answer.addresses)
                             .copied()
                             .collect();
-                        let diagnosis = if replies.is_empty() {
+                        let diagnosis = if ips.is_empty() && name_not_found {
+                            "имя отсутствует (NXDOMAIN)"
+                        } else if replies.is_empty() {
                             "не ответил"
                         } else if ips.is_empty() {
                             "нет адресов"
@@ -469,9 +493,9 @@ fn local_dns_resolver() -> Option<std::net::SocketAddr> {
 async fn system_address_replies(
     resolver: Option<std::net::SocketAddr>,
     host: &str,
-) -> Vec<(bool, r2k_core::dns::AddressReply)> {
+) -> (Vec<(bool, r2k_core::dns::AddressReply)>, bool) {
     let Some(resolver) = resolver else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let lookup = |qtype| async move {
         tokio::time::timeout(Duration::from_millis(750), async {
@@ -489,8 +513,7 @@ async fn system_address_replies(
             let mut wire = [0; 4096];
             let received = socket.recv(&mut wire).await.ok()?;
             let answer =
-                r2k_core::dns::parse_address_reply_with_aliases(&wire[..received], &query, host)
-                    .ok()?;
+                r2k_core::dns::parse_address_reply_with_aliases(&wire[..received], &query, host);
             Some((qtype == 28, answer))
         })
         .await
@@ -498,7 +521,17 @@ async fn system_address_replies(
         .flatten()
     };
     let (a, aaaa) = tokio::join!(lookup(1), lookup(28));
-    [a, aaaa].into_iter().flatten().collect()
+    let replies = [a, aaaa];
+    let name_not_found = replies
+        .iter()
+        .flatten()
+        .any(|(_, answer)| matches!(answer, Err(r2k_core::dns::DnsError::NameNotFound)));
+    let addresses = replies
+        .into_iter()
+        .flatten()
+        .filter_map(|(ipv6, answer)| answer.ok().map(|answer| (ipv6, answer)))
+        .collect();
+    (addresses, name_not_found)
 }
 
 async fn controller_dns_fallback(hosts: &[String]) -> ControllerDnsReplies {
@@ -1241,7 +1274,10 @@ async fn apply_family_fallback<N: MetaNetwork>(
         if tokio::time::Instant::now() >= policy.deadline {
             break;
         }
-        if !network.includes_host(host) || filtered.contains_key(host) {
+        if !network.includes_host(host)
+            || filtered.contains_key(host)
+            || !network.allows_family_fallback(host)
+        {
             continue;
         }
         let Some(family) = meta_family(host) else {
@@ -1626,6 +1662,15 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
             .iter()
             .filter(|((name, _), source)| *name == host && source.as_str() != "сохранённый адрес")
             .count();
+        let dns_only = ips.is_empty() && !entry.allows_family_fallback(&host);
+        if dns_only {
+            // Раньше пробы на адресах соседних имён сохранялись как «сохранённый адрес».
+            entry.addresses.retain(|address| {
+                address.resolver != "сохранённый адрес"
+                    || address.pinned
+                    || address.verified_at != 0
+            });
+        }
         for ip in ips {
             let key = (host.clone(), ip);
             let resolver = candidates
@@ -1691,7 +1736,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
         });
         entry.addresses.truncate(12);
         entry.checked_at = now;
-        entry.last_failure = if verified_now {
+        entry.last_failure = if verified_now || dns_only {
             None
         } else {
             last_failure
@@ -3250,6 +3295,32 @@ esac
                 .any(|(host, ip)| { host == "static.xx.fbcdn.net" && *ip == borrowed })
         );
         let _ = std::fs::remove_dir_all(paths.r2o_dir);
+    }
+
+    #[test]
+    fn резерв_семейства_требует_своих_dns_адресов_или_известного_имени() {
+        let new_name = "edge.cache.whatsapp.net";
+        let established = "edge.service.whatsapp.net";
+        let known_candidate = "edge.new.whatsapp.net";
+        let mut network = DirectMetaNetwork::new(None);
+        network
+            .hosts
+            .extend([new_name, established, known_candidate].map(str::to_owned));
+        let mut knowledge = Knowledge::default();
+        knowledge.add_host(new_name, "meta-whatsapp", 0);
+        knowledge.add_host(new_name, "tls-sni", 20);
+        knowledge.add_host(established, "certificate", 0);
+        network.seed_knowledge(&knowledge);
+        network.candidates.get_mut().unwrap().insert(
+            (known_candidate.into(), "2a03:2880::1".parse().unwrap()),
+            "системный DNS".into(),
+        );
+
+        assert!(network.includes_host(new_name));
+        assert!(!network.allows_family_fallback(new_name));
+        assert!(network.allows_family_fallback(established));
+        assert!(network.allows_family_fallback(known_candidate));
+        assert!(network.allows_family_fallback("web.whatsapp.com"));
     }
 
     #[test]

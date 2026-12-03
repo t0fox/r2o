@@ -40,6 +40,15 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    pub fn allows_family_fallback(&self, name: &str) -> bool {
+        META_HOSTS.contains(&name)
+            || self.sources.iter().any(|source| source == "certificate")
+            || self
+                .addresses
+                .iter()
+                .any(|address| address.pinned || address.verified_at != 0)
+    }
+
     fn is_rejected_observation(&self) -> bool {
         // Одно наблюдение SNI или DNS не подтверждает, что имя обслуживает HTTPS.
         let Some(failure) = self.last_failure.as_deref() else {
@@ -258,7 +267,9 @@ impl Knowledge {
                 "product":family,"local_dns":local_dns, "domains":hosts.len(),
                 "observed":hosts.iter().filter(|(_, host)| host.observed_at != 0).count(),
                 "dns_ok":hosts.iter().filter(|(_, host)| host.dns_addresses != 0).count(),
-                "checked":services.iter().filter(|(_, host)| host.checked_at != 0).count(),
+                "checked":services.iter().filter(|(_, host)| host.checked_at != 0 && (
+                    host.last_failure.is_some() || host.addresses.iter().any(|address| address.checked_at == host.checked_at)
+                )).count(),
                 "verified_domains":services.iter().filter(|(_, host)| host.addresses.iter().any(verified)).count(),
                 "ipv4":unique(false, true), "ipv6":unique(true, true),
                 "unverified":unique(false, false) + unique(true, false),

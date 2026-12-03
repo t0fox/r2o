@@ -80,6 +80,7 @@ pub enum DnsError {
     InvalidQuery,
     Mismatch,
     Malformed,
+    NameNotFound,
 }
 
 #[derive(Debug)]
@@ -173,7 +174,6 @@ pub fn parse_address_reply_with_aliases(
         || message[2] & 0x80 == 0
         || message[2] & 0x78 != 0
         || message[2] & 0x02 != 0
-        || message[3] & 0x0f != 0
         || read_u16(message, 4)? != 1
         || message[12..query.len()] != query[12..]
     {
@@ -183,6 +183,16 @@ pub fn parse_address_reply_with_aliases(
     let qtype = read_u16(query, query.len() - 4)?;
     if !matches!(qtype, 1 | 28) {
         return Err(DnsError::InvalidQuery);
+    }
+    let mut query_name_offset = 12;
+    let origin = read_name(query, &mut query_name_offset)?;
+    if !origin.eq_ignore_ascii_case(qname) || query_name_offset + 4 != query.len() {
+        return Err(DnsError::InvalidQuery);
+    }
+    match message[3] & 0x0f {
+        0 => {}
+        3 => return Err(DnsError::NameNotFound),
+        _ => return Err(DnsError::Mismatch),
     }
     let answer_count = usize::from(read_u16(message, 6)?);
     if answer_count > MAX_ANSWERS {
@@ -235,11 +245,6 @@ pub fn parse_address_reply_with_aliases(
         offset = data_end;
     }
 
-    let mut query_name_offset = 12;
-    let origin = read_name(query, &mut query_name_offset)?;
-    if !origin.eq_ignore_ascii_case(qname) || query_name_offset + 4 != query.len() {
-        return Err(DnsError::InvalidQuery);
-    }
     let mut result = AddressReply::default();
     let mut current = origin.as_str();
     loop {
