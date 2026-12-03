@@ -21,6 +21,33 @@ BINARIES = tuple(f"r2o-{name}" for name in (
     "datapath", "controller", "panel", "telegram", "manager", "fetch", "detect",
 ))
 WORKFLOW = ".github/workflows/ci.yml"
+RELEASE_NOTES_PATHS = frozenset({
+    b".github/workflows/release.yml",
+    b"scripts/ci-release-artifacts.py",
+    b"scripts/release-changelog.py",
+    b"scripts/release-cliff.toml",
+    b"scripts/release_notes.py",
+    b"scripts/test-ci-release-artifacts.py",
+    b"scripts/test-release-changelog.py",
+})
+
+
+def build_sha(head, requested):
+    sha = requested or head
+    if not all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (head, sha)):
+        raise ValueError("ожидается полный SHA коммита")
+    if sha == head:
+        return sha
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", sha, head])
+    if ancestry.returncode == 1:
+        raise ValueError("коммит готовой сборки отсутствует в истории выпуска")
+    ancestry.check_returncode()
+    changed = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", sha, head, "--"])
+    unexpected = set(changed.split(b"\0")) - RELEASE_NOTES_PATHS - {b""}
+    if unexpected:
+        paths = ", ".join(path.decode("utf-8", errors="backslashreplace") for path in sorted(unexpected))
+        raise ValueError(f"после готовой сборки изменились файлы вне инструментов заметок: {paths}")
+    return sha
 
 
 def trusted_run(run, sha, repo):
@@ -116,7 +143,9 @@ def pages(path, key):
 
 
 def main(command, *args):
-    if command == "identity":
+    if command == "build-sha":
+        print(build_sha(*args))
+    elif command == "identity":
         sha, run = args
         epoch = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", sha]))
         stamp = datetime.fromtimestamp(epoch, timezone.utc)

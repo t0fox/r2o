@@ -2,6 +2,7 @@
 """Регрессии выбора, повторного запуска и проверки артефактов GitHub Actions."""
 
 import importlib.util
+from contextlib import chdir
 from pathlib import Path
 import shutil
 import subprocess
@@ -37,6 +38,33 @@ class ArtifactTests(unittest.TestCase):
 
     def select(self, attempt=1):
         return release.select_artifacts(self.jobs, self.assets, SHA, RUN, attempt, REPO_ID)
+
+    def test_build_sha_reuses_only_an_ancestor_with_matching_product(self):
+        self.assertEqual(release.build_sha(SHA, ""), SHA)
+        with self.assertRaisesRegex(ValueError, "полный SHA"):
+            release.build_sha(SHA, "main")
+        with tempfile.TemporaryDirectory() as temporary, chdir(temporary):
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=R2O",
+                                                "-c", "user.email=r2o@example.invalid", *args], text=True)
+
+            def commit(path, contents):
+                path = Path(path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents, encoding="utf-8")
+                git("add", "--", str(path))
+                git("commit", "-qm", "test")
+                return git("rev-parse", "HEAD").strip()
+
+            git("init", "-qb", "main")
+            built = commit("crates/panel.rs", "built")
+            notes_only = commit("scripts/release-changelog.py", "notes")
+            self.assertEqual(release.build_sha(notes_only, built), built)
+            changed_product = commit("crates/panel.rs", "new product")
+            with self.assertRaisesRegex(ValueError, "crates/panel.rs"):
+                release.build_sha(changed_product, built)
+            with self.assertRaisesRegex(ValueError, "отсутствует в истории"):
+                release.build_sha(built, changed_product)
 
     def test_skips_forks_pull_requests_and_other_shas(self):
         runs = [workflow(), workflow(id=RUN + 1, event="pull_request"),

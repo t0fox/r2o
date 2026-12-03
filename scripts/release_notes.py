@@ -121,14 +121,14 @@ def load_reset_fragments(base, head):
             yield path, fragment
 
 
-def load_release_notes(revisions, head, changes):
+def load_release_notes(revisions, head, changes, *, on_fragment_error=None):
     """Return ({change ID: bullet lines}, {change ID: source fragment paths}).
 
     Read blobs only from ``head``. An implicit fragment belongs to its sole
     addition commit in ``revisions``; an explicit historical fragment belongs
     only to its named source commit. Neither can cover code outside the range.
-    Malformed current fragments raise ValueError so the caller can report the
-    problem and fall back. Malformed stale fragments do not poison new releases.
+    Некорректный текущий фрагмент вызывает ошибку. Если передан обработчик,
+    он получает ошибку, а чтение остальных фрагментов продолжается.
     """
     if not COMMIT.fullmatch(head) or not revisions or revisions.startswith("-"):
         raise ValueError("нужны неизменяемый SHA выпуска и диапазон исходных коммитов")
@@ -177,7 +177,10 @@ def load_release_notes(revisions, head, changes):
             validate_fragment(fragment, change["component"])
         except (ValueError, UnicodeError) as error:
             if touched or current_source:
-                raise ValueError(f"{path}: {error}") from error
+                message = f"{path}: {error}"
+                if on_fragment_error is None:
+                    raise ValueError(message) from error
+                on_fragment_error(message)
             continue
         lines = summaries.setdefault(change["id"], [])
         for note in fragment["notes"]:

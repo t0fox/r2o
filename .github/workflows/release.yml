@@ -15,6 +15,10 @@ on:
         description: Предыдущий тег для повторной проверки описания. Только с validate_only.
         type: string
         required: false
+      build_sha:
+        description: Полный SHA готовой сборки CI. Указывать, если после неё менялись только инструменты заметок выпуска.
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -37,30 +41,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Выбрать успешный CI для этого коммита
         id: ci
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_BUILD_SHA: ${{ inputs.build_sha }}
         run: |
           set -euo pipefail
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
+          sha=$(python3 -B scripts/ci-release-artifacts.py build-sha "$GITHUB_SHA" "$REQUESTED_BUILD_SHA")
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=100" \
             > "$RUNNER_TEMP/ci-runs.json"
-          selected=$(python3 scripts/ci-release-artifacts.py run "$RUNNER_TEMP/ci-runs.json" "$GITHUB_SHA" "$GITHUB_REPOSITORY")
+          selected=$(python3 scripts/ci-release-artifacts.py run "$RUNNER_TEMP/ci-runs.json" "$sha" "$GITHUB_REPOSITORY")
           read -r run attempt <<< "$selected"
-          printf 'run=%s\nattempt=%s\n' "$run" "$attempt" >> "$GITHUB_OUTPUT"
+          printf 'run=%s\nattempt=%s\nsha=%s\n' "$run" "$attempt" "$sha" >> "$GITHUB_OUTPUT"
       - id: plan
         env:
           CI_RUN: ${{ steps.ci.outputs.run }}
+          BUILD_SHA: ${{ steps.ci.outputs.sha }}
         run: |
           set -euo pipefail
-          sha=$(git rev-parse HEAD)
-          test "$sha" = "$GITHUB_SHA"
-          identity=$(python3 scripts/ci-release-artifacts.py identity "$sha" "$CI_RUN")
+          identity=$(python3 scripts/ci-release-artifacts.py identity "$BUILD_SHA" "$CI_RUN")
           id=$(sed -n 's/^release_id=//p' <<< "$identity")
           {
             echo "$identity"
-            echo "sha=$sha"
+            echo "sha=$BUILD_SHA"
             echo "version=$id"
           } >> "$GITHUB_OUTPUT"
 
@@ -96,29 +102,17 @@ jobs:
           fi
           git check-ref-format "refs/tags/$tag"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-          key=$(python3 -B scripts/release-changelog.py cache-key)
-          printf 'cache_key=%s\n' "$key" >> "$GITHUB_OUTPUT"
-          model_needed=$(python3 -B scripts/release-changelog.py needs-model "$tag" "$GITHUB_SHA")
-          printf 'needs_model=%s\n' "$model_needed" >> "$GITHUB_OUTPUT"
-      - name: Восстановить кеш модели
-        id: model-cache
-        if: inputs.notes == '' && steps.base.outputs.needs_model == 'true'
-        continue-on-error: true
-        timeout-minutes: 3
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
-        with:
-          path: ${{ runner.temp }}/r2o-changelog/Qwen3-4B-Q4_K_M.gguf
-          key: ${{ steps.base.outputs.cache_key }}
       - name: Подготовить описание выпуска
         id: notes
         env:
           MANUAL_NOTES: ${{ inputs.notes }}
           BASE_TAG: ${{ steps.base.outputs.tag }}
-          MODEL_PATH: ${{ runner.temp }}/r2o-changelog/Qwen3-4B-Q4_K_M.gguf
+          REQUESTED_BUILD_SHA: ${{ inputs.build_sha }}
           CHANGELOG_ARTIFACT_DIR: ${{ runner.temp }}/r2o-release-notes
-        run: python3 -B scripts/release-changelog.py generate "$BASE_TAG" "$GITHUB_SHA" "$MODEL_PATH"
+        run: |
+          set -euo pipefail
+          sha=$(python3 -B scripts/ci-release-artifacts.py build-sha "$GITHUB_SHA" "$REQUESTED_BUILD_SHA")
+          python3 -B scripts/release-changelog.py generate "$BASE_TAG" "$sha"
       - name: Сохранить описание и проверку покрытия изменений
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -127,14 +121,6 @@ jobs:
           path: ${{ runner.temp }}/r2o-release-notes/*
           if-no-files-found: error
           retention-days: 7
-      - name: Сохранить проверенную модель в кеш
-        if: steps.notes.outputs.model_verified == 'true' && steps.model-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        timeout-minutes: 4
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/r2o-changelog/Qwen3-4B-Q4_K_M.gguf
-          key: ${{ steps.base.outputs.cache_key }}
 
   package:
     name: Упаковка общего выпуска
