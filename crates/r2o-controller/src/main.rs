@@ -25065,7 +25065,11 @@ group_block_proven: false,
     /// плана остановить чужие `T_ASKING`, у которых в каталоге появился
     /// собственный подтверждённый план. Рабочие — on-demand потоки, поэтому
     /// эквивалент `ot->stop=1` — их task cancel.
-    fn r2o_yield_asking_to_own_plan(&mut self, catalog: &Catalog) {
+    fn r2o_yield_asking_to_own_plan(
+        &mut self,
+        catalog: &Catalog,
+        acknowledged: Option<&CatalogConfirmation>,
+    ) {
         let asking: Vec<(
             R2oDiscoveryTaskKey,
             r2o_controller::discovery::DiscoveryTarget,
@@ -25121,9 +25125,29 @@ group_block_proven: false,
                     (failed, history.offered.clone())
                 })
                 .unwrap_or_default();
-            let candidates = r2o_controller::discovery::own_first_plans(
-                catalog, &target, false, None, &failed, &offered,
+            let ech_ack = acknowledged.filter(|binding| {
+                // В каталоге форма ECH может включать тот же TCP-профиль вместо базовой формы.
+                r2o_is_ech_shape(target.shape)
+                    && r2o_is_ech_shape(binding.target.shape)
+                    && binding.target.host == target.host
+                    && binding.target.endpoint == target.endpoint
+                    && binding.target.family == target.family
+                    && binding.target.tcp_profile() == target.tcp_profile()
+                    && !binding.scoped
+                    && !binding.partial
+                    && self.family_client_hello(&target).is_some()
+            });
+            let mut candidates = r2o_controller::discovery::own_first_plans(
+                catalog,
+                &target,
+                ech_ack.is_some(),
+                None,
+                &failed,
+                &offered,
             );
+            if let Some(binding) = ech_ack {
+                candidates.retain(|candidate| candidate.plan_id == binding.plan_id);
+            }
             if !candidates.is_empty() {
                 let mut searches = self
                     .searches
@@ -31631,7 +31655,10 @@ impl ControlClient {
                                     now,
                                 );
                                 if result.is_ok() {
-                                    worker.r2o_yield_asking_to_own_plan(catalog);
+                                    worker.r2o_yield_asking_to_own_plan(
+                                        catalog,
+                                        Some(&pending.confirmation),
+                                    );
                                 }
                             }
                             if let Err(reason) = result {
@@ -46855,12 +46882,12 @@ mod tests {
             }],
             ..Catalog::default()
         };
-        worker.r2o_yield_asking_to_own_plan(&catalog);
+        worker.r2o_yield_asking_to_own_plan(&catalog, None);
         assert!(tcp_cancel.load(Ordering::Relaxed));
         assert!(!quic_cancel.load(Ordering::Relaxed));
         assert!(worker.catalog_refreshes.lock().unwrap().remove(&tcp_key));
         tcp_cancel.store(false, Ordering::Relaxed);
-        worker.r2o_yield_asking_to_own_plan(&catalog);
+        worker.r2o_yield_asking_to_own_plan(&catalog, None);
         assert!(!tcp_cancel.load(Ordering::Relaxed));
 
         let mut updated = catalog;
@@ -46872,8 +46899,117 @@ mod tests {
         binding.plan_id = plan.id.clone();
         record.plans.push(plan);
         record.bindings.push(binding);
-        worker.r2o_yield_asking_to_own_plan(&updated);
+        worker.r2o_yield_asking_to_own_plan(&updated, None);
         assert!(tcp_cancel.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yield_asking_uses_an_acknowledged_ech_plan_with_a_matching_snapshot() {
+        use r2k_core::control;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let target = DiscoveryTarget {
+            host: "example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_ECH_TCP,
+            tcp_profile: control::TCP_PROFILE_TS,
+        };
+        let id = "ab".repeat(16);
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![r2o_controller::catalog::Plan {
+                    id: id.clone(),
+                    proto: "tls".into(),
+                    text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\n"),
+                    enabled: true,
+                    successes: 2,
+                    ..Default::default()
+                }],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: target.host.clone(),
+                    plan_id: id.clone(),
+                    level: 3,
+                    enabled: true,
+                    transport: 6,
+                    family: target.family,
+                    shape: control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile),
+                    tcp_profile: target.tcp_profile,
+                    verified_by: 6,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let key = super::r2o_discovery_task_key(&target);
+        worker.active.insert(key.clone(), target.clone());
+        worker.searches.lock().unwrap().update(
+            &target,
+            "спрашиваем коробку о свойствах",
+            0,
+            0,
+            "",
+            "",
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        worker
+            .active_cancels
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::clone(&cancel));
+        let binding_target = DiscoveryTarget {
+            shape: control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile),
+            ..target.clone()
+        };
+        let mut confirmation = super::CatalogConfirmation {
+            target: binding_target.clone(),
+            plan_id: id.clone(),
+            wire_id: [0xab; 16],
+            scoped: false,
+            partial: false,
+            confirmed_at: std::time::Instant::now(),
+        };
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(worker.remember_client_snapshot(
+            &target,
+            &r2o_test_tls_ech_client_hello(),
+            Some(true)
+        ));
+        assert!(worker.family_client_hello(&target).is_some());
+
+        worker.r2o_yield_asking_to_own_plan(&catalog, None);
+        assert!(!cancel.load(Ordering::Relaxed));
+        confirmation.target.endpoint = "198.51.100.80:8443".into();
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(!cancel.load(Ordering::Relaxed));
+        confirmation.target = binding_target.clone();
+        confirmation.target.tcp_profile = control::TCP_PROFILE_NO_TS;
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(!cancel.load(Ordering::Relaxed));
+        confirmation.target = binding_target;
+        confirmation.partial = true;
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(!cancel.load(Ordering::Relaxed));
+        confirmation.partial = false;
+        confirmation.plan_id = "cd".repeat(16);
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(!cancel.load(Ordering::Relaxed));
+        confirmation.plan_id = id;
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "действующий план ECH не перепланировал точную задачу"
+        );
+        assert!(worker.catalog_refreshes.lock().unwrap().remove(&key));
+        cancel.store(false, Ordering::Relaxed);
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&confirmation));
+        assert!(!cancel.load(Ordering::Relaxed));
     }
 
     #[test]
