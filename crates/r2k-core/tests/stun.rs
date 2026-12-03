@@ -46,7 +46,7 @@ fn parses_rfc5769_xor_mapped_v4_and_v6_addresses() {
 }
 
 #[test]
-fn проверка_stun_binding_совпадает_с_d2k() {
+fn проверка_stun_binding_проверяет_семейство_адреса_и_целостность_ответа() {
     let mut unrelated = RESPONSE_V4.to_vec();
     unrelated[8] ^= 1;
     let mut bare = RESPONSE_V4[..20].to_vec();
@@ -69,20 +69,6 @@ fn проверка_stun_binding_совпадает_с_d2k() {
             None => 0,
         };
         assert_eq!(actual, expected);
-        if let Some(oracle) = std::env::var_os("R2O_D2K_STUN_BINDING_ORACLE") {
-            use std::io::Write;
-            use std::process::{Command, Stdio};
-
-            let mut child = Command::new(oracle)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(message).unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(output.status.success());
-            assert_eq!(output.stdout, format!("{actual}\n").as_bytes());
-        }
     }
 }
 

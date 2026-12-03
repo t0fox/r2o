@@ -214,8 +214,7 @@ fn compose_all_at_once_accepts_an_empty_control_like_c() {
 }
 
 #[test]
-#[ignore = "C/Rust full measured-plan differential: run by scripts/test-plan-measured-cap-differential.sh"]
-fn d2o_arm_plan_measured_cap_differential_matches_c() {
+fn measured_arm_plan_respects_segment_capacity() {
     use r2o_controller::hello::sni_bounds;
 
     let trigger = Trigger::tls13("probe.example").unwrap();
@@ -421,9 +420,6 @@ fn d2o_arm_plan_measured_cap_differential_matches_c() {
     ));
     if let Ok(text) = result {
         output.push_str(&text);
-    }
-    if let Ok(path) = std::env::var("R2O_PLAN_MEASURED_OUTPUT") {
-        std::fs::write(path, &output).expect("write measured plan output");
     }
     assert!(output.contains("plan|badsum|0|1500|0\n"));
     assert!(output.contains("segment 1208\n"));

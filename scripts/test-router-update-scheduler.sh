@@ -13,44 +13,6 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-D2O_ROOT=${R2O_DONOR_ROOT:-${ROOT%/*}/d2o}
-D2O_UPDATE=$D2O_ROOT/files/d2k-update.sh
-[ -f "$D2O_UPDATE" ] || { echo "не найден D2O updater $D2O_UPDATE" >&2; exit 2; }
-tr -d '\r' < "$D2O_UPDATE" | sed -n '/^install_release() {/,$p' | sed '/^run() {/,$d' > "$TEMP/d2o-install.sh"
-grep -q '^install_release() {' "$TEMP/d2o-install.sh" || { echo "не удалось извлечь D2O update policy" >&2; exit 2; }
-(
-    WORK=$TEMP/d2o-work
-    # shellcheck disable=SC2034 # sourced updater functions consume this fixture variable
-    DOWNLOAD=https://example.test/download
-    mkdir -p "$WORK"
-    EVENTS=$TEMP/d2o-events
-    : > "$EVENTS"
-    now() { printf '1\n'; }
-    check() {
-        # shellcheck disable=SC2034 # sourced updater functions consume this fixture variable
-        check_error=
-        return 0
-    }
-    latest_id() { printf 'r2o-bad\n'; }
-    arch() { printf 'mipsel\n'; }
-    current_id() { printf 'r2o-good\n'; }
-    field() { [ "${1:-}" != bad_release ] || printf 'r2o-bad\n'; }
-    latest_sum() { printf '%064d\n' 0; }
-    fetch() { printf 'download\n' >> "$EVENTS"; return 1; }
-    finish() { printf 'finish:%s:%s\n' "$1" "$2" >> "$EVENTS"; }
-    . "$TEMP/d2o-install.sh"
-    if install_release auto; then
-        echo "D2O unexpectedly retried a release that previously failed runtime health" >&2
-        exit 1
-    fi
-    ! grep -q '^download$' "$EVENTS" || { echo "D2O downloaded a known-bad nightly release" >&2; exit 1; }
-    if install_release manual; then
-        echo "D2O download-failure fixture unexpectedly succeeded" >&2
-        exit 1
-    fi
-    grep -q '^download$' "$EVENTS" || { echo "D2O manual mode did not bypass bad_release" >&2; exit 1; }
-)
-
 cat > "$TEMP/manager" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@" > "$EVENTS"

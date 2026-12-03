@@ -393,72 +393,6 @@ fn loopback_probe_requires_target_failure_and_control_success_for_blocked() {
 }
 
 #[test]
-#[ignore = "run by test-d2o-shared-fixtures.sh with the rotating getaddrinfo fixture"]
-fn d2o_tls_response_dns_rotation_matches_c_probe() {
-    use std::net::Ipv4Addr;
-
-    let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = thread::spawn(move || {
-        let mut accepted = 0;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while accepted < 2 && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    accepted += 1;
-                    if stream.local_addr().unwrap().ip() == Ipv4Addr::new(127, 0, 0, 2) {
-                        stream
-                            .write_all(&record(22, &[2, 0, 0, 1, 0xaa, 14, 0, 0, 0]))
-                            .unwrap();
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("accept TLS response connection: {error}"),
-            }
-        }
-        accepted
-    });
-
-    let result = probe_response(
-        "r2o-response-rotate.test",
-        port,
-        "rotate.example",
-        ResponseOptions {
-            repeats: 1,
-            timeout: Duration::from_millis(250),
-            mark: None,
-        },
-    );
-    let accepted = server.join().unwrap();
-    let verdict = match result.verdict {
-        ResponseVerdict::NotApplicable => "not_applicable",
-        ResponseVerdict::Clear => "clear",
-        ResponseVerdict::Blocked => "blocked",
-        ResponseVerdict::Flaky => "flaky",
-    };
-    let output = format!(
-        "verdict={verdict} target={} control={}\n",
-        result.target, result.control
-    );
-    std::fs::write(
-        std::env::var_os("R2O_TLS_RESPONSE_DNS_ROTATION_OUTPUT")
-            .expect("set response comparison output path"),
-        output,
-    )
-    .unwrap();
-    println!(
-        "TLS_RESPONSE_DNS_ROTATION=verdict={verdict} target={} control={} accepted={accepted}",
-        result.target, result.control
-    );
-    assert_eq!(result.verdict, ResponseVerdict::Blocked);
-    assert_eq!(accepted, 2);
-    assert_eq!((result.target, result.control, result.probes), (0, 1, 2));
-}
-
-#[test]
 fn server_hello_without_server_hello_done_is_not_a_completed_response() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -709,7 +643,7 @@ fn d2o_shared_tls_response_vectors_match() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn d2o_tls_response_poll_interruption_matches_c_failure() {
+fn tls_response_poll_interruption_preserves_attempt_result() {
     extern "C" fn ignore_sigusr1(_: libc::c_int) {}
 
     let fixture: std::collections::HashMap<&'static str, &'static str> =
@@ -790,20 +724,10 @@ fn d2o_tls_response_poll_interruption_matches_c_failure() {
             6
         )
     );
-    if let Some(output_path) = std::env::var_os("R2O_TLS_RESPONSE_EINTR_OUTPUT") {
-        std::fs::write(
-            output_path,
-            format!(
-                "verdict=flaky target={} control={}\n",
-                result.target, result.control
-            ),
-        )
-        .expect("write normalized response result");
-    }
 }
 
 #[test]
-fn d2o_tls_response_full_probe_verdicts_match_c() {
+fn tls_response_uses_the_expected_outcome_after_full_probe() {
     let cases = [
         ("clear", ResponseVerdict::Clear, 3, 3),
         ("blocked", ResponseVerdict::Blocked, 0, 3),
@@ -811,7 +735,6 @@ fn d2o_tls_response_full_probe_verdicts_match_c() {
         ("not_applicable", ResponseVerdict::NotApplicable, 3, 0),
         ("unmeasured", ResponseVerdict::NotApplicable, 0, 0),
     ];
-    let mut output = String::new();
 
     for (scenario, expected_verdict, expected_target, expected_control) in cases {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback TLS response listener");
@@ -902,21 +825,6 @@ fn d2o_tls_response_full_probe_verdicts_match_c() {
             (expected_target, expected_control, 6),
             "scenario={scenario}"
         );
-
-        let verdict = match result.verdict {
-            ResponseVerdict::NotApplicable => "not_applicable",
-            ResponseVerdict::Clear => "clear",
-            ResponseVerdict::Blocked => "blocked",
-            ResponseVerdict::Flaky => "flaky",
-        };
-        output.push_str(&format!(
-            "{scenario} verdict={verdict} target={} control={} probes={}\n",
-            result.target, result.control, result.probes
-        ));
-    }
-
-    if let Some(output_path) = std::env::var_os("R2O_TLS_RESPONSE_PROBE_OUTPUT") {
-        std::fs::write(output_path, output).expect("write normalized TLS response results");
     }
 }
 struct AcceptAllClassifierBackend {
@@ -934,7 +842,7 @@ impl r2o_controller::classify::ProbeBackend for AcceptAllClassifierBackend {
 }
 
 #[test]
-fn d2o_tls_response_classifier_clear_follow_up_matches_c() {
+fn tls_response_updates_a_clear_classifier_result() {
     use r2o_controller::classify::{Accept, ClassifyOptions, Trigger, Verdict, run_with_backend};
 
     let cases = [
@@ -975,7 +883,6 @@ fn d2o_tls_response_classifier_clear_follow_up_matches_c() {
             false,
         ),
     ];
-    let mut output = String::new();
 
     for (
         case,
@@ -1080,25 +987,5 @@ fn d2o_tls_response_classifier_clear_follow_up_matches_c() {
             "case={case}"
         );
         assert_eq!(reason_visible, expected_reason_visible, "case={case}");
-
-        let response_name = match response.verdict {
-            ResponseVerdict::NotApplicable => "not_applicable",
-            ResponseVerdict::Clear => "clear",
-            ResponseVerdict::Blocked => "blocked",
-            ResponseVerdict::Flaky => "flaky",
-        };
-        output.push_str(&format!(
-            "{}|{}|{}|{}|{}|{}\n",
-            result.verdict.as_str(),
-            result.probes,
-            response_name,
-            response.target,
-            response.control,
-            u8::from(reason_visible)
-        ));
-    }
-
-    if let Some(output_path) = std::env::var_os("R2O_TLS_RESPONSE_CLASSIFY_OUTPUT") {
-        std::fs::write(output_path, output).expect("write classifier response results");
     }
 }

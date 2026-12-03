@@ -113,24 +113,6 @@ expect_status() {
     "$HELPER" status "$@" > "$WORK/status"
     grep -q "$pattern" "$WORK/status"
 }
-compare_d2k() {
-    [ -n "${R2O_PPE_D2K_ROOT:-}" ] || return 0
-    test "$(git -C "$R2O_PPE_D2K_ROOT" rev-parse HEAD)" = 2a98b72f10e2a542a7667a2413cad119bc69abf4
-    (
-        export D2K_PPE_TAG=r2o-ppe D2K_PPE_TCP_PORTS="${R2O_PPE_TCP_PORTS:-$PORTS}"
-        export D2K_PPE_UDP_PORTS="${R2O_PPE_UDP_PORTS:-0:65535}"
-        export D2K_PPE_HTTP_PORTS="${R2O_PPE_HTTP_PORTS:-$HTTP_KEEPALIVE_PORTS}"
-        sed -n '/^_d2k_ppe_rules() {/,/^}/p' "$R2O_PPE_D2K_ROOT/files/d2k-ppe-deoffload.sh" >"$WORK/donor.sh"
-        export D2K_PPE_CONNSKIP=30 D2K_PPE_HTTP_CONNSKIP=1000000 D2K_PPE_TARGET=PPE
-        # shellcheck disable=SC1091
-        . "$WORK/donor.sh"
-        _d2k_ppe_rules | sed 's/^/-A /; s/|/ /' | sort > "$WORK/expected"
-    )
-    for family in 4 6; do
-        ppe "$family" | sort | diff -u "$WORK/expected" -
-    done
-}
-
 expect_status 'target=present.*ipv4_rules=missing(0/8).*lan_coverage=unverified'
 if DROP_CAPTURE_HOOK=1 platform up; then
     echo 'firewall up accepted a missing inbound NFQUEUE hook' >&2
@@ -159,7 +141,6 @@ FAIL_RESTORE=addrtype platform up
 test "$(cat "$fastnat")" = 0
 test "$(cat "$journal")" = 1
 grep -q '255\.255\.255\.255 -j RETURN' "$WORK/4mangle"
-compare_d2k
 for family in 4 6; do
     grep -q -- '^-A R2O_OUT -p udp -m multiport --dports 53,853 -m mark ! --mark 46 -j RETURN$' "$WORK/${family}mangle"
     grep -q -- '^-A R2O_IN -p udp -m multiport --sports 53,853 -j RETURN$' "$WORK/${family}mangle"
@@ -253,7 +234,6 @@ printf 'PPE\n' > "$proc/net/ip6_tables_targets"
 export PORTS=443,8443 R2O_PPE_UDP_PORTS=1:65535 R2O_PPE_HTTP_PORTS=8080
 printf '0\n' > "$fastnat"
 platform up
-compare_d2k
 test "$(cat "$journal")" = 0
 platform down
 test "$(cat "$fastnat")" = 0

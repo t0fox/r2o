@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare D2O/R2O OpenWrt init waiter lifecycle through real procd in QEMU.
+"""Проверить жизненный цикл службы R2O в настоящем procd через QEMU.
 
-Run in WSL with R2O_OPENWRT_QEMU_KERNEL, R2O_DONOR_ROOT, and
-R2O_QEMU_ARTIFACT_DIR pointing to files/directories on E:.
+При запуске в WSL укажите пути на E: в R2O_OPENWRT_QEMU_KERNEL и
+R2O_QEMU_ARTIFACT_DIR.
 """
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ import stat
 import subprocess
 import tempfile
 import time
-
-D2O_REVISION = "a63d9641f4e00aa35fa1e5ccbda47bb5f310c0fe"
 
 
 def require_on_e(path: pathlib.Path, label: str) -> pathlib.Path:
@@ -84,14 +82,13 @@ class Guest:
 
 def trace_lines(output: str) -> list[str]:
     return [line.strip() for line in output.splitlines() if line.strip() in {
-        "R2O:start", "R2O:stop", "D2O:start", "D2O:stop"
+        "R2O:start", "R2O:stop"
     }]
 
 
 def main() -> int:
     repo = pathlib.Path(__file__).resolve().parents[1]
     kernel = require_on_e(pathlib.Path(os.environ["R2O_OPENWRT_QEMU_KERNEL"]), "QEMU kernel")
-    donor = require_on_e(pathlib.Path(os.environ["R2O_DONOR_ROOT"]), "clean D2O checkout")
     artifacts = require_on_e(pathlib.Path(os.environ["R2O_QEMU_ARTIFACT_DIR"]), "artifact directory")
     artifacts.mkdir(parents=True, exist_ok=True)
     qemu = shutil.which("qemu-system-aarch64")
@@ -100,14 +97,10 @@ def main() -> int:
     if not kernel.is_file():
         raise SystemExit(f"QEMU kernel not found: {kernel}")
 
-    donor_revision = subprocess.check_output(["git", "-C", str(donor), "rev-parse", "HEAD"], text=True).strip()
-    if donor_revision != D2O_REVISION:
-        raise SystemExit(f"expected clean D2O {D2O_REVISION}, got {donor_revision}")
-    donor_script = donor / "files" / "d2k-openwrt-init"
     r2o_script = repo / "router" / "openwrt-init"
     today = time.strftime("%Y-%m-%d")
-    serial_log = artifacts / f"r2o-procd-differential-{today}.log"
-    qemu_log = artifacts / f"r2o-procd-differential-{today}-qemu.log"
+    serial_log = artifacts / f"r2o-procd-lifecycle-{today}.log"
+    qemu_log = artifacts / f"r2o-procd-lifecycle-{today}-qemu.log"
     serial_log.unlink(missing_ok=True)
     qemu_log.unlink(missing_ok=True)
 
@@ -116,8 +109,6 @@ def main() -> int:
         entries = [
             ("etc/init.d/r2o", r2o_script.read_bytes(), stat.S_IFREG | 0o755),
             ("etc/rc.d/S99r2o", b"../init.d/r2o", stat.S_IFLNK | 0o777),
-            ("etc/init.d/d2k", donor_script.read_bytes().replace(b"\r\n", b"\n"), stat.S_IFREG | 0o755),
-            ("etc/rc.d/S99d2k", b"../init.d/d2k", stat.S_IFLNK | 0o777),
         ]
         archive = b"".join(cpio_entry(name, data, mode, index + 1)
                            for index, (name, data, mode) in enumerate(entries))
@@ -156,54 +147,50 @@ def main() -> int:
             boot = guest.read_until(b"~#", 15)
             if b"OpenWrt 25.12.5" not in boot:
                 raise AssertionError("expected the pinned OpenWrt 25.12.5 initramfs image")
-            print("OpenWrt 25.12.5 procd booted; D2O and R2O init scripts are installed.")
-            # The serial console appears during preinit, before procd starts rc.d services.
+            print("OpenWrt 25.12.5 запустил procd с установленной службой R2O.")
+            # Консоль появляется до автоматического запуска служб из rc.d.
             autostarted = guest.command(
-                "wait for cold-boot waiters",
-                "i=0; while [ \"$i\" -lt 35 ] && ! { ps w | grep -q '[r]2o boot_wait' && ps w | grep -q '[d]2k boot_wait'; }; "
+                "wait for cold-boot worker",
+                "i=0; while [ \"$i\" -lt 35 ] && ! ps w | grep -q '[r]2o boot_wait'; "
                 "do i=$((i + 1)); sleep 1; done; "
                 "ps w | grep '[b]oot_wait' || echo NO_BOOT_WAITERS",
                 timeout=40,
             )
-            if (
-                "/etc/init.d/r2o boot_wait" not in autostarted
-                or "/etc/init.d/d2k boot_wait" not in autostarted
-            ):
-                raise AssertionError("OpenWrt cold boot must start both rc.d waiters automatically")
+            if "/etc/init.d/r2o boot_wait" not in autostarted:
+                raise AssertionError("OpenWrt cold boot must start the R2O worker automatically")
 
             workers = guest.command(
-                "start waiters through rc.d links",
-                '/etc/rc.d/S99r2o start; /etc/rc.d/S99d2k start; sleep 1; ps w | grep "[b]oot_wait"',
+                "start the worker through rc.d",
+                '/etc/rc.d/S99r2o start; sleep 1; ps w | grep "[b]oot_wait"',
             )
-            if "/etc/init.d/r2o boot_wait" not in workers or "/etc/init.d/d2k boot_wait" not in workers:
-                raise AssertionError("both rc.d entries must start their procd waiters")
+            if "/etc/init.d/r2o boot_wait" not in workers:
+                raise AssertionError("the R2O rc.d entry must start its procd worker")
             detached_waiters = guest.command(
-                "detach both waiters before /opt appears",
-                '/etc/init.d/r2o detach; echo R2O_DETACH_RC=$?; '
-                '/etc/init.d/d2k detach; echo D2O_DETACH_RC=$?; sleep 1; '
+                "detach the worker before /opt appears",
+                '/etc/init.d/r2o detach && echo R2O_DETACHED; sleep 1; '
                 'ps w | grep "[b]oot_wait" || echo NO_BOOT_WORKERS',
             )
-            if "R2O_DETACH_RC=0" not in detached_waiters or "D2O_DETACH_RC=0" not in detached_waiters:
-                raise AssertionError(f"detach must be exposed by both init scripts: {detached_waiters[-1000:]}")
-            if "NO_BOOT_WORKERS" not in detached_waiters:
-                raise AssertionError("detach must cancel both pending boot waiters")
+            if "R2O_DETACHED" not in detached_waiters.splitlines():
+                raise AssertionError(f"detach must succeed: {detached_waiters[-1000:]}")
+            if "NO_BOOT_WORKERS" not in detached_waiters.splitlines():
+                raise AssertionError("detach must cancel the pending boot worker")
 
             restarted_waiters = guest.command(
-                "restart detached waiters",
-                '/etc/rc.d/S99r2o start; /etc/rc.d/S99d2k start; sleep 1; '
+                "restart the detached worker",
+                '/etc/rc.d/S99r2o start; sleep 1; '
                 'ps w | grep "[b]oot_wait"',
             )
-            if "/etc/init.d/r2o boot_wait" not in restarted_waiters or "/etc/init.d/d2k boot_wait" not in restarted_waiters:
-                raise AssertionError("detached waiters must be startable again")
+            if "/etc/init.d/r2o boot_wait" not in restarted_waiters:
+                raise AssertionError("the detached worker must be startable again")
             stopped_waiters = guest.command(
-                "stop restarted waiters before /opt appears",
-                '/etc/init.d/r2o stop; /etc/init.d/d2k stop; sleep 1; '
+                "stop the restarted worker before /opt appears",
+                '/etc/init.d/r2o stop; sleep 1; '
                 'ps w | grep "[b]oot_wait" || echo NO_BOOT_WORKERS',
             )
-            if "NO_BOOT_WORKERS" not in stopped_waiters:
-                raise AssertionError("stop must cancel both pending boot waiters")
+            if "NO_BOOT_WORKERS" not in stopped_waiters.splitlines():
+                raise AssertionError("stop must cancel the pending boot worker")
 
-            guest.command("prepare /opt fixtures", "mkdir -p /opt/etc/init.d /opt/r2o /opt/d2k")
+            guest.command("prepare /opt fixtures", "mkdir -p /opt/etc/init.d /opt/r2o")
             guest.command(
                 "install R2O service fixture",
                 "cat > /opt/etc/init.d/S99r2o <<'SH'\n"
@@ -220,84 +207,66 @@ def main() -> int:
                 "SH\nchmod 755 /opt/etc/init.d/S99r2o",
             )
             guest.command(
-                "install D2O service fixture",
-                "cat > /opt/etc/init.d/S99d2k <<'SH'\n"
-                "#!/bin/sh\n"
-                "case \"${1:-}\" in\n"
-                "  start) : > /tmp/r2o-procd-d2o-alive; echo D2O:start >> /tmp/d2o-procd-trace ;;\n"
-                "  stop) rm -f /tmp/r2o-procd-d2o-alive; echo D2O:stop >> /tmp/d2o-procd-trace ;;\n"
-                "  *) exit 2 ;;\n"
-                "esac\n"
-                "SH\nchmod 755 /opt/etc/init.d/S99d2k",
-            )
-            guest.command(
                 "install manager and config",
                 'printf "%s\\n" "#!/bin/sh" "exit 0" > /opt/r2o/r2o-manager; '
-                'chmod 755 /opt/r2o/r2o-manager; : > /opt/r2o/config; : > /opt/d2k/config',
+                'chmod 755 /opt/r2o/r2o-manager; : > /opt/r2o/config',
             )
             canceled = guest.command(
                 "canceled waiters do not start late",
-                "test ! -e /tmp/r2o-procd-trace && test ! -e /tmp/d2o-procd-trace "
-                "&& echo CANCELLED_NO_LATE_START",
+                "test ! -e /tmp/r2o-procd-trace && echo CANCELLED_NO_LATE_START",
             )
-            if "CANCELLED_NO_LATE_START" not in canceled:
+            if "CANCELLED_NO_LATE_START" not in canceled.splitlines():
                 raise AssertionError("a canceled waiter must not start after /opt appears")
 
             started = guest.command(
                 "restart with delayed /opt ready",
-                "/etc/rc.d/S99r2o start; /etc/rc.d/S99d2k start; sleep 3; "
-                "cat /tmp/r2o-procd-trace /tmp/d2o-procd-trace",
+                "/etc/rc.d/S99r2o start; sleep 3; cat /tmp/r2o-procd-trace",
             )
-            if trace_lines(started) != ["R2O:start", "D2O:start"]:
-                raise AssertionError(f"start traces differ or repeated: {trace_lines(started)}")
+            if trace_lines(started) != ["R2O:start"]:
+                raise AssertionError(f"expected one start: {trace_lines(started)}")
             stopped = guest.command(
-                "stop both and check no repeated start",
-                "/etc/init.d/r2o stop; /etc/init.d/d2k stop; sleep 3; "
-                "cat /tmp/r2o-procd-trace /tmp/d2o-procd-trace",
+                "stop R2O and check no repeated start",
+                "/etc/init.d/r2o stop; sleep 3; cat /tmp/r2o-procd-trace",
             )
-            expected = ["R2O:start", "R2O:stop", "D2O:start", "D2O:stop"]
+            expected = ["R2O:start", "R2O:stop"]
             if trace_lines(stopped) != expected:
-                raise AssertionError(f"expected one start/stop per side: {trace_lines(stopped)}")
+                raise AssertionError(f"expected one start/stop: {trace_lines(stopped)}")
 
             guest.command(
                 "prepare recovery traces",
-                ": > /tmp/r2o-procd-trace; : > /tmp/d2o-procd-trace; "
-                "rm -f /tmp/r2o-procd-r2o-alive /tmp/r2o-procd-d2o-alive",
+                ": > /tmp/r2o-procd-trace; rm -f /tmp/r2o-procd-r2o-alive",
             )
             recovery_start = guest.command(
                 "start short R2O recovery monitor",
-                "R2O_RECOVERY_INTERVAL=1 /etc/rc.d/S99r2o start; /etc/rc.d/S99d2k start; sleep 2; "
-                "cat /tmp/r2o-procd-trace /tmp/d2o-procd-trace",
+                "R2O_RECOVERY_INTERVAL=1 /etc/rc.d/S99r2o start; sleep 2; cat /tmp/r2o-procd-trace",
             )
-            if trace_lines(recovery_start) != ["R2O:start", "D2O:start"]:
+            if trace_lines(recovery_start) != ["R2O:start"]:
                 raise AssertionError(f"service recovery setup unexpectedly repeated starts: {trace_lines(recovery_start)}")
 
             recovery = guest.command(
-                "recover an R2O engine crash without restarting D2O",
-                "rm -f /tmp/r2o-procd-r2o-alive /tmp/r2o-procd-d2o-alive; "
+                "recover an R2O engine crash",
+                "rm -f /tmp/r2o-procd-r2o-alive; "
                 "i=0; while [ \"$i\" -lt 8 ] && [ ! -e /tmp/r2o-procd-r2o-alive ]; "
                 "do sleep 1; i=$((i + 1)); done; "
                 "test -e /tmp/r2o-procd-r2o-alive && echo R2O_AUTO_RECOVERED; "
-                "test ! -e /tmp/r2o-procd-d2o-alive && echo D2O_ONE_SHOT; "
-                "cat /tmp/r2o-procd-trace /tmp/d2o-procd-trace",
+                "cat /tmp/r2o-procd-trace",
                 timeout=15,
             )
-            if "R2O_AUTO_RECOVERED" not in recovery or "D2O_ONE_SHOT" not in recovery:
-                raise AssertionError(f"procd did not automatically recover only R2O: {recovery[-1200:]}")
-            if trace_lines(recovery) != ["R2O:start", "R2O:start", "D2O:start"]:
+            if "R2O_AUTO_RECOVERED" not in recovery.splitlines():
+                raise AssertionError(f"procd did not automatically recover R2O: {recovery[-1200:]}")
+            if trace_lines(recovery) != ["R2O:start", "R2O:start"]:
                 raise AssertionError(f"unexpected automatic recovery trace: {trace_lines(recovery)}")
 
             recovery_stopped = guest.command(
                 "stop the recovery worker",
-                "/etc/init.d/r2o stop; /etc/init.d/d2k stop; sleep 1; "
-                "cat /tmp/r2o-procd-trace /tmp/d2o-procd-trace",
+                "/etc/init.d/r2o stop; sleep 1; cat /tmp/r2o-procd-trace",
             )
-            expected = ["R2O:start", "R2O:start", "R2O:stop", "D2O:start", "D2O:stop"]
+            expected = ["R2O:start", "R2O:start", "R2O:stop"]
             if trace_lines(recovery_stopped) != expected:
-                raise AssertionError(f"stop must cancel recovery before stopping each engine: {trace_lines(recovery_stopped)}")
+                raise AssertionError(f"stop must cancel recovery before stopping R2O: {trace_lines(recovery_stopped)}")
 
-            print("OpenWrt ARM64 procd recovers an R2O crash after /opt start and keeps D2O's one-shot lifecycle unchanged.")
-            print(f"D2O={donor_revision}; R2O=" + subprocess.check_output(
+            print("OpenWrt ARM64 procd восстановил службу R2O после сбоя.")
+            print("R2O=" + subprocess.check_output(
                 ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip())
             print(f"serial log: {serial_log}")
             print(f"QEMU log: {qemu_log}")

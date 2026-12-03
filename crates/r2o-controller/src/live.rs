@@ -1786,50 +1786,6 @@ mod tests {
         assert!(!outcomes.has_recipes());
     }
 
-    /// C/Rust differential: C-стенд вызывает production `level_name`
-    /// из sched.c; Rust — production `live::level_name`.
-    #[test]
-    fn level_name_differential_matches_c() {
-        let Some(path) = std::env::var_os("R2O_LEVEL_NAME_DIFF_OUTPUT") else {
-            return;
-        };
-        let mut output = String::new();
-        for level in -2..=7 {
-            output.push_str(&format!("{level} {}\n", super::level_name(level)));
-        }
-        std::fs::write(path, &output).unwrap();
-        print!("{output}");
-    }
-
-    /// C/Rust differential: C-стенд вызывает production `signal_human`
-    /// из sched.c; Rust — production `live::signal_human`.
-    #[test]
-    fn signal_human_differential_matches_c() {
-        let Some(path) = std::env::var_os("R2O_SIGNAL_HUMAN_DIFF_OUTPUT") else {
-            return;
-        };
-        let cases: [(&str, i32, u8, i32, u8, u16); 9] = [
-            ("rst", 0, 55, -7, 0x88, 12_345),
-            ("volume", 40, 0, 0, 0, 0),
-            ("rx-volume", 19, 0, 0, 0, 0),
-            ("rx-volume-wire", 23, 0, 0, 0, 0),
-            ("silent", 0, 0, 0, 0, 0),
-            ("repeat", 0, 0, 0, 0, 0),
-            ("unknown-kind", 0, 0, 0, 0, 0),
-            ("rst", 0, 0, i32::MIN, 255, 65_535),
-            ("volume", -1, 0, i32::MAX, 0, 0),
-        ];
-        let mut output = String::new();
-        for (kind, volume, ttl, ttl_delta, tos, ipid) in cases {
-            output.push_str(&super::signal_human(
-                kind, volume, ttl, ttl_delta, tos, ipid,
-            ));
-            output.push('\n');
-        }
-        std::fs::write(path, &output).unwrap();
-        print!("{output}");
-    }
-
     #[test]
     fn recipe_summary_reads_the_existing_bounded_index_without_a_second_history() {
         use crate::discovery::outcomes::{

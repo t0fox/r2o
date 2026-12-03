@@ -34,25 +34,3 @@ pub fn r2o_sched_say(line: &str) {
     println!("{}", r2o_sched_say_at(now, line));
     let _ = std::io::stdout().flush();
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::r2o_sched_say_at;
-
-    /// C/Rust differential: C-стенд вызывает production `sched_say` из
-    /// d2kc.c и печатает окно `time(NULL)` до/после. Скрипт передаёт epoch,
-    /// в котором окно не пересекло границу секунды, и сравнивает строку.
-    #[test]
-    fn sched_say_matches_c() {
-        let Some(path) = std::env::var_os("R2O_SCHED_SAY_DIFF_OUTPUT") else {
-            return;
-        };
-        let epoch: i64 = std::env::var("R2O_SCHED_SAY_EPOCH")
-            .expect("R2O_SCHED_SAY_EPOCH")
-            .parse()
-            .expect("epoch");
-        let line = r2o_sched_say_at(epoch, "планировщик: строка журнала");
-        std::fs::write(path, format!("{line}\n")).unwrap();
-        print!("{line}\n");
-    }
-}

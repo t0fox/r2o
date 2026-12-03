@@ -1478,8 +1478,7 @@ fn http_portal_and_response_bodies_match_donor_shapes() {
 }
 
 #[test]
-#[ignore = "запускается с C-оракулом через test-ip-udp-endpoint-differential.sh"]
-fn d2k_udp_endpoint_совпадает_по_ipv4_и_ipv6() {
+fn адресные_команды_udp_и_dns_кодируются_для_ipv4_и_ipv6() {
     use r2k_core::control::{
         COMMAND_DEL_ADDR_PROBE, COMMAND_DEL_ENDPOINT, COMMAND_SET_DNS_ENDPOINT,
         COMMAND_SET_DNS_PROBE, COMMAND_SET_ENDPOINT, COMMAND_SET_ENDPOINT_BOUND, ENDPOINT_KEY_LEN,
@@ -1489,7 +1488,6 @@ fn d2k_udp_endpoint_совпадает_по_ipv4_и_ipv6() {
         encode_set_endpoint, encode_set_endpoint_bound, read_frame,
     };
 
-    let mut actual = String::new();
     for endpoint in ["192.0.2.7:853", "[2001:db8::7]:854"] {
         let endpoint: std::net::SocketAddr = endpoint.parse().unwrap();
         let set = encode_set_endpoint(endpoint, SHAPE_QUIC, &[0xaa, 0xbb]).unwrap();
@@ -1507,11 +1505,6 @@ fn d2k_udp_endpoint_совпадает_по_ipv4_и_ipv6() {
                 decode_endpoint_key(&frame.body[..ENDPOINT_KEY_LEN]),
                 Some((endpoint, shape))
             );
-            for byte in frame.body {
-                use std::fmt::Write;
-                write!(actual, "{byte:02x}").unwrap();
-            }
-            actual.push('\n');
         }
         let question = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
         let source = std::net::SocketAddr::new(endpoint.ip(), 52001);
@@ -1520,27 +1513,16 @@ fn d2k_udp_endpoint_совпадает_по_ipv4_и_ipv6() {
                 .unwrap();
         let frame = read_frame(&mut wire.as_slice()).unwrap();
         assert_eq!(frame.kind, COMMAND_SET_DNS_PROBE);
-        for byte in frame.body {
-            use std::fmt::Write;
-            write!(actual, "{byte:02x}").unwrap();
-        }
-        actual.push('\n');
         let wire =
             encode_set_dns_endpoint(endpoint, question.len() as u16, &[0xaa, 0xbb], [0x5a; 16])
                 .unwrap();
-        let mut frame = read_frame(&mut wire.as_slice()).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap();
         assert_eq!(frame.kind, COMMAND_SET_DNS_ENDPOINT);
         assert_eq!(
             decode_endpoint_key(&frame.body[..ENDPOINT_KEY_LEN]),
             Some((endpoint, SHAPE_DNS_PROBE))
         );
-        // У D2K форма DNS — 9; этот код в R2O занят TLS 1.2 без TS.
-        frame.body[17] = 9;
-        for byte in frame.body {
-            use std::fmt::Write;
-            write!(actual, "{byte:02x}").unwrap();
-        }
-        actual.push('\n');
+
         let mut tcp = (question.len() as u16).to_be_bytes().to_vec();
         tcp.extend_from_slice(question);
         let set = encode_set_dns_tcp_probe(source, endpoint, 1000, &[0xaa, 0xbb], [0x5a; 16], &tcp)
@@ -1549,11 +1531,6 @@ fn d2k_udp_endpoint_совпадает_по_ipv4_и_ipv6() {
         for (wire, kind) in [(set, COMMAND_SET_DNS_PROBE), (del, COMMAND_DEL_ADDR_PROBE)] {
             let frame = read_frame(&mut wire.as_slice()).unwrap();
             assert_eq!(frame.kind, kind);
-            for byte in frame.body {
-                use std::fmt::Write;
-                write!(actual, "{byte:02x}").unwrap();
-            }
-            actual.push('\n');
         }
         let wire = encode_set_dns_endpoint_for_transport(
             endpoint,
@@ -1563,26 +1540,17 @@ fn d2k_udp_endpoint_совпадает_по_ipv4_и_ipv6() {
             [0x5a; 16],
         )
         .unwrap();
-        let mut frame = read_frame(&mut wire.as_slice()).unwrap();
+        let frame = read_frame(&mut wire.as_slice()).unwrap();
         assert_eq!(frame.kind, COMMAND_SET_DNS_ENDPOINT);
         assert_eq!(
             decode_endpoint_key(&frame.body[..ENDPOINT_KEY_LEN]),
             Some((endpoint, SHAPE_DNS_TCP))
         );
-        // У D2K код формы общий для UDP и TCP.
-        frame.body[17] = 9;
-        for byte in frame.body {
-            use std::fmt::Write;
-            write!(actual, "{byte:02x}").unwrap();
-        }
-        actual.push('\n');
+
         let mut invalid = endpoint;
         invalid.set_port(0);
         assert!(encode_set_endpoint(invalid, SHAPE_QUIC, &[0xaa, 0xbb]).is_err());
     }
-    let oracle =
-        std::fs::read_to_string(std::env::var_os("R2O_D2K_UDP_ENDPOINT_TRACE").unwrap()).unwrap();
-    assert_eq!(actual, oracle);
 }
 
 #[test]

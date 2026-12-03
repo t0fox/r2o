@@ -2,29 +2,10 @@
 set -eu
 
 r2o_root=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
-d2o_root=${R2O_DONOR_ROOT:-${r2o_root%/*}/d2o}
-expected_d2o_sha=a63d9641f4e00aa35fa1e5ccbda47bb5f310c0fe
-actual_d2o_sha=$(git -C "$d2o_root" rev-parse HEAD)
-[ "$actual_d2o_sha" = "$expected_d2o_sha" ] || {
-    printf 'Expected d2o %s, got %s\n' "$expected_d2o_sha" "$actual_d2o_sha" >&2
-    exit 2
-}
-d2o_service=$d2o_root/files/S99d2k
-grep -Fq -- '--mark "$PROBE_MARK"' "$d2o_service" || {
-    echo "D2O controller startup no longer uses PROBE_MARK; update this differential case" >&2
-    exit 2
-}
-grep -Fq 'legacy_stats=${STATS_SEC:-900}' "$d2o_service" || {
-    echo "D2O datapath startup no longer uses its 900-second service stats default" >&2
-    exit 2
-}
-d2o_default_probe_mark=$(awk -F= '$1 == "PROBE_MARK" { gsub(/\r/, "", $2); print $2; exit }' "$d2o_service")
 r2o_default_probe_mark=$(awk -F= '$1 == "PROBE_MARK" { gsub(/\r/, "", $2); print $2; exit }' "$r2o_root/router/config.default")
-d2o_default_probe_mark=$(printf '%d' "$d2o_default_probe_mark")
 r2o_default_probe_mark=$(printf '%d' "$r2o_default_probe_mark")
-[ "$r2o_default_probe_mark" = "$d2o_default_probe_mark" ] || {
-    printf 'D2O default PROBE_MARK is %s; R2O config.default uses %s\n' \
-        "$d2o_default_probe_mark" "$r2o_default_probe_mark" >&2
+[ "$r2o_default_probe_mark" = 46 ] || {
+    printf 'Ожидалась метка PROBE_MARK=46 в config.default, получено %s\n' "$r2o_default_probe_mark" >&2
     exit 1
 }
 r2o_temp=$(mktemp -d)
@@ -67,7 +48,13 @@ printf '2000 1\n2001 1\n' >"$r2o_temp/proc/net/netfilter/nfnetlink_queue"
 cat >"$r2o_temp/manager" <<'EOF'
 #!/bin/sh
 set -eu
-[ "${1:-}" = exec ] || exit 2
+case "${1:-}" in
+    update-recover)
+        [ "$#" -eq 3 ] && [ "$2" = --root ] && [ "$3" = "$R2O_DIR" ]
+        exit $? ;;
+    exec) ;;
+    *) exit 2 ;;
+esac
 shift
 component=
 root=
@@ -79,6 +66,14 @@ while [ "$#" -gt 0 ]; do
         *) exit 2 ;;
     esac
 done
+case "$component:${1:-}" in
+    r2o-manager:link-active-applets)
+        [ "$#" -eq 3 ] && [ "$2" = --root ] && [ "$3" = "$root" ]
+        exit $? ;;
+    r2o-telegram:--remove-meta-dns)
+        [ "$#" -eq 1 ]
+        exit $? ;;
+esac
 printf '%s' "$component" >>"$R2O_LAUNCHES"
 for argument do printf '|%s' "$argument" >>"$R2O_LAUNCHES"; done
 printf '\n' >>"$R2O_LAUNCHES"
@@ -102,7 +97,7 @@ case "${1:-}" in
         printf '<%s>\n' "${R2O_IPV6_ENABLED_RUNTIME-unset}" >>"$R2O_UP_RUNTIME_TRACE"
         exit 0
         ;;
-    down|status|flowoffload-ensure|flowoffload-restore) exit 0 ;;
+    down|rst-down|status|event|flowoffload-ensure|flowoffload-restore) exit 0 ;;
     *) exit 2 ;;
 esac
 EOF
@@ -158,6 +153,10 @@ grep -Fxq '<>' "$r2o_temp/up-runtime" || {
 }
 R2O_IPV6_TEST_CAPABILITY=0 r2o_run_service status >"$r2o_temp/status-fallback"
 grep -Fq 'IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4' "$r2o_temp/status-fallback"
+R2O_IPV6_TEST_CAPABILITY=0 r2o_run_service engine-stop
+
+: >"$r2o_temp/launches"
+r2o_run_service engine-start
 
 r2o_mark=$(printf '%d' 0xffffaaa)
 r2o_mask=$(printf '%d' 0xffffff00)
@@ -187,13 +186,13 @@ grep -Fq '|--serve6|' "$r2o_temp/launches"
 grep -Fq "|--probe-mark|46|--only-mark|$r2o_mark/$r2o_mask" "$r2o_temp/launches"
 grep -Fq '|--discover|--mark|46|--measure-mark|47|--live4|' "$r2o_temp/launches" || {
     cat "$r2o_temp/launches" >&2
-    echo "R2O controller probe mark diverges from D2O PROBE_MARK" >&2
+    echo "Контроллер не получил штатные метки 46 и 47" >&2
     exit 1
 }
 grep -Fq '|--r2o-flow-capacity|64' "$r2o_temp/launches"
 grep -Fq '|--stats|900' "$r2o_temp/launches" || {
     cat "$r2o_temp/launches" >&2
-    echo "R2O datapath stats interval must match the D2O service default" >&2
+    echo "Датапат не получил штатный интервал статистики 900 секунд" >&2
     exit 1
 }
 [ -s "$r2o_temp/root/run/r2o-datapath.pid" ]
@@ -270,12 +269,12 @@ r2o_run_service engine-start
 }
 grep -Fq '|--probe-mark|46|' "$r2o_temp/launches" || {
     cat "$r2o_temp/launches" >&2
-    echo "service startup without PROBE_MARK must use the D2O default 46" >&2
+    echo "Служба без PROBE_MARK должна использовать метку 46" >&2
     exit 1
 }
 grep -Fq '|--discover|--mark|46|--measure-mark|47|--live4|' "$r2o_temp/launches" || {
     cat "$r2o_temp/launches" >&2
-    echo "service startup without PROBE_MARK did not pass the D2O default to controller" >&2
+    echo "Служба без PROBE_MARK не передала контроллеру штатные метки 46 и 47" >&2
     exit 1
 }
 r2o_run_service engine-start

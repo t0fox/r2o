@@ -3894,26 +3894,6 @@ mod tests {
         }
     }
 
-    /// C/Rust differential: `worker_type` (core/sched.c:6026-6034) для
-    /// JOB_NONE/CLASSIFY/CONTACT/VERIFY/VOICE/DNS_HEALTH и неизвестных кодов.
-    #[test]
-    fn worker_type_matches_c() {
-        let Some(path) = std::env::var_os("R2O_WORKER_TYPE_DIFF_OUTPUT") else {
-            return;
-        };
-        let mut output = String::new();
-        for job in [0_u8, 1, 2, 3, 4, 5, 6, 255] {
-            for transport in [6_u8, 17] {
-                output.push_str(&format!(
-                    "{job},{transport},{}\n",
-                    super::r2o_worker_type_for_c(job, transport)
-                ));
-            }
-        }
-        std::fs::write(path, &output).unwrap();
-        print!("{output}");
-    }
-
     #[test]
     fn worker_oldest_reports_real_worker_types() {
         use super::{R2oWorkerType, r2o_worker_type};

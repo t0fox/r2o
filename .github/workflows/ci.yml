@@ -145,16 +145,8 @@ jobs:
             exit 1
           fi
           failed=()
-          skipped=0
           for test in "${tests[@]}"; do
             test_name=${test##*/}
-            # Дифференциальные сценарии требуют внешнего чекаута D2O. Они
-            # остаются в репозитории, но CI от донора не зависит: без
-            # R2O_DONOR_ROOT такие файлы пропускаются.
-            if grep -qE 'R2O_DONOR_ROOT|D2O_DONOR|/d2o|d2o-current|d2o-a378' "$test"; then
-              skipped=$((skipped + 1))
-              continue
-            fi
             echo "::group::$test"
             test_shell='sh'
             if [ "$test_name" = test-router-openwrt-init.sh ]; then
@@ -173,7 +165,6 @@ jobs:
             fi
             echo "::endgroup::"
           done
-          echo "Пропущено из-за отсутствия донора D2O: $skipped"
           if [ "${#failed[@]}" -gt 0 ]; then
             printf '::error::Ошибки сценариев роутера: %s\n' "${failed[*]}"
             exit 1

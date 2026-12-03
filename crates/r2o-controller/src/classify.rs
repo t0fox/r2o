@@ -4346,24 +4346,6 @@ mod probes_word_tests {
 
 #[cfg(test)]
 mod verdict_name_tests {
-    /// C/Rust differential: `verdict_name` (`core/sched.c:1681-1694`) на всех
-    /// 11 кодах `d2k_verdict` и трёх неизвестных значениях.
-    #[test]
-    fn verdict_name_matches_c() {
-        let Some(path) = std::env::var_os("R2O_VERDICT_NAME_DIFF_OUTPUT") else {
-            return;
-        };
-        let mut output = String::new();
-        for code in [0_u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 255] {
-            output.push_str(&format!(
-                "{code}\t{}\n",
-                super::r2o_sched_verdict_name(code)
-            ));
-        }
-        std::fs::write(path, &output).unwrap();
-        print!("{output}");
-    }
-
     #[test]
     fn new_verdict_classes_carry_c_codes_and_names() {
         use super::{Verdict, r2o_sched_verdict_name_for};
@@ -4379,47 +4361,6 @@ mod verdict_name_tests {
         );
         assert_eq!(Verdict::NoQuic.as_str(), "no_quic");
         assert_eq!(Verdict::LocalAddress.as_str(), "local_address");
-    }
-}
-
-#[cfg(test)]
-mod props_text_tests {
-    use super::{DpiProps, TriState};
-
-    /// C/Rust differential: C-стенд `props_text` перебирает все 3^5 векторов
-    /// и передаёт текст через файл; Rust строит тот же текст production
-    /// `r2o_props_text`.
-    #[test]
-    fn props_text_matches_c() {
-        let Some(path) = std::env::var_os("R2O_PROPS_TEXT_DIFF_OUTPUT") else {
-            return;
-        };
-        let values = [TriState::Unset, TriState::True, TriState::False];
-        let mut output = String::new();
-        for (a, left_overlap) in values.iter().enumerate() {
-            for (b, duplicates) in values.iter().enumerate() {
-                for (c, reorder) in values.iter().enumerate() {
-                    for (d, checksum) in values.iter().enumerate() {
-                        for (e, parse) in values.iter().enumerate() {
-                            let props = DpiProps {
-                                tolerates_left_overlap: *left_overlap,
-                                counts_duplicates: *duplicates,
-                                tolerates_reorder: *reorder,
-                                validates_checksum: *checksum,
-                                parses_l7: *parse,
-                                ..DpiProps::default()
-                            };
-                            output.push_str(&format!(
-                                "{a}{b}{c}{d}{e}|{}\n",
-                                super::r2o_props_text(&props)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        std::fs::write(path, &output).unwrap();
-        print!("{output}");
     }
 }
 
@@ -4470,30 +4411,5 @@ mod progress_seen_tests {
         );
         assert_eq!(notes, vec![("whole".to_owned(), 0, 0, 0)]);
         assert_eq!(tally.pass, 1);
-    }
-
-    /// C/Rust differential: C-стенд вызывает production `progress_seen`
-    /// из detect/bridge.c; Rust — production `r2o_progress_seen_args`.
-    #[test]
-    fn progress_seen_matches_c() {
-        let Some(path) = std::env::var_os("R2O_PROGRESS_SEEN_DIFF_OUTPUT") else {
-            return;
-        };
-        let cases = [
-            ("seeded_whole", true, "whole", 5_usize, 0_usize),
-            ("seeded_split", true, "split", 3, 2),
-            ("unseeded_whole", false, "whole", 1, 1),
-            ("null_whole", false, "whole", 1, 1),
-            ("empty_probe", true, "", 4, 0),
-            ("seeded_property", true, "свойство:порядок", 0, 3),
-        ];
-        let mut output = String::new();
-        for (label, seeded, probe, pass, fail) in cases {
-            let (_, note_pass, note_fail) =
-                super::r2o_progress_seen_args(seeded, probe, 0, pass, fail);
-            output.push_str(&format!("{label} 1 {probe} {note_pass} {note_fail}\n"));
-        }
-        std::fs::write(path, &output).unwrap();
-        print!("{output}");
     }
 }
