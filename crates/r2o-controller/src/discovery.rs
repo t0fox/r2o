@@ -283,15 +283,11 @@ fn collect_own_plans(
     bound_plan_id: Option<&str>,
     experience: Option<&outcomes::Ranking>,
 ) -> Vec<RankedOwnPlan> {
-    if is_ech_shape(target.shape) && !ech_replay
+    let target_shape = r2k_link_shape_tcp_base(target.shape);
+    if target_shape == SHAPE_ECH_TCP && !ech_replay
         || !matches!(
-            target.shape,
-            SHAPE_MODERN
-                | SHAPE_LEGACY
-                | SHAPE_ECH_TCP
-                | SHAPE_ECH_NO_TS
-                | SHAPE_ECH_TS
-                | SHAPE_QUIC
+            target_shape,
+            SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP | SHAPE_QUIC
         )
     {
         return Vec::new();
@@ -299,10 +295,10 @@ fn collect_own_plans(
     // C `own_first_plans`: для QUIC — форма/протокол QUIC и подтверждение
     // только собственным зондом (`verified_by == PROBE`); TCP-профиль и
     // cross-форма к QUIC не применяются.
-    let quic = target.shape == SHAPE_QUIC;
+    let quic = target_shape == SHAPE_QUIC;
     let want = if quic {
         SHAPE_QUIC
-    } else if target.shape == SHAPE_LEGACY {
+    } else if target_shape == SHAPE_LEGACY {
         SHAPE_LEGACY
     } else {
         SHAPE_MODERN
@@ -334,13 +330,14 @@ fn collect_own_plans(
             } else {
                 binding.family
             };
+            let binding_shape = r2k_link_shape_tcp_base(binding.shape);
             let shape_matches = if quic {
-                binding.shape == SHAPE_QUIC && binding.ech_origin.is_empty()
+                binding_shape == SHAPE_QUIC && binding.ech_origin.is_empty()
             } else if ech_replay {
-                binding.shape == want && binding.ech_origin.is_empty()
-                    || is_ech_shape(binding.shape)
+                binding_shape == want && binding.ech_origin.is_empty()
+                    || binding_shape == SHAPE_ECH_TCP
             } else {
-                (binding.shape == want || Some(binding.shape) == cross)
+                (binding_shape == want || Some(binding_shape) == cross)
                     && binding.ech_origin.is_empty()
             };
             if !binding.enabled
@@ -348,7 +345,7 @@ fn collect_own_plans(
                 || binding.recheck_since.is_some()
                 || transport != target_transport
                 || family != target.family
-                || (!quic && binding.tcp_profile != target_profile)
+                || (!quic && !binding_matches_tcp_profile(binding, target_profile))
                 || (quic && binding.verified_by != 1)
                 || !shape_matches
                 || (binding.kind != "name"
@@ -359,7 +356,7 @@ fn collect_own_plans(
             {
                 continue;
             }
-            let tier = u8::from(binding.shape != want);
+            let tier = u8::from(binding_shape != want);
             let best = best_by_plan.entry(binding.plan_id.as_str()).or_insert((
                 tier,
                 0,
@@ -6007,6 +6004,68 @@ mod tests {
             own_first_plans(&catalog, &base_target, false, None, &[], &[]).len(),
             1
         );
+    }
+
+    #[test]
+    fn own_first_учитывает_сохранённую_форму_с_tcp_профилем() {
+        use r2k_core::control::{
+            SHAPE_LEGACY, SHAPE_LEGACY_NO_TS, SHAPE_LEGACY_TS, TCP_PROFILE_NO_TS,
+        };
+
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box".into(),
+                plans: vec![Plan {
+                    id: "stored".into(),
+                    proto: "tls".into(),
+                    text: "r2o-plan 1 11\nproto tcp tls\nsplit hello_middle +0\n".into(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: "previous.example".into(),
+                    plan_id: "stored".into(),
+                    level: 3,
+                    enabled: true,
+                    transport: 6,
+                    family: 4,
+                    shape: SHAPE_LEGACY_NO_TS,
+                    tcp_profile: TCP_PROFILE_NO_TS,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let target = DiscoveryTarget {
+            host: "next.example".into(),
+            endpoint: "198.51.100.6:443".into(),
+            family: 4,
+            shape: SHAPE_LEGACY,
+            tcp_profile: TCP_PROFILE_NO_TS,
+        };
+        let count = |catalog: &Catalog, target: &DiscoveryTarget| {
+            own_first_plans(catalog, target, false, None, &[], &[]).len()
+        };
+        assert_eq!(count(&catalog, &target), 1);
+        assert_eq!(
+            count(
+                &catalog,
+                &DiscoveryTarget {
+                    shape: SHAPE_LEGACY_NO_TS,
+                    tcp_profile: 0,
+                    ..target.clone()
+                }
+            ),
+            1
+        );
+        catalog.boxes[0].bindings[0].tcp_profile = 0;
+        assert_eq!(count(&catalog, &target), 1);
+        catalog.boxes[0].bindings[0].shape = SHAPE_LEGACY_TS;
+        assert_eq!(count(&catalog, &target), 0);
+        catalog.boxes[0].bindings[0].tcp_profile = TCP_PROFILE_NO_TS;
+        assert_eq!(count(&catalog, &target), 0);
     }
 
     #[test]
