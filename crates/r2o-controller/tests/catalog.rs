@@ -399,7 +399,7 @@ fn prune_unavailable_domain_groups_matches_c() {
 
 #[test]
 fn json_core_limits_match_c() {
-    // C `D2K_JSON_MAX_DEPTH=64`: ровно 64 уровня ok, 65 — отказ.
+    // Ровно 64 уровня ok, 65 — отказ.
     let at_limit = format!(
         "{{\"boxes\":[],\"unknown\":{}}}",
         "[".repeat(63) + "0" + &"]".repeat(63)
@@ -798,7 +798,7 @@ fn catalog_match_returns_the_first_compatible_box_index_like_c() {
             ..Default::default()
         }],
     };
-    // C `d2k_catalog_match`: первый совместимый box, порядок каталога.
+    // Первый совместимый box, порядок каталога.
     assert_eq!(catalog.match_fingerprint(&observed), Some(0));
     assert_eq!(Catalog::default().match_fingerprint(&observed), None);
 }

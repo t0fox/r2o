@@ -1,5 +1,4 @@
-//! C/Rust differential липкой остановки службы (`d2k_detect_stop_all` /
-//! `stop_asked`) и проверки, что после неё новые пробы не стартуют.
+//! Запрос полной остановки запрещает запуск новых проб.
 
 use std::sync::atomic::AtomicBool;
 
@@ -46,7 +45,7 @@ fn stop_all_is_sticky_and_blocks_new_probes() {
     output.push_str(&case_line("both_flags", Some(&stopped)));
     output.push_str(&case_line("new_probe_after_global", None));
 
-    // C `d2k_classify_run`: липкий флаг проверяется до базы, поэтому после
+    // Липкий флаг проверяется до базы, поэтому после
     // остановки службы ни один зонд не задаётся.
     let trigger = Trigger::tls13("example.com").unwrap();
     let result = run_with_backend(

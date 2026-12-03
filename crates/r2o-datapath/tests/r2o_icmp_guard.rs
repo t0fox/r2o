@@ -251,7 +251,7 @@ fn r2o_ошибки_с_обрезанной_цитатой_или_неверны
 }
 
 #[test]
-fn r2o_periodic_icmp_summary_matches_d2o_fields() {
+fn r2o_periodic_icmp_summary_fields() {
     let mut guard = R2oIcmpGuard::default();
     assert_eq!(guard.r2o_stats_line(), None);
 
@@ -329,7 +329,7 @@ fn r2o_periodic_icmp_summary_matches_d2o_fields() {
 
 #[test]
 #[ignore]
-fn d2o_icmpguard_check_trace() {
+fn icmpguard_check_trace() {
     fn inner4(
         proto: u8,
         ttl: u8,

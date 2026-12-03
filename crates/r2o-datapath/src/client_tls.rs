@@ -1,9 +1,9 @@
 use crate::r2o_route::R2oClientRoute;
-use r2k_core::control::{
+use r2o_core::control::{
     AppliedEvent, ClientTlsEvent, ClientTlsLevel as Level, ClientTlsPath, KEY_LEN, SHAPE_LEGACY,
-    SHAPE_MODERN, client_tls_target_digest, r2k_link_shape_tcp_base,
+    SHAPE_MODERN, client_tls_target_digest, r2o_link_shape_tcp_base,
 };
-use r2k_core::packet::{PacketView, TcpSegmentView};
+use r2o_core::packet::{PacketView, TcpSegmentView};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -51,7 +51,7 @@ impl ClientTls {
             || applied.binding.family != applied.key[0]
             || applied.trial_id != [0; 16]
             || !matches!(
-                r2k_link_shape_tcp_base(applied.binding.shape),
+                r2o_link_shape_tcp_base(applied.binding.shape),
                 SHAPE_LEGACY | SHAPE_MODERN
             )
         {
@@ -60,7 +60,7 @@ impl ClientTls {
         let ip = PacketView::parse(packet)?;
         let tcp = ip.tcp_segment(packet)?;
         let payload = packet.get(tcp.payload.clone())?;
-        let tls = r2k_core::tls::parse(payload);
+        let tls = r2o_core::tls::parse(payload);
         let sni = payload.get(tls.sni_range?)?;
         if !tls.is_client_hello
             || tls.ech_offer
@@ -190,7 +190,7 @@ impl ClientTls {
         } else if payload.len() < 5 {
             Level::Ack
         } else {
-            let tls = r2k_core::tls::parse(payload);
+            let tls = r2o_core::tls::parse(payload);
             if tls.is_server_hello && tls.record_end.is_some() {
                 Level::ServerHello
             } else if tls.record_type == 23 && tls.record_end.is_some() {
@@ -220,7 +220,7 @@ impl ClientTls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r2k_core::control::{BindingContext, EVENT_R2O_CLIENT_TLS, Frame, decode_client_tls};
+    use r2o_core::control::{BindingContext, EVENT_R2O_CLIENT_TLS, Frame, decode_client_tls};
 
     const ALERT: &[u8] = &[21, 3, 3, 0, 2, 2, 70];
 

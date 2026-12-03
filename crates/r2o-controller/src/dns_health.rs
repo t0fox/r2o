@@ -4,7 +4,7 @@
 //! используют length-prefixed frame (RFC 7858/RFC 9250), DoQ — stream 0 и
 //! нулевой ID, DoT — ID соединения. DoH — RFC 8484 POST на `path`.
 
-use r2k_core::dns_config::DnsService;
+use r2o_core::dns_config::DnsService;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use std::io::{Read, Write};
@@ -1811,7 +1811,7 @@ async fn probe_doq_wire(
     timeout: Duration,
     roots: Arc<RootCertStore>,
     question: Option<(&[u8], &str)>,
-) -> (DnsHealthResult, r2k_core::dns::AddressReply) {
+) -> (DnsHealthResult, r2o_core::dns::AddressReply) {
     let started = Instant::now();
     let mut result = DnsHealthResult::default();
     let endpoint = match trusted_quic_dns_endpoint(socket, b"doq", roots) {
@@ -1819,7 +1819,7 @@ async fn probe_doq_wire(
         Err(error) => {
             return (
                 result.fail(DnsHealthFailure::Local, format!("DoQ: {error}")),
-                r2k_core::dns::AddressReply::default(),
+                r2o_core::dns::AddressReply::default(),
             );
         }
     };
@@ -1873,12 +1873,12 @@ async fn probe_doq_wire(
     })
     .await;
     endpoint.close(quinn::VarInt::from_u32(0), b"");
-    let mut answer = r2k_core::dns::AddressReply::default();
+    let mut answer = r2o_core::dns::AddressReply::default();
     match result_from_runtime {
         Ok(Ok((body, roundtrip))) => {
             let status = match question {
                 Some((query, name)) => {
-                    answer = r2k_core::dns::parse_address_reply_with_aliases(&body, query, name)
+                    answer = r2o_core::dns::parse_address_reply_with_aliases(&body, query, name)
                         .unwrap_or_default();
                     if answer.addresses.is_empty() {
                         DnsMessageStatus::Invalid
@@ -2067,10 +2067,10 @@ fn frame_query(query: &[u8]) -> Vec<u8> {
 /// Строгий A/AAAA fallback с сохранением CNAME для исходного имени.
 pub async fn meta_address_fallback(
     name: &str,
-) -> Vec<(bool, r2k_core::dns::AddressReply, &'static str)> {
-    use r2k_core::dns::build_address_query;
+) -> Vec<(bool, r2o_core::dns::AddressReply, &'static str)> {
+    use r2o_core::dns::build_address_query;
     use std::net::{Ipv4Addr, UdpSocket};
-    if r2k_core::meta::product(name).is_none() {
+    if r2o_core::meta::product(name).is_none() {
         return Vec::new();
     }
     let quic_query = |qtype| async move {
@@ -2612,7 +2612,7 @@ mod tests {
                 tls.flush().unwrap();
             }
         });
-        let mut service = r2k_core::dns_config::parse_keenetic(&format!(
+        let mut service = r2o_core::dns_config::parse_keenetic(&format!(
             "proxy-https:\nserver-https:\n  uri: https://localhost:{port}/resolve?profile=a%2Fb\n  format: json\n"
         )).remove(0);
         service.host = "127.0.0.1".into();
@@ -2770,7 +2770,7 @@ mod tests {
         };
         let pinned_service = |pin: &[u8]| {
             let pin = base64::engine::general_purpose::STANDARD.encode(pin);
-            r2k_core::dns_config::parse_keenetic(&format!(
+            r2o_core::dns_config::parse_keenetic(&format!(
                 "proxy-tls:\nserver-tls:\n  address: 127.0.0.1\n  port: {port}\n  sni: localhost\n  spki: {pin}\n"
             )).remove(0)
         };
@@ -2974,7 +2974,7 @@ mod tests {
             "config dnsproxy 'global'\n option enabled '1'\n option http3 '1'\n\
              config dnsproxy 'servers'\n list fallback 'https://localhost:{port}/dns-query?profile=a%2Fb'\n"
         );
-        let mut service = r2k_core::dns_config::parse_dnsproxy(&configuration)
+        let mut service = r2o_core::dns_config::parse_dnsproxy(&configuration)
             .into_iter()
             .find(|service| service.protocol == "doh3")
             .unwrap();

@@ -3,20 +3,20 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use r2k_core::plan::Plan;
+use r2o_core::plan::Plan;
 
-use crate::classify::{D2kArm, Poison, Trigger, arm_from_poison};
+use crate::classify::{Poison, R2oArm, Trigger, arm_from_poison};
 
 const MAX_TRIGGER: usize = 16_384;
 const MAX_DECOY: usize = 2_048;
 const MAX_TEXT: usize = 8_192;
 pub const DEFAULT_SEGMENT_MAX: usize = 1_400;
-/// C `D2K_ARM_SEGMENT_HEADS` (`core/include/d2k_arm.h`): IPv6 40 + TCP 20 +
+/// IPv6 40 + TCP 20 +
 /// timestamps 12. Датапат считает IPv4, поэтому сегмент под этим запасом
 /// проходит всегда.
 const ARM_SEGMENT_HEADS: usize = 72;
 
-/// C `d2k_arm_segment`: сегмент плана под объявленный предел канала.
+/// Сегмент плана под объявленный предел канала.
 /// `0` — предел не объявлен, тогда прежние 1400.
 fn arm_segment(send_cap: usize) -> usize {
     if send_cap == 0 {
@@ -31,7 +31,7 @@ fn arm_segment(send_cap: usize) -> usize {
 /// исполнения. Ноль означает значение по умолчанию.
 static SEGMENT_MAX: AtomicUsize = AtomicUsize::new(DEFAULT_SEGMENT_MAX);
 
-/// C `d2k_raw_set_segment_max`: `seg ? seg : D2K_ARM_SEGMENT_MAX`.
+/// `seg ? seg : D2K_ARM_SEGMENT_MAX`.
 #[cfg(test)]
 pub fn set_segment_max(segment: usize) {
     #[cfg(target_os = "linux")]
@@ -109,7 +109,7 @@ fn measured_plan_text(
     let named = sni_off > 0 && sni_len > 1;
     // Единственный источник полей C `d2k_arm_from_poison`: дальнейшая
     // сборка плана не имеет права пересчитывать поля из Poison.
-    let arm: D2kArm = arm_from_poison(poison)?;
+    let arm: R2oArm = arm_from_poison(poison)?;
     let between = arm.between;
     // C `d2k_compose_from_props` допускает пустую приманку (`ctl_len=0`):
     // fake строится как `payload-pad64 ... 15` без префикса.
@@ -300,7 +300,7 @@ fn measured_plan_text(
         ));
     }
 
-    // C `d2k_arm_plan_measured_cap`: плечо без единого воздействия не
+    // Плечо без единого воздействия не
     // превращается в пустой план. OOB/disorder обработаны выше.
     if !fake && !between && !disorder && overlap == 0 && split_pos == 0 {
         return Err("measured arm does not produce a poison or split".into());

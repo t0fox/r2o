@@ -4,7 +4,7 @@
 //! d21_sched_trace
 //! ```
 
-use r2k_core::plan::EmitKind;
+use r2o_core::plan::EmitKind;
 use r2o_datapath::engine::WirePacket;
 use r2o_datapath::scheduler::{ScheduledOwner, ScheduledPop, ScheduledQueue};
 use std::time::{Duration, Instant};

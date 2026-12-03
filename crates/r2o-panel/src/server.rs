@@ -678,7 +678,7 @@ fn runtime_heartbeat(path: &Path) -> std::io::Result<()> {
     }
     *last = now;
     static LAST_MEMORY: Mutex<u64> = Mutex::new(0);
-    r2k_core::memory_diagnostics::from_heartbeat(
+    r2o_core::memory_diagnostics::from_heartbeat(
         path,
         start_ticks,
         now,
@@ -1112,7 +1112,7 @@ fn api_status(config: &Config, query: &str) -> Response {
         .into_iter()
         .flatten()
         .filter_map(|search| {
-            let product = r2k_core::meta::product(search["target"].as_str()?)?;
+            let product = r2o_core::meta::product(search["target"].as_str()?)?;
             Some(json!({
                 "product":product,"host":search["target"],"phase":search["phase"],
                 "plan":search["plan"],"last_result":search["last_result"],
@@ -1933,7 +1933,7 @@ fn snapshot(
     if !linked {
         absent.push(stage("traffic", "Наблюдаемый трафик", false, "Нечем: контроллер не подключён к датапату. Это не «ноль соединений», а отсутствие измерения."));
     }
-    let meta_enabled = r2k_core::meta::protection_enabled(&config.state_dir);
+    let meta_enabled = r2o_core::meta::protection_enabled(&config.state_dir);
     let meta_running = meta_enabled
         && pid_path_running(&config.manager_root.join("run/meta-dns-scheduler.pid")).is_some();
     let mut meta = read_json_object(&config.state_dir.join("meta-status.json"), 64 * 1024)
@@ -1942,11 +1942,11 @@ fn snapshot(
     meta["running"] = json!(meta_running);
     if let Some(runtime) = config.live_path.parent() {
         let check = meta_enabled
-            .then(|| pid_path_running(&runtime.join(r2k_core::meta::CHECK_PID_FILE)))
+            .then(|| pid_path_running(&runtime.join(r2o_core::meta::CHECK_PID_FILE)))
             .flatten();
         meta["checking"] = json!(check.is_some());
         if let Some((pid, started)) = check {
-            let stage = read_regular_file(&runtime.join(r2k_core::meta::CHECK_STAGE_FILE), 64)
+            let stage = read_regular_file(&runtime.join(r2o_core::meta::CHECK_STAGE_FILE), 64)
                 .ok()
                 .and_then(|raw| meta_check_stage(&raw, pid));
             meta["check_stage"] = json!(stage);
@@ -1955,12 +1955,12 @@ fn snapshot(
         }
         meta["list_refresh_requested"] = json!(runtime.join("meta-list-refresh.request").is_file());
         if let Some(lists) =
-            read_json_object(&runtime.join(r2k_core::meta::LIST_STATUS_FILE), 32 * 1024)
+            read_json_object(&runtime.join(r2o_core::meta::LIST_STATUS_FILE), 32 * 1024)
         {
             meta["list_sync"] = lists;
         }
     }
-    meta["disabled_products"] = json!(r2k_core::meta::disabled_products(&config.state_dir));
+    meta["disabled_products"] = json!(r2o_core::meta::disabled_products(&config.state_dir));
     json!({
         "taken":taken,"version":config.version,"commit":config.commit,"built":config.built,"dirty":config.dirty,
         "config_path":config.config_path,"config_exists":config.config_exists,"mode":config.mode,"panel_listen":config.panel_listen,
@@ -2121,7 +2121,7 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         .strip_prefix("/api/control/meta-product/")
         .and_then(|rest| rest.split_once('/'))
         .filter(|(product, state)| {
-            r2k_core::meta::PRODUCTS.contains(product) && matches!(*state, "on" | "off")
+            r2o_core::meta::PRODUCTS.contains(product) && matches!(*state, "on" | "off")
         });
     let selection = path
         .strip_prefix("/api/control/update-select/")
@@ -4010,6 +4010,7 @@ pub fn parse_config(
         "DNS_PORTS",
         "DNS_DISCOVERY_ENDPOINTS",
         "AUTOUPDATE",
+        "R2O_GATE",
         "D2K_GATE",
         "TG_ENABLED",
         "TG_MODE",
@@ -4038,6 +4039,7 @@ pub fn parse_config(
         "D2K_RUNTIME_DIR",
         "DNS_DISCOVERY_ENDPOINTS",
         "AUTOUPDATE",
+        "R2O_GATE",
         "D2K_GATE",
         "TG_ENABLED",
         "TG_MODE",

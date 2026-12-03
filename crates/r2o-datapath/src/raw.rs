@@ -1,5 +1,5 @@
 use crate::netlink::MessageIter;
-use r2k_core::{addr::Address, packet::PacketView};
+use r2o_core::{addr::Address, packet::PacketView};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 const R2O_ROUTE_MTU_CACHE_CAPACITY: usize = 16;
 const R2O_RAW_MTU_FLOOR: usize = 576;
-/// C `D2K_RAW_CANT_IPID | D2K_RAW_CANT_IPSUM` (`d2k_raw.h`).
 pub const R2O_RAW_CANT_IPID: u32 = 1;
 pub const R2O_RAW_CANT_IPSUM: u32 = 2;
 pub const R2O_RAW_LIMITS: u32 = R2O_RAW_CANT_IPID | R2O_RAW_CANT_IPSUM;
@@ -51,18 +50,18 @@ pub struct RawSocket {
     maxlen_declared: bool,
     egress_mtu: Cell<Option<usize>>,
     route_mtu_cache: RefCell<R2oRouteMtuCache>,
-    /// C `d2k_raw.fragment_fd`: отдельный IPv4-сокет с `IP_NODEFRAG`.
+    /// Отдельный IPv4-сокет с `IP_NODEFRAG`.
     ///
     /// Обычный сокет не годится: ядро соберёт измеренные фрагменты обратно
     /// перед отправкой и порядок/перекрытие, ради которых они и собраны,
     /// исчезнут. C открывает его лениво при первом фрагменте и никогда не
     /// откатывается на обычный сокет.
     fragment_fd: RefCell<Option<OwnedFd>>,
-    /// C `d2k_raw.fragments6`: AF_PACKET sender для IPv6-фрагментов.
+    /// AF_PACKET sender для IPv6-фрагментов.
     ip6_frag: RefCell<R2oIp6FragSender>,
 }
 
-/// C `d2k_send_nosig`: Linux глушит SIGPIPE флагом MSG_NOSIGNAL.
+/// Linux глушит SIGPIPE флагом MSG_NOSIGNAL.
 fn r2o_raw_send_flags() -> libc::c_int {
     libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL
 }
@@ -113,7 +112,7 @@ impl RawSocket {
     }
 
     /// Возвращает общий предел длины одной посылки.
-    /// C `d2k_raw_maxlen`: ноль означает «предел не объявлен», а не ноль
+    /// Ноль означает «предел не объявлен», а не ноль
     /// байт; наружу отдаётся D2K_RAW_MTU_FALLBACK.
     pub fn maxlen(&self) -> usize {
         let value = self.maxlen.get();
@@ -124,7 +123,7 @@ impl RawSocket {
         self.send_stats.get()
     }
 
-    /// C `d2k_raw_limits`: маска того, чего этот способ отправки не умеет.
+    /// Маска того, чего этот способ отправки не умеет.
     pub fn limits(&self) -> u32 {
         R2O_RAW_LIMITS
     }
@@ -203,12 +202,12 @@ impl RawSocket {
                 "Linux IP_HDRINCL переписывает нулевой IPv4 ID",
             ));
         }
-        // C `d2k_raw_send`: IPv6-фрагменты уходят AF_PACKET-отправителем
+        // IPv6-фрагменты уходят AF_PACKET-отправителем
         // (`d2k_ip6frag_send`), а не AF_INET6/IPPROTO_RAW.
         if outbound.family == 6 && outbound.fragment {
             return self.ip6_frag.borrow_mut().r2o_send(packet, self.mark);
         }
-        // C `d2k_raw_prepare`: фрагменты IPv4 уходят отдельным сокетом с
+        // Фрагменты IPv4 уходят отдельным сокетом с
         // IP_NODEFRAG. Откат на обычный сокет запрещён — иначе ядро соберёт
         // измеренные фрагменты и отправит не то, что просил план.
         let send_fd = if outbound.fragment && outbound.family == 4 {
@@ -282,7 +281,7 @@ mod send_stats_tests {
     use std::io;
 
     #[test]
-    fn raw_send_stats_count_success_and_busy_errors_like_d2o() {
+    fn raw_send_stats_count_success_and_busy_errors() {
         let packet = [0x45; 20];
         let mut stats = RawSendStats::default();
         record_send_outcome(&mut stats, &packet, &Ok(()));
@@ -303,7 +302,7 @@ mod send_stats_tests {
     }
 
     #[test]
-    fn raw_send_stats_ignore_input_rejections_before_d2o_send_accounting() {
+    fn raw_send_stats_ignore_input_rejections_before_send_accounting() {
         let mut stats = RawSendStats::default();
         record_send_outcome(
             &mut stats,
@@ -726,7 +725,7 @@ fn ipv6_udp_fragment(packet: &[u8], family: u8) -> Option<OutboundDestination> {
     })
 }
 
-/// C `d2k_raw_prepare` (ветка IPv4-фрагмента): отдельный raw-сокет,
+/// Отдельный raw-сокет,
 /// `IP_HDRINCL`, `IP_NODEFRAG`, метка. Без `IP_NODEFRAG` ядро имеет право
 /// собрать фрагменты обратно — тогда на провод уйдёт не измеренная форма.
 fn r2o_open_ipv4_fragment_socket(mark: u32) -> io::Result<OwnedFd> {
@@ -796,7 +795,7 @@ const R2O_F6_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
 const R2O_F6_NEIGH_BATCHES: usize = 64;
 const R2O_F6_CACHE_LIFETIME: Duration = Duration::from_secs(1);
 
-/// C `d2k_ip6frag_sender`: AF_PACKET + route/neigh, кеш fd/mark/src/dst 1 с.
+/// AF_PACKET + route/neigh, кеш fd/mark/src/dst 1 с.
 struct R2oIp6FragSender {
     fd: Option<OwnedFd>,
     mtu: usize,
@@ -1077,7 +1076,7 @@ fn r2o_for_each_rtattr(
     Ok(())
 }
 
-/// C `d2k_f6_route`: RTM_GETROUTE с RTA_DST/RTA_SRC/RTA_MARK.
+/// RTM_GETROUTE с RTA_DST/RTA_SRC/RTA_MARK.
 fn r2o_f6_route(src: &[u8; 16], dst: &[u8; 16], mark: u32) -> io::Result<(u32, [u8; 16])> {
     let fd = r2o_open_route_netlink()?;
     let mut request = r2o_netlink_request(16 + R2O_RTMSG_LEN, R2O_RTM_GETROUTE, R2O_NLM_F_REQUEST);
@@ -1099,7 +1098,7 @@ fn r2o_f6_route(src: &[u8; 16], dst: &[u8; 16], mark: u32) -> io::Result<(u32, [
             continue;
         }
         if message.kind == R2O_NLMSG_ERROR {
-            // C `d2k_f6_route`: `nlmsg_len < NLMSG_LENGTH(struct nlmsgerr)`
+            // `nlmsg_len < NLMSG_LENGTH(struct nlmsgerr)`
             // считается неполным ответом и уводит в ENETUNREACH, а не в
             // EPROTO. Полный nlmsgerr — 4 байта error + nlmsghdr.
             if message.body.len() < std::mem::size_of::<libc::nlmsgerr>() {
@@ -1139,7 +1138,7 @@ fn r2o_f6_route(src: &[u8; 16], dst: &[u8; 16], mark: u32) -> io::Result<(u32, [
     Err(io::Error::from_raw_os_error(libc::ENETUNREACH))
 }
 
-/// C `d2k_f6_neighbor`: RTM_GETNEIGH dump + NDA_DST/NDA_LLADDR.
+/// RTM_GETNEIGH dump + NDA_DST/NDA_LLADDR.
 fn r2o_f6_neighbor(ifindex: u32, gateway: &[u8; 16]) -> io::Result<[u8; 6]> {
     let fd = r2o_open_route_netlink()?;
     let mut request = r2o_netlink_request(
@@ -1267,7 +1266,7 @@ mod tests {
         r2o_select_egress_mtu, r2o_tls_route_segment_cap_with,
     };
     use proptest::prelude::*;
-    use r2k_core::plan::{Emission, EmitKind};
+    use r2o_core::plan::{Emission, EmitKind};
 
     fn original_v4() -> Vec<u8> {
         let mut packet = vec![0; 36];
@@ -1326,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_open_differential_matches_c() {
+    fn raw_open_regression() {
         let scenario = std::env::var("FAKE_OPEN_SCENARIO").unwrap_or_else(|_| "ok".into());
         let mark = u32::from(scenario.contains("mark"));
         let result = super::RawSocket::open(libc::AF_INET, mark, None);
@@ -1340,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_prepare_differential_matches_c() {
+    fn raw_prepare_regression() {
         fn wr16(packet: &mut [u8], offset: usize, value: u16) {
             packet[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
         }
@@ -1402,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_send_differential_matches_c() {
+    fn raw_send_regression() {
         use std::cell::{Cell, RefCell};
         use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -1462,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn route_mtu_differential_matches_c() {
+    fn route_mtu_regression() {
         let mut v4 = [0_u8; 16];
         v4[..4].copy_from_slice(&[127, 0, 0, 1]);
         let mut v6 = [0_u8; 16];
@@ -1594,7 +1593,7 @@ mod tests {
     }
 
     fn fragments(original: &[u8]) -> Vec<Vec<u8>> {
-        r2k_core::wire::build_udp_fragments(
+        r2o_core::wire::build_udp_fragments(
             original,
             &Emission {
                 kind: EmitKind::Payload,
@@ -1621,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_fragment_build_differential_matches_c() {
+    fn ipv6_fragment_build_regression() {
         let mut payload = vec![0_u8; 64];
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte = (index * 7 + 3) as u8;
@@ -1666,7 +1665,7 @@ mod tests {
                 bytes: payload.clone(),
             };
             let fragments =
-                r2k_core::wire::build_udp_fragments(&original, &emission).expect("IPv6 fragments");
+                r2o_core::wire::build_udp_fragments(&original, &emission).expect("IPv6 fragments");
             output.push_str(&format!("shape{shape}_count {}\n", fragments.len()));
             let expected_id = 0x1234_5000_u32 + u32::from(shape);
             let mut nonzero = true;
@@ -1917,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_adopt_egress_differential_matches_c() {
+    fn raw_adopt_egress_regression() {
         let loopback = unsafe { libc::if_nametoindex(b"lo\0".as_ptr().cast()) };
         assert_ne!(loopback, 0, "интерфейс lo отсутствует");
 
@@ -1962,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_route_cache_differential_matches_c() {
+    fn raw_route_cache_regression() {
         let v4 = [198, 51, 100, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
@@ -2038,7 +2037,7 @@ mod tests {
 
     #[test]
     #[ignore = "netns/CAP_NET_RAW: scripts/test-datapath-ip6frag-sender-state-differential.sh"]
-    fn ip6frag_sender_state_differential_matches_c() {
+    fn ip6frag_sender_state_regression() {
         use std::os::fd::AsRawFd;
 
         let mut sender = super::R2oIp6FragSender::default();
@@ -2118,7 +2117,7 @@ mod tests {
     }
 
     #[test]
-    fn ip6frag_route_neighbor_differential_matches_c() {
+    fn ip6frag_route_neighbor_regression() {
         use std::net::Ipv6Addr;
 
         let src = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1).octets();
@@ -2187,7 +2186,7 @@ mod tests {
 
     #[test]
     #[ignore = "инъекция netlink: scripts/test-datapath-f6-netlink-differential.sh"]
-    fn f6_netlink_differential_matches_c() {
+    fn f6_netlink_regression() {
         use std::net::Ipv6Addr;
 
         let default_src = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1).octets();
@@ -2242,7 +2241,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_fragment_differential_matches_c() {
+    fn raw_fragment_regression() {
         let scenario = std::env::var("FAKE_OPEN_SCENARIO").unwrap_or_else(|_| "ok".into());
         let mut output = String::new();
         let socket = match super::RawSocket::open(libc::AF_INET, 0, None) {
@@ -2348,7 +2347,7 @@ mod tls_route_cap_tests {
 
     #[test]
     #[ignore]
-    fn d2o_tls_route_cap_trace() {
+    fn tls_route_cap_trace() {
         run("A v4-tls", &v4(60, 5, 6, 5, 0x16, 3), 1500);
         run("B v4-ihl6", &v4(64, 6, 6, 5, 0x16, 3), 1400);
         run("C v4-udp", &v4(60, 5, 17, 5, 0x16, 3), 1500);

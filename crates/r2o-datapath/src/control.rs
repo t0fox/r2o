@@ -1,7 +1,7 @@
 use crate::engine::validate_runtime_plan;
 use crate::r2o_udp_hold::R2oUdpHoldBatch;
-use r2k_core::addr::Address;
-use r2k_core::control::{
+use r2o_core::addr::Address;
+use r2o_core::control::{
     self, Ack, AppliedEvent, BindingContext, COMMAND_ARM_SHAPE, COMMAND_CLEAR, COMMAND_DEL_ADDR,
     COMMAND_DEL_ADDR_PROBE, COMMAND_DEL_BYPASS, COMMAND_DEL_NAME, COMMAND_DEL_NAME_BOUND,
     COMMAND_DEL_NAME_PROBE, COMMAND_DEL_SUFFIX, COMMAND_DEL_VOICE_ADDR_PROBE, COMMAND_SET_ADDR,
@@ -10,14 +10,14 @@ use r2k_core::control::{
     COMMAND_SET_VOICE_ADDR_PROBE, Frame, MAX_HTTPS_TTL_SECONDS, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP,
     SHAPE_ECH_TS, SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_MODERN_NO_TS,
     SHAPE_MODERN_TS, SHAPE_QUIC, SHAPE_VOICE, TCP_PROFILE_UNKNOWN, decode_arm_shape,
-    decode_client_shape, is_tcp_context_shape, is_tcp_plan_shape, r2k_link_shape_tcp_base,
-    r2k_link_shape_tcp_context,
+    decode_client_shape, is_tcp_context_shape, is_tcp_plan_shape, r2o_link_shape_tcp_base,
+    r2o_link_shape_tcp_context,
 };
-use r2k_core::dns_config::DNS_SERVICE_MAX;
-use r2k_core::packet::PacketView;
+use r2o_core::dns_config::DNS_SERVICE_MAX;
+use r2o_core::packet::PacketView;
 #[cfg(test)]
-use r2k_core::plan::PLAN_MAGIC;
-use r2k_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
+use r2o_core::plan::PLAN_MAGIC;
+use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
@@ -28,7 +28,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// C `D2K_CTL_OUT_RING` (`datapath/ctl.c:21`) — ровно 65536 байт.
+/// Ровно 65536 байт.
 const MAX_CONTROL_OUTPUT: usize = 64 * 1024;
 #[derive(Clone, Copy)]
 pub enum QuicSocketOwner<'a> {
@@ -143,7 +143,7 @@ struct AddrProbePlan {
     trial_id: [u8; 16],
     generation: u64,
     expires: Instant,
-    dns: Option<r2k_core::dns_probe::DnsProbeGuard>,
+    dns: Option<r2o_core::dns_probe::DnsProbeGuard>,
 }
 
 #[derive(Clone, Copy)]
@@ -664,7 +664,7 @@ impl NamePlans {
         }
         let tcp = view.tcp_segment(packet)?;
         let payload = packet.get(tcp.payload.clone())?;
-        let tls = r2k_core::tls::parse(payload);
+        let tls = r2o_core::tls::parse(payload);
         if !tls.is_client_hello {
             return None;
         }
@@ -695,7 +695,7 @@ impl NamePlans {
             TCP_PROFILE_UNKNOWN,
             PacketView::tcp_options_timestamp_profile,
         );
-        Some(r2k_link_shape_tcp_context(base_shape, tcp_profile))
+        Some(r2o_link_shape_tcp_context(base_shape, tcp_profile))
     }
 
     /// То же, но с признаком управляющей пробы: C передаёт `probe_port` в
@@ -738,13 +738,13 @@ impl NamePlans {
                 .get(view.l4_offset + 2..view.l4_offset + 4)
                 .and_then(|bytes| bytes.try_into().ok())
                 .map(u16::from_be_bytes)?;
-            if r2k_core::stun::is_binding_request(payload)
+            if r2o_core::stun::is_binding_request(payload)
                 && let Some(plan) = self.find_endpoint(view.dst, SHAPE_VOICE, destination_port)
-                && !plan.r2k_is_discord_discovery_only()
+                && !plan.r2o_is_discord_discovery_only()
             {
                 return Some(plan);
             }
-            if r2k_core::stun::is_discord_voice_request(payload, destination_port) {
+            if r2o_core::stun::is_discord_voice_request(payload, destination_port) {
                 if let Some((r2o_plan, _, _, _)) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
@@ -769,7 +769,7 @@ impl NamePlans {
                 }
                 return plan;
             }
-            if r2k_core::stun::is_binding_request(payload) {
+            if r2o_core::stun::is_binding_request(payload) {
                 if let Some((r2o_plan, _, _, _)) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
@@ -785,7 +785,7 @@ impl NamePlans {
                 .map(u16::from_be_bytes)?;
             if view.fragment & 0x3fff != 0
                 || !crate::r2o_quic::r2o_quic_client_direction(source_port, destination_port, hook)
-                || !r2k_core::quic::is_authenticated_initial(payload)
+                || !r2o_core::quic::is_authenticated_initial(payload)
             {
                 return None;
             }
@@ -803,7 +803,7 @@ impl NamePlans {
             let quic_host = quic_host.filter(|host| !host.is_empty());
             let derived_quic_host = quic_host
                 .is_none()
-                .then(|| r2k_core::quic::initial_client_hello_sni(payload))
+                .then(|| r2o_core::quic::initial_client_hello_sni(payload))
                 .flatten();
             let quic_host = quic_host.or(derived_quic_host.as_deref());
             return if let Some(quic_host) = quic_host {
@@ -828,7 +828,7 @@ impl NamePlans {
                     .find_endpoint(view.dst, SHAPE_QUIC, destination_port)
                     .filter(|_| {
                         matches!(
-                            r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(&[payload]),
+                            r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(&[payload]),
                             Ok(None)
                         )
                     })
@@ -844,7 +844,7 @@ impl NamePlans {
         }
         let tcp = view.tcp_segment(packet)?;
         let payload = packet.get(tcp.payload)?;
-        if let Some(host_range) = r2k_core::httpup::request_host_range(payload) {
+        if let Some(host_range) = r2o_core::httpup::request_host_range(payload) {
             if tcp.destination_port == 80
                 && let Some(probe) = self.probes.get(&NameProbeKey {
                     name: NamePlanKey {
@@ -860,7 +860,7 @@ impl NamePlans {
             }
             return self.find_exact(payload.get(host_range)?, view.family, SHAPE_HTTP);
         }
-        let tls = r2k_core::tls::parse(payload);
+        let tls = r2o_core::tls::parse(payload);
         let sni = tls
             .sni_range
             .filter(|range| range.end <= payload.len())
@@ -872,7 +872,7 @@ impl NamePlans {
         // R2O-контроллер пока ставит планы в базовой форме 1/2/6, а D2O —
         // в контексте 8–13. Точный контекст имеет приоритет; базовая форма
         // остаётся совместимым мостом для уже установленных R2O-планов.
-        let bridge_shape = r2k_link_shape_tcp_base(shape);
+        let bridge_shape = r2o_link_shape_tcp_base(shape);
         let fallback_shape = match shape {
             SHAPE_ECH_TCP => Some(SHAPE_MODERN),
             SHAPE_ECH_NO_TS => Some(SHAPE_MODERN_NO_TS),
@@ -1150,7 +1150,7 @@ impl NamePlans {
         }) || self.addr_plans.iter().any(|(key, entry)| {
             key.address.family() == family
                 && matches!(
-                    r2k_link_shape_tcp_base(key.shape),
+                    r2o_link_shape_tcp_base(key.shape),
                     SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
                 )
                 && entry.plan.stream_input()
@@ -1249,7 +1249,7 @@ impl NamePlans {
                 key.address == address
                     && key.address.family() == family
                     && matches!(
-                        r2k_link_shape_tcp_base(key.shape),
+                        r2o_link_shape_tcp_base(key.shape),
                         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
                     )
                     && entry.plan.stream_input()
@@ -1261,7 +1261,7 @@ impl NamePlans {
         exact || probes || suffix || addr || scoped
     }
 
-    /// C `d2k_plantab_http_candidate`: при `sport==0` подходит постоянная
+    /// При `sport==0` подходит постоянная
     /// HTTP-запись (`only_sport==0`), при ненулевом — только проба этого порта
     /// (`plans.c:414-422`; `session.c:2821-2822`).
     pub fn has_http_candidate(&self, family: u8, source_port: u16) -> bool {
@@ -1457,8 +1457,8 @@ impl NamePlans {
         let r2o_source_port = u16::from_be_bytes([r2o_udp[0], r2o_udp[1]]);
         let r2o_destination_port = u16::from_be_bytes([r2o_udp[2], r2o_udp[3]]);
         let r2o_payload = packet.get(view.udp_payload_range(packet)?)?;
-        if !r2k_core::stun::is_discord_voice_request(r2o_payload, r2o_destination_port)
-            && !r2k_core::stun::is_binding_request(r2o_payload)
+        if !r2o_core::stun::is_discord_voice_request(r2o_payload, r2o_destination_port)
+            && !r2o_core::stun::is_binding_request(r2o_payload)
         {
             return None;
         }
@@ -1488,8 +1488,8 @@ impl NamePlans {
         if let Some(r2o_probe) = self.voice_addr_probes.get(&r2o_key)
             && r2o_probe.expires > r2o_now
             && r2o_source_port != 0
-            && (!r2o_probe.plan.r2k_is_discord_discovery_only()
-                || r2k_core::stun::is_discord_ip_discovery_request(r2o_payload))
+            && (!r2o_probe.plan.r2o_is_discord_discovery_only()
+                || r2o_core::stun::is_discord_ip_discovery_request(r2o_payload))
         {
             return Some((
                 &r2o_probe.plan,
@@ -1501,7 +1501,7 @@ impl NamePlans {
         // Постоянный план Discovery относится к точному серверному порту.
         // Фрагментация STUN остаётся в ветке обычного Binding Request.
         if r2o_source_port != 0
-            && r2k_core::stun::is_discord_ip_discovery_request(r2o_payload)
+            && r2o_core::stun::is_discord_ip_discovery_request(r2o_payload)
             && let Some(entry) = self.endpoint_entry(view.dst, SHAPE_VOICE, r2o_destination_port)
             && entry.plan.ipfrag == 0
         {
@@ -1540,13 +1540,13 @@ impl NamePlans {
                 Some(
                     crate::netlink::R2O_NF_INET_LOCAL_IN | crate::netlink::R2O_NF_INET_PRE_ROUTING
                 )
-            ) && r2k_core::stun::is_binding_request(payload)
+            ) && r2o_core::stun::is_binding_request(payload)
         } else {
             crate::r2o_quic::r2o_quic_client_direction(
                 u16::from_be_bytes([udp[0], udp[1]]),
                 u16::from_be_bytes([udp[2], udp[3]]),
                 hook,
-            ) && r2k_core::quic::is_authenticated_initial(payload)
+            ) && r2o_core::quic::is_authenticated_initial(payload)
         };
         matches.then_some(probe)
     }
@@ -1601,7 +1601,7 @@ impl NamePlans {
         };
         if payload.is_some_and(|payload| {
             payload.len() == usize::from(entry.dns_query_len)
-                && r2k_core::dns_probe::is_dns_probe_wire(payload, view.protocol)
+                && r2o_core::dns_probe::is_dns_probe_wire(payload, view.protocol)
         }) {
             Self::touch(entry, self.next_plan_clock());
             DnsProbeSelection::Matched(&entry.plan)
@@ -1781,7 +1781,7 @@ impl NamePlans {
                 return (false, control::ACK_BAD_ARGS);
             };
             let len = u16::from_be_bytes([*high, *low]);
-            if !r2k_core::dns_probe::is_dns_probe_wire_length(usize::from(len), transport) {
+            if !r2o_core::dns_probe::is_dns_probe_wire_length(usize::from(len), transport) {
                 return (false, control::ACK_BAD_ARGS);
             }
             (len, rest)
@@ -2032,7 +2032,7 @@ impl NamePlans {
             self.https_names[index].expires = Some(expires);
             return (true, control::ACK_OK);
         }
-        // C `d2k_http80_set_https`: первый свободный слот, иначе слот с
+        // Первый свободный слот, иначе слот с
         // минимальным `expires`; при равенстве — первый по порядку слотов.
         let pick = self
             .https_names
@@ -2289,7 +2289,7 @@ impl NamePlans {
         let mut records = &body[fixed..];
         let dns = if is_dns {
             let Some((guard, remaining)) =
-                r2k_core::dns_probe::DnsProbeGuard::decode_prefix(records, key[37])
+                r2o_core::dns_probe::DnsProbeGuard::decode_prefix(records, key[37])
             else {
                 return (false, control::ACK_BAD_ARGS);
             };
@@ -2469,7 +2469,7 @@ impl NamePlans {
             return (false, control::ACK_BAD_ARGS);
         };
         let source_port = u16::from_be_bytes([body[3 + name_len], body[4 + name_len]]);
-        // C `d2k_plantab_del_name_probe_family` форму не проверяет: чужая
+        // Чужая
         // форма просто не совпадает и ACK остаётся OK (`plans.c:808-828`).
         if !matches!(family, 4 | 6) || source_port == 0 || trial_id == Some([0; 16]) {
             return (false, control::ACK_BAD_ARGS);
@@ -2606,7 +2606,7 @@ impl NamePlans {
         matches!(shape, SHAPE_ECH_TCP | SHAPE_ECH_NO_TS | SHAPE_ECH_TS)
     }
 
-    /// C `d2k_plantab_has_ech_target`: есть ли ECH-привязка имени/адреса,
+    /// Есть ли ECH-привязка имени/адреса,
     /// пробы или суффикса с учётом BYPASS.
     pub fn has_ech_target(
         &self,
@@ -2743,7 +2743,7 @@ impl NamePlans {
             .get(&key)
             .filter(|entry| entry.expires > now)
             .or_else(|| {
-                key.shape = r2k_link_shape_tcp_base(shape);
+                key.shape = r2o_link_shape_tcp_base(shape);
                 self.dns_plans.get(&key).filter(|entry| entry.expires > now)
             })?;
         Some(&entry.installed.plan)
@@ -2778,12 +2778,12 @@ impl NamePlans {
         if !doq && !doh3 {
             return None;
         }
-        let batch = snapshot.and_then(r2k_core::quic_snapshot::r2k_quic_snapshot_parse);
+        let batch = snapshot.and_then(r2o_core::quic_snapshot::r2o_quic_snapshot_parse);
         let single = [payload];
         let datagrams = batch
             .as_ref()
             .map_or(single.as_slice(), |batch| batch.datagrams());
-        let host = if doq && let Ok(sni) = r2k_core::quic::r2k_quic_doq_sni(datagrams) {
+        let host = if doq && let Ok(sni) = r2o_core::quic::r2o_quic_doq_sni(datagrams) {
             control::dns_doq_plan_key(endpoint, sni.as_deref().unwrap_or_default())?
         } else if doh3 {
             // Общий снимок QUIC не хранит UID. Для DoH3 нужен только вход с проверенным владельцем.
@@ -2797,9 +2797,9 @@ impl NamePlans {
                             held.packet.get(view.udp_payload_range(&held.packet)?)
                         })
                         .collect::<Option<Vec<_>>>()?;
-                    r2k_core::quic::r2k_quic_doh3_sni(&datagrams)
+                    r2o_core::quic::r2o_quic_doh3_sni(&datagrams)
                 }
-                _ => r2k_core::quic::r2k_quic_doh3_sni(&single),
+                _ => r2o_core::quic::r2o_quic_doh3_sni(&single),
             }
             .ok()?;
             control::dns_doh3_plan_key(endpoint, sni.as_deref().unwrap_or_default(), socket_uid?)?
@@ -2836,7 +2836,7 @@ impl NamePlans {
             return None;
         }
         let host = SocketAddr::new(address.as_ip_addr(), destination_port).to_string();
-        let bridge_shape = r2k_link_shape_tcp_base(seen_shape);
+        let bridge_shape = r2o_link_shape_tcp_base(seen_shape);
         let mut found = None;
         for (key, probe) in &self.probes {
             if key.name.host == host
@@ -2859,7 +2859,7 @@ impl NamePlans {
         Some(&probe.plan)
     }
 
-    /// C `d2k_plantab_find`: IPv4, без порта.
+    /// IPv4, без порта.
     pub fn find(
         &self,
         name: Option<&[u8]>,
@@ -2869,7 +2869,7 @@ impl NamePlans {
         self.find_sport(name, address, seen_shape, 0)
     }
 
-    /// C `d2k_plantab_find_sport`: IPv4, с портом.
+    /// IPv4, с портом.
     pub fn find_sport(
         &self,
         name: Option<&[u8]>,
@@ -2880,7 +2880,7 @@ impl NamePlans {
         self.find_family(name, address, seen_shape, source_port, 4)
     }
 
-    /// C `d2k_plantab_find_family`: IPv6 ищет без адреса.
+    /// IPv6 ищет без адреса.
     pub fn find_family(
         &self,
         name: Option<&[u8]>,
@@ -2896,7 +2896,7 @@ impl NamePlans {
         self.find_target(name, address, family, seen_shape, source_port)
     }
 
-    /// C `d2k_plantab_find_target`: полный поиск без разбора пакета.
+    /// Полный поиск без разбора пакета.
     pub fn find_target(
         &self,
         name: Option<&[u8]>,
@@ -3041,7 +3041,7 @@ impl NamePlans {
             .set(self.shape_misses.get().saturating_add(1));
     }
 
-    /// C `d2k_plantab_del_name_family`: снять все постоянные записи имени
+    /// Снять все постоянные записи имени
     /// в семействе, не трогая пробы (`only_sport != 0`).
     pub fn delete_name_family_all(&mut self, host: &str, family: u8) -> bool {
         let Some(host) = canonical_name(host.as_bytes()) else {
@@ -3057,12 +3057,12 @@ impl NamePlans {
         removed != 0
     }
 
-    /// C `d2k_plantab_del_name` — вариант `delete_name_family_all` для IPv4.
+    /// Вариант `delete_name_family_all` для IPv4.
     pub fn delete_name_all(&mut self, host: &str) -> bool {
         self.delete_name_family_all(host, 4)
     }
 
-    /// C `d2k_plantab_del_addr_family`: снять адрес целиком, все формы.
+    /// Снять адрес целиком, все формы.
     pub fn delete_addr_family_all(&mut self, address: Address) -> bool {
         let before = self.addr_plans.len();
         self.addr_plans.retain(|key, _| key.address != address);
@@ -3073,7 +3073,7 @@ impl NamePlans {
         removed != 0
     }
 
-    /// C `d2k_plantab_del_addr` — снятие всех форм адреса.
+    /// Снятие всех форм адреса.
     pub fn delete_addr_all(&mut self, address: Address) -> bool {
         self.delete_addr_family_all(address)
     }
@@ -3086,17 +3086,17 @@ impl NamePlans {
             .map(|(_, entry)| &entry.plan)
     }
 
-    /// C `d2k_plantab_set_addr`: IPv4-адрес как grandfather-запись.
+    /// IPv4-адрес как grandfather-запись.
     pub fn set_addr_legacy(&mut self, address: Address, plan: Plan) -> bool {
         self.set_addr_family_legacy(address, 4, plan)
     }
 
-    /// C `d2k_plantab_set_addr_family`: адрес без формы → grandfather.
+    /// Адрес без формы → grandfather.
     pub fn set_addr_family_legacy(&mut self, address: Address, family: u8, plan: Plan) -> bool {
         self.set_addr_shaped_legacy(address, family, SHAPE_GRANDFATHER, plan)
     }
 
-    /// C `d2k_plantab_set_addr_shaped`: адрес ровно (address, family, shape);
+    /// Адрес ровно (address, family, shape);
     /// C отвергает только ANY/HTTP и HTTP-протокол плана.
     pub fn set_addr_shaped_legacy(
         &mut self,
@@ -3426,7 +3426,7 @@ fn addr_plan_matches_shape(shape: u8, plan: &Plan) -> bool {
     }
 }
 
-fn r2o_udp_flow_wire_key(packet: &[u8]) -> Option<[u8; r2k_core::control::KEY_LEN]> {
+fn r2o_udp_flow_wire_key(packet: &[u8]) -> Option<[u8; r2o_core::control::KEY_LEN]> {
     let view = PacketView::parse(packet)?;
     if view.protocol != 17 || view.fragment & 0x3fff != 0 {
         return None;
@@ -3458,7 +3458,7 @@ fn r2o_udp_flow_wire_key(packet: &[u8]) -> Option<[u8; r2k_core::control::KEY_LE
             (r2o_source_bytes, r2o_source_port),
         )
     };
-    let mut r2o_key = [0; r2k_core::control::KEY_LEN];
+    let mut r2o_key = [0; r2o_core::control::KEY_LEN];
     r2o_key[0] = view.family;
     r2o_key[1..17].copy_from_slice(&r2o_low.0);
     r2o_key[17..33].copy_from_slice(&r2o_high.0);
@@ -3468,7 +3468,7 @@ fn r2o_udp_flow_wire_key(packet: &[u8]) -> Option<[u8; r2k_core::control::KEY_LE
     Some(r2o_key)
 }
 
-pub fn flow_journal_key_for_packet(packet: &[u8]) -> Option<[u8; r2k_core::control::KEY_LEN]> {
+pub fn flow_journal_key_for_packet(packet: &[u8]) -> Option<[u8; r2o_core::control::KEY_LEN]> {
     let view = PacketView::parse(packet)?;
     match view.protocol {
         6 => Some(crate::capture::TcpFlowKey::from_packet(packet)?.wire_key()),
@@ -3477,7 +3477,7 @@ pub fn flow_journal_key_for_packet(packet: &[u8]) -> Option<[u8; r2k_core::contr
     }
 }
 
-fn r2o_udp_addr_probe_flow_key(packet: &[u8]) -> Option<[u8; r2k_core::control::KEY_LEN]> {
+fn r2o_udp_addr_probe_flow_key(packet: &[u8]) -> Option<[u8; r2o_core::control::KEY_LEN]> {
     let view = PacketView::parse(packet).filter(|view| view.protocol == 17)?;
     r2o_addr_probe_packet_flow(view, packet)
 }
@@ -3485,12 +3485,12 @@ fn r2o_udp_addr_probe_flow_key(packet: &[u8]) -> Option<[u8; r2k_core::control::
 fn r2o_addr_probe_packet_flow(
     view: PacketView,
     packet: &[u8],
-) -> Option<[u8; r2k_core::control::KEY_LEN]> {
+) -> Option<[u8; r2o_core::control::KEY_LEN]> {
     if view.fragment & 0x3fff != 0 {
         return None;
     }
     let ports = packet.get(view.l4_offset..view.l4_offset + 4)?;
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = view.family;
     let ip_length = if view.family == 4 { 4 } else { 16 };
     key[1..1 + ip_length].copy_from_slice(&view.src.bytes()[..ip_length]);
@@ -3513,7 +3513,7 @@ fn canonical_plan_name(bytes: &[u8], shape: u8) -> Option<String> {
 
 fn tcp_order_shape(shape: u8) -> bool {
     is_tcp_context_shape(shape)
-        && matches!(r2k_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
+        && matches!(r2o_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
 }
 
 fn dns_bound_name(name: &[u8], family: u8, shape: u8) -> Option<String> {
@@ -3555,7 +3555,7 @@ fn valid_tcp_shape(shape: u8) -> bool {
     is_tcp_plan_shape(shape) || shape == SHAPE_GRANDFATHER
 }
 
-/// C `d2k_ctl_binding_read` (`datapath/include/d2k_ctl.h:91-99`): ровно 28
+/// Ровно 28
 /// байт; kind<=BIND_FLOW(4), family 0/4/6, shape<=TCP_SHAPE_MAX(13),
 /// temporary 0/1. Известность привязки (generation/epoch) здесь не
 /// проверяется — это делает удаление записи, а не чтение контекста.
@@ -3590,10 +3590,10 @@ fn valid_tcp_probe_shape(shape: u8) -> bool {
 }
 
 fn valid_quic_plan(plan: &Plan) -> bool {
-    plan.r2k_is_quic_address_plan() && validate_runtime_plan(plan).is_ok()
+    plan.r2o_is_quic_address_plan() && validate_runtime_plan(plan).is_ok()
 }
 
-/// C `d2k_plantab_set_addr_probe`: shape из proto (2→QUIC, 3→VOICE, иначе ANY).
+/// Shape из proto (2→QUIC, 3→VOICE, иначе ANY).
 fn flow_probe_shape(plan: &Plan) -> u8 {
     match plan.proto {
         2 => SHAPE_QUIC,
@@ -3621,7 +3621,7 @@ pub struct ControlServer {
     output: VecDeque<PendingWrite>,
     output_bytes: usize,
     dropped_events: u64,
-    /// C `d2k_ctl.sent`: кадры, целиком поставленные в кольцо.
+    /// Кадры, целиком поставленные в кольцо.
     sent_events: u64,
     discovery_events: u64,
     /// C `disconnect_hook`: вызывается при разрыве живого пира.
@@ -3806,7 +3806,7 @@ impl ControlServer {
             ));
         }
         let path = path.as_ref().to_owned();
-        // C `d2k_ctl_open` (`ctl.c:109-112`): (void)unlink(path) перед bind —
+        // (void)unlink(path) перед bind —
         // снимается только свой путь из настройки, чтобы файл после SIGKILL
         // не мешал следующему запуску.
         let _ = std::fs::remove_file(&path);
@@ -3886,7 +3886,7 @@ impl ControlServer {
         self.flush()
     }
 
-    /// C `d2k_session_shape_tcp_options_family`: опции TCP клиента для
+    /// Опции TCP клиента для
     /// семейства. `None` — снимка формы нет; `Some(&[])` — снимок есть,
     /// но опций не было (C возвращает указатель с `len=0`).
     pub fn shape_tcp_options_family(&self, family: u8) -> Option<&[u8]> {
@@ -4039,7 +4039,7 @@ impl ControlServer {
         !self.output.is_empty()
     }
 
-    /// C `d2k_ctl_set_disconnect_hook`: повесить обработчик разрыва.
+    /// Повесить обработчик разрыва.
     pub fn set_disconnect_hook(&mut self, hook: impl FnMut() + Send + 'static) {
         self.disconnect_hook = Some(Box::new(hook));
     }
@@ -4058,17 +4058,15 @@ impl ControlServer {
         self.discovery_events
     }
 
-    /// C `d2k_ctl_sent` (`datapath/ctl.c:316`).
     pub fn sent_events(&self) -> u64 {
         self.sent_events
     }
 
-    /// C `d2k_ctl_listen_fd` (`datapath/ctl.c:143`).
     pub fn listen_fd(&self) -> RawFd {
         self.listener.as_raw_fd()
     }
 
-    /// C `d2k_ctl_peer_fd` (`datapath/ctl.c:144`): -1 без подключённого пира.
+    /// -1 без подключённого пира.
     pub fn peer_fd(&self) -> RawFd {
         self.peer.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1)
     }
@@ -4451,8 +4449,8 @@ mod tests {
         AddrProbePlan, ControlServer, InstalledPlan, NamePlanKey, NamePlans, NameProbeKey,
         ProbePlan, VoiceProbeKey, VoiceProbePlan,
     };
-    use r2k_core::control::BindingContext;
-    use r2k_core::plan::Plan;
+    use r2o_core::control::BindingContext;
+    use r2o_core::plan::Plan;
     use std::io::Write;
     use std::os::unix::fs::FileTypeExt;
 
@@ -4507,7 +4505,7 @@ mod tests {
         bytes.extend_from_slice(&[0x01, 0x0e, 0x00, 0x02, 0, 100]);
         bytes
     }
-    use r2k_core::control::{
+    use r2o_core::control::{
         self, Ack, COMMAND_ARM_SHAPE, COMMAND_CLEAR, COMMAND_DEL_ADDR, COMMAND_DEL_BYPASS,
         COMMAND_DEL_NAME, COMMAND_DEL_NAME_PROBE, COMMAND_DEL_SUFFIX, COMMAND_SET_ADDR,
         COMMAND_SET_BYPASS, COMMAND_SET_NAME, COMMAND_SET_NAME_BOUND, COMMAND_SET_NAME_PROBE,
@@ -4535,7 +4533,7 @@ mod tests {
         let metadata = std::fs::metadata(&path).unwrap();
         let mode = metadata.permissions().mode() & 0o777;
         drop(server);
-        // C `d2k_ctl_open` не вызывает chmod: доступ задаёт umask. Проверяем
+        // Доступ задаёт umask. Проверяем
         // только, что владелец может пользоваться сокетом и это сокет.
         assert!(metadata.file_type().is_socket());
         assert_ne!(mode & 0o600, 0, "owner must be able to use the socket");
@@ -4855,7 +4853,7 @@ mod tests {
         let path = directory.join("control.sock");
         let mut server = ControlServer::open(&path, u16::MAX as u32).unwrap();
         let packet = udp_packet(
-            include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin"),
+            include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin"),
             443,
         );
         let hello = crate::capture::quic_hello_from_packet(&packet).unwrap();
@@ -4917,7 +4915,7 @@ mod tests {
     }
 
     #[test]
-    fn control_server_counts_each_event_without_connected_peer_as_dropped_like_d2o() {
+    fn control_server_counts_each_event_without_connected_peer_as_dropped() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -5299,7 +5297,7 @@ mod tests {
         let mut plan = plan_header(11, 2);
         plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         plan.extend_from_slice(&[0x11; 16]);
-        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2k_core::plan::PROTO_HTTP]);
+        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2o_core::plan::PROTO_HTTP]);
         let mut body = vec![host.len() as u8];
         body.extend_from_slice(host);
         body.extend_from_slice(&[SHAPE_HTTP, 4]);
@@ -5507,7 +5505,7 @@ mod tests {
         assert_eq!(applied.binding.shape, SHAPE_GRANDFATHER);
 
         let delete = control::read_frame(&mut std::io::Cursor::new(
-            r2k_core::control::encode_delete_name("example.test", 6, SHAPE_GRANDFATHER, 4).unwrap(),
+            r2o_core::control::encode_delete_name("example.test", 6, SHAPE_GRANDFATHER, 4).unwrap(),
         ))
         .unwrap();
         assert!(plans.handle(&delete).ok);
@@ -5535,7 +5533,7 @@ mod tests {
         let mut plans = NamePlans::default();
         assert!(plans.handle(&set_quic_name("example.com")).ok);
         let packet = udp_packet(
-            include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin"),
+            include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin"),
             443,
         );
 
@@ -5561,7 +5559,7 @@ mod tests {
         let mut plans = NamePlans::default();
         assert!(plans.handle(&frame).ok);
 
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
         let packet = udp_packet(initial, 443);
         assert_eq!(plans.select(&packet).map(|plan| plan.qsplit), Some(1));
         let nonstandard_port = udp_packet(initial, 8443);
@@ -5856,7 +5854,7 @@ mod tests {
     }
 
     #[test]
-    fn identified_area_command_requires_its_id_like_d2o() {
+    fn identified_area_command_requires_its_id() {
         let ack = NamePlans::default().handle(&Frame {
             kind: COMMAND_SET_BYPASS,
             body: Vec::new(),
@@ -5867,7 +5865,7 @@ mod tests {
     }
 
     #[test]
-    fn ctlsrv_command_differential_matches_c() {
+    fn ctlsrv_command_regression() {
         use std::fmt::Write as _;
 
         const TLS_PLAN: &[u8] = &[
@@ -5958,8 +5956,8 @@ mod tests {
     }
 
     #[test]
-    fn binding_control_differential_matches_c() {
-        use r2k_core::control::{COMMAND_DEL_NAME_BOUND, COMMAND_SET_NAME};
+    fn binding_control_regression() {
+        use r2o_core::control::{COMMAND_DEL_NAME_BOUND, COMMAND_SET_NAME};
         use std::fmt::Write as _;
 
         fn hex(bytes: &[u8]) -> String {
@@ -5972,7 +5970,7 @@ mod tests {
             transport: u8,
             binding: BindingContext,
         ) {
-            match r2k_core::control::encode_delete_name_bound(name, transport, binding) {
+            match r2o_core::control::encode_delete_name_bound(name, transport, binding) {
                 Ok(frame) => {
                     writeln!(output, "send {label} rc=0 bytes={}", hex(&frame)).unwrap();
                 }
@@ -6110,7 +6108,7 @@ mod tests {
         let name255 = "n".repeat(255);
         let name256 = "n".repeat(256);
 
-        // C `d2k_link_del_name_bound`: точные байты кадра и отказы отправителя.
+        // Точные байты кадра и отказы отправителя.
         send_case(
             &mut output,
             "name1_tcp",
@@ -6217,7 +6215,7 @@ mod tests {
             binding(u64::MAX, 1, 6, 13, false, epoch_seq),
         );
 
-        // C `d2k_ctl_binding_read`: длина, поля и границы.
+        // Длина, поля и границы.
         let mut base = [0_u8; 28];
         base[..8].copy_from_slice(&0x1122_3344_5566_7788_u64.to_be_bytes());
         base[8] = 1;
@@ -6414,7 +6412,7 @@ mod tests {
     }
 
     #[test]
-    fn http80_https_differential_matches_c() {
+    fn http80_https_regression() {
         use std::fmt::Write as _;
 
         let now = Instant::now();
@@ -6761,7 +6759,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_addr_probe_accepts_voice_wildcard_like_d2o() {
+    fn generic_addr_probe_accepts_voice_wildcard() {
         let mut plans = NamePlans::default();
         let mut key = [0u8; control::KEY_LEN];
         key[0] = 4;
@@ -6773,7 +6771,7 @@ mod tests {
         let mut plan = plan_header(1, 2);
         plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         plan.extend_from_slice(&[0x31; 16]);
-        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
 
         let mut body = key.to_vec();
         body.extend_from_slice(&trial_id);
@@ -6786,7 +6784,7 @@ mod tests {
         assert!(ack.ok, "voice wildcard rejected: {}", ack.reason);
         assert_eq!(plans.voice_addr_probes.len(), 1);
 
-        let request = r2k_core::stun::binding_request([7; 12]);
+        let request = r2o_core::stun::binding_request([7; 12]);
         let packet = udp_packet(&request, 3478);
         assert_eq!(
             plans.select(&packet).map(|selected| selected.id),
@@ -6833,7 +6831,7 @@ mod tests {
             plan
         }
         let mut plans = NamePlans::default();
-        let request = r2k_core::stun::binding_request([7; 12]);
+        let request = r2o_core::stun::binding_request([7; 12]);
 
         // Точный voice-порт generic-командой: C хранит его в probes[] и
         // находит как find_addr_probe, так и find_voice_probe.
@@ -6842,7 +6840,7 @@ mod tests {
         let mut body = voice_key.to_vec();
         body.extend_from_slice(&voice_trial);
         body.extend_from_slice(&1000_u32.to_be_bytes());
-        body.extend_from_slice(&plan([0x32; 16], r2k_core::plan::PROTO_VOICE));
+        body.extend_from_slice(&plan([0x32; 16], r2o_core::plan::PROTO_VOICE));
         let ack = plans.handle(&Frame {
             kind: control::COMMAND_SET_ADDR_PROBE,
             body,
@@ -6887,13 +6885,13 @@ mod tests {
         let mut r2o_plan = plan_header(1, 2);
         r2o_plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         r2o_plan.extend_from_slice(&[0x25; 16]);
-        r2o_plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+        r2o_plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
         let command = encode_set_addr(IpAddr::V4(r2o_server), SHAPE_VOICE, &r2o_plan).unwrap();
         let command = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
         let mut plans = NamePlans::default();
         assert!(plans.handle(&command).ok);
 
-        let request = r2k_core::stun::binding_request([7; 12]);
+        let request = r2o_core::stun::binding_request([7; 12]);
         let packet = udp_packet(&request, 3478);
         assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x25; 16]));
         let applied = plans.applied_event_for_packet(&packet, 9).unwrap();
@@ -6920,7 +6918,7 @@ mod tests {
         let mut r2o_plan = plan_header(1, 2);
         r2o_plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         r2o_plan.extend_from_slice(&[0x23; 16]);
-        r2o_plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+        r2o_plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
         let r2o_command =
             encode_set_voice_addr_probe(r2o_client, r2o_server, 120_000, &r2o_plan, r2o_trial_id)
                 .unwrap();
@@ -6959,7 +6957,7 @@ mod tests {
         let mut plan = plan_header(1, 2);
         plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         plan.extend_from_slice(&[0x26; 16]);
-        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
         let command =
             encode_set_voice_addr_probe(client, server, 120_000, &plan, trial_id).unwrap();
         let command = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
@@ -6971,7 +6969,7 @@ mod tests {
         let discovery_packet = udp_packet(&discovery, server.port());
         assert_eq!(plans.select(&discovery_packet).unwrap().id, [0x26; 16]);
 
-        let request = r2k_core::stun::binding_request([0x19; 12]);
+        let request = r2o_core::stun::binding_request([0x19; 12]);
         let stun_packet = udp_packet(&request, server.port());
         let applied = plans.applied_event_for_packet(&stun_packet, 8).unwrap();
         assert_eq!(applied.plan_id, [0x26; 16]);
@@ -6985,13 +6983,13 @@ mod tests {
 
         let client = Ipv4Addr::new(192, 0, 2, 1);
         let server = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 2), 50_004);
-        let prefix = r2k_core::stun::binding_request([33; 12]);
-        let id = Plan::r2k_discord_discovery_plan_id(&prefix);
+        let prefix = r2o_core::stun::binding_request([33; 12]);
+        let id = Plan::r2o_discord_discovery_plan_id(&prefix);
         let trial_id = [0x73; 16];
         let mut records = plan_header(1, 3);
         records.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         records.extend_from_slice(&id);
-        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
         records.extend_from_slice(&[0x00, 0x10, 0x00, 0x16, 0x00, 0x01]);
         records.extend_from_slice(&prefix);
 
@@ -7033,7 +7031,7 @@ mod tests {
         let mut r2o_plan = plan_header(1, 2);
         r2o_plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         r2o_plan.extend_from_slice(&[0x24; 16]);
-        r2o_plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+        r2o_plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
         let r2o_command = encode_set_voice_addr(r2o_server, &r2o_plan).unwrap();
         let r2o_command = control::read_frame(&mut std::io::Cursor::new(r2o_command)).unwrap();
         let mut plans = NamePlans::default();
@@ -7068,7 +7066,7 @@ mod tests {
             };
             records.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
             records.extend_from_slice(&[id; 16]);
-            records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2k_core::plan::PROTO_VOICE]);
+            records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
             if fragment {
                 records.extend_from_slice(&[0x01, 0x0c, 0x00, 0x01, 1]);
             }
@@ -7110,17 +7108,17 @@ mod tests {
             control::encode_set_endpoint(server.into(), SHAPE_VOICE, &records(0x25, true)).unwrap(),
         );
         assert!(plans.select(&request).is_none());
-        let stun = udp_packet(&r2k_core::stun::binding_request([7; 12]), server.port());
+        let stun = udp_packet(&r2o_core::stun::binding_request([7; 12]), server.port());
         assert_eq!(plans.select(&stun).unwrap().id, [0x25; 16]);
     }
 
     #[test]
     fn адресный_endpoint_ограничивает_quic_портом_и_полным_client_hello_без_sni() {
-        use r2k_core::control::{
+        use r2o_core::control::{
             SHAPE_QUIC, SHAPE_VOICE, encode_delete_endpoint, encode_set_endpoint, read_frame,
         };
-        let full = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial_no_sni.bin");
-        let named = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+        let full = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
+        let named = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
         let partial = include_bytes!("../tests/fixtures/quic_v1_initial_first.bin");
         let mut plans = NamePlans::default();
 
@@ -7240,7 +7238,7 @@ mod tests {
         let ack = plans.handle(&set_quic_name("example.com"));
         assert!(ack.ok, "QUIC plan was rejected: {}", ack.reason);
 
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
         let packet = udp_packet(initial, 443);
         assert_eq!(plans.select(&packet).map(|plan| plan.qsplit), Some(1));
 
@@ -7258,7 +7256,7 @@ mod tests {
         let ack = plans.handle(&set_quic_name("example.com"));
         assert!(ack.ok, "QUIC-план отклонён: {}", ack.reason);
 
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
         let packet = udp_packet(initial, 8443);
         assert_eq!(
             plans
@@ -7310,7 +7308,7 @@ mod tests {
         assert!(ack.ok);
         assert_eq!(ack.trial_id, Some(first_trial));
 
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
         let packet = udp_packet(initial, 443);
         assert_eq!(plans.select(&packet).map(|plan| plan.id), Some(plan_id));
         let applied = plans.applied_event_for_packet(&packet, 7).unwrap();
@@ -7367,7 +7365,7 @@ mod tests {
         let source: SocketAddr = "192.0.2.1:12345".parse().unwrap();
         let destination: SocketAddr = "198.51.100.2:443".parse().unwrap();
         let packet = udp_packet(
-            include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin"),
+            include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin"),
             443,
         );
         let plans = [
@@ -7395,7 +7393,7 @@ mod tests {
         let mut plan = plan_header(11, 2);
         plan.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         plan.extend_from_slice(&[0x11; 16]);
-        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2k_core::plan::PROTO_HTTP]);
+        plan.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2o_core::plan::PROTO_HTTP]);
         let mut body = vec![host.len() as u8];
         body.extend_from_slice(host);
         body.extend_from_slice(&[SHAPE_HTTP, 4]);
@@ -7457,7 +7455,7 @@ mod tests {
         let mut records = plan_header(11, 2);
         records.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         records.extend_from_slice(&plan_id);
-        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2k_core::plan::PROTO_HTTP]);
+        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2o_core::plan::PROTO_HTTP]);
         let mut body = vec![host.len() as u8];
         body.extend_from_slice(host);
         body.extend_from_slice(&[SHAPE_HTTP, 4]);
@@ -7492,7 +7490,7 @@ mod tests {
         let mut records = plan_header(11, 2);
         records.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         records.extend_from_slice(&plan_id);
-        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2k_core::plan::PROTO_HTTP]);
+        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2o_core::plan::PROTO_HTTP]);
         let mut body = vec![host.len() as u8];
         body.extend_from_slice(host.as_bytes());
         body.extend_from_slice(&[SHAPE_HTTP, 4]);
@@ -7674,16 +7672,16 @@ mod tests {
                     .select_with_quic_host_at_hook(&original, None, local_out)
                     .is_none()
             );
-            let view = r2k_core::packet::PacketView::parse(&original).unwrap();
+            let view = r2o_core::packet::PacketView::parse(&original).unwrap();
             let payload = view.tcp_segment(&original).unwrap().payload;
-            let name = r2k_core::tls::parse(&original[payload.clone()])
+            let name = r2o_core::tls::parse(&original[payload.clone()])
                 .sni_range
                 .unwrap();
             let mut malformed = original;
             let name_list_length = payload.start + name.start - 5;
             malformed[name_list_length..name_list_length + 2].copy_from_slice(&[0xff, 0xff]);
             assert!(
-                r2k_core::tls::parse(&malformed[payload])
+                r2o_core::tls::parse(&malformed[payload])
                     .sni_range
                     .is_none()
             );
@@ -7776,7 +7774,7 @@ mod tests {
 
         let initial = |name, alpn: &[u8], port| {
             let tcp = tcp_tls_packet(name);
-            let payload = r2k_core::packet::PacketView::parse(&tcp)
+            let payload = r2o_core::packet::PacketView::parse(&tcp)
                 .unwrap()
                 .tcp_segment(&tcp)
                 .unwrap()
@@ -7791,7 +7789,7 @@ mod tests {
             hello[extensions_at..extensions_at + 2].copy_from_slice(&extensions_len.to_be_bytes());
             let handshake_len = (hello.len() - 4) as u32;
             hello[1..4].copy_from_slice(&handshake_len.to_be_bytes()[1..]);
-            let initial = r2k_core::quic::r2k_quic_initial_build(&hello, &[4; 8], 1200).unwrap();
+            let initial = r2o_core::quic::r2o_quic_initial_build(&hello, &[4; 8], 1200).unwrap();
             udp_packet(&initial, port)
         };
         let out = Some(R2O_NF_INET_LOCAL_OUT);
@@ -7809,9 +7807,9 @@ mod tests {
                 .binding,
             binding
         );
-        let (head, tail) = r2k_core::quic::r2k_quic_hello_split(&addressed[28..], host).unwrap();
+        let (head, tail) = r2o_core::quic::r2o_quic_hello_split(&addressed[28..], host).unwrap();
         let split = udp_packet(&head, 853);
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&head, &tail]).unwrap();
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&head, &tail]).unwrap();
         assert!(
             plans
                 .select_with_quic_host_at_hook(&split, None, out)
@@ -7986,8 +7984,8 @@ mod tests {
                     .is_none()
             );
         }
-        let (head, tail) = r2k_core::quic::r2k_quic_hello_split(&h3[28..], host).unwrap();
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&head, &tail]).unwrap();
+        let (head, tail) = r2o_core::quic::r2o_quic_hello_split(&h3[28..], host).unwrap();
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&head, &tail]).unwrap();
         let head = udp_packet(&head, 853);
         let tail = udp_packet(&tail, 853);
         assert!(
@@ -8120,7 +8118,7 @@ mod tests {
         let mut permanent = plan_header(11, 2);
         permanent.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         permanent.extend_from_slice(&permanent_id);
-        permanent.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2k_core::plan::PROTO_HTTP]);
+        permanent.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, r2o_core::plan::PROTO_HTTP]);
 
         let mut permanent_body = vec![host.len() as u8];
         permanent_body.extend_from_slice(host);
@@ -8173,16 +8171,16 @@ mod tests {
         records[6..8].copy_from_slice(&5_u16.to_be_bytes());
         records[10..12].copy_from_slice(&4_u16.to_be_bytes());
         records.extend_from_slice(&[1, 9, 0, 1, 1, 1, 10, 0, 0]);
-        let command = r2k_core::control::encode_set_name_probe(
+        let command = r2o_core::control::encode_set_name_probe(
             "stream.example",
-            r2k_core::control::SHAPE_ECH_TS,
+            r2o_core::control::SHAPE_ECH_TS,
             4,
             40_000,
             &records,
             [0x52; 16],
         )
         .unwrap();
-        let frame = r2k_core::control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+        let frame = r2o_core::control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
 
         assert!(!plans.has_tls_probe_on_port(4, 40_000));
         assert!(plans.handle(&frame).ok);
@@ -8245,7 +8243,7 @@ mod tests {
         packet[tcp_offset + 2..tcp_offset + 4].copy_from_slice(&endpoint.port().to_be_bytes());
         let view = super::PacketView::parse(&packet).unwrap();
         let tcp = view.tcp_segment(&packet).unwrap();
-        let hello = r2k_core::tls::parse(&packet[tcp.payload]);
+        let hello = r2o_core::tls::parse(&packet[tcp.payload]);
         assert!(hello.is_client_hello);
         assert!(hello.sni_range.is_none());
         assert!(!hello.extensions_truncated);
@@ -8421,7 +8419,7 @@ mod tests {
                 .copy_from_slice(&(length as u16).to_be_bytes());
             let view = super::PacketView::parse(&partial).unwrap();
             let tcp = view.tcp_segment(&partial).unwrap();
-            let hello = r2k_core::tls::parse(&partial[tcp.payload]);
+            let hello = r2o_core::tls::parse(&partial[tcp.payload]);
             assert!(hello.is_client_hello && hello.extensions_truncated);
             assert!(hello.sni_range.is_none());
             assert_eq!(plans.select(&partial).map(|plan| plan.id), Some([0x61; 16]));
@@ -8596,7 +8594,7 @@ mod tests {
     }
 
     #[test]
-    fn http_candidate_respects_source_port_like_d2o() {
+    fn http_candidate_respects_source_port() {
         let mut plans = NamePlans::default();
         plans.plans.insert(
             NamePlanKey {
@@ -8648,7 +8646,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_name_probe_accepts_unknown_shape_like_d2o() {
+    fn delete_name_probe_accepts_unknown_shape() {
         let mut plans = NamePlans::default();
         let mut body = vec![b"example.test".len() as u8];
         body.extend_from_slice(b"example.test");
@@ -8706,7 +8704,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_count_excludes_name_probes_like_d2o() {
+    fn plan_count_excludes_name_probes() {
         let mut plans = NamePlans::default();
         plans.probes.insert(
             NameProbeKey {
@@ -8773,7 +8771,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_count_counts_addr_and_voice_probes_like_d2o() {
+    fn probe_count_counts_addr_and_voice_probes() {
         let now = std::time::Instant::now();
         let mut plans = NamePlans::default();
         plans.addr_probes.insert(
@@ -8805,7 +8803,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_probes_removes_quic_deny_name_plans_like_d2o() {
+    fn clearing_probes_removes_quic_deny_name_plans() {
         let mut plans = NamePlans::default();
         let mut deny_body = vec![b"deny.test".len() as u8];
         deny_body.extend_from_slice(b"deny.test");
@@ -8981,7 +8979,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "example.test",
-                    r2k_core::control::SHAPE_MODERN_NO_TS,
+                    r2o_core::control::SHAPE_MODERN_NO_TS,
                     [0xA1; 16],
                 ))
                 .ok
@@ -8990,7 +8988,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "example.test",
-                    r2k_core::control::SHAPE_MODERN_TS,
+                    r2o_core::control::SHAPE_MODERN_TS,
                     [0xB2; 16],
                 ))
                 .ok
@@ -9008,7 +9006,7 @@ mod tests {
         assert!(
             both.handle(&set_name_shape(
                 "example.test",
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 [0xC3; 16],
             ))
             .ok
@@ -9016,7 +9014,7 @@ mod tests {
         assert!(
             both.handle(&set_name_shape(
                 "example.test",
-                r2k_core::control::SHAPE_MODERN_TS,
+                r2o_core::control::SHAPE_MODERN_TS,
                 [0xB2; 16],
             ))
             .ok
@@ -9031,7 +9029,7 @@ mod tests {
             base_only
                 .handle(&set_name_shape(
                     "example.test",
-                    r2k_core::control::SHAPE_MODERN,
+                    r2o_core::control::SHAPE_MODERN,
                     [0xC3; 16],
                 ))
                 .ok
@@ -9047,7 +9045,7 @@ mod tests {
     }
 
     #[test]
-    fn control_server_exposes_listen_and_peer_fds_like_d2o() {
+    fn control_server_exposes_listen_and_peer_fds() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -9080,7 +9078,7 @@ mod tests {
     }
 
     #[test]
-    fn control_sent_counts_only_frames_queued_into_the_ring_like_d2o() {
+    fn control_sent_counts_only_frames_queued_into_the_ring() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -9227,33 +9225,33 @@ mod tests {
     }
 
     #[test]
-    fn area_names_allow_single_label_and_numeric_like_d2o() {
+    fn area_names_allow_single_label_and_numeric() {
         let records = tls_plan_records([0x31; 16]);
         for name in ["localhost", "12345", "a"] {
-            let bytes = r2k_core::control::encode_set_suffix(
+            let bytes = r2o_core::control::encode_set_suffix(
                 name,
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 4,
                 &records,
             )
             .unwrap();
             let mut frame =
-                r2k_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
+                r2o_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
             // R2O-контроллер оборачивает area-команды `control_frame_with_area_id`.
             frame.body.extend_from_slice(&[0; 16]);
             let ack = NamePlans::default().handle(&frame);
             assert!(ack.ok, "suffix {name}: reason={}", ack.reason);
         }
         for name in ["-bad", "bad-", "a..b", "a_b", "a."] {
-            let bytes = r2k_core::control::encode_set_suffix(
+            let bytes = r2o_core::control::encode_set_suffix(
                 name,
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 4,
                 &records,
             )
             .unwrap();
             let mut frame =
-                r2k_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
+                r2o_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
             frame.body.extend_from_slice(&[0; 16]);
             assert!(
                 !NamePlans::default().handle(&frame).ok,
@@ -9262,9 +9260,9 @@ mod tests {
         }
 
         let bytes =
-            r2k_core::control::encode_set_bypass("12345", 6, r2k_core::control::SHAPE_MODERN, 4)
+            r2o_core::control::encode_set_bypass("12345", 6, r2o_core::control::SHAPE_MODERN, 4)
                 .unwrap();
-        let mut frame = r2k_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
+        let mut frame = r2o_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
         frame.body.extend_from_slice(&[0; 16]);
         assert!(NamePlans::default().handle(&frame).ok);
     }
@@ -9281,16 +9279,16 @@ mod tests {
     fn name_probe_rejects_all_zero_trial_id_like_c() {
         let records = tls_plan_records([0x51; 16]);
         let frame = |trial_id: [u8; 16]| {
-            let bytes = r2k_core::control::encode_set_name_probe(
+            let bytes = r2o_core::control::encode_set_name_probe(
                 "probe.example",
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 4,
                 40000,
                 &records,
                 trial_id,
             )
             .unwrap();
-            r2k_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap()
+            r2o_core::control::read_frame(&mut std::io::Cursor::new(bytes)).unwrap()
         };
         assert!(!NamePlans::default().handle(&frame([0; 16])).ok);
         assert!(NamePlans::default().handle(&frame([0x51; 16])).ok);
@@ -9303,7 +9301,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "wide.example",
-                    r2k_core::control::SHAPE_MODERN,
+                    r2o_core::control::SHAPE_MODERN,
                     [0x61; 16],
                 ))
                 .ok
@@ -9312,7 +9310,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "wide.example",
-                    r2k_core::control::SHAPE_LEGACY,
+                    r2o_core::control::SHAPE_LEGACY,
                     [0x62; 16],
                 ))
                 .ok
@@ -9324,8 +9322,8 @@ mod tests {
 
         let address = super::Address::new(super::IpAddr::V4(super::Ipv4Addr::new(198, 51, 100, 9)));
         for shape in [
-            r2k_core::control::SHAPE_MODERN,
-            r2k_core::control::SHAPE_LEGACY,
+            r2o_core::control::SHAPE_MODERN,
+            r2o_core::control::SHAPE_LEGACY,
         ] {
             plans.addr_plans.insert(
                 super::AddrPlanKey {
@@ -9363,8 +9361,8 @@ mod tests {
         let address = super::Address::new(super::IpAddr::V4(super::Ipv4Addr::new(198, 51, 100, 2)));
         let mut plans = NamePlans::default();
         for shape in [
-            r2k_core::control::SHAPE_MODERN_NO_TS,
-            r2k_core::control::SHAPE_MODERN_TS,
+            r2o_core::control::SHAPE_MODERN_NO_TS,
+            r2o_core::control::SHAPE_MODERN_TS,
         ] {
             plans.addr_plans.insert(
                 super::AddrPlanKey {
@@ -9382,17 +9380,17 @@ mod tests {
         }
         assert!(
             plans
-                .find_addr(address, r2k_core::control::SHAPE_ECH_NO_TS)
+                .find_addr(address, r2o_core::control::SHAPE_ECH_NO_TS)
                 .is_some()
         );
         assert!(
             plans
-                .find_addr(address, r2k_core::control::SHAPE_ECH_TS)
+                .find_addr(address, r2o_core::control::SHAPE_ECH_TS)
                 .is_some()
         );
         assert!(
             plans
-                .find_addr(address, r2k_core::control::SHAPE_ECH_TCP)
+                .find_addr(address, r2o_core::control::SHAPE_ECH_TCP)
                 .is_none()
         );
     }
@@ -9418,14 +9416,14 @@ mod tests {
             let ack = NamePlans::default().handle(&frame(shape, &tcp));
             assert!(ack.ok, "shape {shape}: reason={}", ack.reason);
         }
-        let ack = NamePlans::default().handle(&frame(r2k_core::control::SHAPE_QUIC, &quic));
+        let ack = NamePlans::default().handle(&frame(r2o_core::control::SHAPE_QUIC, &quic));
         assert!(ack.ok, "QUIC: reason={}", ack.reason);
 
         for shape in [0_u8, 4, 5, 7, 14] {
             let ack = NamePlans::default().handle(&frame(shape, &tcp));
             assert!(!ack.ok, "shape {shape} должен быть отвергнут");
         }
-        let ack = NamePlans::default().handle(&frame(r2k_core::control::SHAPE_MODERN, &quic));
+        let ack = NamePlans::default().handle(&frame(r2o_core::control::SHAPE_MODERN, &quic));
         assert!(!ack.ok, "чужой транспорт плана должен быть отвергнут");
     }
 
@@ -9449,7 +9447,7 @@ mod tests {
             NamePlanKey {
                 host: "hold.example".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -9466,7 +9464,7 @@ mod tests {
                 suffix: "hold.example".into(),
                 transport: 6,
                 family: 4,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -9480,7 +9478,7 @@ mod tests {
             name: "sub.hold.example".into(),
             transport: 6,
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
         });
         assert!(!plans.has_tls_candidate_target(Some(b"sub.hold.example"), None, 4, 0));
 
@@ -9489,7 +9487,7 @@ mod tests {
         plans.addr_plans.insert(
             super::AddrPlanKey {
                 address,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
                 port: 0,
             },
             InstalledPlan {
@@ -9588,7 +9586,7 @@ mod tests {
             Some(b"any.example"),
             address,
             4,
-            r2k_core::control::SHAPE_MODERN,
+            r2o_core::control::SHAPE_MODERN,
         );
         assert_eq!(plans.shape_misses.get(), before + 1);
     }
@@ -9748,7 +9746,7 @@ mod tests {
             NamePlanKey {
                 host: "voice.example".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -9762,7 +9760,7 @@ mod tests {
             Some(b"voice.example"),
             address,
             4,
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
         );
         assert_eq!(plans.shape_misses.get(), before);
 
@@ -9770,7 +9768,7 @@ mod tests {
         plans.addr_plans.insert(
             super::AddrPlanKey {
                 address,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
                 port: 0,
             },
             InstalledPlan {
@@ -9784,7 +9782,7 @@ mod tests {
             Some(b"voice.example"),
             address,
             4,
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
         );
         assert_eq!(plans.shape_misses.get(), before + 1);
 
@@ -9794,7 +9792,7 @@ mod tests {
             NamePlanKey {
                 host: "voice.example".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_VOICE,
+                shape: r2o_core::control::SHAPE_VOICE,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -9807,7 +9805,7 @@ mod tests {
             Some(b"voice.example"),
             address,
             4,
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
         );
         assert_eq!(udp_name.shape_misses.get(), 1);
 
@@ -9817,7 +9815,7 @@ mod tests {
             NamePlanKey {
                 host: "voice.example".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_LEGACY,
+                shape: r2o_core::control::SHAPE_LEGACY,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -9830,7 +9828,7 @@ mod tests {
             Some(b"voice.example"),
             address,
             4,
-            r2k_core::control::SHAPE_MODERN,
+            r2o_core::control::SHAPE_MODERN,
         );
         assert_eq!(tcp_name.shape_misses.get(), 1);
 
@@ -9839,7 +9837,7 @@ mod tests {
         addr_only.addr_plans.insert(
             super::AddrPlanKey {
                 address,
-                shape: r2k_core::control::SHAPE_QUIC,
+                shape: r2o_core::control::SHAPE_QUIC,
                 port: 0,
             },
             InstalledPlan {
@@ -9849,7 +9847,7 @@ mod tests {
                 last_used: std::cell::Cell::new(0),
             },
         );
-        addr_only.note_shape_miss(None, address, 4, r2k_core::control::SHAPE_VOICE);
+        addr_only.note_shape_miss(None, address, 4, r2o_core::control::SHAPE_VOICE);
         assert_eq!(addr_only.shape_misses.get(), 1);
     }
 
@@ -9861,7 +9859,7 @@ mod tests {
         plans.addr_plans.insert(
             super::AddrPlanKey {
                 address,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
                 port: 0,
             },
             InstalledPlan {
@@ -9873,18 +9871,18 @@ mod tests {
         );
         assert!(
             plans
-                .find_addr_shape_fits(address, r2k_core::control::SHAPE_MODERN)
+                .find_addr_shape_fits(address, r2o_core::control::SHAPE_MODERN)
                 .is_some()
         );
         assert!(
             plans
-                .find_addr_shape_fits(address, r2k_core::control::SHAPE_ECH_NO_TS)
+                .find_addr_shape_fits(address, r2o_core::control::SHAPE_ECH_NO_TS)
                 .is_none()
         );
         plans.addr_plans.insert(
             super::AddrPlanKey {
                 address,
-                shape: r2k_core::control::SHAPE_GRANDFATHER,
+                shape: r2o_core::control::SHAPE_GRANDFATHER,
                 port: 0,
             },
             InstalledPlan {
@@ -9896,7 +9894,7 @@ mod tests {
         );
         assert!(
             plans
-                .find_addr_shape_fits(address, r2k_core::control::SHAPE_ECH_NO_TS)
+                .find_addr_shape_fits(address, r2o_core::control::SHAPE_ECH_NO_TS)
                 .is_some()
         );
     }
@@ -9908,7 +9906,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "ech.example",
-                    r2k_core::control::SHAPE_ECH_TCP,
+                    r2o_core::control::SHAPE_ECH_TCP,
                     [0x91; 16],
                 ))
                 .ok
@@ -9919,7 +9917,7 @@ mod tests {
         let address =
             super::Address::new(super::IpAddr::V4(super::Ipv4Addr::new(198, 51, 100, 21)));
         let tcp = Plan::parse_wire(&tls_plan_records([0x92; 16])).unwrap();
-        assert!(plans.set_addr_shaped_legacy(address, 4, r2k_core::control::SHAPE_ECH_NO_TS, tcp,));
+        assert!(plans.set_addr_shaped_legacy(address, 4, r2o_core::control::SHAPE_ECH_NO_TS, tcp,));
         assert!(plans.has_ech_target(None, Some(address), 4, 0));
 
         plans.suffix_plans.insert(
@@ -9927,7 +9925,7 @@ mod tests {
                 suffix: "bypass.example".into(),
                 transport: 6,
                 family: 4,
-                shape: r2k_core::control::SHAPE_ECH_TS,
+                shape: r2o_core::control::SHAPE_ECH_TS,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -9941,7 +9939,7 @@ mod tests {
             name: "bypass.example".into(),
             transport: 6,
             family: 4,
-            shape: r2k_core::control::SHAPE_ECH_TS,
+            shape: r2o_core::control::SHAPE_ECH_TS,
         });
         assert!(!plans.has_ech_target(Some(b"bypass.example"), None, 4, 0));
     }
@@ -9953,7 +9951,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "grand.example",
-                    r2k_core::control::SHAPE_MODERN,
+                    r2o_core::control::SHAPE_MODERN,
                     [0x81; 16],
                 ))
                 .ok
@@ -9962,7 +9960,7 @@ mod tests {
             plans
                 .handle(&set_name_shape(
                     "grand.example",
-                    r2k_core::control::SHAPE_GRANDFATHER,
+                    r2o_core::control::SHAPE_GRANDFATHER,
                     [0x82; 16],
                 ))
                 .ok
@@ -9972,7 +9970,7 @@ mod tests {
             plans.plans[&NamePlanKey {
                 host: "grand.example".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
             }]
                 .plan
                 .id,
@@ -9981,14 +9979,14 @@ mod tests {
         assert!(!plans.plans.contains_key(&NamePlanKey {
             host: "grand.example".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_GRANDFATHER,
+            shape: r2o_core::control::SHAPE_GRANDFATHER,
         }));
 
         plans.plans.insert(
             NamePlanKey {
                 host: "http.example".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_HTTP,
+                shape: r2o_core::control::SHAPE_HTTP,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -10009,28 +10007,28 @@ mod tests {
         assert!(plans.set_addr_legacy(address, tcp.clone()));
         assert!(plans.addr_plans.contains_key(&super::AddrPlanKey {
             address,
-            shape: r2k_core::control::SHAPE_GRANDFATHER,
+            shape: r2o_core::control::SHAPE_GRANDFATHER,
             port: 0,
         }));
         assert!(plans.set_addr_family_legacy(address, 4, tcp.clone()));
         assert!(plans.set_addr_shaped_legacy(
             address,
             4,
-            r2k_core::control::SHAPE_MODERN,
+            r2o_core::control::SHAPE_MODERN,
             tcp.clone(),
         ));
         assert!(plans.addr_plans.contains_key(&super::AddrPlanKey {
             address,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
             port: 0,
         }));
         let http = Plan {
-            proto: r2k_core::plan::PROTO_HTTP,
+            proto: r2o_core::plan::PROTO_HTTP,
             ..Plan::default()
         };
-        assert!(!plans.set_addr_shaped_legacy(address, 4, r2k_core::control::SHAPE_MODERN, http,));
+        assert!(!plans.set_addr_shaped_legacy(address, 4, r2o_core::control::SHAPE_MODERN, http,));
 
-        use r2k_core::control::{
+        use r2o_core::control::{
             SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_GRANDFATHER, SHAPE_LEGACY,
             SHAPE_MODERN, SHAPE_MODERN_NO_TS, SHAPE_MODERN_TS, SHAPE_VOICE,
         };
@@ -10051,7 +10049,7 @@ mod tests {
         plans.addr_plans.insert(
             super::AddrPlanKey {
                 address,
-                shape: r2k_core::control::SHAPE_QUIC,
+                shape: r2o_core::control::SHAPE_QUIC,
                 port: 0,
             },
             InstalledPlan {
@@ -10065,7 +10063,7 @@ mod tests {
             NamePlanKey {
                 host: host.into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
                 dns_query_len: 0,
@@ -10083,7 +10081,7 @@ mod tests {
                     address,
                     Some(host.as_bytes()),
                     4,
-                    r2k_core::control::SHAPE_LEGACY,
+                    r2o_core::control::SHAPE_LEGACY,
                     6,
                 )
                 .is_none()
@@ -10095,7 +10093,7 @@ mod tests {
                     address,
                     Some(host.as_bytes()),
                     4,
-                    r2k_core::control::SHAPE_QUIC,
+                    r2o_core::control::SHAPE_QUIC,
                     17,
                 )
                 .is_some()
@@ -10104,7 +10102,7 @@ mod tests {
 
     #[test]
     fn shape_transport_and_probe_transport_match_c() {
-        use r2k_core::control::{
+        use r2o_core::control::{
             SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_LEGACY, SHAPE_LEGACY_NO_TS,
             SHAPE_LEGACY_TS, SHAPE_MODERN, SHAPE_MODERN_NO_TS, SHAPE_MODERN_TS, SHAPE_QUIC,
             SHAPE_VOICE,
@@ -10225,7 +10223,7 @@ mod tests {
         assert_eq!(plans.select(&complete).map(|plan| plan.id), Some(modern));
         assert_eq!(
             plans.r2o_observed_tcp_shape(&complete, false),
-            Some(r2k_core::control::SHAPE_MODERN_NO_TS),
+            Some(r2o_core::control::SHAPE_MODERN_NO_TS),
             "полный hello без TCP timestamp — MODERN_NO_TS"
         );
 
@@ -10234,7 +10232,7 @@ mod tests {
         assert_eq!(without_ech.select(&hello).map(|plan| plan.id), Some(modern));
         assert_eq!(
             without_ech.r2o_observed_tcp_shape(&hello, false),
-            Some(r2k_core::control::SHAPE_MODERN_NO_TS)
+            Some(r2o_core::control::SHAPE_MODERN_NO_TS)
         );
 
         // Без признака TLS 1.3 оборванный блок тоже не объявляет LEGACY.

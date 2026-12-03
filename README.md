@@ -5,7 +5,7 @@
   <p>OpenWrt · ImmortalWrt · Keenetic</p>
   <a href="https://github.com/t0fox/r2o/releases/latest"><img src="https://img.shields.io/github/v/release/t0fox/r2o?style=flat-square&amp;label=release&amp;color=478b91" alt="Последний выпуск"></a>
   <a href="https://github.com/t0fox/r2o/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/t0fox/r2o/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="Статус CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-478b91?style=flat-square" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-478b91?style=flat-square" alt="AGPL-3.0-only"></a>
   <p>
     <a href="#установка-по-ssh">Установка</a> ·
     <a href="#возможности">Возможности</a> ·
@@ -215,7 +215,7 @@ R2O использует собственную подписанную лент�
 
 | Модуль | Ответственность |
 | :--- | :--- |
-| [r2k-core](crates/r2k-core) | Общие протоколы, модели пакетов и R2OP |
+| [r2o-core](crates/r2o-core) | Общие протоколы, модели пакетов и R2OP |
 | [r2o-datapath](crates/r2o-datapath) | NFQUEUE, выполнение планов, платформенный firewall |
 | [r2o-controller](crates/r2o-controller) | Discovery, измерения и каталог |
 | [r2o-panel](crates/r2o-panel) | HTTP-интерфейс и веб-панель |
@@ -242,7 +242,6 @@ CI проверяет Rust, ShellCheck, санитайзеры, NFQUEUE, бра�
 | [Руководство роутера](router/README.md) | Установка, настройка, команды и диагностика |
 | [Техническая документация](docs/README.md) | Архитектурные решения, приёмка и замеры |
 | [QEMU-стенды](scripts/qemu-platform/README.md) | Воспроизводимые проверки платформ |
-| [Производительность](docs/audit/rust-engine-performance.md) | Методика, результаты и ограничения измерений |
 | [Происхождение кода](THIRD_PARTY_NOTICES.md) | Сторонние компоненты и лицензии |
 
 ## Поддержать проект
@@ -261,6 +260,6 @@ CI проверяет Rust, ShellCheck, санитайзеры, NFQUEUE, бра�
 
 ## Лицензии и происхождение
 
-Собственный код и документация R2O распространяются по лицензии [MIT](LICENSE). Сторонние компоненты, ресурсы и данные сохраняют исходные условия; см. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) и лицензии в соответствующих каталогах.
+R2O распространяется по [GNU Affero General Public License версии 3](LICENSE) (AGPL-3.0-only). Сведения о происхождении и условиях использования сторонних компонентов приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Каждый выпуск содержит архив соответствующих исходников `r2o-source.tar.xz` с зависимостями и скриптами сборки. Его можно скачать на странице [выпусков R2O](https://github.com/t0fox/r2o/releases).
 
 Работа каждого сервиса на любой прошивке или в любой сети не гарантируется. Оператор маршрутизатора отвечает за свою конфигурацию и соблюдение применимых правил.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Извлечение метки политики Keenetic из `ndmc show ip policy`.
-# D2K files/S99d2k:policy_mark: ID приоритетнее уникального описания.
+# Идентификатор политики Keenetic имеет приоритет над уникальным описанием.
 
 r2o_keenetic_policy_mark() {
     policy=$1

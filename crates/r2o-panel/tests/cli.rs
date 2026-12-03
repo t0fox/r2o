@@ -134,7 +134,7 @@ fn cli_version_is_reported_without_starting_the_server() {
 }
 
 #[test]
-fn cli_offline_self_check_and_release_id_match_d2o_contract() {
+fn cli_offline_self_check_and_release_id_match_contract() {
     let self_check = Command::new(env!("CARGO_BIN_EXE_r2o-panel"))
         .arg("--self-check")
         .output()

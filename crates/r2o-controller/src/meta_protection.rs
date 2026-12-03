@@ -1,8 +1,8 @@
 //! Наблюдения Discovery для очереди проверки Meta. В файлах нет данных клиентов.
 
-use r2k_core::control::{HelloEvent, SHAPE_HTTP, SHAPE_MODERN};
-use r2k_core::meta::{disabled_products, product, product_marker, protection_enabled};
 use r2o_controller::discovery::DiscoveryTarget;
+use r2o_core::control::{HelloEvent, SHAPE_HTTP, SHAPE_MODERN};
+use r2o_core::meta::{disabled_products, product, product_marker, protection_enabled};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};

@@ -6,7 +6,7 @@
 use crate::portable_atomic::R2oAtomicI64;
 use std::sync::atomic::Ordering;
 
-/// C `d2k_clock_offset_ms`: глобальный сдвиг для тестов и стенда.
+/// Глобальный сдвиг для тестов и стенда.
 static CLOCK_OFFSET_MS: R2oAtomicI64 = R2oAtomicI64::new(0);
 
 /// Задать сдвиг монотонных часов (C-переменная `d2k_clock_offset_ms`).
@@ -19,8 +19,8 @@ pub fn clock_offset_ms() -> i64 {
     CLOCK_OFFSET_MS.load(Ordering::Relaxed)
 }
 
-/// C `d2k_now_ms`: CLOCK_MONOTONIC в миллисекундах плюс сдвиг.
-pub fn d2k_now_ms() -> i64 {
+/// C `r2o_now_ms`: CLOCK_MONOTONIC в миллисекундах плюс сдвиг.
+pub fn r2o_now_ms() -> i64 {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     let millis = if result == 0 {
@@ -46,8 +46,8 @@ pub fn clamp_ms(value: u128, lo: u128, hi: u128) -> u128 {
     value.clamp(lo, hi)
 }
 
-/// C `d2k_sleep_ms`: `ms <= 0` — немедленный возврат, иначе пауза.
-pub fn d2k_sleep_ms(ms: i64) {
+/// C `r2o_sleep_ms`: `ms <= 0` — немедленный возврат, иначе пауза.
+pub fn r2o_sleep_ms(ms: i64) {
     if ms <= 0 {
         return;
     }
@@ -56,34 +56,34 @@ pub fn d2k_sleep_ms(ms: i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock_offset_ms, d2k_now_ms, d2k_sleep_ms, set_clock_offset_ms};
+    use super::{clock_offset_ms, r2o_now_ms, r2o_sleep_ms, set_clock_offset_ms};
 
     #[test]
     fn now_ms_survives_64bit_offset_like_c() {
         let saved = clock_offset_ms();
         set_clock_offset_ms(0);
-        let base = d2k_now_ms();
+        let base = r2o_now_ms();
         assert!(base > 0);
 
         // C-тест raw.c: сдвиг 50 суток — за пределом 32 бит.
         let offset = 50_i64 * 24 * 3600 * 1000;
         assert!(offset > u32::MAX as i64);
         set_clock_offset_ms(offset);
-        assert!(d2k_now_ms() >= base.saturating_add(offset));
+        assert!(r2o_now_ms() >= base.saturating_add(offset));
 
         // Граница знакового 32-битного long.
         set_clock_offset_ms(i64::from(i32::MAX) - 50);
-        assert!(d2k_now_ms() > i64::from(i32::MAX));
+        assert!(r2o_now_ms() > i64::from(i32::MAX));
         set_clock_offset_ms(saved);
     }
 
     #[test]
     fn sleep_ms_is_noop_for_nonpositive_like_c() {
         let start = std::time::Instant::now();
-        d2k_sleep_ms(0);
-        d2k_sleep_ms(-50);
+        r2o_sleep_ms(0);
+        r2o_sleep_ms(-50);
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
-        d2k_sleep_ms(2);
+        r2o_sleep_ms(2);
         assert!(start.elapsed() >= std::time::Duration::from_millis(1));
     }
 

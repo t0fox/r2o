@@ -337,7 +337,7 @@ pub struct Binding {
     pub budget: u8,
 }
 
-/// C `d2k_cat_shape_fits` (`core/catalog.c:905-912`): ноль означает
+/// Ноль означает
 /// «форма не измерена» и совместим с любой формой; иначе требуется
 /// точное равенство.
 pub fn binding_shape_fits(stored: u8, observed: u8) -> bool {
@@ -639,7 +639,7 @@ impl Catalog {
         write_new_catalog(destination, content.as_bytes(), sequence)
     }
 
-    /// C `d2k_catalog_memory_bytes`: in-memory размер записей/планов/привязок.
+    /// In-memory размер записей/планов/привязок.
     ///
     /// Считаются массивы записей/планов/привязок и текст планов (`strlen+1`),
     /// плюс `DomainState`, если группы загружены. Содержимое `Vec` внутри

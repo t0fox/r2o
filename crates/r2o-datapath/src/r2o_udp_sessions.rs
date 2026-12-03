@@ -3,9 +3,9 @@ use crate::netlink::{
     R2O_NF_INET_LOCAL_IN, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING, R2O_NF_INET_PRE_ROUTING,
 };
 use crate::r2o_quic::R2oUdpExchangeEvent;
-use r2k_core::addr::Address;
-use r2k_core::control::{KEY_LEN, R2oUdpSuspectEvent};
-use r2k_core::packet::PacketView;
+use r2o_core::addr::Address;
+use r2o_core::control::{KEY_LEN, R2oUdpSuspectEvent};
+use r2o_core::packet::PacketView;
 use std::collections::{HashMap, TryReserveError, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -105,7 +105,7 @@ struct FlowState {
     /// C `fl->sends_left` для UDP-исполнения: n_out + оригинал.
     plan_sends_left: u8,
     damaged: bool,
-    /// C `d2k_flow.quic_deny`: «QUIC для имени не пропускается». Поток
+    /// «QUIC для имени не пропускается». Поток
     /// снимается целиком на клиентской стороне, не только первый Initial,
     /// иначе повтор/0-RTT проходит мимо решения контроллера.
     quic_deny: bool,
@@ -157,9 +157,9 @@ pub struct R2oUdpSessions {
     udp_exchange_events: VecDeque<R2oUdpExchangeEvent>,
     flow_capacity: R2oFlowCapacity,
     refusals: u64,
-    /// C `d2k_session.applied`: применения плана к UDP-потоку.
+    /// Применения плана к UDP-потоку.
     applied: u64,
-    /// C `d2k_session.exchanges`: первые обратные датаграммы.
+    /// Первые обратные датаграммы.
     exchanges: u64,
     r2o_quic_hello_flows: u64,
     r2o_quic_hellos_with_sni: u64,
@@ -358,7 +358,7 @@ impl R2oUdpSessions {
         };
         flow.last_seen = now;
 
-        if client_packet && r2k_core::stun::is_binding_request(payload) {
+        if client_packet && r2o_core::stun::is_binding_request(payload) {
             let Some(transaction_id) = payload.get(8..20).and_then(|bytes| bytes.try_into().ok())
             else {
                 return;
@@ -374,7 +374,7 @@ impl R2oUdpSessions {
             if source != stun.client
                 || destination != stun.server
                 || (view.family == 4
-                    && r2k_core::stun::is_discord_voice_request(payload, destination.port))
+                    && r2o_core::stun::is_discord_voice_request(payload, destination.port))
             {
                 return;
             }
@@ -419,14 +419,14 @@ impl R2oUdpSessions {
                 .iter_mut()
                 .flatten()
                 .find(|attempt| attempt.transaction_id == id)
-            && (r2k_core::stun::verified_binding_address(payload, &attempt.transaction_id)
+            && (r2o_core::stun::verified_binding_address(payload, &attempt.transaction_id)
                 .is_some()
-                || r2k_core::stun::is_binding_error_for(payload, &attempt.transaction_id))
+                || r2o_core::stun::is_binding_error_for(payload, &attempt.transaction_id))
         {
             attempt.finished = true;
         }
 
-        let proof_matches = r2k_core::stun::is_binding_response_for(payload, &stun.transaction_id);
+        let proof_matches = r2o_core::stun::is_binding_response_for(payload, &stun.transaction_id);
         if proof_matches && !stun.proof_told {
             stun.proof_told = true;
             stun.exchange_told = true;
@@ -539,12 +539,12 @@ impl R2oUdpSessions {
         }
     }
 
-    /// C `d2k_session_applied`: применения плана к UDP-потоку.
+    /// Применения плана к UDP-потоку.
     pub fn session_applied(&self) -> u64 {
         self.applied
     }
 
-    /// C `d2k_session_exchanges`: первые обратные датаграммы UDP.
+    /// Первые обратные датаграммы UDP.
     pub fn session_exchanges(&self) -> u64 {
         self.exchanges
     }
@@ -617,10 +617,10 @@ impl R2oUdpSessions {
             return Some("нет полезной нагрузки");
         }
         let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
-        let voice = r2k_core::stun::is_binding_request(payload)
-            || r2k_core::stun::is_discord_ip_discovery_request(payload)
-            || r2k_core::stun::is_discord_voice_request(payload, destination_port);
-        if r2k_core::quic::r2k_quic_is_initial(payload) || voice {
+        let voice = r2o_core::stun::is_binding_request(payload)
+            || r2o_core::stun::is_discord_ip_discovery_request(payload)
+            || r2o_core::stun::is_discord_voice_request(payload, destination_port);
+        if r2o_core::quic::r2o_quic_is_initial(payload) || voice {
             Some(if plan_available {
                 "план уже применён к этому потоку"
             } else {
@@ -658,7 +658,7 @@ impl R2oUdpSessions {
 
     /// Проверить первый клиентский пакет UDP-потока для окна поздних копий.
     ///
-    /// C `d2k_session_udp_opening`: hook имеет приоритет (OUT/POST→клиент,
+    /// Hook имеет приоритет (OUT/POST→клиент,
     /// IN/PRE→сервер), иначе сохранённое направление, иначе резерв по 443.
     pub fn r2o_udp_opening_at_hook(&self, packet: &[u8], hook: Option<u8>) -> bool {
         let Some(key) = flow_key_from_packet(packet) else {
@@ -770,7 +770,7 @@ impl R2oUdpSessions {
         self.r2o_begin_hold_at_mark(packet, 0)
     }
 
-    /// C `d2k_session_udp_hold_begin`: клиентская метка маршрутизации
+    /// Клиентская метка маршрутизации
     /// запрещает удержание (`s->route_mark == 0`).
     pub fn r2o_begin_hold_at_mark(&mut self, packet: &[u8], route_mark: u32) -> bool {
         if route_mark != 0 {
@@ -817,17 +817,17 @@ impl R2oUdpSessions {
         self.r2o_quic_hello_flows
     }
 
-    /// C `d2k_session_flows_udp`: число текущих UDP-потоков.
+    /// Число текущих UDP-потоков.
     pub fn len(&self) -> usize {
         self.flows.len()
     }
 
-    /// C `d2k_session_capacity_udp`: ёмкость UDP-таблицы.
+    /// Ёмкость UDP-таблицы.
     pub fn r2o_flow_capacity(&self) -> usize {
         self.flow_capacity.slots()
     }
 
-    /// C `d2k_session_refusals_udp`: отказы UDP-таблицы.
+    /// Отказы UDP-таблицы.
     pub fn r2o_flow_refusals(&self) -> u64 {
         self.refusals
     }
@@ -916,7 +916,7 @@ mod tests {
     use crate::flow_capacity::R2oFlowCapacity;
     use crate::netlink::{R2O_NF_INET_FORWARD, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING};
     use crate::r2o_quic::R2oUdpExchangeEvent;
-    use r2k_core::stun::binding_request;
+    use r2o_core::stun::binding_request;
     use std::time::{Duration, Instant};
 
     fn r2o_udp_packet(source_port: u16) -> Vec<u8> {
@@ -962,7 +962,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_handle_udp_trace() {
+    fn handle_udp_trace() {
         use crate::netlink::{R2O_NF_INET_LOCAL_IN, R2O_NF_INET_POST_ROUTING};
         use crate::r2o_quic::R2oQuicSessions;
 
@@ -982,7 +982,7 @@ mod tests {
 
         let client = ([192, 0, 2, 10], 50001);
         let server = ([198, 51, 100, 20], 443);
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
         let mut udp =
             R2oUdpSessions::with_capacity(R2oFlowCapacity::from_requested(64).unwrap()).unwrap();
         let mut quic = R2oQuicSessions::default();
@@ -1146,7 +1146,7 @@ mod tests {
             refusal.session_exchanges()
         );
 
-        let unnamed = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial_no_sni.bin");
+        let unnamed = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
         let client = ([192, 0, 2, 10], 50003);
         let server = ([198, 51, 100, 20], 443);
         let mut silent_udp = R2oUdpSessions::new().unwrap();
@@ -1405,8 +1405,8 @@ mod tests {
             body.extend_from_slice(host.as_bytes());
             body.extend_from_slice(&[shape, 4]);
             body.extend_from_slice(plan);
-            let ack = plans.handle(&r2k_core::control::Frame {
-                kind: r2k_core::control::COMMAND_SET_NAME,
+            let ack = plans.handle(&r2o_core::control::Frame {
+                kind: r2o_core::control::COMMAND_SET_NAME,
                 body,
             });
             assert!(
@@ -1426,8 +1426,8 @@ mod tests {
             body.extend_from_slice(&[0; 12]);
             body.push(shape);
             body.extend_from_slice(plan);
-            let ack = plans.handle(&r2k_core::control::Frame {
-                kind: r2k_core::control::COMMAND_SET_ADDR,
+            let ack = plans.handle(&r2o_core::control::Frame {
+                kind: r2o_core::control::COMMAND_SET_ADDR,
                 body,
             });
             assert!(ack.ok, "SET_ADDR {address:?} shape {shape}");
@@ -1487,7 +1487,7 @@ mod tests {
             compare_skip: bool,
         ) {
             let selected = plans.select(packet);
-            let fallback = r2k_core::plan::Plan::default();
+            let fallback = r2o_core::plan::Plan::default();
             let mut sessions = crate::engine::TcpSessions::default();
             let decision = crate::engine::decide_with_session(
                 &mut sessions,
@@ -1502,7 +1502,7 @@ mod tests {
         }
         /// Общий план из файла `--plan`: control-проверка формы QUIC здесь не
         /// участвует, как `d2k_session_set_plan` в C.
-        fn global_plan_case(name: &str, plan: &r2k_core::plan::Plan, packet: &[u8]) {
+        fn global_plan_case(name: &str, plan: &r2o_core::plan::Plan, packet: &[u8]) {
             let mut sessions = crate::engine::TcpSessions::default();
             let decision = crate::engine::decide_with_session(&mut sessions, plan, packet);
             print_plan_decision(name, decision, true, false);
@@ -1577,7 +1577,7 @@ mod tests {
         install_name(
             &mut plans,
             "example.com",
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
             &quic_qsplit_plan(),
         );
         plan_case(
@@ -1590,7 +1590,7 @@ mod tests {
         install_name(
             &mut plans,
             "other.example",
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
             &quic_qsplit_plan(),
         );
         plan_case(
@@ -1603,7 +1603,7 @@ mod tests {
         install_addr(
             &mut plans,
             server_addr,
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
             &quic_fake_plan(1),
         );
         plan_case(
@@ -1616,7 +1616,7 @@ mod tests {
         install_name(
             &mut plans,
             "example.com",
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
             &quic_fake_plan(1),
         );
         plan_case(
@@ -1629,7 +1629,7 @@ mod tests {
         install_name(
             &mut plans,
             "@discord-voice",
-            r2k_core::control::SHAPE_VOICE,
+            r2o_core::control::SHAPE_VOICE,
             &voice_fake_plan(),
         );
         let mut voice_payload = [0_u8; 20];
@@ -1652,7 +1652,7 @@ mod tests {
         install_addr(
             &mut plans,
             server_addr,
-            r2k_core::control::SHAPE_VOICE,
+            r2o_core::control::SHAPE_VOICE,
             &voice_fake_plan(),
         );
         plan_case(
@@ -1669,7 +1669,7 @@ mod tests {
         install_name(
             &mut plans,
             "example.com",
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
             &quic_fake_plan(25),
         );
         plan_case(
@@ -1682,7 +1682,7 @@ mod tests {
         install_name(
             &mut plans,
             "example.com",
-            r2k_core::control::SHAPE_QUIC,
+            r2o_core::control::SHAPE_QUIC,
             &quic_fake_plan(26),
         );
         plan_case(
@@ -1692,7 +1692,7 @@ mod tests {
         );
 
         let split_fake =
-            r2k_core::plan::Plan::parse_wire(&quic_split_fake_plan()).expect("P9 plan parses");
+            r2o_core::plan::Plan::parse_wire(&quic_split_fake_plan()).expect("P9 plan parses");
         global_plan_case(
             "P9 quic-split-fake",
             &split_fake,
@@ -1701,7 +1701,7 @@ mod tests {
 
         // P10: quicdeny снимает повтор Initial и обычную клиентскую
         // датаграмму — как C `fl->quic_deny`.
-        let deny = r2k_core::plan::Plan::parse_wire(&quic_deny_plan()).expect("P10 plan parses");
+        let deny = r2o_core::plan::Plan::parse_wire(&quic_deny_plan()).expect("P10 plan parses");
         let mut deny_sessions = R2oUdpSessions::new().unwrap();
         let first = r2o_stun_packet(([192, 0, 2, 10], 50110), (server_addr, 443), initial);
         let second = r2o_stun_packet(([192, 0, 2, 10], 50110), (server_addr, 443), b"later");
@@ -1729,7 +1729,7 @@ mod tests {
         );
 
         let other_transport =
-            r2k_core::plan::Plan::parse_wire(&tcp_global_plan()).expect("P11 plan parses");
+            r2o_core::plan::Plan::parse_wire(&tcp_global_plan()).expect("P11 plan parses");
         global_plan_case(
             "P11 other-transport",
             &other_transport,

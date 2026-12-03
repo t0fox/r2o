@@ -16,7 +16,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let values = include_str!("fixtures/d2o_clear.txt")
+    let values = include_str!("fixtures/clear.txt")
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| line.split_once('=').expect("fixture key=value"))
@@ -72,7 +72,7 @@ impl ProbeBackend for ScriptedBackend {
 }
 
 #[test]
-fn d2o_clear_vector_uses_only_the_base_series_and_ignores_disabled_mark() {
+fn clear_vector_uses_only_the_base_series_and_ignores_disabled_mark() {
     let fixture = fixture();
     let target = fixture.target.clone();
     let repeats = fixture.repeats;

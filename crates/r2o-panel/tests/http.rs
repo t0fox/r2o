@@ -67,17 +67,17 @@ fn current_process_memory_is_available_without_diagnostics_history() {
 }
 
 #[test]
-fn panel_default_bind_matches_d2o_config_and_server_fallback() {
-    let d2o_default = include_str!("fixtures/d2o-panel-listen-default.txt")
+fn panel_default_bind_config_and_server_fallback() {
+    let router_default = include_str!("fixtures/d2o-panel-listen-default.txt")
         .lines()
         .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
         .unwrap();
-    assert_eq!(Config::default().panel_listen, d2o_default);
+    assert_eq!(Config::default().panel_listen, router_default);
 }
 
 #[cfg(unix)]
 #[test]
-fn diagnostics_api_matches_d2o_opt_in_download_and_same_origin_contract() {
+fn diagnostics_api_opt_in_download_and_same_origin_contract() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = TempDir::new();
@@ -350,7 +350,7 @@ fn control_requires_same_origin() {
 }
 
 #[test]
-fn telegram_start_failure_is_reported_as_stopped_like_d2o() {
+fn telegram_start_failure_is_reported_as_stopped() {
     let temp = TempDir::new();
     let config_path = temp.file("config");
     fs::write(&config_path, "TG_ENABLED=1\nTG_MODE=local\n").unwrap();
@@ -384,7 +384,7 @@ fn control_routes_reject_get() {
 }
 
 #[test]
-fn root_serves_panel_layout_without_non_d2o_settings_controls() {
+fn root_serves_panel_layout_without_non_settings_controls() {
     let temp = TempDir::new();
     let mut config = Config::default();
     config.asset_dir = temp.file("missing-assets");

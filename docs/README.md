@@ -20,26 +20,10 @@
 | [Стенд QEMU](../scripts/qemu-platform/README.md) | Воспроизводимая платформенная приёмка. |
 | [Приёмка OpenWrt и Keenetic](audit/router-platform-validation.md) | Результаты проверок, ограничения стенда и открытые вопросы. |
 | [Физическая проверка Keenetic](audit/keenetic-offload-acceptance.md) | Приёмка аппаратного ускорения на реальных устройствах. |
-| [Производительность Rust](audit/rust-engine-performance.md) | Замеры относительно указанного baseline и ограничения измерений. |
 | [TLS без SNI](ip-only-tls-discovery.md) | Объём реализованного изменения, его границы и проверки. |
-| [Системный DNS](audit/rust-engine-performance.md#очередь-http-и-источники-dns) | Источники данных, условия DNS Recovery и сценарии проверки. |
+| [Диагностика](diagnostics-v2.md) | Источники данных, признаки здоровья служб и счётчики Discovery. |
+| [План Discovery](discovery-roadmap.md) | Текущие задачи, решения и критерии приёмки. |
 | [Тесты Geneva](../crates/r2o-controller/tests/fixtures/geneva/README.md) | Происхождение фикстур и запуск сетевой регрессии. |
-
-## История аудитов
-
-Детальные пофункциональные таблицы сравнения ранних реализаций и повторные аудиты исключены из текущего дерева: они относятся к фиксированным ранним ревизиям. Полные материалы остаются в [историческом снимке docs](https://github.com/t0fox/r2o/tree/752fd0fe2c3fc2efc6ff58e775bb92cb7e088253/docs).
-
-Старые скрипты в `scripts/audit/` и `scripts/audit-header-inline-mapping.py`, которым нужны удалённые таблицы, следует запускать из рабочего дерева этой исторической ревизии (с соответствующими внешними исходниками и срезами). Например:
-
-```sh
-git worktree add --detach ../r2o-audit-history 752fd0fe2c3fc2efc6ff58e775bb92cb7e088253
-```
-
-Эти аудиты не заменяют проверку текущего кода, тестов и измерений.
-
-[Исторический контракт DNS](https://github.com/t0fox/r2o/blob/debf0e8b54ab32dd1681fe4da201fecd109231b9/docs/audit/dns-services-contract.md) и
-[исследование Geneva C](https://github.com/t0fox/r2o/blob/debf0e8b54ab32dd1681fe4da201fecd109231b9/docs/geneva-c-adoption.md)
-доступны в истории проекта.
 
 ## Служебные файлы
 

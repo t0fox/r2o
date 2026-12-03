@@ -58,7 +58,7 @@ static R2O_QUIC_RECENT_PORTS_STATE: OnceLock<Mutex<(VecDeque<(u16, i64)>, usize)
 
 #[derive(Debug, Default)]
 struct R2oQuicHttp3AppState {
-    ranges: r2k_core::quic_ranges::R2oQuicRanges,
+    ranges: r2o_core::quic_ranges::R2oQuicRanges,
     total: u64,
 }
 
@@ -230,7 +230,7 @@ pub fn r2o_quic_http3_udp_socket_fresh_src_port(
     Ok((socket, marked))
 }
 
-/// C `d2k_udp_port_forget_all`: сбросить реестр недавних UDP-портов.
+/// Сбросить реестр недавних UDP-портов.
 pub fn r2o_quic_port_forget_all() {
     let Some(state) = R2O_QUIC_RECENT_PORTS_STATE.get() else {
         return;
@@ -242,7 +242,7 @@ pub fn r2o_quic_port_forget_all() {
     state.1 = 0;
 }
 
-/// C `d2k_udp_port_claim` (`core/meas.c:313-339`) без fd: `-1` — порт 0,
+/// `-1` — порт 0,
 /// `1` — порт уже занимали меньше 480 с назад, `0` — новый (записан).
 pub fn r2o_quic_udp_port_claim(port: u16) -> i32 {
     if port == 0 {
@@ -363,7 +363,7 @@ pub struct R2oQuicHttp3Result {
     pub body_bytes: u64,
     /// Уникальные байты целевого HTTP/3 bidi-потока, включая HEADERS и framing.
     pub app_bytes: u64,
-    /// C `d2k_qc_app_progress`: уникальные байты ТЕКУЩЕГО потока.
+    /// Уникальные байты ТЕКУЩЕГО потока.
     pub current_app_bytes: u64,
     pub complete: bool,
     pub requests: u32,
@@ -375,7 +375,7 @@ pub struct R2oQuicHttp3Result {
     pub r2o_quic_one_way: bool,
     pub r2o_ping_probes: u32,
     pub r2o_ping_acks: u32,
-    /// C `d2k_qc.peer_name`: -1 — не проверялось, 0 — имя не совпало, 1 — совпало.
+    /// -1 — не проверялось, 0 — имя не совпало, 1 — совпало.
     pub peer_name: i8,
     pub error: Option<String>,
 }
@@ -407,13 +407,13 @@ impl Default for R2oQuicHttp3Result {
 }
 
 impl R2oQuicHttp3Result {
-    /// C `d2k_qc_peer_name`: результат сверки имени сертификата.
-    pub fn d2k_qc_peer_name(&self) -> i8 {
+    /// C `peer_name_status`: результат сверки имени сертификата.
+    pub fn peer_name_status(&self) -> i8 {
         self.peer_name
     }
 }
 
-/// C `d2k_t13_cert_name_ok`: сверка имени листового сертификата.
+/// Сверка имени листового сертификата.
 /// `None` (C -1) — сертификат не разобран или SAN не найден.
 pub fn r2o_quic_peer_name(der: &[u8], host: &str) -> i8 {
     match crate::response::https_certificate_name_matches(der, host) {
@@ -1951,7 +1951,7 @@ fn r2o_quic_http3_datagrams(connection: &quinn::Connection) -> u64 {
     r2o_quic_datagrams_sum(stats.udp_tx.datagrams, stats.udp_rx.datagrams)
 }
 
-/// C `d2k_qbudget_grew` (`core/include/d2k_quicprobe.h:637-639`): при
+/// При
 /// `pkts>=need` отметить прогресс, затем `status>0 && progress>mark`;
 /// свежесть при `now=last=0, rto=1` всегда истинна.
 #[cfg(test)]
@@ -1968,7 +1968,7 @@ fn r2o_quic_budget_grew(
     status > 0 && progress_mark.is_some_and(|mark| progress > mark)
 }
 
-/// C `d2k_qc_datagrams` (`core/quicconn.c:1432-1435`): сумма tx+rx.
+/// Сумма tx+rx.
 fn r2o_quic_datagrams_sum(tx: u64, rx: u64) -> u64 {
     tx.saturating_add(rx)
 }
@@ -2128,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn http3_app_ranges_match_d2o_unique_range_totals() {
+    fn http3_app_ranges_match_unique_range_totals() {
         let app_bytes = Mutex::new(R2oQuicHttp3AppState::default());
         r2o_quic_http3_app_add(&app_bytes, 0, 4, false);
         assert_eq!(r2o_quic_http3_app_bytes_load(&app_bytes), 4);
@@ -2310,7 +2310,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_quic_budget_growth_differential_matches_c() {
+    fn quic_budget_growth_regression() {
         let mut output = String::new();
         for budget in [0u32, 1, 25, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
             output.push_str(&format!(
@@ -2360,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_quic_budget_io_oracle_differential_matches_c() {
+    fn quic_budget_io_oracle_regression() {
         use super::{
             R2oQuicBudgetEvent as Event, R2oQuicBudgetOutcome as Outcome,
             r2o_quic_budget_from_events,
@@ -2724,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_budget_need_matches_d2o_unsigned_multiplication() {
+    fn r2o_quic_budget_need_unsigned_multiplication() {
         for (r2o_packets, r2o_expected) in [
             (0, 50),
             (1, 2),
@@ -2778,15 +2778,15 @@ mod tests {
         assert_eq!(super::r2o_quic_peer_name(&der, "example.test"), 1);
         assert_eq!(super::r2o_quic_peer_name(&der, "other.test"), 0);
         assert_eq!(super::r2o_quic_peer_name(b"garbage", "example.test"), -1);
-        assert_eq!(super::R2oQuicHttp3Result::default().d2k_qc_peer_name(), -1);
+        assert_eq!(super::R2oQuicHttp3Result::default().peer_name_status(), -1);
         let mut result = super::R2oQuicHttp3Result::default();
         result.peer_name = 0;
-        assert_eq!(result.d2k_qc_peer_name(), 0);
+        assert_eq!(result.peer_name_status(), 0);
     }
 
     #[test]
     fn quic_datagrams_sum_matches_c() {
-        // C `d2k_qc_datagrams`: tx+rx, NULL-объект даёт 0.
+        // Tx+rx, NULL-объект даёт 0.
         assert_eq!(super::r2o_quic_datagrams_sum(0, 0), 0);
         assert_eq!(super::r2o_quic_datagrams_sum(3, 4), 7);
         assert_eq!(super::r2o_quic_datagrams_sum(u64::MAX, 1), u64::MAX);
@@ -2794,7 +2794,7 @@ mod tests {
 
     #[test]
     fn quic_budget_grew_matches_c() {
-        // C `d2k_qbudget_grew`: pkts>=need отмечает progress, затем
+        // Pkts>=need отмечает progress, затем
         // status>0 && progress>mark без проверки свежести.
         let mut mark = None;
         assert!(!super::r2o_quic_budget_grew(1, 2, 200, 10, &mut mark));

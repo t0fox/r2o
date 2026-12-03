@@ -1,5 +1,5 @@
 use crate::{discovery::DiscoveryTarget, fetch::FetchOptions};
-use r2k_core::control::{
+use r2o_core::control::{
     HelloEvent, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent, R2oTcpStallEvent,
 };
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ impl R2oLateRxInput {
 
 #[derive(Default)]
 pub struct R2oLateRxCache {
-    entries: HashMap<[u8; r2k_core::control::KEY_LEN], (HelloEvent, Instant)>,
+    entries: HashMap<[u8; r2o_core::control::KEY_LEN], (HelloEvent, Instant)>,
     voice_resets: HashMap<(DiscoveryTarget, IpAddr), VoiceReset>,
 }
 
@@ -122,9 +122,9 @@ impl R2oLateRxCache {
         let Some(shape) = hello.shape.filter(|shape| {
             matches!(
                 *shape,
-                r2k_core::control::SHAPE_MODERN
-                    | r2k_core::control::SHAPE_LEGACY
-                    | r2k_core::control::SHAPE_ECH_TCP
+                r2o_core::control::SHAPE_MODERN
+                    | r2o_core::control::SHAPE_LEGACY
+                    | r2o_core::control::SHAPE_ECH_TCP
             )
         }) else {
             return false;
@@ -151,7 +151,7 @@ impl R2oLateRxCache {
             port: 443,
             path: "/".into(),
             deadline: std::time::Duration::from_secs(6),
-            tls12: shape == r2k_core::control::SHAPE_LEGACY,
+            tls12: shape == r2o_core::control::SHAPE_LEGACY,
             wire_len: Some(wire_len),
             mark: None,
         };
@@ -211,7 +211,7 @@ impl R2oLateRxCache {
             r2o_server_endpoint(&reset.key, reset.client_is_low)?;
         let mut candidates: HashMap<
             String,
-            (Instant, [u8; r2k_core::control::KEY_LEN], HelloEvent),
+            (Instant, [u8; r2o_core::control::KEY_LEN], HelloEvent),
         > = HashMap::new();
         for (key, (hello, captured)) in self.entries.iter() {
             if now.saturating_duration_since(*captured) >= R2O_LATE_RX_FALLBACK_TTL
@@ -244,7 +244,7 @@ impl R2oLateRxCache {
             port: server_port,
             path: "/".into(),
             deadline: std::time::Duration::from_secs(6),
-            tls12: shape == r2k_core::control::SHAPE_LEGACY,
+            tls12: shape == r2o_core::control::SHAPE_LEGACY,
             wire_len: hello.r2o_wire_len,
             mark,
         };
@@ -301,7 +301,7 @@ impl R2oLateRxCache {
 
     fn recent_target_for_endpoint(
         &self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         client_is_low: bool,
         now: Instant,
     ) -> Option<DiscoveryTarget> {
@@ -374,7 +374,7 @@ impl R2oLateRxCache {
 
     fn take_for_flow(
         &mut self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         client_is_low: bool,
         mark: Option<u32>,
         now: Instant,
@@ -395,7 +395,7 @@ impl R2oLateRxCache {
             port,
             path: "/".into(),
             deadline: std::time::Duration::from_secs(6),
-            tls12: hello.shape == Some(r2k_core::control::SHAPE_LEGACY),
+            tls12: hello.shape == Some(r2o_core::control::SHAPE_LEGACY),
             wire_len: hello.r2o_wire_len,
             mark,
         };
@@ -430,7 +430,7 @@ fn exact_rx_target(
         endpoint: std::net::SocketAddr::new(ip, port).to_string(),
         family: hello.key[0],
         shape: hello.shape?,
-        tcp_profile: r2k_core::control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp),
+        tcp_profile: r2o_core::control::tcp_profile_from_has_timestamp(hello.tcp_has_timestamp),
     })
 }
 
@@ -444,7 +444,7 @@ fn r2o_cached_hello_host(hello: &HelloEvent) -> Option<String> {
 
 /// Определить серверный конец TCP-потока по ориентации клиента.
 fn r2o_server_endpoint(
-    key: &[u8; r2k_core::control::KEY_LEN],
+    key: &[u8; r2o_core::control::KEY_LEN],
     client_is_low: bool,
 ) -> Option<(u8, IpAddr, u16)> {
     let family = key[0];
@@ -469,7 +469,7 @@ fn r2o_server_endpoint(
 /// Совпадает ли любой конец сохранённого HelloEvent с серверным endpoint RST.
 /// Клиентская сторона неизвестна, поэтому проверяются оба конца ключа.
 fn r2o_cached_hello_matches_server(
-    key: &[u8; r2k_core::control::KEY_LEN],
+    key: &[u8; r2o_core::control::KEY_LEN],
     server_ip: IpAddr,
     server_port: u16,
 ) -> bool {
@@ -495,14 +495,14 @@ fn r2o_cached_hello_matches_server(
 #[cfg(test)]
 mod tests {
     use super::{R2O_LATE_RX_CACHE_CAPACITY, R2oLateRxCache};
-    use r2k_core::control::{
+    use r2o_core::control::{
         HelloEvent, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent,
         R2oTcpStallEvent, SHAPE_ECH_TCP, SHAPE_LEGACY, SHAPE_MODERN,
     };
     use std::time::{Duration, Instant};
 
-    fn flow_key(client_is_low: bool) -> [u8; r2k_core::control::KEY_LEN] {
-        let mut key = [0; r2k_core::control::KEY_LEN];
+    fn flow_key(client_is_low: bool) -> [u8; r2o_core::control::KEY_LEN] {
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(&[192, 0, 2, 7]);
         key[17..21].copy_from_slice(&[198, 51, 100, 9]);
@@ -907,7 +907,7 @@ mod tests {
     fn кэш_принимает_ech_как_tls13_и_отвергает_события_без_длины_clienthello() {
         let now = Instant::now();
         let mut cache = R2oLateRxCache::default();
-        let ech = hello(r2k_core::control::SHAPE_ECH_TCP, true, Some(812));
+        let ech = hello(r2o_core::control::SHAPE_ECH_TCP, true, Some(812));
         assert!(cache.capture(&ech, now));
         let input = cache
             .take_for_rst(
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(input.options.wire_len, Some(812));
         assert_eq!(
             input.discovery_target.unwrap().shape,
-            r2k_core::control::SHAPE_ECH_TCP
+            r2o_core::control::SHAPE_ECH_TCP
         );
         assert!(!cache.capture(&hello(SHAPE_MODERN, true, None), now));
     }

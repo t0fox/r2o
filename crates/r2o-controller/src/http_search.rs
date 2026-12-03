@@ -1,5 +1,5 @@
-use r2k_core::control::{AppliedEvent, BindingContext, KEY_LEN, SHAPE_HTTP};
-use r2k_core::httpup::portal_location;
+use r2o_core::control::{AppliedEvent, BindingContext, KEY_LEN, SHAPE_HTTP};
+use r2o_core::httpup::portal_location;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
@@ -13,16 +13,16 @@ const CANDIDATES: [&str; 5] = [
 ];
 
 /// C `CANDS` (`httpsearch.c:250`): публичный список без R2O-расширения.
-pub const D2K_HS_CANDIDATES: [&str; 4] = ["split", "disorder", "fake-badsum", "fake-seqshift"];
+pub const R2O_HS_CANDIDATES: [&str; 4] = ["split", "disorder", "fake-badsum", "fake-seqshift"];
 
-/// C `d2k_hs_candidate_count`.
-pub fn d2k_hs_candidate_count() -> usize {
-    D2K_HS_CANDIDATES.len()
+/// C `candidate_count`.
+pub fn candidate_count() -> usize {
+    R2O_HS_CANDIDATES.len()
 }
 
-/// C `d2k_hs_candidate_key`: NULL за пределом списка.
-pub fn d2k_hs_candidate_key(index: usize) -> Option<&'static str> {
-    D2K_HS_CANDIDATES.get(index).copied()
+/// C `candidate_key_at`: NULL за пределом списка.
+pub fn candidate_key_at(index: usize) -> Option<&'static str> {
+    R2O_HS_CANDIDATES.get(index).copied()
 }
 const FAKE_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: disk.rzd.ru\r\n\r\n";
 
@@ -36,7 +36,7 @@ pub enum Answer {
     Cut,
 }
 
-/// C `d2k_hs_answer`: все 10 исходов и default.
+/// Все 10 исходов и default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum R2oHsAnswer {
     None,
@@ -53,8 +53,8 @@ pub enum R2oHsAnswer {
     Unknown,
 }
 
-/// C `d2k_hs_answer_name`: русские имена исходов и default «нет».
-pub fn d2k_hs_answer_name(answer: R2oHsAnswer) -> &'static str {
+/// C `answer_name`: русские имена исходов и default «нет».
+pub fn answer_name(answer: R2oHsAnswer) -> &'static str {
     match answer {
         R2oHsAnswer::Real => "ответ сервера",
         R2oHsAnswer::Injected => "вставка провайдера",
@@ -164,7 +164,7 @@ mod tests {
         Answer, BodyMode, ProbeIdentity, confirmed_applied, parse_response_head,
         read_probe_response, repeatable_path,
     };
-    use r2k_core::control::{AppliedEvent, BindingContext, KEY_LEN, SHAPE_HTTP};
+    use r2o_core::control::{AppliedEvent, BindingContext, KEY_LEN, SHAPE_HTTP};
     use std::io::Cursor;
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Instant;
@@ -511,7 +511,7 @@ struct ParsedResponseHead {
     status: u16,
     body: BodyMode,
     connection_close: bool,
-    /// C `d2k_http_reply_classify`: сжатое тело не сканируется на подпись
+    /// Сжатое тело не сканируется на подпись
     /// блокировки, поэтому `gzip`/несколько `Content-Encoding` дают `false`.
     identity_encoding: bool,
 }
@@ -524,7 +524,7 @@ pub struct HttpProbeResponse {
     pub body_bytes: u64,
     pub connection_close: bool,
     pub reply_us: i64,
-    /// C `d2k_http_read_result.reply`: исход проверки тела/редиректа.
+    /// Исход проверки тела/редиректа.
     pub reply: crate::fetch::R2oFetchHttpOutcome,
     pub reply_evidence: &'static str,
 }
@@ -556,7 +556,7 @@ pub fn read_probe_response(
             let reply_us = first_byte
                 .map(|received| received.saturating_duration_since(request_sent).as_micros() as i64)
                 .unwrap_or(-1);
-            // C `d2k_hs_probe_run`: частичный заголовок — судимый ответ
+            // Частичный заголовок — судимый ответ
             // (обычно GARBAGE), а не ошибка чтения.
             let judged = judge(host, &head, rtt_us, reply_us);
             return Ok(HttpProbeResponse {
@@ -635,7 +635,7 @@ pub fn read_probe_response(
             .take(HTTP_JUDGE_HEAD_MAX),
     );
     let judged = judge(host, &judge_view, rtt_us, reply_us);
-    // C `d2k_hs_probe_run`: BLOKED-тело важнее неполноты, а CUT получается
+    // BLOKED-тело важнее неполноты, а CUT получается
     // только из REAL; EARLY/DECOY/INJECTED/GARBAGE сохраняют свой исход.
     let answer = if reply.outcome == crate::fetch::R2oFetchHttpOutcome::Blocked {
         Answer::Injected
@@ -659,7 +659,7 @@ pub fn read_probe_response(
     })
 }
 
-/// C `d2k_hs_judge`/`read_status_rd`: код статуса из первой строки.
+/// Код статуса из первой строки.
 fn parse_status_line(head: &[u8]) -> Option<u16> {
     let status_line = head.split(|byte| *byte == b'\n').next()?;
     let status_line = status_line.strip_suffix(b"\r").unwrap_or(status_line);
@@ -1044,12 +1044,12 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// C `d2k_httpsearch_cur.cands`: `N_CANDS*4+8`.
-pub const D2K_HS_CANDS_MAX: usize = 24;
+/// `N_CANDS*4+8`.
+pub const R2O_HS_CANDS_MAX: usize = 24;
 
 /// C `add_cand`: добавить без дублей, не больше предела массива.
 pub fn add_candidate(candidates: &mut Vec<String>, key: &str) {
-    if candidates.len() >= D2K_HS_CANDS_MAX || candidates.iter().any(|saved| saved == key) {
+    if candidates.len() >= R2O_HS_CANDS_MAX || candidates.iter().any(|saved| saved == key) {
         return;
     }
     candidates.push(key.to_owned());
@@ -1102,7 +1102,7 @@ pub fn candidate_ladder(own: Option<&str>, saved: &[String], measured: &[String]
     candidates
 }
 
-/// C `d2k_httpsearch_plan_of`: подтверждённый HTTP-план host+family.
+/// Подтверждённый HTTP-план host+family.
 pub fn http_plan_of(catalog: &crate::catalog::Catalog, host: &str, family: u8) -> Option<String> {
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
@@ -1175,11 +1175,11 @@ pub fn candidate_text(key: &str, id: Option<&[u8; 16]>) -> Option<String> {
 }
 
 /// Сколько спек порчи C принимает с одного плана (`specs[8][64]`).
-pub const D2K_HS_PLAN_POISONS_MAX: usize = 8;
+pub const R2O_HS_PLAN_POISONS_MAX: usize = 8;
 /// Ёмкость ключа `fake:` в C (`char key[48]`).
-const D2K_HS_POISON_KEY_CAP: usize = 48;
+const R2O_HS_POISON_KEY_CAP: usize = 48;
 /// C `poison_seen v[64]` в `hs_measured_poisons`.
-pub const D2K_HS_MEASURED_SEEN_MAX: usize = 64;
+pub const R2O_HS_MEASURED_SEEN_MAX: usize = 64;
 
 fn c_isspace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
@@ -1240,7 +1240,7 @@ fn scan_poison_prefix(text: &[u8], start: usize) -> Option<(u32, usize)> {
     Some((id, cursor))
 }
 
-/// C `d2k_hs_plan_poisons` (`core/httpsearch.c:608-642`): спеки порчи, на
+/// Спеки порчи, на
 /// которые ссылается строка `fake … poison=N`. Побайтовый порт sscanf-цикла,
 /// включая quirk `%n` через перевод строки и `strstr(text, "\nfake ")`.
 pub fn plan_poison_specs(text: &str) -> Vec<String> {
@@ -1254,7 +1254,7 @@ pub fn plan_poison_specs(text: &str) -> Vec<String> {
     }
 
     let mut line_start = 0;
-    while line_start < bytes.len() && specs.len() < D2K_HS_PLAN_POISONS_MAX {
+    while line_start < bytes.len() && specs.len() < R2O_HS_PLAN_POISONS_MAX {
         if let Some((id, used)) = scan_poison_prefix(bytes, line_start) {
             let spec_start = used;
             let spec_end = bytes[spec_start..]
@@ -1359,7 +1359,7 @@ impl R2oHttpMeasuredPoisons {
             }
             key.extend_from_slice(seq);
         }
-        if key.len() == 5 || key.len() >= D2K_HS_POISON_KEY_CAP {
+        if key.len() == 5 || key.len() >= R2O_HS_POISON_KEY_CAP {
             return false;
         }
         let Ok(key) = String::from_utf8(key) else {
@@ -1375,7 +1375,7 @@ impl R2oHttpMeasuredPoisons {
         if self.keys.contains(&use_key) {
             return true;
         }
-        if self.keys.len() >= D2K_HS_PLAN_POISONS_MAX {
+        if self.keys.len() >= R2O_HS_PLAN_POISONS_MAX {
             return false;
         }
         self.keys.push(use_key);
@@ -1415,7 +1415,7 @@ pub fn stable_id(key: &str) -> [u8; 16] {
 }
 
 /// C `stable_id`: FNV-1a по префиксу `d2k-http:` и ключу.
-pub fn d2k_stable_id(key: &str) -> [u8; 16] {
+pub fn http_plan_id(key: &str) -> [u8; 16] {
     stable_id_with_prefix(b"d2k-http:", key)
 }
 
@@ -1523,12 +1523,12 @@ pub fn judge(host: Option<&[u8]>, head: &[u8], rtt_us: i64, reply_us: i64) -> An
 }
 
 #[cfg(test)]
-mod d2o_http_judge_differential {
+mod response_judgment_tests {
     use super::{Answer, judge};
 
     #[test]
     fn cf_challenge_response_is_judged_like_donor() {
-        let response = include_bytes!("../tests/fixtures/d2o_http_challenge_response.bin");
+        let response = include_bytes!("../tests/fixtures/http_challenge_response.bin");
         let response = &response[..response.len() - 1];
         let answer = judge(None, response, 100_000, 100_000);
         let code = if answer == Answer::Real { 1 } else { 2 };
@@ -1549,7 +1549,7 @@ mod d2o_http_judge_differential {
     }
 }
 
-/// C `D2K_HS_RECORD_MAX_BYTES`: предел памяти под записи HTTP-планов.
+/// Предел памяти под записи HTTP-планов.
 pub const HTTP_PLANS_RECORD_MAX_BYTES: usize = 256 * 1024;
 /// Заголовок файла планов: C сравнивает строку целиком, включая `\n`.
 pub const HTTP_PLANS_HEADER: &str = "d2k-http-plans 1\n";
@@ -1565,7 +1565,7 @@ pub struct R2oHttpPlanRecord {
     pub revoked: bool,
 }
 
-/// C `d2k_httpsearch_save` (`httpsearch.c:1446-1473`): атомарная запись
+/// Атомарная запись
 /// `d2k-http-plans 1`; `wall==0` получает `wall_s`, отозванные и пустые
 /// ключи пропускаются.
 pub fn save_http_plans(
@@ -1640,7 +1640,7 @@ pub struct R2oHttpPlanLoad {
     pub loaded: usize,
 }
 
-/// C `d2k_httpsearch_load` (`httpsearch.c:1475-1514`): заголовок обязателен,
+/// Заголовок обязателен,
 /// битые строки пропускаются, `loaded` считает только принятые.
 pub fn load_http_plans(path: &std::path::Path) -> Result<R2oHttpPlanLoad, String> {
     let path_text = path.to_string_lossy().into_owned();

@@ -4,7 +4,7 @@
 //! измеримые факты. Возвращаются байты без NUL, не длиннее `cap - 1`
 //! (как `snprintf` в C).
 
-use r2k_core::packet::PacketView;
+use r2o_core::packet::PacketView;
 
 /// C `d2k_result` в части, нужной трейсу.
 pub struct HttpTraceResult<'a> {
@@ -14,7 +14,7 @@ pub struct HttpTraceResult<'a> {
     pub skipped: Option<&'a str>,
 }
 
-/// C `d2k_http_trace_outcome`: наблюдения после raw-отправок и вердикта.
+/// Наблюдения после raw-отправок и вердикта.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HttpTraceOutcome {
     pub apply: bool,
@@ -31,7 +31,7 @@ pub struct HttpTraceOutcome {
     pub queued: usize,
 }
 
-/// C `d2k_http_trace`: пустой результат для не-HTTP-запроса.
+/// Пустой результат для не-HTTP-запроса.
 pub fn http_trace(
     packet: &[u8],
     result: &HttpTraceResult<'_>,
@@ -68,7 +68,7 @@ pub fn http_trace(
         return Vec::new();
     }
 
-    let host = r2k_core::httpup::r2o_http_plan_request(request)
+    let host = r2o_core::httpup::r2o_http_plan_request(request)
         .and_then(|parsed| request.get(parsed.host_range))
         .filter(|host| host.len() < 256)
         .map(|host| String::from_utf8_lossy(host).into_owned())
@@ -106,7 +106,7 @@ pub fn http_trace(
     let reason = result.skipped.unwrap_or("-");
 
     let line = format!(
-        "d2kd: HTTP execution host={host} IPv{} [{}]:{} -> [{}]:80 seq={} hook={} mark=0x{:x} outdev={} status={status} prepared={} plan={plan} execution={} planned={} raw_sent={} queued={} original={original} output_failed={} reason={reason}",
+        "r2o-datapath: HTTP execution host={host} IPv{} [{}]:{} -> [{}]:80 seq={} hook={} mark=0x{:x} outdev={} status={status} prepared={} plan={plan} execution={} planned={} raw_sent={} queued={} original={original} output_failed={} reason={reason}",
         view.family,
         view.src,
         tcp.source_port,

@@ -13,7 +13,7 @@ use crate::{
     InstallSlots, PreparedRelease, VerifyError, activate_prepared, decode_public_key,
     read_install_architecture, read_install_slots, verify_manifest,
 };
-use r2k_core::dns::{DNS_RESOLVERS, build_a_query, parse_a_reply};
+use r2o_core::dns::{DNS_RESOLVERS, build_a_query, parse_a_reply};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Value, json};

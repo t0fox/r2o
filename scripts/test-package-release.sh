@@ -5,6 +5,7 @@ ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 TEMP=$(mktemp -d)
 trap 'rm -rf "$TEMP"' EXIT HUP INT TERM
 mkdir -p "$TEMP/builds" "$TEMP/out"
+printf 'Cargo notices fixture\n' > "$TEMP/out/cargo-licenses.txt"
 for component in r2o-datapath r2o-controller r2o-panel r2o-telegram r2o-manager r2o-fetch r2o-detect; do
     printf '%s\n' "$component fixture" > "$TEMP/builds/$component-linux-mipsel"
 done
@@ -44,18 +45,30 @@ printf '%s\n' \
 printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 \
     router/controller-applets router/diagnostic-manifest.json >> "$TEMP/expected"
 printf '%s\n' router/licenses/ router/licenses/dfw.txt router/licenses/nlink.txt \
-    router/licenses/rust-iptables.txt router/licenses/tailscale.txt >> "$TEMP/expected"
+    router/licenses/geneva-c.txt router/licenses/public-suffix-list.txt \
+    router/licenses/rust-iptables.txt router/licenses/tailscale.txt \
+    router/licenses/marked.txt router/licenses/r2o-prior-mit.txt \
+    router/licenses/traffic-components-mit.txt router/licenses/telegram-mit.txt \
+    router/licenses/OFL-manrope.txt router/licenses/OFL-plexmono.txt \
+    router/licenses/OFL-unbounded.txt router/licenses/cargo-licenses.txt.gz \
+    LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt >> "$TEMP/expected"
 sort -o "$TEMP/expected" "$TEMP/expected"
 cmp "$TEMP/expected" "$TEMP/entries"
 [ "$(tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/controller-applets)" = R2O-CONTROLLER-APPLETS-5 ]
 tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/files/meta-ranges.txt |
     cmp - "$ROOT/router/files/meta-ranges.txt"
-for donor in dfw nlink rust-iptables tailscale; do
+for donor in dfw geneva-c marked nlink public-suffix-list r2o-prior-mit rust-iptables tailscale traffic-components-mit; do
     tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" "router/licenses/$donor.txt" |
         cmp - "$ROOT/docs/licenses/$donor.txt"
 done
+for file in LICENSE THIRD_PARTY_NOTICES.md; do
+    tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" "$file" | cmp - "$ROOT/$file"
+done
+tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/licenses/telegram-mit.txt |
+    cmp - "$ROOT/crates/r2o-telegram/LICENSE"
 python3 - "$TEMP/out/latest.json" "$TEMP/out/r2o-mipsel.tar.gz" <<'PY'
 import hashlib
+import gzip
 import json
 import sys
 import tarfile
@@ -76,6 +89,10 @@ with tarfile.open(sys.argv[2]) as package:
     assert all(item.uid == 0 and item.gid == 0 for item in members)
     assert names.index("router/controller-applets") < names.index("builds/r2o-controller-linux-mipsel")
     assert names.index("builds/r2o-controller-linux-mipsel") < names.index("builds/r2o-manager-linux-mipsel")
+    source_notice = package.extractfile("SOURCE.txt").read().decode()
+    assert manifest["metadata"]["commit"] in source_notice
+    assert "/r2o-test/r2o-source.tar.xz" in source_notice
+    assert gzip.decompress(package.extractfile("router/licenses/cargo-licenses.txt.gz").read()) == b"Cargo notices fixture\n"
     assert asset["expanded"] == sum(item.size for item in members if item.isfile())
     diagnostic_path = "router/diagnostic-manifest.json"
     diagnostic = json.load(package.extractfile(diagnostic_path))

@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn resource_space_matches_c() {
-        // C `d2k_resource_space`: space, TAB, CR, LF, FF; VT не входит.
+        // Space, TAB, CR, LF, FF; VT не входит.
         for byte in [b' ', b'\t', b'\r', b'\n', b'\x0c'] {
             assert!(super::r2o_resource_space(byte), "{byte:#x}");
         }

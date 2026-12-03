@@ -1,7 +1,7 @@
 use crate::engine::RawTcpContext;
-use r2k_core::control::KEY_LEN;
-use r2k_core::packet::PacketView;
-use r2k_core::raw_flow::{
+use r2o_core::control::KEY_LEN;
+use r2o_core::packet::PacketView;
+use r2o_core::raw_flow::{
     LEASE, MAX_ACTIVE, Profile, REPEAT_MIN, RETRY, Report, ResultKind, Sample, Trial,
 };
 use std::collections::VecDeque;
@@ -302,7 +302,7 @@ impl RawDiscovery {
         {
             return None;
         }
-        if !(r2k_core::raw_flow::SAMPLE_MIN..=r2k_core::raw_flow::SAMPLE_MAX)
+        if !(r2o_core::raw_flow::SAMPLE_MIN..=r2o_core::raw_flow::SAMPLE_MAX)
             .contains(&payload.len())
         {
             return None;
@@ -429,12 +429,12 @@ fn opaque_udp(payload: &[u8], port: u16) -> bool {
     !matches!(port, 53 | 67 | 68 | 443 | 5353)
         && payload.first().is_some_and(|first| first & 0xc0 == 0)
         && payload.get(4..8) != Some(&[0x21, 0x12, 0xa4, 0x42])
-        && !r2k_core::dns_probe::is_dns_probe_query(payload)
+        && !r2o_core::dns_probe::is_dns_probe_query(payload)
 }
 
 fn opaque_tcp(payload: &[u8], port: u16) -> bool {
     if port == 53
-        || r2k_core::dns_probe::is_dns_tcp_probe_frame(payload)
+        || r2o_core::dns_probe::is_dns_tcp_probe_frame(payload)
         || payload
             .first()
             .is_none_or(|first| (0x14..=0x18).contains(first))
@@ -459,5 +459,5 @@ fn opaque_tcp(payload: &[u8], port: u16) -> bool {
     !KNOWN
         .iter()
         .any(|prefix| payload.starts_with(prefix) || prefix.starts_with(payload))
-        && r2k_core::httpup::request_host_range(payload).is_none()
+        && r2o_core::httpup::request_host_range(payload).is_none()
 }

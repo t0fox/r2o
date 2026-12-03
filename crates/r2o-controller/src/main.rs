@@ -1,5 +1,5 @@
 #[cfg(test)]
-use r2k_core::control::encode_frame;
+use r2o_core::control::encode_frame;
 #[cfg(unix)]
 mod dns_inventory;
 #[cfg(unix)]
@@ -8,7 +8,47 @@ mod dns_recovery;
 mod meta_protection;
 #[cfg(unix)]
 mod saved_state;
-use r2k_core::control::{
+use r2o_controller::ask::{
+    ASK_WAIT, AskCliOptions, AskControlInput, AskQuestion, AskSnapshotInput, compose_plan_texts,
+    hello_shape, hello_sni, parse_ask_options, question_plan, read_hex_file,
+    record_question_passed, validate_hello,
+};
+#[cfg(unix)]
+use r2o_controller::catalog::Binding;
+use r2o_controller::catalog::{Catalog, DomainObservation, GroupKey};
+use r2o_controller::classify::{
+    Accept, ClassifyOptions, ProbeBackend, ProbeTarget, TcpProbeBackend, Trigger, Verdict,
+    run_with_backend_progress as classify_run_with_progress,
+};
+use r2o_controller::classify_json::result_json_value as classify_result_json_value;
+#[cfg(unix)]
+use r2o_controller::compose::r2o_plan_tlv_stamp_ident;
+use r2o_controller::domain::normalize;
+#[cfg(unix)]
+use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
+use r2o_controller::http_search::{
+    R2oHttpPlanRecord, candidate_key_from_plan_text, candidate_keys, candidate_program,
+    candidate_text, http_plan_of, load_http_plans, save_http_plans, stable_id,
+};
+use r2o_controller::https_probe::{
+    HttpsPortalOutcome, HttpsProbeWorker, target_from_http_response, target_from_portal,
+};
+use r2o_controller::plan_text::{CompiledPlan, compile_plan, compile_text};
+use r2o_controller::r2o_late_rx::{R2oLateRxCache, R2oLateRxInput};
+#[cfg(unix)]
+use r2o_controller::r2o_quic_deny::R2oQuicDenyCache;
+use r2o_controller::response::{HttpsProbeState, ResponseOptions, ResponseVerdict, probe_response};
+#[cfg(unix)]
+use r2o_controller::sched_log::r2o_sched_say;
+#[cfg(unix)]
+use r2o_controller::voice_measure::{
+    R2oVoiceFlowMeasurement, R2oVoiceMeasurement, R2oVoiceOptions, R2oVoiceVerdict,
+};
+use r2o_controller::voice_measure::{
+    r2o_format_voice_measurement, r2o_measure_voice, r2o_parse_voice_options,
+};
+use r2o_controller::voice_targets::{r2o_format_voice_targets, r2o_read_voice_targets};
+use r2o_core::control::{
     self, ADDR_PROBE_LEASE_MAX_MS, COMMAND_ARM_SHAPE, COMMAND_CLEAR, COMMAND_DEL_ADDR,
     COMMAND_DEL_ADDR_PROBE, COMMAND_DEL_NAME, COMMAND_DEL_VOICE_ADDR_PROBE, COMMAND_SET_ADDR,
     COMMAND_SET_ADDR_PROBE, COMMAND_SET_HTTPS, COMMAND_SET_NAME, COMMAND_SET_NAME_BOUND,
@@ -36,48 +76,8 @@ use r2k_core::control::{
     encode_set_tcp_stall_budgets, encode_set_voice_addr, encode_set_voice_addr_probe, read_frame,
 };
 #[cfg(unix)]
-use r2k_core::dns_config::PlainDnsEndpoint;
-use r2k_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
-use r2o_controller::ask::{
-    ASK_WAIT, AskCliOptions, AskControlInput, AskQuestion, AskSnapshotInput, compose_plan_texts,
-    hello_shape, hello_sni, parse_ask_options, question_plan, read_hex_file,
-    record_question_passed, validate_hello,
-};
-#[cfg(unix)]
-use r2o_controller::catalog::Binding;
-use r2o_controller::catalog::{Catalog, DomainObservation, GroupKey};
-use r2o_controller::classify::{
-    Accept, ClassifyOptions, ProbeBackend, ProbeTarget, TcpProbeBackend, Trigger, Verdict,
-    run_with_backend_progress as classify_run_with_progress,
-};
-use r2o_controller::classify_json::result_json_value as classify_result_json_value;
-#[cfg(unix)]
-use r2o_controller::compose_d2o::r2o_plan_tlv_stamp_ident;
-use r2o_controller::domain::normalize;
-#[cfg(unix)]
-use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
-use r2o_controller::http_search::{
-    R2oHttpPlanRecord, candidate_key_from_plan_text, candidate_keys, candidate_program,
-    candidate_text, http_plan_of, load_http_plans, save_http_plans, stable_id,
-};
-use r2o_controller::https_probe::{
-    HttpsPortalOutcome, HttpsProbeWorker, target_from_http_response, target_from_portal,
-};
-use r2o_controller::plan_text::{CompiledPlan, compile_plan, compile_text};
-use r2o_controller::r2o_late_rx::{R2oLateRxCache, R2oLateRxInput};
-#[cfg(unix)]
-use r2o_controller::r2o_quic_deny::R2oQuicDenyCache;
-use r2o_controller::response::{HttpsProbeState, ResponseOptions, ResponseVerdict, probe_response};
-#[cfg(unix)]
-use r2o_controller::sched_log::r2o_sched_say;
-#[cfg(unix)]
-use r2o_controller::voice_measure::{
-    R2oVoiceFlowMeasurement, R2oVoiceMeasurement, R2oVoiceOptions, R2oVoiceVerdict,
-};
-use r2o_controller::voice_measure::{
-    r2o_format_voice_measurement, r2o_measure_voice, r2o_parse_voice_options,
-};
-use r2o_controller::voice_targets::{r2o_format_voice_targets, r2o_read_voice_targets};
+use r2o_core::dns_config::PlainDnsEndpoint;
+use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
 use std::error::Error;
 #[cfg(unix)]
 use std::path::Path;
@@ -137,7 +137,7 @@ fn r2o_controller_signal_stop(stop: &AtomicBool) {
 #[cfg(unix)]
 extern "C" fn r2o_controller_request_stop(_signal: libc::c_int) {
     r2o_controller_signal_stop(&R2O_CONTROLLER_STOP);
-    // C `d2kc.c:933`: перед ожиданием потоков сказать измерителю бросить все
+    // Перед ожиданием потоков сказать измерителю бросить все
     // замеры. Флаг липкий и читается циклами классификатора.
     r2o_controller::classify::r2o_detect_stop_all();
 }
@@ -197,19 +197,19 @@ const R2O_QUIC_DISCOVERY_FAILURE_COOLDOWN: std::time::Duration =
 const CONTROL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 #[cfg(unix)]
 const CLIENT_SHAPE_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
-const D2O_TRIAL_SETTLE_MS: u64 = 50;
+const R2O_TRIAL_SETTLE_MS: u64 = 50;
 
-static R2O_CONTROL_WIRE: std::sync::OnceLock<r2k_core::control::WireProfile> =
+static R2O_CONTROL_WIRE: std::sync::OnceLock<r2o_core::control::WireProfile> =
     std::sync::OnceLock::new();
 static R2O_CONTROL_RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-fn r2o_control_wire() -> r2k_core::control::WireProfile {
-    *R2O_CONTROL_WIRE.get_or_init(|| r2k_core::control::WireProfile::V48)
+fn r2o_control_wire() -> r2o_core::control::WireProfile {
+    *R2O_CONTROL_WIRE.get_or_init(|| r2o_core::control::WireProfile::V48)
 }
 
 fn r2o_control_release() -> &'static str {
     R2O_CONTROL_RELEASE
-        .get_or_init(|| r2k_core::control::RELEASE_ID.to_owned())
+        .get_or_init(|| r2o_core::control::RELEASE_ID.to_owned())
         .as_str()
 }
 
@@ -234,15 +234,15 @@ fn r2o_take_control_wire_args(arguments: &mut Vec<std::ffi::OsString>) -> Result
             .ok_or_else(|| format!("{option} должен быть UTF-8"))?;
         if option == "--control-wire" {
             let profile = match value {
-                "v22" => r2k_core::control::WireProfile::V22,
-                "v48" => r2k_core::control::WireProfile::V48,
+                "v22" => r2o_core::control::WireProfile::V22,
+                "v48" => r2o_core::control::WireProfile::V48,
                 _ => return Err("--control-wire принимает v22 или v48".into()),
             };
             R2O_CONTROL_WIRE
                 .set(profile)
                 .map_err(|_| "--control-wire задан дважды".to_owned())?;
         } else {
-            if !r2k_core::control::valid_release_id(value) {
+            if !r2o_core::control::valid_release_id(value) {
                 return Err("--control-release-id имеет недопустимый формат".into());
             }
             R2O_CONTROL_RELEASE
@@ -304,7 +304,7 @@ mod r2o_detect_applet;
 mod r2o_fetch_applet;
 
 fn main() {
-    r2k_core::memory_diagnostics::retain_build_identity();
+    r2o_core::memory_diagnostics::retain_build_identity();
     let program = std::env::args_os().next().unwrap_or_default();
     let filename = std::path::Path::new(&program)
         .file_name()
@@ -346,8 +346,7 @@ fn main() {
     }
     if let Err(error) = run(r2o_arguments) {
         eprintln!("r2o-controller: {error}");
-        // Ошибки командной строки возвращают 2, как оракул `d2k-detect`
-        // (usage() + return 2); отказ выполнения — 1.
+        // Код 2 означает ошибку аргументов, код 1 — ошибку выполнения.
         let r2o_code = if error.downcast_ref::<CliUsageError>().is_some() {
             2
         } else {
@@ -593,7 +592,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
     let mut properties = r2o_controller::classify::DpiProps::default();
     let mut steps: [R2oAskStep; 5] = std::array::from_fn(|_| R2oAskStep::default());
 
-    // C `d2kask main`: блок предупреждений печатается до опроса и относится
+    // Блок предупреждений печатается до опроса и относится
     // ко всему прогону; текст обязан совпадать с оракулом побайтно.
     print!(
         "\nпредупреждения (относятся к этому прогону, см. doc-комментарий d2k_props_ask):\n\
@@ -629,8 +628,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
         };
         let plan_records = compile_text(&plan_text)?;
         let mut wire_records = r2o_plan_records_for_wire(&plan_records)?;
-        // C `plan_tlv_stamp_ident`: идентификатор вопроса считается по
-        // D2KP-TLV, а не по тексту и не случайным значением.
+        // Идентификатор вопроса зависит от сериализованного плана.
         let plan_id = r2o_plan_tlv_stamp_ident(&mut wire_records)
             .map_err(|error| format!("план вопроса не удостоверен: {error}"))?;
         let plan_len = wire_records.len();
@@ -876,7 +874,7 @@ fn save_ask_snapshot(path: &std::path::Path, kind: &str, sni: &str, bytes: &[u8]
         sni
     };
     let mut contents = format!(
-        "# снимок {kind}, имя {name}, {} байт — снят d2kask с живого датапата\n",
+        "# снимок {kind}, имя {name}, {} байт — получен из работающего datapath\n",
         bytes.len()
     );
     for (index, byte) in bytes.iter().enumerate() {
@@ -933,7 +931,7 @@ fn r2o_ask_all_unknown(properties: &r2o_controller::classify::DpiProps) -> bool 
 #[cfg(unix)]
 fn r2o_ask_header(ip: std::net::IpAddr, port: u16, sni: &str, control: &str, mark: u32) -> String {
     format!(
-        "d2kask: спрашиваем настоящую коробку DPI\n\n\
+        "r2o-controller ask: спрашиваем настоящую коробку DPI\n\n\
          цель: {ip}:{port}\n\
          имя (--sni): {sni}\n\
          управляющий сокет: {control}\n\
@@ -961,8 +959,8 @@ fn r2o_ask_snapshot(
             _ => out.push_str("  SNI в снимке: НЕ НАЙДЕНО\n"),
         }
         let shape = match r2o_controller::ask::hello_shape(bytes) {
-            Ok(r2k_core::control::SHAPE_MODERN) => "MODERN",
-            Ok(r2k_core::control::SHAPE_LEGACY) => "LEGACY",
+            Ok(r2o_core::control::SHAPE_MODERN) => "MODERN",
+            Ok(r2o_core::control::SHAPE_LEGACY) => "LEGACY",
             _ => "UNKNOWN",
         };
         out.push_str(&format!("  вид приветствия: {shape}\n"));
@@ -1110,7 +1108,7 @@ fn run(arguments: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
                 .skip(1)
                 .filter_map(|argument| argument.to_str())
             {
-                if r2k_core::meta::product(name).is_some() {
+                if r2o_core::meta::product(name).is_some() {
                     result.insert(
                         name,
                         r2o_controller::dns_health::meta_address_fallback(name)
@@ -2100,7 +2098,7 @@ fn shape_matches_plan(shape: u8, plan: &Plan) -> bool {
         SHAPE_HTTP => plan.transport == 6 && plan.proto == PROTO_HTTP,
         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_GRANDFATHER => plan.transport == 6 && plan.proto == 1,
         shape if r2o_is_ech_shape(shape) => plan.transport == 6 && plan.proto == 1,
-        SHAPE_QUIC => plan.r2k_is_quic_address_plan(),
+        SHAPE_QUIC => plan.r2o_is_quic_address_plan(),
         SHAPE_VOICE => plan.transport == 17 && plan.proto == PROTO_VOICE,
         _ => false,
     }
@@ -2266,7 +2264,7 @@ fn apply_catalog(socket_path: PathBuf, catalog_path: PathBuf) -> Result<(), Box<
                 return Err("соединение с датапатом закрыто до подтверждения области".into());
             }
         };
-        if frame.kind == r2k_core::control::EVENT_ACK {
+        if frame.kind == r2o_core::control::EVENT_ACK {
             let ack = decode_ack(&frame)
                 .map_err(|error| format!("подтверждение области датапата: {error}"))?;
             if cursor.observe_area_ack(ack, &mut active_groups, &mut installed_areas) {
@@ -2282,7 +2280,7 @@ fn apply_catalog(socket_path: PathBuf, catalog_path: PathBuf) -> Result<(), Box<
     Ok(())
 }
 
-/// C `d2kc`: `--mark` — метка verifier-зондов (`s->mark`), `--measure-mark` —
+/// `--mark` — метка verifier-зондов (`s->mark`), `--measure-mark` —
 /// метка измерений (`s->measure_mark`); без второй измерения идут первой.
 #[cfg(unix)]
 fn r2o_serve_probe_marks(
@@ -2349,7 +2347,7 @@ fn serve_catalog(
                 _ => None,
             },
         );
-        match r2k_core::dns_config::parse_plain_dns_endpoints(
+        match r2o_core::dns_config::parse_plain_dns_endpoints(
             &std::env::var("DNS_DISCOVERY_ENDPOINTS").unwrap_or_default(),
             ipv6,
         ) {
@@ -2362,7 +2360,7 @@ fn serve_catalog(
     } else {
         Vec::new()
     };
-    // C `d2kc main`: отсутствие каталога — первый запуск, а не отказ;
+    // Отсутствие каталога — первый запуск, а не отказ;
     // битый существующий файл — отказ с причиной.
     let catalog = match load_catalog_for_service(&catalog_path) {
         Ok(catalog) => catalog,
@@ -2400,12 +2398,12 @@ fn serve_catalog(
         }
     );
     std::io::stdout().flush()?;
-    // C `d2k_httpsearch_load`: сохранённые HTTP-планы ставим датапату.
+    // Сохранённые HTTP-планы ставим датапату.
     r2o_install_http_plans(&mut client, &catalog_path);
     let https_cache_path = catalog_path.with_file_name("https-cache.json");
     let active_groups = HashSet::new();
     let live_catalog = Some((catalog.clone(), catalog_path.clone()));
-    // C `d2kc main`: строка запуска печатается после загрузки каталога,
+    // Строка запуска печатается после загрузки каталога,
     // приветствия и установки сохранённых планов — перед циклом.
     println!(
         "r2o-controller: запущен, сокет {}, каталог {} ({} коробок), метка 0x{:x}",
@@ -3029,11 +3027,11 @@ fn r2o_read_dns_service_files(
     [https, dnsproxy, doqd]: [&str; 3],
     doqd_source: &str,
     status: Option<&str>,
-) -> Option<Vec<r2k_core::dns_config::DnsService>> {
+) -> Option<Vec<r2o_core::dns_config::DnsService>> {
     let https = r2o_read_dns_config_file(https).ok()?;
     let dnsproxy = r2o_read_dns_config_file(dnsproxy).ok()?;
     let doqd = r2o_read_dns_config_file(doqd).ok()?;
-    Some(r2k_core::dns_config::read_dns_services(
+    Some(r2o_core::dns_config::read_dns_services(
         https.as_deref(),
         dnsproxy.as_deref(),
         doqd.as_deref(),
@@ -3049,7 +3047,7 @@ const R2O_DNS_TASK_CAPACITY: usize = 64;
 /// Состояние `dns_services`/`dns_service_live` текущего D2O main.
 #[cfg(unix)]
 struct R2oDnsServices {
-    services: Vec<r2k_core::dns_config::DnsService>,
+    services: Vec<r2o_core::dns_config::DnsService>,
     live: Vec<r2o_controller::live::DnsServiceLive>,
     /// C `s->tasks[SCHED_MAX_TASKS]`: настоящие ячейки задач. DNS-endpoint
     /// занимает ячейку на время health-пробы или Discovery-поиска; live-писатель
@@ -3160,9 +3158,9 @@ impl R2oDnsServices {
         );
     }
 
-    /// C `d2k_sched_set_dns_services`: неизменная конфигурация сохраняет
+    /// Неизменная конфигурация сохраняет
     /// live-состояние; новая получает generation.
-    fn set_services(&mut self, next: Vec<r2k_core::dns_config::DnsService>) {
+    fn set_services(&mut self, next: Vec<r2o_core::dns_config::DnsService>) {
         let mut services = Vec::with_capacity(next.len());
         let mut live = Vec::with_capacity(next.len());
         for service in next {
@@ -3215,7 +3213,7 @@ impl R2oDnsServices {
     }
 
     /// Найти уже заведённую задачу DNS-endpoint этого сервиса.
-    fn task_of_service(&self, service: &r2k_core::dns_config::DnsService) -> Option<usize> {
+    fn task_of_service(&self, service: &r2o_core::dns_config::DnsService) -> Option<usize> {
         self.tasks
             .iter()
             .position(|task| task.matches_service(service))
@@ -3294,13 +3292,13 @@ impl R2oDnsServices {
             task.ip = ip.to_string();
         }
         let level = if result.dns_reply {
-            r2o_controller::live::D2K_VER_APPLICATION
+            r2o_controller::live::R2O_VER_APPLICATION
         } else if result.tls_handshake {
-            r2o_controller::live::D2K_VER_HANDSHAKE
+            r2o_controller::live::R2O_VER_HANDSHAKE
         } else if result.tcp_reachable {
-            r2o_controller::live::D2K_VER_TRANSPORT
+            r2o_controller::live::R2O_VER_TRANSPORT
         } else {
-            r2o_controller::live::D2K_VER_NOT_MEASURED
+            r2o_controller::live::R2O_VER_NOT_MEASURED
         };
         task.ver = r2o_controller::live::DnsTaskVerify {
             level,
@@ -3308,8 +3306,8 @@ impl R2oDnsServices {
             dns_reply: result.dns_reply,
             reason: result.reason.clone(),
         };
-        task.tcp_reachable = level >= r2o_controller::live::D2K_VER_TRANSPORT;
-        task.tls_handshake = level >= r2o_controller::live::D2K_VER_HANDSHAKE;
+        task.tcp_reachable = level >= r2o_controller::live::R2O_VER_TRANSPORT;
+        task.tls_handshake = level >= r2o_controller::live::R2O_VER_HANDSHAKE;
         task.http_status = result.http_status;
         task.dns_answer = result.dns_reply;
         let automatic_address = task.dns_host.parse::<std::net::IpAddr>().is_err();
@@ -3369,8 +3367,8 @@ impl R2oDnsServices {
                 } else {
                     0
                 };
-                live.tcp_reachable = level >= r2o_controller::live::D2K_VER_TRANSPORT;
-                live.tls_handshake = level >= r2o_controller::live::D2K_VER_HANDSHAKE;
+                live.tcp_reachable = level >= r2o_controller::live::R2O_VER_TRANSPORT;
+                live.tls_handshake = level >= r2o_controller::live::R2O_VER_HANDSHAKE;
                 live.http_status = result.http_status;
                 live.dns_answer = result.dns_reply;
                 live.state = if result.dns_reply {
@@ -3577,8 +3575,8 @@ impl R2oDnsServices {
                         String::new()
                     },
                 };
-                task.tcp_reachable = task.ver.level >= r2o_controller::live::D2K_VER_TRANSPORT;
-                task.tls_handshake = task.ver.level >= r2o_controller::live::D2K_VER_HANDSHAKE;
+                task.tcp_reachable = task.ver.level >= r2o_controller::live::R2O_VER_TRANSPORT;
+                task.tls_handshake = task.ver.level >= r2o_controller::live::R2O_VER_HANDSHAKE;
                 task.http_status = task.ver.status;
                 task.dns_answer = task.ver.dns_reply;
                 task.attempts = task.probes;
@@ -3597,7 +3595,7 @@ impl R2oDnsServices {
                 task.attempts = 0;
             }
             task.rest_until_ms = if state == r2o_controller::live::DnsTaskState::Resting {
-                r2o_controller::now_ms::d2k_now_ms().saturating_add(120_000)
+                r2o_controller::now_ms::r2o_now_ms().saturating_add(120_000)
             } else {
                 0
             };
@@ -3694,13 +3692,13 @@ impl R2oDnsServices {
                 dns_reply: entry.dns_reply,
                 reason: entry.reason,
             };
-            task.tcp_reachable = entry.level >= r2o_controller::live::D2K_VER_TRANSPORT;
-            task.tls_handshake = entry.level >= r2o_controller::live::D2K_VER_HANDSHAKE;
+            task.tcp_reachable = entry.level >= r2o_controller::live::R2O_VER_TRANSPORT;
+            task.tls_handshake = entry.level >= r2o_controller::live::R2O_VER_HANDSHAKE;
             task.http_status = entry.status;
             task.dns_answer = entry.dns_reply;
             task.attempts = task.probes;
             task.rest_until_ms = if entry.state == r2o_controller::live::DnsTaskState::Resting {
-                r2o_controller::now_ms::d2k_now_ms().saturating_add(120_000)
+                r2o_controller::now_ms::r2o_now_ms().saturating_add(120_000)
             } else {
                 0
             };
@@ -3818,7 +3816,7 @@ impl R2oDnsHealth {
         if self.in_flight(state) {
             return;
         }
-        let now_ms = r2o_controller::now_ms::d2k_now_ms();
+        let now_ms = r2o_controller::now_ms::r2o_now_ms();
         for index in 0..state.services.len() {
             let service = &state.services[index];
             let live = &state.live[index];
@@ -3887,7 +3885,7 @@ impl R2oDnsHealth {
             if !live.ip.is_empty() {
                 probe.host = live.ip.clone();
             }
-            let Some(slot) = state.start_health_task(index, r2o_controller::now_ms::d2k_now_ms())
+            let Some(slot) = state.start_health_task(index, r2o_controller::now_ms::r2o_now_ms())
             else {
                 return;
             };
@@ -3928,7 +3926,7 @@ impl R2oDnsHealth {
                         DnsHealthFailure, DnsHealthResult, dns_resolved_route,
                     };
                     let mut path_failure = None;
-                    let address = r2k_core::dns_config::dns_resolve_bootstrap_matching(
+                    let address = r2o_core::dns_config::dns_resolve_bootstrap_matching(
                         &dns_host,
                         &servers,
                         mark.unwrap_or(0),
@@ -4017,7 +4015,7 @@ impl R2oDnsHealth {
                 resolved,
                 result,
                 wall_now,
-                r2o_controller::now_ms::d2k_now_ms(),
+                r2o_controller::now_ms::r2o_now_ms(),
             );
         }
     }
@@ -4064,7 +4062,7 @@ impl CatalogConfirmation {
         let is_named_tls = |target: &r2o_controller::discovery::DiscoveryTarget| {
             target.address_key().is_none()
                 && matches!(
-                    control::r2k_link_shape_tcp_base(target.shape),
+                    control::r2o_link_shape_tcp_base(target.shape),
                     SHAPE_MODERN | SHAPE_LEGACY
                 )
         };
@@ -4312,34 +4310,34 @@ const DOMAIN_PLAN_FAILED: u8 = 4;
 const DOMAIN_OPERATOR_REJECT: u8 = 32;
 
 #[cfg(unix)]
-const R2O_D2K_CAT_BUDGET_PASSED: u8 = 1;
+const R2O_CAT_BUDGET_PASSED: u8 = 1;
 #[cfg(unix)]
-const R2O_D2K_CAT_BUDGET_UNCHECKED: u8 = 2;
+const R2O_CAT_BUDGET_UNCHECKED: u8 = 2;
 #[cfg(unix)]
-const R2O_D2K_CAT_BUDGET_CUT: u8 = 3;
+const R2O_CAT_BUDGET_CUT: u8 = 3;
 #[cfg(unix)]
-const R2O_D2K_VERBY_CLIENT: u8 = 2;
+const R2O_VERBY_CLIENT: u8 = 2;
 #[cfg(unix)]
-const R2O_D2K_VERBY_PROBE: u8 = 1;
+const R2O_VERBY_PROBE: u8 = 1;
 #[cfg(unix)]
-const R2O_D2K_VERBY_STUN: u8 = 3;
+const R2O_VERBY_STUN: u8 = 3;
 #[cfg(unix)]
-const R2O_D2K_VERBY_VOICE_DISCOVERY: u8 = 4;
-/// C `D2K_VERBY_PROBE_HANDSHAKE`: доказано завершённое рукопожатие TLS с ALPN
+const R2O_VERBY_VOICE_DISCOVERY: u8 = 4;
+/// Доказано завершённое рукопожатие TLS с ALPN
 /// клиента, прикладной уровень не измерялся.
 #[cfg(unix)]
-const R2O_D2K_VERBY_PROBE_HANDSHAKE: u8 = 5;
-/// C `D2K_VERBY_REPLAY_HANDSHAKE`: ServerHello на повтор байт клиента под
+const R2O_VERBY_PROBE_HANDSHAKE: u8 = 5;
+/// ServerHello на повтор байт клиента под
 /// планом; ключей клиента нет, приложение не измерялось.
 #[cfg(unix)]
-const R2O_D2K_VERBY_REPLAY_HANDSHAKE: u8 = 6;
+const R2O_VERBY_REPLAY_HANDSHAKE: u8 = 6;
 
 #[cfg(unix)]
 fn r2o_catalog_budget_rank(budget: u8) -> u8 {
     // Match core/sched.c::budget_rank: proven pass, unchecked, then cut.
     match budget {
-        R2O_D2K_CAT_BUDGET_PASSED => 2,
-        R2O_D2K_CAT_BUDGET_CUT => 0,
+        R2O_CAT_BUDGET_PASSED => 2,
+        R2O_CAT_BUDGET_CUT => 0,
         _ => 1,
     }
 }
@@ -4380,7 +4378,7 @@ fn r2o_catalog_addr_binding_shape(binding: &Binding) -> u8 {
         SHAPE_QUIC | SHAPE_VOICE if binding.transport == 17 => binding.shape,
         shape
             if (matches!(
-                r2k_core::control::r2k_link_shape_tcp_base(shape),
+                r2o_core::control::r2o_link_shape_tcp_base(shape),
                 SHAPE_MODERN | SHAPE_LEGACY
             ) || r2o_is_ech_shape(shape))
                 && matches!(binding.transport, 0 | 6) =>
@@ -4391,8 +4389,8 @@ fn r2o_catalog_addr_binding_shape(binding: &Binding) -> u8 {
                 binding.tcp_profile,
             )
         }
-        0 if binding.transport == 17 && binding.verified_by == R2O_D2K_VERBY_STUN => SHAPE_VOICE,
-        0 if binding.transport == 17 && binding.verified_by == R2O_D2K_VERBY_PROBE => SHAPE_QUIC,
+        0 if binding.transport == 17 && binding.verified_by == R2O_VERBY_STUN => SHAPE_VOICE,
+        0 if binding.transport == 17 && binding.verified_by == R2O_VERBY_PROBE => SHAPE_QUIC,
         _ => 0,
     }
 }
@@ -4434,7 +4432,7 @@ fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<&str, CatalogBin
             if !matches!(binding.kind.as_str(), "name" | "addr")
                 || !binding.enabled
                 || r2o_catalog_binding_is_weak(binding)
-                || (binding.transport == 17 && binding.verified_by == R2O_D2K_VERBY_CLIENT)
+                || (binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT)
                 || first_plan_enabled.get(binding.plan_id.as_str()) != Some(&true)
             {
                 continue;
@@ -4461,7 +4459,7 @@ fn r2o_newer_name_binding(
         "addr"
             if r2o_catalog_binding_transport(binding) == 6
                 && matches!(
-                    control::r2k_link_shape_tcp_base(binding.shape),
+                    control::r2o_link_shape_tcp_base(binding.shape),
                     SHAPE_MODERN | SHAPE_LEGACY
                 ) => {}
         _ => return false,
@@ -4557,7 +4555,7 @@ fn catalog_commands_with_send_cap(
                 continue;
             }
             if r2o_catalog_binding_is_weak(binding)
-                || binding.transport == 17 && binding.verified_by == R2O_D2K_VERBY_CLIENT
+                || binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT
             {
                 skipped += 1;
                 continue;
@@ -4681,7 +4679,7 @@ fn catalog_commands_with_send_cap(
             let stored_shape = if binding.shape == 0 {
                 SHAPE_GRANDFATHER
             } else {
-                control::r2k_link_shape_tcp_base(binding.shape)
+                control::r2o_link_shape_tcp_base(binding.shape)
             };
             if !binding_shape_transport(stored_shape, r2o_catalog_binding_transport(binding)) {
                 skipped += 1;
@@ -5102,7 +5100,7 @@ fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObservatio
 
 #[cfg(unix)]
 fn group_shape_fits(saved: u8, observed: u8) -> bool {
-    // C `d2k_cat_shape_fits`: ноль — «не измерено»; иначе только равенство.
+    // Ноль — «не измерено»; иначе только равенство.
     // ECH-контексты 6/10/13 описывают одну и ту же базовую форму: различие
     // лишь в наличии TCP timestamp, который уже учтён в `tcp_profile`.
     saved == 0
@@ -5278,9 +5276,9 @@ fn r2o_store_confirmed_budget(
             {
                 continue;
             }
-            let allowed = mark == R2O_D2K_CAT_BUDGET_PASSED
+            let allowed = mark == R2O_CAT_BUDGET_PASSED
                 || binding.budget == 0
-                || (mark == R2O_D2K_CAT_BUDGET_CUT && binding.budget != R2O_D2K_CAT_BUDGET_PASSED);
+                || (mark == R2O_CAT_BUDGET_CUT && binding.budget != R2O_CAT_BUDGET_PASSED);
             if allowed && binding.budget != mark {
                 binding.budget = mark;
             }
@@ -5353,11 +5351,11 @@ fn r2o_budget_cut_reject(
                 || r2o_catalog_binding_transport(binding) != transport
                 || r2o_catalog_binding_family(binding) != target.family
                 || binding.shape != shape
-                || binding.budget == R2O_D2K_CAT_BUDGET_CUT
+                || binding.budget == R2O_CAT_BUDGET_CUT
             {
                 continue;
             }
-            binding.budget = R2O_D2K_CAT_BUDGET_CUT;
+            binding.budget = R2O_CAT_BUDGET_CUT;
             marked += 1;
         }
     }
@@ -5604,8 +5602,8 @@ fn r2o_discovery_measure_volume(
         r2o_controller::fetch::r2o_fetch_measure_rx_volume_with_fallback_path_and_timeouts(
             options,
             alternate_path,
-            r2o_controller::fetch::R2O_D2O_VERIFY_STEP_TIMEOUT,
-            r2o_controller::fetch::R2O_D2O_VOLUME_RX_TIMEOUT,
+            r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT,
+            r2o_controller::fetch::R2O_VOLUME_RX_TIMEOUT,
         )
     };
     (tx, rx)
@@ -6261,7 +6259,7 @@ fn select_sibling_recovery_candidates(
     if early_rtc && !voice_suffix {
         return Vec::new();
     }
-    let target_shape = control::r2k_link_shape_tcp_base(target.shape);
+    let target_shape = control::r2o_link_shape_tcp_base(target.shape);
     let target_profile = target.tcp_profile();
     let mut candidates = Vec::new();
     for box_record in &catalog.boxes {
@@ -6277,7 +6275,7 @@ fn select_sibling_recovery_candidates(
             let Ok(name) = normalize(&binding.target) else {
                 continue;
             };
-            let binding_shape = control::r2k_link_shape_tcp_base(binding.shape);
+            let binding_shape = control::r2o_link_shape_tcp_base(binding.shape);
             if early_rtc && (binding_shape != target_shape || !name.ends_with(".discord.media")) {
                 continue;
             }
@@ -6679,7 +6677,6 @@ fn catalog_area_remove_group(
 }
 
 #[cfg(unix)]
-/// C `D2K_GROUP_MAX + D2K_GROUP_OBSERVATION_MAX`.
 const R2O_INSTALLED_AREA_LIMIT: usize = 320;
 
 fn catalog_area_store(
@@ -7110,7 +7107,7 @@ impl CatalogSyncCursor {
 
     fn observe_area_ack(
         &mut self,
-        ack: r2k_core::control::Ack,
+        ack: r2o_core::control::Ack,
         active_groups: &mut HashSet<r2o_controller::live::LiveGroupKey>,
         installed_areas: &mut Vec<InstalledCatalogArea>,
     ) -> bool {
@@ -7227,7 +7224,7 @@ impl CatalogSyncCursor {
 #[cfg(unix)]
 fn r2o_http_delete_binding_allowed(
     family: u8,
-    binding: &r2k_core::control::BindingContext,
+    binding: &r2o_core::control::BindingContext,
 ) -> bool {
     // C `hs_del_plan`: binding есть, family совпадает, d2k_binding_known.
     binding.family == family && binding.is_known() && !binding.temporary && binding.kind == 1
@@ -7282,7 +7279,7 @@ impl ControlClient {
         command: &[u8],
         expected: u16,
         deadline: std::time::Instant,
-    ) -> Result<Option<r2k_core::control::Ack>, Box<dyn Error>> {
+    ) -> Result<Option<r2o_core::control::Ack>, Box<dyn Error>> {
         let expected_trial_id = control_command_trial_id(command, expected);
         // D2O V22 подтверждает удаление адресной пробы без trial ID.
         let allow_untagged_delete =
@@ -7429,7 +7426,7 @@ struct HttpSearchRecordCache(
 struct HttpLiveFailure {
     key: String,
     addr: [u8; 16],
-    binding: r2k_core::control::BindingContext,
+    binding: r2o_core::control::BindingContext,
     execution: u64,
     request_ms: i64,
 }
@@ -7504,7 +7501,7 @@ impl HttpSearchRecordCache {
         family: u8,
         key: &str,
         addr: &[u8],
-        binding: r2k_core::control::BindingContext,
+        binding: r2o_core::control::BindingContext,
         execution: u64,
         request_ms: i64,
     ) -> bool {
@@ -7552,13 +7549,13 @@ impl HttpSearchRecordCache {
         true
     }
 
-    /// C `d2k_httpsearch_test_add_failures`: заполнить `live_failure[]`.
+    /// Заполнить `live_failure[]`.
     #[cfg(test)]
     fn test_add_failures(&mut self, host: &str, family: u8, count: usize) -> usize {
         self.record_name(host, family);
         let key = (host.to_ascii_lowercase(), family);
         let before = self.0.get(&key).map_or(0, |record| record.failures.len());
-        let binding = r2k_core::control::BindingContext::default();
+        let binding = r2o_core::control::BindingContext::default();
         for index in 0..count {
             let mut addr = [0_u8; 16];
             let width = if family == 6 { 16 } else { 4 };
@@ -7580,7 +7577,7 @@ impl HttpSearchRecordCache {
         self.0.get(&key).map_or(0, |record| record.failures.len()) - before
     }
 
-    /// C `d2k_httpsearch_test_add_records`: заполнить кэш записей.
+    /// Заполнить кэш записей.
     #[cfg(test)]
     fn test_add_records(&mut self, count: usize) -> usize {
         let mut added = 0;
@@ -7662,7 +7659,7 @@ impl HttpSearchRecordCache {
         self.0.len() * R2O_HTTP_RECORD_BYTES
     }
 
-    /// C `d2k_httpsearch_diagnostic_counts`: live_failure_count.
+    /// Live_failure_count.
     fn failure_count(&self) -> u64 {
         self.1.live_failure_count
     }
@@ -7745,7 +7742,7 @@ impl HttpSearchRecordCache {
 #[cfg(unix)]
 fn measured_http_candidate_keys(catalog: &Catalog) -> Vec<String> {
     use r2o_controller::http_search::{
-        D2K_HS_MEASURED_SEEN_MAX, R2oHttpMeasuredPoisons, plan_poison_specs,
+        R2O_HS_MEASURED_SEEN_MAX, R2oHttpMeasuredPoisons, plan_poison_specs,
     };
 
     // C `hs_measured_poisons` (`d2kc.c`): собрать спеки подтверждённых
@@ -7759,7 +7756,7 @@ fn measured_http_candidate_keys(catalog: &Catalog) -> Vec<String> {
             }
             for spec in plan_poison_specs(&plan.text) {
                 seen.push((plan.successes, spec));
-                if seen.len() == D2K_HS_MEASURED_SEEN_MAX {
+                if seen.len() == R2O_HS_MEASURED_SEEN_MAX {
                     break 'boxes;
                 }
             }
@@ -7821,7 +7818,7 @@ fn failed_http_programs(
 #[cfg(unix)]
 fn http_live_failure_key(
     catalog: &Catalog,
-    response: &r2k_core::control::HttpResponseEvent,
+    response: &r2o_core::control::HttpResponseEvent,
 ) -> Option<String> {
     let plan_id: String = response
         .plan_id
@@ -7899,11 +7896,11 @@ struct HttpSearchTask {
 enum HttpSearchOwnedBinding {
     Confirmed {
         plan_id: [u8; 16],
-        binding: r2k_core::control::BindingContext,
+        binding: r2o_core::control::BindingContext,
     },
     Pending {
         plan_id: [u8; 16],
-        previous: Option<([u8; 16], r2k_core::control::BindingContext)>,
+        previous: Option<([u8; 16], r2o_core::control::BindingContext)>,
     },
 }
 
@@ -7964,7 +7961,7 @@ enum HttpSearchCommand {
         trial_id: [u8; 16],
         candidate_settle: bool,
         deadline: std::time::Instant,
-        reply: SyncSender<Result<Option<r2k_core::control::Ack>, String>>,
+        reply: SyncSender<Result<Option<r2o_core::control::Ack>, String>>,
     },
     DeleteProbe {
         host: String,
@@ -7974,7 +7971,7 @@ enum HttpSearchCommand {
         trial_id: [u8; 16],
         collect_trial: Option<[u8; 16]>,
         deadline: std::time::Instant,
-        reply: SyncSender<Result<Vec<r2k_core::control::AppliedEvent>, String>>,
+        reply: SyncSender<Result<Vec<r2o_core::control::AppliedEvent>, String>>,
     },
     PropsSend {
         command: Vec<u8>,
@@ -7990,19 +7987,19 @@ enum HttpSearchCommand {
         trial_id: [u8; 16],
         timeout: std::time::Duration,
         deadline: std::time::Instant,
-        reply: SyncSender<Result<Vec<r2k_core::control::AppliedEvent>, String>>,
+        reply: SyncSender<Result<Vec<r2o_core::control::AppliedEvent>, String>>,
     },
     R2oInstallAddrProbe {
         command: Vec<u8>,
         delete: Vec<u8>,
         trial_id: [u8; 16],
         deadline: std::time::Instant,
-        reply: SyncSender<Result<r2k_core::control::Ack, String>>,
+        reply: SyncSender<Result<r2o_core::control::Ack, String>>,
     },
     R2oDeleteAddrProbe {
         command: Vec<u8>,
         deadline: std::time::Instant,
-        reply: SyncSender<Result<r2k_core::control::Ack, String>>,
+        reply: SyncSender<Result<r2o_core::control::Ack, String>>,
     },
     InstallCandidate {
         target: r2o_controller::discovery::DiscoveryTarget,
@@ -8018,7 +8015,7 @@ struct PendingTcpCandidateAck {
     request_deadline: std::time::Instant,
     candidate_settle: bool,
     delete: Vec<u8>,
-    reply: SyncSender<Result<Option<r2k_core::control::Ack>, String>>,
+    reply: SyncSender<Result<Option<r2o_core::control::Ack>, String>>,
 }
 
 #[cfg(unix)]
@@ -8026,7 +8023,7 @@ impl PendingTcpCandidateAck {
     fn finish(
         self,
         client: &mut ControlClient,
-        ack: Option<r2k_core::control::Ack>,
+        ack: Option<r2o_core::control::Ack>,
     ) -> Result<(), Box<dyn Error>> {
         let result = if std::time::Instant::now() < self.request_deadline
             && (ack.is_some() || self.candidate_settle)
@@ -8048,12 +8045,12 @@ impl PendingTcpCandidateAck {
 struct PendingNameProbeDeleteAck {
     deadline: std::time::Instant,
     collect_trial: Option<[u8; 16]>,
-    reply: SyncSender<Result<Vec<r2k_core::control::AppliedEvent>, String>>,
+    reply: SyncSender<Result<Vec<r2o_core::control::AppliedEvent>, String>>,
 }
 
 #[cfg(unix)]
 impl PendingNameProbeDeleteAck {
-    fn finish(self, client: &mut ControlClient, ack: Option<r2k_core::control::Ack>) {
+    fn finish(self, client: &mut ControlClient, ack: Option<r2o_core::control::Ack>) {
         let result = match ack.filter(|_| std::time::Instant::now() < self.deadline) {
             Some(ack) if ack.ok => match self.collect_trial {
                 Some(trial) => client
@@ -8072,7 +8069,7 @@ impl PendingNameProbeDeleteAck {
 struct PendingAddrProbeAck {
     deadline: std::time::Instant,
     delete_on_failure: Option<Vec<u8>>,
-    reply: SyncSender<Result<r2k_core::control::Ack, String>>,
+    reply: SyncSender<Result<r2o_core::control::Ack, String>>,
 }
 
 #[cfg(unix)]
@@ -8080,7 +8077,7 @@ impl PendingAddrProbeAck {
     fn finish(
         self,
         client: &mut ControlClient,
-        ack: Option<r2k_core::control::Ack>,
+        ack: Option<r2o_core::control::Ack>,
     ) -> Result<(), Box<dyn Error>> {
         let result = match ack.filter(|_| std::time::Instant::now() < self.deadline) {
             Some(ack) if ack.ok => Ok(ack),
@@ -8216,7 +8213,7 @@ struct R2oQuicDiscoveryTask {
 }
 
 /// Чем именно подтверждён QUIC-кандидат. C `t->ver.replay_proof` и
-/// `t->ver.level == D2K_VER_HANDSHAKE` для QUIC+ECH; R2O ведёт QUIC
+/// `t->ver.level == R2O_VER_HANDSHAKE` для QUIC+ECH; R2O ведёт QUIC
 /// зондом-повтором (`QuicReplayProbe`), поэтому повтор — свойство зонда, а
 /// уровень рукопожатия приходит из принятого `r2o_quic_data_proof_confirmed`.
 #[cfg(unix)]
@@ -8814,8 +8811,8 @@ fn verify_plain_dns_execution(
 
 #[cfg(unix)]
 fn r2o_quic_snapshot_server_name(snapshot: &[u8], server: std::net::SocketAddr) -> Option<String> {
-    let parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot)?;
-    match r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(parsed.datagrams()).ok()? {
+    let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot)?;
+    match r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(parsed.datagrams()).ok()? {
         Some(host) => {
             let host = String::from_utf8(host).ok()?;
             r2o_controller::domain::normalize(&host).ok()
@@ -9103,8 +9100,8 @@ fn r2o_quic_clear_cooldown_active(host: &str, family: u8, now: std::time::Instan
 /// Имя из целой пачки Initial; `None` — обрывок/Retry/вытесненная датаграмма.
 #[cfg(unix)]
 fn r2o_quic_snapshot_client_name(snapshot: &[u8]) -> Option<String> {
-    let parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot)?;
-    match r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(parsed.datagrams()).ok()? {
+    let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot)?;
+    match r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(parsed.datagrams()).ok()? {
         Some(host) => {
             let host = String::from_utf8(host).ok()?;
             r2o_controller::domain::normalize(&host).ok()
@@ -9115,11 +9112,11 @@ fn r2o_quic_snapshot_client_name(snapshot: &[u8]) -> Option<String> {
 
 #[cfg(unix)]
 fn r2o_quic_snapshot_has_ech(snapshot: &[u8]) -> bool {
-    let Some(parsed) = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot) else {
+    let Some(parsed) = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot) else {
         return false;
     };
     let Some(client_hello) =
-        r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(parsed.datagrams())
+        r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(parsed.datagrams())
     else {
         return false;
     };
@@ -9130,7 +9127,7 @@ fn r2o_quic_snapshot_has_ech(snapshot: &[u8]) -> bool {
     record.extend_from_slice(&[0x16, 0x03, 0x01]);
     record.extend_from_slice(&record_length.to_be_bytes());
     record.extend_from_slice(&client_hello);
-    r2k_core::tls::parse(&record).ech_offer
+    r2o_core::tls::parse(&record).ech_offer
 }
 
 #[cfg(unix)]
@@ -9148,7 +9145,7 @@ fn r2o_quic_discovery_cooldown(
 fn r2o_quic_data_cut(result: &r2o_controller::r2o_quic_http3::R2oQuicHttp3Result) -> bool {
     result.handshake_confirmed
         && r2o_controller::quic_replay::r2o_quic_trial_data_verdict(result)
-            == r2k_core::quic::R2kQuicDataVerdict::Cut
+            == r2o_core::quic::R2oQuicDataVerdict::Cut
 }
 
 #[cfg(unix)]
@@ -9240,7 +9237,7 @@ fn r2o_http_live_cut_recheck(response_code: u8, live: bool) -> bool {
 
 #[cfg(unix)]
 fn r2o_http_search_from_response(
-    response: &r2k_core::control::HttpResponseEvent,
+    response: &r2o_core::control::HttpResponseEvent,
 ) -> Option<(
     r2o_controller::discovery::DiscoveryTarget,
     &[u8],
@@ -9929,18 +9926,18 @@ fn r2o_budget_mark_from_result(result: &Result<r2o_controller::fetch::FetchResul
     // C `verify_confirm`: подтверждение повтором (replay proof) означает
     // «бюджет не применим» → UNCHECKED.
     if fetch.r2o_volume_observation.replay_proof {
-        return R2O_D2K_CAT_BUDGET_UNCHECKED;
+        return R2O_CAT_BUDGET_UNCHECKED;
     }
     match fetch.r2o_volume_observation.packet_budget {
-        R2oVolumePacketBudget::Passed => R2O_D2K_CAT_BUDGET_PASSED,
-        R2oVolumePacketBudget::NotApplicable => R2O_D2K_CAT_BUDGET_UNCHECKED,
-        R2oVolumePacketBudget::Cut => R2O_D2K_CAT_BUDGET_CUT,
+        R2oVolumePacketBudget::Passed => R2O_CAT_BUDGET_PASSED,
+        R2oVolumePacketBudget::NotApplicable => R2O_CAT_BUDGET_UNCHECKED,
+        R2oVolumePacketBudget::Cut => R2O_CAT_BUDGET_CUT,
         _ => 0,
     }
 }
 
 /// C `t->ver.budget` (`core/include/d2k_verify.h:197-200`). Нумерация
-/// донорская: каталожная отметка (`R2O_D2K_CAT_BUDGET_*`) — другое поле.
+/// донорская: каталожная отметка (`R2O_CAT_BUDGET_*`) — другое поле.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oConfirmBudget {
@@ -9953,9 +9950,9 @@ enum R2oConfirmBudget {
 #[cfg(unix)]
 fn r2o_confirm_budget_from_mark(mark: u8) -> R2oConfirmBudget {
     match mark {
-        R2O_D2K_CAT_BUDGET_PASSED => R2oConfirmBudget::Passed,
-        R2O_D2K_CAT_BUDGET_CUT => R2oConfirmBudget::Cut,
-        R2O_D2K_CAT_BUDGET_UNCHECKED => R2oConfirmBudget::NotApplicable,
+        R2O_CAT_BUDGET_PASSED => R2oConfirmBudget::Passed,
+        R2O_CAT_BUDGET_CUT => R2oConfirmBudget::Cut,
+        R2O_CAT_BUDGET_UNCHECKED => R2oConfirmBudget::NotApplicable,
         _ => R2oConfirmBudget::NotChecked,
     }
 }
@@ -10066,9 +10063,9 @@ fn r2o_confirmed_proof_forget(target: &r2o_controller::discovery::DiscoveryTarge
 #[cfg(unix)]
 fn r2o_confirmed_verified_by(result: &Result<r2o_controller::fetch::FetchResult, String>) -> u8 {
     match result {
-        Ok(fetch) if fetch.r2o_volume_observation.replay_proof => R2O_D2K_VERBY_REPLAY_HANDSHAKE,
-        Ok(fetch) if fetch.verified_tls_only() => R2O_D2K_VERBY_PROBE_HANDSHAKE,
-        _ => R2O_D2K_VERBY_PROBE,
+        Ok(fetch) if fetch.r2o_volume_observation.replay_proof => R2O_VERBY_REPLAY_HANDSHAKE,
+        Ok(fetch) if fetch.verified_tls_only() => R2O_VERBY_PROBE_HANDSHAKE,
+        _ => R2O_VERBY_PROBE,
     }
 }
 
@@ -10114,7 +10111,7 @@ fn r2o_confirm_discovery_outcome(
     // `T_PLANNING`; Rust возвращает исход в очередь, где действует обычная
     // пауза (остаток зафиксирован в отчёте).
     if outcome.plan_text.is_some()
-        && outcome.budget_mark == R2O_D2K_CAT_BUDGET_CUT
+        && outcome.budget_mark == R2O_CAT_BUDGET_CUT
         && result
             .as_ref()
             .is_ok_and(|fetch| fetch.application_verified)
@@ -10243,13 +10240,13 @@ fn r2o_family_recovery_fetch(
         port: endpoint.port(),
         path: probe_path.into(),
         deadline: r2o_probe_time_left(Some(deadline), std::time::Duration::from_secs(8)),
-        tls12: control::r2k_link_shape_tcp_base(target.shape) == SHAPE_LEGACY,
+        tls12: control::r2o_link_shape_tcp_base(target.shape) == SHAPE_LEGACY,
         wire_len,
         mark: confirm_mark,
     };
     r2o_controller::fetch::r2o_fetch_with_encoding(
         &options,
-        r2o_controller::fetch::r2o_d2o_verification_encoding(probe_path),
+        r2o_controller::fetch::r2o_verification_encoding(probe_path),
     )
     .map_err(|error| format!("проверка известного семейного плана не завершилась: {error}"))
 }
@@ -10567,13 +10564,13 @@ fn r2o_family_recovery_sibling_trial(
         false,
         wire_len,
         None,
-        r2o_controller::fetch::r2o_d2o_verification_encoding(&candidate.probe_path),
+        r2o_controller::fetch::r2o_verification_encoding(&candidate.probe_path),
         probe_deadline.map_or(
             R2oFamilyTrialBudget::Standalone,
             R2oFamilyTrialBudget::Transfer,
         ),
     );
-    if r2o_budget_mark_from_result(&result) == R2O_D2K_CAT_BUDGET_CUT {
+    if r2o_budget_mark_from_result(&result) == R2O_CAT_BUDGET_CUT {
         return (Err("семейная проба не прошла бюджет потока".into()), false);
     }
     if r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified {
@@ -10615,7 +10612,7 @@ fn r2o_collect_family_trial_events(
     timeout: std::time::Duration,
     take_refusal: impl Fn() -> Option<u8>,
 ) -> (
-    Result<Vec<r2k_core::control::AppliedEvent>, String>,
+    Result<Vec<r2o_core::control::AppliedEvent>, String>,
     Option<u8>,
 ) {
     let refusal = std::cell::Cell::new(take_refusal());
@@ -10709,7 +10706,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                     .as_micros()
             })
         };
-        let step_timeout = r2o_controller::fetch::R2O_D2O_VERIFY_STEP_TIMEOUT;
+        let step_timeout = r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
         let phase_budget = || r2o_controller::fetch::R2oFetchPhaseBudget {
             timeout: remaining(step_timeout),
             deadline: match budget {
@@ -10830,7 +10827,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                             } else {
                                 std::time::Duration::from_secs(8)
                             }),
-                            tls12: control::r2k_link_shape_tcp_base(target.shape) == SHAPE_LEGACY,
+                            tls12: control::r2o_link_shape_tcp_base(target.shape) == SHAPE_LEGACY,
                             wire_len,
                             mark: confirmation_mark,
                         };
@@ -12016,7 +12013,7 @@ fn r2o_discovery_layered_rx_candidate_trials<T>(
     Option<r2o_controller::r2o_volume::R2oVolumeRxEvidence>,
 ) {
     let first_encoding = if layered_rx {
-        r2o_controller::fetch::r2o_d2o_layered_rx_candidate_encoding(0)
+        r2o_controller::fetch::r2o_layered_rx_candidate_encoding(0)
             .expect("d2o layered RX identity phase")
             .with_range(request_encoding.range_bytes())
     } else {
@@ -12036,7 +12033,7 @@ fn r2o_discovery_layered_rx_candidate_trials<T>(
     }
 
     wait_before_next();
-    let identity = r2o_controller::fetch::r2o_d2o_layered_rx_candidate_encoding(1)
+    let identity = r2o_controller::fetch::r2o_layered_rx_candidate_encoding(1)
         .expect("d2o layered RX repeat phase")
         .with_range(request_encoding.range_bytes());
     let second = run_trial(identity);
@@ -12055,7 +12052,7 @@ fn r2o_discovery_layered_rx_candidate_trials<T>(
     }
 
     wait_before_next();
-    let gzip = r2o_controller::fetch::r2o_d2o_layered_rx_candidate_encoding(2)
+    let gzip = r2o_controller::fetch::r2o_layered_rx_candidate_encoding(2)
         .expect("d2o layered RX gzip phase")
         .with_range(request_encoding.range_bytes());
     trial = run_trial(gzip);
@@ -12329,7 +12326,7 @@ fn r2o_run_tcp_order_experiment(
 )> {
     use r2o_controller::tcp_order::Order;
     let destination = target.endpoint.parse().ok()?;
-    let encoding = r2o_controller::fetch::r2o_d2o_verification_encoding(probe_path);
+    let encoding = r2o_controller::fetch::r2o_verification_encoding(probe_path);
     let mut strict_failures = 0;
     let mut previous_control_route = None;
     let mut recipe_failure_route = None;
@@ -12556,9 +12553,9 @@ fn r2o_cached_shape_fits(transport: u8, shape: u8, want: u8) -> bool {
 
 #[cfg(unix)]
 fn r2o_plan_wire_shape(shape: u8, has_timestamp: Option<bool>) -> u8 {
-    r2k_core::control::r2k_link_shape_tcp_context(
+    r2o_core::control::r2o_link_shape_tcp_context(
         shape,
-        r2k_core::control::tcp_profile_from_has_timestamp(has_timestamp),
+        r2o_core::control::tcp_profile_from_has_timestamp(has_timestamp),
     )
 }
 
@@ -12574,10 +12571,10 @@ fn r2o_plan_records_for_wire(records: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn r2o_plan_records_for_profile(
-    profile: r2k_core::control::WireProfile,
+    profile: r2o_core::control::WireProfile,
     records: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if profile == r2k_core::control::WireProfile::V22 {
+    if profile == r2o_core::control::WireProfile::V22 {
         Plan::to_wire(records, true).map_err(|error| format!("R2OP→D2KP: {error}"))
     } else {
         Ok(records.to_vec())
@@ -12664,7 +12661,7 @@ fn r2o_discovery_client_shape_trial(
     let mut socket_hold = None;
     let send_result = match bound.connect(
         destination,
-        remaining(r2o_controller::fetch::R2O_D2O_VERIFY_STEP_TIMEOUT),
+        remaining(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT),
     ) {
         Ok((mut stream, _, connected_port, _)) if connected_port == local_port => {
             match stream.try_clone() {
@@ -12673,7 +12670,7 @@ fn r2o_discovery_client_shape_trial(
                     r2o_controller::r2o_tls::r2o_tls_replay_client_hello(
                         &mut stream,
                         client_hello,
-                        remaining(r2o_controller::fetch::R2O_D2O_VERIFY_STEP_TIMEOUT),
+                        remaining(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT),
                     )
                     .map_err(|error| format!("не удалось повторить снимок ClientHello: {error}"))
                 }
@@ -12721,7 +12718,7 @@ fn r2o_discovery_client_shape_trial(
 
 #[cfg(unix)]
 fn r2o_family_applied_flow_matches(
-    event: &r2k_core::control::AppliedEvent,
+    event: &r2o_core::control::AppliedEvent,
     target: &r2o_controller::discovery::DiscoveryTarget,
     local_port: u16,
     plan_id: [u8; 16],
@@ -13122,7 +13119,7 @@ impl HttpSearchWorker {
         family: u8,
         key: &str,
         addr: &[u8],
-        binding: r2k_core::control::BindingContext,
+        binding: r2o_core::control::BindingContext,
         execution: u64,
         request_ms: i64,
     ) -> bool {
@@ -13177,7 +13174,7 @@ impl HttpSearchWorker {
                     || binding.transport != 6
                     || binding.family != 4 && binding.family != 6
                     || binding.shape != SHAPE_HTTP
-                    || binding.verified_by != R2O_D2K_VERBY_PROBE
+                    || binding.verified_by != R2O_VERBY_PROBE
                 {
                     continue;
                 }
@@ -13532,7 +13529,7 @@ impl R2oQuicDiscoveryWorker {
 
     fn queue_client_snapshot(
         &self,
-        hello: &r2k_core::control::HelloEvent,
+        hello: &r2o_core::control::HelloEvent,
         catalog: &Catalog,
         resource_memory: &std::sync::Mutex<r2o_controller::r2o_resource::R2oResourceMemory>,
     ) -> bool {
@@ -13756,7 +13753,7 @@ fn print_flow_journal(socket_path: PathBuf) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(unix)]
-fn format_flow_journal_key(key: &[u8; r2k_core::control::KEY_LEN]) -> String {
+fn format_flow_journal_key(key: &[u8; r2o_core::control::KEY_LEN]) -> String {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     let client_port = u16::from_be_bytes([key[33], key[34]]);
@@ -13820,7 +13817,7 @@ const R2O_SYN_CANDIDATES: usize = 6;
 struct R2oSynProbe {
     trial_id: [u8; 16],
     plan_id: [u8; 16],
-    flow_key: [u8; r2k_core::control::KEY_LEN],
+    flow_key: [u8; r2o_core::control::KEY_LEN],
     host: String,
     family: u8,
     port: u16,
@@ -13951,7 +13948,7 @@ fn r2o_discovery_meta_take(
 /// собственный зонд как чужое живое соединение.
 #[cfg(unix)]
 struct R2oDiscoveryVerifiedFlow {
-    key: [u8; r2k_core::control::KEY_LEN],
+    key: [u8; r2o_core::control::KEY_LEN],
     dns_plan: Option<R2oDnsTrialEvidence>,
 }
 
@@ -13975,7 +13972,7 @@ fn r2o_discovery_verified_flow_map() -> &'static std::sync::Mutex<R2oDiscoveryVe
 #[cfg(unix)]
 fn r2o_discovery_verified_flow_set(
     target: &r2o_controller::discovery::DiscoveryTarget,
-    key: [u8; r2k_core::control::KEY_LEN],
+    key: [u8; r2o_core::control::KEY_LEN],
     dns_plan: Option<R2oDnsTrialEvidence>,
 ) {
     r2o_discovery_verified_flow_map()
@@ -13998,8 +13995,8 @@ fn r2o_discovery_verified_flow_take(
 /// НЕУПОРЯДОЧЕННАЯ пара адрес:порт плюс транспорт/семейство.
 #[cfg(unix)]
 fn r2o_flow_keys_match(
-    left: &[u8; r2k_core::control::KEY_LEN],
-    right: &[u8; r2k_core::control::KEY_LEN],
+    left: &[u8; r2o_core::control::KEY_LEN],
+    right: &[u8; r2o_core::control::KEY_LEN],
 ) -> bool {
     let left_family = if left[0] == 0 { 4 } else { left[0] };
     let right_family = if right[0] == 0 { 4 } else { right[0] };
@@ -15011,18 +15008,18 @@ fn r2o_merge_ech_witness_candidates(
 /// `seen_type`, включая внешний тип 23, — отдельное наблюдение (§4.2), а не
 /// доказательство рукопожатия.
 #[cfg(unix)]
-fn r2o_legacy_exchange_is_clean(event: &r2k_core::control::LegacyExchangeEvent) -> bool {
+fn r2o_legacy_exchange_is_clean(event: &r2o_core::control::LegacyExchangeEvent) -> bool {
     event.key[37] == 6
         && event.server_hello
-        && event.planned == r2k_core::control::LEGACY_PLANNED_NO
+        && event.planned == r2o_core::control::LEGACY_PLANNED_NO
 }
 
-/// C `d2k_ev_outer_appdata` (`core/link.c:1079-1094`): внешний тип записи 23
+/// Внешний тип записи 23
 /// — бит 3 маски `seen_types` (типы записей 20..23 → биты 0..3). Это
 /// наблюдение уровня 2, а не доказательство работы приложения: в TLS 1.3
 /// внешним типом 23 едет и второй полёт рукопожатия (RFC 8446 §5.2).
 #[cfg(unix)]
-fn r2o_ev_outer_appdata(event: Option<&r2k_core::control::LegacyExchangeEvent>) -> bool {
+fn r2o_ev_outer_appdata(event: Option<&r2o_core::control::LegacyExchangeEvent>) -> bool {
     event.is_some_and(|event| event.seen_types & 0x08 != 0)
 }
 
@@ -15033,7 +15030,7 @@ fn r2o_ev_outer_appdata(event: Option<&r2k_core::control::LegacyExchangeEvent>) 
 #[cfg(unix)]
 fn r2o_handle_outer_appdata_followup(
     worker: &mut DiscoveryWorker,
-    event: &r2k_core::control::LegacyExchangeEvent,
+    event: &r2o_core::control::LegacyExchangeEvent,
     recent_tcp_names: &R2oRecentTcpNameCache,
 ) -> bool {
     if !r2o_ev_outer_appdata(Some(event)) {
@@ -15125,7 +15122,7 @@ fn r2o_say_quiet(key: &str, line: String) {
 
 /// Direction inferred for clean-handshake and legacy events without a side bit.
 #[cfg(unix)]
-fn r2o_clean_handshake_client_is_low(key: &[u8; r2k_core::control::KEY_LEN]) -> bool {
+fn r2o_clean_handshake_client_is_low(key: &[u8; r2o_core::control::KEY_LEN]) -> bool {
     let low_port = u16::from_be_bytes([key[33], key[34]]);
     let high_port = u16::from_be_bytes([key[35], key[36]]);
     !r2o_controller::discovery::server_is_low(low_port, high_port)
@@ -15136,7 +15133,7 @@ type R2oHandshakeEndpoints = (std::net::IpAddr, std::net::SocketAddr);
 
 #[cfg(unix)]
 fn r2o_handshake_endpoints(
-    key: &[u8; r2k_core::control::KEY_LEN],
+    key: &[u8; r2o_core::control::KEY_LEN],
     client_is_low: bool,
 ) -> R2oHandshakeEndpoints {
     let (client, server) = flow_socket_addresses(key, client_is_low);
@@ -15218,7 +15215,7 @@ fn r2o_suspect_clean_handshake_suppressed(
 #[cfg(unix)]
 #[derive(Default)]
 struct R2oTcpHelloCache {
-    entries: HashMap<[u8; r2k_core::control::KEY_LEN], (HelloEvent, std::time::Instant)>,
+    entries: HashMap<[u8; r2o_core::control::KEY_LEN], (HelloEvent, std::time::Instant)>,
 }
 
 #[cfg(unix)]
@@ -15242,7 +15239,7 @@ impl R2oTcpHelloCache {
     #[cfg(test)]
     fn clean_handshake_name(
         &self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         now: std::time::Instant,
     ) -> Option<String> {
         let (hello, seen) = self.entries.get(key)?;
@@ -15259,7 +15256,7 @@ impl R2oTcpHelloCache {
 
     fn target_for_tcp_flow(
         &self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         now: std::time::Instant,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
         let (hello, seen) = self.entries.get(key)?;
@@ -15298,12 +15295,12 @@ impl R2oTcpHelloCache {
     /// Цель по ключу потока с формой из C SUSPECT: HELLO v22 не несёт форму.
     fn target_for_tcp_flow_with_shape(
         &self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         shape: u8,
         now: std::time::Instant,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
         if !matches!(shape, SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP)
-            && !r2k_core::control::is_tcp_context_shape(shape)
+            && !r2o_core::control::is_tcp_context_shape(shape)
         {
             return None;
         }
@@ -15318,7 +15315,7 @@ impl R2oTcpHelloCache {
 #[cfg(unix)]
 #[derive(Default)]
 struct R2oRecentTcpNameCache {
-    entries: Vec<Option<([u8; r2k_core::control::KEY_LEN], String, std::time::Instant)>>,
+    entries: Vec<Option<([u8; r2o_core::control::KEY_LEN], String, std::time::Instant)>>,
     next: usize,
 }
 
@@ -15359,7 +15356,7 @@ impl R2oRecentTcpNameCache {
 
     /// C `recall` (`sched.c:1864-1869`): точное имя по ключу потока из кольца
     /// 512; срок не проверяется — запись живёт до вытеснения.
-    fn recall(&self, key: &[u8; r2k_core::control::KEY_LEN]) -> Option<&str> {
+    fn recall(&self, key: &[u8; r2o_core::control::KEY_LEN]) -> Option<&str> {
         self.entries
             .iter()
             .flatten()
@@ -15707,7 +15704,7 @@ fn r2o_ask_settle(ask_base: usize, ask_probes: usize, run_probes: i64) -> usize 
     ask_probes.max(ask_base.saturating_add(run))
 }
 
-/// C `d2k_sched_progress_note` (`core/sched.c:2790-2805`): вопрос хранится
+/// Вопрос хранится
 /// сырым, при длине ≥ 96 байт обрезается до 95 по границе UTF-8.
 #[cfg(unix)]
 fn r2o_ask_question_text(question: &str) -> String {
@@ -15939,7 +15936,7 @@ impl R2oDiscoverySearches {
         reported
     }
 
-    /// C `d2k_sched_free`: по одному `shutdown` на каждый незакрытый поиск,
+    /// По одному `shutdown` на каждый незакрытый поиск,
     /// включая активные и ждущие в очереди. Порядок — по слотам задач, как
     /// C проходит `s->tasks[0..64]`; report_id для этого не годится: слот
     /// переиспользуется, и новый поиск может получить меньший номер слота.
@@ -16086,14 +16083,14 @@ impl R2oDiscoverySearches {
     fn props_enter_wait(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
-        flow: [u8; r2k_core::control::KEY_LEN],
+        flow: [u8; r2o_core::control::KEY_LEN],
     ) -> bool {
         self.entries
             .get_mut(&r2o_discovery_task_key(target))
             .is_some_and(|search| search.props.enter_wait(flow))
     }
 
-    fn props_observe_applied(&mut self, event: &r2k_core::control::AppliedEvent) -> bool {
+    fn props_observe_applied(&mut self, event: &r2o_core::control::AppliedEvent) -> bool {
         let mut matched = false;
         for search in self.entries.values_mut() {
             if search.props.question.is_none() || search.props.finished {
@@ -16104,7 +16101,7 @@ impl R2oDiscoverySearches {
         matched
     }
 
-    fn props_observe_exchange(&mut self, event: &r2k_core::control::R2oTcpExchangeEvent) -> bool {
+    fn props_observe_exchange(&mut self, event: &r2o_core::control::R2oTcpExchangeEvent) -> bool {
         let mut matched = false;
         for search in self.entries.values_mut() {
             if search.props.question.is_none() || search.props.finished {
@@ -16115,7 +16112,7 @@ impl R2oDiscoverySearches {
         matched
     }
 
-    fn props_observe_refused(&mut self, event: &r2k_core::control::RefusedEvent) -> bool {
+    fn props_observe_refused(&mut self, event: &r2o_core::control::RefusedEvent) -> bool {
         let mut matched = false;
         for search in self.entries.values_mut() {
             if search.props.question.is_none() || search.props.finished {
@@ -16229,7 +16226,7 @@ impl R2oDiscoverySearches {
         if search.phase != phase {
             search.enter_phase(phase, std::time::Instant::now());
         }
-        // C `d2k_sched_progress_note`: сырой вопрос в ask_question (96 байт)
+        // Сырой вопрос в ask_question (96 байт)
         // и pass+fail в ask_probes. Панельный формат counters остаётся
         // отдельным полем и в live.json не уходит.
         search.ask_probes = search
@@ -16432,18 +16429,18 @@ fn r2o_discovery_verify_snapshot(
             let http_reply = fetch.dns_probe.is_none() && r2o_verified_http_response(fetch);
             let level = if fetch.dns_probe.is_some() {
                 if dns_reply {
-                    r2o_controller::live::D2K_VER_APPLICATION
+                    r2o_controller::live::R2O_VER_APPLICATION
                 } else if fetch.handshake_verified || fetch.tls.is_some() {
-                    r2o_controller::live::D2K_VER_HANDSHAKE
+                    r2o_controller::live::R2O_VER_HANDSHAKE
                 } else {
-                    r2o_controller::live::D2K_VER_TRANSPORT
+                    r2o_controller::live::R2O_VER_TRANSPORT
                 }
             } else if http_reply {
-                r2o_controller::live::D2K_VER_APPLICATION
+                r2o_controller::live::R2O_VER_APPLICATION
             } else if fetch.handshake_verified || fetch.tls.is_some() {
-                r2o_controller::live::D2K_VER_HANDSHAKE
+                r2o_controller::live::R2O_VER_HANDSHAKE
             } else {
-                r2o_controller::live::D2K_VER_TRANSPORT
+                r2o_controller::live::R2O_VER_TRANSPORT
             };
             R2oDiscoveryVerify {
                 applied,
@@ -16470,9 +16467,9 @@ fn r2o_discovery_verify_snapshot(
             applied,
             verified: false,
             level: if transport_established {
-                r2o_controller::live::D2K_VER_TRANSPORT
+                r2o_controller::live::R2O_VER_TRANSPORT
             } else {
-                r2o_controller::live::D2K_VER_NOT_MEASURED
+                r2o_controller::live::R2O_VER_NOT_MEASURED
             },
             status: 0,
             dns_reply: false,
@@ -16484,11 +16481,11 @@ fn r2o_discovery_verify_snapshot(
 /// Путь и query DoH скрыты в TLS. Если сетевые признаки одинаковы, не угадываем сервис.
 #[cfg(unix)]
 fn r2o_dns_unique_service<'a>(
-    services: &'a [r2k_core::dns_config::DnsService],
+    services: &'a [r2o_core::dns_config::DnsService],
     endpoint: std::net::SocketAddr,
     name: &str,
     transport: u8,
-) -> Result<Option<(usize, &'a r2k_core::dns_config::DnsService)>, &'static str> {
+) -> Result<Option<(usize, &'a r2o_core::dns_config::DnsService)>, &'static str> {
     let mut matching = services.iter().enumerate().filter(|(_, service)| {
         matches!(
             (transport, service.protocol.as_str()),
@@ -16525,7 +16522,7 @@ enum R2oDnsTcpTrial {
 /// Выбирать DNS-контракт только для однозначного назначения.
 #[cfg(unix)]
 fn r2o_dns_tcp_trial(
-    services: &[r2k_core::dns_config::DnsService],
+    services: &[r2o_core::dns_config::DnsService],
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Result<Option<R2oDnsTcpTrial>, &'static str> {
     let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
@@ -16556,7 +16553,7 @@ fn r2o_dns_tcp_trial(
 fn r2o_dns_quic_service_for_server(
     server: std::net::SocketAddr,
     host: &str,
-) -> Result<Option<r2k_core::dns_config::DnsService>, &'static str> {
+) -> Result<Option<r2o_core::dns_config::DnsService>, &'static str> {
     let services = r2o_dns_service_snapshot()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -16567,7 +16564,7 @@ fn r2o_dns_quic_service_for_server(
 #[cfg(unix)]
 #[derive(Clone, Debug)]
 struct R2oQuicDnsLive {
-    service: r2k_core::dns_config::DnsService,
+    service: r2o_core::dns_config::DnsService,
     state: r2o_controller::live::DnsTaskState,
     applied: bool,
     dns_reply: bool,
@@ -16587,7 +16584,7 @@ fn r2o_quic_dns_live() -> &'static std::sync::Mutex<HashMap<std::net::SocketAddr
 
 #[cfg(unix)]
 fn r2o_quic_dns_live_set(
-    service: &r2k_core::dns_config::DnsService,
+    service: &r2o_core::dns_config::DnsService,
     server: std::net::SocketAddr,
     state: r2o_controller::live::DnsTaskState,
     applied: bool,
@@ -16624,7 +16621,7 @@ fn r2o_quic_dns_live_clear(server: std::net::SocketAddr) {
 
 #[cfg(unix)]
 fn r2o_quic_dns_live_snapshot(
-    service: &r2k_core::dns_config::DnsService,
+    service: &r2o_core::dns_config::DnsService,
     server: std::net::SocketAddr,
 ) -> Option<R2oQuicDnsLive> {
     r2o_quic_dns_live()
@@ -16637,8 +16634,8 @@ fn r2o_quic_dns_live_snapshot(
 
 /// Снимок подтверждённых DNS-задач для проб Discovery.
 #[cfg(unix)]
-fn r2o_dns_service_snapshot() -> &'static std::sync::Mutex<Vec<r2k_core::dns_config::DnsService>> {
-    static SNAPSHOT: std::sync::OnceLock<std::sync::Mutex<Vec<r2k_core::dns_config::DnsService>>> =
+fn r2o_dns_service_snapshot() -> &'static std::sync::Mutex<Vec<r2o_core::dns_config::DnsService>> {
+    static SNAPSHOT: std::sync::OnceLock<std::sync::Mutex<Vec<r2o_core::dns_config::DnsService>>> =
         std::sync::OnceLock::new();
     SNAPSHOT.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
@@ -16906,7 +16903,7 @@ fn r2o_saved_address_recheck(
             };
         }
     }
-    // C `d2k_detect_sched_tcp_ack` (`detect/bridge.c:548-573`): до трёх
+    // До трёх
     // соединений, `probes` считает заданные, `-2`/отмена не считаются.
     let result = r2o_controller::classify::r2o_detect_sched_tcp_ack_with(
         "saved-address",
@@ -17275,7 +17272,7 @@ fn r2o_discovery_diagnostic_event(
         "tls_mode": if r2o_controller::discovery::is_ech_shape(target.shape) {
             Some("ech-shape")
         } else if protocol == "tcp" {
-            match r2k_core::control::r2k_link_shape_tcp_base(target.shape) {
+            match r2o_core::control::r2o_link_shape_tcp_base(target.shape) {
                 SHAPE_LEGACY => Some("legacy-shape"),
                 SHAPE_MODERN => Some("modern-shape"),
                 _ => None,
@@ -17856,7 +17853,7 @@ fn r2o_discovery_failure_key(
 
 #[cfg(unix)]
 fn r2o_client_hello_shape(client_hello: &[u8]) -> Option<u8> {
-    let parsed = r2k_core::tls::parse(client_hello);
+    let parsed = r2o_core::tls::parse(client_hello);
     Some(if parsed.ech_offer {
         SHAPE_ECH_TCP
     } else if parsed.is_tls13 {
@@ -18130,10 +18127,10 @@ struct R2oPropsState {
     local_port: u16,
     family: u8,
     transport: u8,
-    flow: Option<[u8; r2k_core::control::KEY_LEN]>,
-    early: VecDeque<[u8; r2k_core::control::KEY_LEN]>,
-    early_x: VecDeque<r2k_core::control::R2oTcpExchangeEvent>,
-    reply: Option<r2k_core::control::R2oTcpExchangeEvent>,
+    flow: Option<[u8; r2o_core::control::KEY_LEN]>,
+    early: VecDeque<[u8; r2o_core::control::KEY_LEN]>,
+    early_x: VecDeque<r2o_core::control::R2oTcpExchangeEvent>,
+    reply: Option<r2o_core::control::R2oTcpExchangeEvent>,
     refused_code: Option<u8>,
     applied: bool,
     waiting: bool,
@@ -18173,7 +18170,7 @@ impl R2oPropsState {
 
     /// C `T_PROPS_CONTACT → T_PROPS_WAIT`: применить накопленные early
     /// применения/ответы к известному ключу потока вопроса.
-    fn enter_wait(&mut self, flow: [u8; r2k_core::control::KEY_LEN]) -> bool {
+    fn enter_wait(&mut self, flow: [u8; r2o_core::control::KEY_LEN]) -> bool {
         self.flow = Some(flow);
         self.waiting = true;
         if self.early.iter().any(|key| *key == flow) {
@@ -18195,7 +18192,7 @@ impl R2oPropsState {
     }
 
     /// C `on_applied` для `T_PROPS_CONTACT`/`T_PROPS_WAIT`.
-    fn observe_applied(&mut self, event: &r2k_core::control::AppliedEvent) -> bool {
+    fn observe_applied(&mut self, event: &r2o_core::control::AppliedEvent) -> bool {
         if event.plan_id != self.plan_id {
             return false;
         }
@@ -18219,7 +18216,7 @@ impl R2oPropsState {
 
     /// C `on_exchange`: в `T_PROPS_CONTACT` ответ ищется по занятому
     /// локальному порту вопроса, в `T_PROPS_WAIT` — по полному ключу.
-    fn observe_exchange(&mut self, event: &r2k_core::control::R2oTcpExchangeEvent) -> bool {
+    fn observe_exchange(&mut self, event: &r2o_core::control::R2oTcpExchangeEvent) -> bool {
         if !self.waiting {
             if self.transport != 6
                 || event.key[37] != 6
@@ -18250,7 +18247,7 @@ impl R2oPropsState {
 
     /// C `on_refused` для пробного плана вопроса: локальный отказ с
     /// ненулевым кодом означает «опыта не было», вопрос не засчитывается.
-    fn observe_refused(&mut self, event: &r2k_core::control::RefusedEvent) -> bool {
+    fn observe_refused(&mut self, event: &r2o_core::control::RefusedEvent) -> bool {
         if event.plan_id != self.plan_id || event.trial_id != self.trial_id {
             return false;
         }
@@ -18280,7 +18277,7 @@ impl R2oPropsState {
 }
 
 #[cfg(unix)]
-fn r2o_key_has_port(key: &[u8; r2k_core::control::KEY_LEN], port: u16) -> bool {
+fn r2o_key_has_port(key: &[u8; r2o_core::control::KEY_LEN], port: u16) -> bool {
     u16::from_be_bytes([key[33], key[34]]) == port || u16::from_be_bytes([key[35], key[36]]) == port
 }
 
@@ -18492,7 +18489,7 @@ struct DiscoveryWorker {
     completed_dns_plan: Option<R2oDnsTrialEvidence>,
     /// C `t->ver_flow` подтверждённой задачи: по нему `on_exchange`
     /// отличает собственный зонд от последующего живого соединения.
-    watching_flow: HashMap<R2oDiscoveryTaskKey, [u8; r2k_core::control::KEY_LEN]>,
+    watching_flow: HashMap<R2oDiscoveryTaskKey, [u8; r2o_core::control::KEY_LEN]>,
     /// C `T_SHAPE_WAIT`: ожидание снимка QUIC по имени/транспорту/семейству.
     /// Карта ведётся задачей Discovery, а не очередью замеров: worker и
     /// permit не занимаются, пока снимка нет.
@@ -18548,7 +18545,7 @@ impl R2oFlowUnfitDone {
 fn r2o_voice_suspect_frame_is_udp(frame: &Frame) -> bool {
     frame
         .body
-        .get(..r2k_core::control::KEY_LEN)
+        .get(..r2o_core::control::KEY_LEN)
         .is_some_and(|key| key[37] == 17)
 }
 
@@ -18558,7 +18555,7 @@ fn r2o_voice_suspect_frame_is_udp(frame: &Frame) -> bool {
 /// C присылает сырой ClientHello и, отдельным событием перед ним, опции TCP.
 /// Форма и SNI восстанавливаются тем же TLS-разбором, что и в R2O-событии.
 fn r2o_client_shape_request_matches(
-    event: &r2k_core::control::ClientShapeEvent,
+    event: &r2o_core::control::ClientShapeEvent,
     key: &str,
     family: u8,
     expected: Option<&r2o_controller::discovery::DiscoveryTarget>,
@@ -18582,10 +18579,10 @@ fn r2o_client_shape_request_matches(
 
 #[cfg(unix)]
 fn r2o_client_shape_from_legacy(
-    shape: &r2k_core::control::LegacyShapeEvent,
+    shape: &r2o_core::control::LegacyShapeEvent,
     tcp_options: Option<&[u8]>,
-) -> Option<r2k_core::control::ClientShapeEvent> {
-    let tls = r2k_core::tls::parse(&shape.client_hello);
+) -> Option<r2o_core::control::ClientShapeEvent> {
+    let tls = r2o_core::tls::parse(&shape.client_hello);
     if !tls.is_client_hello
         || tls.extensions_truncated
         || tls.record_end != Some(shape.client_hello.len())
@@ -18612,8 +18609,8 @@ fn r2o_client_shape_from_legacy(
     // потребитель в планировщике — `client_tcp_profile`: UNKNOWN (битый или
     // неизвестный набор) не превращается в NO_TS, а едет как отсутствие
     // metadata; NO_TS/TS — как Some(false)/Some(true).
-    let tcp_has_timestamp = tcp_options.and_then(r2k_core::packet::tcp_timestamp_metadata);
-    Some(r2k_core::control::ClientShapeEvent {
+    let tcp_has_timestamp = tcp_options.and_then(r2o_core::packet::tcp_timestamp_metadata);
+    Some(r2o_core::control::ClientShapeEvent {
         key: shape.key,
         host,
         shape: client_shape,
@@ -18626,7 +18623,7 @@ fn r2o_client_shape_from_legacy(
 #[cfg(test)]
 fn r2o_handle_client_shape_event(
     worker: &mut DiscoveryWorker,
-    shape: &r2k_core::control::ClientShapeEvent,
+    shape: &r2o_core::control::ClientShapeEvent,
 ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
     r2o_handle_client_shape_event_with_catalog(worker, &Catalog::default(), shape)
 }
@@ -18635,7 +18632,7 @@ fn r2o_handle_client_shape_event(
 fn r2o_handle_client_shape_event_with_catalog(
     worker: &mut DiscoveryWorker,
     catalog: &Catalog,
-    shape: &r2k_core::control::ClientShapeEvent,
+    shape: &r2o_core::control::ClientShapeEvent,
 ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
     let target = r2o_controller::discovery::DiscoveryTarget::from_client_shape(shape)?;
     if !worker.remember_client_snapshot(&target, &shape.client_hello, shape.tcp_has_timestamp) {
@@ -19240,13 +19237,13 @@ const R2O_VOICE_APPLIED_FLOW_LIMIT: usize = 16;
 #[cfg(unix)]
 #[derive(Clone, Default)]
 struct R2oVoiceAppliedFlows {
-    keys: Vec<([u8; r2k_core::control::KEY_LEN], std::time::Instant)>,
+    keys: Vec<([u8; r2o_core::control::KEY_LEN], std::time::Instant)>,
     untracked_until: Option<std::time::Instant>,
 }
 
 #[cfg(unix)]
 impl R2oVoiceAppliedFlows {
-    fn note(&mut self, key: [u8; r2k_core::control::KEY_LEN], now: std::time::Instant) {
+    fn note(&mut self, key: [u8; r2o_core::control::KEY_LEN], now: std::time::Instant) {
         let expires_at = now + r2o_datapath::r2o_voice::VOICE_TRIAL_TTL;
         self.keys.retain(|(_, expires)| *expires > now);
         if let Some((_, expires)) = self.keys.iter_mut().find(|(flow, _)| *flow == key) {
@@ -19259,7 +19256,7 @@ impl R2oVoiceAppliedFlows {
         }
     }
 
-    fn contains(&self, key: &[u8; r2k_core::control::KEY_LEN]) -> bool {
+    fn contains(&self, key: &[u8; r2o_core::control::KEY_LEN]) -> bool {
         self.keys
             .iter()
             .any(|(flow, _)| r2o_flow_keys_match(flow, key))
@@ -19267,7 +19264,7 @@ impl R2oVoiceAppliedFlows {
 
     fn retire_after_silence(
         &mut self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         now: std::time::Instant,
     ) -> bool {
         let Some(index) = self.keys.iter().position(|(flow, _)| flow == key) else {
@@ -19297,7 +19294,7 @@ struct R2oVoiceTrialContext {
 
 #[cfg(unix)]
 impl R2oVoiceTrialContext {
-    fn note_applied(&mut self, applied: &r2k_core::control::AppliedEvent, now: std::time::Instant) {
+    fn note_applied(&mut self, applied: &r2o_core::control::AppliedEvent, now: std::time::Instant) {
         if !self.response_confirmed
             && self.expires_at > now
             && r2o_voice_applied_flow_matches(self, applied)
@@ -19310,7 +19307,7 @@ impl R2oVoiceTrialContext {
 #[cfg(unix)]
 fn r2o_take_voice_trial_on_nak(
     trials: &mut HashMap<[u8; 16], R2oVoiceTrialContext>,
-    ack: r2k_core::control::Ack,
+    ack: r2o_core::control::Ack,
 ) -> Option<R2oVoiceTrialContext> {
     if ack.command != COMMAND_SET_VOICE_ADDR_PROBE || ack.ok {
         return None;
@@ -19336,7 +19333,7 @@ fn r2o_finish_voice_trial_confirmation(
 #[cfg(unix)]
 fn r2o_finish_voice_trial_removal(
     trials: &mut HashMap<[u8; 16], R2oVoiceTrialContext>,
-    ack: r2k_core::control::Ack,
+    ack: r2o_core::control::Ack,
 ) {
     if let Some(trial_id) = ack.trial_id
         && trials
@@ -19830,7 +19827,7 @@ fn r2o_voice_trial_can_start_search(trials: &HashMap<[u8; 16], R2oVoiceTrialCont
 #[cfg(unix)]
 fn r2o_voice_applied_flow_matches(
     trial: &R2oVoiceTrialContext,
-    event: &r2k_core::control::AppliedEvent,
+    event: &r2o_core::control::AppliedEvent,
 ) -> bool {
     let key = &event.key;
     if event.trial_id != trial.trial_id || key[0] != 4 || key[37] != 17 {
@@ -19889,7 +19886,7 @@ fn r2o_voice_flow_same_context(
 #[cfg(unix)]
 fn r2o_take_silent_voice_trial(
     trials: &mut HashMap<[u8; 16], R2oVoiceTrialContext>,
-    key: &[u8; r2k_core::control::KEY_LEN],
+    key: &[u8; r2o_core::control::KEY_LEN],
     target: &r2o_controller::voice_discovery::R2oVoiceTarget,
     now: std::time::Instant,
 ) -> Option<R2oVoiceTrialContext> {
@@ -19935,7 +19932,7 @@ fn r2o_known_voice_discovery_prefix(
                 || binding.transport != 17
                 || binding.family != 4
                 || binding.shape != SHAPE_VOICE
-                || binding.verified_by != R2O_D2K_VERBY_VOICE_DISCOVERY
+                || binding.verified_by != R2O_VERBY_VOICE_DISCOVERY
             {
                 return None;
             }
@@ -19952,7 +19949,7 @@ fn r2o_known_voice_discovery_prefix(
 
 #[cfg(unix)]
 fn r2o_voice_proof_matches_target(
-    proof: &r2k_core::control::R2oVoiceProofEvent,
+    proof: &r2o_core::control::R2oVoiceProofEvent,
     target: r2o_controller::voice_discovery::R2oVoiceTarget,
 ) -> bool {
     let key = &proof.key;
@@ -19973,7 +19970,7 @@ fn r2o_voice_proof_matches_target(
 }
 
 fn flow_socket_addresses(
-    key: &[u8; r2k_core::control::KEY_LEN],
+    key: &[u8; r2o_core::control::KEY_LEN],
     client_is_low: bool,
 ) -> (std::net::SocketAddr, std::net::SocketAddr) {
     let (low_ip, high_ip) = if key[0] == 4 {
@@ -20006,7 +20003,7 @@ fn flow_socket_addresses(
 
 #[cfg(unix)]
 fn applied_udp_trial_matches(
-    event: &r2k_core::control::AppliedEvent,
+    event: &r2o_core::control::AppliedEvent,
     trial_id: [u8; 16],
     plan_id: [u8; 16],
     local: std::net::SocketAddr,
@@ -20023,7 +20020,7 @@ fn applied_udp_trial_matches(
 
 #[cfg(unix)]
 fn applied_udp_flow_matches(
-    event: &r2k_core::control::AppliedEvent,
+    event: &r2o_core::control::AppliedEvent,
     local: std::net::SocketAddr,
     server: std::net::SocketAddr,
 ) -> bool {
@@ -20032,7 +20029,7 @@ fn applied_udp_flow_matches(
 
 #[cfg(unix)]
 fn applied_flow_endpoints_match(
-    event: &r2k_core::control::AppliedEvent,
+    event: &r2o_core::control::AppliedEvent,
     local: std::net::SocketAddr,
     server: std::net::SocketAddr,
     transport: u8,
@@ -20557,7 +20554,7 @@ impl DiscoveryWorker {
                 });
             let geneva_midpoint = if !trigger_planned
                 && matches!(target.family, 4 | 6)
-                && control::r2k_link_shape_tcp_base(target.shape) == SHAPE_LEGACY
+                && control::r2o_link_shape_tcp_base(target.shape) == SHAPE_LEGACY
                 && r2o_control_wire() == control::WireProfile::V48
             {
                 client_hello.as_deref().and_then(|hello| {
@@ -20790,7 +20787,7 @@ impl DiscoveryWorker {
                                 &runner_resource_memory,
                                 probe_cap.saturating_sub(base_probes.saturating_add(own_probes)),
                                 None,
-                                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                                r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                                 target.shape == SHAPE_MODERN && ech_config.is_none(),
                                 trial_policy,
                                 false,
@@ -20882,8 +20879,7 @@ impl DiscoveryWorker {
                                 // продолжается следующими кандидатами.
                                 if own_bound_plan_id.as_deref()
                                     == r2o_catalog_plan_id(text).as_deref()
-                                    && r2o_budget_mark_from_result(&result)
-                                        != R2O_D2K_CAT_BUDGET_PASSED
+                                    && r2o_budget_mark_from_result(&result) != R2O_CAT_BUDGET_PASSED
                                 {
                                     println!(
                                         "по {} план {} — это план потока подозрения, бюджет не пройден: кандидат не подтверждаю, продолжаю свои планы",
@@ -21008,7 +21004,7 @@ group_block_proven: false,
                             &runner_resource_memory,
                             2,
                             None,
-                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                            r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                             if queue_arm.is_some() {
                                 trial_policy.single()
                             } else {
@@ -21053,9 +21049,7 @@ group_block_proven: false,
                             Some(ResultKind::Handshake) => r2o_is_ech_shape(target.shape),
                             _ => false,
                         };
-                        if verified
-                            && r2o_budget_mark_from_result(&result) != R2O_D2K_CAT_BUDGET_CUT
-                        {
+                        if verified && r2o_budget_mark_from_result(&result) != R2O_CAT_BUDGET_CUT {
                             let verify = r2o_discovery_verify_snapshot(
                                 &result,
                                 applied,
@@ -21276,7 +21270,7 @@ group_block_proven: false,
                                 ordinary_tls,
                             ),
                             None,
-                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                            r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                             false,
                             trial_policy,
                             false,
@@ -21438,7 +21432,7 @@ group_block_proven: false,
                             classify_probes.saturating_add(discovery_candidate_probes),
                         ),
                         None,
-                        r2o_controller::fetch::r2o_d2o_verification_encoding(&known_probe_path),
+                        r2o_controller::fetch::r2o_verification_encoding(&known_probe_path),
                         false,
                         trial_policy,
                         false,
@@ -21727,7 +21721,7 @@ group_block_proven: false,
                 &runner_resource_memory,
                 r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
                 None,
-                r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                 false,
                 trial_policy,
                 measured_arm_candidate && !primary_from_owned_fallback,
@@ -21944,7 +21938,7 @@ group_block_proven: false,
                             &runner_resource_memory,
                             r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
                             None,
-                            r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                            r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                             false,
                             trial_policy.single(),
                             false,
@@ -22321,7 +22315,7 @@ group_block_proven: false,
                         &runner_resource_memory,
                         r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
                         None,
-                        r2o_controller::fetch::r2o_d2o_verification_encoding(&probe_path),
+                        r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                         false,
                         trial_policy,
                         false,
@@ -24358,7 +24352,7 @@ group_block_proven: false,
     fn r2o_watching_flow_matches(
         &self,
         task_key: &R2oDiscoveryTaskKey,
-        flow: &[u8; r2k_core::control::KEY_LEN],
+        flow: &[u8; r2o_core::control::KEY_LEN],
     ) -> bool {
         self.watching_flow
             .get(task_key)
@@ -25156,8 +25150,8 @@ group_block_proven: false,
             .find(|entry| {
                 entry.host == target.host
                     && entry.endpoint == target.endpoint
-                    && control::r2k_link_shape_tcp_base(entry.shape)
-                        == control::r2k_link_shape_tcp_base(target.shape)
+                    && control::r2o_link_shape_tcp_base(entry.shape)
+                        == control::r2o_link_shape_tcp_base(target.shape)
                     && control::tcp_profile_from_has_timestamp(entry.tcp_has_timestamp)
                         == target.tcp_profile()
                     && now.saturating_duration_since(entry.seen) <= R2O_CLEAN_HANDSHAKE_TTL
@@ -25168,7 +25162,7 @@ group_block_proven: false,
     fn family_client_hello_or_capture(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
-        capture: impl FnOnce() -> Option<r2k_core::control::ClientShapeEvent>,
+        capture: impl FnOnce() -> Option<r2o_core::control::ClientShapeEvent>,
     ) -> Option<Vec<u8>> {
         if let Some(snapshot) = self.family_client_hello(target) {
             return Some(snapshot);
@@ -25222,7 +25216,7 @@ group_block_proven: false,
         client_hello: &[u8],
         tcp_has_timestamp: Option<bool>,
     ) -> bool {
-        let shape = r2k_core::tls::parse(client_hello);
+        let shape = r2o_core::tls::parse(client_hello);
         let observed_shape = if shape.ech_offer {
             SHAPE_ECH_TCP
         } else if shape.is_tls13 {
@@ -25231,8 +25225,8 @@ group_block_proven: false,
             SHAPE_LEGACY
         };
         if !matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY) && !r2o_is_ech_shape(target.shape)
-            || r2k_core::control::r2k_link_shape_tcp_base(observed_shape)
-                != r2k_core::control::r2k_link_shape_tcp_base(target.shape)
+            || r2o_core::control::r2o_link_shape_tcp_base(observed_shape)
+                != r2o_core::control::r2o_link_shape_tcp_base(target.shape)
             || r2o_discovery_trigger(target, Some(client_hello), None).is_err()
         {
             return false;
@@ -26393,7 +26387,7 @@ group_block_proven: false,
 #[cfg(unix)]
 impl Drop for DiscoveryWorker {
     fn drop(&mut self) {
-        // C `d2k_sched_free`: сначала `join_worker` (просьба остановиться и
+        // Сначала `join_worker` (просьба остановиться и
         // ожидание), только потом `search_report("shutdown")` и закрытие
         // сокетов. Прежний порядок отчёта до остановки давал событие о
         // задаче, чей worker ещё мог работать.
@@ -26940,7 +26934,7 @@ fn r2o_discovery_volume_recovery(
         .as_deref()
         .unwrap_or(&search.key.probe_path)
         .to_owned();
-    let candidate_request_encoding = r2o_controller::fetch::r2o_d2o_volume_candidate_encoding(
+    let candidate_request_encoding = r2o_controller::fetch::r2o_volume_candidate_encoding(
         &candidate_probe_path,
         search.rx.evidence.is_some(),
     )
@@ -27713,13 +27707,13 @@ fn r2o_discovery_trigger(
 ) -> Result<Trigger, String> {
     if target.address_key().is_some() {
         if r2o_is_ech_shape(target.shape)
-            || client_hello.is_some_and(|hello| r2k_core::tls::parse(hello).ech_offer)
+            || client_hello.is_some_and(|hello| r2o_core::tls::parse(hello).ech_offer)
         {
             return Err(
                 "TLS по IP с ECH без известного origin не поддерживает полное подтверждение".into(),
             );
         }
-        let shape = control::r2k_link_shape_tcp_base(target.shape);
+        let shape = control::r2o_link_shape_tcp_base(target.shape);
         if !matches!(shape, SHAPE_MODERN | SHAPE_LEGACY) {
             return Err("адресная цель не содержит поддерживаемую форму TLS".into());
         }
@@ -28132,7 +28126,7 @@ fn read_optional_frame(stream: &mut impl std::io::Read) -> std::io::Result<Optio
     }))
 }
 
-/// C `d2k_link_peer_closed` (`core/link.c:197-221`): poll(0);
+/// Poll(0);
 /// `POLLNVAL` → EBADF/-1, `POLLHUP|POLLERR` → 1, иначе 0; EINTR повторяется.
 #[cfg(unix)]
 fn r2o_link_peer_closed(fd: libc::c_int) -> std::io::Result<bool> {
@@ -28329,12 +28323,12 @@ impl ControlInput {
 enum HttpAcknowledgedBinding {
     Confirmed {
         plan_id: [u8; 16],
-        binding: r2k_core::control::BindingContext,
+        binding: r2o_core::control::BindingContext,
     },
     Pending {
         plan_id: [u8; 16],
         trial_id: [u8; 16],
-        previous: Option<([u8; 16], r2k_core::control::BindingContext)>,
+        previous: Option<([u8; 16], r2o_core::control::BindingContext)>,
         revoke_on_ack: bool,
     },
 }
@@ -28346,7 +28340,7 @@ struct ControlClient {
     send_maxlen: u32,
     send_cap: Arc<AtomicUsize>,
     pending_events: VecDeque<Frame>,
-    pending_applied_events: VecDeque<r2k_core::control::AppliedEvent>,
+    pending_applied_events: VecDeque<r2o_core::control::AppliedEvent>,
     dropped_events: Arc<AtomicUsize>,
     http_search_started: HashMap<(String, u8), HttpSearchWindow>,
     http_acknowledged_bindings: HashMap<(String, u8), HttpAcknowledgedBinding>,
@@ -28364,8 +28358,8 @@ fn control_command_trial_id(command: &[u8], expected: u16) -> Option<[u8; 16]> {
     if expected == control::COMMAND_DEL_NAME_PROBE {
         return control::name_probe_delete_trial_id(body);
     }
-    if expected == r2k_core::raw_flow::COMMAND_RAW_TRIAL {
-        return r2k_core::raw_flow::Trial::decode(body).map(|trial| trial.token);
+    if expected == r2o_core::raw_flow::COMMAND_RAW_TRIAL {
+        return r2o_core::raw_flow::Trial::decode(body).map(|trial| trial.token);
     }
     let trial = match expected {
         control::COMMAND_SET_NAME_BOUND
@@ -28373,7 +28367,7 @@ fn control_command_trial_id(command: &[u8], expected: u16) -> Option<[u8; 16]> {
         | control::COMMAND_SET_ENDPOINT_BOUND
         | control::COMMAND_SET_DNS_ENDPOINT => body.get(body.len().checked_sub(16)?..)?,
         COMMAND_SET_ADDR_PROBE | control::COMMAND_SET_DNS_PROBE | COMMAND_DEL_ADDR_PROBE => {
-            body.get(r2k_core::control::KEY_LEN..r2k_core::control::KEY_LEN + 16)?
+            body.get(r2o_core::control::KEY_LEN..r2o_core::control::KEY_LEN + 16)?
         }
         _ => return None,
     };
@@ -28416,15 +28410,15 @@ struct R2oAskProof {
     exchange_seen: bool,
     server_hello: bool,
     unsent_code: Option<u8>,
-    exchange: Option<r2k_core::control::R2oTcpExchangeEvent>,
+    exchange: Option<r2o_core::control::R2oTcpExchangeEvent>,
 }
 
 #[cfg(unix)]
 impl R2oAskProof {
     fn observe_applied(
         &mut self,
-        event: &r2k_core::control::AppliedEvent,
-        expected_key: &[u8; r2k_core::control::KEY_LEN],
+        event: &r2o_core::control::AppliedEvent,
+        expected_key: &[u8; r2o_core::control::KEY_LEN],
         plan_id: [u8; 16],
         trial_id: [u8; 16],
     ) -> bool {
@@ -28437,8 +28431,8 @@ impl R2oAskProof {
 
     fn observe_exchange(
         &mut self,
-        event: &r2k_core::control::R2oTcpExchangeEvent,
-        expected_key: &[u8; r2k_core::control::KEY_LEN],
+        event: &r2o_core::control::R2oTcpExchangeEvent,
+        expected_key: &[u8; r2o_core::control::KEY_LEN],
     ) -> bool {
         if event.key != *expected_key {
             return false;
@@ -28459,8 +28453,8 @@ impl R2oAskProof {
 
     fn observe_refused(
         &mut self,
-        event: &r2k_core::control::RefusedEvent,
-        expected_key: &[u8; r2k_core::control::KEY_LEN],
+        event: &r2o_core::control::RefusedEvent,
+        expected_key: &[u8; r2o_core::control::KEY_LEN],
         plan_id: [u8; 16],
         trial_id: [u8; 16],
     ) -> bool {
@@ -28817,9 +28811,9 @@ fn r2o_update_recheck_catalog(
 #[cfg(unix)]
 impl ControlClient {
     fn connect(path: PathBuf) -> Result<Self, Box<dyn Error>> {
-        // C `d2k_link_open`: пустой/слишком длинный путь и connect-ошибка
+        // Пустой/слишком длинный путь и connect-ошибка
         // имеют те же тексты, что у C (`say`).
-        let socket = match r2k_core::control::r2o_link_open(&path) {
+        let socket = match r2o_core::control::r2o_link_open(&path) {
             Ok(socket) => socket,
             Err(error) => return Err(error.into()),
         };
@@ -28829,14 +28823,14 @@ impl ControlClient {
     /// Подключение демона `--serve`: C `d2kc main` разделяет отказ канала и
     /// отказ приветствия, поэтому и тексты разные.
     fn connect_serve(path: PathBuf) -> Result<Self, Box<dyn Error>> {
-        let socket = r2k_core::control::r2o_link_open(&path)
+        let socket = r2o_core::control::r2o_link_open(&path)
             .map_err(|error| format!("связь с датапатом {}: {error}", path.display()))?;
         Self::handshake(socket).map_err(|error| {
             let text = error.to_string();
             if text.starts_with("несовместимый r2o-datapath") {
                 let version = match r2o_control_wire() {
-                    r2k_core::control::WireProfile::V22 => r2k_core::control::PROTOCOL_VERSION_V22,
-                    r2k_core::control::WireProfile::V48 => PROTOCOL_VERSION,
+                    r2o_core::control::WireProfile::V22 => r2o_core::control::PROTOCOL_VERSION_V22,
+                    r2o_core::control::WireProfile::V48 => PROTOCOL_VERSION,
                 };
                 format!("несовместимое приветствие датапата, нужна версия {version}").into()
             } else {
@@ -28853,8 +28847,8 @@ impl ControlClient {
         let profile = r2o_control_wire();
         let expected_release = r2o_control_release();
         let expected_version = match profile {
-            r2k_core::control::WireProfile::V22 => r2k_core::control::PROTOCOL_VERSION_V22,
-            r2k_core::control::WireProfile::V48 => PROTOCOL_VERSION,
+            r2o_core::control::WireProfile::V22 => r2o_core::control::PROTOCOL_VERSION_V22,
+            r2o_core::control::WireProfile::V48 => PROTOCOL_VERSION,
         };
         if greeting.version != expected_version || greeting.release_id != expected_release {
             return Err(format!(
@@ -28878,8 +28872,8 @@ impl ControlClient {
 
     fn acknowledged_http_binding_for(
         &self,
-        response: &r2k_core::control::HttpResponseEvent,
-    ) -> Option<r2k_core::control::BindingContext> {
+        response: &r2o_core::control::HttpResponseEvent,
+    ) -> Option<r2o_core::control::BindingContext> {
         let host = std::str::from_utf8(&response.host).ok()?;
         let host = normalize(host).ok()?;
         match self
@@ -28971,7 +28965,7 @@ impl ControlClient {
         Ok(())
     }
 
-    fn record_http_bound_binding_acknowledgement(&mut self, ack: r2k_core::control::Ack) {
+    fn record_http_bound_binding_acknowledgement(&mut self, ack: r2o_core::control::Ack) {
         if ack.command != COMMAND_SET_NAME_BOUND {
             return;
         }
@@ -29047,7 +29041,7 @@ impl ControlClient {
         &mut self,
         command: &[u8],
         expected: u16,
-        ack: r2k_core::control::Ack,
+        ack: r2o_core::control::Ack,
     ) {
         let Ok(frame) = read_frame(&mut std::io::Cursor::new(command)) else {
             return;
@@ -29278,7 +29272,7 @@ impl ControlClient {
     fn confirm_r2o_voice_trial(
         &mut self,
         trial: R2oVoiceTrialContext,
-        proof: &r2k_core::control::R2oVoiceProofEvent,
+        proof: &r2o_core::control::R2oVoiceProofEvent,
         catalog: &mut Catalog,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
@@ -29302,8 +29296,8 @@ impl ControlClient {
             );
         }
         let verified_by = match proof.proof {
-            r2k_core::control::R2oVoiceProofKind::StunBinding => 3,
-            r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => 4,
+            r2o_core::control::R2oVoiceProofKind::StunBinding => 3,
+            r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => 4,
             _ => {
                 return Err(
                     "постоянный voice-план подтверждает только ответ STUN или Discord Discovery"
@@ -29380,9 +29374,9 @@ impl ControlClient {
             eprintln!("временный voice-план доживёт до конца аренды: {error}");
         }
         let proof_name = match proof.proof {
-            r2k_core::control::R2oVoiceProofKind::StunBinding => "STUN",
-            r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => "Discord Discovery",
-            r2k_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
+            r2o_core::control::R2oVoiceProofKind::StunBinding => "STUN",
+            r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => "Discord Discovery",
+            r2o_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
                 unreachable!("RTP не подтверждает voice-план")
             }
         };
@@ -29805,13 +29799,13 @@ impl ControlClient {
         let mut stun_trials = HashMap::<[u8; 16], StunClientTrial>::new();
         let mut stun_pending = VecDeque::new();
         let mut quic_snapshots =
-            HashMap::<[u8; r2k_core::control::KEY_LEN], (Vec<u8>, std::time::Instant)>::new();
+            HashMap::<[u8; r2o_core::control::KEY_LEN], (Vec<u8>, std::time::Instant)>::new();
         let mut quic_hello_names =
-            HashMap::<[u8; r2k_core::control::KEY_LEN], (Option<String>, std::time::Instant)>::new(
+            HashMap::<[u8; r2o_core::control::KEY_LEN], (Option<String>, std::time::Instant)>::new(
             );
         let mut tcp_hello_names = R2oTcpHelloCache::default();
         let mut clean_handshakes = R2oCleanHandshakeCache::default();
-        let raw_setting = r2k_core::raw_flow::Setting::from_env();
+        let raw_setting = r2o_core::raw_flow::Setting::from_env();
         let raw_reason = raw_setting.reason().or_else(|| {
             if r2o_control_wire() != control::WireProfile::V48 {
                 Some("unsupported-wire")
@@ -29836,7 +29830,7 @@ impl ControlClient {
             raw_status.reason.unwrap_or("ready"),
         );
         let mut legacy_client_tcp =
-            HashMap::<[u8; r2k_core::control::KEY_LEN], (Vec<u8>, std::time::Instant)>::new();
+            HashMap::<[u8; r2o_core::control::KEY_LEN], (Vec<u8>, std::time::Instant)>::new();
         let mut quic_deny = R2oQuicDenyCache::default();
         let mut r2o_pending_quic_discovery = VecDeque::<R2oPendingQuicDiscovery>::new();
         if let Some(path) = &https_cache_path {
@@ -30058,7 +30052,7 @@ impl ControlClient {
                         pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
                     }
                 }
-                // C `d2k_sched_tick`: отказы узлов семейства стареют раз в час
+                // Отказы узлов семейства стареют раз в час
                 // и сразу после запуска; запись старше 7 суток ничего не
                 // говорит о плане.
                 let groups_expire_due = groups_expired_at.is_none_or(|last| {
@@ -32314,11 +32308,11 @@ impl ControlClient {
                     let proof = decode_r2o_voice_proof(&frame)
                         .map_err(|error| format!("подтверждение голосового потока: {error}"))?;
                     let proof_name = match proof.proof {
-                        r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => {
+                        r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => {
                             "Discord Discovery"
                         }
-                        r2k_core::control::R2oVoiceProofKind::StunBinding => "STUN",
-                        r2k_core::control::R2oVoiceProofKind::RtpMedia { .. } => "RTP",
+                        r2o_core::control::R2oVoiceProofKind::StunBinding => "STUN",
+                        r2o_core::control::R2oVoiceProofKind::RtpMedia { .. } => "RTP",
                     };
                     let Some(trial) = r2o_voice_trials.get(&proof.trial_id).cloned() else {
                         println!(
@@ -32353,8 +32347,8 @@ impl ControlClient {
                         continue;
                     }
                     match proof.proof {
-                        r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
-                        | r2k_core::control::R2oVoiceProofKind::StunBinding => {
+                        r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
+                        | r2o_core::control::R2oVoiceProofKind::StunBinding => {
                             let Some((worker, catalog, path, _)) = &mut discovery else {
                                 println!(
                                     "{proof_name}-ответ получен без активного каталога автопоиска"
@@ -32389,13 +32383,13 @@ impl ControlClient {
                                         confirmed_trial.clone(),
                                     );
                                     match proof.proof {
-                                        r2k_core::control::R2oVoiceProofKind::StunBinding => {
+                                        r2o_core::control::R2oVoiceProofKind::StunBinding => {
                                             "stun-confirmed"
                                         }
-                                        r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+                                        r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                                             ..
                                         } => "discovery-confirmed",
-                                        r2k_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
+                                        r2o_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
                                             unreachable!("RTP не завершает voice-поиск")
                                         }
                                     }
@@ -32425,7 +32419,7 @@ impl ControlClient {
                                 std::time::Instant::now(),
                             );
                         }
-                        r2k_core::control::R2oVoiceProofKind::RtpMedia { .. } => println!(
+                        r2o_core::control::R2oVoiceProofKind::RtpMedia { .. } => println!(
                             "RTP-наблюдение для {} не меняет критерий подтверждения: постоянный план подтверждается ответом STUN/Discovery",
                             trial.target.server
                         ),
@@ -33291,7 +33285,7 @@ impl ControlClient {
                     let now = std::time::Instant::now();
                     if let Some((hello, seen)) = tcp_hello_names.entries.get(&event.key)
                         && hello.host.as_deref().is_some_and(|name| {
-                            r2k_core::tls::is_discord_rtc_websocket(name, server.port())
+                            r2o_core::tls::is_discord_rtc_websocket(name, server.port())
                         })
                         && let Some(target) =
                             r2o_controller::discovery::DiscoveryTarget::from_event(hello)
@@ -33856,7 +33850,7 @@ impl ControlClient {
                     }
                     if refused.code == r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_FLOW_UNFIT {
                         let now = std::time::Instant::now();
-                        let tcp_profile = r2k_core::control::r2k_link_shape_tcp_profile(
+                        let tcp_profile = r2o_core::control::r2o_link_shape_tcp_profile(
                             refused.client_shape.unwrap_or(0),
                         );
                         if let Some(target) = tcp_hello_names.target_for_tcp_flow(&refused.key, now)
@@ -33973,11 +33967,11 @@ impl ControlClient {
                 }
                 if matches!(
                     frame.kind,
-                    r2k_core::raw_flow::EVENT_RAW_MEASURED
-                        | r2k_core::raw_flow::EVENT_RAW_RESULT
-                        | r2k_core::raw_flow::EVENT_RAW_UDP_REPEAT
+                    r2o_core::raw_flow::EVENT_RAW_MEASURED
+                        | r2o_core::raw_flow::EVENT_RAW_RESULT
+                        | r2o_core::raw_flow::EVENT_RAW_UDP_REPEAT
                 ) {
-                    use r2k_core::raw_flow::{
+                    use r2o_core::raw_flow::{
                         COMMAND_RAW_TRIAL, EVENT_RAW_MEASURED, EVENT_RAW_UDP_REPEAT, Report,
                         Sample, Trial,
                     };
@@ -34260,7 +34254,7 @@ impl ControlClient {
                     self.r2o_note_syn_probe_exchange(&event, &syn_probes, &mut syn_choices);
                     continue;
                 }
-                if frame.kind == r2k_core::control::EVENT_META_DNS_NAME {
+                if frame.kind == r2o_core::control::EVENT_META_DNS_NAME {
                     if let Some(meta) = &mut meta_traffic
                         && let Ok(name) = std::str::from_utf8(&frame.body)
                     {
@@ -34618,7 +34612,7 @@ impl ControlClient {
         } else {
             Ok(())
         };
-        // C `d2kc.c:933`: остановка службы сначала взводит общий флаг
+        // Остановка службы сначала взводит общий флаг
         // измерителя, и только потом ждёт потоки. Иначе Drop досиживает
         // текущий замер до конца.
         r2o_controller::classify::r2o_detect_stop_all();
@@ -34887,7 +34881,7 @@ impl ControlClient {
                 deadline: if candidate_settle {
                     deadline.min(
                         std::time::Instant::now()
-                            + std::time::Duration::from_millis(D2O_TRIAL_SETTLE_MS),
+                            + std::time::Duration::from_millis(R2O_TRIAL_SETTLE_MS),
                     )
                 } else {
                     deadline
@@ -34903,7 +34897,7 @@ impl ControlClient {
 
     fn finish_tcp_candidate_ack(
         &mut self,
-        ack: r2k_core::control::Ack,
+        ack: r2o_core::control::Ack,
         pending: &mut HashMap<[u8; 16], PendingTcpCandidateAck>,
     ) -> Result<bool, Box<dyn Error>> {
         if ack.command != control::COMMAND_SET_NAME_PROBE {
@@ -35035,7 +35029,7 @@ impl ControlClient {
 
     fn finish_addr_probe_ack(
         &mut self,
-        ack: r2k_core::control::Ack,
+        ack: r2o_core::control::Ack,
         pending: &mut HashMap<(u16, [u8; 16]), PendingAddrProbeAck>,
     ) -> Result<bool, Box<dyn Error>> {
         let Some(request) = ack
@@ -35051,7 +35045,7 @@ impl ControlClient {
     #[cfg(unix)]
     fn r2o_executed_syn_probe<'a>(
         &self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         pending: &'a [R2oSynProbe],
     ) -> Option<&'a R2oSynProbe> {
         let now = std::time::Instant::now();
@@ -35113,7 +35107,7 @@ impl ControlClient {
     #[cfg(unix)]
     fn r2o_install_syn_probe(
         &mut self,
-        event: &r2k_core::control::R2oTcpSynEvent,
+        event: &r2o_core::control::R2oTcpSynEvent,
         catalog: &mut Catalog,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
@@ -35542,7 +35536,7 @@ impl ControlClient {
         &mut self,
         trial_id: [u8; 16],
         timeout: std::time::Duration,
-    ) -> Result<Vec<r2k_core::control::AppliedEvent>, Box<dyn Error>> {
+    ) -> Result<Vec<r2o_core::control::AppliedEvent>, Box<dyn Error>> {
         let deadline = std::time::Instant::now() + timeout;
         let matches = |event: &control::AppliedEvent| {
             event.trial_id == trial_id
@@ -35623,7 +35617,7 @@ impl ControlClient {
         family: u8,
         timeout: std::time::Duration,
         expected: Option<&r2o_controller::discovery::DiscoveryTarget>,
-    ) -> Result<Option<r2k_core::control::ClientShapeEvent>, Box<dyn Error>> {
+    ) -> Result<Option<r2o_core::control::ClientShapeEvent>, Box<dyn Error>> {
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .ok_or("срок захвата ClientHello слишком велик")?;
@@ -35636,8 +35630,8 @@ impl ControlClient {
         family: u8,
         deadline: std::time::Instant,
         expected: Option<&r2o_controller::discovery::DiscoveryTarget>,
-    ) -> Result<Option<r2k_core::control::ClientShapeEvent>, Box<dyn Error>> {
-        let matches = |event: &r2k_core::control::ClientShapeEvent| {
+    ) -> Result<Option<r2o_core::control::ClientShapeEvent>, Box<dyn Error>> {
+        let matches = |event: &r2o_core::control::ClientShapeEvent| {
             r2o_client_shape_request_matches(event, host, family, expected)
         };
         loop {
@@ -35716,7 +35710,7 @@ impl ControlClient {
     #[cfg(unix)]
     fn r2o_handle_legacy_suspect(
         &mut self,
-        event: &r2k_core::control::LegacySuspectEvent,
+        event: &r2o_core::control::LegacySuspectEvent,
         discovery: &mut Option<(DiscoveryWorker, Catalog, PathBuf, Option<u32>)>,
         tcp_hello_names: &R2oTcpHelloCache,
         clean_handshakes: &R2oCleanHandshakeCache,
@@ -35725,7 +35719,7 @@ impl ControlClient {
         let target = if matches!(
             event.client_shape,
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP | SHAPE_ECH_NO_TS | SHAPE_ECH_TS
-        ) || r2k_core::control::is_tcp_context_shape(event.client_shape)
+        ) || r2o_core::control::is_tcp_context_shape(event.client_shape)
         {
             tcp_hello_names.target_for_tcp_flow_with_shape(&event.key, event.client_shape, now)
         } else {
@@ -35756,7 +35750,7 @@ impl ControlClient {
             );
             return;
         };
-        let planned = event.planned == r2k_core::control::LEGACY_PLANNED_YES;
+        let planned = event.planned == r2o_core::control::LEGACY_PLANNED_YES;
         // C `on_suspect`: чистое рукопожатие гасит только подозрения уровня
         // рукопожатия — RST (1), повтор (2), молчание (3). Защитно снятый RST
         // (4), ранние/поздние коды (5/6/8) уликой рукопожатия не являются.
@@ -35805,7 +35799,7 @@ impl ControlClient {
             // planned=NO — только снимок формы, поиск не начинается.
             if planned {
                 worker.r2o_forget_completed_task(&r2o_discovery_task_key(&target), true);
-            } else if event.planned == r2k_core::control::LEGACY_PLANNED_UNKNOWN {
+            } else if event.planned == r2o_core::control::LEGACY_PLANNED_UNKNOWN {
                 worker.r2o_forget_completed_task(&r2o_discovery_task_key(&target), true);
                 println!(
                     "v22 SUSPECT {}: подозрение без подтверждения исполнения плана — наблюдение прекращаю",
@@ -35850,8 +35844,8 @@ impl ControlClient {
         let has_covering = r2o_controller::discovery::has_covering_binding_for_shape(
             catalog,
             &target,
-            r2k_core::control::r2k_link_shape_tcp_base(event.client_shape),
-            r2k_core::control::r2k_link_shape_tcp_profile(event.client_shape),
+            r2o_core::control::r2o_link_shape_tcp_base(event.client_shape),
+            r2o_core::control::r2o_link_shape_tcp_profile(event.client_shape),
         );
         if !planned
             && !watching
@@ -35943,7 +35937,7 @@ impl ControlClient {
     #[cfg(unix)]
     fn r2o_handle_legacy_exchange(
         &self,
-        event: &r2k_core::control::LegacyExchangeEvent,
+        event: &r2o_core::control::LegacyExchangeEvent,
         recent_tcp_names: &R2oRecentTcpNameCache,
         discovery: &mut Option<(DiscoveryWorker, Catalog, PathBuf, Option<u32>)>,
         clean_handshakes: &mut R2oCleanHandshakeCache,
@@ -36101,7 +36095,7 @@ impl ControlClient {
     fn r2o_capture_client_shape(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
-    ) -> Result<Option<r2k_core::control::ClientShapeEvent>, String> {
+    ) -> Result<Option<r2o_core::control::ClientShapeEvent>, String> {
         if !matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY) && !r2o_is_ech_shape(target.shape) {
             return Ok(None);
         }
@@ -36122,7 +36116,7 @@ impl ControlClient {
         &mut self,
         trial_id: [u8; 16],
         plan_id: [u8; 16],
-        expected_key: [u8; r2k_core::control::KEY_LEN],
+        expected_key: [u8; r2o_core::control::KEY_LEN],
         timeout: std::time::Duration,
     ) -> Result<R2oAskProof, Box<dyn Error>> {
         let deadline = std::time::Instant::now()
@@ -36191,7 +36185,7 @@ impl ControlClient {
         &mut self,
         frame: &Frame,
         proof: &mut R2oAskProof,
-        expected_key: &[u8; r2k_core::control::KEY_LEN],
+        expected_key: &[u8; r2o_core::control::KEY_LEN],
         plan_id: [u8; 16],
         trial_id: [u8; 16],
     ) -> Result<bool, Box<dyn Error>> {
@@ -36219,7 +36213,7 @@ impl ControlClient {
         Ok(false)
     }
 
-    fn remember_applied_event(&mut self, event: r2k_core::control::AppliedEvent) {
+    fn remember_applied_event(&mut self, event: r2o_core::control::AppliedEvent) {
         const APPLIED_EVENT_LIMIT: usize = 256;
         if self.pending_applied_events.len() == APPLIED_EVENT_LIMIT {
             self.pending_applied_events.pop_front();
@@ -36242,7 +36236,7 @@ impl ControlClient {
         retry_strategy: bool,
         started_at: std::time::Instant,
         measurement_permit: &mut r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
-        dns_service: Option<&r2k_core::dns_config::DnsService>,
+        dns_service: Option<&r2o_core::dns_config::DnsService>,
         progress: &dyn Fn(&str, usize),
     ) -> Result<Option<QuicDiscoveryTrialOutcome>, Box<dyn Error>> {
         use r2o_controller::quic_replay::{
@@ -36330,7 +36324,7 @@ impl ControlClient {
                 applied: false,
                 dns_probe: dns_service.is_some(),
                 dns_reply: false,
-                dns_level: r2o_controller::live::D2K_VER_NOT_MEASURED,
+                dns_level: r2o_controller::live::R2O_VER_NOT_MEASURED,
                 dns_status: 0,
                 dns_reason: String::new(),
             };
@@ -36361,13 +36355,13 @@ impl ControlClient {
                     ));
                     outcome.dns_reply = dns.dns_reply;
                     outcome.dns_level = if dns.dns_reply {
-                        r2o_controller::live::D2K_VER_APPLICATION
+                        r2o_controller::live::R2O_VER_APPLICATION
                     } else if dns.tls_handshake {
-                        r2o_controller::live::D2K_VER_HANDSHAKE
+                        r2o_controller::live::R2O_VER_HANDSHAKE
                     } else if dns.tcp_reachable {
-                        r2o_controller::live::D2K_VER_TRANSPORT
+                        r2o_controller::live::R2O_VER_TRANSPORT
                     } else {
-                        r2o_controller::live::D2K_VER_NOT_MEASURED
+                        r2o_controller::live::R2O_VER_NOT_MEASURED
                     };
                     outcome.dns_status = dns.http_status;
                     outcome.dns_reason = dns.reason;
@@ -36566,7 +36560,7 @@ impl ControlClient {
             let request_timeout = std::time::Duration::from_millis(20);
             #[cfg(not(test))]
             let request_timeout = std::time::Duration::from_millis(u64::from(
-                r2k_core::quic::r2k_quic_dynamic_wait_ms(0),
+                r2o_core::quic::r2o_quic_dynamic_wait_ms(0),
             ));
             if probe.r2o_quic_probe_filter(request_timeout, 0).decision
                 != r2o_controller::quic_replay::R2oQuicFilterDecision::Pass
@@ -36633,14 +36627,14 @@ impl ControlClient {
             return Ok(None);
         }
 
-        let parsed_snapshot = match r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot) {
+        let parsed_snapshot = match r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot) {
             Some(parsed) => parsed,
             None => {
                 eprintln!("QUIC HTTP/3-проба пропущена: снимок Initial повреждён");
                 return Ok(None);
             }
         };
-        let server_name = match r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(
+        let server_name = match r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(
             parsed_snapshot.datagrams(),
         ) {
             Ok(Some(bytes)) => match String::from_utf8(bytes) {
@@ -36673,9 +36667,9 @@ impl ControlClient {
         }
         if let Some(dns) = scoped_dns {
             let alpn = if dns.service.protocol == "doh3" {
-                r2k_core::quic::r2k_quic_doh3_sni(parsed_snapshot.datagrams())
+                r2o_core::quic::r2o_quic_doh3_sni(parsed_snapshot.datagrams())
             } else {
-                r2k_core::quic::r2k_quic_doq_sni(parsed_snapshot.datagrams())
+                r2o_core::quic::r2o_quic_doq_sni(parsed_snapshot.datagrams())
             };
             if let Err(reason) = alpn {
                 eprintln!("DNS QUIC-проба пропущена: {reason}");
@@ -36723,7 +36717,7 @@ impl ControlClient {
                 r2o_controller::live::DnsTaskState::Verify,
                 false,
                 false,
-                r2o_controller::live::D2K_VER_NOT_MEASURED,
+                r2o_controller::live::R2O_VER_NOT_MEASURED,
                 0,
                 format!("Автоматически проверяется DNS-ответ {protocol}."),
             );
@@ -36777,11 +36771,11 @@ impl ControlClient {
                         false,
                         false,
                         if result.tls_handshake {
-                            r2o_controller::live::D2K_VER_HANDSHAKE
+                            r2o_controller::live::R2O_VER_HANDSHAKE
                         } else if result.tcp_reachable {
-                            r2o_controller::live::D2K_VER_TRANSPORT
+                            r2o_controller::live::R2O_VER_TRANSPORT
                         } else {
-                            r2o_controller::live::D2K_VER_NOT_MEASURED
+                            r2o_controller::live::R2O_VER_NOT_MEASURED
                         },
                         result.http_status,
                         result.reason,
@@ -36797,7 +36791,7 @@ impl ControlClient {
                         r2o_controller::live::DnsTaskState::Resting,
                         false,
                         false,
-                        r2o_controller::live::D2K_VER_NOT_MEASURED,
+                        r2o_controller::live::R2O_VER_NOT_MEASURED,
                         0,
                         format!("{protocol}: прямой зонд не подготовлен: {error}"),
                     );
@@ -36808,7 +36802,7 @@ impl ControlClient {
             let request_timeout = std::time::Duration::from_millis(200);
             #[cfg(not(test))]
             let request_timeout = std::time::Duration::from_millis(u64::from(
-                r2k_core::quic::r2k_quic_dynamic_wait_ms(0),
+                r2o_core::quic::r2o_quic_dynamic_wait_ms(0),
             ));
             let mut candidate_probes = Vec::new();
             let mut candidates =
@@ -36826,7 +36820,7 @@ impl ControlClient {
                         r2o_controller::live::DnsTaskState::Resting,
                         false,
                         false,
-                        r2o_controller::live::D2K_VER_NOT_MEASURED,
+                        r2o_controller::live::R2O_VER_NOT_MEASURED,
                         0,
                         format!("{protocol}-испытание отменено"),
                     );
@@ -36852,7 +36846,7 @@ impl ControlClient {
                     r2o_controller::live::DnsTaskState::TrialSettle,
                     false,
                     false,
-                    r2o_controller::live::D2K_VER_NOT_MEASURED,
+                    r2o_controller::live::R2O_VER_NOT_MEASURED,
                     0,
                     format!("План привязан к пробному сокету; проверяется DNS-ответ {protocol}."),
                 );
@@ -36901,7 +36895,7 @@ impl ControlClient {
                         r2o_controller::live::DnsTaskState::Watching,
                         true,
                         true,
-                        r2o_controller::live::D2K_VER_APPLICATION,
+                        r2o_controller::live::R2O_VER_APPLICATION,
                         outcome.dns_status,
                         outcome.dns_reason,
                     );
@@ -36930,7 +36924,7 @@ impl ControlClient {
                 r2o_controller::live::DnsTaskState::Resting,
                 false,
                 false,
-                r2o_controller::live::D2K_VER_NOT_MEASURED,
+                r2o_controller::live::R2O_VER_NOT_MEASURED,
                 0,
                 format!("{protocol}: ни один кандидат не подтвердил DNS-ответ"),
             );
@@ -37013,7 +37007,7 @@ impl ControlClient {
         let request_timeout = std::time::Duration::from_millis(20);
         #[cfg(not(test))]
         let request_timeout = std::time::Duration::from_millis(u64::from(
-            r2k_core::quic::r2k_quic_dynamic_wait_ms(control.rtt_ms),
+            r2o_core::quic::r2o_quic_dynamic_wait_ms(control.rtt_ms),
         ));
         if cancel.load(Ordering::Relaxed)
             || r2o_quic_trial_remaining(started_at, measurement_permit).is_zero()
@@ -37021,7 +37015,7 @@ impl ControlClient {
             return Ok(None);
         }
         let trigger_snapshots = vec![snapshot.to_vec(); 3];
-        // C `d2k_quic_budget_ms`: бюджет прогона считается от измеренного RTT;
+        // Бюджет прогона считается от измеренного RTT;
         // истёк — новые вопросы не задаются.
         let budget_ms = r2o_controller::quic_replay::r2o_quic_budget_ms(control.rtt_ms);
         if !r2o_controller::quic_replay::r2o_quic_budget_left_ms(
@@ -37035,7 +37029,7 @@ impl ControlClient {
             return Ok(None);
         }
         let trigger_timeout = std::time::Duration::from_millis(u64::from(
-            r2k_core::quic::r2k_quic_dynamic_wait_ms(control.rtt_ms),
+            r2o_core::quic::r2o_quic_dynamic_wait_ms(control.rtt_ms),
         ));
         let trigger = runtime.block_on(r2o_controller::quic_replay::r2o_quic_ask_donor_parallel(
             server,
@@ -37084,7 +37078,7 @@ impl ControlClient {
                     return Ok(None);
                 };
                 let residual_timeout = std::time::Duration::from_millis(u64::from(
-                    r2k_core::quic::r2k_quic_dynamic_wait_ms(control.rtt_ms),
+                    r2o_core::quic::r2o_quic_dynamic_wait_ms(control.rtt_ms),
                 ));
                 let residual_control =
                     runtime.block_on(r2o_controller::quic_replay::r2o_quic_ask_donor_parallel(
@@ -37253,7 +37247,7 @@ impl ControlClient {
                                 &control_result,
                             );
                         match control_verdict {
-                            r2k_core::quic::R2kQuicDataVerdict::Pass => {
+                            r2o_core::quic::R2oQuicDataVerdict::Pass => {
                                 let byte_low = baseline_result
                                     .current_app_bytes
                                     .min(repeated_result.current_app_bytes);
@@ -37276,7 +37270,7 @@ impl ControlClient {
                                         && repeated_result.r2o_quic_one_way,
                                 );
                             }
-                            r2k_core::quic::R2kQuicDataVerdict::Cut => {
+                            r2o_core::quic::R2oQuicDataVerdict::Cut => {
                                 println!("короткий HTTP/3-контроль тоже встал");
                             }
                             _ => println!("короткий HTTP/3-контроль не дал измеримого ответа"),
@@ -37290,16 +37284,16 @@ impl ControlClient {
         // Raw baseline probes bypass NFQUEUE. Candidate confirmation uses a
         // fresh unmarked socket so the temporary plan can emit exact APPLIED.
         let mut candidate_probes = Vec::new();
-        // C `d2k_quic_hello_incomplete`: первый Initial обрезан по CRYPTO —
+        // Первый Initial обрезан по CRYPTO —
         // разрез такому клиенту не предлагаем (плюс quic_multi ниже).
         let split_incomplete = parsed_snapshot
             .datagrams()
             .first()
-            .is_some_and(|datagram| r2k_core::quic::r2k_quic_hello_incomplete(datagram));
+            .is_some_and(|datagram| r2o_core::quic::r2o_quic_hello_incomplete(datagram));
         let split_applicable = parsed_snapshot
             .datagrams()
             .iter()
-            .any(|datagram| r2k_core::quic::initial_split_crypto(datagram).is_ok())
+            .any(|datagram| r2o_core::quic::initial_split_crypto(datagram).is_ok())
             && !r2o_quic_split_unfit(
                 &server_name,
                 if server.is_ipv6() { 6 } else { 4 },
@@ -37881,12 +37875,12 @@ impl ControlClient {
         // клиент этой цели исполнить не может (ClientHello шире датаграммы),
         // не подтверждается. Вход у нас — снятая пачка клиента, поэтому
         // `snapped=1`: неприменимость решает только `quic_multi`.
-        let trig_incomplete = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot)
+        let trig_incomplete = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot)
             .is_some_and(|parsed| {
                 parsed
                     .datagrams()
                     .first()
-                    .is_some_and(|datagram| r2k_core::quic::r2k_quic_hello_incomplete(datagram))
+                    .is_some_and(|datagram| r2o_core::quic::r2o_quic_hello_incomplete(datagram))
             });
         if r2o_quic_text_is_split(plan_text)
             && r2o_quic_split_unfit(
@@ -37906,9 +37900,9 @@ impl ControlClient {
         let endpoint_binding = r2o_controller::quic_replay::r2o_qp_addr_parse(host).is_some();
         let address_binding = endpoint_binding || quic_ech;
         if endpoint_binding
-            && (!r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot).is_some_and(|parsed| {
+            && (!r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot).is_some_and(|parsed| {
                 matches!(
-                    r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(parsed.datagrams()),
+                    r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(parsed.datagrams()),
                     Ok(None)
                 )
             }) || host.parse::<std::net::IpAddr>().ok() != Some(server.ip()))
@@ -38025,7 +38019,7 @@ impl ControlClient {
         &mut self,
         host: &str,
         family: u8,
-        binding: r2k_core::control::BindingContext,
+        binding: r2o_core::control::BindingContext,
     ) {
         if !r2o_http_delete_binding_allowed(family, &binding) {
             eprintln!(
@@ -38153,7 +38147,7 @@ impl ControlClient {
 
     fn revoke_http_binding(
         &mut self,
-        response: &r2k_core::control::HttpResponseEvent,
+        response: &r2o_core::control::HttpResponseEvent,
         target: &r2o_controller::discovery::DiscoveryTarget,
         catalog: &mut Catalog,
         catalog_path: &std::path::Path,
@@ -38331,14 +38325,14 @@ impl ControlClient {
             .expect("проверен исход семейной пробы");
         let target = &outcome.target;
         let budget_mark = r2o_budget_mark_from_result(&outcome.result);
-        let protocol_verified = match control::r2k_link_shape_tcp_base(target.shape) {
+        let protocol_verified = match control::r2o_link_shape_tcp_base(target.shape) {
             SHAPE_MODERN => fetch.tls == Some("1.3"),
             SHAPE_LEGACY => fetch.tls == Some("1.2"),
             SHAPE_ECH_TCP => fetch.r2o_volume_observation.replay_proof,
             _ => false,
         };
         if !protocol_verified
-            || budget_mark == R2O_D2K_CAT_BUDGET_CUT
+            || budget_mark == R2O_CAT_BUDGET_CUT
             || target.endpoint.parse().ok() != Some(fetch.address)
         {
             return Ok(None);
@@ -38372,9 +38366,9 @@ impl ControlClient {
             catalog,
             catalog_path,
             if outcome.client_input {
-                r2o_controller::discovery::R2O_D2K_INPUT_CLIENT
+                r2o_controller::discovery::R2O_INPUT_CLIENT
             } else {
-                r2o_controller::discovery::R2O_D2K_INPUT_PROFILE
+                r2o_controller::discovery::R2O_INPUT_PROFILE
             },
             has_timestamp,
             (fetch.application_verified && candidate.probe_path != "/")
@@ -38451,7 +38445,7 @@ impl ControlClient {
                     // C `partial_finish`: лучший частичный обход ставится
                     // единственным планом; бюджет остаётся «оборван».
                     outcome.plan_text = Some(text);
-                    outcome.budget_mark = R2O_D2K_CAT_BUDGET_CUT;
+                    outcome.budget_mark = R2O_CAT_BUDGET_CUT;
                     // C `cooldown_record(kind 2)` — 10 минут, а не общий
                     // 15-секундный incomplete-retry Rust.
                     outcome.retry_after = Some(R2O_DISCOVERY_PARTIAL_FINISH_RETRY);
@@ -38511,7 +38505,7 @@ impl ControlClient {
         binding_target.shape = r2o_plan_wire_shape(binding_target.shape, has_timestamp);
         if transferred_own_plan
             && bound_plan_id.as_deref() == r2o_catalog_plan_id(&source_text).as_deref()
-            && budget_mark != R2O_D2K_CAT_BUDGET_PASSED
+            && budget_mark != R2O_CAT_BUDGET_PASSED
         {
             // C `verify_confirm` (sched.c:9610-9620): план, под которым шёл
             // поток подозрения, снимает подозрение только пройденным
@@ -38566,7 +38560,7 @@ impl ControlClient {
                 // потока подозрения, подтверждённый здесь, выведен НЕ
                 // замером этой цели — вход привязки TRANSFER.
                 if transferred_own_plan {
-                    r2o_controller::discovery::R2O_D2K_INPUT_TRANSFER
+                    r2o_controller::discovery::R2O_INPUT_TRANSFER
                 } else {
                     input
                 },
@@ -38627,21 +38621,21 @@ impl ControlClient {
             plan_id: plan_id.clone(),
             wire_id,
             scoped,
-            partial: budget_mark == R2O_D2K_CAT_BUDGET_CUT,
+            partial: budget_mark == R2O_CAT_BUDGET_CUT,
             confirmed_at,
         });
         let evidence = match verified_by {
-            Some(R2O_D2K_VERBY_REPLAY_HANDSHAKE) => "повтор ClientHello получил ServerHello",
-            Some(R2O_D2K_VERBY_PROBE_HANDSHAKE) => "локальное TLS-рукопожатие",
-            Some(R2O_D2K_VERBY_PROBE) => "локальный обмен",
-            Some(R2O_D2K_VERBY_CLIENT) => "событие клиентского потока",
+            Some(R2O_VERBY_REPLAY_HANDSHAKE) => "повтор ClientHello получил ServerHello",
+            Some(R2O_VERBY_PROBE_HANDSHAKE) => "локальное TLS-рукопожатие",
+            Some(R2O_VERBY_PROBE) => "локальный обмен",
+            Some(R2O_VERBY_CLIENT) => "событие клиентского потока",
             _ => "источник не указан",
         };
         println!(
             "автопоиск подтвердил план {} и обновил каталог; синхронизация каталога поставлена в очередь для {} ({shape}), доказательство: {evidence}, прикладной результат LAN не измерялся",
             plan_id,
             outcome.target.host,
-            shape = match control::r2k_link_shape_tcp_base(outcome.target.shape) {
+            shape = match control::r2o_link_shape_tcp_base(outcome.target.shape) {
                 SHAPE_LEGACY => "TLS 1.2",
                 SHAPE_MODERN => "TLS 1.3",
                 SHAPE_ECH_TCP => "ECH/TLS 1.3",
@@ -38782,7 +38776,7 @@ impl ControlClient {
             now,
             std::time::Instant::now(),
         );
-        // C `d2k_sched_tick`: DIRECT_CLEAR пишется в group_record только когда
+        // DIRECT_CLEAR пишется в group_record только когда
         // прямой ответ измерен прикладным уровнем (`vol.rx_direct_complete`).
         // Метаданные классификатора приходят отдельно от канала исходов.
         let meta = r2o_discovery_meta_take(target);
@@ -38891,7 +38885,7 @@ impl ControlClient {
         &mut self,
         command: &[u8],
         expected: u16,
-    ) -> Result<r2k_core::control::Ack, Box<dyn Error>> {
+    ) -> Result<r2o_core::control::Ack, Box<dyn Error>> {
         self.exchange_command_with_timeout(command, expected, CONTROL_ACK_TIMEOUT)
     }
 
@@ -38900,7 +38894,7 @@ impl ControlClient {
         command: &[u8],
         expected: u16,
         timeout: std::time::Duration,
-    ) -> Result<r2k_core::control::Ack, Box<dyn Error>> {
+    ) -> Result<r2o_core::control::Ack, Box<dyn Error>> {
         let Some(ack) = self.wait_for_command_ack(command, expected, timeout)? else {
             let timeout_label = if timeout == CONTROL_ACK_TIMEOUT {
                 "3 секунды".to_owned()
@@ -38920,11 +38914,11 @@ impl ControlClient {
         command: &[u8],
         expected: u16,
         remaining: std::time::Duration,
-    ) -> Result<Option<r2k_core::control::Ack>, Box<dyn Error>> {
+    ) -> Result<Option<r2o_core::control::Ack>, Box<dyn Error>> {
         let ack = self.wait_for_command_ack(
             command,
             expected,
-            remaining.min(std::time::Duration::from_millis(D2O_TRIAL_SETTLE_MS)),
+            remaining.min(std::time::Duration::from_millis(R2O_TRIAL_SETTLE_MS)),
         )?;
         if let Some(ack) = ack {
             self.record_http_binding_acknowledgement(command, expected, ack);
@@ -38937,7 +38931,7 @@ impl ControlClient {
         command: &[u8],
         expected: u16,
         timeout: std::time::Duration,
-    ) -> Result<Option<r2k_core::control::Ack>, Box<dyn Error>> {
+    ) -> Result<Option<r2o_core::control::Ack>, Box<dyn Error>> {
         let deadline = std::time::Instant::now() + timeout;
         self.write_command_until(command, deadline)?;
         self.wait_for_sent_command_ack(command, expected, deadline)
@@ -38985,9 +38979,9 @@ impl ControlClient {
                 | EVENT_R2O_TCP_RST_CUT
                 | EVENT_R2O_TCP_EXCHANGE
                 | control::EVENT_R2O_CLIENT_TLS
-                | r2k_core::raw_flow::EVENT_RAW_MEASURED
-                | r2k_core::raw_flow::EVENT_RAW_RESULT
-                | r2k_core::raw_flow::EVENT_RAW_UDP_REPEAT
+                | r2o_core::raw_flow::EVENT_RAW_MEASURED
+                | r2o_core::raw_flow::EVENT_RAW_RESULT
+                | r2o_core::raw_flow::EVENT_RAW_UDP_REPEAT
                 | EVENT_R2O_VOICE_PROOF
                 | EVENT_R2O_VOICE_RTP_PROOF
                 | EVENT_R2O_VOICE_STUN_PROOF
@@ -39024,8 +39018,8 @@ impl ControlClient {
         let profile = r2o_control_wire();
         let expected_release = r2o_control_release();
         let expected_version = match profile {
-            r2k_core::control::WireProfile::V22 => r2k_core::control::PROTOCOL_VERSION_V22,
-            r2k_core::control::WireProfile::V48 => PROTOCOL_VERSION,
+            r2o_core::control::WireProfile::V22 => r2o_core::control::PROTOCOL_VERSION_V22,
+            r2o_core::control::WireProfile::V48 => PROTOCOL_VERSION,
         };
         if greeting.version != expected_version || greeting.release_id != expected_release {
             return Err(format!(
@@ -39047,7 +39041,7 @@ impl ControlClient {
     }
 }
 
-/// C `d2k_sched_set_send_cap` (`sched.c:1634-1637`): записать предел
+/// Записать предел
 /// отправки датапата. В R2O предел живёт в общем `AtomicUsize` и читается
 /// планировщиком/кандидатами; обновляется из приветствия датапата.
 #[cfg(unix)]
@@ -39090,7 +39084,7 @@ fn r2o_plan_id_is_ours(plan_id: [u8; 16], event_plan_id: [u8; 16]) -> bool {
 /// trial обязателен, для name — достаточно family/transport/plan/endpoint.
 #[cfg(all(unix, test))]
 fn r2o_applied_of_candidate(
-    event: &r2k_core::control::RefusedEvent,
+    event: &r2o_core::control::RefusedEvent,
     target: &r2o_controller::discovery::DiscoveryTarget,
     plan_id: [u8; 16],
     trial_id: Option<[u8; 16]>,
@@ -39141,7 +39135,7 @@ fn r2o_applied_of_candidate(
 }
 
 #[cfg(unix)]
-type R2oEarlyRefusal = (r2k_core::control::RefusedEvent, std::time::Instant);
+type R2oEarlyRefusal = (r2o_core::control::RefusedEvent, std::time::Instant);
 
 #[cfg(unix)]
 const R2O_EARLY_REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -39149,14 +39143,14 @@ const R2O_EARLY_REFUSAL_TTL: std::time::Duration = std::time::Duration::from_sec
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct R2oFamilyRefusalKey {
-    flow: [u8; r2k_core::control::KEY_LEN],
+    flow: [u8; r2o_core::control::KEY_LEN],
     plan_id: [u8; 16],
     trial_id: [u8; 16],
 }
 
 #[cfg(unix)]
 impl R2oFamilyRefusalKey {
-    fn from_event(event: &r2k_core::control::RefusedEvent) -> Option<Self> {
+    fn from_event(event: &r2o_core::control::RefusedEvent) -> Option<Self> {
         if event.plan_id == [0; 16] || event.trial_id == [0; 16] {
             return None;
         }
@@ -39238,7 +39232,7 @@ fn r2o_early_refusals() -> &'static std::sync::Mutex<R2oEarlyRefusalState> {
 /// C `ver_unsent_early`: ранний REFUSED приходит до того, как зонд назовёт
 /// свой ключ. Кольцо ограничено; переполнение теряет улику, но не выдумывает.
 #[cfg(unix)]
-fn r2o_note_early_refusal(event: &r2k_core::control::RefusedEvent) {
+fn r2o_note_early_refusal(event: &r2o_core::control::RefusedEvent) {
     let now = std::time::Instant::now();
     let mut cache = r2o_early_refusals()
         .lock()
@@ -39282,8 +39276,8 @@ fn r2o_take_early_refusal(
 }
 
 fn r2o_ask_applied_matches(
-    event: &r2k_core::control::AppliedEvent,
-    key: &[u8; r2k_core::control::KEY_LEN],
+    event: &r2o_core::control::AppliedEvent,
+    key: &[u8; r2o_core::control::KEY_LEN],
     plan_id: [u8; 16],
     trial_id: [u8; 16],
 ) -> bool {
@@ -39298,9 +39292,9 @@ fn r2o_ask_flow_key(
     client_ip: std::net::IpAddr,
     client_port: u16,
     server: std::net::SocketAddr,
-) -> [u8; r2k_core::control::KEY_LEN] {
-    let client = r2k_core::addr::Address::new(client_ip);
-    let server_address = r2k_core::addr::Address::new(server.ip());
+) -> [u8; r2o_core::control::KEY_LEN] {
+    let client = r2o_core::addr::Address::new(client_ip);
+    let server_address = r2o_core::addr::Address::new(server.ip());
     let client_order = (client.family(), client.bytes(), client_port);
     let server_order = (
         server_address.family(),
@@ -39312,7 +39306,7 @@ fn r2o_ask_flow_key(
     } else {
         ((server_address, server.port()), (client, client_port))
     };
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = low.0.family();
     key[1..17].copy_from_slice(&low.0.bytes());
     key[17..33].copy_from_slice(&high.0.bytes());
@@ -39325,10 +39319,10 @@ fn r2o_ask_flow_key(
 #[cfg(all(test, unix))]
 mod r2o_ask_proof_tests {
     use super::{ASK_WAIT, ControlClient, R2oAskProof, encode_frame, read_frame};
-    use r2k_core::control::{
+    use r2o_core::control::{
         AppliedEvent, BindingContext, KEY_LEN, R2oTcpExchangeEvent, RefusedEvent, SHAPE_LEGACY,
     };
-    use r2k_core::control::{COMMAND_SET_NAME_PROBE, encode_ack};
+    use r2o_core::control::{COMMAND_SET_NAME_PROBE, encode_ack};
 
     fn flow_key() -> [u8; KEY_LEN] {
         let mut key = [0; KEY_LEN];
@@ -39367,14 +39361,14 @@ mod r2o_ask_proof_tests {
             host: "refused.example".into(),
             endpoint: "198.51.100.2:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
         };
-        let refused = r2k_core::control::RefusedEvent {
+        let refused = r2o_core::control::RefusedEvent {
             key,
             code: 4,
             plan_id: [7; 16],
             trial_id: [8; 16],
-            client_shape: Some(r2k_core::control::SHAPE_MODERN),
+            client_shape: Some(r2o_core::control::SHAPE_MODERN),
             execution_id: None,
             binding: None,
         };
@@ -39724,19 +39718,19 @@ fn r2o_props_bind_any(
     r2o_props_bind_socket(socket_type, family, None, false)
 }
 
-/// C `d2k_props_bind_family`: IPv4/IPv6 TCP wildcard.
+/// IPv4/IPv6 TCP wildcard.
 #[cfg(all(unix, test))]
 fn r2o_props_bind_family(family: u8) -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_any(libc::SOCK_STREAM, family)
 }
 
-/// C `d2k_props_bind`: IPv4 TCP.
+/// IPv4 TCP.
 #[cfg(all(unix, test))]
 fn r2o_props_bind() -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_family(4)
 }
 
-/// C `d2k_props_bind_udp_family`: IPv4/IPv6 UDP wildcard.
+/// IPv4/IPv6 UDP wildcard.
 #[cfg(all(unix, test))]
 fn r2o_props_bind_udp_family(family: u8) -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_any(libc::SOCK_DGRAM, family)
@@ -39757,7 +39751,7 @@ fn r2o_bind_default(transport: u8, family: u8) -> std::io::Result<(std::os::fd::
     r2o_props_bind_socket(r2o_bind_default_socket_type(transport), family, None, false)
 }
 
-/// C `d2k_props_bind_udp`: IPv4 UDP.
+/// IPv4 UDP.
 #[cfg(all(unix, test))]
 fn r2o_props_bind_udp() -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_udp_family(4)
@@ -39835,7 +39829,7 @@ fn r2o_props_contact_error_text(code: i32) -> String {
     }
 }
 
-/// C `d2k_props_contact_on_family_tcp_profile`: connect + отправка приветствия.
+/// Connect + отправка приветствия.
 #[cfg(all(unix, test))]
 fn r2o_props_contact_on_family_tcp_profile(
     family: u8,
@@ -39851,7 +39845,7 @@ fn r2o_props_contact_on_family_tcp_profile(
     Ok((stream, local_ip, local_port, elapsed))
 }
 
-/// C `d2k_props_contact_on_family`: TCP family 4/6, профиль -1.
+/// TCP family 4/6, профиль -1.
 #[cfg(all(unix, test))]
 fn r2o_props_contact_on_family(
     family: u8,
@@ -39878,7 +39872,7 @@ impl BoundTcpProbe {
         Ok(Self { socket, local_port })
     }
 
-    /// C `d2k_props_contact_on_family_tcp_profile` не ставит SO_MARK: метка
+    /// Метка
     /// нужна только управляющим зондам R2O.
     fn open_unmarked(family: u8) -> std::io::Result<Self> {
         let (socket, local_port) = r2o_props_bind_socket(libc::SOCK_STREAM, family, None, true)?;
@@ -40678,8 +40672,8 @@ fn r2o_collect_controller_applied_events_until(
     commands: &dyn HttpSearchCommandSink,
     trial_id: [u8; 16],
     timeout: std::time::Duration,
-    is_exact_match: impl Fn(&r2k_core::control::AppliedEvent) -> bool,
-) -> Result<Vec<r2k_core::control::AppliedEvent>, String> {
+    is_exact_match: impl Fn(&r2o_core::control::AppliedEvent) -> bool,
+) -> Result<Vec<r2o_core::control::AppliedEvent>, String> {
     r2o_collect_controller_applied_events_until_satisfied(commands, trial_id, timeout, |events| {
         events
             .iter()
@@ -40692,8 +40686,8 @@ fn r2o_collect_controller_applied_events_until_satisfied(
     commands: &dyn HttpSearchCommandSink,
     trial_id: [u8; 16],
     timeout: std::time::Duration,
-    requirement_met: impl Fn(&[r2k_core::control::AppliedEvent]) -> bool,
-) -> Result<Vec<r2k_core::control::AppliedEvent>, String> {
+    requirement_met: impl Fn(&[r2o_core::control::AppliedEvent]) -> bool,
+) -> Result<Vec<r2o_core::control::AppliedEvent>, String> {
     let deadline = std::time::Instant::now() + timeout;
     let mut events = Vec::new();
     loop {
@@ -40864,7 +40858,7 @@ fn r2o_run_http_trial_stream(
 
 #[cfg(unix)]
 fn build_http_get_request(host: &str, request_path: &[u8]) -> Option<Vec<u8>> {
-    if r2k_core::control::encode_set_https(host, 1).is_err()
+    if r2o_core::control::encode_set_https(host, 1).is_err()
         || !r2o_controller::http_search::repeatable_path(request_path)
     {
         return None;
@@ -40904,7 +40898,7 @@ fn r2o_fresh_id_fallback() -> [u8; 16] {
 
     static CTR: R2oAtomicU64 = R2oAtomicU64::new(0);
     let ctr = CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let mono = r2o_controller::now_ms::d2k_now_ms() as u64;
+    let mono = r2o_controller::now_ms::r2o_now_ms() as u64;
     let mut h = mono ^ ctr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut id = [0_u8; 16];
     for byte in &mut id {
@@ -40944,7 +40938,7 @@ mod tests {
             host: "candidate.example.com".into(),
             endpoint: "198.51.100.9:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
             tcp_profile: 1,
         };
         let text =
@@ -41018,7 +41012,7 @@ mod tests {
             host: "invalid-plan.example".into(),
             endpoint: "127.0.0.1:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
             tcp_profile: 1,
         };
         let (commands, received) = mpsc::sync_channel(1);
@@ -41138,7 +41132,7 @@ mod tests {
         );
         assert_eq!(
             header,
-            "d2kask: спрашиваем настоящую коробку DPI\n\n\
+            "r2o-controller ask: спрашиваем настоящую коробку DPI\n\n\
              цель: 192.0.2.1:443\n\
              имя (--sni): target.example\n\
              управляющий сокет: /run/r2o.sock\n\
@@ -41269,19 +41263,19 @@ mod tests {
         assert_eq!(super::r2o_ask_step_rc_str(99), "неизвестно");
 
         assert_eq!(
-            super::r2o_ask_ack_code_str(r2k_core::control::ACK_OK),
+            super::r2o_ask_ack_code_str(r2o_core::control::ACK_OK),
             "принято"
         );
         assert_eq!(
-            super::r2o_ask_ack_code_str(r2k_core::control::ACK_BAD_PLAN),
+            super::r2o_ask_ack_code_str(r2o_core::control::ACK_BAD_PLAN),
             "план не разобрался"
         );
         assert_eq!(
-            super::r2o_ask_ack_code_str(r2k_core::control::ACK_BAD_ARGS),
+            super::r2o_ask_ack_code_str(r2o_core::control::ACK_BAD_ARGS),
             "аргументы команды не разобрались"
         );
         assert_eq!(
-            super::r2o_ask_ack_code_str(r2k_core::control::ACK_NO_ROOM),
+            super::r2o_ask_ack_code_str(r2o_core::control::ACK_NO_ROOM),
             "нет места в таблице планов"
         );
         assert_eq!(super::r2o_ask_ack_code_str(0xff), "неизвестная причина");
@@ -41344,7 +41338,7 @@ mod tests {
             plan_len: 10,
             ack_ok: false,
             rc: 3,
-            ack_code: r2k_core::control::ACK_BAD_PLAN,
+            ack_code: r2o_core::control::ACK_BAD_PLAN,
             local_port: None,
             bytes: 0,
             first_type: 0,
@@ -41380,7 +41374,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wait_for_client_shape_skips_other_names_and_times_out_like_c() {
-        use r2k_core::control::{ClientShapeEvent, EVENT_CLIENT_SHAPE, KEY_LEN, SHAPE_MODERN};
+        use r2o_core::control::{ClientShapeEvent, EVENT_CLIENT_SHAPE, KEY_LEN, SHAPE_MODERN};
         use std::io::Write;
         use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41399,7 +41393,7 @@ mod tests {
         let server_other_hello = other_hello;
         let server = std::thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
-            peer.write_all(&r2k_core::control::encode_greeting(u16::MAX as u32).unwrap())
+            peer.write_all(&r2o_core::control::encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
             let mut key = [0_u8; KEY_LEN];
             key[0] = 4;
@@ -41450,7 +41444,7 @@ mod tests {
             endpoint: "192.0.2.1:443".into(),
             family: 4,
             shape: SHAPE_MODERN,
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let mut client = super::ControlClient::connect(socket_path.clone()).unwrap();
         let event = client
@@ -41793,8 +41787,8 @@ mod tests {
     #[test]
     fn dns_inventory_checks_active_resolver_without_treating_probe_as_usage() {
         use super::dns_inventory::Snapshot;
-        use r2k_core::dns_config::dns_uri_parse;
         use r2o_controller::live::DnsServiceState;
+        use r2o_core::dns_config::dns_uri_parse;
 
         let resolver = dns_uri_parse("tls://127.0.0.1:1", Some("dns-service")).unwrap();
         let snapshot = |active, observed, journal_available| Snapshot {
@@ -41873,7 +41867,7 @@ mod tests {
             ("tls://[2001:db8::8]", "2001:db8::8", true),
             ("tls://192.0.2.8", "192.0.2.8", true),
         ] {
-            let service = r2k_core::dns_config::dns_uri_parse(upstream, None).unwrap();
+            let service = r2o_core::dns_config::dns_uri_parse(upstream, None).unwrap();
             let profile_id = service.profile_id();
             let mut state = super::R2oDnsServices::empty();
             state.refresh(
@@ -41973,7 +41967,7 @@ mod tests {
                 }
             });
             let mut service =
-                r2k_core::dns_config::dns_uri_parse("tls://router-test.invalid:1", None).unwrap();
+                r2o_core::dns_config::dns_uri_parse("tls://router-test.invalid:1", None).unwrap();
             service.bootstrap_dns = bootstrap.to_string();
             for (family, routable) in [4, 6].into_iter().zip(expected) {
                 let mut state = super::R2oDnsServices::empty();
@@ -42019,7 +42013,7 @@ mod tests {
         use r2o_controller::live::DnsServiceState;
 
         let mut resolver =
-            r2k_core::dns_config::dns_uri_parse("tls://resolver.invalid", None).unwrap();
+            r2o_core::dns_config::dns_uri_parse("tls://resolver.invalid", None).unwrap();
         resolver.bootstrap_dns = "invalid-address".into();
         let mut state = super::R2oDnsServices::empty();
         state.refresh(
@@ -42101,7 +42095,7 @@ mod tests {
     #[test]
     fn dns_keenetic_profile_change_invalidates_previous_health() {
         let services = |format| {
-            r2k_core::dns_config::parse_keenetic(&format!(
+            r2o_core::dns_config::parse_keenetic(&format!(
                 "proxy-https-filters:\n  server-https:\n    uri: https://192.0.2.1/dns-query\n    format: {format}\n"
             ))
         };
@@ -42158,8 +42152,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn dns_live_state_differential_matches_current_d2o() {
-        use r2k_core::dns_config::DnsService;
+    fn dns_live_state_regression() {
+        use r2o_core::dns_config::DnsService;
         use serde_json::json;
 
         let mut state = super::R2oDnsServices {
@@ -42303,7 +42297,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Verify,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             true,
             "",
@@ -42315,7 +42309,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Verify,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             false,
             "",
@@ -42327,7 +42321,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::VerifyWait,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             false,
             "проба не завершилась: таймаут",
@@ -42339,7 +42333,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::TrialSettle,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             false,
             "",
@@ -42351,7 +42345,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Verify,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             false,
             "",
@@ -42367,7 +42361,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Watching,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             false,
             "",
@@ -42407,7 +42401,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::DnsHealth,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             true,
             "",
@@ -42444,7 +42438,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Resting,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             false,
             "Кандидат применён, но DNS-ответ не получен: проба завершилась без ответа.",
@@ -42471,7 +42465,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Watching,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             false,
             "",
@@ -42483,7 +42477,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Queued,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             200,
             false,
             "",
@@ -42500,7 +42494,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Verify,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             false,
             "",
@@ -42527,7 +42521,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Resting,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             false,
             "",
@@ -42547,7 +42541,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Queued,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             false,
             "",
@@ -42560,7 +42554,7 @@ mod tests {
             &mut state,
             r2o_controller::live::DnsTaskState::Resting,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             false,
             "Поиск завершён: все кандидаты отклонены, повторный замер не назначен.",
@@ -42577,16 +42571,14 @@ mod tests {
         );
     }
 
-    /// C/Rust differential production-переходов `dns_health_start_due`/
-    /// `dns_health_finish` (current main 7a5fab9). C-оракул:
-    /// `d2o_dns_health_state_differential.c`; сеть нужна только ветке
-    /// start_due (закрытый порт 1), результаты finish подаются напрямую.
+    /// Проверка переходов состояния DNS. Запуск использует закрытый порт,
+    /// а результаты измерений передаются обработчику напрямую.
     #[cfg(unix)]
     #[test]
-    fn dns_health_state_differential_matches_current_d2o() {
-        use r2k_core::dns_config::DnsService;
+    fn dns_health_state_regression() {
         use r2o_controller::dns_health::DnsHealthResult;
         use r2o_controller::live::{DnsTask, DnsTaskState, DnsTaskVerify};
+        use r2o_core::dns_config::DnsService;
         use serde_json::json;
 
         fn service(
@@ -42734,13 +42726,13 @@ mod tests {
                 dns_answer: dns_reply,
                 ver: DnsTaskVerify {
                     level: if dns_reply {
-                        r2o_controller::live::D2K_VER_APPLICATION
+                        r2o_controller::live::R2O_VER_APPLICATION
                     } else if tls_handshake {
-                        r2o_controller::live::D2K_VER_HANDSHAKE
+                        r2o_controller::live::R2O_VER_HANDSHAKE
                     } else if tcp_reachable {
-                        r2o_controller::live::D2K_VER_TRANSPORT
+                        r2o_controller::live::R2O_VER_TRANSPORT
                     } else {
-                        r2o_controller::live::D2K_VER_NOT_MEASURED
+                        r2o_controller::live::R2O_VER_NOT_MEASURED
                     },
                     status,
                     dns_reply,
@@ -42830,7 +42822,7 @@ mod tests {
                 "",
                 1,
             ));
-            state.live[0].next_check_ms = r2o_controller::now_ms::d2k_now_ms() + 60_000;
+            state.live[0].next_check_ms = r2o_controller::now_ms::r2o_now_ms() + 60_000;
             let mut health = super::R2oDnsHealth::new();
             health.start_due(&mut state, None);
             scenarios.push(snapshot(&state, "start_due_skip_future"));
@@ -43081,8 +43073,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn dns_doq_live_differential_matches_current_d2o() {
-        use r2k_core::dns_config::DnsService;
+    fn dns_doq_live_regression() {
+        use r2o_core::dns_config::DnsService;
         use serde_json::json;
 
         let service = DnsService {
@@ -43138,7 +43130,7 @@ mod tests {
             family: 6,
             ver_ok: false,
             ver: r2o_controller::live::DnsTaskVerify {
-                level: r2o_controller::live::D2K_VER_TRANSPORT,
+                level: r2o_controller::live::R2O_VER_TRANSPORT,
                 ..Default::default()
             },
             ..Default::default()
@@ -43147,13 +43139,13 @@ mod tests {
 
         state.tasks[0].ver_ok = true;
         state.tasks[0].ver.dns_reply = true;
-        state.tasks[0].ver.level = r2o_controller::live::D2K_VER_APPLICATION;
+        state.tasks[0].ver.level = r2o_controller::live::R2O_VER_APPLICATION;
         snapshot(&state, "bypass_ok");
 
         state.tasks[0].state = r2o_controller::live::DnsTaskState::Resting;
         state.tasks[0].ver_ok = false;
         state.tasks[0].ver.dns_reply = false;
-        state.tasks[0].ver.level = r2o_controller::live::D2K_VER_TRANSPORT;
+        state.tasks[0].ver.level = r2o_controller::live::R2O_VER_TRANSPORT;
         state.tasks[0].ver.reason = "DoQ: ни один кандидат не подтвердил DNS-ответ".into();
         snapshot(&state, "no_bypass");
 
@@ -43171,7 +43163,7 @@ mod tests {
         fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::NotApplicable;
         assert_eq!(
             super::r2o_budget_mark_from_result(&Ok(fetch.clone())),
-            super::R2O_D2K_CAT_BUDGET_UNCHECKED
+            super::R2O_CAT_BUDGET_UNCHECKED
         );
         // «Не запрашивали» — не «не посчитать»: отметка не ставится.
         fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::NotMeasured;
@@ -43180,18 +43172,18 @@ mod tests {
         fetch.r2o_volume_observation.replay_proof = true;
         assert_eq!(
             super::r2o_budget_mark_from_result(&Ok(fetch.clone())),
-            super::R2O_D2K_CAT_BUDGET_UNCHECKED
+            super::R2O_CAT_BUDGET_UNCHECKED
         );
         fetch.r2o_volume_observation.replay_proof = false;
         fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::Cut;
         assert_eq!(
             super::r2o_budget_mark_from_result(&Ok(fetch.clone())),
-            super::R2O_D2K_CAT_BUDGET_CUT
+            super::R2O_CAT_BUDGET_CUT
         );
         fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::Passed;
         assert_eq!(
             super::r2o_budget_mark_from_result(&Ok(fetch)),
-            super::R2O_D2K_CAT_BUDGET_PASSED
+            super::R2O_CAT_BUDGET_PASSED
         );
     }
 
@@ -43228,7 +43220,7 @@ mod tests {
             address_recheck_probes: 0,
             direct_clear: false,
             volume_recovery: false,
-            budget_mark: super::R2O_D2K_CAT_BUDGET_CUT,
+            budget_mark: super::R2O_CAT_BUDGET_CUT,
             group_block_proven: false,
             transferred_own_plan: true,
             bound_plan_id: Some(bound_id.clone()),
@@ -43278,7 +43270,7 @@ mod tests {
             address_recheck_probes: 0,
             direct_clear: false,
             volume_recovery: false,
-            budget_mark: super::R2O_D2K_CAT_BUDGET_PASSED,
+            budget_mark: super::R2O_CAT_BUDGET_PASSED,
             group_block_proven: false,
             transferred_own_plan: true,
             bound_plan_id: Some(bound_id),
@@ -43308,7 +43300,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn props_contact_contract_differential_matches_c() {
+    fn props_contact_contract_regression() {
         use serde_json::json;
         use std::io::Read;
         use std::net::{SocketAddr, TcpListener};
@@ -43579,7 +43571,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn http_delete_binding_requires_matching_family_and_known_binding_like_c() {
-        use r2k_core::control::BindingContext;
+        use r2o_core::control::BindingContext;
 
         let binding = |family: u8, kind: u8, temporary: bool, known: bool| BindingContext {
             generation: u64::from(known),
@@ -43637,7 +43629,7 @@ mod tests {
     fn link_open_path_validation_matches_c() {
         use std::os::unix::net::{UnixListener, UnixStream};
 
-        // C `d2k_link_open`: пустой путь и путь >= sun_path отвергаются.
+        // Пустой путь и путь >= sun_path отвергаются.
         assert!(UnixStream::connect("").is_err());
         let long = "/tmp/".to_owned() + &"x".repeat(200);
         assert!(UnixStream::connect(&long).is_err());
@@ -43666,7 +43658,7 @@ mod tests {
     fn link_close_drops_fd_like_c() {
         use std::os::fd::AsRawFd;
 
-        // C `d2k_link_close`: закрыть fd, если он >= 0. Rust ControlClient
+        // Закрыть fd, если он >= 0. Rust ControlClient
         // владеет UnixStream, и Drop закрывает дескриптор; отрицательного fd
         // в типе быть не может.
         let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -43695,7 +43687,7 @@ mod tests {
         super::save_ask_snapshot(&path, "триггера", "", &bytes);
         let contents = std::fs::read_to_string(&path).unwrap();
         let expected_header =
-            "# снимок триггера, имя (без имени), 33 байт — снят d2kask с живого датапата\n";
+            "# снимок триггера, имя (без имени), 33 байт — получен из работающего datapath\n";
         assert!(contents.starts_with(expected_header), "{contents}");
         let line1: String = bytes[..32]
             .iter()
@@ -43859,7 +43851,7 @@ mod tests {
                         enabled: true,
                         transport: 6,
                         family: 4,
-                        shape: r2k_core::control::SHAPE_LEGACY,
+                        shape: r2o_core::control::SHAPE_LEGACY,
                         probe_path: "/legacy.css".into(),
                         ..Binding::default()
                     },
@@ -44893,7 +44885,7 @@ mod tests {
             .insert(cancelled_key.clone(), (cancelled.clone(), now));
         worker
             .watching_flow
-            .insert(cancelled_key.clone(), [0_u8; r2k_core::control::KEY_LEN]);
+            .insert(cancelled_key.clone(), [0_u8; r2o_core::control::KEY_LEN]);
         assert!(worker.r2o_finish_watching_task(&cancelled_key, now));
         let event = take_event(&worker, "done", 1);
         write_event(&mut output, &event);
@@ -45180,7 +45172,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn shutdown_pending_reports_are_drained_like_c_d2k_sched_free() {
+    fn shutdown_pending_reports_are_drained() {
         let searches = std::sync::Mutex::new(super::R2oDiscoverySearches::default());
         {
             let mut searches = searches.lock().unwrap();
@@ -45253,7 +45245,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_task_cell_matches_service_and_excludes_health() {
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -45312,7 +45304,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_health_generation_mismatch_does_not_touch_live_and_frees_task() {
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -45415,7 +45407,7 @@ mod tests {
         }
         assert_eq!(state.tasks.len(), 64);
         assert!(state.task_free_slot().is_none());
-        state.services.push(r2k_core::dns_config::DnsService {
+        state.services.push(r2o_core::dns_config::DnsService {
             protocol: "doh".into(),
             host: "dns.example".into(),
             sni: "dns.example".into(),
@@ -45442,7 +45434,7 @@ mod tests {
         let mut fetch = r2o_test_fetch_result();
         let applied = super::r2o_discovery_verify_snapshot(&Ok(fetch.clone()), true, true, true);
         assert!(applied.applied && applied.verified);
-        assert_eq!(applied.level, r2o_controller::live::D2K_VER_APPLICATION);
+        assert_eq!(applied.level, r2o_controller::live::R2O_VER_APPLICATION);
         assert_eq!(applied.status, 200);
         assert!(!applied.dns_reply);
         assert!(!applied.reason.is_empty());
@@ -45451,28 +45443,28 @@ mod tests {
         fetch.peer_name_ok = Some(true);
         fetch.dns_reply = true;
         let doh = super::r2o_discovery_verify_snapshot(&Ok(fetch.clone()), true, true, true);
-        assert_eq!(doh.level, r2o_controller::live::D2K_VER_APPLICATION);
+        assert_eq!(doh.level, r2o_controller::live::R2O_VER_APPLICATION);
         assert!(doh.dns_reply);
         fetch.dns_reply = false;
         let no_dns = super::r2o_discovery_verify_snapshot(&Ok(fetch.clone()), true, false, true);
-        assert_eq!(no_dns.level, r2o_controller::live::D2K_VER_HANDSHAKE);
+        assert_eq!(no_dns.level, r2o_controller::live::R2O_VER_HANDSHAKE);
         assert!(!no_dns.dns_reply);
 
         fetch.application_verified = false;
         fetch.handshake_verified = true;
         let handshake =
             super::r2o_discovery_verify_snapshot(&Ok(fetch.clone()), false, false, true);
-        assert_eq!(handshake.level, r2o_controller::live::D2K_VER_HANDSHAKE);
+        assert_eq!(handshake.level, r2o_controller::live::R2O_VER_HANDSHAKE);
         assert!(!handshake.applied);
 
         fetch.handshake_verified = false;
         fetch.tls = None;
         let transport = super::r2o_discovery_verify_snapshot(&Ok(fetch), false, false, true);
-        assert_eq!(transport.level, r2o_controller::live::D2K_VER_TRANSPORT);
+        assert_eq!(transport.level, r2o_controller::live::R2O_VER_TRANSPORT);
 
         let failed =
             super::r2o_discovery_verify_snapshot(&Err("таймаут".into()), false, false, true);
-        assert_eq!(failed.level, r2o_controller::live::D2K_VER_TRANSPORT);
+        assert_eq!(failed.level, r2o_controller::live::R2O_VER_TRANSPORT);
         assert_eq!(failed.reason, "таймаут");
         let no_transport = super::r2o_discovery_verify_snapshot(
             &Err("нет соединения".into()),
@@ -45482,7 +45474,7 @@ mod tests {
         );
         assert_eq!(
             no_transport.level,
-            r2o_controller::live::D2K_VER_NOT_MEASURED
+            r2o_controller::live::R2O_VER_NOT_MEASURED
         );
     }
 
@@ -45523,7 +45515,7 @@ mod tests {
     #[test]
     fn dns_doh_request_uses_configured_path_and_real_query() {
         use super::R2oDnsTcpTrial;
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let services = [DnsService {
             protocol: "doh".into(),
@@ -45561,14 +45553,14 @@ mod tests {
             ..services[0].clone()
         };
         assert!(super::r2o_dns_tcp_trial(&[services[0].clone(), collision], &target).is_err());
-        let with_spki = r2k_core::dns_config::parse_keenetic(
+        let with_spki = r2o_core::dns_config::parse_keenetic(
             "proxy-https:\nserver-https:\n  uri: https://dns.example/dns-query?token=secret\n  spki: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
         );
         assert!(matches!(
             super::r2o_dns_tcp_trial(&with_spki, &target),
             Ok(Some(R2oDnsTcpTrial::Doh(_, _, Some(pin)))) if pin == [0; 32]
         ));
-        let json = r2k_core::dns_config::parse_keenetic(
+        let json = r2o_core::dns_config::parse_keenetic(
             "proxy-https:\nserver-https:\n  uri: https://dns.example/resolve?profile=one\n  format: json\n",
         );
         assert_eq!(
@@ -45689,7 +45681,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_quic_task_cell_uses_real_doq_dns_exchange_result() {
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doq".into(),
@@ -45720,7 +45712,7 @@ mod tests {
             r2o_controller::live::DnsTaskState::TrialSettle,
             true,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             0,
             "DoQ: получен корректный DNS-ответ".into(),
         );
@@ -45742,7 +45734,7 @@ mod tests {
             r2o_controller::live::DnsTaskState::Watching,
             true,
             true,
-            r2o_controller::live::D2K_VER_APPLICATION,
+            r2o_controller::live::R2O_VER_APPLICATION,
             0,
             "DoQ: получен корректный DNS-ответ".into(),
         );
@@ -45775,7 +45767,7 @@ mod tests {
             r2o_controller::live::DnsTaskState::Resting,
             false,
             false,
-            r2o_controller::live::D2K_VER_TRANSPORT,
+            r2o_controller::live::R2O_VER_TRANSPORT,
             0,
             "DoQ: ни один кандидат не подтвердил DNS-ответ".into(),
         );
@@ -45795,7 +45787,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_doq_live_plan_is_distinct_from_authenticated_dns_answer() {
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doq".into(),
@@ -45892,9 +45884,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_discovery_task_cell_follows_real_worker_state() {
-        use r2k_core::dns_config::DnsService;
         use r2o_controller::discovery::DiscoveryTarget;
         use r2o_controller::live::DnsTaskState;
+        use r2o_core::dns_config::DnsService;
 
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let mut worker = super::DiscoveryWorker::new(None, gate);
@@ -45955,7 +45947,7 @@ mod tests {
         assert!(state.tasks[slot].ver_ok, "APPLIED зонда — это ver_ok");
         assert_eq!(
             state.tasks[slot].ver.level,
-            r2o_controller::live::D2K_VER_APPLICATION
+            r2o_controller::live::R2O_VER_APPLICATION
         );
         assert_eq!(state.tasks[slot].ver.status, 200);
         assert!(state.tasks[slot].ver.dns_reply, "DoH-ответ реального зонда");
@@ -46025,7 +46017,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_health_local_preflight_errors_use_distinct_c_texts() {
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -46078,9 +46070,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_health_poll_updates_state_and_clears_plan_on_ip_change() {
-        use r2k_core::dns_config::DnsService;
         use r2o_controller::dns_health::DnsHealthResult;
         use r2o_controller::live::DnsServiceState;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -46198,8 +46190,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_health_start_due_runs_one_nonblocking_probe_and_stores_failure() {
-        use r2k_core::dns_config::DnsService;
         use r2o_controller::live::DnsServiceState;
+        use r2o_core::dns_config::DnsService;
 
         let mut state = super::R2oDnsServices {
             services: vec![DnsService {
@@ -46258,8 +46250,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dns_health_start_due_skips_checking_and_future_slots() {
-        use r2k_core::dns_config::DnsService;
         use r2o_controller::live::DnsServiceState;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -46292,7 +46284,7 @@ mod tests {
         );
         state.live[0].state = DnsServiceState::Detected;
         state.live[0].next_check_ms =
-            r2o_controller::now_ms::d2k_now_ms().saturating_add(60 * 1000);
+            r2o_controller::now_ms::r2o_now_ms().saturating_add(60 * 1000);
         health.start_due(&mut state, None);
         assert!(health.task_slot.is_none());
     }
@@ -46332,7 +46324,7 @@ mod tests {
             address_recheck_probes: 0,
             direct_clear: false,
             volume_recovery: false,
-            budget_mark: super::R2O_D2K_CAT_BUDGET_PASSED,
+            budget_mark: super::R2O_CAT_BUDGET_PASSED,
             group_block_proven: true,
                 transferred_own_plan: false,
                 bound_plan_id: None,
@@ -46393,7 +46385,7 @@ mod tests {
             .flat_map(|box_record| &box_record.bindings)
             .find(|binding| binding.target == target.host)
             .unwrap();
-        assert_eq!(binding.budget, super::R2O_D2K_CAT_BUDGET_PASSED);
+        assert_eq!(binding.budget, super::R2O_CAT_BUDGET_PASSED);
         assert_eq!(binding.probe_path, "/main.css");
         assert_eq!(binding.ech_origin, "edge.example");
         assert_eq!(binding.shape, SHAPE_MODERN);
@@ -46449,7 +46441,7 @@ mod tests {
             .find(|binding| binding.target == target.host)
             .unwrap();
         assert_eq!(binding.tcp_profile, 2);
-        assert_eq!(binding.shape, r2k_core::control::SHAPE_MODERN_TS);
+        assert_eq!(binding.shape, r2o_core::control::SHAPE_MODERN_TS);
         std::fs::remove_dir_all(work).unwrap();
     }
 
@@ -46545,7 +46537,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn verify_confirm_gates_differential_matches_c() {
+    fn verify_confirm_gates_regression() {
         use serde_json::json;
 
         fn group_snapshot(catalog: Catalog, scenario: &str) -> serde_json::Value {
@@ -46693,9 +46685,9 @@ mod tests {
             ..Catalog::default()
         };
         for (scenario, mark) in [
-            ("budget_cut", super::R2O_D2K_CAT_BUDGET_CUT),
-            ("budget_unchecked", super::R2O_D2K_CAT_BUDGET_UNCHECKED),
-            ("budget_passed", super::R2O_D2K_CAT_BUDGET_PASSED),
+            ("budget_cut", super::R2O_CAT_BUDGET_CUT),
+            ("budget_unchecked", super::R2O_CAT_BUDGET_UNCHECKED),
+            ("budget_passed", super::R2O_CAT_BUDGET_PASSED),
         ] {
             super::r2o_store_confirmed_budget(&mut catalog, &target, "plan-1", mark);
             scenarios.push(json!({
@@ -46808,7 +46800,7 @@ mod tests {
                         transport: 6,
                         family: 4,
                         shape: SHAPE_MODERN,
-                        budget: super::R2O_D2K_CAT_BUDGET_PASSED,
+                        budget: super::R2O_CAT_BUDGET_PASSED,
                         ..Binding::default()
                     },
                 ],
@@ -46821,48 +46813,48 @@ mod tests {
             &mut catalog,
             &target,
             &plan_id,
-            super::R2O_D2K_CAT_BUDGET_CUT,
+            super::R2O_CAT_BUDGET_CUT,
         );
         assert_eq!(
             catalog.boxes[0].bindings[0].budget,
-            super::R2O_D2K_CAT_BUDGET_CUT
+            super::R2O_CAT_BUDGET_CUT
         );
         assert_eq!(
             catalog.boxes[0].bindings[1].budget,
-            super::R2O_D2K_CAT_BUDGET_PASSED
+            super::R2O_CAT_BUDGET_PASSED
         );
         // PASSED сильнее всех и пишется всегда.
         super::r2o_store_confirmed_budget(
             &mut catalog,
             &target,
             &plan_id,
-            super::R2O_D2K_CAT_BUDGET_PASSED,
+            super::R2O_CAT_BUDGET_PASSED,
         );
         assert_eq!(
             catalog.boxes[0].bindings[0].budget,
-            super::R2O_D2K_CAT_BUDGET_PASSED
+            super::R2O_CAT_BUDGET_PASSED
         );
         // UNCHECKED не отменяет PASSED и не пишется поверх CUT.
         super::r2o_store_confirmed_budget(
             &mut catalog,
             &target,
             &plan_id,
-            super::R2O_D2K_CAT_BUDGET_UNCHECKED,
+            super::R2O_CAT_BUDGET_UNCHECKED,
         );
         assert_eq!(
             catalog.boxes[0].bindings[0].budget,
-            super::R2O_D2K_CAT_BUDGET_PASSED
+            super::R2O_CAT_BUDGET_PASSED
         );
-        catalog.boxes[0].bindings[0].budget = super::R2O_D2K_CAT_BUDGET_CUT;
+        catalog.boxes[0].bindings[0].budget = super::R2O_CAT_BUDGET_CUT;
         super::r2o_store_confirmed_budget(
             &mut catalog,
             &target,
             &plan_id,
-            super::R2O_D2K_CAT_BUDGET_UNCHECKED,
+            super::R2O_CAT_BUDGET_UNCHECKED,
         );
         assert_eq!(
             catalog.boxes[0].bindings[0].budget,
-            super::R2O_D2K_CAT_BUDGET_CUT
+            super::R2O_CAT_BUDGET_CUT
         );
     }
 
@@ -46870,7 +46862,7 @@ mod tests {
     #[test]
     fn budget_partial_best_matches_c() {
         use super::{
-            R2O_D2K_CAT_BUDGET_CUT, R2oBudgetCutPending, r2o_budget_partial_take,
+            R2O_CAT_BUDGET_CUT, R2oBudgetCutPending, r2o_budget_partial_take,
             r2o_budget_partial_update,
         };
         use std::fmt::Write as _;
@@ -46915,7 +46907,7 @@ mod tests {
                 search_owned: search_owned != 0,
                 own_first_two: own_first == 2,
                 ver_status: 200,
-                ver_budget: R2O_D2K_CAT_BUDGET_CUT,
+                ver_budget: R2O_CAT_BUDGET_CUT,
             };
             let decision = r2o_budget_partial_update(&target, &pending, succ, 1);
             let state = super::r2o_budget_partial_map()
@@ -46961,7 +46953,7 @@ mod tests {
     #[test]
     fn budget_volume_partial_finish_matches_c() {
         use super::{
-            R2O_D2K_CAT_BUDGET_CUT, R2oBudgetCutPending, r2o_budget_cut_pending_set,
+            R2O_CAT_BUDGET_CUT, R2oBudgetCutPending, r2o_budget_cut_pending_set,
             r2o_budget_partial_finish, r2o_budget_partial_take, r2o_budget_partial_update,
         };
         use std::fmt::Write as _;
@@ -47006,7 +46998,7 @@ mod tests {
                             text: preset_text.into(),
                             box_id: "box-preset".into(),
                             ver_status: 200,
-                            ver_budget: R2O_D2K_CAT_BUDGET_CUT,
+                            ver_budget: R2O_CAT_BUDGET_CUT,
                         },
                         ..Default::default()
                     },
@@ -47021,7 +47013,7 @@ mod tests {
                 search_owned: true,
                 own_first_two: false,
                 ver_status: 200,
-                ver_budget: R2O_D2K_CAT_BUDGET_CUT,
+                ver_budget: R2O_CAT_BUDGET_CUT,
             };
             let decision = r2o_budget_partial_update(&target, &pending, 1, 1);
             assert!(decision.volume_block);
@@ -47038,7 +47030,7 @@ mod tests {
                 "{label} plan={} planbox={} plans=1 next=1 budget={} owned={} volume={}",
                 hex(&text),
                 state.partial.box_id,
-                R2O_D2K_CAT_BUDGET_CUT,
+                R2O_CAT_BUDGET_CUT,
                 u8::from(state.owned_fallback),
                 u8::from(state.volume_cut)
             )
@@ -47080,7 +47072,7 @@ mod tests {
                 search_owned: true,
                 own_first_two: false,
                 ver_status: 200,
-                ver_budget: R2O_D2K_CAT_BUDGET_CUT,
+                ver_budget: R2O_CAT_BUDGET_CUT,
             },
         );
         let outcome = super::DiscoveryOutcome {
@@ -47135,7 +47127,7 @@ mod tests {
             .flat_map(|box_record| &box_record.bindings)
             .find(|binding| binding.target == target.host)
             .unwrap();
-        assert_eq!(binding.budget, R2O_D2K_CAT_BUDGET_CUT);
+        assert_eq!(binding.budget, R2O_CAT_BUDGET_CUT);
         let saved_plan = catalog
             .boxes
             .iter()
@@ -47232,7 +47224,7 @@ mod tests {
                         transport: 6,
                         family: 4,
                         shape: SHAPE_MODERN,
-                        budget: super::R2O_D2K_CAT_BUDGET_PASSED,
+                        budget: super::R2O_CAT_BUDGET_PASSED,
                         ..Binding::default()
                     },
                     Binding {
@@ -47243,7 +47235,7 @@ mod tests {
                         transport: 6,
                         family: 4,
                         shape: SHAPE_MODERN,
-                        budget: super::R2O_D2K_CAT_BUDGET_PASSED,
+                        budget: super::R2O_CAT_BUDGET_PASSED,
                         ..Binding::default()
                     },
                 ],
@@ -47258,11 +47250,11 @@ mod tests {
         );
         assert_eq!(
             catalog.boxes[0].bindings[0].budget,
-            super::R2O_D2K_CAT_BUDGET_CUT
+            super::R2O_CAT_BUDGET_CUT
         );
         assert_eq!(
             catalog.boxes[0].bindings[1].budget,
-            super::R2O_D2K_CAT_BUDGET_PASSED
+            super::R2O_CAT_BUDGET_PASSED
         );
         assert_eq!(
             super::r2o_budget_cut_reject(&mut catalog, &target, &plan_id, SHAPE_MODERN, 6),
@@ -47296,7 +47288,7 @@ mod tests {
         fetch.r2o_volume_observation.packet_budget =
             r2o_controller::r2o_volume::R2oVolumePacketBudget::Cut;
         let confirmed = super::r2o_confirm_discovery_outcome(outcome, Ok(fetch), true);
-        assert_eq!(confirmed.budget_mark, super::R2O_D2K_CAT_BUDGET_CUT);
+        assert_eq!(confirmed.budget_mark, super::R2O_CAT_BUDGET_CUT);
         assert!(confirmed.plan_text.is_none());
         assert_eq!(
             super::r2o_budget_cut_pending_take(&target).map(|pending| pending.plan_id),
@@ -47544,7 +47536,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn yield_asking_uses_an_acknowledged_ech_plan_with_a_matching_snapshot() {
-        use r2k_core::control;
+        use r2o_core::control;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
@@ -47575,7 +47567,7 @@ mod tests {
                     enabled: true,
                     transport: 6,
                     family: target.family,
-                    shape: control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile),
+                    shape: control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile),
                     tcp_profile: target.tcp_profile,
                     verified_by: 6,
                     ..Default::default()
@@ -47601,7 +47593,7 @@ mod tests {
             .unwrap()
             .insert(key.clone(), Arc::clone(&cancel));
         let binding_target = DiscoveryTarget {
-            shape: control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile),
+            shape: control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile),
             ..target.clone()
         };
         let mut confirmation = super::CatalogConfirmation {
@@ -47764,7 +47756,7 @@ mod tests {
 
     #[test]
     fn ack_reason_text_matches_c() {
-        use r2k_core::control::{ACK_BAD_ARGS, ACK_BAD_PLAN, ACK_NO_ROOM};
+        use r2o_core::control::{ACK_BAD_ARGS, ACK_BAD_PLAN, ACK_NO_ROOM};
         assert_eq!(
             super::ack_reason_text(ACK_BAD_PLAN),
             "план не разобран или не годится способу отправки"
@@ -47789,7 +47781,7 @@ mod tests {
         let unknown = super::r2o_discovery_classify_options(
             None,
             None,
-            r2k_core::control::TCP_PROFILE_UNKNOWN,
+            r2o_core::control::TCP_PROFILE_UNKNOWN,
             cancel(),
             None,
         );
@@ -47799,7 +47791,7 @@ mod tests {
         let no_ts = super::r2o_discovery_classify_options(
             None,
             None,
-            r2k_core::control::TCP_PROFILE_NO_TS,
+            r2o_core::control::TCP_PROFILE_NO_TS,
             cancel(),
             None,
         );
@@ -47808,7 +47800,7 @@ mod tests {
         let observed = super::r2o_discovery_classify_options(
             None,
             Some(true),
-            r2k_core::control::TCP_PROFILE_NO_TS,
+            r2o_core::control::TCP_PROFILE_NO_TS,
             cancel(),
             None,
         );
@@ -47818,7 +47810,7 @@ mod tests {
     #[test]
     fn offline_self_check_matches_c() {
         assert!(super::r2o_offline_self_check());
-        assert_eq!(r2k_core::control::PROTOCOL_VERSION, 48);
+        assert_eq!(r2o_core::control::PROTOCOL_VERSION, 48);
     }
 
     #[test]
@@ -47844,11 +47836,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn area_ack_reason_and_name_match_c() {
-        assert_eq!(super::area_ack_reason(r2k_core::control::ACK_NO_ROOM), 3);
-        assert_eq!(super::area_ack_reason(r2k_core::control::ACK_BAD_PLAN), 4);
-        assert_eq!(super::area_ack_reason(r2k_core::control::ACK_BAD_ARGS), 5);
+        assert_eq!(super::area_ack_reason(r2o_core::control::ACK_NO_ROOM), 3);
+        assert_eq!(super::area_ack_reason(r2o_core::control::ACK_BAD_PLAN), 4);
+        assert_eq!(super::area_ack_reason(r2o_core::control::ACK_BAD_ARGS), 5);
         assert_eq!(super::area_ack_reason(0), 6);
-        assert_eq!(super::area_ack_reason(r2k_core::control::ACK_OK), 6);
+        assert_eq!(super::area_ack_reason(r2o_core::control::ACK_OK), 6);
 
         assert_eq!(super::area_reason_name(1), "ack_timeout");
         assert_eq!(super::area_reason_name(2), "send_error");
@@ -47988,7 +47980,9 @@ mod tests {
         r2o_tcp_stall_budgets_for_name, r2o_tcp_stall_in_name_band, r2o_voice_proof_matches_target,
         r2o_voice_suspect_frame_is_udp, save_plan_file, shape_matches_plan,
     };
-    use r2k_core::control::{
+    use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Fingerprint, Signal};
+    use r2o_controller::discovery::DiscoveryTarget;
+    use r2o_core::control::{
         Ack, BindingContext, COMMAND_DEL_NAME_PROBE, COMMAND_DEL_VOICE_ADDR_PROBE,
         COMMAND_SET_NAME, COMMAND_SET_NAME_BOUND, COMMAND_SET_NAME_PROBE, EVENT_APPLIED,
         EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_VOICE_SUSPECT, Frame, HelloEvent,
@@ -47996,9 +47990,7 @@ mod tests {
         SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE, encode_ack, encode_ack_for_trial, encode_frame,
         encode_greeting, read_frame,
     };
-    use r2k_core::plan::{PLAN_MAGIC, Plan};
-    use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Fingerprint, Signal};
-    use r2o_controller::discovery::DiscoveryTarget;
+    use r2o_core::plan::{PLAN_MAGIC, Plan};
     #[cfg(unix)]
     use std::sync::{
         Arc,
@@ -48010,23 +48002,23 @@ mod tests {
     fn plan_wire_shape_uses_tcp_timestamp_profile() {
         assert_eq!(
             r2o_plan_wire_shape(SHAPE_MODERN, None),
-            r2k_core::control::SHAPE_MODERN
+            r2o_core::control::SHAPE_MODERN
         );
         assert_eq!(
             r2o_plan_wire_shape(SHAPE_MODERN, Some(false)),
-            r2k_core::control::SHAPE_MODERN_NO_TS
+            r2o_core::control::SHAPE_MODERN_NO_TS
         );
         assert_eq!(
             r2o_plan_wire_shape(SHAPE_MODERN, Some(true)),
-            r2k_core::control::SHAPE_MODERN_TS
+            r2o_core::control::SHAPE_MODERN_TS
         );
         assert_eq!(
             r2o_plan_wire_shape(SHAPE_LEGACY, Some(true)),
-            r2k_core::control::SHAPE_LEGACY_TS
+            r2o_core::control::SHAPE_LEGACY_TS
         );
         assert_eq!(
             r2o_plan_wire_shape(SHAPE_ECH_TCP, Some(false)),
-            r2k_core::control::SHAPE_ECH_NO_TS
+            r2o_core::control::SHAPE_ECH_NO_TS
         );
         assert_eq!(r2o_plan_wire_shape(SHAPE_HTTP, Some(true)), SHAPE_HTTP);
         assert_eq!(r2o_plan_wire_shape(SHAPE_QUIC, Some(true)), SHAPE_QUIC);
@@ -48036,7 +48028,7 @@ mod tests {
     #[test]
     fn legacy_v22_shape_reconstructs_r2o_client_shape_and_tcp_profile() {
         use super::r2o_client_shape_from_legacy;
-        use r2k_core::control::LegacyShapeEvent;
+        use r2o_core::control::LegacyShapeEvent;
 
         fn client_hello(host: &str) -> Vec<u8> {
             let host = host.as_bytes();
@@ -48125,7 +48117,7 @@ mod tests {
     #[test]
     fn tcp_hello_kind_maps_ech_modern_legacy_like_c() {
         use super::r2o_client_shape_from_legacy;
-        use r2k_core::control::{KEY_LEN, LegacyShapeEvent};
+        use r2o_core::control::{KEY_LEN, LegacyShapeEvent};
 
         fn hello(host: &str, supported_versions: bool, ech: bool) -> Vec<u8> {
             let host = host.as_bytes();
@@ -48141,7 +48133,7 @@ mod tests {
                 extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
             }
             if ech {
-                // C `d2k_hello_ech_offer`: структурно согласованный offer.
+                // Структурно согласованный offer.
                 extensions.extend_from_slice(&[
                     0xfe, 0x0d, 0x00, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xaa, 0xbb,
                 ]);
@@ -48184,21 +48176,22 @@ mod tests {
     #[test]
     fn area_commands_append_identity_like_c() {
         use super::control_frame_with_area_id;
-        use r2k_core::control::{COMMAND_SET_SUFFIX, WireProfile, read_frame};
+        use r2o_core::control::{COMMAND_SET_SUFFIX, WireProfile, read_frame};
 
         let r2op = compile_text(
             "r2o-plan 1 8\nproto tcp tls\npayload 1 00\npoison 1 tsup\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         )
         .unwrap();
-        let d2kp = super::r2o_plan_records_for_profile(WireProfile::V22, &r2op).unwrap();
+        let legacy_wire = super::r2o_plan_records_for_profile(WireProfile::V22, &r2op).unwrap();
 
-        let base = super::encode_set_suffix("example.test", super::SHAPE_MODERN, 4, &d2kp).unwrap();
+        let base =
+            super::encode_set_suffix("example.test", super::SHAPE_MODERN, 4, &legacy_wire).unwrap();
         let frame = read_frame(&mut std::io::Cursor::new(&base)).unwrap();
         assert_eq!(frame.kind, COMMAND_SET_SUFFIX);
         assert_eq!(frame.body[0], 12);
         assert_eq!(&frame.body[1..13], b"example.test");
         assert_eq!(&frame.body[13..15], &[super::SHAPE_MODERN, 4]);
-        assert!(frame.body.ends_with(&d2kp));
+        assert!(frame.body.ends_with(&legacy_wire));
 
         let id = [0x5a; 16];
         let identified = control_frame_with_area_id(&base, id).unwrap();
@@ -48214,10 +48207,10 @@ mod tests {
         assert_eq!(&zeros[zeros.len() - 16..], &[0; 16]);
 
         for command in [
-            r2k_core::control::encode_delete_suffix("example.test", 6, super::SHAPE_MODERN, 4)
+            r2o_core::control::encode_delete_suffix("example.test", 6, super::SHAPE_MODERN, 4)
                 .unwrap(),
             super::encode_set_bypass("example.test", 6, super::SHAPE_MODERN, 4).unwrap(),
-            r2k_core::control::encode_delete_bypass("example.test", 6, super::SHAPE_MODERN, 4)
+            r2o_core::control::encode_delete_bypass("example.test", 6, super::SHAPE_MODERN, 4)
                 .unwrap(),
         ] {
             let identified = control_frame_with_area_id(&command, id).unwrap();
@@ -48261,12 +48254,12 @@ mod tests {
             ),
             (
                 "del_bypass_quic",
-                r2k_core::control::encode_delete_bypass("quic.example", 17, SHAPE_QUIC, 4),
+                r2o_core::control::encode_delete_bypass("quic.example", 17, SHAPE_QUIC, 4),
                 zero_id,
             ),
             (
                 "del_suffix_ech",
-                r2k_core::control::encode_delete_suffix("ech.example", 6, SHAPE_ECH_TCP, 4),
+                r2o_core::control::encode_delete_suffix("ech.example", 6, SHAPE_ECH_TCP, 4),
                 zero_id,
             ),
             (
@@ -48276,7 +48269,7 @@ mod tests {
             ),
             (
                 "del_bypass_zero_id",
-                r2k_core::control::encode_delete_bypass("zero.example", 17, SHAPE_QUIC, 4),
+                r2o_core::control::encode_delete_bypass("zero.example", 17, SHAPE_QUIC, 4),
                 zero_id,
             ),
             (
@@ -48353,7 +48346,7 @@ mod tests {
         );
 
         let (mut socket, mut peer) = UnixStream::pair().unwrap();
-        peer.write_all(&r2k_core::control::encode_frame(0x9000, b"kept").unwrap())
+        peer.write_all(&r2o_core::control::encode_frame(0x9000, b"kept").unwrap())
             .unwrap();
         let mut input = ControlInput::default();
         assert!(matches!(
@@ -48437,11 +48430,11 @@ mod tests {
             R2oDiscoverySearches, R2oVoiceDiscoveryOutcome, R2oVoiceDiscoveryWorker,
             R2oVoiceLatestQueue, VoiceAdmissionRejection,
         };
-        use r2k_core::control::{R2oVoiceDiscoveryObservation, R2oVoiceSuspectEvent};
         use r2o_controller::voice_discovery::{
             R2oDiscoverySearchResult, R2oDiscoveryTrace, R2oDiscoveryVerdict,
             r2o_voice_observed_flow_from_event, r2o_voice_target_from_event,
         };
+        use r2o_core::control::{R2oVoiceDiscoveryObservation, R2oVoiceSuspectEvent};
         use std::{
             net::Ipv4Addr,
             sync::{Mutex, atomic::AtomicBool, mpsc},
@@ -48451,7 +48444,7 @@ mod tests {
         let client = Ipv4Addr::new(192, 0, 2, 10);
         let server = Ipv4Addr::new(198, 51, 100, 20);
         let observation = |port: u16, generation, answered| {
-            let mut key = [0; r2k_core::control::KEY_LEN];
+            let mut key = [0; r2o_core::control::KEY_LEN];
             key[0] = 4;
             key[1..5].copy_from_slice(&client.octets());
             key[17..21].copy_from_slice(&server.octets());
@@ -48650,19 +48643,19 @@ mod tests {
     #[test]
     fn v22_plan_records_are_d2kp_and_accepted_by_command_codec() {
         use super::r2o_plan_records_for_profile;
-        use r2k_core::control::WireProfile;
+        use r2o_core::control::WireProfile;
 
         let r2op = compile_text(
             "r2o-plan 1 8\nproto tcp tls\npayload 1 00\npoison 1 tsup\nfake payload=1 poison=1 repeats=1 gap_us=0 place=before\n",
         )
         .unwrap();
-        let d2kp = r2o_plan_records_for_profile(WireProfile::V22, &r2op).unwrap();
-        assert_eq!(&d2kp[..4], b"D2KP");
-        assert_eq!(&d2kp[4..], &r2op[4..]);
-        let command = encode_set_name("example.com", SHAPE_MODERN, 4, &d2kp).unwrap();
+        let legacy_wire = r2o_plan_records_for_profile(WireProfile::V22, &r2op).unwrap();
+        assert_eq!(&legacy_wire[..4], b"D2KP");
+        assert_eq!(&legacy_wire[4..], &r2op[4..]);
+        let command = encode_set_name("example.com", SHAPE_MODERN, 4, &legacy_wire).unwrap();
         let frame = read_frame(&mut std::io::Cursor::new(command)).unwrap();
         assert_eq!(frame.kind, COMMAND_SET_NAME);
-        assert!(frame.body.ends_with(&d2kp));
+        assert!(frame.body.ends_with(&legacy_wire));
         assert_eq!(
             r2o_plan_records_for_profile(WireProfile::V48, &r2op).unwrap(),
             r2op
@@ -48673,7 +48666,7 @@ mod tests {
     #[test]
     fn legacy_suspect_shape_completes_target_without_hello_shape() {
         use super::R2oTcpHelloCache;
-        use r2k_core::control::HelloEvent;
+        use r2o_core::control::HelloEvent;
 
         let mut key = [0; KEY_LEN];
         key[0] = 4;
@@ -48699,7 +48692,7 @@ mod tests {
             "C HELLO без формы не должен давать цель"
         );
         let target = cache
-            .target_for_tcp_flow_with_shape(&key, r2k_core::control::SHAPE_MODERN_TS, now)
+            .target_for_tcp_flow_with_shape(&key, r2o_core::control::SHAPE_MODERN_TS, now)
             .expect("SUSPECT client_shape должен дополнять цель");
         assert_eq!(target.host, "example.com");
         assert_eq!(target.shape, SHAPE_MODERN);
@@ -48741,10 +48734,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn own_first_layered_rx_trial_sequence_matches_d2o() {
+    fn own_first_layered_rx_trial_sequence() {
         use r2o_controller::r2o_volume::{R2oVolumeObservation, R2oVolumeRxEncoding};
 
-        let observations = include_str!("../tests/fixtures/d2o_layered_rx.tsv")
+        let observations = include_str!("../tests/fixtures/layered_rx.tsv")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
             .map(|line| {
@@ -48872,7 +48865,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn flow_unfit_deduplication_uses_the_d2o_eight_entry_ring() {
+    fn flow_unfit_deduplication_uses_eight_entry_ring() {
         let target = DiscoveryTarget {
             tcp_profile: 0,
             host: "discord.com".to_owned(),
@@ -48914,7 +48907,7 @@ mod tests {
         let plan_id = [0x11; 16];
         let text = candidate_text("split", Some(&plan_id)).unwrap();
         let records = compile_text(&text).unwrap();
-        let command = r2k_core::control::encode_set_name_bound(
+        let command = r2o_core::control::encode_set_name_bound(
             "example.test",
             SHAPE_HTTP,
             4,
@@ -49056,7 +49049,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn http_owned_plan_rollback_matches_d2o() {
+    fn http_owned_plan_rollback() {
         use std::io::Cursor;
         use std::os::unix::net::UnixStream;
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -49065,7 +49058,7 @@ mod tests {
             let frame = read_frame(peer).unwrap();
             let expected_bytes = super::encode_delete_name_bound(host, 6, binding).unwrap();
             let expected = read_frame(&mut Cursor::new(expected_bytes)).unwrap();
-            assert_eq!(frame.kind, r2k_core::control::COMMAND_DEL_NAME_BOUND);
+            assert_eq!(frame.kind, r2o_core::control::COMMAND_DEL_NAME_BOUND);
             assert_eq!(frame.kind, expected.kind);
             assert_eq!(frame.body, expected.body);
         }
@@ -49288,7 +49281,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn network_whitelist_probe_decisions_matches_d2o() {
+    fn network_whitelist_probe_decisions() {
         let tx_only = Catalog::parse(
             br#"{"schema":1,"network_whitelist":{"name":"learned-white.example","searched":false,"tx_only":true}}"#,
         )
@@ -49313,7 +49306,7 @@ mod tests {
                 .contains("\"tx_only\"")
         );
         let persisted: Catalog =
-            Catalog::parse(include_bytes!("../tests/fixtures/d2o_net_whitelist.json")).unwrap();
+            Catalog::parse(include_bytes!("../tests/fixtures/net_whitelist.json")).unwrap();
         let persisted_network = persisted.network_whitelist.as_ref().unwrap();
         if let Ok(path) = std::env::var("R2O_NET_WHITELIST_CATALOG_DIFF_OUTPUT") {
             std::fs::write(
@@ -49347,7 +49340,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rx_ladder_batch_matches_d2o() {
+    fn rx_ladder_batch() {
         let output = format!(
             "volume {}\nech {}\n",
             super::R2O_VOLUME_LADDER_BATCH,
@@ -49453,7 +49446,7 @@ mod tests {
 
     #[test]
     fn verifier_and_measurement_marks_follow_the_cli_split() {
-        // C `d2kc`: --mark 0x2e --measure-mark 0x2f — verifier 0x2e,
+        // --mark 0x2e --measure-mark 0x2f — verifier 0x2e,
         // измерение 0x2f.
         let (confirm, measure) = super::r2o_serve_probe_marks(Some(0x2e), Some(0x2f));
         assert_eq!(confirm, Some(0x2e));
@@ -49497,7 +49490,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn serve_cli_mark_and_measure_mark_split_like_d2kc() {
+    fn serve_cli_mark_and_measure_mark_split() {
         let split = super::parse_serve_options(
             &["--mark", "0x2e", "--measure-mark", "0x2f"].map(std::ffi::OsString::from),
         )
@@ -49563,7 +49556,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn discovery_diagnostic_snapshot_count_matches_d2o_queued_quic_snapshot_rule() {
+    fn discovery_diagnostic_snapshot_count_queued_quic_snapshot_rule() {
         let target = |name: &str, shape| DiscoveryTarget {
             tcp_profile: 0,
             host: name.into(),
@@ -49669,11 +49662,11 @@ mod tests {
     #[test]
     fn on_suspect_watching_planned_no_arms_shape_like_c() {
         use super::{Catalog, ControlClient, R2oCleanHandshakeCache, R2oTcpHelloCache};
-        use r2k_core::control::{
+        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
+        use r2o_core::control::{
             ACK_OK, COMMAND_ARM_SHAPE, HelloEvent, KEY_LEN, LEGACY_PLANNED_NO, LegacySuspectEvent,
             encode_ack, read_frame,
         };
-        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
@@ -49784,12 +49777,12 @@ mod tests {
             Catalog, ControlClient, DiscoveryWorker, R2oCleanHandshakeCache,
             R2oDiscoveryCooldownKey, R2oTcpHelloCache, SHAPE_MODERN, r2o_discovery_failure_key,
         };
-        use r2k_core::control::{
+        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_core::control::{
             ACK_OK, COMMAND_ARM_SHAPE, HelloEvent, KEY_LEN, LEGACY_PLANNED_NO, LEGACY_PLANNED_YES,
             LegacySuspectEvent, encode_ack, read_frame,
         };
-        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
-        use r2o_controller::discovery::DiscoveryTarget;
         use std::io::Write;
         use std::os::unix::net::UnixStream;
         use std::time::{Duration, Instant};
@@ -50240,7 +50233,7 @@ mod tests {
             (
                 "watch_planned_unknown_stop",
                 1,
-                r2k_core::control::LEGACY_PLANNED_UNKNOWN,
+                r2o_core::control::LEGACY_PLANNED_UNKNOWN,
                 false,
                 LEGACY_PLANNED_NO,
                 true,
@@ -50251,7 +50244,7 @@ mod tests {
             (
                 "watch_planned_unknown_late_recheck",
                 5,
-                r2k_core::control::LEGACY_PLANNED_UNKNOWN,
+                r2o_core::control::LEGACY_PLANNED_UNKNOWN,
                 false,
                 LEGACY_PLANNED_NO,
                 true,
@@ -50262,7 +50255,7 @@ mod tests {
             (
                 "planned_unknown_fresh_queue",
                 1,
-                r2k_core::control::LEGACY_PLANNED_UNKNOWN,
+                r2o_core::control::LEGACY_PLANNED_UNKNOWN,
                 false,
                 LEGACY_PLANNED_NO,
                 false,
@@ -50728,8 +50721,8 @@ mod tests {
     fn quic_candidate_trials_use_fresh_conntrack_tuples() {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let endpoint = server.local_addr().unwrap();
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial[..]]).unwrap();
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial[..]]).unwrap();
         let mut probes = Vec::new();
 
         let first =
@@ -50775,10 +50768,10 @@ mod tests {
         client.record_http_binding_acknowledgement(
             &set,
             COMMAND_SET_NAME,
-            r2k_core::control::Ack {
+            r2o_core::control::Ack {
                 command: COMMAND_SET_NAME,
                 ok: true,
-                reason: r2k_core::control::ACK_OK,
+                reason: r2o_core::control::ACK_OK,
                 trial_id: None,
                 area_id: None,
                 binding_context: Some(first_binding),
@@ -50802,10 +50795,10 @@ mod tests {
         client.record_http_binding_acknowledgement(
             &set,
             COMMAND_SET_NAME,
-            r2k_core::control::Ack {
+            r2o_core::control::Ack {
                 command: COMMAND_SET_NAME,
                 ok: true,
-                reason: r2k_core::control::ACK_OK,
+                reason: r2o_core::control::ACK_OK,
                 trial_id: None,
                 area_id: None,
                 binding_context: Some(second_binding),
@@ -50821,11 +50814,11 @@ mod tests {
         let delete = encode_delete_name("example.com", 6, SHAPE_HTTP, 4).unwrap();
         client.record_http_binding_acknowledgement(
             &delete,
-            r2k_core::control::COMMAND_DEL_NAME,
-            r2k_core::control::Ack {
-                command: r2k_core::control::COMMAND_DEL_NAME,
+            r2o_core::control::COMMAND_DEL_NAME,
+            r2o_core::control::Ack {
+                command: r2o_core::control::COMMAND_DEL_NAME,
                 ok: true,
-                reason: r2k_core::control::ACK_OK,
+                reason: r2o_core::control::ACK_OK,
                 trial_id: None,
                 area_id: None,
                 binding_context: None,
@@ -50937,7 +50930,7 @@ mod tests {
         let mut bypass_names = Vec::new();
         for (_, bytes) in &compiled.commands {
             let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
-            if frame.kind == r2k_core::control::COMMAND_SET_BYPASS {
+            if frame.kind == r2o_core::control::COMMAND_SET_BYPASS {
                 let name_len = usize::from(frame.body[0]);
                 if frame.body.len() >= name_len + 1 {
                     bypass_names
@@ -51567,7 +51560,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn http_record_and_queue_caps_match_d2o_storage_limits() {
+    fn http_record_and_queue_caps_match_storage_limits() {
         let mut cache = super::HttpSearchRecordCache::default();
         for index in 0..(super::R2O_HTTP_RECORD_MAX_ITEMS + 25) {
             cache.record_name(&format!("host{index}.example"), 4);
@@ -51723,7 +51716,7 @@ mod tests {
         let mut bypass = false;
         for (_, bytes) in &compiled.commands {
             let frame = read_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap();
-            if frame.kind != r2k_core::control::COMMAND_SET_BYPASS {
+            if frame.kind != r2o_core::control::COMMAND_SET_BYPASS {
                 continue;
             }
             let name_len = usize::from(frame.body[0]);
@@ -51790,7 +51783,7 @@ mod tests {
             peer.write_all(&encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
             let command = read_frame(&mut peer).unwrap();
-            assert_eq!(command.kind, r2k_core::control::COMMAND_SET_BYPASS);
+            assert_eq!(command.kind, r2o_core::control::COMMAND_SET_BYPASS);
             let area_id: [u8; 16] = command.body[command.body.len() - 16..].try_into().unwrap();
             let mut stale_id = area_id;
             stale_id[0] ^= 0xff;
@@ -51799,9 +51792,9 @@ mod tests {
                 body[0] = 4;
                 body.extend_from_slice(&command.kind.to_be_bytes());
                 body.push(1);
-                body.push(r2k_core::control::ACK_OK);
+                body.push(r2o_core::control::ACK_OK);
                 body.extend_from_slice(&id);
-                encode_frame(r2k_core::control::EVENT_ACK, &body).unwrap()
+                encode_frame(r2o_core::control::EVENT_ACK, &body).unwrap()
             };
             peer.write_all(&area_ack(stale_id)).unwrap();
             std::thread::sleep(Duration::from_millis(300));
@@ -51810,7 +51803,7 @@ mod tests {
         });
 
         let mut catalog = Catalog::parse(include_bytes!(
-            "../tests/fixtures/d2o_catalog_sync_area_pending.json"
+            "../tests/fixtures/catalog_sync_area_pending.json"
         ))
         .unwrap();
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
@@ -51881,7 +51874,7 @@ mod tests {
             read_frame(&mut peer).unwrap().kind
         });
         let mut catalog = Catalog::parse(include_bytes!(
-            "../tests/fixtures/d2o_catalog_sync_area_pending.json"
+            "../tests/fixtures/catalog_sync_area_pending.json"
         ))
         .unwrap();
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
@@ -51915,7 +51908,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             server.join().unwrap(),
-            r2k_core::control::COMMAND_SET_BYPASS
+            r2o_core::control::COMMAND_SET_BYPASS
         );
         std::fs::remove_file(socket_path).unwrap();
         println!(
@@ -51952,9 +51945,9 @@ mod tests {
             peer.write_all(&encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
             let install = read_frame(&mut peer).unwrap();
-            assert_eq!(install.kind, r2k_core::control::COMMAND_SET_SUFFIX);
+            assert_eq!(install.kind, r2o_core::control::COMMAND_SET_SUFFIX);
             let delete = read_frame(&mut peer).unwrap();
-            assert_eq!(delete.kind, r2k_core::control::COMMAND_DEL_SUFFIX);
+            assert_eq!(delete.kind, r2o_core::control::COMMAND_DEL_SUFFIX);
             super::encode_frame(delete.kind, &delete.body).unwrap()
         });
 
@@ -51967,7 +51960,7 @@ mod tests {
         let migrated = directory.join("r2o.json");
         std::fs::write(
             &donor,
-            include_bytes!("../tests/fixtures/d2o_catalog_sync_area_timeout.json"),
+            include_bytes!("../tests/fixtures/catalog_sync_area_timeout.json"),
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 1).unwrap());
@@ -52024,7 +52017,7 @@ mod tests {
         assert!(delete_pending);
         assert_eq!(
             cursor.pending_area_ack.as_ref().unwrap().expected,
-            r2k_core::control::COMMAND_DEL_SUFFIX
+            r2o_core::control::COMMAND_DEL_SUFFIX
         );
     }
 
@@ -52047,7 +52040,7 @@ mod tests {
         let migrated = directory.join("r2o.json");
         std::fs::write(
             &donor,
-            include_bytes!("../tests/fixtures/d2o_catalog_sync_area_delete_order.json"),
+            include_bytes!("../tests/fixtures/catalog_sync_area_delete_order.json"),
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 1).unwrap());
@@ -52064,9 +52057,9 @@ mod tests {
             for index in 0..6 {
                 let frame = read_frame(&mut peer).unwrap();
                 if index < 3 {
-                    assert_eq!(frame.kind, r2k_core::control::COMMAND_SET_SUFFIX);
+                    assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_SUFFIX);
                 } else {
-                    assert_eq!(frame.kind, r2k_core::control::COMMAND_DEL_SUFFIX);
+                    assert_eq!(frame.kind, r2o_core::control::COMMAND_DEL_SUFFIX);
                     let name_len = usize::from(frame.body[0]);
                     let name = std::str::from_utf8(&frame.body[1..1 + name_len]).unwrap();
                     deletes.push((
@@ -52079,9 +52072,9 @@ mod tests {
                 body[0] = 4;
                 body.extend_from_slice(&frame.kind.to_be_bytes());
                 body.push(1);
-                body.push(r2k_core::control::ACK_OK);
+                body.push(r2o_core::control::ACK_OK);
                 body.extend_from_slice(&area_id);
-                peer.write_all(&encode_frame(r2k_core::control::EVENT_ACK, &body).unwrap())
+                peer.write_all(&encode_frame(r2o_core::control::EVENT_ACK, &body).unwrap())
                     .unwrap();
             }
             deletes
@@ -52164,7 +52157,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn catalog_sync_real_donor_skip_count_matches_d2o_ordering() {
+    fn catalog_sync_real_donor_skip_count_ordering() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -52208,7 +52201,7 @@ mod tests {
         let migrated = directory.join("r2o.json");
         std::fs::write(
             &donor,
-            include_bytes!("../tests/fixtures/d2o_catalog_sync_wire.json"),
+            include_bytes!("../tests/fixtures/catalog_sync_wire.json"),
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 100).unwrap());
@@ -52239,12 +52232,12 @@ mod tests {
                 let name_len = usize::from(frame.body[0]);
                 let name = std::str::from_utf8(&frame.body[1..1 + name_len]).unwrap();
                 let command = match frame.kind {
-                    r2k_core::control::COMMAND_DEL_NAME => "DEL_NAME",
+                    r2o_core::control::COMMAND_DEL_NAME => "DEL_NAME",
                     COMMAND_SET_NAME => "SET_NAME",
                     kind => panic!("unexpected command {kind:#06x}"),
                 };
                 operations.push(format!("D2O_CATALOG_OP={command}:{name}"));
-                peer.write_all(&encode_ack(frame.kind, true, r2k_core::control::ACK_OK).unwrap())
+                peer.write_all(&encode_ack(frame.kind, true, r2o_core::control::ACK_OK).unwrap())
                     .unwrap();
             }
             operations
@@ -52296,7 +52289,7 @@ mod tests {
         let migrated = directory.join("r2o.json");
         std::fs::write(
             &donor,
-            include_bytes!("../tests/fixtures/d2o_catalog_sync_batch.json"),
+            include_bytes!("../tests/fixtures/catalog_sync_batch.json"),
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 100).unwrap());
@@ -52415,7 +52408,7 @@ mod tests {
                         plans: vec![plan(2)],
                         bindings: vec![
                             older_modern,
-                            binding("plan-test", r2k_core::control::SHAPE_LEGACY, 4, 100),
+                            binding("plan-test", r2o_core::control::SHAPE_LEGACY, 4, 100),
                             binding("plan-test", SHAPE_MODERN, 6, 100),
                         ],
                         ..BoxRecord::default()
@@ -52589,7 +52582,7 @@ mod tests {
                 assert_eq!(binding.recheck_since, Some(100));
                 assert_eq!(
                     read_frame(&mut std::io::Cursor::new(cleanup)).unwrap().kind,
-                    r2k_core::control::COMMAND_DEL_NAME
+                    r2o_core::control::COMMAND_DEL_NAME
                 );
             }
         }
@@ -52737,13 +52730,13 @@ mod tests {
         assert_eq!(compiled.commands.len(), 1);
         assert_eq!(compiled.skipped, 0);
         let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
-        assert_eq!(command.kind, r2k_core::control::COMMAND_SET_ADDR);
+        assert_eq!(command.kind, r2o_core::control::COMMAND_SET_ADDR);
         assert_eq!(command.body[0], 4);
         assert_eq!(&command.body[1..5], &[198, 51, 100, 8]);
         assert_eq!(command.body[17], SHAPE_QUIC);
         let plan = Plan::parse(&command.body[18..]).unwrap();
         assert_eq!(plan.transport, 17);
-        assert_eq!(plan.proto, r2k_core::plan::PROTO_QUIC);
+        assert_eq!(plan.proto, r2o_core::plan::PROTO_QUIC);
     }
 
     #[cfg(unix)]
@@ -52771,8 +52764,8 @@ mod tests {
                     transport: 6,
                     family: 4,
                     shape: SHAPE_MODERN,
-                    tcp_profile: r2k_core::control::TCP_PROFILE_TS,
-                    verified_by: super::R2O_D2K_VERBY_PROBE_HANDSHAKE,
+                    tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+                    verified_by: super::R2O_VERBY_PROBE_HANDSHAKE,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -52781,30 +52774,30 @@ mod tests {
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.commands.len(), 1);
         let frame = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
-        assert_eq!(frame.kind, r2k_core::control::COMMAND_SET_ADDR);
-        assert_eq!(frame.body[17], r2k_core::control::SHAPE_MODERN_TS);
-        let plan = r2k_core::plan::Plan::parse_wire(&frame.body[18..]).unwrap();
+        assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_ADDR);
+        assert_eq!(frame.body[17], r2o_core::control::SHAPE_MODERN_TS);
+        let plan = r2o_core::plan::Plan::parse_wire(&frame.body[18..]).unwrap();
         assert_eq!(plan.id[15], 1);
 
         // Независимый TCP-профиль не вытесняется более свежим соседним.
-        catalog.boxes[0].bindings[0].tcp_profile = r2k_core::control::TCP_PROFILE_NO_TS;
+        catalog.boxes[0].bindings[0].tcp_profile = r2o_core::control::TCP_PROFILE_NO_TS;
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.commands.len(), 2);
 
         // Тот же профиль на разных серверных портах тоже независим.
-        catalog.boxes[0].bindings[0].tcp_profile = r2k_core::control::TCP_PROFILE_TS;
+        catalog.boxes[0].bindings[0].tcp_profile = r2o_core::control::TCP_PROFILE_TS;
         catalog.boxes[0].bindings[0].port = 443;
         catalog.boxes[1].bindings[0].port = 8443;
         let compiled = catalog_commands(&catalog).unwrap();
         let mut endpoints = Vec::new();
         for (_, bytes) in compiled.commands {
             let frame = read_frame(&mut bytes.as_slice()).unwrap();
-            assert_eq!(frame.kind, r2k_core::control::COMMAND_SET_ENDPOINT);
-            let (endpoint, shape) = r2k_core::control::decode_endpoint_key(
-                &frame.body[..r2k_core::control::ENDPOINT_KEY_LEN],
+            assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_ENDPOINT);
+            let (endpoint, shape) = r2o_core::control::decode_endpoint_key(
+                &frame.body[..r2o_core::control::ENDPOINT_KEY_LEN],
             )
             .unwrap();
-            assert_eq!(shape, r2k_core::control::SHAPE_MODERN_TS);
+            assert_eq!(shape, r2o_core::control::SHAPE_MODERN_TS);
             endpoints.push(endpoint.port());
         }
         assert_eq!(endpoints, [443, 8443]);
@@ -52822,7 +52815,7 @@ mod tests {
                 endpoint: endpoint.into(),
                 family,
                 shape: SHAPE_MODERN,
-                tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+                tcp_profile: r2o_core::control::TCP_PROFILE_TS,
             };
             let mut catalog = Catalog {
                 boxes: vec![BoxRecord {
@@ -52843,17 +52836,17 @@ mod tests {
                 &mut catalog,
                 &target,
                 "plan",
-                super::R2O_D2K_VERBY_PROBE_HANDSHAKE,
+                super::R2O_VERBY_PROBE_HANDSHAKE,
             );
             assert_eq!(catalog.boxes[0].bindings[0].verified_by, 5);
             let (bytes, command) =
-                super::r2o_target_delete_command(&target, 6, r2k_core::control::SHAPE_MODERN_TS)
+                super::r2o_target_delete_command(&target, 6, r2o_core::control::SHAPE_MODERN_TS)
                     .unwrap();
             let frame = read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
-            assert_eq!(command, r2k_core::control::COMMAND_DEL_ADDR);
+            assert_eq!(command, r2o_core::control::COMMAND_DEL_ADDR);
             assert_eq!(frame.kind, command);
             assert_eq!(frame.body[0], family);
-            assert_eq!(frame.body[17], r2k_core::control::SHAPE_MODERN_TS);
+            assert_eq!(frame.body[17], r2o_core::control::SHAPE_MODERN_TS);
         }
     }
 
@@ -52910,13 +52903,13 @@ mod tests {
         for (_, bytes) in &compiled.commands {
             let frame = read_frame(&mut std::io::Cursor::new(bytes)).unwrap();
             match frame.kind {
-                r2k_core::control::COMMAND_SET_ADDR => {
+                r2o_core::control::COMMAND_SET_ADDR => {
                     assert_eq!(frame.body[0], 4);
                     assert_eq!(&frame.body[1..5], &[198, 51, 100, 7]);
                     assert_eq!(frame.body[17], SHAPE_MODERN);
                     saw_addr = true;
                 }
-                r2k_core::control::COMMAND_SET_NAME => {
+                r2o_core::control::COMMAND_SET_NAME => {
                     let name_len = usize::from(frame.body[0]);
                     assert_eq!(&frame.body[1..1 + name_len], b"old.example");
                     assert_eq!(frame.body[1 + name_len], super::SHAPE_GRANDFATHER);
@@ -52940,7 +52933,7 @@ mod tests {
                     enabled: true,
                     ..Default::default()
                 }],
-                bindings: (r2k_core::control::SHAPE_MODERN_NO_TS..=r2k_core::control::SHAPE_ECH_TS)
+                bindings: (r2o_core::control::SHAPE_MODERN_NO_TS..=r2o_core::control::SHAPE_ECH_TS)
                     .map(|shape| Binding {
                         kind: "name".into(),
                         target: format!("profile-{shape}.example"),
@@ -52984,18 +52977,18 @@ mod tests {
             peer.write_all(&encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
             let command = read_frame(&mut peer).unwrap();
-            assert_eq!(command.kind, r2k_core::control::COMMAND_SET_SUFFIX);
+            assert_eq!(command.kind, r2o_core::control::COMMAND_SET_SUFFIX);
             let area_id: [u8; 16] = command.body[command.body.len() - 16..].try_into().unwrap();
             let mut stale_id = area_id;
             stale_id[0] ^= 0xff;
             let area_ack = |id: [u8; 16]| {
-                let mut body = vec![0; r2k_core::control::KEY_LEN];
+                let mut body = vec![0; r2o_core::control::KEY_LEN];
                 body[0] = 4;
                 body.extend_from_slice(&command.kind.to_be_bytes());
                 body.push(0);
-                body.push(r2k_core::control::ACK_BAD_PLAN);
+                body.push(r2o_core::control::ACK_BAD_PLAN);
                 body.extend_from_slice(&id);
-                encode_frame(r2k_core::control::EVENT_ACK, &body).unwrap()
+                encode_frame(r2o_core::control::EVENT_ACK, &body).unwrap()
             };
             peer.write_all(&area_ack(stale_id)).unwrap();
             peer.write_all(&area_ack(area_id)).unwrap();
@@ -53095,8 +53088,8 @@ mod tests {
     }
 
     fn r2o_test_quic_initial_snapshot() -> Vec<u8> {
-        r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&include_bytes!(
-            "../../r2k-core/tests/fixtures/quic_v1_initial.bin"
+        r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&include_bytes!(
+            "../../r2o-core/tests/fixtures/quic_v1_initial.bin"
         )[..]])
         .unwrap()
     }
@@ -53129,7 +53122,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn короткий_http3_контроль_использует_d2o_случайный_путь() {
+    fn короткий_http3_контроль_использует_случайный_путь() {
         let path = super::r2o_quic_short_control_path().unwrap();
         assert_eq!(path.len(), 13);
         assert!(path.starts_with("/d2k-"));
@@ -53169,7 +53162,7 @@ mod tests {
             handshake.len() as u8,
         ];
         record.extend_from_slice(&handshake);
-        assert!(r2k_core::tls::parse(&record).ech_offer);
+        assert!(r2o_core::tls::parse(&record).ech_offer);
         assert!(super::Trigger::tls_client_hello("example.com", &record).is_ok());
         record
     }
@@ -53178,9 +53171,9 @@ mod tests {
         let profile =
             r2o_controller::quic_replay::r2o_quic_profile_snapshot(Some("media.example.net"))
                 .unwrap();
-        let parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(&profile).unwrap();
+        let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(&profile).unwrap();
         let mut client_hello =
-            r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(parsed.datagrams())
+            r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(parsed.datagrams())
                 .unwrap();
         let mut offset = 4 + 2 + 32;
         offset += 1 + usize::from(client_hello[offset]);
@@ -53205,8 +53198,8 @@ mod tests {
         client_hello[2] = (handshake_length >> 8) as u8;
         client_hello[3] = handshake_length as u8;
 
-        let initial = r2k_core::quic::r2k_quic_initial_build(&client_hello, &[7; 8], 1200).unwrap();
-        r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial]).unwrap()
+        let initial = r2o_core::quic::r2o_quic_initial_build(&client_hello, &[7; 8], 1200).unwrap();
+        r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial]).unwrap()
     }
 
     #[cfg(unix)]
@@ -53285,7 +53278,7 @@ mod tests {
         };
         let mqtt = hello(Some("mqtt"));
         let http = hello(Some("h2"));
-        // C `d2k_hello_alpn` rc 0: клиент без ALPN повторяется как есть.
+        // Клиент без ALPN повторяется как есть.
         // Это не то же самое, что «ALPN не разобрался»: пустой список
         // разрешён, а битый ClientHello — нет.
         let no_alpn = hello(None);
@@ -53347,7 +53340,7 @@ mod tests {
         key[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
         key[35..37].copy_from_slice(&443_u16.to_be_bytes());
         key[37] = 6;
-        let shape = r2k_core::control::ClientShapeEvent {
+        let shape = r2o_core::control::ClientShapeEvent {
             key,
             host: b"example.com".to_vec(),
             shape: SHAPE_ECH_TCP,
@@ -53523,8 +53516,8 @@ mod tests {
             )
             .unwrap();
         };
-        let applied_event = |key: [u8; r2k_core::control::KEY_LEN], plan_id: [u8; 16]| {
-            r2k_core::control::AppliedEvent {
+        let applied_event = |key: [u8; r2o_core::control::KEY_LEN], plan_id: [u8; 16]| {
+            r2o_core::control::AppliedEvent {
                 key,
                 plan_id,
                 trial_id,
@@ -53532,8 +53525,8 @@ mod tests {
                 binding: Default::default(),
             }
         };
-        let exchange_event = |key: [u8; r2k_core::control::KEY_LEN], server_hello: bool| {
-            r2k_core::control::R2oTcpExchangeEvent {
+        let exchange_event = |key: [u8; r2o_core::control::KEY_LEN], server_hello: bool| {
+            r2o_core::control::R2oTcpExchangeEvent {
                 key,
                 first_record_type: 22,
                 bytes_after_client_hello: 64,
@@ -53861,7 +53854,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_scheduler_challenge_cooldown_matches_donor() {
+    fn scheduler_challenge_cooldown_matches_donor() {
         let mut worker = r2o_test_discovery_worker_without_threads();
         let now = std::time::Instant::now();
         let tcp4 = DiscoveryTarget {
@@ -54585,7 +54578,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_scheduler_dead_address_matches_donor() {
+    fn scheduler_dead_address_matches_donor() {
         let now = std::time::Instant::now();
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -55258,13 +55251,13 @@ mod tests {
 
     #[test]
     fn legacy_exchange_clean_handshake_requires_parsed_server_hello() {
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[37] = 6;
         let event = |server_hello, seen_types, planned, transport| {
             let mut key = key;
             key[37] = transport;
-            r2k_core::control::LegacyExchangeEvent {
+            r2o_core::control::LegacyExchangeEvent {
                 key,
                 first_record_type: 23,
                 seen_types,
@@ -55277,41 +55270,41 @@ mod tests {
         assert!(super::r2o_legacy_exchange_is_clean(&event(
             true,
             0,
-            r2k_core::control::LEGACY_PLANNED_NO,
+            r2o_core::control::LEGACY_PLANNED_NO,
             6
         )));
         assert!(!super::r2o_legacy_exchange_is_clean(&event(
             false,
             0b1000,
-            r2k_core::control::LEGACY_PLANNED_NO,
+            r2o_core::control::LEGACY_PLANNED_NO,
             6
         )));
         assert!(!super::r2o_legacy_exchange_is_clean(&event(
             true,
             0,
-            r2k_core::control::LEGACY_PLANNED_YES,
+            r2o_core::control::LEGACY_PLANNED_YES,
             6
         )));
         assert!(!super::r2o_legacy_exchange_is_clean(&event(
             true,
             0,
-            r2k_core::control::LEGACY_PLANNED_NO,
+            r2o_core::control::LEGACY_PLANNED_NO,
             17
         )));
     }
 
     #[test]
     fn ev_outer_appdata_matches_c_mask_vectors() {
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[37] = 6;
-        let event = |seen_types| r2k_core::control::LegacyExchangeEvent {
+        let event = |seen_types| r2o_core::control::LegacyExchangeEvent {
             key,
             first_record_type: 21,
             seen_types,
             num: 512,
             server_hello: false,
-            planned: r2k_core::control::LEGACY_PLANNED_NO,
+            planned: r2o_core::control::LEGACY_PLANNED_NO,
         };
         // Векторы core/test_link.c:489-510.
         const APP_DATA: u8 = 1 << (23 - 20);
@@ -55358,10 +55351,10 @@ mod tests {
     #[test]
     fn outer_appdata_followup_matches_c() {
         use super::{R2oRecentTcpNameCache, SHAPE_MODERN, r2o_handle_outer_appdata_followup};
-        use r2k_core::control::{
+        use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_core::control::{
             HelloEvent, KEY_LEN, LEGACY_PLANNED_NO, LEGACY_PLANNED_YES, LegacyExchangeEvent,
         };
-        use r2o_controller::discovery::DiscoveryTarget;
 
         fn flow_key(family: u8, client_port: u16) -> [u8; KEY_LEN] {
             let mut key = [0_u8; KEY_LEN];
@@ -55831,7 +55824,7 @@ mod tests {
         flow_key[33..35].copy_from_slice(&45_000_u16.to_be_bytes());
         flow_key[35..37].copy_from_slice(&443_u16.to_be_bytes());
         flow_key[37] = 6;
-        let shape = r2k_core::control::ClientShapeEvent {
+        let shape = r2o_core::control::ClientShapeEvent {
             key: flow_key,
             host: target.host.as_bytes().to_vec(),
             shape: SHAPE_MODERN,
@@ -56009,7 +56002,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_ech_input_ring_matches_c() {
+    fn ech_input_ring_matches_c() {
         let mut worker = r2o_test_discovery_worker_without_threads();
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
@@ -56035,7 +56028,7 @@ mod tests {
             .get(&key)
             .cloned()
             .unwrap_or_default();
-        let ech_offer = r2k_core::tls::parse(&adopted).ech_offer;
+        let ech_offer = r2o_core::tls::parse(&adopted).ech_offer;
         let opts_known = worker
             .client_tcp_timestamps
             .lock()
@@ -56056,7 +56049,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_doq_direct_clear_state_matches_c() {
+    fn doq_direct_clear_state_matches_c() {
         use r2o_controller::catalog::{Binding, BoxRecord, Catalog};
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
@@ -56243,7 +56236,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_quic_named_multi_state_matches_c() {
+    fn quic_named_multi_state_matches_c() {
         let now = std::time::Instant::now();
         let mut cache = super::R2oQuicNamedCache::default();
         cache.note("named.example", 4, false, b"init", now);
@@ -56318,7 +56311,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_verdict_to_plans_order_matches_c() {
+    fn verdict_to_plans_order_matches_c() {
         use r2o_controller::classify::Verdict;
 
         fn hex(bytes: &[u8]) -> String {
@@ -56364,7 +56357,7 @@ mod tests {
             r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(&[]);
         let mut plans = Vec::new();
         while plans.len() < 8 {
-            let Some(plan) = fallback.next(r2k_core::control::SHAPE_MODERN, 0) else {
+            let Some(plan) = fallback.next(r2o_core::control::SHAPE_MODERN, 0) else {
                 break;
             };
             plans.push(plan);
@@ -56466,14 +56459,14 @@ mod tests {
                        server_port: u16,
                        transport: u8,
                        family: u8| {
-            let mut key = [0_u8; r2k_core::control::KEY_LEN];
+            let mut key = [0_u8; r2o_core::control::KEY_LEN];
             key[0] = family;
             key[1..5].copy_from_slice(&[192, 0, 2, 10]);
             key[17..21].copy_from_slice(&server_ip);
             key[33..35].copy_from_slice(&client_port.to_be_bytes());
             key[35..37].copy_from_slice(&server_port.to_be_bytes());
             key[37] = transport;
-            let event = r2k_core::control::AppliedEvent {
+            let event = r2o_core::control::AppliedEvent {
                 key,
                 plan_id: plan_override,
                 trial_id: trial_override,
@@ -56556,7 +56549,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_clean_handshake_suppression_matches_c() {
+    fn clean_handshake_suppression_matches_c() {
         let now = std::time::Instant::now();
         let server = "198.51.100.80:443".parse().unwrap();
         let client_a = ("192.0.2.10".parse().unwrap(), server);
@@ -56778,7 +56771,7 @@ mod tests {
             host: "cloudflare-ech.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_ECH_TCP,
+            shape: r2o_core::control::SHAPE_ECH_TCP,
         };
         let hello = |name: &[u8], server: [u8; 4], port: u16| {
             let mut key = [0; KEY_LEN];
@@ -56822,7 +56815,7 @@ mod tests {
     #[test]
     fn recent_tcp_name_ring_remember_and_recall_match_c() {
         fn hello(port: u16, name: &[u8]) -> HelloEvent {
-            let mut key = [0; r2k_core::control::KEY_LEN];
+            let mut key = [0; r2o_core::control::KEY_LEN];
             key[0] = 4;
             key[1..5].copy_from_slice(&[192, 0, 2, 10]);
             key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -56871,7 +56864,7 @@ mod tests {
     }
 
     #[test]
-    fn say_quiet_differential_matches_c() {
+    fn say_quiet_regression() {
         fn emit(
             log: &mut super::R2oQuietLog,
             key: &str,
@@ -56931,11 +56924,11 @@ mod tests {
     }
 
     #[test]
-    fn remember_recall_differential_matches_c() {
+    fn remember_recall_regression() {
         use std::fmt::Write as _;
 
         fn hello(port: u16, name: &[u8]) -> HelloEvent {
-            let mut key = [0; r2k_core::control::KEY_LEN];
+            let mut key = [0; r2o_core::control::KEY_LEN];
             key[0] = 4;
             key[1..5].copy_from_slice(&[192, 0, 2, 10]);
             key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -57018,7 +57011,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_ech_rr_cache_matches_c() {
+    fn ech_rr_cache_matches_c() {
         let now = std::time::Instant::now();
         let config = r2o_controller::ech::R2oEchConfig {
             public_name: "public.example".into(),
@@ -57679,7 +57672,7 @@ mod tests {
             enabled: true,
             transport: 6,
             family: 4,
-            shape: r2k_core::control::SHAPE_HTTP,
+            shape: r2o_core::control::SHAPE_HTTP,
             ..Default::default()
         };
         let mut catalog = r2o_controller::catalog::Catalog::default();
@@ -57717,7 +57710,7 @@ mod tests {
             enabled: true,
             transport: 6,
             family: 4,
-            shape: r2k_core::control::SHAPE_HTTP,
+            shape: r2o_core::control::SHAPE_HTTP,
             confirmed: 1_700_000_000,
             ..Default::default()
         };
@@ -57872,12 +57865,12 @@ mod tests {
         key[33..35].copy_from_slice(&41_000_u16.to_be_bytes());
         key[35..37].copy_from_slice(&443_u16.to_be_bytes());
         key[37] = 6;
-        let event = r2k_core::control::AppliedEvent {
+        let event = r2o_core::control::AppliedEvent {
             key,
             plan_id,
             trial_id: [0; 16],
             execution_id: 7,
-            binding: r2k_core::control::BindingContext {
+            binding: r2o_core::control::BindingContext {
                 generation: 1,
                 kind: 1,
                 family: 4,
@@ -57898,7 +57891,7 @@ mod tests {
 
         let mut legacy = event.clone();
         legacy.execution_id = 0;
-        legacy.binding = r2k_core::control::BindingContext {
+        legacy.binding = r2o_core::control::BindingContext {
             generation: 0,
             kind: 0,
             family: 0,
@@ -57947,12 +57940,12 @@ mod tests {
         key6[33..35].copy_from_slice(&41_000_u16.to_be_bytes());
         key6[35..37].copy_from_slice(&443_u16.to_be_bytes());
         key6[37] = 6;
-        let event6 = r2k_core::control::AppliedEvent {
+        let event6 = r2o_core::control::AppliedEvent {
             key: key6,
             plan_id,
             trial_id: [0; 16],
             execution_id: 7,
-            binding: r2k_core::control::BindingContext {
+            binding: r2o_core::control::BindingContext {
                 generation: 1,
                 kind: 1,
                 family: 6,
@@ -58110,8 +58103,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn d2o_legacy_applied_frame_matches_donor_flow_proof() {
-        let line = include_str!("../../r2k-core/tests/fixtures/d2o_control_events.hex")
+    fn legacy_applied_frame_matches_donor_flow_proof() {
+        let line = include_str!("../../r2o-core/tests/fixtures/control_events.hex")
             .lines()
             .find(|line| line.starts_with("APPLIED "))
             .unwrap();
@@ -58123,7 +58116,7 @@ mod tests {
             .map(|offset| u8::from_str_radix(&wire_hex[offset..offset + 2], 16).unwrap())
             .collect::<Vec<_>>();
         let frame = read_frame(&mut std::io::Cursor::new(wire)).unwrap();
-        let event = r2k_core::control::decode_applied(&frame).unwrap();
+        let event = r2o_core::control::decode_applied(&frame).unwrap();
         let target = DiscoveryTarget {
             tcp_profile: 0,
             host: "legacy.example".into(),
@@ -58293,8 +58286,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn measured_recipe_remeasures_a_new_name_and_send_cap() {
-        use r2k_core::control::SHAPE_MODERN;
         use r2o_controller::tcp_order::Order;
+        use r2o_core::control::SHAPE_MODERN;
 
         let target = |host: &str| r2o_controller::discovery::DiscoveryTarget {
             host: host.into(),
@@ -58305,7 +58298,7 @@ mod tests {
         };
         let first = target("recipe-first.example");
         let first_hello = r2o_controller::hello::modern_client_hello(&first.host).unwrap();
-        let first_sni = r2k_core::tls::complete_sni(&first_hello).unwrap();
+        let first_sni = r2o_core::tls::complete_sni(&first_hello).unwrap();
         let cut = first_sni.start + 1;
         let measured = super::r2o_discovery_measured_split_plan(
             super::Verdict::Prefix,
@@ -58327,10 +58320,10 @@ mod tests {
 
         let second = target("recipe-second-with-a-longer-name.example");
         let second_hello = r2o_controller::hello::modern_client_hello(&second.host).unwrap();
-        let second_sni = r2k_core::tls::complete_sni(&second_hello).unwrap();
+        let second_sni = r2o_core::tls::complete_sni(&second_hello).unwrap();
         let text = recipe.materialize(&second, &second_hello, 1500).unwrap();
         let plan =
-            r2k_core::plan::Plan::parse(&r2o_controller::plan_text::compile_text(&text).unwrap())
+            r2o_core::plan::Plan::parse(&r2o_controller::plan_text::compile_text(&text).unwrap())
                 .unwrap();
         assert_eq!(plan.splits[0].offset as usize, second_sni.start + 1);
         assert_eq!(plan.tcp_order.as_ref().unwrap().segments, [1, 2]);
@@ -58450,7 +58443,7 @@ mod tests {
         body[KEY_LEN..KEY_LEN + 4].copy_from_slice(&7_u32.to_be_bytes());
         client
             .queue_async_frame(Frame {
-                kind: r2k_core::control::EVENT_STATS,
+                kind: r2o_core::control::EVENT_STATS,
                 body,
             })
             .unwrap();
@@ -58461,7 +58454,7 @@ mod tests {
         assert!(
             client
                 .queue_async_frame(Frame {
-                    kind: r2k_core::control::EVENT_STATS,
+                    kind: r2o_core::control::EVENT_STATS,
                     body: malformed
                 })
                 .is_err()
@@ -58925,17 +58918,17 @@ mod tests {
         // C `t->ver.replay_proof`/`handshake_proof` → `Binding.verified_by`.
         assert_eq!(
             super::r2o_confirmed_verified_by(&Ok(https_full())),
-            super::R2O_D2K_VERBY_PROBE
+            super::R2O_VERBY_PROBE
         );
         let mut handshake = r2o_test_handshake_result();
         assert_eq!(
             super::r2o_confirmed_verified_by(&Ok(handshake.clone())),
-            super::R2O_D2K_VERBY_PROBE_HANDSHAKE
+            super::R2O_VERBY_PROBE_HANDSHAKE
         );
         handshake.r2o_volume_observation.replay_proof = true;
         assert_eq!(
             super::r2o_confirmed_verified_by(&Ok(handshake)),
-            super::R2O_D2K_VERBY_REPLAY_HANDSHAKE
+            super::R2O_VERBY_REPLAY_HANDSHAKE
         );
 
         // 1. Полный HTTPS + APPLIED, бюджет пройден, вход — байты клиента.
@@ -59255,7 +59248,7 @@ mod tests {
                 search_owned: true,
                 own_first_two: false,
                 ver_status: 200,
-                ver_budget: super::R2O_D2K_CAT_BUDGET_CUT,
+                ver_budget: super::R2O_CAT_BUDGET_CUT,
             },
         );
         let mut partial_outcome = outcome(&t, partial_text);
@@ -59813,21 +59806,21 @@ mod tests {
         for (family, shape, b, sport, installed) in [
             (
                 4_u8,
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 "retire.example",
                 40_123_u16,
                 true,
             ),
             (
                 6,
-                r2k_core::control::SHAPE_LEGACY,
+                r2o_core::control::SHAPE_LEGACY,
                 "retire.example",
                 40_200,
                 true,
             ),
             (
                 4,
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 "retire.example",
                 40_123,
                 false,
@@ -59835,7 +59828,7 @@ mod tests {
         ] {
             if installed {
                 let frame =
-                    r2k_core::control::encode_delete_name_probe(b, shape, family, sport).unwrap();
+                    r2o_core::control::encode_delete_name_probe(b, shape, family, sport).unwrap();
                 let hex = frame
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
@@ -59854,9 +59847,9 @@ mod tests {
     #[test]
     fn trial_retire_question_then_candidate_matches_c() {
         fn frame(port: u16) -> String {
-            r2k_core::control::encode_delete_name_probe(
+            r2o_core::control::encode_delete_name_probe(
                 "retire.example",
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 4,
                 port,
             )
@@ -59897,7 +59890,7 @@ mod tests {
                 [9_u8; 16],
             ),
         ] {
-            let frame = r2k_core::control::encode_delete_addr_probe(
+            let frame = r2o_core::control::encode_delete_addr_probe(
                 source.parse().unwrap(),
                 destination.parse().unwrap(),
                 trial,
@@ -59946,7 +59939,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_next_production_matches_c() {
-        use r2k_core::control::{
+        use r2o_core::control::{
             ADDR_PROBE_LEASE_MAX_MS, COMMAND_SET_ADDR_PROBE, COMMAND_SET_NAME_PROBE,
             encode_set_addr_probe, encode_set_name_probe,
         };
@@ -60020,7 +60013,7 @@ mod tests {
             // C install_next всегда конвертирует текст в D2KP; профиль V22
             // выбирает тот же провод, что у C-оракула.
             let wire_records = super::r2o_plan_records_for_profile(
-                r2k_core::control::WireProfile::V22,
+                r2o_core::control::WireProfile::V22,
                 &prepared.wire_records,
             )
             .unwrap();
@@ -60055,7 +60048,7 @@ mod tests {
             let prepared = super::r2o_prepare_discovery_candidate(target, text).unwrap();
             let plan_id = prepared.plan_id;
             let wire_records = super::r2o_plan_records_for_profile(
-                r2k_core::control::WireProfile::V22,
+                r2o_core::control::WireProfile::V22,
                 &prepared.wire_records,
             )
             .unwrap();
@@ -60289,8 +60282,8 @@ mod tests {
             let mut other_trial = trial_id;
             other_trial[0] ^= 1;
             reply
-                .send(Ok(Some(r2k_core::control::Ack {
-                    command: r2k_core::control::COMMAND_SET_NAME_PROBE,
+                .send(Ok(Some(r2o_core::control::Ack {
+                    command: r2o_core::control::COMMAND_SET_NAME_PROBE,
                     ok: true,
                     reason: 0,
                     trial_id: Some(other_trial),
@@ -60431,7 +60424,7 @@ mod tests {
                         ..
                     } => {
                         let key = super::r2o_ask_flow_key(endpoint.ip(), port, endpoint);
-                        let refusal = r2k_core::control::RefusedEvent {
+                        let refusal = r2o_core::control::RefusedEvent {
                             key: super::r2o_ask_flow_key(endpoint.ip(), port ^ 1, endpoint),
                             code: r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE,
                             plan_id,
@@ -60442,12 +60435,12 @@ mod tests {
                         };
                         let mut other_trial = trial_id;
                         other_trial[0] ^= 1;
-                        super::r2o_note_early_refusal(&r2k_core::control::RefusedEvent {
+                        super::r2o_note_early_refusal(&r2o_core::control::RefusedEvent {
                             key,
                             trial_id: other_trial,
                             ..refusal.clone()
                         });
-                        event = Some(r2k_core::control::AppliedEvent {
+                        event = Some(r2o_core::control::AppliedEvent {
                             key,
                             plan_id,
                             trial_id,
@@ -60608,7 +60601,7 @@ mod tests {
                             ..
                         } => {
                             installed += 1;
-                            event = Some(r2k_core::control::AppliedEvent {
+                            event = Some(r2o_core::control::AppliedEvent {
                                 key: super::r2o_ask_flow_key(endpoint.ip(), port, endpoint),
                                 plan_id,
                                 trial_id,
@@ -60830,7 +60823,7 @@ mod tests {
                 http_search_started: Default::default(),
                 http_acknowledged_bindings: Default::default(),
             };
-            let mut applied = r2k_core::control::AppliedEvent {
+            let mut applied = r2o_core::control::AppliedEvent {
                 key: super::r2o_ask_flow_key(endpoint.ip(), port, endpoint),
                 plan_id,
                 trial_id,
@@ -60877,7 +60870,7 @@ mod tests {
                 false,
                 None,
                 None,
-                r2o_controller::fetch::r2o_d2o_verification_encoding("/"),
+                r2o_controller::fetch::r2o_verification_encoding("/"),
                 super::R2oFamilyTrialBudget::Standalone,
             );
         assert!(fetch.is_err());
@@ -61123,7 +61116,7 @@ mod tests {
             );
             let snapshot = super::r2o_discovery_verify_snapshot(&result, true, true, true);
             assert!(!snapshot.verified);
-            assert_eq!(snapshot.level, r2o_controller::live::D2K_VER_HANDSHAKE);
+            assert_eq!(snapshot.level, r2o_controller::live::R2O_VER_HANDSHAKE);
         }
         fetch.body_bytes = 65_536;
         assert!(super::r2o_named_https_verified(&fetch));
@@ -61173,7 +61166,7 @@ mod tests {
             endpoint: "198.51.100.20:443".into(),
             family: 4,
             shape: SHAPE_MODERN,
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let candidate = super::R2oFamilyRecoveryCandidate {
             prepared: None,
@@ -61256,7 +61249,7 @@ mod tests {
         );
         let mut saved = Catalog::load(&path).unwrap();
         let binding = &saved.boxes[0].bindings[0];
-        assert_eq!(binding.verified_by, super::R2O_D2K_VERBY_PROBE);
+        assert_eq!(binding.verified_by, super::R2O_VERBY_PROBE);
         assert_eq!(binding.probe_path, "/main.css");
         let commands = super::catalog_commands_with_send_cap(&mut saved, 0, 0).unwrap();
         let mut plans = r2o_datapath::control::NamePlans::default();
@@ -61269,7 +61262,7 @@ mod tests {
                 .find_sport(
                     Some(target.host.as_bytes()),
                     None,
-                    r2k_core::control::SHAPE_MODERN_TS,
+                    r2o_core::control::SHAPE_MODERN_TS,
                     41_001
                 )
                 .is_some()
@@ -61279,7 +61272,7 @@ mod tests {
                 .find_sport(
                     Some(target.host.as_bytes()),
                     None,
-                    r2k_core::control::SHAPE_MODERN_NO_TS,
+                    r2o_core::control::SHAPE_MODERN_NO_TS,
                     41_001
                 )
                 .is_none()
@@ -61290,7 +61283,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn при_отказе_семейных_проб_классификация_получает_точный_client_hello() {
-        use r2k_core::control;
+        use r2o_core::control;
         use std::io::Write;
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
@@ -61406,7 +61399,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn family_ech_admission_captures_client_hello_when_only_metadata_is_known() {
-        use r2k_core::control;
+        use r2o_core::control;
 
         let mut key = [0_u8; control::KEY_LEN];
         key[0] = 4;
@@ -61455,7 +61448,7 @@ mod tests {
             endpoint: endpoint.to_string(),
             family: 4,
             shape: SHAPE_ECH_TCP,
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let plan_id = [0x42; 16];
         let candidate = super::R2oFamilyRecoveryCandidate {
@@ -61523,7 +61516,7 @@ mod tests {
             };
             assert_eq!(requested, trial_id);
             reply
-                .send(Ok(vec![r2k_core::control::AppliedEvent {
+                .send(Ok(vec![r2o_core::control::AppliedEvent {
                     key: super::r2o_ask_flow_key(endpoint.ip(), port, endpoint),
                     trial_id,
                     plan_id,
@@ -61583,7 +61576,7 @@ mod tests {
             host: "cloudflare-ech.com".into(),
             endpoint: "198.51.100.20:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_ECH_TCP,
+            shape: r2o_core::control::SHAPE_ECH_TCP,
         };
         let config = r2o_controller::ech::R2oEchConfig {
             public_name: target.host.clone(),
@@ -61702,10 +61695,10 @@ mod tests {
         assert!(candidate.contains("r2o-plan 1 13\n"));
         assert!(candidate.contains("poison 1 autottl=1,2-12\n"));
         let plan = r2o_controller::plan_text::compile_text(&candidate).unwrap();
-        let plan = r2k_core::plan::Plan::parse(&plan).unwrap();
+        let plan = r2o_core::plan::Plan::parse(&plan).unwrap();
         assert_eq!(
             plan.poisons[0].autottl,
-            Some(r2k_core::plan::AutoTtl {
+            Some(r2o_core::plan::AutoTtl {
                 delta: 1,
                 min: 2,
                 max: 12,
@@ -62311,7 +62304,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn candidate_probe_keeps_the_d2o_client_hello_wire_length() {
+    fn candidate_probe_keeps_client_hello_wire_length() {
         let target = DiscoveryTarget {
             tcp_profile: 0,
             host: "media.example".into(),
@@ -62362,7 +62355,7 @@ mod tests {
         assert!(!options.tls12);
         assert_eq!(options.mark, Some(17));
 
-        target.shape = r2k_core::control::SHAPE_LEGACY;
+        target.shape = r2o_core::control::SHAPE_LEGACY;
         let options = super::r2o_discovery_volume_fetch_options(
             &target,
             "/",
@@ -62514,7 +62507,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn voice_probe_clear_diagnostic_event_matches_d2o() {
+    fn voice_probe_clear_diagnostic_event() {
         let target = r2o_controller::voice_discovery::R2oVoiceTarget {
             client: "192.168.1.23".parse().unwrap(),
             server: "104.29.156.5:19327".parse().unwrap(),
@@ -62616,7 +62609,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn voice_fallback_diagnostic_uses_the_d2o_measurement_verdict() {
+    fn voice_fallback_diagnostic_uses_measurement_verdict() {
         use r2o_controller::voice_discovery::R2oDiscoveryVerdict;
         use r2o_controller::voice_measure::{R2oVoiceMeasurement, R2oVoiceVerdict};
 
@@ -62740,7 +62733,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn voice_trial_terminal_diagnostic_event_matches_d2o() {
+    fn voice_trial_terminal_diagnostic_event() {
         let target = r2o_controller::voice_discovery::R2oVoiceTarget {
             client: "192.168.1.23".parse().unwrap(),
             server: "104.29.156.5:19327".parse().unwrap(),
@@ -62808,7 +62801,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn discovery_diagnostic_elapsed_includes_queue_time_like_d2o() {
+    fn discovery_diagnostic_elapsed_includes_queue_time() {
         let target = DiscoveryTarget {
             tcp_profile: 0,
             host: "timing.example".into(),
@@ -62853,7 +62846,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn discovery_queue_full_consumes_the_d2o_report_id() {
+    fn discovery_queue_full_consumes_report_id() {
         let mut worker = r2o_test_discovery_worker_without_threads();
         let now = std::time::Instant::now();
         let (queue, _) = &*worker.jobs;
@@ -64357,7 +64350,7 @@ group_block_proven: false,
     }
 
     #[test]
-    fn http_search_https_caller_gate_matches_d2o_states() {
+    fn http_search_https_caller_gate_states() {
         use r2o_controller::response::HttpsProbeState;
 
         let cases = [
@@ -64503,7 +64496,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn http_search_diagnostic_event_matches_d2o_http_defaults() {
+    fn http_search_diagnostic_event_http_defaults() {
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
             host: "http-diagnostic.example".to_owned(),
@@ -64530,7 +64523,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn http_no_executed_trial_matches_d2o() {
+    fn http_no_executed_trial() {
         use r2o_controller::http_search::Answer;
 
         assert!(!super::r2o_http_trial_is_judged(
@@ -64630,7 +64623,7 @@ group_block_proven: false,
             host: "example.com".into(),
             endpoint: "192.0.2.1:80".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_HTTP,
+            shape: r2o_core::control::SHAPE_HTTP,
         };
         let key = http_search_key(&target);
         let now = Instant::now();
@@ -64695,7 +64688,7 @@ group_block_proven: false,
             host: "example.com".into(),
             endpoint: "192.0.2.1:80".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_HTTP,
+            shape: r2o_core::control::SHAPE_HTTP,
         };
         let key = http_search_key(&target);
         let now = Instant::now();
@@ -64840,7 +64833,7 @@ group_block_proven: false,
             http_search_started: std::collections::HashMap::new(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let bytes = r2k_core::control::encode_greeting(1500).unwrap();
+        let bytes = r2o_core::control::encode_greeting(1500).unwrap();
         let mut encoded = std::io::Cursor::new(bytes);
         let greeting = read_frame(&mut encoded).unwrap();
 
@@ -64868,7 +64861,7 @@ group_block_proven: false,
             http_search_started: Default::default(),
             http_acknowledged_bindings: Default::default(),
         };
-        let event = r2k_core::control::R2oTcpSynEvent {
+        let event = r2o_core::control::R2oTcpSynEvent {
             key: super::r2o_ask_flow_key(
                 "192.0.2.10".parse().unwrap(),
                 41_001,
@@ -64949,7 +64942,7 @@ group_block_proven: false,
                 let reason = if ok {
                     0
                 } else {
-                    r2k_core::control::ACK_BAD_ARGS
+                    r2o_core::control::ACK_BAD_ARGS
                 };
                 peer.write_all(
                     &encode_ack_for_trial(frame.kind, ok, reason, Some(trial_id)).unwrap(),
@@ -64968,7 +64961,7 @@ group_block_proven: false,
             http_search_started: Default::default(),
             http_acknowledged_bindings: Default::default(),
         };
-        let event = |client, port| r2k_core::control::R2oTcpSynEvent {
+        let event = |client, port| r2o_core::control::R2oTcpSynEvent {
             key: super::r2o_ask_flow_key(client, port, "198.51.100.80:443".parse().unwrap()),
             client_is_low: true,
         };
@@ -65054,7 +65047,7 @@ group_block_proven: false,
             &choices,
             &mut candidates,
         ));
-        let new_address = r2k_core::control::R2oTcpSynEvent {
+        let new_address = r2o_core::control::R2oTcpSynEvent {
             key: super::r2o_ask_flow_key(first, 41_005, "198.51.100.81:443".parse().unwrap()),
             client_is_low: true,
         };
@@ -65239,7 +65232,7 @@ group_block_proven: false,
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
         let event = Frame {
-            kind: r2k_core::control::EVENT_R2O_TCP_REPEAT,
+            kind: r2o_core::control::EVENT_R2O_TCP_REPEAT,
             body: vec![0; KEY_LEN + 2],
         };
 
@@ -65264,7 +65257,7 @@ group_block_proven: false,
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
         let event = Frame {
-            kind: r2k_core::control::EVENT_R2O_TCP_RST_CUT,
+            kind: r2o_core::control::EVENT_R2O_TCP_RST_CUT,
             body: vec![0; KEY_LEN + 1],
         };
 
@@ -65431,12 +65424,12 @@ group_block_proven: false,
         key[33..35].copy_from_slice(&41000_u16.to_be_bytes());
         key[35..37].copy_from_slice(&443_u16.to_be_bytes());
         key[37] = 17;
-        let mut event = r2k_core::control::AppliedEvent {
+        let mut event = r2o_core::control::AppliedEvent {
             key,
             plan_id: [0x22; 16],
             trial_id: [0x11; 16],
             execution_id: 1,
-            binding: r2k_core::control::BindingContext {
+            binding: r2o_core::control::BindingContext {
                 generation: 3,
                 kind: 2,
                 family: 4,
@@ -65445,14 +65438,14 @@ group_block_proven: false,
                 epoch: [0x33; 16],
             },
         };
-        let matches = |event: &r2k_core::control::AppliedEvent| {
+        let matches = |event: &r2o_core::control::AppliedEvent| {
             applied_udp_trial_matches(event, [0x11; 16], [0x22; 16], local, server)
         };
 
         assert!(matches(&event));
         let mut legacy = event.clone();
         legacy.execution_id = 0;
-        legacy.binding = r2k_core::control::BindingContext {
+        legacy.binding = r2o_core::control::BindingContext {
             generation: 0,
             kind: 0,
             family: 0,
@@ -65509,10 +65502,10 @@ group_block_proven: false,
                 match udp_server.recv_from(&mut packet) {
                     Ok((length, peer)) => {
                         collecting_candidates |= candidate_started_rx.try_recv().is_ok();
-                        if r2k_core::quic::r2k_quic_initial_flight_id(&packet[..length]).is_some() {
+                        if r2o_core::quic::r2o_quic_initial_flight_id(&packet[..length]).is_some() {
                             if collecting_candidates {
                                 peers.push(peer);
-                            } else if r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(&[
+                            } else if r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(&[
                                 &packet[..length],
                             ])
                             .ok()
@@ -65567,15 +65560,15 @@ group_block_proven: false,
                     3 => assert_eq!(plan.payloads[0].bytes.len(), 1200),
                     4 => assert_eq!(
                         plan.payloads[0].bytes,
-                        include_bytes!("../../r2k-core/src/quic/quic_google.bin")
+                        include_bytes!("../../r2o-core/src/quic/quic_google.bin")
                     ),
                     5 => assert_eq!(
                         plan.payloads[0].bytes,
-                        include_bytes!("../../r2k-core/src/quic/quic_rutracker.bin")
+                        include_bytes!("../../r2o-core/src/quic/quic_rutracker.bin")
                     ),
                     6 => assert_eq!(
                         plan.payloads[0].bytes,
-                        include_bytes!("../../r2k-core/src/quic/quic_default.bin")
+                        include_bytes!("../../r2o-core/src/quic/quic_default.bin")
                     ),
                     7 => assert_eq!(plan.fakes[0].repeats, 6),
                     8 => assert_eq!(plan.fakes[0].repeats, 11),
@@ -65599,7 +65592,7 @@ group_block_proven: false,
                     key[33..35].copy_from_slice(&41000_u16.to_be_bytes());
                     key[35..37].copy_from_slice(&443_u16.to_be_bytes());
                     key[37] = 6;
-                    let event = r2k_core::control::R2oTcpSilenceEvent {
+                    let event = r2o_core::control::R2oTcpSilenceEvent {
                         key,
                         client_is_low: true,
                         planned: false,
@@ -65664,7 +65657,7 @@ group_block_proven: false,
         let outcome = loop {
             if let Some(frame) = client.pending_events.pop_front() {
                 if frame.kind == EVENT_R2O_TCP_SILENT {
-                    let _ = r2k_core::control::decode_r2o_tcp_silence(&frame).unwrap();
+                    let _ = r2o_core::control::decode_r2o_tcp_silence(&frame).unwrap();
                     assert!(!control_done.load(Ordering::Relaxed));
                     saw_tcp_while_quic_active = true;
                 }
@@ -65734,13 +65727,13 @@ group_block_proven: false,
 
         let server: std::net::SocketAddr = "198.51.100.20:443".parse().unwrap();
         let client: std::net::SocketAddr = "192.0.2.10:41000".parse().unwrap();
-        let first = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&include_bytes!(
-            "../../r2k-core/tests/fixtures/quic_v1_initial.bin"
+        let first = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&include_bytes!(
+            "../../r2o-core/tests/fixtures/quic_v1_initial.bin"
         )[..]])
         .unwrap();
-        let second = r2k_core::quic_snapshot::r2k_quic_snapshot_reseal(&first).unwrap();
-        let latest = r2k_core::quic_snapshot::r2k_quic_snapshot_reseal(&second).unwrap();
-        let ignored = r2k_core::quic_snapshot::r2k_quic_snapshot_reseal(&latest).unwrap();
+        let second = r2o_core::quic_snapshot::r2o_quic_snapshot_reseal(&first).unwrap();
+        let latest = r2o_core::quic_snapshot::r2o_quic_snapshot_reseal(&second).unwrap();
+        let ignored = r2o_core::quic_snapshot::r2o_quic_snapshot_reseal(&latest).unwrap();
         let observed = Arc::new(Mutex::new(Vec::new()));
         let runner_observed = Arc::clone(&observed);
         let expected_latest = latest.clone();
@@ -65795,7 +65788,7 @@ group_block_proven: false,
             dns: None,
         }));
 
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(
             &client
@@ -65816,10 +65809,10 @@ group_block_proven: false,
         key[33..35].copy_from_slice(&client.port().to_be_bytes());
         key[35..37].copy_from_slice(&server.port().to_be_bytes());
         key[37] = 17;
-        let hello = |snapshot: Vec<u8>| r2k_core::control::HelloEvent {
+        let hello = |snapshot: Vec<u8>| r2o_core::control::HelloEvent {
             key,
             host: Some(b"example.com".to_vec()),
-            shape: Some(r2k_core::control::SHAPE_QUIC),
+            shape: Some(r2o_core::control::SHAPE_QUIC),
             r2o_wire_len: None,
             quic_snapshot: Some(snapshot),
             tcp_has_timestamp: None,
@@ -66513,10 +66506,10 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn синхронизация_каталога_сохраняет_порты_адресного_quic() {
-        use r2k_core::control::{COMMAND_SET_ENDPOINT, decode_endpoint_key};
         use r2o_controller::discovery::{
             add_confirmed_quic_endpoint_binding, has_usable_quic_endpoint_binding,
         };
+        use r2o_core::control::{COMMAND_SET_ENDPOINT, decode_endpoint_key};
         let mut catalog = Catalog::default();
         let first = "192.0.2.6:443".parse().unwrap();
         let second = "192.0.2.6:853".parse().unwrap();
@@ -66568,7 +66561,7 @@ group_block_proven: false,
             assert_eq!(install.body[0], 4);
             assert_eq!(&install.body[1..5], &[198, 51, 100, 90]);
             let plan = Plan::parse(&install.body[18..]).unwrap();
-            assert!(plan.r2k_is_quic_address_plan());
+            assert!(plan.r2o_is_quic_address_plan());
             peer.write_all(&encode_ack(install.kind, true, 0).unwrap())
                 .unwrap();
         });
@@ -66684,7 +66677,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_box_ensure_matches_c() {
+    fn box_ensure_matches_c() {
         let mut catalog = Catalog::default();
         let first = catalog.r2o_box_ensure("box-a");
         let same = catalog.r2o_box_ensure("box-a");
@@ -66709,7 +66702,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_task_budget_matches_c() {
+    fn task_budget_matches_c() {
         let signal = |kind: &str, packets: i32| Signal {
             kind: kind.to_owned(),
             packets,
@@ -67031,7 +67024,7 @@ group_block_proven: false,
             let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
             assert_eq!(command.kind, super::COMMAND_SET_ADDR);
             let plan = Plan::parse(&command.body[18..]).unwrap();
-            assert!(plan.r2k_is_quic_address_plan());
+            assert!(plan.r2o_is_quic_address_plan());
         }
     }
 
@@ -67112,12 +67105,12 @@ group_block_proven: false,
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
         for execution_id in 1..=257 {
-            client.remember_applied_event(r2k_core::control::AppliedEvent {
-                key: [0; r2k_core::control::KEY_LEN],
+            client.remember_applied_event(r2o_core::control::AppliedEvent {
+                key: [0; r2o_core::control::KEY_LEN],
                 plan_id: [0; 16],
                 trial_id: [0; 16],
                 execution_id,
-                binding: r2k_core::control::BindingContext {
+                binding: r2o_core::control::BindingContext {
                     generation: 0,
                     kind: 0,
                     family: 0,
@@ -67155,12 +67148,12 @@ group_block_proven: false,
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
         for (trial_id, execution_id) in [([1; 16], 1), ([2; 16], 2)] {
-            client.remember_applied_event(r2k_core::control::AppliedEvent {
+            client.remember_applied_event(r2o_core::control::AppliedEvent {
                 key: [0; KEY_LEN],
                 plan_id: [0; 16],
                 trial_id,
                 execution_id,
-                binding: r2k_core::control::BindingContext {
+                binding: r2o_core::control::BindingContext {
                     generation: 0,
                     kind: 0,
                     family: 0,
@@ -67184,7 +67177,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn ready_applied_collection_passes_other_frames_without_losing_them() {
-        use r2k_core::control::{self, EVENT_CLIENT_SHAPE};
+        use r2o_core::control::{self, EVENT_CLIENT_SHAPE};
         use std::time::Duration;
 
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -67258,7 +67251,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn family_trial_stops_waiting_for_an_exact_refusal() {
-        use r2k_core::control;
+        use r2o_core::control;
         use r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE;
         let plan_id = [0x75; 16];
         let trial_id = [0x36; 16];
@@ -67269,9 +67262,9 @@ group_block_proven: false,
             host: "route-refused.example".into(),
             endpoint: std::net::SocketAddr::to_string(&endpoint),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
         };
-        let refusal = r2k_core::control::RefusedEvent {
+        let refusal = r2o_core::control::RefusedEvent {
             key: super::r2o_ask_flow_key("192.0.2.11".parse().unwrap(), local_port, endpoint),
             code: R2O_JOURNAL_REFUSE_ROUTE,
             plan_id,
@@ -67281,7 +67274,7 @@ group_block_proven: false,
             binding: None,
         };
         let other_trial_id = [0x37; 16];
-        super::r2o_note_early_refusal(&r2k_core::control::RefusedEvent {
+        super::r2o_note_early_refusal(&r2o_core::control::RefusedEvent {
             trial_id: other_trial_id,
             ..refusal.clone()
         });
@@ -67354,7 +67347,7 @@ group_block_proven: false,
             let client = hello_seen.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(client.port(), port);
             let started = Instant::now();
-            super::r2o_note_early_refusal(&r2k_core::control::RefusedEvent {
+            super::r2o_note_early_refusal(&r2o_core::control::RefusedEvent {
                 key: super::r2o_ask_flow_key(client.ip(), port, destination),
                 code: r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE,
                 plan_id,
@@ -67412,12 +67405,12 @@ group_block_proven: false,
     #[test]
     fn applied_collection_returns_on_exact_event_without_waiting_for_timeout() {
         let trial_id = [2; 16];
-        let event = r2k_core::control::AppliedEvent {
+        let event = r2o_core::control::AppliedEvent {
             key: [0; KEY_LEN],
             plan_id: [3; 16],
             trial_id,
             execution_id: 1,
-            binding: r2k_core::control::BindingContext {
+            binding: r2o_core::control::BindingContext {
                 generation: 0,
                 kind: 0,
                 family: 0,
@@ -67426,7 +67419,7 @@ group_block_proven: false,
                 epoch: [0; 16],
             },
         };
-        let wrong_plan = r2k_core::control::AppliedEvent {
+        let wrong_plan = r2o_core::control::AppliedEvent {
             plan_id: [4; 16],
             ..event.clone()
         };
@@ -67473,8 +67466,8 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn http_applied_collection_requires_each_unique_execution_within_donor_window() {
-        use r2k_core::control::{AppliedEvent, BindingContext, KEY_LEN, SHAPE_HTTP};
         use r2o_controller::http_search::{ProbeIdentity, confirmed_applied};
+        use r2o_core::control::{AppliedEvent, BindingContext, KEY_LEN, SHAPE_HTTP};
         use std::collections::HashSet;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -67828,9 +67821,9 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn saved_http_candidates_put_the_same_name_first_then_newest_other_names() {
-        use r2k_core::control::SHAPE_HTTP;
         use r2o_controller::catalog::Plan as SavedPlan;
         use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_core::control::SHAPE_HTTP;
 
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -67960,8 +67953,8 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn own_http_key_survives_revocation_and_is_tried_first() {
-        use r2k_core::control::SHAPE_HTTP;
         use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_core::control::SHAPE_HTTP;
 
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -67991,9 +67984,9 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn measured_http_candidates_replace_only_the_generic_sequence_fallback() {
-        use r2k_core::control::SHAPE_HTTP;
         use r2o_controller::catalog::Plan as SavedPlan;
         use r2o_controller::discovery::DiscoveryTarget;
+        use r2o_core::control::SHAPE_HTTP;
 
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -68026,10 +68019,10 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn live_http_failures_match_plan_programs_and_fail_closed_when_missing() {
-        use r2k_core::control::SHAPE_HTTP;
         use r2o_controller::catalog::Plan as SavedPlan;
         use r2o_controller::discovery::DiscoveryTarget;
         use r2o_controller::http_search::candidate_program;
+        use r2o_core::control::SHAPE_HTTP;
 
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -68091,7 +68084,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn http_search_state_starts_empty_like_c() {
-        // C `d2k_httpsearch_new`: calloc, cur.fd=-1, пустые записи/отказы.
+        // Calloc, cur.fd=-1, пустые записи/отказы.
         let cache = super::HttpSearchRecordCache::default();
         assert_eq!(cache.count(), 0);
         assert_eq!(cache.bytes(), 0);
@@ -68113,7 +68106,7 @@ group_block_proven: false,
             host: "example.com".into(),
             endpoint: "invalid-endpoint".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_HTTP,
+            shape: r2o_core::control::SHAPE_HTTP,
         };
         assert!(worker.queue(HttpSearchTask {
             target: target.clone(),
@@ -68138,7 +68131,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn http_search_queue_matches_the_unbounded_donor_queue() {
-        let fixture = include_str!("../tests/fixtures/d2o_http_queue.tsv");
+        let fixture = include_str!("../tests/fixtures/http_queue.tsv");
         let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
         let held = gate.r2o_try_acquire().unwrap();
         let worker = HttpSearchWorker::new(gate.clone());
@@ -68157,7 +68150,7 @@ group_block_proven: false,
                 host: format!("queue-{index:03}.example"),
                 endpoint: "192.0.2.1:80".into(),
                 family: 4,
-                shape: r2k_core::control::SHAPE_HTTP,
+                shape: r2o_core::control::SHAPE_HTTP,
             };
             assert!(worker.queue(HttpSearchTask {
                 target,
@@ -68215,7 +68208,7 @@ group_block_proven: false,
     }
 
     #[test]
-    fn classify_options_accept_repeats_flag_and_d2o_default_values() {
+    fn classify_options_accept_repeats_flag_and_default_values() {
         assert_eq!(parse_classify_options(&[]).unwrap().repeats, 3);
         for value in ["0", "-1"] {
             assert_eq!(
@@ -68424,7 +68417,7 @@ group_block_proven: false,
     }
 
     #[test]
-    fn classify_control_trigger_matches_d2o_default_and_vouched_sni() {
+    fn classify_control_trigger_default_and_vouched_sni() {
         let (default, vouched) = classify_control_trigger(None, None, None).unwrap();
         assert_eq!(default.name, "control");
         assert_eq!(default.accept, Accept::TlsRecord);
@@ -68573,7 +68566,7 @@ group_block_proven: false,
         let second = DiscoveryTarget {
             tcp_profile: 0,
             endpoint: "198.51.100.11:443".into(),
-            shape: r2k_core::control::SHAPE_LEGACY,
+            shape: r2o_core::control::SHAPE_LEGACY,
             ..first.clone()
         };
 
@@ -68884,7 +68877,7 @@ group_block_proven: false,
             let input_shape = if mode & 4 == 0 {
                 SHAPE_MODERN
             } else {
-                r2k_core::control::SHAPE_LEGACY
+                r2o_core::control::SHAPE_LEGACY
             };
             let active_target = DiscoveryTarget {
                 tcp_profile: 0,
@@ -68965,13 +68958,13 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn active_client_shape_event_matches_d2o_on_shape() {
+    fn active_client_shape_event_on_shape() {
         let mut output = String::new();
         for mode in 0..16 {
             let input_shape = if mode & 4 == 0 {
                 SHAPE_MODERN
             } else {
-                r2k_core::control::SHAPE_LEGACY
+                r2o_core::control::SHAPE_LEGACY
             };
             let target = DiscoveryTarget {
                 tcp_profile: 0,
@@ -69010,7 +69003,7 @@ group_block_proven: false,
             flow[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
             flow[35..37].copy_from_slice(&443_u16.to_be_bytes());
             flow[37] = 6;
-            let shape = r2k_core::control::ClientShapeEvent {
+            let shape = r2o_core::control::ClientShapeEvent {
                 key: flow,
                 host: target.host.as_bytes().to_vec(),
                 shape: input_shape,
@@ -69051,7 +69044,7 @@ group_block_proven: false,
             shape: SHAPE_MODERN,
         };
         let task_key = super::r2o_discovery_task_key(&target);
-        let shape = r2k_core::control::ClientShapeEvent {
+        let shape = r2o_core::control::ClientShapeEvent {
             key: {
                 let mut key = [0; KEY_LEN];
                 key[0] = 4;
@@ -69110,7 +69103,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn client_shape_cancels_only_during_question_like_d2o() {
+    fn client_shape_cancels_only_during_question() {
         let mut output = String::new();
         for mode in 0..4 {
             let target = DiscoveryTarget {
@@ -69149,7 +69142,7 @@ group_block_proven: false,
             flow[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
             flow[35..37].copy_from_slice(&443_u16.to_be_bytes());
             flow[37] = 6;
-            let mut event = r2k_core::control::ClientShapeEvent {
+            let mut event = r2o_core::control::ClientShapeEvent {
                 key: flow,
                 host: target.host.as_bytes().to_vec(),
                 shape: SHAPE_MODERN,
@@ -69229,7 +69222,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn snapshot_reask_carries_only_proven_rx_like_d2o() {
+    fn snapshot_reask_carries_only_proven_rx() {
         use r2o_controller::r2o_volume::{R2oVolumeRxDomain, R2oVolumeRxEvidence};
         use std::time::Instant;
 
@@ -69293,7 +69286,7 @@ group_block_proven: false,
             flow[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
             flow[35..37].copy_from_slice(&443_u16.to_be_bytes());
             flow[37] = 6;
-            let event = r2k_core::control::ClientShapeEvent {
+            let event = r2o_core::control::ClientShapeEvent {
                 key: flow,
                 host: target.host.as_bytes().to_vec(),
                 shape: SHAPE_MODERN,
@@ -69383,7 +69376,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn full_search_resets_candidate_budget_after_own_plans_like_d2o() {
+    fn full_search_resets_candidate_budget_after_own_plans() {
         let counts = super::r2o_full_search_probe_counts(3, 0, 7);
         let output = format!(
             "raw={} candidates={} remaining={}\n",
@@ -69399,7 +69392,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn own_first_late_snapshot_transition_matches_d2o() {
+    fn own_first_late_snapshot_transition() {
         let mut output = String::new();
         for mode in [0, 1, 2, 3, 8, 9, 10, 11] {
             let mut target = DiscoveryTarget {
@@ -69420,7 +69413,7 @@ group_block_proven: false,
             flow[35..37].copy_from_slice(&443_u16.to_be_bytes());
             flow[37] = 6;
             let shape = if mode & 8 != 0 {
-                r2k_core::control::SHAPE_LEGACY
+                r2o_core::control::SHAPE_LEGACY
             } else {
                 SHAPE_MODERN
             };
@@ -69440,7 +69433,7 @@ group_block_proven: false,
                 hello[12] ^= 1;
                 hello
             };
-            let event = r2k_core::control::ClientShapeEvent {
+            let event = r2o_core::control::ClientShapeEvent {
                 key: flow,
                 host: target.host.as_bytes().to_vec(),
                 shape,
@@ -69515,7 +69508,7 @@ group_block_proven: false,
             shape: 0,
         };
         let mut latest_target = target.clone();
-        latest_target.shape = r2k_core::control::SHAPE_LEGACY;
+        latest_target.shape = r2o_core::control::SHAPE_LEGACY;
         let key = super::r2o_discovery_task_key(&target);
         let owned = r2o_controller::hello::modern_client_hello(&target.host).unwrap();
         let latest = super::Trigger::tls(&target.host).unwrap().payload;
@@ -69571,7 +69564,7 @@ group_block_proven: false,
         };
         let strict_key = super::r2o_discovery_task_key(&strict_target);
         let mut other_shape = strict_target.clone();
-        other_shape.shape = r2k_core::control::SHAPE_LEGACY;
+        other_shape.shape = r2o_core::control::SHAPE_LEGACY;
         let other_hello = super::Trigger::tls(&strict_target.host).unwrap().payload;
         worker
             .active
@@ -69907,12 +69900,12 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_scheduler_queue_order_matches_donor() {
+    fn scheduler_queue_order_matches_donor() {
         use super::{R2oDiscoveryQueue, R2oDiscoveryQueueEntry};
         use std::time::{Duration, Instant};
 
         let mut output = Vec::new();
-        for line in include_str!("../tests/fixtures/d2o_scheduler_queue.tsv").lines() {
+        for line in include_str!("../tests/fixtures/scheduler_queue.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.is_empty() || fields[0].starts_with('#') {
                 continue;
@@ -69980,11 +69973,11 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_worker_permit_queue_prefers_tcp_while_quic_is_parked() {
+    fn worker_permit_queue_prefers_tcp_while_quic_is_parked() {
         use super::{R2oDiscoveryQueue, R2oDiscoveryQueueEntry};
         use std::time::{Duration, Instant};
 
-        let line = include_str!("../tests/fixtures/d2o_worker_permit.tsv")
+        let line = include_str!("../tests/fixtures/worker_permit.tsv")
             .lines()
             .find(|line| line.starts_with("tcp_beats_hot_quic "))
             .expect("shared donor worker/permit case");
@@ -70046,7 +70039,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_ack_sequence_ignores_foreign_acks_until_trial_ack() {
+    fn ack_sequence_ignores_foreign_acks_until_trial_ack() {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
@@ -70056,7 +70049,7 @@ group_block_proven: false,
             })
         }
 
-        let fixture = include_str!("../../r2k-core/tests/fixtures/d2o_ack_sequence.tsv");
+        let fixture = include_str!("../../r2o-core/tests/fixtures/ack_sequence.tsv");
         let mut cases = Vec::<(&str, u16, [u8; 16], Vec<(u16, [u8; 16])>)>::new();
         for line in fixture.lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
@@ -70106,7 +70099,7 @@ group_block_proven: false,
             for (ack_command, ack_trial) in events {
                 let ack_trial = (!ack_trial.iter().all(|byte| *byte == 0)).then_some(ack_trial);
                 wire.extend(
-                    r2k_core::control::encode_ack_for_trial(ack_command, true, 0, ack_trial)
+                    r2o_core::control::encode_ack_for_trial(ack_command, true, 0, ack_trial)
                         .unwrap(),
                 );
             }
@@ -70125,7 +70118,7 @@ group_block_proven: false,
             };
             let plan_id = [0x33; 16];
             let plan_text = match expected_command {
-                r2k_core::control::COMMAND_SET_NAME_PROBE => {
+                r2o_core::control::COMMAND_SET_NAME_PROBE => {
                     r2o_controller::http_search::candidate_text("split", Some(&plan_id))
                         .expect("known donor probe candidate")
                 }
@@ -70140,7 +70133,7 @@ group_block_proven: false,
             };
             let plan_records = compile_text(&plan_text).unwrap();
             let command = match expected_command {
-                r2k_core::control::COMMAND_SET_NAME_PROBE => super::encode_set_name_probe(
+                r2o_core::control::COMMAND_SET_NAME_PROBE => super::encode_set_name_probe(
                     "example.com",
                     SHAPE_HTTP,
                     4,
@@ -70172,7 +70165,7 @@ group_block_proven: false,
                 client
                     .pending_events
                     .iter()
-                    .all(|frame| frame.kind == r2k_core::control::EVENT_ACK)
+                    .all(|frame| frame.kind == r2o_core::control::EVENT_ACK)
             );
             output.push_str(&format!("{case_name} acked=yes\n"));
         }
@@ -70190,7 +70183,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_ack_applied_persist_chain_matches_donor() {
+    fn ack_applied_persist_chain_matches_donor() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
 
@@ -70208,7 +70201,7 @@ group_block_proven: false,
         let mut applied_wire = None;
         let mut target_fields = None;
         let mut save_interval_ms = None;
-        for line in include_str!("../../r2k-core/tests/fixtures/d2o_candidate_chain.tsv").lines() {
+        for line in include_str!("../../r2o-core/tests/fixtures/candidate_chain.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.is_empty() || fields[0].starts_with('#') {
                 continue;
@@ -70237,12 +70230,12 @@ group_block_proven: false,
         let local_port: u16 = target_fields[3].parse().unwrap();
         let status: u16 = target_fields[5].parse().unwrap();
 
-        let ack = r2k_core::control::decode_ack(
+        let ack = r2o_core::control::decode_ack(
             &read_frame(&mut std::io::Cursor::new(&ack_wire)).unwrap(),
         )
         .unwrap();
         let trial_id = ack.trial_id.unwrap();
-        let applied_fixture = r2k_core::control::decode_applied(
+        let applied_fixture = r2o_core::control::decode_applied(
             &read_frame(&mut std::io::Cursor::new(&applied_wire)).unwrap(),
         )
         .unwrap();
@@ -70417,19 +70410,18 @@ group_block_proven: false,
         std::fs::remove_dir_all(work).unwrap();
     }
 
-    /// C/Rust differential перехода T_ASKING -> T_VERIFY -> T_PLANNING:
+    /// Переход от запроса к проверке и планированию:
     /// имя/адрес, family 4/6, APPLIED с нулевым, чужим и точным trial ID.
-    /// C-оракул — `d2o_sched_tick_trial_matrix.c` (production d2k_sched).
     #[cfg(unix)]
     #[test]
-    fn d2o_sched_tick_trial_transitions_match_c() {
+    fn scheduler_matches_applied_to_active_trial() {
         use r2o_controller::catalog::Catalog;
         use r2o_controller::discovery::DiscoveryTarget;
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
-        fn flow_key(family: u8, kind: u8) -> [u8; r2k_core::control::KEY_LEN] {
-            let mut key = [0_u8; r2k_core::control::KEY_LEN];
+        fn flow_key(family: u8, kind: u8) -> [u8; r2o_core::control::KEY_LEN] {
+            let mut key = [0_u8; r2o_core::control::KEY_LEN];
             key[0] = family;
             if family == 4 {
                 key[1..5].copy_from_slice(&[192, 0, 2, 10]);
@@ -70490,7 +70482,7 @@ group_block_proven: false,
                             )
                             .unwrap(),
                             None,
-                            r2k_core::control::COMMAND_SET_NAME_PROBE,
+                            r2o_core::control::COMMAND_SET_NAME_PROBE,
                         )
                     } else {
                         (
@@ -70516,12 +70508,12 @@ group_block_proven: false,
                     if proof == 1 {
                         event_trial[0] ^= 1;
                     }
-                    let applied = r2k_core::control::AppliedEvent {
+                    let applied = r2o_core::control::AppliedEvent {
                         key: flow_key(family, kind),
                         plan_id: [0x33; 16],
                         trial_id: event_trial,
                         execution_id: 1,
-                        binding: r2k_core::control::BindingContext {
+                        binding: r2o_core::control::BindingContext {
                             generation: 0,
                             kind: 0,
                             family: 0,
@@ -70531,7 +70523,7 @@ group_block_proven: false,
                         },
                     };
                     let applied_wire = encode_frame(
-                        r2k_core::control::EVENT_APPLIED,
+                        r2o_core::control::EVENT_APPLIED,
                         &applied.event_body().unwrap(),
                     )
                     .unwrap();
@@ -70540,7 +70532,7 @@ group_block_proven: false,
                         let command = read_frame(&mut peer).unwrap();
                         assert_eq!(command.kind, command_kind);
                         peer.write_all(
-                            &r2k_core::control::encode_ack_for_trial(
+                            &r2o_core::control::encode_ack_for_trial(
                                 command_kind,
                                 true,
                                 0,
@@ -70731,7 +70723,7 @@ group_block_proven: false,
         assert!(matches!(&results[1], Ok(Err(error)) if error.contains("срок ожидания")));
 
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        peer.write_all(&r2k_core::control::encode_greeting(1200).unwrap())
+        peer.write_all(&r2o_core::control::encode_greeting(1200).unwrap())
             .unwrap();
         let mut client = ControlClient::handshake(socket).unwrap();
         let (reply, response) = mpsc::sync_channel(1);
@@ -70822,7 +70814,7 @@ group_block_proven: false,
             (COMMAND_SET_NAME_PROBE, Some(trial_id), true),
         ] {
             let wire = encode_ack_for_trial(ack_command, true, 0, ack_trial).unwrap();
-            let ack = r2k_core::control::decode_ack(
+            let ack = r2o_core::control::decode_ack(
                 &read_frame(&mut std::io::Cursor::new(wire)).unwrap(),
             )
             .unwrap();
@@ -70869,7 +70861,7 @@ group_block_proven: false,
         let delete_frame = read_frame(&mut peer).unwrap();
         assert_eq!(delete_frame.kind, COMMAND_DEL_NAME_PROBE);
         assert_eq!(
-            r2k_core::control::name_probe_delete_trial_id(&delete_frame.body),
+            r2o_core::control::name_probe_delete_trial_id(&delete_frame.body),
             Some(trial_id)
         );
         deletions
@@ -70887,7 +70879,7 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_missing_candidate_ack_expires_after_settle_window() {
+    fn missing_candidate_ack_expires_after_settle_window() {
         use std::os::unix::net::UnixStream;
 
         let (socket, mut peer) = UnixStream::pair().unwrap();
@@ -70932,7 +70924,7 @@ group_block_proven: false,
 
         let output = format!(
             "missing_ack settle_ms={} candidate_ready=yes\n",
-            super::D2O_TRIAL_SETTLE_MS
+            super::R2O_TRIAL_SETTLE_MS
         );
         if let Ok(path) = std::env::var("R2O_ACK_SETTLE_DIFF_OUTPUT") {
             std::fs::write(path, &output).unwrap();
@@ -70948,9 +70940,9 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_probe_budget_matches_donor() {
+    fn probe_budget_matches_donor() {
         let mut output = Vec::new();
-        for line in include_str!("../tests/fixtures/d2o_probe_budget.tsv").lines() {
+        for line in include_str!("../tests/fixtures/probe_budget.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.is_empty() || fields[0].starts_with('#') {
                 continue;
@@ -71031,13 +71023,13 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_scheduler_family_queue_matches_donor() {
+    fn scheduler_family_queue_matches_donor() {
         use super::R2oDiscoveryQueue;
         use r2o_controller::catalog::{DomainGroup, DomainState};
         use std::time::Instant;
 
         let mut output = Vec::new();
-        for line in include_str!("../tests/fixtures/d2o_scheduler_family_queue.tsv").lines() {
+        for line in include_str!("../tests/fixtures/scheduler_family_queue.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.is_empty() || fields[0].starts_with('#') {
                 continue;
@@ -72439,7 +72431,7 @@ group_block_proven: false,
         };
         let mut later_endpoint_and_shape = first.clone();
         later_endpoint_and_shape.endpoint = "198.51.100.11:443".into();
-        later_endpoint_and_shape.shape = r2k_core::control::SHAPE_LEGACY;
+        later_endpoint_and_shape.shape = r2o_core::control::SHAPE_LEGACY;
         assert!(worker.queue(first.clone()));
         let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -72573,7 +72565,7 @@ group_block_proven: false,
         );
 
         let mut same_endpoint_other_shape = first.clone();
-        same_endpoint_other_shape.shape = r2k_core::control::SHAPE_LEGACY;
+        same_endpoint_other_shape.shape = r2o_core::control::SHAPE_LEGACY;
         assert!(!worker.queue(same_endpoint_other_shape));
 
         let mut another_endpoint = first;
@@ -72976,7 +72968,7 @@ group_block_proven: false,
                         enabled: false,
                         transport: 6,
                         family: 4,
-                        shape: r2k_core::control::SHAPE_LEGACY,
+                        shape: r2o_core::control::SHAPE_LEGACY,
                         ..Binding::default()
                     },
                 ],
@@ -73030,7 +73022,7 @@ group_block_proven: false,
             .unwrap();
 
         let deleted = server.join().unwrap();
-        assert_eq!(deleted.kind, r2k_core::control::COMMAND_DEL_NAME);
+        assert_eq!(deleted.kind, r2o_core::control::COMMAND_DEL_NAME);
         assert_eq!(
             deleted.body,
             super::encode_delete_name(&target.host, 6, SHAPE_MODERN, 4).unwrap()[6..]
@@ -73130,7 +73122,7 @@ group_block_proven: false,
         );
         assert_eq!(
             server.join().unwrap().kind,
-            r2k_core::control::COMMAND_DEL_NAME
+            r2o_core::control::COMMAND_DEL_NAME
         );
         assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
         assert!(catalog_commands(&catalog).unwrap().commands.is_empty());
@@ -73284,7 +73276,7 @@ group_block_proven: false,
                 epoch: [3; 16],
                 kind: 1,
                 family: 4,
-                shape: control::r2k_link_shape_tcp_context(SHAPE_MODERN, 1),
+                shape: control::r2o_link_shape_tcp_context(SHAPE_MODERN, 1),
                 temporary: false,
             },
         };
@@ -74109,8 +74101,8 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn d2o_catalog_save_atomic_overwrites_concurrent_external_update() {
-        let [local_id, external_id] = include_str!("../tests/fixtures/d2o_catalog_persist.tsv")
+    fn catalog_save_atomic_overwrites_concurrent_external_update() {
+        let [local_id, external_id] = include_str!("../tests/fixtures/catalog_persist.tsv")
             .lines()
             .find(|line| !line.starts_with('#') && !line.trim().is_empty())
             .unwrap()
@@ -74504,7 +74496,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn обычный_dns_выбирает_только_настроенные_числовые_endpoint() {
-        use r2k_core::dns_config::{PlainDnsEndpoint, parse_plain_dns_endpoints as parse};
+        use r2o_core::dns_config::{PlainDnsEndpoint, parse_plain_dns_endpoints as parse};
         let configured =
             "192.0.2.53:53 tcp://[2001:db8::53]:1053 192.0.2.53:53 tcp://192.0.2.53:53";
         assert_eq!(
@@ -74642,7 +74634,7 @@ group_block_proven: false,
                 .unwrap(),
         )
         .unwrap();
-        let ttl_payload = r2k_core::plan::R2K_QUIC_TTL_PROBE_PAYLOAD
+        let ttl_payload = r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
@@ -74818,7 +74810,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn tls_контекст_соседа_проверяется_до_общих_кандидатов() {
-        use r2k_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
+        use r2o_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
 
         let mut catalog = Catalog::default();
         let measured = DiscoveryTarget {
@@ -75030,17 +75022,17 @@ group_block_proven: false,
             client: "192.0.2.10".parse().unwrap(),
             server: "198.51.100.20:50004".parse().unwrap(),
         };
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         key[17..21].copy_from_slice(&[198, 51, 100, 20]);
         key[33..35].copy_from_slice(&51_234_u16.to_be_bytes());
         key[35..37].copy_from_slice(&50_004_u16.to_be_bytes());
         key[37] = 17;
-        let mut proof = r2k_core::control::R2oVoiceProofEvent {
+        let mut proof = r2o_core::control::R2oVoiceProofEvent {
             key,
             trial_id: [0x44; 16],
-            proof: r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+            proof: r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                 mapped_ip: "203.0.113.9".parse().unwrap(),
                 mapped_port: 52_321,
             },
@@ -75117,7 +75109,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn каталог_собирает_подтверждённую_адресную_voice_привязку() {
-        let prefix = r2k_core::stun::binding_request([0x35; 12]);
+        let prefix = r2o_core::stun::binding_request([0x35; 12]);
         let text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
         let endpoint: std::net::SocketAddrV4 = "198.51.100.21:50004".parse().unwrap();
         let mut catalog = Catalog::default();
@@ -75134,21 +75126,21 @@ group_block_proven: false,
         assert_eq!(compiled.skipped, 0);
         assert_eq!(compiled.commands.len(), 1);
         let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
-        assert_eq!(command.kind, r2k_core::control::COMMAND_SET_ENDPOINT);
-        let (key, records) = command.body.split_at(r2k_core::control::ENDPOINT_KEY_LEN);
+        assert_eq!(command.kind, r2o_core::control::COMMAND_SET_ENDPOINT);
+        let (key, records) = command.body.split_at(r2o_core::control::ENDPOINT_KEY_LEN);
         assert_eq!(
-            r2k_core::control::decode_endpoint_key(key),
+            r2o_core::control::decode_endpoint_key(key),
             Some((endpoint.into(), SHAPE_VOICE))
         );
         let plan = Plan::parse(records).unwrap();
         assert_eq!(plan.transport, 17);
-        assert_eq!(plan.proto, r2k_core::plan::PROTO_VOICE);
+        assert_eq!(plan.proto, r2o_core::plan::PROTO_VOICE);
     }
 
     #[cfg(unix)]
     #[test]
     fn каталог_не_устанавливает_старую_автоматическую_voice_привязку_без_порта() {
-        let prefix = r2k_core::stun::binding_request([0x94; 12]);
+        let prefix = r2o_core::stun::binding_request([0x94; 12]);
         let text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
 
         for verified_by in [3, 4] {
@@ -75173,11 +75165,11 @@ group_block_proven: false,
             assert_eq!(compiled.commands.len(), 1);
             assert_eq!(compiled.skipped, 0);
             let command = read_frame(&mut std::io::Cursor::new(&compiled.commands[0].1)).unwrap();
-            assert_eq!(command.kind, r2k_core::control::COMMAND_SET_ADDR);
+            assert_eq!(command.kind, r2o_core::control::COMMAND_SET_ADDR);
             assert_eq!(command.body[17], SHAPE_VOICE);
             let plan = Plan::parse(&command.body[18..]).unwrap();
             assert_eq!(plan.transport, 17);
-            assert_eq!(plan.proto, r2k_core::plan::PROTO_VOICE);
+            assert_eq!(plan.proto, r2o_core::plan::PROTO_VOICE);
         }
         let mut catalog = Catalog::default();
         r2o_controller::voice_discovery::r2o_save_confirmed_voice_name_binding(
@@ -75198,7 +75190,7 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn известный_voice_discovery_prefix_принимает_только_подтверждение_discovery() {
-        let prefix = r2k_core::stun::binding_request([0xa7; 12]);
+        let prefix = r2o_core::stun::binding_request([0xa7; 12]);
         let text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
         let server: std::net::SocketAddrV4 = "198.51.100.22:50004".parse().unwrap();
         let mut catalog = Catalog::default();
@@ -75252,8 +75244,8 @@ group_block_proven: false,
         let endpoint: std::net::SocketAddrV4 = "198.51.100.22:50004".parse().unwrap();
         let other_port = "198.51.100.22:50005".parse().unwrap();
         let other_ip = "198.51.100.23:50004".parse().unwrap();
-        let old = r2k_core::stun::binding_request([0x20; 12]);
-        let exact = r2k_core::stun::binding_request([0x30; 12]);
+        let old = r2o_core::stun::binding_request([0x20; 12]);
+        let exact = r2o_core::stun::binding_request([0x30; 12]);
         let mut catalog = Catalog::default();
         r2o_save_confirmed_voice_binding(
             &mut catalog,
@@ -75365,7 +75357,7 @@ group_block_proven: false,
             client: "192.0.2.10".parse().unwrap(),
             server: "198.51.100.20:50004".parse().unwrap(),
         };
-        let prefix = r2k_core::stun::binding_request([0x36; 12]);
+        let prefix = r2o_core::stun::binding_request([0x36; 12]);
         let plan_text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
         let result = client.install_r2o_voice_trial(
             target,
@@ -75438,7 +75430,7 @@ group_block_proven: false,
     #[test]
     fn r2o_voice_trial_игнорирует_success_ack_и_снимает_только_exact_nak() {
         use super::{R2oVoiceTrialContext, r2o_take_voice_trial_on_nak};
-        use r2k_core::control::Ack;
+        use r2o_core::control::Ack;
         use std::collections::HashMap;
         use std::time::Instant;
 
@@ -75463,7 +75455,7 @@ group_block_proven: false,
         let ack = |command, ok, trial_id| Ack {
             command,
             ok,
-            reason: r2k_core::control::ACK_NO_ROOM,
+            reason: r2o_core::control::ACK_NO_ROOM,
             trial_id: Some(trial_id),
             area_id: None,
             binding_context: None,
@@ -75515,7 +75507,7 @@ group_block_proven: false,
             client: "192.0.2.10".parse().unwrap(),
             server: "198.51.100.20:50004".parse().unwrap(),
         };
-        let r2o_prefix = r2k_core::stun::binding_request([0x36; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x36; 12]);
         let r2o_plan_text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&r2o_prefix);
         let r2o_trial = R2oVoiceTrialContext {
             target: r2o_target,
@@ -75619,7 +75611,7 @@ group_block_proven: false,
                         &encode_ack_for_trial(
                             command.kind,
                             ack_ok,
-                            r2k_core::control::ACK_NO_ROOM,
+                            r2o_core::control::ACK_NO_ROOM,
                             Some(ack_trial_id),
                         )
                         .unwrap(),
@@ -75702,7 +75694,7 @@ group_block_proven: false,
 
             client.renew_due_r2o_voice_trials(&mut trials, r2o_now);
             let ack_frame = read_frame(&mut client.socket).unwrap();
-            let ack = r2k_core::control::decode_ack(&ack_frame).unwrap();
+            let ack = r2o_core::control::decode_ack(&ack_frame).unwrap();
             if let Some(retired) = super::r2o_take_voice_trial_on_nak(&mut trials, ack) {
                 let delete = super::encode_delete_voice_addr_probe(
                     retired.target.client,
@@ -75745,7 +75737,7 @@ group_block_proven: false,
             r2o_take_due_voice_trial_renewals, r2o_take_expired_voice_trials,
             r2o_voice_target_has_active_trial,
         };
-        use r2k_core::control::KEY_LEN;
+        use r2o_core::control::KEY_LEN;
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
 
@@ -75792,7 +75784,7 @@ group_block_proven: false,
         use super::{
             R2oVoiceTrialContext, r2o_take_silent_voice_trial, r2o_voice_applied_flow_matches,
         };
-        use r2k_core::control::{AppliedEvent, BindingContext, KEY_LEN};
+        use r2o_core::control::{AppliedEvent, BindingContext, KEY_LEN};
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
 
@@ -75801,7 +75793,7 @@ group_block_proven: false,
             server: "198.51.100.20:50004".parse().unwrap(),
         };
         let trial_id = [0x42; 16];
-        let prefix = r2k_core::stun::binding_request([0x36; 12]);
+        let prefix = r2o_core::stun::binding_request([0x36; 12]);
         let plan_text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&prefix);
         let plan_id = r2o_controller::voice_discovery::r2o_voice_arm_plan(&prefix)
             .unwrap()
@@ -75897,7 +75889,7 @@ group_block_proven: false,
     #[test]
     fn переполнение_учёта_голосовых_портов_сохраняет_ожидание_ответа() {
         use super::{R2O_VOICE_APPLIED_FLOW_LIMIT, R2oVoiceAppliedFlows};
-        use r2k_core::control::KEY_LEN;
+        use r2o_core::control::KEY_LEN;
         use r2o_datapath::r2o_voice::VOICE_TRIAL_TTL;
         use std::time::Instant;
 
@@ -75967,7 +75959,7 @@ group_block_proven: false,
             client: "192.0.2.10".parse().unwrap(),
             server: "198.51.100.20:50004".parse().unwrap(),
         };
-        let prefix = r2k_core::stun::binding_request([0x36; 12]);
+        let prefix = r2o_core::stun::binding_request([0x36; 12]);
         let trial = R2oVoiceTrialContext {
             target,
             trial_id,
@@ -75981,17 +75973,17 @@ group_block_proven: false,
             response_confirmed: true,
             diagnostic: None,
         };
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         key[17..21].copy_from_slice(&[198, 51, 100, 20]);
         key[33..35].copy_from_slice(&51_234_u16.to_be_bytes());
         key[35..37].copy_from_slice(&50_004_u16.to_be_bytes());
         key[37] = 17;
-        let proof = r2k_core::control::R2oVoiceProofEvent {
+        let proof = r2o_core::control::R2oVoiceProofEvent {
             key,
             trial_id,
-            proof: r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+            proof: r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                 mapped_ip: "203.0.113.8".parse().unwrap(),
                 mapped_port: 52_000,
             },
@@ -76034,10 +76026,10 @@ group_block_proven: false,
             .unwrap();
 
         let (permanent_kind, permanent_body, remove_kind, remove_body) = server.join().unwrap();
-        assert_eq!(permanent_kind, r2k_core::control::COMMAND_SET_ENDPOINT);
+        assert_eq!(permanent_kind, r2o_core::control::COMMAND_SET_ENDPOINT);
         assert_eq!(
-            r2k_core::control::decode_endpoint_key(
-                &permanent_body[..r2k_core::control::ENDPOINT_KEY_LEN]
+            r2o_core::control::decode_endpoint_key(
+                &permanent_body[..r2o_core::control::ENDPOINT_KEY_LEN]
             ),
             Some((target.server.into(), SHAPE_VOICE))
         );
@@ -76384,14 +76376,14 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn voice_lifecycle_trace_matches_d2o_a_to_b_queue_lease_proof_and_persistence() {
+    fn voice_lifecycle_trace_a_to_b_queue_lease_proof_and_persistence() {
         use super::{
             R2O_VOICE_PENDING_GRACE, R2O_VOICE_TRIAL_RENEW_INTERVAL, R2O_VOICE_TRIAL_TASK_LIFETIME,
             R2oVoiceDiscoveryJob, R2oVoiceLatestQueue, R2oVoiceTrialContext,
             r2o_take_due_voice_trial_renewals, r2o_take_stale_pending_voice_trials,
             r2o_voice_applied_flow_matches, r2o_voice_proof_matches_target,
         };
-        use r2k_core::control::{AppliedEvent, BindingContext, KEY_LEN};
+        use r2o_core::control::{AppliedEvent, BindingContext, KEY_LEN};
         use std::collections::HashMap;
         use std::net::{Ipv4Addr, SocketAddrV4};
         use std::time::{Duration, Instant};
@@ -76430,7 +76422,7 @@ group_block_proven: false,
         assert_eq!(queue.offer(job(target_a), true), Some(job(target_a)));
         assert!(queue.complete(&target_a));
         let trial_id_a = [0xa1; 16];
-        let plan_prefix = r2k_core::stun::binding_request([0x36; 12]);
+        let plan_prefix = r2o_core::stun::binding_request([0x36; 12]);
         let plan_text = r2o_controller::voice_discovery::r2o_voice_arm_plan_text(&plan_prefix);
         let mut trials = HashMap::from([(
             trial_id_a,
@@ -76512,10 +76504,10 @@ group_block_proven: false,
             diagnostic: None,
         };
         assert!(r2o_voice_applied_flow_matches(&trial_c, &applied));
-        let proof = r2k_core::control::R2oVoiceProofEvent {
+        let proof = r2o_core::control::R2oVoiceProofEvent {
             key,
             trial_id: trial_id_c,
-            proof: r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+            proof: r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                 mapped_ip: Ipv4Addr::new(203, 0, 113, 8),
                 mapped_port: 52_000,
             },
@@ -76555,11 +76547,11 @@ group_block_proven: false,
         let reapplied = &super::catalog_commands(&restored).unwrap().commands[0].1;
         assert_eq!(
             u16::from_be_bytes([reapplied[4], reapplied[5]]),
-            r2k_core::control::COMMAND_SET_ENDPOINT
+            r2o_core::control::COMMAND_SET_ENDPOINT
         );
         assert_eq!(
-            r2k_core::control::decode_endpoint_key(
-                &reapplied[6..6 + r2k_core::control::ENDPOINT_KEY_LEN]
+            r2o_core::control::decode_endpoint_key(
+                &reapplied[6..6 + r2o_core::control::ENDPOINT_KEY_LEN]
             ),
             Some((target_c.server.into(), SHAPE_VOICE))
         );
@@ -76611,7 +76603,7 @@ group_block_proven: false,
         let (permanent_kind, remove_kind) = nak_server.join().unwrap();
         let persisted_after_nak = Catalog::load(&nak_catalog_path).unwrap();
         let binding_retained = confirm_result.is_ok()
-            && permanent_kind == r2k_core::control::COMMAND_SET_ENDPOINT
+            && permanent_kind == r2o_core::control::COMMAND_SET_ENDPOINT
             && remove_kind == Some(super::COMMAND_DEL_VOICE_ADDR_PROBE)
             && !nak_catalog.boxes.is_empty()
             && !persisted_after_nak.boxes.is_empty();
@@ -76642,12 +76634,12 @@ group_block_proven: false,
             });
             let mut restarted_client = ControlClient::connect(reapply_socket_path).unwrap();
             let reapply_result =
-                restarted_client.send_command(reapply, r2k_core::control::COMMAND_SET_ENDPOINT);
+                restarted_client.send_command(reapply, r2o_core::control::COMMAND_SET_ENDPOINT);
             let (reapply_kind, reapply_body) = reapply_server.join().unwrap();
             reapply_succeeded = reapply_result.is_ok()
-                && reapply_kind == r2k_core::control::COMMAND_SET_ENDPOINT
-                && r2k_core::control::decode_endpoint_key(
-                    &reapply_body[..r2k_core::control::ENDPOINT_KEY_LEN],
+                && reapply_kind == r2o_core::control::COMMAND_SET_ENDPOINT
+                && r2o_core::control::decode_endpoint_key(
+                    &reapply_body[..r2o_core::control::ENDPOINT_KEY_LEN],
                 ) == Some((target_c.server.into(), SHAPE_VOICE));
         }
         trace.push(if reapply_succeeded {
@@ -76692,10 +76684,10 @@ group_block_proven: false,
                 .write_all(&encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
             let permanent = super::read_frame(&mut stream).unwrap();
-            assert_eq!(permanent.kind, r2k_core::control::COMMAND_SET_ENDPOINT);
+            assert_eq!(permanent.kind, r2o_core::control::COMMAND_SET_ENDPOINT);
             assert_eq!(
-                r2k_core::control::decode_endpoint_key(
-                    &permanent.body[..r2k_core::control::ENDPOINT_KEY_LEN]
+                r2o_core::control::decode_endpoint_key(
+                    &permanent.body[..r2o_core::control::ENDPOINT_KEY_LEN]
                 ),
                 Some((fallback_target.server.into(), SHAPE_VOICE))
             );
@@ -76743,10 +76735,10 @@ group_block_proven: false,
         fallback_key[33..35].copy_from_slice(&52_060_u16.to_be_bytes());
         fallback_key[35..37].copy_from_slice(&fallback_target.server.port().to_be_bytes());
         fallback_key[37] = 17;
-        let fallback_proof = r2k_core::control::R2oVoiceProofEvent {
+        let fallback_proof = r2o_core::control::R2oVoiceProofEvent {
             key: fallback_key,
             trial_id: fallback_trial_id,
-            proof: r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+            proof: r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                 mapped_ip: Ipv4Addr::new(203, 0, 113, 8),
                 mapped_port: 52_000,
             },
@@ -76763,7 +76755,7 @@ group_block_proven: false,
             )
             .unwrap();
         let (permanent_kind, remove_kind) = fallback_server.join().unwrap();
-        assert_eq!(permanent_kind, r2k_core::control::COMMAND_SET_ENDPOINT);
+        assert_eq!(permanent_kind, r2o_core::control::COMMAND_SET_ENDPOINT);
         assert_eq!(remove_kind, super::COMMAND_DEL_VOICE_ADDR_PROBE);
         let mut awaiting_removal = HashMap::new();
         super::r2o_finish_voice_trial_confirmation(&mut awaiting_removal, fallback_trial);
@@ -76785,7 +76777,7 @@ group_block_proven: false,
             &mut awaiting_removal,
             Ack {
                 ok: false,
-                reason: r2k_core::control::ACK_BAD_ARGS,
+                reason: r2o_core::control::ACK_BAD_ARGS,
                 ..delete_ack
             },
         );
@@ -76814,11 +76806,11 @@ group_block_proven: false,
             super::read_frame(&mut std::io::Cursor::new(&fallback_compiled.commands[0].1)).unwrap();
         assert_eq!(
             fallback_reapplied.kind,
-            r2k_core::control::COMMAND_SET_ENDPOINT
+            r2o_core::control::COMMAND_SET_ENDPOINT
         );
         assert_eq!(
-            r2k_core::control::decode_endpoint_key(
-                &fallback_reapplied.body[..r2k_core::control::ENDPOINT_KEY_LEN]
+            r2o_core::control::decode_endpoint_key(
+                &fallback_reapplied.body[..r2o_core::control::ENDPOINT_KEY_LEN]
             ),
             Some((fallback_target.server.into(), SHAPE_VOICE))
         );
@@ -77084,9 +77076,9 @@ mod r2o_address_discovery_tests {
         }
     }
 
-    fn flow(target: &DiscoveryTarget) -> [u8; r2k_core::control::KEY_LEN] {
+    fn flow(target: &DiscoveryTarget) -> [u8; r2o_core::control::KEY_LEN] {
         let address = target.endpoint.parse::<std::net::SocketAddr>().unwrap();
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = target.family;
         match address.ip() {
             std::net::IpAddr::V4(ip) => {
@@ -77117,7 +77109,7 @@ mod r2o_address_discovery_tests {
                 let profile = r2o_discovery_trigger(&target, None, None).unwrap();
                 assert_eq!(profile.sni(), "");
                 assert_eq!(target.probe_key(), endpoint);
-                assert!(r2k_core::tls::parse(&profile.payload).sni_range.is_none());
+                assert!(r2o_core::tls::parse(&profile.payload).sni_range.is_none());
                 assert_eq!(
                     r2o_discovery_candidate_wire_len(&target, None, None),
                     Some(profile.payload.len()),
@@ -77272,9 +77264,9 @@ mod tcp_profile_tests {
         R2oFlowUnfitDone, has_confirmed_exact_binding, r2o_catalog_mark_flow_unfit,
         r2o_newer_name_binding,
     };
-    use r2k_core::control::SHAPE_MODERN;
     use r2o_controller::catalog::{Binding, BoxRecord, Catalog, DomainObservation, GroupKey, Plan};
     use r2o_controller::discovery::DiscoveryTarget;
+    use r2o_core::control::SHAPE_MODERN;
 
     #[test]
     fn flow_unfit_marks_only_the_target_tcp_profile() {

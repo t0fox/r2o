@@ -1,5 +1,5 @@
 use r2o_controller::http_search::{
-    Answer, D2K_HS_CANDS_MAX, add_candidate, candidate_key_from_plan_text, candidate_keys,
+    Answer, R2O_HS_CANDS_MAX, add_candidate, candidate_key_from_plan_text, candidate_keys,
     candidate_text, judge, known_key, read_probe_response, stable_id,
 };
 use std::io::{self, Cursor, Read};
@@ -50,7 +50,7 @@ fn answer_name(answer: Answer) -> &'static str {
 }
 
 #[test]
-fn d2o_response_state_differential_preserves_portal_and_partial_head_outcomes() {
+fn response_state_differential_preserves_portal_and_partial_head_outcomes() {
     const PORTAL_TRUNCATED: &[u8] = b"HTTP/1.1 302 Moved Temporarily\r\nLocation: http://lawfilter.ertelecom.ru/\r\nContent-Length: 100\r\n\r\nshort";
     const PARTIAL_HEAD: &[u8] =
         b"HTTP/1.1 302 Moved Temporarily\r\nLocation: http://lawfilter.ertelecom.ru";
@@ -356,14 +356,14 @@ fn add_candidate_dedups_and_caps_like_c() {
     add_candidate(&mut candidates, "split");
     assert_eq!(candidates, ["split"]);
 
-    for index in 0..D2K_HS_CANDS_MAX + 6 {
+    for index in 0..R2O_HS_CANDS_MAX + 6 {
         add_candidate(&mut candidates, &format!("key-{index}"));
     }
-    assert_eq!(candidates.len(), D2K_HS_CANDS_MAX);
+    assert_eq!(candidates.len(), R2O_HS_CANDS_MAX);
     assert_eq!(candidates[1], "key-0");
     assert_eq!(
-        candidates[D2K_HS_CANDS_MAX - 1],
-        format!("key-{}", D2K_HS_CANDS_MAX - 2)
+        candidates[R2O_HS_CANDS_MAX - 1],
+        format!("key-{}", R2O_HS_CANDS_MAX - 2)
     );
 }
 

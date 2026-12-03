@@ -76,6 +76,8 @@ LM_PID=$RUN/r2o-log-maintenance.pid
 META_DNS_PID=$RUN/meta-dns-scheduler.pid
 # shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
 [ ! -r "$CONF" ] || . "$CONF"
+# Явно пустой R2O_GATE отключает исключение из перехвата.
+R2O_GATE=${R2O_GATE-${D2K_GATE:-}}
 R2O_RAW_DISCOVERY=${R2O_RAW_DISCOVERY:-1}
 export R2O_RAW_DISCOVERY
 export R2O_GITHUB_MIRRORS
@@ -260,7 +262,7 @@ case "$IPV6_ENABLED_RUNTIME" in
     *) die "адаптер вернул неизвестное состояние IPv6" ;;
 esac
 export QUEUE_NUM QUEUE_NUM6 MARK PROBE_MARK MEASURE_MARK FW_BACKEND IPV6_ENABLED PORTS CONNBYTES \
-    VOICE_PORTS VOICE_CONNBYTES HTTP_KEEPALIVE_PORTS DNS_PORTS D2K_GATE HEAL_EVERY \
+    VOICE_PORTS VOICE_CONNBYTES HTTP_KEEPALIVE_PORTS DNS_PORTS R2O_GATE HEAL_EVERY \
     R2O_SOFTWARE_PATH_ENDPOINTS R2O_PPE_DEOFFLOAD R2O_PPE_TARGET R2O_PPE_CONNSKIP R2O_PPE_HTTP_CONNSKIP \
     R2O_PPE_TCP_PORTS R2O_PPE_UDP_PORTS R2O_PPE_HTTP_PORTS
 
@@ -1155,7 +1157,7 @@ telegram_start_locked() {
     fi
     "$TG_FIREWALL" stop || { write_telegram_status error; return 1; }
     stop_component r2o-telegram "$TG_PID" || return 1
-    rm -f "$TG_STATS_SOCKET" "$RUNTIME/d2ktg.health"
+    rm -f "$TG_STATS_SOCKET" "$RUNTIME/r2o-telegram.health"
     write_telegram_status connecting || return 1
     export_telegram_config
     R2O_TG_DC_MAP_ENDPOINTS_PATH="$STATE/telegram-dc-endpoints.tsv"
@@ -1166,7 +1168,7 @@ telegram_start_locked() {
         --check-progress-path "$RUNTIME/telegram-diagnostics-progress.json" \
         --transparent-ports "$(tg_ports_csv)" \
         --transparent-cidrs "$(tg_cidrs_csv)" \
-        --health-file "$RUNTIME/d2ktg.health" \
+        --health-file "$RUNTIME/r2o-telegram.health" \
         --dc-map-path "$STATE/telegram-dc-map.json" \
         --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv" \
         --default-domains || {
@@ -1425,58 +1427,6 @@ update_health() {
         && update_scheduler_running
 }
 
-status_d2k() {
-    echo "${NAME:-r2o}"
-    if component_running r2o-datapath "$DP_PID"; then
-        # Merged-runtime печатается в формате C-оракула D2O, чтобы
-        # status --d2k оставался дифференциально совместимым.
-        echo "  датапат: работает (pid $(cat "$DP_PID"))"
-    elif component_running r2o-datapath "$DP4_PID"; then
-        echo "  датапат: работает раздельно (pid $(cat "$DP4_PID") IPv4)"
-    else
-        echo "  датапат: не работает"
-    fi
-    if component_running r2o-controller "$CT_PID"; then
-        echo "  контроллер: работает (pid $(cat "$CT_PID"))"
-    elif component_running r2o-controller "$CT4_PID"; then
-        echo "  контроллер: работает раздельно (pid $(cat "$CT4_PID") IPv4)"
-    else
-        echo "  контроллер: не работает"
-    fi
-    component_running r2o-panel "$PN_PID" && echo "  панель: работает (pid $(cat "$PN_PID"))" \
-        || echo "  панель: не работает"
-    component_running r2o-telegram "$TG_PID" && echo "  Telegram tunnel: работает (pid $(cat "$TG_PID"))" \
-        || echo "  Telegram tunnel: не работает (enabled=${TG_ENABLED:-0})"
-    meta_dns_scheduler_running && echo "  Instagram DNS: суточное обновление запланировано (pid $(cat "$META_DNS_PID"))" \
-        || echo "  Instagram DNS: планировщик не работает"
-    update_scheduler_running && echo "  автообновление: ночная проверка запланирована (pid $(cat "$UPD_PID"))" \
-        || echo "  автообновление: не запланировано"
-    firewall_watchdog_running && echo "  сторож правил: работает (pid $(cat "$FW_WD_PID"))" \
-        || echo "  сторож правил: не работает"
-    "$FIREWALL" status >/dev/null 2>&1 && echo "  правила: стоят" || echo "  правила: отсутствуют или неполны"
-    if [ -n "${KEENETIC_POLICY:-}" ]; then
-        pm=$(r2o_keenetic_policy_mark "$KEENETIC_POLICY")
-        if [ -n "$pm" ]; then
-            echo "  политика Keenetic: «${KEENETIC_POLICY}» (метка 0x$pm) — остальные устройства идут как без D2K"
-        else
-            echo "  политика Keenetic: «${KEENETIC_POLICY}» НЕ НАЙДЕНА — устройства не обрабатываются"
-        fi
-    fi
-    [ ! -f "${FW_V4ONLY:-$RUN/fw-v4only}" ] || echo "  IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4"
-    if [ "$FW_BACKEND" = iptables ] && command -v d2k_ppe_status >/dev/null 2>&1; then
-        d2k_ppe_status
-    fi
-    bound=$(awk -v q="$QUEUE4" '$1==q{print $2}' "$NFQUEUE_STATUS" 2>/dev/null)
-    if [ -n "$bound" ] && [ "$bound" != "0" ]; then
-        echo "  очередь $QUEUE4: привязана к $bound"
-    else
-        echo "  очередь $QUEUE4: НЕ привязана"
-    fi
-    if [ -x "$MANAGER" ]; then
-        "$MANAGER" exec --root "$ROOT" --component r2o-datapath -- --version 2>/dev/null | sed 's/^/  /'
-    fi
-}
-
 status() {
     ppe_target_ip=${1:-}
     echo "r2o"
@@ -1564,11 +1514,7 @@ case "${1:-}" in
     supervise) supervise ;;
     status)
         shift
-        if [ "${1:-}" = "--d2k" ]; then
-            status_d2k
-            exit 0
-        fi
-        [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address|--d2k]"
+        [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address]"
         status "${1:-}"
         ;;
     engine-start) engine_start ;;

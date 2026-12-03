@@ -43,6 +43,7 @@ PROBE_MARK=0x2e
 ONLY_MARK=0xffffaaa/0xffffff00
 R2O_FLOW_CAPACITY=64
 IPV6_ENABLED=1
+D2K_GATE=http://192.0.2.1:8080/update
 EOF
 printf '2000 1\n2001 1\n' >"$r2o_temp/proc/net/netfilter/nfnetlink_queue"
 cat >"$r2o_temp/manager" <<'EOF'
@@ -78,6 +79,7 @@ printf '%s' "$component" >>"$R2O_LAUNCHES"
 for argument do printf '|%s' "$argument" >>"$R2O_LAUNCHES"; done
 printf '\n' >>"$R2O_LAUNCHES"
 if [ "$component" = r2o-datapath ]; then
+    printf '<%s>\n' "${R2O_GATE-unset}" >>"$R2O_GATE_TRACE"
     python3 "$R2O_TEST_SOCKET_FIXTURE" "$@"
 fi
 exec "$root/releases/test/builds/$component-linux-test" 120
@@ -133,6 +135,7 @@ r2o_run_service() {
         R2O_NFQUEUE_STATUS="$r2o_temp/proc/net/netfilter/nfnetlink_queue" \
         R2O_IPV6_TEST_CAPABILITY="${R2O_IPV6_TEST_CAPABILITY:-}" \
         R2O_UP_RUNTIME_TRACE="$r2o_temp/up-runtime" \
+        R2O_GATE_TRACE="$r2o_temp/gates" \
         R2O_LAUNCHES="$r2o_temp/launches" \
         R2O_TEST_SOCKET_FIXTURE="$r2o_root/scripts/fixtures/mock-datapath-sockets.py" \
         sh "$r2o_temp/S99r2o" "$@"
@@ -147,6 +150,7 @@ r2o_run_service() {
 } >"$r2o_temp/S99r2o"
 
 R2O_IPV6_TEST_CAPABILITY=0 r2o_run_service engine-start
+grep -Fxq '<http://192.0.2.1:8080/update>' "$r2o_temp/gates"
 grep -Fxq '<>' "$r2o_temp/up-runtime" || {
     echo "engine-start passed a stale IPv4-only probe result to firewall up" >&2
     exit 1
@@ -156,7 +160,10 @@ grep -Fq 'IPv6: не обслуживается — нет ip6tables mangle, р�
 R2O_IPV6_TEST_CAPABILITY=0 r2o_run_service engine-stop
 
 : >"$r2o_temp/launches"
+: >"$r2o_temp/gates"
+printf 'R2O_GATE=\n' >>"$r2o_temp/root/config"
 r2o_run_service engine-start
+grep -Fxq '<>' "$r2o_temp/gates"
 
 r2o_mark=$(printf '%d' 0xffffaaa)
 r2o_mask=$(printf '%d' 0xffffff00)

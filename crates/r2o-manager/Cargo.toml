@@ -2,6 +2,7 @@
 name = "r2o-manager"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Signed release verification and lifecycle manager for r2o"
 
 [dependencies]
@@ -9,7 +10,7 @@ base64 = "0.22"
 flate2 = "1.1"
 lzma-rust2 = { version = "0.24", default-features = false, features = ["std", "xz"] }
 ring = "0.17"
-r2k-core = { path = "../r2k-core" }
+r2o-core = { path = "../r2o-core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

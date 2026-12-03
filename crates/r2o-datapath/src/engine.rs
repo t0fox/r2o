@@ -1,13 +1,13 @@
 use crate::capture::{CAPTURE_WINDOW, CaptureResult, CaptureStats, CaptureTable};
-use r2k_core::control::{
+use r2o_core::control::{
     KEY_LEN, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent, R2oTcpStallEvent,
 };
-use r2k_core::packet::{PacketView, TcpSegmentView};
-use r2k_core::plan::{
+use r2o_core::packet::{PacketView, TcpSegmentView};
+use r2o_core::plan::{
     EmitKind, GUARD_RST_ALIEN, OriginalFate, POISON_IPID_ZERO, PROTO_HTTP, PROTO_VOICE,
     PacketInput, Plan,
 };
-use r2k_core::quic::r2k_quic_is_initial;
+use r2o_core::quic::r2o_quic_is_initial;
 use std::collections::{HashMap, TryReserveError, VecDeque};
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
@@ -25,9 +25,9 @@ const TCP_STALL_PACKET_SLACK: u64 = 3;
 const TCP_STALL_BUDGETS_MAX: usize = 8;
 const TCP_HELLO_WINDOW: u32 = 8;
 // Matches D2O d2kd.c OUT_BUF = D2K_RESULT_MAX * MAX_PKT (26 * 1600).
-const D2O_OUT_BUF_BYTES: usize = 26 * 1600;
+const R2O_OUT_BUF_BYTES: usize = 26 * 1600;
 // Matches D2O core/quic.c::D2K_QUIC_MAX_DGRAM.
-const D2O_QUIC_MAX_DGRAM: usize = 1500;
+const R2O_QUIC_MAX_DGRAM: usize = 1500;
 
 /// C `tcp_band_top` (`datapath/session.c:3271-3277`): верхняя граница полосы —
 /// максимум бюджетов плюс допуск; пустой список даёт только допуск.
@@ -37,7 +37,7 @@ fn tcp_band_top(budgets: &[u16]) -> u64 {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct TcpEndpoint {
-    address: r2k_core::addr::Address,
+    address: r2o_core::addr::Address,
     port: u16,
 }
 
@@ -141,7 +141,7 @@ struct TcpSession {
     initiator: TcpEndpoint,
     direction_known: bool,
     controller_probe: bool,
-    r2o_http_requests: r2k_core::httpup::R2oHttpRequestSequence,
+    r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence,
     #[cfg(target_os = "linux")]
     client_tls_slot: u8,
     metrics: R2oTcpFlowMetrics,
@@ -227,7 +227,7 @@ impl TcpSession {
             initiator,
             direction_known,
             controller_probe: false,
-            r2o_http_requests: r2k_core::httpup::R2oHttpRequestSequence::default(),
+            r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence::default(),
             #[cfg(target_os = "linux")]
             client_tls_slot: 0,
             metrics: R2oTcpFlowMetrics::default(),
@@ -468,22 +468,22 @@ pub struct TcpSessions {
     raw_generation: u64,
     flow_capacity: R2oFlowCapacity,
     tcp_flow_refusals: u64,
-    /// C `d2k_session.applied`: пакеты, к которым применён план.
+    /// Пакеты, к которым применён план.
     session_applied: u64,
-    /// C `d2k_session.done`: исполнения, у которых кончились посылки.
+    /// Исполнения, у которых кончились посылки.
     session_done: u64,
-    /// C `d2k_session.damaged_flows`: потоки, испорченные после нагрузки.
+    /// Потоки, испорченные после нагрузки.
     session_damaged: u64,
-    /// C `d2k_session.sent_lost`: завершения без живого потока/поколения.
+    /// Завершения без живого потока/поколения.
     session_sent_lost: u64,
-    /// C `d2k_session.exchanges`: первые ответы/прикладные данные.
+    /// Первые ответы/прикладные данные.
     session_exchanges: u64,
     http_keepalive_stats: R2oHttpKeepAliveStats,
     tcp_payload_stats: R2oTcpPayloadStats,
     tcp_stall_budgets: Vec<u16>,
     r2o_tcp_hello_flows: u64,
     r2o_tcp_hellos_with_sni: u64,
-    /// C `d2k_session.hellos`: все приветствия TCP, включая зонды
+    /// Все приветствия TCP, включая зонды
     /// контроллера. `r2o_tcp_hello_flows` — только пользовательские потоки.
     r2o_tcp_hellos_all: u64,
     tcp_hello_capture: CaptureTable,
@@ -581,7 +581,7 @@ impl TcpSessions {
             && TcpFlowKey::from_packet(packet).is_some_and(|key| !self.flows.contains_key(&key))
     }
 
-    /// C `d2k_session_observe_tcp`: обработать отпущенный сегмент только для
+    /// Обработать отпущенный сегмент только для
     /// наблюдения — без выбора/применения плана и без вердикта.
     pub fn r2o_observe_tcp_packet(&mut self, packet: &[u8]) {
         if let Some(view) = PacketView::parse(packet).filter(|view| view.protocol == 6) {
@@ -590,27 +590,27 @@ impl TcpSessions {
         }
     }
 
-    /// C `d2k_session_applied`: число применений плана к TCP-пакетам.
+    /// Число применений плана к TCP-пакетам.
     pub fn session_applied(&self) -> u64 {
         self.session_applied
     }
 
-    /// C `d2k_session_done`: число завершённых исполнений.
+    /// Число завершённых исполнений.
     pub fn session_done(&self) -> u64 {
         self.session_done
     }
 
-    /// C `d2k_session_damaged_count`: число испорченных потоков.
+    /// Число испорченных потоков.
     pub fn session_damaged(&self) -> u64 {
         self.session_damaged
     }
 
-    /// C `d2k_session_sent_lost`: завершения, которым не нашлось потока.
+    /// Завершения, которым не нашлось потока.
     pub fn session_sent_lost(&self) -> u64 {
         self.session_sent_lost
     }
 
-    /// C `d2k_session_exchanges`: число первых обменов TCP.
+    /// Число первых обменов TCP.
     pub fn session_exchanges(&self) -> u64 {
         self.session_exchanges
     }
@@ -646,13 +646,13 @@ impl TcpSessions {
         self.flows.get_mut(&TcpFlowKey::from_wire_key(key)?)
     }
 
-    /// C `d2k_session_guards`: guards потока по ключу.
+    /// Guards потока по ключу.
     pub fn session_guards(&self, key: &[u8; KEY_LEN]) -> u8 {
         self.session_from_wire(key)
             .map_or(0, |session| session.guards)
     }
 
-    /// C `d2k_session_client_shape`: форма клиента потока.
+    /// Форма клиента потока.
     pub fn session_client_shape(&self, key: &[u8; KEY_LEN]) -> u8 {
         self.session_from_wire(key)
             .map_or(0, |session| session.client_shape)
@@ -672,7 +672,7 @@ impl TcpSessions {
             .map_or(0, |session| session.sends_left)
     }
 
-    /// C `d2k_session_damaged`: флаг повреждения потока.
+    /// Флаг повреждения потока.
     pub fn session_flow_damaged(&self, key: &[u8; KEY_LEN]) -> bool {
         self.session_from_wire(key)
             .is_some_and(|session| session.damaged)
@@ -696,7 +696,7 @@ impl TcpSessions {
         Ok(())
     }
 
-    /// C `d2k_session_stall_budgets`: копировать до `cap`, вернуть полное
+    /// Копировать до `cap`, вернуть полное
     /// число бюджетов.
     pub fn r2o_stall_budgets(&self, out: &mut [u16]) -> usize {
         let copied = out.len().min(self.tcp_stall_budgets.len());
@@ -732,7 +732,7 @@ impl TcpSessions {
 
     /// Обновить предварительную форму ClientHello после полной сборки захвата.
     pub fn r2o_note_captured_client_shape(&mut self, packet: &[u8], shape: u8) -> bool {
-        if shape != r2k_core::control::SHAPE_ECH_TCP {
+        if shape != r2o_core::control::SHAPE_ECH_TCP {
             return false;
         }
         let Some(key) = TcpFlowKey::from_packet(packet) else {
@@ -741,10 +741,10 @@ impl TcpSessions {
         let Some(session) = self.flows.get_mut(&key) else {
             return false;
         };
-        if session.client_shape != r2k_core::control::SHAPE_MODERN {
+        if session.client_shape != r2o_core::control::SHAPE_MODERN {
             return false;
         }
-        session.client_shape = r2k_core::control::SHAPE_ECH_TCP;
+        session.client_shape = r2o_core::control::SHAPE_ECH_TCP;
         true
     }
 
@@ -807,7 +807,7 @@ impl TcpSessions {
         self.tcp_payload_stats
     }
 
-    /// C `d2k_session_payload_stats`: единый снимок payload/capture/HTTP.
+    /// Единый снимок payload/capture/HTTP.
     pub fn session_payload_stats(&self) -> R2oSessionPayloadStats {
         let payload = self.tcp_payload_stats;
         let capture = self.tcp_hello_capture.stats();
@@ -838,7 +838,7 @@ impl TcpSessions {
         self.r2o_tcp_hellos_with_sni
     }
 
-    /// C `d2k_session_hellos` (TCP-половина): все приветствия, включая зонды.
+    /// Все приветствия, включая зонды.
     pub fn r2o_tcp_hellos_all(&self) -> u64 {
         self.r2o_tcp_hellos_all
     }
@@ -872,7 +872,7 @@ impl TcpSessions {
         let Some(payload) = packet.get(tcp.payload) else {
             return false;
         };
-        if !r2k_core::tls::parse(payload).is_client_hello {
+        if !r2o_core::tls::parse(payload).is_client_hello {
             return false;
         }
         let Some(key) = TcpFlowKey::from_packet(packet) else {
@@ -892,7 +892,7 @@ impl TcpSessions {
     pub fn capture_client_tls(
         &mut self,
         packet: &[u8],
-        applied: &r2k_core::control::AppliedEvent,
+        applied: &r2o_core::control::AppliedEvent,
         route: Option<crate::r2o_route::R2oClientRoute>,
         route_generation: u64,
         now: Instant,
@@ -912,7 +912,7 @@ impl TcpSessions {
                 packet,
                 applied,
                 session.raw_generation,
-                r2k_core::control::tcp_profile_from_has_timestamp(
+                r2o_core::control::tcp_profile_from_has_timestamp(
                     session.client_offered_tcp_timestamps,
                 ),
                 route,
@@ -923,7 +923,7 @@ impl TcpSessions {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn note_client_tls_applied(&mut self, applied: &r2k_core::control::AppliedEvent) {
+    pub fn note_client_tls_applied(&mut self, applied: &r2o_core::control::AppliedEvent) {
         if let Some(session) = self.session_from_wire(&applied.key)
             && session.plan_done
             && session.execution_id == applied.execution_id
@@ -944,7 +944,7 @@ impl TcpSessions {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn client_tls_signal_current(&self, event: &r2k_core::control::ClientTlsEvent) -> bool {
+    pub fn client_tls_signal_current(&self, event: &r2o_core::control::ClientTlsEvent) -> bool {
         self.session_from_wire(&event.key)
             .is_none_or(|session| session.execution_id == event.execution_id)
     }
@@ -1020,7 +1020,7 @@ impl TcpSessions {
 
     /// Проверить, что отложенная посылка относится к активному исполнению.
     ///
-    /// C `d2k_session_send_pending`: поток есть, поколение совпало,
+    /// Поток есть, поколение совпало,
     /// `sends_left != 0` и попытка ещё не помечена неудачной.
     pub fn r2o_send_pending(&self, key: &[u8; KEY_LEN], execution_id: u64) -> bool {
         self.session_from_wire(key).is_some_and(|session| {
@@ -1033,7 +1033,7 @@ impl TcpSessions {
 
     /// Зачесть одну ушедшую посылку поколения.
     ///
-    /// C `d2k_session_sent`: при совпадении потока/поколения уменьшает
+    /// При совпадении потока/поколения уменьшает
     /// `sends_left`, насыщает `sends_done` до 0xFF и при
     /// `sends_left == 0 && !sends_failed` завершает план. `true` — именно
     /// этот вызов опустошил счётчик и зачёл завершение.
@@ -1092,7 +1092,7 @@ impl TcpSessions {
 
     /// Снять ожидание попытки, которая завершилась без порчи потока.
     ///
-    /// C `d2k_session_unsent`: `sends_left = 0`, `sends_failed = 1`;
+    /// `sends_left = 0`, `sends_failed = 1`;
     /// журнал PLAN_UNSENT пишет вызывающий.
     pub fn r2o_mark_execution_failed_for_execution(
         &mut self,
@@ -1115,7 +1115,7 @@ impl TcpSessions {
 
     /// Пометить поток испорченным после частичной отправки полезной нагрузки.
     ///
-    /// C `d2k_session_exec_failed`: перед порчей вызывается `unsent`
+    /// Перед порчей вызывается `unsent`
     /// (один PLAN_UNSENT на попытку), затем `damaged = 1`, `guards = 0`,
     /// `damaged_told = 1`; `damaged_flows++` только при первом переходе.
     pub fn r2o_mark_damaged_for_execution(
@@ -1449,7 +1449,7 @@ impl TcpSessions {
             session.client_tcp_options = Some(syn_options[..syn_options.len().min(40)].to_vec());
             if destination.port == 80 {
                 session.r2o_http_requests =
-                    r2k_core::httpup::R2oHttpRequestSequence::new(tcp.sequence.wrapping_add(1));
+                    r2o_core::httpup::R2oHttpRequestSequence::new(tcp.sequence.wrapping_add(1));
             }
             self.flows.insert(key, session);
         } else if !self.flows.contains_key(&key) {
@@ -1534,7 +1534,7 @@ impl TcpSessions {
             && !payload.is_empty()
             && forward_packet_count_before_hello <= TCP_HELLO_WINDOW;
         let hello = if tls_parse_attempted {
-            let parsed = r2k_core::tls::parse(payload);
+            let parsed = r2o_core::tls::parse(payload);
             parsed.is_client_hello.then_some(parsed)
         } else {
             None
@@ -1581,17 +1581,17 @@ impl TcpSessions {
                 .as_ref()
                 .and_then(|range| payload.get(range.clone()))
                 .is_some_and(|host| {
-                    r2k_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
+                    r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
                 });
             session.client_shape = if session.hello_has_sni {
                 if hello.is_tls13 {
                     if hello.ech_offer {
-                        r2k_core::control::SHAPE_ECH_TCP
+                        r2o_core::control::SHAPE_ECH_TCP
                     } else {
-                        r2k_core::control::SHAPE_MODERN
+                        r2o_core::control::SHAPE_MODERN
                     }
                 } else if !hello.extensions_truncated {
-                    r2k_core::control::SHAPE_LEGACY
+                    r2o_core::control::SHAPE_LEGACY
                 } else {
                     0
                 }
@@ -1623,7 +1623,7 @@ impl TcpSessions {
             );
             match capture_result {
                 CaptureResult::Complete { sequence, bytes } => {
-                    let complete_hello = r2k_core::tls::parse(&bytes);
+                    let complete_hello = r2o_core::tls::parse(&bytes);
                     // C `session.c:2204-2232`: только целое приветствие
                     // (есть конец записи, середина рукопожатия и блок
                     // расширений не оборван) объявляется приветствием.
@@ -1633,13 +1633,13 @@ impl TcpSessions {
                         && !complete_hello.extensions_truncated
                     {
                         if complete_hello.ech_offer {
-                            if session.client_shape == r2k_core::control::SHAPE_MODERN {
-                                session.client_shape = r2k_core::control::SHAPE_ECH_TCP;
-                            } else if session.client_shape == r2k_core::control::SHAPE_MODERN_NO_TS
+                            if session.client_shape == r2o_core::control::SHAPE_MODERN {
+                                session.client_shape = r2o_core::control::SHAPE_ECH_TCP;
+                            } else if session.client_shape == r2o_core::control::SHAPE_MODERN_NO_TS
                             {
-                                session.client_shape = r2k_core::control::SHAPE_ECH_NO_TS;
-                            } else if session.client_shape == r2k_core::control::SHAPE_MODERN_TS {
-                                session.client_shape = r2k_core::control::SHAPE_ECH_TS;
+                                session.client_shape = r2o_core::control::SHAPE_ECH_NO_TS;
+                            } else if session.client_shape == r2o_core::control::SHAPE_MODERN_TS {
+                                session.client_shape = r2o_core::control::SHAPE_ECH_TS;
                             }
                         }
                         // C ставит `saw_hello` и считает приветствие, даже
@@ -1663,7 +1663,7 @@ impl TcpSessions {
                             .as_ref()
                             .and_then(|range| bytes.get(range.clone()))
                             .is_some_and(|host| {
-                                r2k_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
+                                r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
                             });
                         if complete_hello.sni_range.is_some() && !session.hello_has_sni {
                             session.hello_has_sni = true;
@@ -1712,7 +1712,7 @@ impl TcpSessions {
                     .reverse_payload_bytes_after_hello
                     .saturating_add(received.len() as u32);
                 session.reverse_tls_app_data |= received.first() == Some(&0x17);
-                let response_tls = r2k_core::tls::parse(received);
+                let response_tls = r2o_core::tls::parse(received);
                 session.reverse_server_hello |= response_tls.is_server_hello;
                 session.reverse_tls_reply |= response_tls.is_server_hello
                     || (response_tls.is_tls_record
@@ -2206,7 +2206,7 @@ fn decide_with_session_view(
                 return None;
             }
             Some(sessions.flows.get_mut(&key).map_or(
-                r2k_core::httpup::R2oHttpRequestObservation::Ignored,
+                r2o_core::httpup::R2oHttpRequestObservation::Ignored,
                 |session| {
                     session
                         .r2o_http_requests
@@ -2214,14 +2214,14 @@ fn decide_with_session_view(
                 },
             ))
         })
-        .unwrap_or(r2k_core::httpup::R2oHttpRequestObservation::Ignored);
+        .unwrap_or(r2o_core::httpup::R2oHttpRequestObservation::Ignored);
     let http_request = matches!(
         http_observation,
-        r2k_core::httpup::R2oHttpRequestObservation::Request { .. }
+        r2o_core::httpup::R2oHttpRequestObservation::Request { .. }
     );
     if !tracked.controller_probe {
         match http_observation {
-            r2k_core::httpup::R2oHttpRequestObservation::Request {
+            r2o_core::httpup::R2oHttpRequestObservation::Request {
                 later,
                 end_known,
                 aligned,
@@ -2239,11 +2239,11 @@ fn decide_with_session_view(
                         sessions.http_keepalive_stats.unaligned.saturating_add(1);
                 }
             }
-            r2k_core::httpup::R2oHttpRequestObservation::Unaligned => {
+            r2o_core::httpup::R2oHttpRequestObservation::Unaligned => {
                 sessions.http_keepalive_stats.unaligned =
                     sessions.http_keepalive_stats.unaligned.saturating_add(1);
             }
-            r2k_core::httpup::R2oHttpRequestObservation::Ignored => {}
+            r2o_core::httpup::R2oHttpRequestObservation::Ignored => {}
         }
     }
     if !tracked.controller_probe
@@ -2386,7 +2386,7 @@ fn tcp_plan_input<'a>(
         return Some(input);
     }
     if dns_tcp {
-        if !r2k_core::dns_probe::is_dns_tcp_probe_frame(payload)
+        if !r2o_core::dns_probe::is_dns_tcp_probe_frame(payload)
             || !is_dns_tcp_split_plan(plan, payload.len())
         {
             return None;
@@ -2397,7 +2397,7 @@ fn tcp_plan_input<'a>(
         return Some(input);
     }
 
-    let tls = r2k_core::tls::parse(payload);
+    let tls = r2o_core::tls::parse(payload);
     if let Some(flags) = plan.input_tcp_flags
         && (tcp.wire_flags != flags
             || tls.extensions_truncated
@@ -2405,7 +2405,7 @@ fn tcp_plan_input<'a>(
     {
         return None;
     }
-    let http_host = r2k_core::httpup::request_host_range(payload);
+    let http_host = r2o_core::httpup::request_host_range(payload);
     let is_http = http_host.is_some();
     if (plan.proto == PROTO_HTTP && !is_http) || (plan.proto != PROTO_HTTP && !tls.is_client_hello)
     {
@@ -2542,7 +2542,7 @@ pub fn is_dns_udp_fragment_plan(plan: &Plan) -> bool {
             minexec: plan.minexec,
             id: plan.id,
             transport: 17,
-            proto: r2k_core::plan::PROTO_QUIC,
+            proto: r2o_core::plan::PROTO_QUIC,
             ipfrag: 1,
             ..Plan::default()
         }
@@ -2559,7 +2559,7 @@ pub fn is_dns_tcp_split_plan(plan: &Plan, wire_length: usize) -> bool {
             id: plan.id,
             transport: 6,
             proto: 1,
-            splits: vec![r2k_core::plan::Split { anchor: 0, offset }],
+            splits: vec![r2o_core::plan::Split { anchor: 0, offset }],
             ..Plan::default()
         }
 }
@@ -2622,17 +2622,17 @@ fn decide_udp_packet(
     }
 
     if plan.qdeny != 0 {
-        return if payload.len() <= D2O_QUIC_MAX_DGRAM && r2k_quic_is_initial(payload) {
+        return if payload.len() <= R2O_QUIC_MAX_DGRAM && r2o_quic_is_initial(payload) {
             PacketDecision::Drop
         } else {
             PacketDecision::Accept
         };
     }
-    let clearance = plan.r2k_is_quic_clearance_probe();
-    let ttl_probe = plan.r2k_is_quic_ttl_probe() || plan.r2k_is_quic_fallback_ttl_probe();
-    let length_probe = plan.r2k_is_quic_udp_length_probe();
-    let fragment_probe = plan.r2k_is_quic_ipfrag_plan();
-    let fake_probe = plan.r2k_is_quic_fake_probe();
+    let clearance = plan.r2o_is_quic_clearance_probe();
+    let ttl_probe = plan.r2o_is_quic_ttl_probe() || plan.r2o_is_quic_fallback_ttl_probe();
+    let length_probe = plan.r2o_is_quic_udp_length_probe();
+    let fragment_probe = plan.r2o_is_quic_ipfrag_plan();
+    let fake_probe = plan.r2o_is_quic_fake_probe();
     // C `handle_udp` исполняет ЛЮБОЙ подходящий по транспорту план, включая
     // разрез payload. Без этого признака план с `REC_SPLIT` молча проходил
     // как Accept, и проверка «больше одной payload-посылки» для UDP была
@@ -2647,12 +2647,12 @@ fn decide_udp_packet(
     // payload C исполняет на любой датаграмме выбранного плана, поэтому
     // split-план нельзя молча пропускать вне Initial: именно там
     // `payload_emits>1` и обязан дать отказ.
-    if owned_dns_probe && !r2k_core::dns_probe::is_dns_probe_query(payload) {
+    if owned_dns_probe && !r2o_core::dns_probe::is_dns_probe_query(payload) {
         return PacketDecision::Accept;
     }
     if !owned_dns_probe
         && quic_probe
-        && (payload.len() > D2O_QUIC_MAX_DGRAM || !r2k_quic_is_initial(payload))
+        && (payload.len() > R2O_QUIC_MAX_DGRAM || !r2o_quic_is_initial(payload))
     {
         return PacketDecision::Accept;
     }
@@ -2691,7 +2691,7 @@ fn decide_udp_packet(
 const R2O_RESULT_OVERFLOW_NOTE: &str =
     "план описывает больше посылок, чем вмещает буфер результата";
 
-fn r2o_udp_wire_count(actions: &r2k_core::plan::Actions) -> usize {
+fn r2o_udp_wire_count(actions: &r2o_core::plan::Actions) -> usize {
     actions
         .emits
         .iter()
@@ -2716,7 +2716,7 @@ fn decide_udp_after_apply(
     packet: &[u8],
     view: &PacketView,
     payload_range: &std::ops::Range<usize>,
-    actions: r2k_core::plan::Actions,
+    actions: r2o_core::plan::Actions,
     clearance: bool,
     ttl_probe: bool,
     fake_probe: bool,
@@ -2742,7 +2742,7 @@ fn decide_udp_after_apply(
     // ДО судьбы оригинала. Переполнение результата — отказ целиком, а не
     // обрезанное исполнение; для HOLD это тоже срабатывает раньше отказа
     // удержания.
-    if r2o_udp_wire_count(&actions) > r2k_core::plan::WIRE_BATCH_MAX {
+    if r2o_udp_wire_count(&actions) > r2o_core::plan::WIRE_BATCH_MAX {
         return PacketDecision::RefusedUdp {
             note: R2O_RESULT_OVERFLOW_NOTE,
         };
@@ -2761,7 +2761,7 @@ fn decide_udp_after_apply(
         }
         let emission = &actions.emits[0];
         let Some(fragments) =
-            r2k_core::wire::build_udp_fragments_with_capacity(packet, emission, D2O_OUT_BUF_BYTES)
+            r2o_core::wire::build_udp_fragments_with_capacity(packet, emission, R2O_OUT_BUF_BYTES)
         else {
             return PacketDecision::RefusedUdp {
                 note: "посылка невыполнима для UDP",
@@ -2797,7 +2797,7 @@ fn decide_udp_after_apply(
     let mut packets = Vec::with_capacity(actions.emits.len());
     for emission in &actions.emits {
         let mut wire = vec![0; emission.bytes.len().saturating_add(48)];
-        let Some(length) = r2k_core::wire::build_udp_packet(packet, emission, &mut wire) else {
+        let Some(length) = r2o_core::wire::build_udp_packet(packet, emission, &mut wire) else {
             return PacketDecision::RefusedUdp {
                 note: "посылка невыполнима для UDP",
             };
@@ -2822,7 +2822,7 @@ fn decide_udp_after_apply(
 pub(crate) fn r2o_decide_udp_actions(
     plan: &Plan,
     packet: &[u8],
-    actions: r2k_core::plan::Actions,
+    actions: r2o_core::plan::Actions,
 ) -> PacketDecision {
     let Some(view) = PacketView::parse(packet).filter(|view| view.protocol == 17) else {
         return PacketDecision::Accept;
@@ -2836,16 +2836,16 @@ pub(crate) fn r2o_decide_udp_actions(
         &view,
         &payload_range,
         actions,
-        plan.r2k_is_quic_clearance_probe(),
-        plan.r2k_is_quic_ttl_probe() || plan.r2k_is_quic_fallback_ttl_probe(),
-        plan.r2k_is_quic_fake_probe(),
-        plan.r2k_is_quic_ipfrag_plan(),
+        plan.r2o_is_quic_clearance_probe(),
+        plan.r2o_is_quic_ttl_probe() || plan.r2o_is_quic_fallback_ttl_probe(),
+        plan.r2o_is_quic_fake_probe(),
+        plan.r2o_is_quic_ipfrag_plan(),
     )
 }
 
 fn decide_voice(plan: &Plan, packet: &[u8], view: &PacketView, payload: &[u8]) -> PacketDecision {
-    if plan.r2k_is_discord_discovery_only()
-        && !r2k_core::stun::is_discord_ip_discovery_request(payload)
+    if plan.r2o_is_discord_discovery_only()
+        && !r2o_core::stun::is_discord_ip_discovery_request(payload)
     {
         return PacketDecision::Accept;
     }
@@ -2856,10 +2856,10 @@ fn decide_voice(plan: &Plan, packet: &[u8], view: &PacketView, payload: &[u8]) -
     else {
         return PacketDecision::Accept;
     };
-    let stun = r2k_core::stun::is_binding_request(payload);
+    let stun = r2o_core::stun::is_binding_request(payload);
     if !stun
         && (plan.ipfrag != 0
-            || !r2k_core::stun::is_discord_voice_request(payload, destination_port))
+            || !r2o_core::stun::is_discord_voice_request(payload, destination_port))
     {
         return PacketDecision::Accept;
     }
@@ -2907,7 +2907,7 @@ fn decide_voice(plan: &Plan, packet: &[u8], view: &PacketView, payload: &[u8]) -
     }
     // Переполнение `out[]` C проверяет до судьбы оригинала, в том числе
     // для голоса.
-    if r2o_udp_wire_count(&actions) > r2k_core::plan::WIRE_BATCH_MAX {
+    if r2o_udp_wire_count(&actions) > r2o_core::plan::WIRE_BATCH_MAX {
         return PacketDecision::RefusedUdp {
             note: R2O_RESULT_OVERFLOW_NOTE,
         };
@@ -2930,7 +2930,7 @@ fn decide_voice(plan: &Plan, packet: &[u8], view: &PacketView, payload: &[u8]) -
     let mut packets = Vec::with_capacity(actions.emits.len());
     for emission in &actions.emits {
         let mut wire = vec![0; emission.bytes.len().saturating_add(48)];
-        let Some(length) = r2k_core::wire::build_udp_packet(packet, emission, &mut wire) else {
+        let Some(length) = r2o_core::wire::build_udp_packet(packet, emission, &mut wire) else {
             return PacketDecision::RefusedUdp {
                 note: "посылка невыполнима для UDP",
             };
@@ -2979,8 +2979,8 @@ fn decide_tcp(
         return PacketDecision::Accept;
     };
 
-    if plan.wire_profile == r2k_core::plan::WIRE_TCP_TEMPLATE
-        && plan.poison_used() & r2k_core::plan::POISON_TCPTS_BACK != 0
+    if plan.wire_profile == r2o_core::plan::WIRE_TCP_TEMPLATE
+        && plan.poison_used() & r2o_core::plan::POISON_TCPTS_BACK != 0
         && !input.is_http
         && let Some(tcp) = tcp
         && !crate::capture::tcp_timestamp_option_present(
@@ -3014,7 +3014,7 @@ fn decide_tcp(
 /// this entry point. TLS/HTTP and DNS continue through their existing verifiers.
 pub fn decide_raw_tcp_packet(
     plan_id: [u8; 16],
-    profile: r2k_core::raw_flow::Profile,
+    profile: r2o_core::raw_flow::Profile,
     packet: &[u8],
     route_maxlen: usize,
 ) -> PacketDecision {
@@ -3044,7 +3044,7 @@ pub fn decide_raw_tcp_packet(
     tcp_actions_to_wire(packet, actions)
 }
 
-fn tcp_actions_to_wire(packet: &[u8], actions: r2k_core::plan::Actions) -> PacketDecision {
+fn tcp_actions_to_wire(packet: &[u8], actions: r2o_core::plan::Actions) -> PacketDecision {
     if actions.emits.is_empty() {
         return if actions.fate == OriginalFate::Drop {
             PacketDecision::Drop
@@ -3071,7 +3071,7 @@ fn tcp_actions_to_wire(packet: &[u8], actions: r2k_core::plan::Actions) -> Packe
     for (index, emission) in actions.emits.iter().enumerate() {
         // C `session.c:2524-2530`: профиль tcp-template-v1 получает
         // `ip_id = ip.ip_id + i`, где i — номер посылки в пачке плана.
-        let Some(len) = r2k_core::wire::build_tcp_packet_at(packet, emission, index, &mut buffer)
+        let Some(len) = r2o_core::wire::build_tcp_packet_at(packet, emission, index, &mut buffer)
         else {
             return PacketDecision::Accept;
         };
@@ -3230,16 +3230,16 @@ pub fn validate_runtime_plan(plan: &Plan) -> Result<(), &'static str> {
         }
         return Ok(());
     }
-    if plan.r2k_is_quic_clearance_probe() {
+    if plan.r2o_is_quic_clearance_probe() {
         return Ok(());
     }
-    if plan.r2k_is_quic_ttl_probe() || plan.r2k_is_quic_fallback_ttl_probe() {
+    if plan.r2o_is_quic_ttl_probe() || plan.r2o_is_quic_fallback_ttl_probe() {
         return Ok(());
     }
-    if plan.r2k_is_quic_ipfrag_plan() {
+    if plan.r2o_is_quic_ipfrag_plan() {
         return Ok(());
     }
-    if plan.r2k_is_quic_fake_probe() {
+    if plan.r2o_is_quic_fake_probe() {
         if plan.order != 0
             || plan.guards != 0
             || plan.input_len != 0
@@ -3273,7 +3273,7 @@ pub fn validate_runtime_plan(plan: &Plan) -> Result<(), &'static str> {
     if plan.qsplit != 0 || plan.qdeny != 0 {
         return Ok(());
     }
-    if plan.r2k_is_quic_udp_length_probe() {
+    if plan.r2o_is_quic_udp_length_probe() {
         return Ok(());
     }
     if plan.transport == 6 && matches!(plan.proto, 1 | PROTO_HTTP) {
@@ -3288,7 +3288,7 @@ pub fn validate_runtime_plan(plan: &Plan) -> Result<(), &'static str> {
     Err("runtime исполняет UDP QUIC/udplen и пакетные TCP TLS/HTTP планы")
 }
 
-/// C `d2k_session_refusals`: сумма отказов TCP- и UDP-таблиц.
+/// Сумма отказов TCP- и UDP-таблиц.
 pub fn r2o_session_refusals(
     tcp: &TcpSessions,
     udp: &crate::r2o_udp_sessions::R2oUdpSessions,
@@ -3297,7 +3297,7 @@ pub fn r2o_session_refusals(
         .saturating_add(udp.r2o_flow_refusals())
 }
 
-/// C `d2k_session_capacity`: суммарная ёмкость TCP- и UDP-таблиц.
+/// Суммарная ёмкость TCP- и UDP-таблиц.
 pub fn r2o_session_capacity(
     tcp: &TcpSessions,
     udp: &crate::r2o_udp_sessions::R2oUdpSessions,
@@ -3306,7 +3306,7 @@ pub fn r2o_session_capacity(
         .saturating_add(udp.r2o_flow_capacity())
 }
 
-/// C `d2k_session_flows`: сумма TCP- и UDP-потоков.
+/// Сумма TCP- и UDP-потоков.
 pub fn r2o_session_flows(
     tcp: &TcpSessions,
     udp: &crate::r2o_udp_sessions::R2oUdpSessions,
@@ -3314,13 +3314,13 @@ pub fn r2o_session_flows(
     tcp.len().saturating_add(udp.len())
 }
 
-/// C `d2k_session_hellos`: приветствия TCP+QUIC.
+/// Приветствия TCP+QUIC.
 pub fn r2o_session_hellos(tcp: &TcpSessions, udp: &crate::r2o_udp_sessions::R2oUdpSessions) -> u64 {
     tcp.r2o_tcp_hellos_all()
         .saturating_add(udp.r2o_quic_hello_flows())
 }
 
-/// C `d2k_session_with_sni`: приветствия с именем TCP+QUIC.
+/// Приветствия с именем TCP+QUIC.
 pub fn r2o_session_with_sni(
     tcp: &TcpSessions,
     udp: &crate::r2o_udp_sessions::R2oUdpSessions,
@@ -3335,7 +3335,7 @@ pub fn r2o_session_with_sni(
 #[cfg(test)]
 mod tests {
     use super::{
-        D2O_QUIC_MAX_DGRAM, KEY_LEN, PacketDecision, R2oTcpFlowMetrics, TcpEndpoint, TcpFlowKey,
+        KEY_LEN, PacketDecision, R2O_QUIC_MAX_DGRAM, R2oTcpFlowMetrics, TcpEndpoint, TcpFlowKey,
         TcpSession, TcpSessions, decide, decide_with_session, decide_with_session_mtu,
         decide_with_session_probe, tcp_plan_input, validate_runtime_plan,
     };
@@ -3343,15 +3343,15 @@ mod tests {
     use crate::conntrack::R2oConntrackInfo;
     use crate::flow_capacity::R2oFlowCapacity;
     use proptest::prelude::*;
-    use r2k_core::packet::PacketView;
-    use r2k_core::plan::{
+    use r2o_core::packet::PacketView;
+    use r2o_core::plan::{
         EmitKind, Fake, OriginalFate, POISON_TCPTS_BACK, PROTO_HTTP, Payload, Plan,
         WIRE_TCP_TEMPLATE,
     };
     use std::time::{Duration, Instant};
 
-    const V1_INITIAL: &[u8] = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
-    const V2_INITIAL: &[u8] = include_bytes!("../../r2k-core/tests/fixtures/quic_v2_initial.bin");
+    const V1_INITIAL: &[u8] = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
+    const V2_INITIAL: &[u8] = include_bytes!("../../r2o-core/tests/fixtures/quic_v2_initial.bin");
 
     #[test]
     fn plan_fits_transport_matches_c() {
@@ -3489,7 +3489,7 @@ mod tests {
     #[test]
     fn http_keepalive_second_get_uses_http_next_and_keeps_plan_state() {
         use crate::control::NamePlans;
-        use r2k_core::control::{COMMAND_SET_NAME, Frame, SHAPE_HTTP};
+        use r2o_core::control::{COMMAND_SET_NAME, Frame, SHAPE_HTTP};
 
         fn install_http(plans: &mut NamePlans) {
             let host = b"example.test";
@@ -3629,7 +3629,7 @@ mod tests {
         assert!(sessions.r2o_send_pending(&key, 100));
         assert!(!sessions.r2o_send_pending(&key, 99));
 
-        // C `d2k_session_sent`: по одной посылке, насыщение sends_done.
+        // По одной посылке, насыщение sends_done.
         assert!(!sessions.r2o_session_sent(&key, 100));
         assert!(!sessions.r2o_session_sent(&key, 100));
         assert!(sessions.r2o_session_sent(&key, 100));
@@ -3642,7 +3642,7 @@ mod tests {
         // Повторное завершение уже пустого счётчика — sent_lost у вызывающего.
         assert!(!sessions.r2o_mark_plan_done_for_execution(&key, 100));
 
-        // C `d2k_session_unsent`: sends_left=0, sends_failed=1.
+        // Sends_left=0, sends_failed=1.
         assert!(sessions.r2o_begin_execution(&hello, 101, 0, true).is_some());
         assert!(sessions.flows[&flow_key].orig_taken);
         assert!(sessions.r2o_send_pending(&key, 101));
@@ -3654,7 +3654,7 @@ mod tests {
         assert!(!sessions.r2o_send_pending(&key, 101));
         assert_eq!(sessions.session_done(), 1);
 
-        // C `d2k_session_exec_failed`: перед порчей — unsent, guards=0,
+        // Перед порчей — unsent, guards=0,
         // damaged_told один раз, счётчик damaged_flows только при переходе.
         assert!(
             sessions
@@ -3749,7 +3749,7 @@ mod tests {
             schema: 1,
             transport: 6,
             proto: 1,
-            guards: r2k_core::plan::GUARD_RST_ALIEN,
+            guards: r2o_core::plan::GUARD_RST_ALIEN,
             ..Plan::default()
         };
         let client = ([192, 0, 2, 10], 41000);
@@ -3774,7 +3774,7 @@ mod tests {
         let key = TcpFlowKey::from_packet(&hello).unwrap().wire_key();
         assert_eq!(
             sessions.session_guards(&key),
-            r2k_core::plan::GUARD_RST_ALIEN,
+            r2o_core::plan::GUARD_RST_ALIEN,
             "guard-only план обязан взвести session.guards"
         );
     }
@@ -3848,11 +3848,11 @@ mod tests {
             minexec: 13,
             transport: 6,
             proto: 1,
-            payloads: vec![r2k_core::plan::Payload {
+            payloads: vec![r2o_core::plan::Payload {
                 id: 1,
                 bytes: b"decoy".to_vec(),
             }],
-            poisons: vec![r2k_core::plan::Poison {
+            poisons: vec![r2o_core::plan::Poison {
                 id: 1,
                 ttl: 0,
                 flags: 0,
@@ -3863,13 +3863,13 @@ mod tests {
                 ack_corrupt: false,
                 ip_len: None,
                 tcp_window: None,
-                autottl: Some(r2k_core::plan::AutoTtl {
+                autottl: Some(r2o_core::plan::AutoTtl {
                     delta: 1,
                     min: 2,
                     max: 12,
                 }),
             }],
-            fakes: vec![r2k_core::plan::Fake {
+            fakes: vec![r2o_core::plan::Fake {
                 payload_id: 1,
                 poison_id: 1,
                 repeats: 1,
@@ -3936,11 +3936,11 @@ mod tests {
     }
 
     #[test]
-    fn tcp_template_timestamp_requirement_matches_d2o_session_fixture() {
+    fn tcp_template_timestamp_requirement_session_fixture() {
         let client = ([192, 168, 1, 67], 41400);
         let server = ([1, 2, 3, 4], 443);
         let plan_id = [0x7a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let hello = d2o_flow_unfit_client_hello();
+        let hello = flow_unfit_client_hello();
         let plan = Plan {
             minexec: 8,
             id: plan_id,
@@ -3948,11 +3948,11 @@ mod tests {
             proto: 1,
             input_tls: true,
             wire_profile: WIRE_TCP_TEMPLATE,
-            payloads: vec![r2k_core::plan::Payload {
+            payloads: vec![r2o_core::plan::Payload {
                 id: 1,
                 bytes: hello.clone(),
             }],
-            poisons: vec![r2k_core::plan::Poison {
+            poisons: vec![r2o_core::plan::Poison {
                 id: 1,
                 ttl: 0,
                 flags: POISON_TCPTS_BACK,
@@ -3965,7 +3965,7 @@ mod tests {
                 tcp_window: None,
                 autottl: None,
             }],
-            fakes: vec![r2k_core::plan::Fake {
+            fakes: vec![r2o_core::plan::Fake {
                 payload_id: 1,
                 poison_id: 1,
                 repeats: 1,
@@ -3977,9 +3977,9 @@ mod tests {
         };
 
         let mut no_timestamp = TcpSessions::default();
-        let syn = d2o_flow_unfit_client_packet(41400, 0x02, &[], false);
-        let syn_ack = d2o_flow_unfit_server_packet(41400, 0x12);
-        let hello_packet = d2o_flow_unfit_client_packet(41400, 0x18, &hello, false);
+        let syn = flow_unfit_client_packet(41400, 0x02, &[], false);
+        let syn_ack = flow_unfit_server_packet(41400, 0x12);
+        let hello_packet = flow_unfit_client_packet(41400, 0x18, &hello, false);
         assert_eq!(
             decide_with_session(&mut no_timestamp, &plan, &syn),
             PacketDecision::Accept
@@ -3995,9 +3995,9 @@ mod tests {
         );
 
         let mut with_timestamp = TcpSessions::default();
-        let syn = d2o_flow_unfit_client_packet(41401, 0x02, &[], true);
-        let syn_ack = d2o_flow_unfit_server_packet(41401, 0x12);
-        let hello_packet = d2o_flow_unfit_client_packet(41401, 0x18, &hello, true);
+        let syn = flow_unfit_client_packet(41401, 0x02, &[], true);
+        let syn_ack = flow_unfit_server_packet(41401, 0x12);
+        let hello_packet = flow_unfit_client_packet(41401, 0x18, &hello, true);
         assert_eq!(
             decide_with_session(&mut with_timestamp, &plan, &syn),
             PacketDecision::Accept
@@ -4018,11 +4018,11 @@ mod tests {
             transport: 6,
             proto: PROTO_HTTP,
             wire_profile: WIRE_TCP_TEMPLATE,
-            payloads: vec![r2k_core::plan::Payload {
+            payloads: vec![r2o_core::plan::Payload {
                 id: 1,
                 bytes: http.to_vec(),
             }],
-            poisons: vec![r2k_core::plan::Poison {
+            poisons: vec![r2o_core::plan::Poison {
                 id: 1,
                 ttl: 0,
                 flags: POISON_TCPTS_BACK,
@@ -4035,7 +4035,7 @@ mod tests {
                 tcp_window: None,
                 autottl: None,
             }],
-            fakes: vec![r2k_core::plan::Fake {
+            fakes: vec![r2o_core::plan::Fake {
                 payload_id: 1,
                 poison_id: 1,
                 repeats: 1,
@@ -4722,7 +4722,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_table_capacity_differential_matches_d2o() {
+    fn tcp_table_capacity_differential() {
         let capacity64 = R2oFlowCapacity::from_requested(64).unwrap();
         let capacity65 = R2oFlowCapacity::from_requested(65).unwrap();
         let mut sessions = TcpSessions::try_with_capacity(capacity64).unwrap();
@@ -4916,7 +4916,7 @@ mod tests {
 
         let mut handshake_record = vec![0x16, 0x03, 0x03, 0, 42, 2, 0, 0, 38];
         handshake_record.extend_from_slice(&[0; 38]);
-        assert!(r2k_core::tls::parse(&handshake_record).is_server_hello);
+        assert!(r2o_core::tls::parse(&handshake_record).is_server_hello);
         sessions.track_packet(
             &ipv4_tcp_packet(server, client, 0x18, 124, 900, &handshake_record),
             start + Duration::from_millis(150),
@@ -5007,14 +5007,14 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_tcp_watch_trace() {
-        // Битовая раскладка совпадает с `d2o_tcp_watch_differential.c`:
+    fn tcp_watch_trace() {
+        // Перебрать все сочетания состояния наблюдения за TCP:
         // 0 — нет SNI, 1 — нет payload, 2 — suspected, 3 — probe,
         // 4 — pending_fin, 5 — tcp_watch_off.
         for mask in 0_u32..64 {
             let mut session = TcpSession::new(
                 TcpEndpoint {
-                    address: r2k_core::addr::Address::parse("192.0.2.1").unwrap(),
+                    address: r2o_core::addr::Address::parse("192.0.2.1").unwrap(),
                     port: 40_000,
                 },
                 true,
@@ -5033,7 +5033,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_tcp_no_plan_trace() {
+    fn tcp_no_plan_trace() {
         use crate::flow_journal::{R2O_JOURNAL_REFUSE_NONE, R2oFlowJournal};
 
         fn hex16(bytes: &[u8; 16]) -> String {
@@ -5149,7 +5149,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_ct_tcp_flow_trace() {
+    fn ct_tcp_flow_trace() {
         fn setup() -> (TcpSessions, super::R2oTcpStallProbe, Instant) {
             let start = Instant::now();
             let mut sessions =
@@ -5554,7 +5554,7 @@ mod tests {
         assert!(sessions.sweep_silent(deadline, true).is_empty());
     }
 
-    fn d2o_tcp_silence_packet(
+    fn tcp_silence_packet(
         port: u16,
         reverse: bool,
         flags: u8,
@@ -5587,30 +5587,27 @@ mod tests {
         packet
     }
 
-    fn d2o_tcp_silence_seed(
+    fn tcp_silence_seed(
         sessions: &mut TcpSessions,
         port: u16,
         start: Instant,
         rtt: Duration,
         server_empty_ack: bool,
     ) -> (Instant, Vec<u8>) {
+        sessions.track_packet(&tcp_silence_packet(port, false, 0x02, 999, 0, &[]), start);
         sessions.track_packet(
-            &d2o_tcp_silence_packet(port, false, 0x02, 999, 0, &[]),
-            start,
-        );
-        sessions.track_packet(
-            &d2o_tcp_silence_packet(port, true, 0x12, 4999, 1000, &[]),
+            &tcp_silence_packet(port, true, 0x12, 4999, 1000, &[]),
             start + rtt,
         );
-        let hello = d2o_flow_unfit_client_hello();
+        let hello = flow_unfit_client_hello();
         let hello_at = start + rtt + Duration::from_millis(10);
         sessions.track_packet(
-            &d2o_tcp_silence_packet(port, false, 0x18, 1000, 5000, &hello),
+            &tcp_silence_packet(port, false, 0x18, 1000, 5000, &hello),
             hello_at,
         );
         if server_empty_ack {
             sessions.track_packet(
-                &d2o_tcp_silence_packet(port, true, 0x10, 5000, 1000 + hello.len() as u32, &[]),
+                &tcp_silence_packet(port, true, 0x10, 5000, 1000 + hello.len() as u32, &[]),
                 hello_at + Duration::from_millis(10),
             );
         }
@@ -5622,7 +5619,7 @@ mod tests {
         let mut sessions = TcpSessions::default();
         let start = Instant::now();
         let (hello_at, _) =
-            d2o_tcp_silence_seed(&mut sessions, 45101, start, Duration::from_millis(20), true);
+            tcp_silence_seed(&mut sessions, 45101, start, Duration::from_millis(20), true);
         let sweep_events = sessions.sweep_silent(hello_at + Duration::from_millis(1500), true);
         let sweep = sweep_events.len() == 1;
         let duplicate = sessions
@@ -5632,7 +5629,7 @@ mod tests {
         let mut sessions = TcpSessions::default();
         let start = Instant::now();
         let (hello_at, _) =
-            d2o_tcp_silence_seed(&mut sessions, 45102, start, Duration::from_millis(20), true);
+            tcp_silence_seed(&mut sessions, 45102, start, Duration::from_millis(20), true);
         let mut expiry_events = Vec::new();
         let expiry = sessions.expire_with_silent(
             hello_at + Duration::from_secs(120) + Duration::from_millis(100),
@@ -5645,11 +5642,11 @@ mod tests {
             let start = Instant::now() - elapsed - Duration::from_millis(30);
             let mut sessions = TcpSessions::default();
             let (_, hello) =
-                d2o_tcp_silence_seed(&mut sessions, port, start, Duration::from_millis(20), true);
+                tcp_silence_seed(&mut sessions, port, start, Duration::from_millis(20), true);
             let decision = decide_with_session(
                 &mut sessions,
                 &Plan::default(),
-                &d2o_tcp_silence_packet(port, false, flags, 1000 + hello.len() as u32, 5000, &[]),
+                &tcp_silence_packet(port, false, flags, 1000 + hello.len() as u32, 5000, &[]),
             );
             assert_eq!(decision, PacketDecision::Accept);
             let events = sessions.take_tcp_silence_events();
@@ -5663,7 +5660,7 @@ mod tests {
 
         let mut sessions = TcpSessions::default();
         let start = Instant::now();
-        let (hello_at, hello) = d2o_tcp_silence_seed(
+        let (hello_at, hello) = tcp_silence_seed(
             &mut sessions,
             45130,
             start,
@@ -5671,7 +5668,7 @@ mod tests {
             false,
         );
         sessions.track_packet(
-            &d2o_tcp_silence_packet(45130, false, 0x18, 1000, 5000, &hello),
+            &tcp_silence_packet(45130, false, 0x18, 1000, 5000, &hello),
             hello_at + Duration::from_millis(1100),
         );
         let retry_events = sessions.sweep_silent(hello_at + Duration::from_millis(1200), true);
@@ -5682,22 +5679,19 @@ mod tests {
 
         let mut sessions = TcpSessions::default();
         let start = Instant::now();
+        sessions.track_packet(&tcp_silence_packet(45140, false, 0x02, 999, 0, &[]), start);
         sessions.track_packet(
-            &d2o_tcp_silence_packet(45140, false, 0x02, 999, 0, &[]),
-            start,
-        );
-        sessions.track_packet(
-            &d2o_tcp_silence_packet(45140, true, 0x12, 4999, 1000, &[]),
+            &tcp_silence_packet(45140, true, 0x12, 4999, 1000, &[]),
             start + Duration::from_millis(20),
         );
         sessions.track_packet(
-            &d2o_tcp_silence_packet(45141, false, 0x02, 999, 0, &[]),
+            &tcp_silence_packet(45141, false, 0x02, 999, 0, &[]),
             start + Duration::from_millis(30),
         );
-        let hello = d2o_flow_unfit_client_hello();
+        let hello = flow_unfit_client_hello();
         let hello_at = start + Duration::from_millis(40);
         sessions.track_packet(
-            &d2o_tcp_silence_packet(45141, false, 0x18, 1000, 5000, &hello),
+            &tcp_silence_packet(45141, false, 0x18, 1000, 5000, &hello),
             hello_at,
         );
         let mut isolated_events = Vec::new();
@@ -6266,7 +6260,7 @@ mod tests {
         let record_len = u16::from_be_bytes([client_hello[3], client_hello[4]])
             .wrapping_add(supported_versions.len() as u16);
         client_hello[3..5].copy_from_slice(&record_len.to_be_bytes());
-        assert!(r2k_core::tls::parse(&client_hello).is_tls13);
+        assert!(r2o_core::tls::parse(&client_hello).is_tls13);
         let mut sessions = TcpSessions::default();
         sessions.track_packet(
             &ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello),
@@ -6274,15 +6268,15 @@ mod tests {
         );
         assert_eq!(
             sessions.flows.values().next().unwrap().client_shape,
-            r2k_core::control::SHAPE_MODERN,
+            r2o_core::control::SHAPE_MODERN,
         );
 
         let packet = ipv4_tcp_packet(client, server, 0x18, 64, 701, &client_hello);
         assert!(
-            sessions.r2o_note_captured_client_shape(&packet, r2k_core::control::SHAPE_ECH_TCP,)
+            sessions.r2o_note_captured_client_shape(&packet, r2o_core::control::SHAPE_ECH_TCP,)
         );
         assert!(
-            !sessions.r2o_note_captured_client_shape(&packet, r2k_core::control::SHAPE_LEGACY,)
+            !sessions.r2o_note_captured_client_shape(&packet, r2o_core::control::SHAPE_LEGACY,)
         );
 
         sessions.track_packet(
@@ -6291,7 +6285,7 @@ mod tests {
         );
         let events = sessions.take_tcp_rst_events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].client_shape, r2k_core::control::SHAPE_ECH_TCP);
+        assert_eq!(events[0].client_shape, r2o_core::control::SHAPE_ECH_TCP);
     }
 
     #[test]
@@ -6339,7 +6333,7 @@ mod tests {
 
         let mut server_hello = vec![0x16, 0x03, 0x03, 0, 42, 2, 0, 0, 38];
         server_hello.extend_from_slice(&[0; 38]);
-        assert!(r2k_core::tls::parse(&server_hello).is_server_hello);
+        assert!(r2o_core::tls::parse(&server_hello).is_server_hello);
         decide_with_session(
             &mut sessions,
             &plan,
@@ -6454,9 +6448,9 @@ mod tests {
         };
         let view = PacketView::parse(&output).unwrap();
         let payload = view.udp_payload_range(&output).unwrap();
-        let expected = r2k_core::quic::initial_split_crypto(V1_INITIAL).unwrap();
+        let expected = r2o_core::quic::initial_split_crypto(V1_INITIAL).unwrap();
         assert_eq!(&output[payload], expected);
-        // C `d2k_wire_build_udp`: IPv4-заголовок пересобран — IP ID исходный+1,
+        // IPv4-заголовок пересобран — IP ID исходный+1,
         // DF, DSCP=0, контрольная сумма заголовка посчитана.
         assert_eq!(output[1], 0);
         assert_eq!(
@@ -6499,7 +6493,7 @@ mod tests {
         let payload = view.udp_payload_range(&output).unwrap();
         assert_eq!(
             &output[payload],
-            r2k_core::quic::initial_split_crypto(V2_INITIAL)
+            r2o_core::quic::initial_split_crypto(V2_INITIAL)
                 .unwrap()
                 .as_slice()
         );
@@ -6554,14 +6548,14 @@ mod tests {
             PacketDecision::Accept
         );
 
-        // C `d2k_quic_is_initial` проверяет только структуру: битый тег
+        // Битый тег
         // по-прежнему Initial, qdeny его снимает.
         let mut corrupted = V1_INITIAL.to_vec();
         corrupted[600] ^= 1;
         assert_eq!(decide(&plan, &ipv4_udp(&corrupted)), PacketDecision::Drop);
 
         let mut oversized_initial = V1_INITIAL.to_vec();
-        oversized_initial.resize(D2O_QUIC_MAX_DGRAM + 1, 0);
+        oversized_initial.resize(R2O_QUIC_MAX_DGRAM + 1, 0);
         assert_eq!(
             decide(&plan, &ipv4_udp(&oversized_initial)),
             PacketDecision::Accept
@@ -6729,7 +6723,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_quic_fake_plans_allow_empty_poison_records_and_repeats() {
+    fn quic_fake_plans_allow_empty_poison_records_and_repeats() {
         for (repeats, payload_len) in [(1, 16), (6, 1200), (11, 620)] {
             let mut payload = vec![0, 1];
             payload.extend(vec![0; payload_len]);
@@ -6744,8 +6738,8 @@ mod tests {
             ))
             .unwrap();
 
-            assert!(plan.r2k_is_quic_fake_probe());
-            assert!(plan.r2k_is_quic_address_plan());
+            assert!(plan.r2o_is_quic_fake_probe());
+            assert!(plan.r2o_is_quic_address_plan());
             assert!(validate_runtime_plan(&plan).is_ok());
             let PacketDecision::Transmit { packets, fate } = decide(&plan, &ipv4_udp(V1_INITIAL))
             else {
@@ -6780,8 +6774,8 @@ mod tests {
     #[test]
     fn r2o_quic_ttl_probe_emits_two_exact_fakes_with_ttl_three() {
         let plan = r2o_quic_ttl_probe_plan();
-        assert!(plan.r2k_is_quic_ttl_probe());
-        assert!(plan.r2k_is_quic_address_plan());
+        assert!(plan.r2o_is_quic_ttl_probe());
+        assert!(plan.r2o_is_quic_address_plan());
         assert!(validate_runtime_plan(&plan).is_ok());
 
         let input = ipv4_udp(V1_INITIAL);
@@ -6797,7 +6791,7 @@ mod tests {
             let payload = view.udp_payload_range(&packet.packet).unwrap();
             assert_eq!(
                 &packet.packet[payload],
-                r2k_core::plan::R2K_QUIC_TTL_PROBE_PAYLOAD
+                r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD
             );
             assert_udp_checksum_valid(&packet.packet);
         }
@@ -6813,7 +6807,7 @@ mod tests {
     #[test]
     fn r2o_quic_резервная_ttl_лестница_разрешает_только_штатные_значения() {
         let mut payload = vec![0, 1];
-        payload.extend_from_slice(r2k_core::plan::R2K_QUIC_TTL_PROBE_PAYLOAD);
+        payload.extend_from_slice(r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD);
 
         for ttl in [5, 8, 12] {
             let plan = Plan::parse(&plan_bytes(
@@ -6827,7 +6821,7 @@ mod tests {
             ))
             .unwrap();
 
-            assert!(plan.r2k_is_quic_address_plan());
+            assert!(plan.r2o_is_quic_address_plan());
             assert!(validate_runtime_plan(&plan).is_ok());
             let PacketDecision::Transmit { packets, .. } = decide(&plan, &ipv4_udp(V1_INITIAL))
             else {
@@ -6851,7 +6845,7 @@ mod tests {
             ],
         ))
         .unwrap();
-        assert!(!invalid.r2k_is_quic_address_plan());
+        assert!(!invalid.r2o_is_quic_address_plan());
     }
 
     #[test]
@@ -6868,7 +6862,7 @@ mod tests {
             ],
         ))
         .unwrap();
-        assert!(plan.r2k_is_quic_address_plan());
+        assert!(plan.r2o_is_quic_address_plan());
         assert!(validate_runtime_plan(&plan).is_ok());
         let PacketDecision::Transmit { packets, fate } = decide(&plan, &ipv4_udp(V1_INITIAL))
         else {
@@ -6917,7 +6911,7 @@ mod tests {
         let range = view.udp_payload_range(&packets[11].packet).unwrap();
         assert_eq!(
             &packets[11].packet[range],
-            r2k_core::quic::initial_split_crypto(V1_INITIAL).unwrap()
+            r2o_core::quic::initial_split_crypto(V1_INITIAL).unwrap()
         );
         assert_udp_checksum_valid(&packets[11].packet);
     }
@@ -6959,7 +6953,7 @@ mod tests {
         let tcp = view.tcp_segment(wire).unwrap();
         assert_eq!(tcp.sequence, 700);
         assert_eq!(&wire[tcp.payload], b"FAKE");
-        assert!(r2k_core::wire::tcp_checksum_ok(wire));
+        assert!(r2o_core::wire::tcp_checksum_ok(wire));
     }
 
     #[test]
@@ -7133,7 +7127,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_observe_tcp_trace() {
+    fn observe_tcp_trace() {
         let mut sessions =
             TcpSessions::try_with_capacity(R2oFlowCapacity::from_requested(64).unwrap()).unwrap();
         fn run(name: &str, sessions: &mut TcpSessions, packet: &[u8]) {
@@ -7163,7 +7157,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_session_packet_trace() {
+    fn session_packet_trace() {
         let plan = Plan::default();
         let mut sessions =
             TcpSessions::try_with_capacity(R2oFlowCapacity::from_requested(64).unwrap()).unwrap();
@@ -8170,7 +8164,7 @@ mod tests {
         assert_eq!(events[0].ttl, 127);
         assert_eq!(events[0].reference_ttl, 124);
         assert_eq!(events[0].planned, 1);
-        assert_eq!(events[0].client_shape, r2k_core::control::SHAPE_LEGACY);
+        assert_eq!(events[0].client_shape, r2o_core::control::SHAPE_LEGACY);
         assert!(sessions.take_tcp_rst_events().is_empty());
 
         assert_eq!(
@@ -8220,7 +8214,7 @@ mod tests {
         assert_eq!(event.traffic_class, 0x2e);
         assert_eq!(event.ip_id, 0x5a17);
         assert_eq!(event.planned, 2);
-        assert_eq!(event.client_shape, r2k_core::control::SHAPE_LEGACY);
+        assert_eq!(event.client_shape, r2o_core::control::SHAPE_LEGACY);
         assert!(event.client_is_low);
         assert!(sessions.is_empty());
         println!(
@@ -8574,14 +8568,14 @@ mod tests {
             b"POST /x HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
             b"POST /x HTTP/1.1\r\nHost: example.test\r\nBad Header: x\r\n\r\n",
         ] {
-            let parsed = r2k_core::httpup::r2o_http_plan_request(request).unwrap();
+            let parsed = r2o_core::httpup::r2o_http_plan_request(request).unwrap();
             assert!(parsed.host_range.end <= request.len());
             assert_eq!(parsed.end_offset, None);
-            assert!(!r2k_core::httpup::request_safe(request));
+            assert!(!r2o_core::httpup::request_safe(request));
         }
 
         assert!(
-            r2k_core::httpup::r2o_http_plan_request(b"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n")
+            r2o_core::httpup::r2o_http_plan_request(b"GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n")
                 .is_none()
         );
     }
@@ -8729,7 +8723,7 @@ mod tests {
         );
         let mut hello = client_hello_with_sni();
         hello.truncate(60);
-        let partial = r2k_core::tls::parse(&hello);
+        let partial = r2o_core::tls::parse(&hello);
         assert!(partial.is_client_hello);
         assert!(partial.sni_range.is_none());
         assert!(partial.record_end.is_none());
@@ -8801,10 +8795,10 @@ mod tests {
             let request = format!(
                 "POST /upload HTTP/1.1\r\nHost: example.test\r\nContent-Length: {body_len}\r\n\r\n"
             );
-            let parsed = r2k_core::httpup::r2o_http_plan_request(request.as_bytes()).unwrap();
+            let parsed = r2o_core::httpup::r2o_http_plan_request(request.as_bytes()).unwrap();
             prop_assert_eq!(parsed.end_offset, Some(request.len() + body_len as usize));
 
-            let mut sequence = r2k_core::httpup::R2oHttpRequestSequence::new(first);
+            let mut sequence = r2o_core::httpup::R2oHttpRequestSequence::new(first);
             prop_assert!(sequence.observe(first, request.as_bytes()));
             let body_sequence = first.wrapping_add(request.len() as u32);
             prop_assert!(!sequence.candidate(body_sequence, body_len as usize));
@@ -8975,7 +8969,7 @@ mod tests {
 
     fn r2o_quic_ttl_probe_plan() -> Plan {
         let mut payload = vec![0, 1];
-        payload.extend_from_slice(r2k_core::plan::R2K_QUIC_TTL_PROBE_PAYLOAD);
+        payload.extend_from_slice(r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD);
         Plan::parse(&plan_bytes(
             10,
             &[
@@ -9027,7 +9021,7 @@ mod tests {
 
     fn plan_bytes(minexec: u16, records: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&r2k_core::plan::PLAN_MAGIC);
+        bytes.extend_from_slice(&r2o_core::plan::PLAN_MAGIC);
         bytes.extend_from_slice(&1_u16.to_be_bytes());
         bytes.extend_from_slice(&minexec.to_be_bytes());
         bytes.extend_from_slice(&0_u16.to_be_bytes());
@@ -9149,7 +9143,7 @@ mod tests {
         hello
     }
 
-    fn d2o_flow_unfit_client_hello() -> Vec<u8> {
+    fn flow_unfit_client_hello() -> Vec<u8> {
         let host = b"hetzner.com";
         let mut body = vec![0x03, 0x03];
         body.extend(0_u8..32);
@@ -9189,7 +9183,7 @@ mod tests {
     }
 
     // Byte layout mirrors donor datapath/test_session.c build_pkt/build_pkt_ts.
-    fn d2o_flow_unfit_client_packet(
+    fn flow_unfit_client_packet(
         source_port: u16,
         flags: u8,
         payload: &[u8],
@@ -9225,7 +9219,7 @@ mod tests {
     }
 
     // Byte layout mirrors donor datapath/test_session.c build_rev_pkt.
-    fn d2o_flow_unfit_server_packet(client_port: u16, flags: u8) -> Vec<u8> {
+    fn flow_unfit_server_packet(client_port: u16, flags: u8) -> Vec<u8> {
         let mut packet = vec![0; 40];
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&40_u16.to_be_bytes());

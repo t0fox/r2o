@@ -1,7 +1,7 @@
 //! CL14: Rust trace HTTP/3 helpers и httpup-логики.
 
-use r2k_core::h3;
-use r2k_core::httpup;
+use r2o_core::h3;
+use r2o_core::httpup;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

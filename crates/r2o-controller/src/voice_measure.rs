@@ -129,7 +129,7 @@ pub fn r2o_parse_voice_options(
                 // C `strtoul(value, NULL, 10)` без проверки errno: мусор даёт
                 // 0, хвост после цифр игнорируется.
                 let r2o_millis = u64::from(r2o_voice_strtoul(r2o_value, 10));
-                // C `d2k_voice_run`: 0 — «не задано», подставляется 3000 мс.
+                // 0 — «не задано», подставляется 3000 мс.
                 r2o_options.wait = if r2o_millis == 0 {
                     R2O_VOICE_DEFAULT_WAIT
                 } else {
@@ -837,7 +837,7 @@ fn r2o_ask_voice_with_arm_cancel(
                         return r2o_tally;
                     }
                 };
-                match r2k_core::plan::Plan::parse(&r2o_bytes) {
+                match r2o_core::plan::Plan::parse(&r2o_bytes) {
                     Ok(plan) => Some(plan),
                     Err(_) => {
                         r2o_tally.errors = R2O_VOICE_REPEATS;
@@ -888,14 +888,14 @@ fn r2o_ask_voice_with_arm_cancel(
                 r2o_tally.errors = r2o_tally.errors.saturating_add(1);
                 continue;
             }
-            let r2o_request = r2k_core::stun::binding_request(r2o_txid);
+            let r2o_request = r2o_core::stun::binding_request(r2o_txid);
             if r2o_cancelled() {
                 return r2o_cancelled_tally;
             }
             if let Some(r2o_plan) = r2o_plan.as_ref() {
                 // C `send_one`: arm plan + STUN request одним
                 // `d2k_udp_plan_send`; отдельных копий arm и send(req) нет.
-                if r2k_core::udp_plan::r2o_udp_plan_send(
+                if r2o_core::udp_plan::r2o_udp_plan_send(
                     &r2o_socket,
                     r2o_plan,
                     &r2o_request,
@@ -961,7 +961,7 @@ fn r2o_ask_voice_with_arm_cancel(
             }
             if r2o_ready < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    // CLI завершает серию по правилам D2O. Фоновая проба
+                    // CLI завершает серию. Фоновая проба
                     // пережидает сигнал, сохраняя исходный срок и отмену.
                     if r2o_cancel.is_some() {
                         continue;
@@ -987,7 +987,7 @@ fn r2o_ask_voice_with_arm_cancel(
                 let mut r2o_response = [0; 1500];
                 match r2o_probe.socket.recv(&mut r2o_response) {
                     Ok(length)
-                        if r2k_core::stun::parse_binding_response(
+                        if r2o_core::stun::parse_binding_response(
                             &r2o_response[..length],
                             &r2o_probe.txid,
                         )
@@ -1032,13 +1032,13 @@ fn r2o_ask_voice_with_arm_cancel(
 pub fn probe_stun_on(
     socket: &UdpSocket,
     timeout: Duration,
-) -> std::io::Result<Option<r2k_core::stun::MappedAddress>> {
+) -> std::io::Result<Option<r2o_core::stun::MappedAddress>> {
     use std::io::{Error, ErrorKind};
 
     if timeout.is_zero() {
         return Err(Error::new(ErrorKind::TimedOut, "исчерпан срок STUN-зонда"));
     }
-    let request = r2k_core::stun::random_binding_request()
+    let request = r2o_core::stun::random_binding_request()
         .ok_or_else(|| Error::other("не получен случайный STUN ID"))?;
     let txid: [u8; 12] = request[8..].try_into().unwrap();
     let started = Instant::now();
@@ -1055,10 +1055,10 @@ pub fn probe_stun_on(
         match socket.recv(&mut response) {
             Ok(size) if size < response.len() => {
                 let packet = &response[..size];
-                if let Some(mapped) = r2k_core::stun::verified_binding_address(packet, &txid) {
+                if let Some(mapped) = r2o_core::stun::verified_binding_address(packet, &txid) {
                     return Ok(Some(mapped));
                 }
-                if r2k_core::stun::is_binding_error_for(packet, &txid) {
+                if r2o_core::stun::is_binding_error_for(packet, &txid) {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
                         "получен STUN Binding Error",
@@ -1089,7 +1089,7 @@ fn адресный_stun_ждёт_полный_binding_response_своей_тр�
             let mut request = [0; 20];
             let (size, client) = receiver.recv_from(&mut request).unwrap();
             assert_eq!(size, request.len());
-            assert!(r2k_core::stun::is_binding_request(&request));
+            assert!(r2o_core::stun::is_binding_request(&request));
             receiver.send_to(b"raw UDP", client).unwrap();
             let mut response = request.to_vec();
             response[..2].copy_from_slice(&[1, 1]);
@@ -1115,7 +1115,7 @@ fn адресный_stun_ждёт_полный_binding_response_своей_тр�
             let mut foreign = response.clone();
             foreign[8] ^= 1;
             assert!(
-                r2k_core::stun::verified_binding_address(
+                r2o_core::stun::verified_binding_address(
                     &foreign,
                     request[8..].try_into().unwrap()
                 )
@@ -1126,7 +1126,7 @@ fn адресный_stun_ждёт_полный_binding_response_своей_тр�
             malformed[2..4].copy_from_slice(&(attribute_len + 8).to_be_bytes());
             malformed.extend_from_slice(&[0x80, 0x01, 0, 16]);
             assert!(
-                r2k_core::stun::verified_binding_address(
+                r2o_core::stun::verified_binding_address(
                     &malformed,
                     request[8..].try_into().unwrap()
                 )
@@ -1140,10 +1140,10 @@ fn адресный_stun_ждёт_полный_binding_response_своей_тр�
             .unwrap();
         let local = sender.local_addr().unwrap();
         match (actual, local.ip()) {
-            (r2k_core::stun::MappedAddress::V4 { address, port }, std::net::IpAddr::V4(ip)) => {
+            (r2o_core::stun::MappedAddress::V4 { address, port }, std::net::IpAddr::V4(ip)) => {
                 assert_eq!((address, port), (ip.octets(), local.port()));
             }
-            (r2k_core::stun::MappedAddress::V6 { address, port }, std::net::IpAddr::V6(ip)) => {
+            (r2o_core::stun::MappedAddress::V6 { address, port }, std::net::IpAddr::V6(ip)) => {
                 assert_eq!((address, port), (ip.octets(), local.port()));
             }
             _ => panic!("STUN вернул другое семейство"),
@@ -1213,7 +1213,7 @@ fn r2o_parse_voice_address(r2o_value: &str) -> Result<SocketAddrV4, String> {
     // C после `split_hostport` зовёт `d2k_ip4_parse`, который принимает
     // ведущие нули октетов.
     let r2o_ip =
-        r2k_core::addr::parse_ipv4_legacy(r2o_host).ok_or("--addr должен содержать IPv4-адрес")?;
+        r2o_core::addr::parse_ipv4_legacy(r2o_host).ok_or("--addr должен содержать IPv4-адрес")?;
     Ok(SocketAddrV4::new(r2o_ip, r2o_port))
 }
 
@@ -1257,7 +1257,7 @@ mod tests {
     };
 
     #[test]
-    fn voice_split_hostport_matches_c_d2kvoice() {
+    fn voice_split_hostport() {
         // C `split_hostport`: strtoul игнорирует хвост после цифр.
         assert_eq!(
             super::r2o_split_voice_hostport("1.2.3.4:443"),
@@ -1357,9 +1357,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn voice_poll_interruption_matches_d2o_timeout() {
+    fn voice_poll_interruption_timeout() {
         let _r2o_signal_lock = R2O_VOICE_SIGNAL_LOCK.lock().unwrap();
-        let r2o_fixture = include_str!("../tests/fixtures/d2o_voice_poll_eintr.tsv")
+        let r2o_fixture = include_str!("../tests/fixtures/voice_poll_eintr.tsv")
             .lines()
             .map(|r2o_line| {
                 let (r2o_key, r2o_value) = r2o_line.split_once('=').unwrap();
@@ -1498,10 +1498,10 @@ mod tests {
         };
         let r2o_text = r2o_measured_voice_arm_plan_text(r2o_arm).unwrap();
         let r2o_bytes = crate::plan_text::compile_text(&r2o_text).unwrap();
-        let r2o_plan = r2k_core::plan::Plan::parse(&r2o_bytes).unwrap();
+        let r2o_plan = r2o_core::plan::Plan::parse(&r2o_bytes).unwrap();
 
         assert_eq!(r2o_plan.transport, 17);
-        assert_eq!(r2o_plan.proto, r2k_core::plan::PROTO_VOICE);
+        assert_eq!(r2o_plan.proto, r2o_core::plan::PROTO_VOICE);
         assert_eq!(r2o_plan.payloads.len(), 1);
         assert_eq!(r2o_plan.payloads[0].bytes, [0x80, 0x01, 0x00, 0x00]);
         assert_eq!(r2o_plan.poisons.len(), 1);

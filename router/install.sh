@@ -223,7 +223,7 @@ else
 fi
 printf '%s\n' "$CONFIG_INIT_RESULT"
 
-# Match D2O's first-install behavior: convert only the loopback template to a
+# On first install, convert only the loopback template to a
 # private router address. Explicit owner-managed PANEL_LISTEN values survive.
 PANEL_LISTEN_CURRENT=$(sed -n 's/^PANEL_LISTEN=//p' "$ROOT/config" | tail -n 1)
 if [ "$PANEL_LISTEN_CURRENT" = "127.0.0.1:8090" ]; then
@@ -282,7 +282,7 @@ if [ "$PLATFORM" = openwrt ]; then
     "$OPENWRT_SERVICE" enable
 fi
 
-# D2O S99d2k start возвращает 1 при MODE=off: служба обязана остаться
+# При MODE=off служба обязана остаться
 # остановленной. Установка при этом успешна, поэтому код возврата не
 # пробрасываем; для рабочих режимов ошибка запуска остаётся фатальной.
 INSTALL_CONFIG=${R2O_CONFIG:-$ROOT/config}

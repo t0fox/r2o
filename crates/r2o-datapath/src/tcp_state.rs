@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use r2k_core::packet::TcpSegmentView;
+use r2o_core::packet::TcpSegmentView;
 
 fn before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0

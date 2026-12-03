@@ -195,7 +195,7 @@ pub fn discovery_midpoint_candidate(client_hello: &[u8], send_cap: usize) -> Opt
     {
         return None;
     }
-    let tls = r2k_core::tls::parse(client_hello);
+    let tls = r2o_core::tls::parse(client_hello);
     (tls.is_client_hello
         && !tls.is_tls13
         && !tls.ech_offer
@@ -211,7 +211,7 @@ pub fn compile_plan_for_packet(
     packet: &[u8],
     plan_id: [u8; 16],
 ) -> Result<Vec<u8>, GenevaCompileError> {
-    let view = r2k_core::packet::PacketView::parse(packet)
+    let view = r2o_core::packet::PacketView::parse(packet)
         .ok_or_else(|| GenevaCompileError::new("неверный IP-пакет"))?;
     if view.fragment & 0x3fff != 0 {
         return Err(GenevaCompileError::new(
@@ -222,7 +222,7 @@ pub fn compile_plan_for_packet(
         .tcp_segment(packet)
         .ok_or_else(|| GenevaCompileError::new("Geneva требуется TCP-пакет"))?;
     let payload = &packet[tcp.payload];
-    let tls = r2k_core::tls::parse(payload);
+    let tls = r2o_core::tls::parse(payload);
     if !tls.is_client_hello || tls.extensions_truncated || tls.record_end != Some(payload.len()) {
         return Err(GenevaCompileError::new(
             "требуется полный ClientHello в одном TCP-пакете",
@@ -410,7 +410,7 @@ mod tests {
     use super::{compile_strategy, compile_text};
     use crate::geneva::parse_strategy;
     use crate::geneva_library::GENEVA_LIBRARY;
-    use r2k_core::plan::Plan;
+    use r2o_core::plan::Plan;
 
     const CLIENT_HELLO: &[u8] = &[0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
 
@@ -454,10 +454,10 @@ mod tests {
         .expect("compile");
         let plan = Plan::parse(&bytes).expect("parse");
         assert_eq!(
-            plan.poisons[0].flags & r2k_core::plan::POISON_MD5,
-            r2k_core::plan::POISON_MD5
+            plan.poisons[0].flags & r2o_core::plan::POISON_MD5,
+            r2o_core::plan::POISON_MD5
         );
-        assert_eq!(plan.wire_profile, r2k_core::plan::WIRE_DETECT_TCP);
+        assert_eq!(plan.wire_profile, r2o_core::plan::WIRE_DETECT_TCP);
     }
 
     #[test]

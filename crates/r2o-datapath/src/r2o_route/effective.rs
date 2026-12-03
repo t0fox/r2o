@@ -1,5 +1,5 @@
 use super::*;
-use r2k_core::packet::PacketView;
+use r2o_core::packet::PacketView;
 
 const RTA_SRC: u16 = 2;
 const RTA_IIF: u16 = 3;
@@ -357,8 +357,8 @@ impl R2oRouteMonitor {
         &mut self,
         gate: &R2oRouteGate,
         context: R2oClientRoute,
-    ) -> r2k_core::control::ClientTlsPath {
-        use r2k_core::control::ClientTlsPath::*;
+    ) -> r2o_core::control::ClientTlsPath {
+        use r2o_core::control::ClientTlsPath::*;
         let q = context.query;
         let ipv6 = q.destination.family() == 6;
         let Some(rules) = &gate.r2o_context[usize::from(ipv6)] else {

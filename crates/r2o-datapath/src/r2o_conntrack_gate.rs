@@ -42,7 +42,7 @@ impl CachedEntry {
     }
 }
 
-/// C `d2k_key`: состояние NAT принадлежит ПОТОКУ, а не направлению пакета.
+/// Состояние NAT принадлежит ПОТОКУ, а не направлению пакета.
 /// Канонический ключ (low/high) общий для прямого и обратного кортежа.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct R2oFlowKey {
@@ -126,7 +126,7 @@ impl R2oConntrackGate {
         }
     }
 
-    /// C `d2k_session_nat_stats`: (ok, miss, none, retried).
+    /// (ok, miss, none, retried).
     pub fn nat_stats(&self) -> (u64, u64, u64, u64) {
         (self.nat_ok, self.nat_miss, self.nat_none, self.nat_retried)
     }
@@ -580,7 +580,7 @@ mod tests {
     use crate::conntrack::{R2oConntrackNatSource, R2oConntrackTuple};
     use crate::engine::{PacketDecision, WirePacket};
     use crate::proc_nat::R2oProcNatLookup;
-    use r2k_core::plan::EmitKind;
+    use r2o_core::plan::EmitKind;
     use std::time::{Duration, Instant};
 
     fn tuple(protocol: u8) -> R2oConntrackTuple {
@@ -739,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn flow_tracked_differential_matches_c() {
+    fn flow_tracked_regression() {
         use super::{CachedEntry, CachedStatus, R2oFlowKey};
         use std::time::Instant;
 
@@ -963,7 +963,7 @@ mod tests {
                 kind: EmitKind::Payload,
                 delay_us: 0,
             }],
-            fate: r2k_core::plan::OriginalFate::Drop,
+            fate: r2o_core::plan::OriginalFate::Drop,
         };
         assert_eq!(
             guard_decision_with_lookup(
@@ -1052,7 +1052,7 @@ mod tests {
         let wires = fragment_fixture(4, 1);
         let decision = PacketDecision::Transmit {
             packets: wires.into_iter().skip(1).collect(),
-            fate: r2k_core::plan::OriginalFate::Drop,
+            fate: r2o_core::plan::OriginalFate::Drop,
         };
         assert_eq!(
             guard_decision_with_lookup(
@@ -1095,7 +1095,7 @@ mod tests {
         let wires = fragment_fixture(4, 1);
         let decision = PacketDecision::Transmit {
             packets: wires.into_iter().skip(1).collect(),
-            fate: r2k_core::plan::OriginalFate::Drop,
+            fate: r2o_core::plan::OriginalFate::Drop,
         };
         assert_eq!(
             guard_decision_with_lookup(&mut gate, &source, decision, [4; 16], false, false, |_| {
@@ -1515,7 +1515,7 @@ mod nat_stats_tests {
     }
 
     #[test]
-    fn nat_stats_match_d2o_counters() {
+    fn nat_stats_match_counters() {
         let now = Instant::now();
 
         let mut gate = R2oConntrackGate::with_capacity(8);

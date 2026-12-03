@@ -192,17 +192,18 @@ fn update_mark_bad_previous_cli_records_runtime_failure_after_rollback() {
 }
 
 #[test]
-fn router_config_default_matches_d2o_panel_bind_default() {
+fn router_config_default_panel_bind_default() {
     let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../router/config.default");
     let config = fs::read_to_string(defaults).unwrap();
-    let d2o_default = include_str!("../../r2o-panel/tests/fixtures/d2o-panel-listen-default.txt")
-        .lines()
-        .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
-        .unwrap();
+    let router_default =
+        include_str!("../../r2o-panel/tests/fixtures/d2o-panel-listen-default.txt")
+            .lines()
+            .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
+            .unwrap();
     assert!(
         config
             .lines()
-            .any(|line| line == format!("PANEL_LISTEN={d2o_default}"))
+            .any(|line| line == format!("PANEL_LISTEN={router_default}"))
     );
 }
 
@@ -331,14 +332,14 @@ fn shipped_openwrt_defaults_initialize() {
     assert!(config.contains("MEASURE_MARK=47\n"));
     assert!(config.contains("ONLY_MARK=\n"));
     assert!(config.contains("TG_PORT=1443\n"));
-    assert!(config.contains("D2K_GATE=\n"));
+    assert!(config.contains("R2O_GATE=\n"));
 }
 
 #[test]
-fn config_init_preserves_only_a_safe_d2k_gate_endpoint() {
+fn config_init_imports_only_a_safe_gate_endpoint() {
     let temp = TestDir::new();
     let defaults = temp.0.join("config.default");
-    fs::write(&defaults, "SCHEMA=1\nD2K_GATE=\n").unwrap();
+    fs::write(&defaults, "SCHEMA=1\nR2O_GATE=\n").unwrap();
     let donor = temp.0.join("donor");
     fs::write(&donor, "D2K_GATE=http://203.0.113.9:8443/update\n").unwrap();
     let root = temp.0.join("valid");
@@ -358,7 +359,27 @@ fn config_init_preserves_only_a_safe_d2k_gate_endpoint() {
     );
     assert_eq!(
         fs::read_to_string(root.join("config")).unwrap(),
-        "SCHEMA=1\nD2K_GATE=http://203.0.113.9:8443/update\n"
+        "SCHEMA=1\nR2O_GATE=http://203.0.113.9:8443/update\n"
+    );
+    fs::write(
+        &donor,
+        "R2O_GATE=\nD2K_GATE=http://203.0.113.9:8443/update\n",
+    )
+    .unwrap();
+    let root = temp.0.join("explicit-empty");
+    let output = invoke(&[
+        "config-init",
+        "--root",
+        root.to_str().unwrap(),
+        "--defaults",
+        defaults.to_str().unwrap(),
+        "--donor-config",
+        donor.to_str().unwrap(),
+    ]);
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("config")).unwrap(),
+        "SCHEMA=1\nR2O_GATE=\n"
     );
 
     for (index, invalid) in [

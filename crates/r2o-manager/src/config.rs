@@ -34,7 +34,7 @@ const DEFAULT_CONFIG_KEYS: &[&str] = &[
     "HTTP_KEEPALIVE_PORTS",
     "DNS_PORTS",
     "DNS_DISCOVERY_ENDPOINTS",
-    "D2K_GATE",
+    "R2O_GATE",
     "PANEL_LISTEN",
     "TG_ENABLED",
     "TG_MODE",
@@ -62,7 +62,7 @@ const IMPORTABLE_KEYS: &[&str] = &[
     "VOICE_CONNBYTES",
     "HTTP_KEEPALIVE_PORTS",
     "DNS_PORTS",
-    "D2K_GATE",
+    "R2O_GATE",
     "PANEL_LISTEN",
     "TG_ENABLED",
     "TG_MODE",
@@ -269,6 +269,12 @@ fn import_donor_values(
     imported: &mut BTreeMap<String, String>,
     unsupported: &mut BTreeSet<String>,
 ) -> io::Result<()> {
+    let has_current_gate = donor.lines().any(|line| {
+        assignment_parts(line.trim())
+            .ok()
+            .flatten()
+            .is_some_and(|(key, _)| key == "R2O_GATE")
+    });
     for line in donor.lines() {
         if line.len() > CONFIG_LINE_MAX_BYTES {
             return Err(invalid_config(
@@ -284,6 +290,8 @@ fn import_donor_values(
         };
         let target_key = match key {
             "FLOWS" => "R2O_FLOW_CAPACITY",
+            "D2K_GATE" if has_current_gate => continue,
+            "D2K_GATE" => "R2O_GATE",
             "D2K_PPE_DEOFFLOAD" => "R2O_PPE_DEOFFLOAD",
             "CONTROL_SOCKET" | "DECOY_SNI" => {
                 unsupported.insert(key.to_owned());
@@ -399,7 +407,7 @@ fn validate_value(key: &str, value: &str, donor: bool) -> io::Result<()> {
             .is_ok_and(|seconds| (1..=3600).contains(&seconds)),
         "PORTS" | "VOICE_PORTS" | "HTTP_KEEPALIVE_PORTS" | "DNS_PORTS" => valid_port_list(value),
         "DNS_DISCOVERY_ENDPOINTS" => {
-            r2k_core::dns_config::parse_plain_dns_endpoints(value, None).is_ok()
+            r2o_core::dns_config::parse_plain_dns_endpoints(value, None).is_ok()
         }
         "R2O_SOFTWARE_PATH_ENDPOINTS" => {
             let endpoints = value
@@ -407,12 +415,12 @@ fn validate_value(key: &str, value: &str, donor: bool) -> io::Result<()> {
                 .map(|endpoint| endpoint.strip_prefix("udp://").unwrap_or(endpoint))
                 .collect::<Vec<_>>()
                 .join(" ");
-            r2k_core::dns_config::parse_plain_dns_endpoints(&endpoints, None).is_ok()
+            r2o_core::dns_config::parse_plain_dns_endpoints(&endpoints, None).is_ok()
         }
         "CONNBYTES" | "VOICE_CONNBYTES" => valid_connbytes_window(value),
         "MARK" | "PROBE_MARK" | "MEASURE_MARK" => valid_mark(value),
         "ONLY_MARK" => valid_only_mark(value),
-        "D2K_GATE" => valid_gate_endpoint(value),
+        "R2O_GATE" => valid_gate_endpoint(value),
         "FW_BACKEND" => matches!(value, "auto" | "iptables" | "nft"),
         "PANEL_LISTEN" => valid_panel_listen(value),
         "TG_MODE" => value == "local" || (donor && value == "relay"),

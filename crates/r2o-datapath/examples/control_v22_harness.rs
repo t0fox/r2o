@@ -31,7 +31,7 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut control: Option<PathBuf> = None;
-    let mut wire = r2k_core::control::WireProfile::V22;
+    let mut wire = r2o_core::control::WireProfile::V22;
     let mut release = "dev".to_owned();
     let mut send_maxlen = 1500_u32;
     let mut duration = Duration::from_secs(5);
@@ -42,8 +42,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             "--control" => control = Some(PathBuf::from(argument(&args, &mut index, "--control")?)),
             "--wire" => {
                 wire = match argument(&args, &mut index, "--wire")? {
-                    "v22" => r2k_core::control::WireProfile::V22,
-                    "v48" => r2k_core::control::WireProfile::V48,
+                    "v22" => r2o_core::control::WireProfile::V22,
+                    "v48" => r2o_core::control::WireProfile::V48,
                     other => return Err(format!("неизвестный --wire {other}").into()),
                 }
             }
@@ -73,10 +73,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 writeln!(file, "kind=0x{:04x} len={}", frame.kind, frame.body.len())?;
             }
             if (0x0081..=0x0093).contains(&frame.kind) {
-                let ack = r2k_core::control::Ack {
+                let ack = r2o_core::control::Ack {
                     command: frame.kind,
                     ok: true,
-                    reason: r2k_core::control::ACK_OK,
+                    reason: r2o_core::control::ACK_OK,
                     trial_id: None,
                     area_id: None,
                     binding_context: None,

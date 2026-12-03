@@ -1,8 +1,8 @@
 use super::{Outcomes, ProbeScope, fresh, plan_key};
 use crate::{catalog::Catalog, discovery::DiscoveryTarget};
-use r2k_core::control::{
+use r2o_core::control::{
     AppliedEvent, ClientTlsEvent, ClientTlsLevel as Level, ClientTlsPath as Path, KEY_LEN,
-    SHAPE_LEGACY, SHAPE_MODERN, r2k_link_shape_tcp_base, r2k_link_shape_tcp_profile,
+    SHAPE_LEGACY, SHAPE_MODERN, r2o_link_shape_tcp_base, r2o_link_shape_tcp_profile,
 };
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -92,7 +92,7 @@ pub fn applies_to_client_tls(event: &AppliedEvent) -> bool {
         && event.binding.kind == 1
         && event.binding.family == event.key[0]
         && matches!(
-            r2k_link_shape_tcp_base(event.binding.shape),
+            r2o_link_shape_tcp_base(event.binding.shape),
             SHAPE_MODERN | SHAPE_LEGACY
         )
 }
@@ -250,9 +250,9 @@ impl Outcomes {
     ) -> &'static str {
         let Some(target) = target.filter(|target| {
             target.family == applied.binding.family
-                && target.shape == r2k_link_shape_tcp_base(applied.binding.shape)
+                && target.shape == r2o_link_shape_tcp_base(applied.binding.shape)
                 && target.tcp_profile() != 0
-                && target.tcp_profile() == r2k_link_shape_tcp_profile(applied.binding.shape)
+                && target.tcp_profile() == r2o_link_shape_tcp_profile(applied.binding.shape)
                 && target.address_key().is_none()
         }) else {
             return "unknown-client-profile";
@@ -276,7 +276,7 @@ impl Outcomes {
                     && binding.family == target.family
                     && binding.transport == 6
                     && (binding.port == 0 || binding.port == endpoint.port())
-                    && r2k_link_shape_tcp_base(binding.shape) == target.shape
+                    && r2o_link_shape_tcp_base(binding.shape) == target.shape
                     && crate::discovery::binding_matches_tcp_profile(binding, target.tcp_profile())
                     && binding.plan_id == id
             }) {
@@ -387,12 +387,12 @@ mod tests {
             plan_id: PLAN_ID,
             trial_id: [0; 16],
             execution_id: 1,
-            binding: r2k_core::control::BindingContext {
+            binding: r2o_core::control::BindingContext {
                 generation: 2,
                 epoch: [3; 16],
                 kind: 1,
                 family,
-                shape: r2k_core::control::r2k_link_shape_tcp_context(shape, 1),
+                shape: r2o_core::control::r2o_link_shape_tcp_context(shape, 1),
                 temporary: false,
             },
         };

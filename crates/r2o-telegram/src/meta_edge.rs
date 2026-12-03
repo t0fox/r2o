@@ -151,7 +151,7 @@ impl MetaTls {
                         .filter_map(|name| match name {
                             x509_parser::extensions::GeneralName::DNSName(name) => {
                                 let name = name.to_ascii_lowercase();
-                                r2k_core::meta::product(&name).is_some().then_some(name)
+                                r2o_core::meta::product(&name).is_some().then_some(name)
                             }
                             _ => None,
                         })

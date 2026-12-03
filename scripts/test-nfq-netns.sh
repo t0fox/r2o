@@ -10,7 +10,7 @@ if [ "${R2OD_BIN+x}" != x ] || [ "${R2OC_BIN+x}" != x ]; then
 fi
 R2OD_BIN=${R2OD_BIN:-"$TARGET_DIR/release/r2o-datapath"}
 R2OC_BIN=${R2OC_BIN:-"$TARGET_DIR/release/r2o-controller"}
-FIXTURE="$ROOT/crates/r2k-core/tests/fixtures/quic_v1_initial.bin"
+FIXTURE="$ROOT/crates/r2o-core/tests/fixtures/quic_v1_initial.bin"
 EXPECTED_SHA256=f809a9eb845c020192bfc4a4b83ff19ffc85ecbb8e458deca8c480cda5d2d6e3
 QUEUE=65530
 TCP_QUEUE=65527

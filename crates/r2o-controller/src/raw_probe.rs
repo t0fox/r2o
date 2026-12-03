@@ -14,7 +14,7 @@ use crate::classify::{
     poison_selected, poison_supports_family, poisons, select_bridge_decoy, strategy_for_poison,
     trigger_accepts,
 };
-use r2k_core::plan::{OriginalFate, Plan};
+use r2o_core::plan::{OriginalFate, Plan};
 use r2o_datapath::engine::{PacketDecision, decide};
 
 const TCP_SYN: u8 = 0x02;
@@ -73,7 +73,7 @@ fn note_raw_dial() {
     RAW_DIALS.with(|count| count.set(count.get().saturating_add(1)));
 }
 
-/// C `d2k_raw_supported` (`detect/raw.c:164`): на Linux сырой слой
+/// На Linux сырой слой
 /// доступен всегда; отказ ядра проявится при открытии сокета отправки.
 pub fn raw_supported() -> bool {
     true
@@ -89,7 +89,7 @@ pub fn sweep_poisons(
     let remote = resolve_target(target)?;
     let family = if remote.is_ipv4() { 4 } else { 6 };
     let offer_ts = raw_offer_timestamps(options.client_tcp_has_timestamps);
-    // C `d2k_opts_decoy`: приманка — клон, если он собрался, иначе control.
+    // Приманка — клон, если он собрался, иначе control.
     let (decoy, cloned_decoy) = select_bridge_decoy(
         &trigger.payload,
         options
@@ -253,7 +253,7 @@ pub fn sweep_poisons(
                 decoy = Some(white.payload.as_slice());
             }
             _ if poison.decoy_hello => {
-                // C `d2k_opts_decoy`: при отсутствии контроля приманка —
+                // При отсутствии контроля приманка —
                 // пустой буфер, а не повод пропустить вопрос.
                 decoy = Some(selected_decoy.as_deref().unwrap_or(&[]));
             }
@@ -630,7 +630,7 @@ fn effective_mark(mark: Option<u32>) -> u32 {
     mark.unwrap_or(BYPASS_MARK)
 }
 
-/// C `d2k_detect_stopped`/`stop_asked`: липкий общий флаг службы или флаг
+/// Липкий общий флаг службы или флаг
 /// этой задачи.
 fn is_cancelled(options: &ClassifyOptions) -> bool {
     crate::classify::r2o_detect_stop_all_requested()
@@ -1715,9 +1715,9 @@ struct RstGuard {
     rule: Option<RstRule>,
 }
 
-/// C `rst_nft`: `D2K_FW == "nft"`; R2O дополнительно принимает `R2O_FW`.
-fn r2o_rst_uses_nft(d2k_fw: Option<&str>, r2o_fw: Option<&str>) -> bool {
-    d2k_fw.or(r2o_fw) == Some("nft")
+/// Учитывает ранее экспортированное имя при выборе backend.
+fn r2o_rst_uses_nft(legacy_backend: Option<&str>, backend: Option<&str>) -> bool {
+    legacy_backend.or(backend) == Some("nft")
 }
 
 fn run_rule_command(
@@ -1740,10 +1740,9 @@ fn run_rule_command(
 
 impl RstRule {
     fn install(source_port: u16, destination: SocketAddr) -> Result<Self, ProbeError> {
-        // C `rst_nft` читает `D2K_FW`; R2O дополнительно принимает `R2O_FW`.
-        let d2k_fw = std::env::var("D2K_FW").ok();
-        let r2o_fw = std::env::var("R2O_FW").ok();
-        let nft = r2o_rst_uses_nft(d2k_fw.as_deref(), r2o_fw.as_deref());
+        let legacy_backend = std::env::var("D2K_FW").ok();
+        let backend = std::env::var("R2O_FW").ok();
+        let nft = r2o_rst_uses_nft(legacy_backend.as_deref(), backend.as_deref());
         let mut guard = Self {
             source_port,
             destination: destination.ip(),
@@ -1989,7 +1988,7 @@ fn retry_pending_rst_releases(final_attempt: bool) {
     retry_pending_rst_releases_locked(final_attempt);
 }
 
-/// C `d2k_raw_pending_count` (`detect/raw.c:488-495`): число отложенных
+/// Число отложенных
 /// снятий RST-правил под mutex.
 #[cfg(test)]
 pub(crate) fn rst_pending_count() -> usize {
@@ -2022,7 +2021,7 @@ fn parse_long_exact(bytes: &[u8]) -> Option<std::os::raw::c_long> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-/// C `d2k_parse_rst_rule` (`detect/raw.c:79-118`): наше ли правило, порт и
+/// Наше ли правило, порт и
 /// необязательный PID владельца. Разбор чисто строчный, без iptables.
 fn parse_rst_rule(line: &str) -> Option<(u16, Option<i64>)> {
     let line = line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
@@ -2070,7 +2069,7 @@ fn parse_rst_rule(line: &str) -> Option<(u16, Option<i64>)> {
     None
 }
 
-/// C `d2k_parse_stale_rst_rule`: порт нашего правила любого формата.
+/// Порт нашего правила любого формата.
 #[cfg(test)]
 fn parse_stale_rst_rule(line: &str) -> Option<u16> {
     parse_rst_rule(line).map(|(port, _)| port)
@@ -2084,7 +2083,7 @@ fn pid_alive(pid: i64) -> bool {
     alive || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// C `d2k_rst_rule_stale`: правило разобралось, владельца нет или он мёртв.
+/// Правило разобралось, владельца нет или он мёртв.
 fn rst_rule_stale_with(line: &str, alive: impl Fn(i64) -> bool) -> Option<(u16, Option<i64>)> {
     let (port, owner) = parse_rst_rule(line)?;
     match owner {
@@ -2120,7 +2119,7 @@ fn sweep_stale_iptables() {
                 let _ = child.kill();
                 break;
             }
-            crate::now_ms::d2k_sleep_ms(10);
+            crate::now_ms::r2o_sleep_ms(10);
         }
         if timed_out {
             let _ = child.wait();
@@ -3097,7 +3096,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_props_compose_differential_matches_c() {
+    fn props_compose_regression() {
         let mut output = String::new();
         let probes = property_probes();
         output.push_str(&format!("props|{}\n", probes.len()));
@@ -3199,7 +3198,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_rst_rule_accepts_d2o_and_r2o_owner_tags() {
+    fn parse_rst_rule_accepts_and_r2o_owner_tags() {
         let legacy = "-A OUTPUT -p tcp -m tcp --sport 40123 --tcp-flags RST RST -j DROP";
         assert_eq!(super::parse_stale_rst_rule(legacy), Some(40_123));
 
@@ -3238,7 +3237,7 @@ mod tests {
         assert!(super::r2o_rst_abandon_message(&v4).contains("(iptables, порт 40123)"));
     }
     use super::*;
-    use r2k_core::plan::Plan;
+    use r2o_core::plan::Plan;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -3292,7 +3291,7 @@ mod tests {
             bytes.iter().map(|byte| format!("{byte:02x}")).collect()
         }
 
-        let fixture = include_str!("../tests/fixtures/d2o_bridge_clone_decoy.tsv");
+        let fixture = include_str!("../tests/fixtures/bridge_clone_decoy.tsv");
         let mut rows = Vec::new();
         for line in fixture
             .lines()
@@ -3356,7 +3355,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_syn_profile_matches_the_d2o_fixture() {
+    fn raw_syn_profile_matches_fixture() {
         let inputs = include_str!("../tests/fixtures/d2o/raw-syn-profile.tsv")
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -3732,7 +3731,7 @@ mod tests {
 
     #[test]
     fn nft_rst_rule_uses_r2o_table_and_exact_tuple_with_donor_timeout() {
-        let fixture = include_str!("../tests/fixtures/d2o_nft_rst.txt")
+        let fixture = include_str!("../tests/fixtures/nft_rst.txt")
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| line.split_once('=').expect("fixture key=value"))
@@ -3859,7 +3858,7 @@ mod tests {
         };
         assert!(!packets.is_empty());
         let fake = &packets[0].packet;
-        let view = r2k_core::packet::PacketView::parse(fake).unwrap();
+        let view = r2o_core::packet::PacketView::parse(fake).unwrap();
         let tcp = view.tcp_segment(fake).unwrap();
         assert_eq!(fake[tcp.payload].len(), trigger.payload.len() * 2);
     }
@@ -4119,7 +4118,7 @@ mod tests {
 
     #[test]
     fn prop_majority_matches_c() {
-        // C `d2k_prop_majority`: repeats>0 && pass > repeats/2.
+        // Repeats>0 && pass > repeats/2.
         assert!(!majority(0, 0));
         assert!(!majority(0, 1));
         assert!(majority(1, 1));
@@ -4220,7 +4219,7 @@ mod tests {
 
     #[test]
     #[ignore = "C/Rust raw I/O differential: run alone (segment_max is global)"]
-    fn d2o_raw_io_differential_matches_c() {
+    fn raw_io_regression() {
         use super::test_io::{self, CloseReply, PollReply, RecvReply, Script, SendReply};
         fn connection(family: u8) -> RawConn {
             let (remote, local) = if family == 6 {
@@ -4875,7 +4874,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_raw_sendto_short_write_matches_c() {
+    fn raw_sendto_short_write_matches_c() {
         let mut output = String::new();
         for (name, family, sent, len) in [
             ("v4-short", 4, 10, 20),
@@ -4900,7 +4899,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_raw_local_addr_differential_matches_c() {
+    fn raw_local_addr_regression() {
         fn hex(address: std::net::IpAddr) -> String {
             match address {
                 std::net::IpAddr::V4(value) => value

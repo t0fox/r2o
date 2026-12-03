@@ -4,7 +4,7 @@ mod diagnostic_evidence;
 #[cfg(target_os = "linux")]
 mod app {
     use super::diagnostic_evidence::Evidence;
-    use r2k_core::control::{
+    use r2o_core::control::{
         ACK_BAD_ARGS, ACK_OK, Ack, AppliedEvent, COMMAND_SET_TCP_STALL_BUDGETS, EVENT_APPLIED,
         EVENT_HELLO, EVENT_HTTP_PORTAL, EVENT_HTTP_RESPONSE, EVENT_R2O_QUIC_STALL,
         EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST,
@@ -17,7 +17,7 @@ mod app {
         R2oTcpRstCutSignalEvent, R2oTcpSynEvent, RELEASE_ID, RefusedEvent,
         decode_set_tcp_stall_budgets,
     };
-    use r2k_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
+    use r2o_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
     use r2o_datapath::capture::{tcp_hello_from_packet, tcp_http_hello_from_packet};
     use r2o_datapath::conntrack::{
         R2oConntrackClient, R2oConntrackObservation, R2oConntrackOrigin, R2oConntrackTuple,
@@ -85,7 +85,7 @@ mod app {
 
     const R2O_SYN_EVENT_CAPACITY: usize = 256;
     const R2O_SYN_EVENT_TTL: Duration = Duration::from_secs(10);
-    type R2oSynEventKey = ([u8; r2k_core::control::KEY_LEN], u32);
+    type R2oSynEventKey = ([u8; r2o_core::control::KEY_LEN], u32);
 
     fn r2o_remember_syn_notification(
         events: &mut HashMap<R2oSynEventKey, Instant>,
@@ -182,7 +182,7 @@ mod app {
         if mark == 0 || mark == probe_mark {
             return true;
         }
-        let Some(view) = r2k_core::packet::PacketView::parse(bytes) else {
+        let Some(view) = r2o_core::packet::PacketView::parse(bytes) else {
             return false;
         };
         let family = if view.family == 4 {
@@ -222,7 +222,7 @@ mod app {
 
     fn r2o_log_udp_marked(packet: &[u8], mark: u32) {
         let kept = R2O_UDP_MARKED_KEPT.fetch_add(1, Ordering::Relaxed) + 1;
-        let (sport, dport) = r2k_core::packet::PacketView::parse(packet)
+        let (sport, dport) = r2o_core::packet::PacketView::parse(packet)
             .filter(|view| view.protocol == 17)
             .and_then(|view| packet.get(view.l4_offset..view.l4_offset + 4))
             .map(|ports| {
@@ -250,7 +250,7 @@ mod app {
         can_resend: bool,
     ) -> bool {
         if !can_resend
-            || !r2k_core::packet::PacketView::parse(packet).is_some_and(|view| {
+            || !r2o_core::packet::PacketView::parse(packet).is_some_and(|view| {
                 view.family == 4 && view.protocol == 17 && view.fragment & 0x3fff == 0
             })
             || !sessions.r2o_udp_opening_at_hook(packet, hook)
@@ -258,7 +258,7 @@ mod app {
             return false;
         }
         if !r2o_udp_packet_is_neutral(route_gate, probe_mark, mark, packet) {
-            // C `d2k_udp_path_passed`: `marked`-колбэк вызывается до отказа.
+            // `marked`-колбэк вызывается до отказа.
             r2o_log_udp_marked(packet, mark);
             return false;
         }
@@ -277,7 +277,7 @@ mod app {
         can_resend: bool,
     ) -> bool {
         if !can_resend
-            || !r2k_core::packet::PacketView::parse(packet).is_some_and(|view| {
+            || !r2o_core::packet::PacketView::parse(packet).is_some_and(|view| {
                 view.family == 4 && view.protocol == 17 && view.fragment & 0x3fff == 0
             })
             || !r2o_udp_packet_is_neutral(route_gate, probe_mark, mark, packet)
@@ -305,7 +305,7 @@ mod app {
             ""
         };
         let (source, destination, source_port, destination_port, family) =
-            match r2k_core::packet::PacketView::parse(packet) {
+            match r2o_core::packet::PacketView::parse(packet) {
                 Some(view)
                     if view.protocol == 17 && packet.len() >= view.l4_offset.saturating_add(4) =>
                 {
@@ -725,7 +725,7 @@ mod app {
 
     #[derive(Clone, Copy)]
     struct R2oTcpExecution {
-        key: [u8; r2k_core::control::KEY_LEN],
+        key: [u8; r2o_core::control::KEY_LEN],
         id: u64,
     }
 
@@ -838,7 +838,7 @@ mod app {
         fate: OriginalFate,
         payload_on_wire: bool,
         head_already_released: bool,
-        /// C `d2k_udp_release` token: key/execution отложенной пачки.
+        /// Key/execution отложенной пачки.
         r2o_execution: Option<R2oTcpExecution>,
     }
 
@@ -864,7 +864,7 @@ mod app {
         receive_buffer: i32,
         control_path: Option<PathBuf>,
         controller_only: bool,
-        control_wire: r2k_core::control::WireProfile,
+        control_wire: r2o_core::control::WireProfile,
         control_release_id: String,
         reverse_queue_visible: bool,
         plan_explicit: bool,
@@ -878,7 +878,7 @@ mod app {
         Apply,
     }
 
-    /// C `d2k_session_note_unassembled` (`session.c:2753-2784`): причина
+    /// Причина
     /// отказа по виду отпущенного удержания.
     fn r2o_incomplete_note(kind: r2o_datapath::hold::R2oIncompleteCaptureKind) -> &'static str {
         match kind {
@@ -1006,15 +1006,15 @@ mod app {
         )
     }
 
-    /// C `d2kd.c:2329-2352`: `EVENT_STATS` раз в секунду. Тело — нулевой
+    /// `EVENT_STATS` раз в секунду. Тело — нулевой
     /// ключ потока, затем `dropped` и `sent` по u32 big-endian.
     fn r2o_stats_event_body(dropped: u64, sent: u64) -> Vec<u8> {
-        let mut body = vec![0_u8; r2k_core::control::KEY_LEN + 8];
+        let mut body = vec![0_u8; r2o_core::control::KEY_LEN + 8];
         let dropped = dropped.min(u64::from(u32::MAX)) as u32;
         let sent = sent.min(u64::from(u32::MAX)) as u32;
-        body[r2k_core::control::KEY_LEN..r2k_core::control::KEY_LEN + 4]
+        body[r2o_core::control::KEY_LEN..r2o_core::control::KEY_LEN + 4]
             .copy_from_slice(&dropped.to_be_bytes());
-        body[r2k_core::control::KEY_LEN + 4..].copy_from_slice(&sent.to_be_bytes());
+        body[r2o_core::control::KEY_LEN + 4..].copy_from_slice(&sent.to_be_bytes());
         body
     }
 
@@ -1040,7 +1040,7 @@ mod app {
         let selected = name_plans
             .select_with_quic_host(packet, None)
             .unwrap_or(plan);
-        if selected.proto != r2k_core::plan::PROTO_HTTP {
+        if selected.proto != r2o_core::plan::PROTO_HTTP {
             return;
         }
         let applied = matches!(
@@ -1308,7 +1308,7 @@ mod app {
     }
 
     /// C main `poll`: extra fd готов, если POLLIN/POLLERR/POLLHUP.
-    /// C `d2k_udp_path_read`: `rseq++` без насыщения; переполнение
+    /// `rseq++` без насыщения; переполнение
     /// u64 заворачивается, отдельного DROP/счётчика в C нет.
     fn r2o_next_udp_receive_seq(sequence: u64) -> u64 {
         sequence.wrapping_add(1)
@@ -1820,7 +1820,7 @@ mod app {
         let mut r2o_snapshot_control = options
             .control_path
             .as_ref()
-            .map(|path| r2k_core::control::r2k_snapshot_socket_path(path))
+            .map(|path| r2o_core::control::r2o_snapshot_socket_path(path))
             .map(|path| ControlServer::open(path, u16::MAX as u32))
             .transpose()?;
         let mut name_plans = NamePlans::with_capacity(options.flow_capacity.slots());
@@ -1902,9 +1902,9 @@ mod app {
         let mut udp_receive_seq = 0_u64;
         let mut icmp_guard = R2oIcmpGuard::default();
         let mut next_execution_id = 1_u64;
-        let raw_setting = r2k_core::raw_flow::Setting::from_env();
+        let raw_setting = r2o_core::raw_flow::Setting::from_env();
         let raw_reason = raw_setting.reason().or_else(|| {
-            if options.control_wire != r2k_core::control::WireProfile::V48 {
+            if options.control_wire != r2o_core::control::WireProfile::V48 {
                 Some("unsupported-wire")
             } else if options.mode != RuntimeMode::Apply {
                 Some("observe-mode")
@@ -1970,11 +1970,11 @@ mod app {
         let mut rpdb_observe_only_flows: Option<R2oRoutedFlows> = None;
         let mut route_scope = RouteScopeStats::default();
         let nfq_health_enabled =
-            control.is_some() && options.control_wire == r2k_core::control::WireProfile::V48;
+            control.is_some() && options.control_wire == r2o_core::control::WireProfile::V48;
         let nfq_owner = if nfq_health_enabled {
             std::fs::read_to_string("/proc/net/netfilter/nfnetlink_queue")
                 .ok()
-                .and_then(|text| r2k_core::control::nfqueue_kernel_entry(&text, queue))
+                .and_then(|text| r2o_core::control::nfqueue_kernel_entry(&text, queue))
                 .map_or(0, |(owner, _)| owner)
         } else {
             0
@@ -2124,7 +2124,7 @@ mod app {
                     let stats = socket.stats();
                     let udp_stats = udp_sessions.stats();
                     let start_ticks = r2o_proc_start_ticks();
-                    let _ = r2k_core::memory_diagnostics::publish(
+                    let _ = r2o_core::memory_diagnostics::publish(
                         &output.with_extension("memory"),
                         start_ticks,
                     );
@@ -2281,7 +2281,7 @@ mod app {
                     r2o_stats_event_body(control.dropped_events(), control.sent_events());
                 if nfq_health_enabled && let Ok(wall) = SystemTime::now().duration_since(UNIX_EPOCH)
                 {
-                    r2k_core::control::NfqueueStats {
+                    r2o_core::control::NfqueueStats {
                         queue,
                         owner: nfq_owner,
                         capacity: options.queue_len,
@@ -2442,7 +2442,7 @@ mod app {
                         event.event_body().is_some_and(|body| {
                             matches!(
                                 control.try_send_event(
-                                    r2k_core::control::EVENT_R2O_STUN_SUSPECT,
+                                    r2o_core::control::EVENT_R2O_STUN_SUSPECT,
                                     &body
                                 ),
                                 Ok(true)
@@ -2521,7 +2521,7 @@ mod app {
                         }
                         ReceiveError::Wait(_) => unreachable!("poll errors do not flush packets"),
                     }
-                    // C `d2kd.c:1585-1593`: на ошибке NFQUEUE TCP-удержания
+                    // На ошибке NFQUEUE TCP-удержания
                     // сбрасываются все, а UDP — только истёкшие
                     // (`d2k_udp_path_expire(..., 0)`).
                     let failure_now = Instant::now();
@@ -2569,7 +2569,7 @@ mod app {
             let control_wake = r2o_poll_extra_ready(&extra_revents, control_listen_index)
                 || r2o_poll_extra_ready(&extra_revents, control_peer_index);
             if received.is_some() {
-                // C `d2k_udp_path_read`: голый `rseq++`, включая переход
+                // Голый `rseq++`, включая переход
                 // через 0; Rust повторяет это, а не подменяет 1.
                 udp_receive_seq = r2o_next_udp_receive_seq(udp_receive_seq);
             }
@@ -2707,7 +2707,7 @@ mod app {
             }
             if control_wake && let Some(control) = control.as_mut() {
                 for command in control.poll()? {
-                    let ack = if command.kind == r2k_core::control::COMMAND_ARM_SHAPE {
+                    let ack = if command.kind == r2o_core::control::COMMAND_ARM_SHAPE {
                         let (ack, captured) = control.arm_client_shape(&command);
                         if let Some((kind, body)) = captured
                             && let Err(error) = control.send_event(kind, &body)
@@ -2717,8 +2717,8 @@ mod app {
                             );
                         }
                         ack
-                    } else if command.kind == r2k_core::raw_flow::COMMAND_RAW_TRIAL {
-                        let trial = r2k_core::raw_flow::Trial::from_frame(&command);
+                    } else if command.kind == r2o_core::raw_flow::COMMAND_RAW_TRIAL {
+                        let trial = r2o_core::raw_flow::Trial::from_frame(&command);
                         let ok = trial
                             .zip(opaque_flows.as_mut())
                             .is_some_and(|(trial, opaque)| {
@@ -2781,7 +2781,7 @@ mod app {
                         };
                         if !matches!(
                             control
-                                .try_send_event(r2k_core::control::EVENT_R2O_STUN_EXCHANGE, &body),
+                                .try_send_event(r2o_core::control::EVENT_R2O_STUN_EXCHANGE, &body),
                             Ok(true)
                         ) {
                             break;
@@ -2834,7 +2834,7 @@ mod app {
             );
             r2o_flush_owned_hold_releases(&mut holding, &mut tcp_sessions, raw.as_ref());
             release_accepting(&mut socket, &released);
-            // C `d2k_udp_release_flush`: если нового пакета не было, созревшие
+            // Если нового пакета не было, созревшие
             // отложенные UDP-вердикты и хвосты всё равно надо снять. Иначе
             // `timeout_ms == 0` заставляет `poll` крутиться вхолостую и
             // вытесняет TCP/control. При наличии пакета их снимает обычный
@@ -3351,7 +3351,7 @@ mod app {
                         // C удаляет истёкшие flow-опыты лениво при поиске;
                         // делаем это на входе пакета до выбора плана.
                         name_plans.prune_expired_probes(now);
-                        let packet_view = r2k_core::packet::PacketView::parse(bytes);
+                        let packet_view = r2o_core::packet::PacketView::parse(bytes);
                         if !controller_probe
                             && let Some(state) = meta_state_dir.as_deref()
                             && meta_observed_dns_at.is_none_or(|last| {
@@ -3361,11 +3361,11 @@ mod app {
                             && let Some(view) = packet_view.as_ref()
                             && let Some(ctrl) = control.as_mut().filter(|ctrl| ctrl.is_connected())
                             && let Some(host) = meta_dns_name(view, bytes)
-                            && r2k_core::meta::protection_enabled(state)
+                            && r2o_core::meta::protection_enabled(state)
                         {
                             meta_observed_dns_at = Some(now);
                             let _ = ctrl.try_send_event(
-                                r2k_core::control::EVENT_META_DNS_NAME,
+                                r2o_core::control::EVENT_META_DNS_NAME,
                                 host.as_bytes(),
                             );
                         }
@@ -3378,7 +3378,7 @@ mod app {
                         if !controller_probe
                             && packet_mode == RuntimeMode::Apply
                             && tls_destination_port == 443
-                            && options.control_wire == r2k_core::control::WireProfile::V48
+                            && options.control_wire == r2o_core::control::WireProfile::V48
                             && let Some(view) = packet_view.as_ref()
                             && let Some(tcp) = view.tcp_segment(bytes)
                             && tcp.flags & 0x02 != 0
@@ -3574,7 +3574,7 @@ mod app {
                             },
                         );
                         address_stun_replan = selected_plan.transport == 17
-                            && selected_plan.proto == r2k_core::plan::PROTO_VOICE
+                            && selected_plan.proto == r2o_core::plan::PROTO_VOICE
                             && selected_plan.ipfrag == 1
                             && udp_sessions.address_stun_can_fragment(bytes);
                         // Текст C `plan_done` считается по состоянию ДО
@@ -4194,11 +4194,11 @@ mod app {
                         if let Some(udp_context) = udp_sessions.raw_context(bytes)
                             && let Some((sample, prior_reply)) = opaque.udp(bytes, udp_context, now)
                         {
-                            let mut body = [0; r2k_core::raw_flow::Sample::WIDTH + 1];
-                            body[..r2k_core::raw_flow::Sample::WIDTH]
+                            let mut body = [0; r2o_core::raw_flow::Sample::WIDTH + 1];
+                            body[..r2o_core::raw_flow::Sample::WIDTH]
                                 .copy_from_slice(&sample.encode());
-                            body[r2k_core::raw_flow::Sample::WIDTH] = u8::from(prior_reply);
-                            peer.send_event(r2k_core::raw_flow::EVENT_RAW_UDP_REPEAT, &body)?;
+                            body[r2o_core::raw_flow::Sample::WIDTH] = u8::from(prior_reply);
+                            peer.send_event(r2o_core::raw_flow::EVENT_RAW_UDP_REPEAT, &body)?;
                         }
                         let captured_ns = packet.timestamp_ns.filter(|&timestamp| {
                             received_wall
@@ -4215,11 +4215,11 @@ mod app {
                         };
                         match opaque.tcp(bytes, context, reception) {
                             Some(Observation::Measured(sample)) => peer.send_event(
-                                r2k_core::raw_flow::EVENT_RAW_MEASURED,
+                                r2o_core::raw_flow::EVENT_RAW_MEASURED,
                                 &sample.encode(),
                             )?,
                             Some(Observation::Confirmed(report)) => peer.send_event(
-                                r2k_core::raw_flow::EVENT_RAW_RESULT,
+                                r2o_core::raw_flow::EVENT_RAW_RESULT,
                                 &report.encode(),
                             )?,
                             Some(Observation::UnprovenAck(endpoint)) => {
@@ -4258,7 +4258,7 @@ mod app {
                         }
                     }
                     let tx_sequence = tx_original.and_then(|packet| {
-                        r2k_core::packet::PacketView::parse(packet)?
+                        r2o_core::packet::PacketView::parse(packet)?
                             .tcp_segment(packet)
                             .map(|segment| segment.sequence)
                     });
@@ -4524,7 +4524,7 @@ mod app {
                                     {
                                         // Потеря уведомления оставляет обычное ожидание контроллера.
                                         let _ = control.try_send_event(
-                                            r2k_core::control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION,
+                                            r2o_core::control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION,
                                             &body,
                                         );
                                     }
@@ -4720,7 +4720,7 @@ mod app {
                                         if udp_replay.is_none()
                                             && fate == OriginalFate::Drop
                                             && raw.is_some()
-                                            && r2k_core::packet::PacketView::parse(tx_original)
+                                            && r2o_core::packet::PacketView::parse(tx_original)
                                                 .is_some_and(|view| view.protocol == 17)
                                         {
                                             r2o_udp_mark_planned(
@@ -4830,7 +4830,7 @@ mod app {
                                         if !udp_batch_handled {
                                             let event = applied_candidate.take();
                                             let r2o_is_udp =
-                                                r2k_core::packet::PacketView::parse(tx_original)
+                                                r2o_core::packet::PacketView::parse(tx_original)
                                                     .is_some_and(|view| view.protocol == 17);
                                             if event.is_some()
                                                 || r2o_is_udp
@@ -5005,7 +5005,7 @@ mod app {
                         )
                         && let Some(peer) = control.as_mut()
                     {
-                        peer.send_event(r2k_core::raw_flow::EVENT_RAW_RESULT, &report.encode())?;
+                        peer.send_event(r2o_core::raw_flow::EVENT_RAW_RESULT, &report.encode())?;
                     }
                     if execution_succeeded && let Some(event) = applied_candidate {
                         if !controller_probe && let Some(packet) = tx_original {
@@ -5056,7 +5056,7 @@ mod app {
                 &mut udp_deferred_resends,
                 Instant::now(),
             );
-            use r2k_core::control::{
+            use r2o_core::control::{
                 ClientTlsEvent, ClientTlsLevel, ClientTlsPath, EVENT_R2O_CLIENT_TLS,
             };
             while let Ok(mut signal) = client_paths.try_recv() {
@@ -5176,7 +5176,7 @@ mod app {
 
     static R2O_HEALTH_LAST_MS: R2oAtomicU64 = R2oAtomicU64::new(0);
 
-    /// C `d2k_runtime_start_ticks` (`runtime/d2k_runtime.h:39-48`): поле 22
+    /// Поле 22
     /// `/proc/self/stat` после закрывающей скобки comm.
     fn r2o_proc_start_ticks() -> u64 {
         let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
@@ -5206,7 +5206,7 @@ mod app {
         }
     }
 
-    /// C `d2k_runtime_heartbeat`: `D2KH1 pid start_ticks mono_ms boot_id
+    /// `D2KH1 pid start_ticks mono_ms boot_id
     /// release_id wire peer connected ready external`.
     fn r2o_heartbeat_body(
         pid: u32,
@@ -5234,14 +5234,14 @@ mod app {
         if last != 0 && now_ms >= last && now_ms - last < 1000 {
             return;
         }
-        let release_id = r2k_core::control::RELEASE_ID;
+        let release_id = r2o_core::control::RELEASE_ID;
         let body = r2o_heartbeat_body(
             std::process::id(),
             r2o_proc_start_ticks(),
             now_ms,
             &r2o_boot_id(),
             release_id,
-            r2k_core::control::PROTOCOL_VERSION,
+            r2o_core::control::PROTOCOL_VERSION,
             "-",
             connected,
             true,
@@ -5383,8 +5383,8 @@ mod app {
             receive_buffer: 4 * 1024 * 1024,
             control_path: None,
             controller_only: false,
-            control_wire: r2k_core::control::WireProfile::V48,
-            control_release_id: r2k_core::control::RELEASE_ID.to_owned(),
+            control_wire: r2o_core::control::WireProfile::V48,
+            control_release_id: r2o_core::control::RELEASE_ID.to_owned(),
             reverse_queue_visible: false,
             plan_explicit: false,
             fail_open: true,
@@ -5409,14 +5409,14 @@ mod app {
                 }
                 "--control-wire" => {
                     options.control_wire = match next_value(arguments, &mut cursor, option)? {
-                        "v22" => r2k_core::control::WireProfile::V22,
-                        "v48" => r2k_core::control::WireProfile::V48,
+                        "v22" => r2o_core::control::WireProfile::V22,
+                        "v48" => r2o_core::control::WireProfile::V48,
                         _ => return Err(invalid("--control-wire принимает v22 или v48")),
                     }
                 }
                 "--control-release-id" => {
                     let value = next_value(arguments, &mut cursor, option)?;
-                    if !r2k_core::control::valid_release_id(value) {
+                    if !r2o_core::control::valid_release_id(value) {
                         return Err(invalid("--control-release-id имеет недопустимый формат"));
                     }
                     options.control_release_id = value.to_owned();
@@ -5746,7 +5746,7 @@ mod app {
     /// C `print_journal` (`d2kd.c:1070-1104`): ключ печатается канонической
     /// парой low-high. Для IPv6 донор печатает первые четыре байта адреса
     /// тем же `%u.%u.%u.%u`, поэтому формат совпадает байт в байт.
-    fn format_journal_key_c(key: &[u8; r2k_core::control::KEY_LEN]) -> String {
+    fn format_journal_key_c(key: &[u8; r2o_core::control::KEY_LEN]) -> String {
         let low_port = u16::from_be_bytes([key[33], key[34]]);
         let high_port = u16::from_be_bytes([key[35], key[36]]);
         // C `print_journal` (`d2kd.c:1088-1093`) печатает `key.low_ip` и
@@ -5839,7 +5839,7 @@ mod app {
     }
 
     #[cfg(test)]
-    fn format_journal_key(key: &[u8; r2k_core::control::KEY_LEN]) -> String {
+    fn format_journal_key(key: &[u8; r2o_core::control::KEY_LEN]) -> String {
         use std::net::{Ipv4Addr, Ipv6Addr};
 
         let client_port = u16::from_be_bytes([key[33], key[34]]);
@@ -5964,11 +5964,11 @@ mod app {
         mode == RuntimeMode::Apply
             && (plan.transport == 6
                 || plan.proto == PROTO_VOICE
-                || plan.r2k_is_quic_ipfrag_plan()
-                || plan.r2k_is_quic_clearance_probe()
-                || plan.r2k_is_quic_ttl_probe()
-                || plan.r2k_is_quic_fallback_ttl_probe()
-                || plan.r2k_is_quic_fake_probe()
+                || plan.r2o_is_quic_ipfrag_plan()
+                || plan.r2o_is_quic_clearance_probe()
+                || plan.r2o_is_quic_ttl_probe()
+                || plan.r2o_is_quic_fallback_ttl_probe()
+                || plan.r2o_is_quic_fake_probe()
                 || has_control)
     }
 
@@ -5983,7 +5983,7 @@ mod app {
         }
     }
 
-    fn meta_dns_name(view: &r2k_core::packet::PacketView, packet: &[u8]) -> Option<String> {
+    fn meta_dns_name(view: &r2o_core::packet::PacketView, packet: &[u8]) -> Option<String> {
         let port = packet.get(view.l4_offset + 2..view.l4_offset + 4)?;
         if port != 53_u16.to_be_bytes() {
             return None;
@@ -5997,7 +5997,7 @@ mod app {
             }
             _ => return None,
         };
-        r2k_core::dns::observed_meta_question(wire)
+        r2o_core::dns::observed_meta_question(wire)
     }
 
     fn send_hello_event(
@@ -6011,7 +6011,7 @@ mod app {
         flow_journal.record_control_event(at_ns, EVENT_HELLO, body);
         if client_shape.is_some()
             && let Some(key) = body
-                .get(..r2k_core::control::KEY_LEN)
+                .get(..r2o_core::control::KEY_LEN)
                 .and_then(|bytes| bytes.try_into().ok())
         {
             flow_journal.record_shape(at_ns, key);
@@ -6022,7 +6022,7 @@ mod app {
             match control.observe_client_shape(&client_shape) {
                 Ok(Some(body)) if control.is_connected() => {
                     if let Err(error) =
-                        control.send_event(r2k_core::control::EVENT_CLIENT_SHAPE, &body)
+                        control.send_event(r2o_core::control::EVENT_CLIENT_SHAPE, &body)
                     {
                         eprintln!("r2o-datapath: снимок ClientHello не отправлен: {error}");
                     }
@@ -6088,8 +6088,8 @@ mod app {
         let Some(control) = control.as_mut() else {
             return;
         };
-        let kind = if event.code >= r2k_core::control::HTTP_RESET_BEFORE_RESPONSE {
-            r2k_core::control::EVENT_HTTP_EARLY_END
+        let kind = if event.code >= r2o_core::control::HTTP_RESET_BEFORE_RESPONSE {
+            r2o_core::control::EVENT_HTTP_EARLY_END
         } else {
             EVENT_HTTP_RESPONSE
         };
@@ -6124,7 +6124,7 @@ mod app {
         sessions: &mut R2oVoiceSessions,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
-        event: &r2k_core::control::R2oVoiceSuspectEvent,
+        event: &r2o_core::control::R2oVoiceSuspectEvent,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
@@ -6156,7 +6156,7 @@ mod app {
         control: &mut Option<ControlServer>,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
-        event: &r2k_core::control::R2oQuicSuspectEvent,
+        event: &r2o_core::control::R2oQuicSuspectEvent,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
@@ -6175,7 +6175,7 @@ mod app {
         control: &mut Option<ControlServer>,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
-        event: &r2k_core::control::R2oQuicSuspectEvent,
+        event: &r2o_core::control::R2oQuicSuspectEvent,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
@@ -6194,7 +6194,7 @@ mod app {
         control: &mut Option<ControlServer>,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
-        event: &r2k_core::control::R2oTcpSilenceEvent,
+        event: &r2o_core::control::R2oTcpSilenceEvent,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
@@ -6213,7 +6213,7 @@ mod app {
         control: &mut Option<ControlServer>,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
-        event: &r2k_core::control::R2oTcpStallEvent,
+        event: &r2o_core::control::R2oTcpStallEvent,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
@@ -6512,7 +6512,7 @@ mod app {
         hook: Option<u8>,
         controller_probe: bool,
     ) -> bool {
-        !r2k_core::packet::PacketView::parse(packet).is_some_and(|view| view.protocol == 17)
+        !r2o_core::packet::PacketView::parse(packet).is_some_and(|view| view.protocol == 17)
             || if controller_probe {
                 sessions.r2o_observe_probe_packet_at_hook(packet, now, hook)
             } else {
@@ -6536,14 +6536,14 @@ mod app {
     /// C `handle_udp`: `seen_shape = voice ? D2K_PLAN_SHAPE_VOICE :
     /// D2K_PLAN_SHAPE_QUIC`. Журнальный отказ несёт эту форму потока.
     fn r2o_udp_client_shape(packet: &[u8]) -> u8 {
-        let Some(view) = r2k_core::packet::PacketView::parse(packet) else {
-            return r2k_core::control::SHAPE_QUIC;
+        let Some(view) = r2o_core::packet::PacketView::parse(packet) else {
+            return r2o_core::control::SHAPE_QUIC;
         };
         let Some(payload) = view
             .udp_payload_range(packet)
             .and_then(|range| packet.get(range))
         else {
-            return r2k_core::control::SHAPE_QUIC;
+            return r2o_core::control::SHAPE_QUIC;
         };
         let destination_port = view
             .l4_offset
@@ -6552,13 +6552,13 @@ mod app {
             .and_then(|bytes| bytes.try_into().ok())
             .map(u16::from_be_bytes)
             .unwrap_or(0);
-        if r2k_core::stun::is_binding_request(payload)
-            || r2k_core::stun::is_discord_ip_discovery_request(payload)
-            || r2k_core::stun::is_discord_voice_request(payload, destination_port)
+        if r2o_core::stun::is_binding_request(payload)
+            || r2o_core::stun::is_discord_ip_discovery_request(payload)
+            || r2o_core::stun::is_discord_voice_request(payload, destination_port)
         {
-            r2k_core::control::SHAPE_VOICE
+            r2o_core::control::SHAPE_VOICE
         } else {
-            r2k_core::control::SHAPE_QUIC
+            r2o_core::control::SHAPE_QUIC
         }
     }
 
@@ -6776,17 +6776,17 @@ mod app {
         control: &mut Option<ControlServer>,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
-        event: &r2k_core::control::R2oVoiceProofEvent,
+        event: &r2o_core::control::R2oVoiceProofEvent,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
         };
         let description = match event.proof {
-            r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => {
+            r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. } => {
                 "подтверждение Discord Discovery"
             }
-            r2k_core::control::R2oVoiceProofKind::StunBinding => "подтверждение STUN Binding",
-            r2k_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
+            r2o_core::control::R2oVoiceProofKind::StunBinding => "подтверждение STUN Binding",
+            r2o_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
                 "подтверждение двустороннего RTP"
             }
         };
@@ -7077,7 +7077,7 @@ mod app {
         {
             return Ok(Plan::default());
         }
-        // C `d2kd.c:1258-1265`: план не длиннее 64 КиБ. Читаем на байт
+        // План не длиннее 64 КиБ. Читаем на байт
         // больше предела, чтобы отличить ровно 64 КиБ от превышения.
         use std::io::Read as _;
         let mut file = std::fs::File::open(&options.plan_path)?;
@@ -7335,7 +7335,7 @@ mod app {
         };
 
         if let Some(original_ttl) =
-            r2k_core::packet::PacketView::parse(original).map(|view| view.hop_limit)
+            r2o_core::packet::PacketView::parse(original).map(|view| view.hop_limit)
         {
             let at_ns = journal_timestamp(journal_origin);
             for emitted in &packets {
@@ -7444,12 +7444,12 @@ mod app {
         }))
     }
 
-    /// C `d2kd.c:2369-2388`: при завершении очередь отложенной отправки
+    /// При завершении очередь отложенной отправки
     /// дренируется с `UINT64_MAX`. Уже отправлять нельзя: Flow-записи с
     /// ожидающим исполнением получают `exec_failed(QUEUE)`, владеющие
     /// UDP-хвосты отменяются, остальное считается `stale_deferred`.
     #[allow(clippy::too_many_arguments)]
-    /// C `d2k_udp_out_owned_emit`: ECANCELED — ненулевая ошибка, поэтому
+    /// ECANCELED — ненулевая ошибка, поэтому
     /// владелец получает NF_ACCEPT, а не остаётся без вердикта.
     fn r2o_shutdown_owned_verdict(
         owner_id: u32,
@@ -7819,7 +7819,7 @@ mod app {
             use super::{Duration, HashMap, Instant, r2o_remember_syn_notification};
 
             let now = Instant::now();
-            let flow = [0; r2k_core::control::KEY_LEN];
+            let flow = [0; r2o_core::control::KEY_LEN];
             let first = (flow, 3000);
             let second = (flow, 3001);
             let mut events = HashMap::new();
@@ -7851,7 +7851,7 @@ mod app {
             };
 
             let now = Instant::now();
-            let flow = [0; r2k_core::control::KEY_LEN];
+            let flow = [0; r2o_core::control::KEY_LEN];
             let first = (flow, 0);
             let mut events = HashMap::new();
             r2o_remember_syn_notification(&mut events, first, now, || false);
@@ -8054,10 +8054,10 @@ mod app {
             release_with, send_applied_event, send_hello_event, send_journal_snapshot,
             send_journal_updates, udp_packet_admitted,
         };
-        use r2k_core::control::{
+        use r2o_core::control::{
             KEY_LEN, R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent, R2oTcpRstCutSignalEvent,
         };
-        use r2k_core::stun::binding_request;
+        use r2o_core::stun::binding_request;
         use r2o_datapath::engine::decide_with_session;
         use r2o_datapath::engine::{R2oTcpExchangeEvent, R2oTcpRstCutEvent, R2oTcpRstEvent};
         use r2o_datapath::netlink::{
@@ -8160,7 +8160,7 @@ mod app {
         }
 
         #[test]
-        fn process_stats_line_matches_d2o_uptime_cpu_and_rss_format() {
+        fn process_stats_line_uptime_cpu_and_rss_format() {
             assert_eq!(
                 super::r2o_process_stats_line(4242, Duration::from_secs(2), 25, 44),
                 "--- r2o-datapath[4242], 2 с; процессор 25 мс (1,25 %), RSS 44 КиБ ---"
@@ -8178,7 +8178,7 @@ mod app {
         }
 
         const QUIC_INITIAL: &[u8] =
-            include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+            include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
 
         #[test]
         fn учёт_повреждения_исполнения_различает_tcp_и_udp() {
@@ -8260,12 +8260,12 @@ mod app {
             // C `d2k_session_exec_failed` решает по сохранённому на потоке
             // `fl->orig_taken`; сценарий — оригинал снят DROP-вердиктом.
             let key = sessions.r2o_begin_execution(&packet, 77, 0, true).unwrap();
-            let event = r2k_core::control::AppliedEvent {
+            let event = r2o_core::control::AppliedEvent {
                 key,
                 plan_id: [0xa5; 16],
                 trial_id: [0x5a; 16],
                 execution_id: 77,
-                binding: r2k_core::control::BindingContext {
+                binding: r2o_core::control::BindingContext {
                     generation: 9,
                     kind: 1,
                     family: 4,
@@ -8432,7 +8432,7 @@ mod app {
 
         #[test]
         fn udp_hold_ready_требует_имя_или_полный_снимок() {
-            let key = [0; r2k_core::control::KEY_LEN];
+            let key = [0; r2o_core::control::KEY_LEN];
             let empty = r2o_datapath::capture::QuicHello {
                 key,
                 host: Vec::new(),
@@ -8442,8 +8442,8 @@ mod app {
             assert!(!r2o_udp_hold_ready(Some(&empty)));
             assert!(!r2o_udp_hold_ready(None));
             let address_only = r2o_datapath::capture::QuicHello {
-                snapshot: r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[include_bytes!(
-                    "../../r2k-core/tests/fixtures/quic_v1_initial_no_sni.bin"
+                snapshot: r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[include_bytes!(
+                    "../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin"
                 )]),
                 ..empty
             };
@@ -8470,7 +8470,7 @@ mod app {
                 qdeny: 1,
                 ..Plan::default()
             };
-            assert!(r2k_core::quic::is_authenticated_initial(QUIC_INITIAL));
+            assert!(r2o_core::quic::is_authenticated_initial(QUIC_INITIAL));
 
             let mut sessions = TcpSessions::default();
             let mut control = None;
@@ -8583,12 +8583,12 @@ mod app {
             };
 
             let signal = r2o_tcp_rst_cut_signal_event(&packet_event);
-            let frame = r2k_core::control::Frame {
-                kind: r2k_core::control::EVENT_R2O_TCP_RST_CUT,
+            let frame = r2o_core::control::Frame {
+                kind: r2o_core::control::EVENT_R2O_TCP_RST_CUT,
                 body: signal.event_body().unwrap(),
             };
             assert_eq!(
-                r2k_core::control::decode_r2o_tcp_rst_cut_signal(&frame),
+                r2o_core::control::decode_r2o_tcp_rst_cut_signal(&frame),
                 Ok(R2oTcpRstCutSignalEvent {
                     key,
                     client_is_low: true,
@@ -8606,21 +8606,21 @@ mod app {
         fn управляющая_команда_обновляет_бюджеты_tcp_и_отвергает_ошибку() {
             let mut plans = r2o_datapath::control::NamePlans::default();
             let mut sessions = TcpSessions::default();
-            let valid = r2k_core::control::Frame {
-                kind: r2k_core::control::COMMAND_SET_TCP_STALL_BUDGETS,
+            let valid = r2o_core::control::Frame {
+                kind: r2o_core::control::COMMAND_SET_TCP_STALL_BUDGETS,
                 body: vec![2, 0, 15, 0, 35],
             };
             let ack = handle_control_command(&mut plans, &mut sessions, &valid);
             assert!(ack.ok);
             assert_eq!(ack.command, valid.kind);
 
-            let invalid = r2k_core::control::Frame {
-                kind: r2k_core::control::COMMAND_SET_TCP_STALL_BUDGETS,
+            let invalid = r2o_core::control::Frame {
+                kind: r2o_core::control::COMMAND_SET_TCP_STALL_BUDGETS,
                 body: vec![1, 0, 0],
             };
             let ack = handle_control_command(&mut plans, &mut sessions, &invalid);
             assert!(!ack.ok);
-            assert_eq!(ack.reason, r2k_core::control::ACK_BAD_ARGS);
+            assert_eq!(ack.reason, r2o_core::control::ACK_BAD_ARGS);
         }
 
         #[test]
@@ -8826,7 +8826,7 @@ mod app {
         }
 
         #[test]
-        fn udp_path_passed_planned_differential_matches_c() {
+        fn udp_path_passed_planned_regression() {
             use std::fmt::Write as _;
 
             let now = Instant::now();
@@ -9171,7 +9171,7 @@ mod app {
         }
 
         #[test]
-        fn udp_prepost_codes_differential_matches_c() {
+        fn udp_prepost_codes_regression() {
             use std::fmt::Write as _;
 
             fn initial_packet(id: u16, source_port: u16, salt: u8) -> Vec<u8> {
@@ -9780,7 +9780,7 @@ mod app {
         }
 
         #[test]
-        fn d2o_cli_aliases_map_to_the_same_options() {
+        fn cli_aliases_map_to_the_same_options() {
             let aliases = parse_options(
                 &["--queue", "2000", "--flows", "64", "--udp-reverse-hook"].map(str::to_owned),
             )
@@ -9849,11 +9849,11 @@ mod app {
                 "dev".into(),
             ])
             .unwrap();
-            assert_eq!(options.control_wire, r2k_core::control::WireProfile::V22);
+            assert_eq!(options.control_wire, r2o_core::control::WireProfile::V22);
             assert_eq!(options.control_release_id, "dev");
             assert_eq!(
                 parse_options(&[]).unwrap().control_wire,
-                r2k_core::control::WireProfile::V48
+                r2o_core::control::WireProfile::V48
             );
             assert!(parse_options(&["--control-wire".into(), "v49".into()]).is_err());
             assert!(parse_options(&["--control-release-id".into(), "bad id".into()]).is_err());
@@ -9871,7 +9871,7 @@ mod app {
 
         #[test]
         fn session_new_plan_capacity_comes_from_flow_slots_like_c() {
-            // C `d2k_session_new`: plans capacity = d2k_track_capacity(flows).
+            // Plans capacity = d2k_track_capacity(flows).
             let options = parse_options(&["--r2o-flow-capacity".into(), "64".into()]).unwrap();
             let plans =
                 r2o_datapath::control::NamePlans::with_capacity(options.flow_capacity.slots());
@@ -10150,7 +10150,7 @@ mod app {
             assert!(parse_options(&["--copy-range".into(), "1601".into()]).is_err());
             assert!(parse_options(&["--copy-range".into(), "63".into()]).is_err());
 
-            // C `d2kd.c:1215-1230`: apply без источника планов и без метки
+            // Apply без источника планов и без метки
             // запрещён ещё на разборе аргументов.
             assert!(
                 parse_options(&[
@@ -10216,10 +10216,10 @@ mod app {
         #[test]
         fn stats_event_body_matches_c_zero_key_and_u32_counters() {
             let body = super::r2o_stats_event_body(0x1_0000_0001, 7);
-            assert_eq!(body.len(), r2k_core::control::KEY_LEN + 8);
-            assert!(body[..r2k_core::control::KEY_LEN].iter().all(|b| *b == 0));
+            assert_eq!(body.len(), r2o_core::control::KEY_LEN + 8);
+            assert!(body[..r2o_core::control::KEY_LEN].iter().all(|b| *b == 0));
             assert_eq!(
-                &body[r2k_core::control::KEY_LEN..],
+                &body[r2o_core::control::KEY_LEN..],
                 &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7]
             );
         }
@@ -10256,7 +10256,7 @@ mod app {
 
         #[test]
         fn r2o_журнал_печатает_ipv4_и_ipv6_ключи_потоков() {
-            let mut ipv4 = [0; r2k_core::control::KEY_LEN];
+            let mut ipv4 = [0; r2o_core::control::KEY_LEN];
             ipv4[0] = 4;
             ipv4[1..5].copy_from_slice(&[192, 0, 2, 1]);
             ipv4[17..21].copy_from_slice(&[198, 51, 100, 2]);
@@ -10267,7 +10267,7 @@ mod app {
                 "192.0.2.1:12345 → 198.51.100.2:443"
             );
 
-            let mut ipv6 = [0; r2k_core::control::KEY_LEN];
+            let mut ipv6 = [0; r2o_core::control::KEY_LEN];
             ipv6[0] = 6;
             ipv6[1..17].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
             ipv6[17..33].copy_from_slice(
@@ -10325,7 +10325,7 @@ mod app {
             let directory = std::env::temp_dir().join(format!("r2o-snapshot-fanout-{nonce}"));
             std::fs::create_dir(&directory).unwrap();
             let control_path = directory.join("datapath.sock");
-            let snapshot_path = r2k_core::control::r2k_snapshot_socket_path(&control_path);
+            let snapshot_path = r2o_core::control::r2o_snapshot_socket_path(&control_path);
             let mut control = Some(ControlServer::open(&control_path, u16::MAX as u32).unwrap());
             let mut snapshot = Some(ControlServer::open(&snapshot_path, u16::MAX as u32).unwrap());
             let mut flow_journal = R2oFlowJournal::with_capacity(2).unwrap();
@@ -10334,25 +10334,25 @@ mod app {
             control.as_mut().unwrap().poll().unwrap();
             snapshot.as_mut().unwrap().poll().unwrap();
             assert_eq!(
-                r2k_core::control::decode_greeting(
-                    &r2k_core::control::read_frame(&mut controller).unwrap()
+                r2o_core::control::decode_greeting(
+                    &r2o_core::control::read_frame(&mut controller).unwrap()
                 )
                 .unwrap()
                 .version,
-                r2k_core::control::PROTOCOL_VERSION
+                r2o_core::control::PROTOCOL_VERSION
             );
             assert_eq!(
-                r2k_core::control::decode_greeting(
-                    &r2k_core::control::read_frame(&mut browser_capture).unwrap()
+                r2o_core::control::decode_greeting(
+                    &r2o_core::control::read_frame(&mut browser_capture).unwrap()
                 )
                 .unwrap()
                 .version,
-                r2k_core::control::PROTOCOL_VERSION
+                r2o_core::control::PROTOCOL_VERSION
             );
 
             use std::io::Write;
             controller
-                .write_all(&r2k_core::control::encode_arm_shape("__SNI__", 6, 4).unwrap())
+                .write_all(&r2o_core::control::encode_arm_shape("__SNI__", 6, 4).unwrap())
                 .unwrap();
             let mut commands = control.as_mut().unwrap().poll().unwrap();
             assert_eq!(commands.len(), 1);
@@ -10364,19 +10364,19 @@ mod app {
             assert!(cached.is_none());
             control.as_mut().unwrap().send_ack(ack).unwrap();
             assert!(
-                r2k_core::control::decode_ack(
-                    &r2k_core::control::read_frame(&mut controller).unwrap()
+                r2o_core::control::decode_ack(
+                    &r2o_core::control::read_frame(&mut controller).unwrap()
                 )
                 .unwrap()
                 .ok
             );
 
-            let mut body = vec![0; r2k_core::control::KEY_LEN];
+            let mut body = vec![0; r2o_core::control::KEY_LEN];
             body[0] = 4;
             body[37] = 6;
             body.push(7);
             body.extend_from_slice(b"__SNI__");
-            body.push(r2k_core::control::SHAPE_MODERN);
+            body.push(r2o_core::control::SHAPE_MODERN);
             body.extend_from_slice(&1275_u16.to_be_bytes());
             let client_hello = include_str!("../../r2o-controller/src/profiles/modern.hex")
                 .lines()
@@ -10389,11 +10389,11 @@ mod app {
                     (digit(pair[0]) << 4) | digit(pair[1])
                 })
                 .collect::<Vec<_>>();
-            let key = body[..r2k_core::control::KEY_LEN].try_into().unwrap();
-            let client_shape = r2k_core::control::ClientShapeEvent {
+            let key = body[..r2o_core::control::KEY_LEN].try_into().unwrap();
+            let client_shape = r2o_core::control::ClientShapeEvent {
                 key,
                 host: b"__SNI__".to_vec(),
-                shape: r2k_core::control::SHAPE_MODERN,
+                shape: r2o_core::control::SHAPE_MODERN,
                 client_hello: client_hello.clone(),
                 tcp_has_timestamp: Some(true),
                 tcp_client_is_low: None,
@@ -10409,29 +10409,29 @@ mod app {
                 Some(client_shape),
             );
 
-            let captured_shape = r2k_core::control::read_frame(&mut controller).unwrap();
-            assert_eq!(captured_shape.kind, r2k_core::control::EVENT_CLIENT_SHAPE);
+            let captured_shape = r2o_core::control::read_frame(&mut controller).unwrap();
+            assert_eq!(captured_shape.kind, r2o_core::control::EVENT_CLIENT_SHAPE);
             assert_eq!(
-                r2k_core::control::decode_client_shape(&captured_shape)
+                r2o_core::control::decode_client_shape(&captured_shape)
                     .unwrap()
                     .client_hello,
                 client_hello
             );
-            let cached_arm = r2k_core::control::Frame {
-                kind: r2k_core::control::COMMAND_ARM_SHAPE,
+            let cached_arm = r2o_core::control::Frame {
+                kind: r2o_core::control::COMMAND_ARM_SHAPE,
                 body: vec![7, b'_', b'_', b'S', b'N', b'I', b'_', b'_', 6, 4],
             };
             let (cached_ack, cached_body) = control.as_mut().unwrap().arm_client_shape(&cached_arm);
             assert!(cached_ack.ok);
             assert_eq!(
                 cached_body,
-                Some((r2k_core::control::EVENT_CLIENT_SHAPE, captured_shape.body))
+                Some((r2o_core::control::EVENT_CLIENT_SHAPE, captured_shape.body))
             );
             for reader in [&mut controller, &mut browser_capture] {
-                let frame = r2k_core::control::read_frame(reader).unwrap();
-                assert_eq!(frame.kind, r2k_core::control::EVENT_HELLO);
+                let frame = r2o_core::control::read_frame(reader).unwrap();
+                assert_eq!(frame.kind, r2o_core::control::EVENT_HELLO);
                 assert_eq!(
-                    r2k_core::control::decode_hello(&frame)
+                    r2o_core::control::decode_hello(&frame)
                         .unwrap()
                         .r2o_wire_len,
                     Some(1275)
@@ -10441,7 +10441,7 @@ mod app {
             let recorded = flow_journal.get(0).unwrap();
             assert_eq!(recorded.at_ns, 42);
             assert_eq!(recorded.name_len, 7);
-            assert_eq!(recorded.client_shape, r2k_core::control::SHAPE_MODERN);
+            assert_eq!(recorded.client_shape, r2o_core::control::SHAPE_MODERN);
             assert_eq!(recorded.num, 1275);
             let shape = flow_journal.get(1).unwrap();
             assert_eq!(
@@ -10460,7 +10460,7 @@ mod app {
         fn ctlsrv_pump_v22_frames_match_c() {
             use std::fmt::Write as _;
 
-            let mut key = [0_u8; r2k_core::control::KEY_LEN];
+            let mut key = [0_u8; r2o_core::control::KEY_LEN];
             key[0] = 4;
             key[1..5].copy_from_slice(&[192, 0, 2, 1]);
             key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -10596,12 +10596,12 @@ mod app {
 
             let mut client = UnixStream::connect(&control_path).unwrap();
             control.poll().unwrap();
-            r2k_core::control::read_frame(&mut client).unwrap();
+            r2o_core::control::read_frame(&mut client).unwrap();
             send_journal_snapshot(&mut control, &journal).unwrap();
 
-            let first_frame = r2k_core::control::read_frame(&mut client).unwrap();
-            let second_frame = r2k_core::control::read_frame(&mut client).unwrap();
-            let summary_frame = r2k_core::control::read_frame(&mut client).unwrap();
+            let first_frame = r2o_core::control::read_frame(&mut client).unwrap();
+            let second_frame = r2o_core::control::read_frame(&mut client).unwrap();
+            let summary_frame = r2o_core::control::read_frame(&mut client).unwrap();
             assert_eq!(
                 r2o_datapath::flow_journal::R2oFlowJournalEntry::from_event_frame(&first_frame)
                     .unwrap()
@@ -10633,7 +10633,7 @@ mod app {
 
             assert_eq!(
                 r2o_datapath::flow_journal::R2oFlowJournalEntry::from_event_frame(
-                    &r2k_core::control::read_frame(&mut client).unwrap()
+                    &r2o_core::control::read_frame(&mut client).unwrap()
                 )
                 .unwrap()
                 .at_ns,
@@ -10646,15 +10646,15 @@ mod app {
 
         #[test]
         fn r2o_журналирует_исполненный_план_даже_без_подключённого_контроллера() {
-            let mut key = [0; r2k_core::control::KEY_LEN];
+            let mut key = [0; r2o_core::control::KEY_LEN];
             key[0] = 4;
             key[37] = 6;
-            let event = r2k_core::control::AppliedEvent {
+            let event = r2o_core::control::AppliedEvent {
                 key,
                 plan_id: [0xa5; 16],
                 trial_id: [0x5a; 16],
                 execution_id: 77,
-                binding: r2k_core::control::BindingContext {
+                binding: r2o_core::control::BindingContext {
                     generation: 9,
                     kind: 1,
                     family: 4,
@@ -10727,7 +10727,7 @@ mod app {
 
             let клиент: ([u8; 4], u16) = ([192, 0, 2, 10], 41000);
             let сервер: ([u8; 4], u16) = ([198, 51, 100, 20], 443);
-            let mut ключ = [0; r2k_core::control::KEY_LEN];
+            let mut ключ = [0; r2o_core::control::KEY_LEN];
             ключ[0] = 4;
             ключ[1..5].copy_from_slice(&клиент.0);
             ключ[17..21].copy_from_slice(&сервер.0);
@@ -10784,7 +10784,7 @@ mod app {
                 plan_id: [0xa5; 16],
                 trial_id: [0x5a; 16],
                 execution_id: 77,
-                binding: r2k_core::control::BindingContext {
+                binding: r2o_core::control::BindingContext {
                     generation: 9,
                     kind: 1,
                     family: 4,
@@ -10884,7 +10884,7 @@ mod app {
             let mut план = super::Plan::default();
             план.transport = 6;
             план.proto = 1;
-            план.guards = r2k_core::plan::GUARD_RST_ALIEN;
+            план.guards = r2o_core::plan::GUARD_RST_ALIEN;
             let mut sessions = TcpSessions::default();
             let mut journal = R2oFlowJournal::with_capacity(4).unwrap();
             let nonce = std::time::SystemTime::now()
@@ -10899,12 +10899,12 @@ mod app {
             let origin = Instant::now();
             control.as_mut().unwrap().poll().unwrap();
             assert_eq!(
-                r2k_core::control::decode_greeting(
-                    &r2k_core::control::read_frame(&mut controller).unwrap()
+                r2o_core::control::decode_greeting(
+                    &r2o_core::control::read_frame(&mut controller).unwrap()
                 )
                 .unwrap()
                 .version,
-                r2k_core::control::PROTOCOL_VERSION
+                r2o_core::control::PROTOCOL_VERSION
             );
             for packet in [
                 tcp_journal_packet(клиент, сервер, 0x02, 64, 700, 0, &[]),
@@ -10920,7 +10920,7 @@ mod app {
                     &origin,
                 );
             }
-            let mut ключ = [0; r2k_core::control::KEY_LEN];
+            let mut ключ = [0; r2o_core::control::KEY_LEN];
             ключ[0] = 4;
             ключ[1..5].copy_from_slice(&клиент.0);
             ключ[17..21].copy_from_slice(&сервер.0);
@@ -10943,13 +10943,13 @@ mod app {
                 super::PacketDecision::Drop,
             );
             let signal = loop {
-                let frame = r2k_core::control::read_frame(&mut controller).unwrap();
-                if frame.kind == r2k_core::control::EVENT_R2O_TCP_RST_CUT {
+                let frame = r2o_core::control::read_frame(&mut controller).unwrap();
+                if frame.kind == r2o_core::control::EVENT_R2O_TCP_RST_CUT {
                     break frame;
                 }
             };
             assert_eq!(
-                r2k_core::control::decode_r2o_tcp_rst_cut_signal(&signal).unwrap(),
+                r2o_core::control::decode_r2o_tcp_rst_cut_signal(&signal).unwrap(),
                 R2oTcpRstCutSignalEvent {
                     key: ключ,
                     client_is_low: true,
@@ -11070,7 +11070,7 @@ mod app {
             assert_eq!(entry.ip_id, 0x5a17);
             assert!(!entry.server_hello);
             assert_eq!(entry.planned, 2);
-            assert_eq!(entry.client_shape, r2k_core::control::SHAPE_LEGACY);
+            assert_eq!(entry.client_shape, r2o_core::control::SHAPE_LEGACY);
             assert_eq!(entry.client_is_low, Some(true));
             let mut декодировано =
                 r2o_datapath::flow_journal::R2oFlowJournalEntry::from_event_frame(
@@ -11094,7 +11094,7 @@ mod app {
 
         #[test]
         fn udp_plan_already_applied_skips_second_initial_and_quic_accessors_match() {
-            use r2k_core::control::{COMMAND_SET_NAME, Frame, SHAPE_QUIC};
+            use r2o_core::control::{COMMAND_SET_NAME, Frame, SHAPE_QUIC};
             use r2o_datapath::control::NamePlans;
             use r2o_datapath::engine::{TcpSessions, decide_with_session};
             use r2o_datapath::r2o_quic::R2oQuicSessions;
@@ -11140,7 +11140,7 @@ mod app {
                     .ok
             );
 
-            let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+            let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
             let packet = udp_packet(initial);
             let mut udp = R2oUdpSessions::new().unwrap();
             let mut quic = R2oQuicSessions::default();
@@ -11217,7 +11217,7 @@ mod app {
             // ушли нашей посылкой), Transmit — по судьбе плана.
             let first_verdict = match &decision {
                 r2o_datapath::engine::PacketDecision::Transmit { fate, .. } => {
-                    u8::from(*fate == r2k_core::plan::OriginalFate::Drop)
+                    u8::from(*fate == r2o_core::plan::OriginalFate::Drop)
                 }
                 r2o_datapath::engine::PacketDecision::Replace(_) => 1,
                 _ => 0,
@@ -11238,7 +11238,7 @@ mod app {
             ));
 
             let unnamed =
-                include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial_no_sni.bin");
+                include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
             let mut empty_udp = R2oUdpSessions::new().unwrap();
             let mut empty_quic = R2oQuicSessions::default();
             let empty_packet = udp_packet(unnamed);
@@ -11318,7 +11318,7 @@ mod app {
                 packet
             }
 
-            let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+            let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
             let client: ([u8; 4], u16) = ([192, 0, 2, 10], 53_123);
             let server: ([u8; 4], u16) = ([198, 51, 100, 20], 443);
             let start = Instant::now();
@@ -11491,19 +11491,19 @@ mod app {
             };
             let fragment_plan = super::Plan {
                 transport: 17,
-                proto: r2k_core::plan::PROTO_QUIC,
+                proto: r2o_core::plan::PROTO_QUIC,
                 ipfrag: 1,
                 ..super::Plan::default()
             };
             let clearance_plan = super::Plan {
                 minexec: 10,
                 transport: 17,
-                proto: r2k_core::plan::PROTO_QUIC,
-                payloads: vec![r2k_core::plan::Payload {
+                proto: r2o_core::plan::PROTO_QUIC,
+                payloads: vec![r2o_core::plan::Payload {
                     id: 1,
                     bytes: vec![0; 16],
                 }],
-                fakes: vec![r2k_core::plan::Fake {
+                fakes: vec![r2o_core::plan::Fake {
                     payload_id: 1,
                     poison_id: 0,
                     repeats: 1,
@@ -11516,12 +11516,12 @@ mod app {
             let ttl_plan = super::Plan {
                 minexec: 10,
                 transport: 17,
-                proto: r2k_core::plan::PROTO_QUIC,
-                payloads: vec![r2k_core::plan::Payload {
+                proto: r2o_core::plan::PROTO_QUIC,
+                payloads: vec![r2o_core::plan::Payload {
                     id: 1,
-                    bytes: r2k_core::plan::R2K_QUIC_TTL_PROBE_PAYLOAD.to_vec(),
+                    bytes: r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD.to_vec(),
                 }],
-                poisons: vec![r2k_core::plan::Poison {
+                poisons: vec![r2o_core::plan::Poison {
                     id: 1,
                     ttl: 3,
                     flags: 0,
@@ -11534,7 +11534,7 @@ mod app {
                     tcp_window: None,
                     autottl: None,
                 }],
-                fakes: vec![r2k_core::plan::Fake {
+                fakes: vec![r2o_core::plan::Fake {
                     payload_id: 1,
                     poison_id: 1,
                     repeats: 2,
@@ -11547,12 +11547,12 @@ mod app {
             let fake_plan = super::Plan {
                 minexec: 10,
                 transport: 17,
-                proto: r2k_core::plan::PROTO_QUIC,
-                payloads: vec![r2k_core::plan::Payload {
+                proto: r2o_core::plan::PROTO_QUIC,
+                payloads: vec![r2o_core::plan::Payload {
                     id: 1,
                     bytes: vec![1],
                 }],
-                fakes: vec![r2k_core::plan::Fake {
+                fakes: vec![r2o_core::plan::Fake {
                     payload_id: 1,
                     poison_id: 0,
                     repeats: 1,
@@ -11770,7 +11770,7 @@ mod app {
                 R2O_JOURNAL_REFUSE_NONE, R2O_JOURNAL_REFUSE_TOO_LONG, R2oFlowJournal,
             };
 
-            let mut key = [0_u8; r2k_core::control::KEY_LEN];
+            let mut key = [0_u8; r2o_core::control::KEY_LEN];
             key[0] = 4;
             key[1..5].copy_from_slice(&[192, 0, 2, 10]);
             key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -11833,8 +11833,8 @@ mod app {
             use r2o_datapath::hold::{R2oIncompleteCaptureDiagnostic, R2oIncompleteCaptureKind};
 
             let flow = r2o_datapath::capture::TcpFlowKey {
-                low_address: r2k_core::addr::Address::parse("192.0.2.10").unwrap(),
-                high_address: r2k_core::addr::Address::parse("198.51.100.20").unwrap(),
+                low_address: r2o_core::addr::Address::parse("192.0.2.10").unwrap(),
+                high_address: r2o_core::addr::Address::parse("198.51.100.20").unwrap(),
                 low_port: 41000,
                 high_port: 443,
             };
@@ -12106,13 +12106,13 @@ mod app {
         }
 
         #[test]
-        fn journal_differential_matches_c() {
+        fn journal_regression() {
             use r2o_datapath::flow_journal::{
                 R2oFlowJournal, R2oFlowJournalEntry, R2oFlowJournalKind,
             };
 
-            fn ipv4_key_6() -> [u8; r2k_core::control::KEY_LEN] {
-                let mut key = [0_u8; r2k_core::control::KEY_LEN];
+            fn ipv4_key_6() -> [u8; r2o_core::control::KEY_LEN] {
+                let mut key = [0_u8; r2o_core::control::KEY_LEN];
                 key[0] = 4;
                 key[1..5].copy_from_slice(&[192, 0, 2, 1]);
                 key[17..21].copy_from_slice(&[198, 51, 100, 2]);
@@ -12121,13 +12121,13 @@ mod app {
                 key[37] = 6;
                 key
             }
-            fn ipv4_key_17() -> [u8; r2k_core::control::KEY_LEN] {
+            fn ipv4_key_17() -> [u8; r2o_core::control::KEY_LEN] {
                 let mut key = ipv4_key_6();
                 key[37] = 17;
                 key
             }
-            fn ipv6_key() -> [u8; r2k_core::control::KEY_LEN] {
-                let mut key = [0_u8; r2k_core::control::KEY_LEN];
+            fn ipv6_key() -> [u8; r2o_core::control::KEY_LEN] {
+                let mut key = [0_u8; r2o_core::control::KEY_LEN];
                 key[0] = 6;
                 let low: [u8; 16] = std::array::from_fn(|i| 0x20 + i as u8);
                 let high: [u8; 16] = std::array::from_fn(|i| 0x30 + i as u8);
@@ -12250,7 +12250,7 @@ mod app {
 
 #[cfg(target_os = "linux")]
 fn main() {
-    r2k_core::memory_diagnostics::retain_build_identity();
+    r2o_core::memory_diagnostics::retain_build_identity();
     if let Err(error) = app::run() {
         eprintln!("r2o-datapath: {error}");
         std::process::exit(1);

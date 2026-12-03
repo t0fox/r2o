@@ -1,7 +1,7 @@
 //! Запросы счётчиков потоков через Linux ctnetlink.
 
 use crate::netlink::{MessageIter, NLMSG_ERROR};
-use r2k_core::packet::PacketView;
+use r2o_core::packet::PacketView;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
@@ -200,7 +200,7 @@ pub fn encode_get(sequence: u32, tuple: &R2oConntrackTuple) -> Option<Vec<u8>> {
     Some(message)
 }
 
-/// C `d2k_ct_info_parse` (`datapath/ctq.c:122-156`): коды C
+/// Коды C
 /// -1/0/1/2, где 1 — NLMSG_ERROR с ненулевым errno, 2 — нет счётчиков.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum R2oConntrackInfoParse {
@@ -303,7 +303,7 @@ pub struct R2oConntrackCounters {
     pub reply_packets: u64,
 }
 
-/// C `d2k_ct_counters_parse` (`datapath/ctq.c:158-167`): сохранить код
+/// Сохранить код
 /// `info_parse` (включая 1/2) и скопировать счётчики только при rc=0.
 pub fn r2o_ct_counters_parse(bytes: &[u8], sequence: u32) -> R2oConntrackCounters {
     match r2o_ct_info_parse(bytes, sequence) {
@@ -549,7 +549,7 @@ pub struct R2oConntrackClient {
 }
 
 impl R2oConntrackClient {
-    /// C `d2k_ct_open` (`datapath/ctq.c:243-253`): socket/bind без проверки
+    /// Socket/bind без проверки
     /// подсистемы. Проверка — отдельный `probe`, как у C-вызывающего.
     pub fn open_unprobed() -> Option<Self> {
         let fd = unsafe {
@@ -608,7 +608,7 @@ impl R2oConntrackClient {
         }
     }
 
-    /// C `d2k_ct_query_info_fd` (`datapath/ctq.c:169-186`): вернуть точный
+    /// Вернуть точный
     /// код -1/0/1/2, а не только успешный `info`.
     pub fn query_info(&mut self, tuple: &R2oConntrackTuple) -> R2oConntrackInfoParse {
         self.sequence = self.sequence.wrapping_add(1).max(1);
@@ -685,7 +685,7 @@ impl R2oConntrackClient {
         self.r2o_probe(100)
     }
 
-    /// C `d2k_ct_probe_fd(fd, seq, wait_ms)`: одна проба ctnetlink.
+    /// Одна проба ctnetlink.
     ///
     /// `wait_ms` — сколько ждать ответа на каждый poll. C на старте передаёт
     /// 200 мс, на обновлении маршрутов — 0.
@@ -706,7 +706,7 @@ impl R2oConntrackClient {
         if self.send(&request).is_err() {
             return false;
         }
-        // C `d2k_ct_probe_fd` (`datapath/ctq.c:214-238`): до 8 poll/recv;
+        // До 8 poll/recv;
         // чужой seq пропускается, ENOENT(2) или запись(0) — подсистема есть.
         let mut poll = libc::pollfd {
             fd: self.fd,
@@ -800,7 +800,7 @@ impl R2oConntrackClient {
         ))
     }
 
-    /// C `d2k_ct_query_info_fd` (`datapath/ctq.c:169-186`): до 8 recv,
+    /// До 8 recv,
     /// свой seq, коды -1/0/1/2.
     fn receive_info_parse(&self, sequence: u32) -> R2oConntrackInfoParse {
         let mut response = [0_u8; 4096];
@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn ct_info_parse_differential_matches_c() {
+    fn ct_info_parse_regression() {
         let mut output = String::new();
         let cases: [(&str, Vec<u8>, u32); 7] = [
             ("counters", ответ_conntrack_без_кортежа(7, 22, 25), 7),
@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn ct_query_socketpair_differential_matches_c() {
+    fn ct_query_socketpair_regression() {
         use super::R2oConntrackClient;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -1314,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn ct_counters_parse_differential_matches_c() {
+    fn ct_counters_parse_regression() {
         let mut output = String::new();
         let cases: [(&str, Vec<u8>, u32); 7] = [
             ("counters", ответ_conntrack_без_кортежа(7, 22, 25), 7),

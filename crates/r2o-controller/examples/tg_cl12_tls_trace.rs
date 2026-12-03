@@ -4,10 +4,10 @@
 //! tg_cl12_tls_trace DIR CASES
 //! ```
 
-use r2k_core::tls::parse;
 use r2o_controller::hello::{
     HelloEchOffer, HelloShape, hello_complete, hello_ech_offer, hello_shape, hello_sni_bounds,
 };
+use r2o_core::tls::parse;
 
 /// Координаты, которых C-оракул не выдал, печатаются как 0: у него поля
 /// структуры обнулены `memset`, и сравнение обязано видеть то же самое.

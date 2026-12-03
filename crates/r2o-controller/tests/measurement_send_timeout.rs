@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 fn fixture() -> std::collections::HashMap<&'static str, u64> {
-    include_str!("fixtures/d2o_meas_send_timeout.tsv")
+    include_str!("fixtures/meas_send_timeout.tsv")
         .lines()
         .map(|line| {
             let (key, value) = line.split_once('=').expect("fixture key=value");
@@ -18,7 +18,7 @@ fn fixture() -> std::collections::HashMap<&'static str, u64> {
 }
 
 #[test]
-fn d2o_send_timeout_is_an_experiment_error_not_a_negative_probe() {
+fn send_timeout_is_an_experiment_error_not_a_negative_probe() {
     let fixture = fixture();
     let send_timeout_ms = fixture["send_timeout_ms"];
     assert_eq!(

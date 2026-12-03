@@ -1,9 +1,9 @@
-//! C `d2k_key_equal` (`datapath/track.h:76-83`): равенство ключа потока
+//! Равенство ключа потока
 //! сравнивает протокол, порты, семейство и адреса. В R2O протокол TCP
 //! закодирован типом `TcpFlowKey`, семейство — вариантом `Address`, поэтому
 //! проверяем все поля, которые могут различаться.
 
-use r2k_core::addr::Address;
+use r2o_core::addr::Address;
 use r2o_datapath::capture::TcpFlowKey;
 
 fn key(low_address: &str, high_address: &str, low_port: u16, high_port: u16) -> TcpFlowKey {

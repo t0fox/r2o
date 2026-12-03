@@ -567,7 +567,7 @@ fn response_verdicts_keep_unmeasured_control_and_flaky_cases_distinct() {
 }
 
 #[test]
-fn d2o_shared_tls_response_vectors_match() {
+fn shared_tls_response_vectors_match() {
     let fixture = include_str!("fixtures/d2o/tls-response-vectors.tsv");
     let mut cases = 0;
     for line in fixture
@@ -647,7 +647,7 @@ fn tls_response_poll_interruption_preserves_attempt_result() {
     extern "C" fn ignore_sigusr1(_: libc::c_int) {}
 
     let fixture: std::collections::HashMap<&'static str, &'static str> =
-        include_str!("fixtures/d2o_tls_response_eintr.tsv")
+        include_str!("fixtures/tls_response_eintr.tsv")
             .lines()
             .map(|line| {
                 let (key, value) = line.split_once('=').expect("fixture key=value");

@@ -2,10 +2,10 @@ use crate::conntrack::{R2oConntrackClient, R2oConntrackTuple, tuple_from_packet}
 use crate::netlink::{MessageIter, QueuePacket, R2O_NF_INET_PRE_ROUTING, REPLACEMENT_MAX};
 use crate::nfqueue::QueueSocket;
 use crate::tls_record::RecordSequence;
-use r2k_core::control::AppliedEvent;
-use r2k_core::packet::PacketView;
-use r2k_core::plan::TlsRecordSplit;
-use r2k_core::tls::{ClientHelloRecordSplit, complete_sni};
+use r2o_core::control::AppliedEvent;
+use r2o_core::packet::PacketView;
+use r2o_core::plan::TlsRecordSplit;
+use r2o_core::tls::{ClientHelloRecordSplit, complete_sni};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

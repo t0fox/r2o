@@ -1,11 +1,11 @@
 //! Наблюдение молчания IPv4-потоков Discord voice.
 
 use crate::flow_capacity::R2oFlowCapacity;
-use r2k_core::addr::Address;
-use r2k_core::control::{
+use r2o_core::addr::Address;
+use r2o_core::control::{
     AppliedEvent, KEY_LEN, R2oVoiceDiscoveryObservation, R2oVoiceSuspectEvent,
 };
-use r2k_core::packet::PacketView;
+use r2o_core::packet::PacketView;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ const VOICE_IDLE: Duration = Duration::from_secs(120);
 const VOICE_TRIAL_LIMIT: usize = 1024;
 /// Срок ожидания ответа после исполнения временного голосового плана.
 pub const VOICE_TRIAL_TTL: Duration = Duration::from_secs(120);
-const VOICE_RTP_PROOF_PACKETS: u8 = r2k_core::control::VOICE_RTP_PROOF_MIN_PACKETS;
+const VOICE_RTP_PROOF_PACKETS: u8 = r2o_core::control::VOICE_RTP_PROOF_MIN_PACKETS;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Endpoint {
@@ -110,7 +110,7 @@ struct PendingVoiceProof {
     trial_id: [u8; 16],
     expires: Instant,
     response_confirmed: bool,
-    response_event: Option<r2k_core::control::R2oVoiceProofEvent>,
+    response_event: Option<r2o_core::control::R2oVoiceProofEvent>,
     stun_execution: Option<Box<AppliedEvent>>,
     client_ssrc: Option<[u8; 4]>,
     outbound: RtpSequenceProgress,
@@ -124,7 +124,7 @@ enum PendingVoiceProofKind {
 }
 
 fn discord_discovery_address(payload: &[u8], ssrc: &[u8; 4]) -> Option<(std::net::Ipv4Addr, u16)> {
-    if !r2k_core::stun::is_discord_ip_discovery_response(payload, ssrc) {
+    if !r2o_core::stun::is_discord_ip_discovery_response(payload, ssrc) {
         return None;
     }
     let mapped_end = payload[8..72].iter().position(|byte| *byte == 0)? + 8;
@@ -218,7 +218,7 @@ pub struct R2oVoiceTrialProofs {
 impl R2oVoiceTrialProofs {
     pub fn note_applied(&mut self, packet: &[u8], event: &AppliedEvent, now: Instant) -> bool {
         if event.binding.kind != 2
-            || event.binding.shape != r2k_core::control::SHAPE_VOICE
+            || event.binding.shape != r2o_core::control::SHAPE_VOICE
             || !event.binding.temporary
             || event.trial_id.iter().all(|byte| *byte == 0)
         {
@@ -252,20 +252,20 @@ impl R2oVoiceTrialProofs {
             return false;
         };
         let mut stun_execution = None;
-        let proof = if view.family == 4 && r2k_core::stun::is_discord_ip_discovery_request(payload)
+        let proof = if view.family == 4 && r2o_core::stun::is_discord_ip_discovery_request(payload)
         {
             PendingVoiceProofKind::DiscordDiscovery {
                 ssrc: payload[4..8]
                     .try_into()
                     .expect("SSRC Discovery имеет 4 байта"),
             }
-        } else if r2k_core::stun::is_binding_request(payload) {
+        } else if r2o_core::stun::is_binding_request(payload) {
             let Some(transaction_id) = payload.get(8..20).and_then(|bytes| bytes.try_into().ok())
             else {
                 return false;
             };
             if view.family != 4
-                || !r2k_core::stun::is_discord_voice_request(payload, destination.port)
+                || !r2o_core::stun::is_discord_voice_request(payload, destination.port)
             {
                 if !event.is_stun_trial_execution() {
                     return false;
@@ -320,7 +320,7 @@ impl R2oVoiceTrialProofs {
         &mut self,
         packet: &[u8],
         now: Instant,
-    ) -> Option<r2k_core::control::R2oVoiceProofEvent> {
+    ) -> Option<r2o_core::control::R2oVoiceProofEvent> {
         self.observe_response_with_stun_evidence(packet, now, || true)
     }
 
@@ -329,7 +329,7 @@ impl R2oVoiceTrialProofs {
         packet: &[u8],
         now: Instant,
         address_stun_provable: impl FnOnce() -> bool,
-    ) -> Option<r2k_core::control::R2oVoiceProofEvent> {
+    ) -> Option<r2o_core::control::R2oVoiceProofEvent> {
         let view = PacketView::parse(packet)
             .filter(|view| view.protocol == 17 && view.fragment & 0x3fff == 0)?;
         let udp = packet.get(view.l4_offset..view.total_len)?;
@@ -364,7 +364,7 @@ impl R2oVoiceTrialProofs {
         let proof = match pending.proof {
             PendingVoiceProofKind::DiscordDiscovery { ssrc } => {
                 let (mapped_ip, mapped_port) = discord_discovery_address(payload, &ssrc)?;
-                r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+                r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                     mapped_ip,
                     mapped_port,
                 }
@@ -372,17 +372,17 @@ impl R2oVoiceTrialProofs {
             PendingVoiceProofKind::StunBinding { transaction_id } => {
                 if pending.stun_execution.is_some() {
                     pending.response_confirmed = address_stun_provable()
-                        && r2k_core::stun::verified_binding_address(payload, &transaction_id)
+                        && r2o_core::stun::verified_binding_address(payload, &transaction_id)
                             .is_some();
                     return None;
                 }
-                if !r2k_core::stun::is_binding_response_for(payload, &transaction_id) {
+                if !r2o_core::stun::is_binding_response_for(payload, &transaction_id) {
                     return None;
                 }
-                r2k_core::control::R2oVoiceProofKind::StunBinding
+                r2o_core::control::R2oVoiceProofKind::StunBinding
             }
         };
-        let event = r2k_core::control::R2oVoiceProofEvent {
+        let event = r2o_core::control::R2oVoiceProofEvent {
             key: key.wire_key(),
             trial_id: pending.trial_id,
             proof,
@@ -397,7 +397,7 @@ impl R2oVoiceTrialProofs {
         &mut self,
         packet: &[u8],
         now: Instant,
-    ) -> Option<r2k_core::control::R2oVoiceProofEvent> {
+    ) -> Option<r2o_core::control::R2oVoiceProofEvent> {
         let view = PacketView::parse(packet).filter(|view| {
             view.family == 4 && view.protocol == 17 && view.fragment & 0x3fff == 0
         })?;
@@ -447,10 +447,10 @@ impl R2oVoiceTrialProofs {
         {
             return None;
         }
-        Some(r2k_core::control::R2oVoiceProofEvent {
+        Some(r2o_core::control::R2oVoiceProofEvent {
             key: key.wire_key(),
             trial_id: pending.trial_id,
-            proof: r2k_core::control::R2oVoiceProofKind::RtpMedia {
+            proof: r2o_core::control::R2oVoiceProofKind::RtpMedia {
                 outbound_packets: pending.outbound.packets,
                 inbound_packets: pending.inbound.packets,
             },
@@ -461,7 +461,7 @@ impl R2oVoiceTrialProofs {
     pub fn pending_proof_events(
         &mut self,
         now: Instant,
-    ) -> Vec<r2k_core::control::R2oVoiceProofEvent> {
+    ) -> Vec<r2o_core::control::R2oVoiceProofEvent> {
         self.pending.retain(|_, pending| pending.expires > now);
         self.pending
             .iter()
@@ -472,10 +472,10 @@ impl R2oVoiceTrialProofs {
                 (pending.response_confirmed
                     && pending.outbound.packets >= VOICE_RTP_PROOF_PACKETS
                     && pending.inbound.packets >= VOICE_RTP_PROOF_PACKETS)
-                    .then(|| r2k_core::control::R2oVoiceProofEvent {
+                    .then(|| r2o_core::control::R2oVoiceProofEvent {
                         key: key.wire_key(),
                         trial_id: pending.trial_id,
-                        proof: r2k_core::control::R2oVoiceProofKind::RtpMedia {
+                        proof: r2o_core::control::R2oVoiceProofKind::RtpMedia {
                             outbound_packets: pending.outbound.packets,
                             inbound_packets: pending.inbound.packets,
                         },
@@ -502,7 +502,7 @@ impl R2oVoiceTrialProofs {
     /// Удалить или продвинуть доказательство только после постановки в управляющий канал.
     pub fn acknowledge_proof_event(
         &mut self,
-        event: &r2k_core::control::R2oVoiceProofEvent,
+        event: &r2o_core::control::R2oVoiceProofEvent,
     ) -> bool {
         let Some(key) = self.pending.iter().find_map(|(key, pending)| {
             (key.wire_key() == event.key && pending.trial_id == event.trial_id).then_some(*key)
@@ -510,8 +510,8 @@ impl R2oVoiceTrialProofs {
             return false;
         };
         match event.proof {
-            r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
-            | r2k_core::control::R2oVoiceProofKind::StunBinding => {
+            r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
+            | r2o_core::control::R2oVoiceProofKind::StunBinding => {
                 let Some(pending) = self.pending.get_mut(&key) else {
                     return false;
                 };
@@ -521,17 +521,17 @@ impl R2oVoiceTrialProofs {
                 pending.response_event = None;
                 true
             }
-            r2k_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
+            r2o_core::control::R2oVoiceProofKind::RtpMedia { .. } => {
                 self.pending.remove(&key).is_some()
             }
         }
     }
 
     /// Удалить RTP-доказательство после его постановки в управляющий канал.
-    pub fn acknowledge_rtp_proof(&mut self, event: &r2k_core::control::R2oVoiceProofEvent) -> bool {
+    pub fn acknowledge_rtp_proof(&mut self, event: &r2o_core::control::R2oVoiceProofEvent) -> bool {
         matches!(
             event.proof,
-            r2k_core::control::R2oVoiceProofKind::RtpMedia { .. }
+            r2o_core::control::R2oVoiceProofKind::RtpMedia { .. }
         ) && self.acknowledge_proof_event(event)
     }
 }
@@ -584,12 +584,12 @@ impl R2oVoiceSessions {
         };
         let payload = packet.get(view.udp_payload_range(packet)?)?;
         let (key, client_is_low) = FlowKey::new(source, destination);
-        let voice_ssrc = r2k_core::stun::is_discord_ip_discovery_request(payload).then(|| {
+        let voice_ssrc = r2o_core::stun::is_discord_ip_discovery_request(payload).then(|| {
             payload[4..8]
                 .try_into()
                 .expect("Discord Discovery SSRC состоит из четырёх байтов")
         });
-        let is_voice_request = r2k_core::stun::is_discord_voice_request(payload, destination.port);
+        let is_voice_request = r2o_core::stun::is_discord_voice_request(payload, destination.port);
 
         let idle_timeout = self.r2o_idle_timeout;
         let expired =
@@ -844,8 +844,8 @@ impl Default for R2oVoiceSessions {
 mod tests {
     use super::{R2oVoiceSessions, R2oVoiceTrialProofs, VOICE_SILENCE, VOICE_TRIAL_TTL};
     use crate::flow_capacity::R2oFlowCapacity;
-    use r2k_core::control::{BindingContext, decode_r2o_voice_suspect};
-    use r2k_core::stun::is_discord_ip_discovery_request;
+    use r2o_core::control::{BindingContext, decode_r2o_voice_suspect};
+    use r2o_core::stun::is_discord_ip_discovery_request;
     use std::net::Ipv4Addr;
     use std::time::{Duration, Instant};
 
@@ -889,15 +889,15 @@ mod tests {
         packet
     }
 
-    fn trial_applied() -> r2k_core::control::AppliedEvent {
-        let mut key = [0; r2k_core::control::KEY_LEN];
+    fn trial_applied() -> r2o_core::control::AppliedEvent {
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         key[17..21].copy_from_slice(&[198, 51, 100, 20]);
         key[33..35].copy_from_slice(&50_000_u16.to_be_bytes());
         key[35..37].copy_from_slice(&50_004_u16.to_be_bytes());
         key[37] = 17;
-        r2k_core::control::AppliedEvent {
+        r2o_core::control::AppliedEvent {
             key,
             plan_id: [1; 16],
             trial_id: [0x55; 16],
@@ -906,16 +906,16 @@ mod tests {
                 generation: 9,
                 kind: 2,
                 family: 4,
-                shape: r2k_core::control::SHAPE_VOICE,
+                shape: r2o_core::control::SHAPE_VOICE,
                 temporary: true,
                 epoch: [0x11; 16],
             },
         }
     }
 
-    fn event_packet(event: &r2k_core::control::R2oVoiceSuspectEvent) -> r2k_core::control::Frame {
-        r2k_core::control::Frame {
-            kind: r2k_core::control::EVENT_R2O_VOICE_SUSPECT,
+    fn event_packet(event: &r2o_core::control::R2oVoiceSuspectEvent) -> r2o_core::control::Frame {
+        r2o_core::control::Frame {
+            kind: r2o_core::control::EVENT_R2O_VOICE_SUSPECT,
             body: event.event_body().unwrap(),
         }
     }
@@ -1314,7 +1314,7 @@ mod tests {
         assert_eq!(proof.trial_id, [0x55; 16]);
         assert_eq!(
             proof.proof,
-            r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+            r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                 mapped_ip: Ipv4Addr::new(203, 0, 113, 7),
                 mapped_port: 52_000,
             }
@@ -1361,7 +1361,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             discovery.proof,
-            r2k_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
+            r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
         ));
         assert!(
             proofs
@@ -1436,7 +1436,7 @@ mod tests {
         assert_eq!(rtp.trial_id, [0x55; 16]);
         assert_eq!(
             rtp.proof,
-            r2k_core::control::R2oVoiceProofKind::RtpMedia {
+            r2o_core::control::R2oVoiceProofKind::RtpMedia {
                 outbound_packets: 3,
                 inbound_packets: 3,
             }
@@ -1757,7 +1757,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             proof.proof,
-            r2k_core::control::R2oVoiceProofKind::RtpMedia {
+            r2o_core::control::R2oVoiceProofKind::RtpMedia {
                 outbound_packets: 3,
                 inbound_packets: 3,
             }
@@ -1777,7 +1777,7 @@ mod tests {
                 server,
                 50_000,
                 50_004,
-                &r2k_core::stun::binding_request(transaction_id),
+                &r2o_core::stun::binding_request(transaction_id),
             ),
             &trial_applied(),
             start,
@@ -1816,7 +1816,7 @@ mod tests {
         let start = Instant::now();
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
-        let request = r2k_core::stun::binding_request([0x76; 12]);
+        let request = r2o_core::stun::binding_request([0x76; 12]);
         let applied_packet = packet(client, server, 50_000, 50_004, &request);
         let mut proofs = R2oVoiceTrialProofs::default();
         assert!(proofs.note_applied(&applied_packet, &trial_applied(), start));
@@ -1878,7 +1878,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             proof.proof,
-            r2k_core::control::R2oVoiceProofKind::RtpMedia {
+            r2o_core::control::R2oVoiceProofKind::RtpMedia {
                 outbound_packets: 3,
                 inbound_packets: 3,
             }
@@ -1890,7 +1890,7 @@ mod tests {
         let start = Instant::now();
         let mut event = trial_applied();
         let mut proofs = R2oVoiceTrialProofs::default();
-        let request = r2k_core::stun::binding_request([0x61; 12]);
+        let request = r2o_core::stun::binding_request([0x61; 12]);
         assert!(!proofs.note_applied(
             &packet([192, 0, 2, 10], [198, 51, 100, 20], 50_000, 3478, &request),
             &event,
@@ -1927,7 +1927,7 @@ mod tests {
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
         let transaction_id = [0x72; 12];
-        let request = r2k_core::stun::binding_request(transaction_id);
+        let request = r2o_core::stun::binding_request(transaction_id);
         let mut proofs = R2oVoiceTrialProofs::default();
         assert!(proofs.note_applied(
             &packet(client, server, 50_000, 50_004, &request),
@@ -1977,7 +1977,7 @@ mod tests {
         assert_eq!(proof.trial_id, [0x55; 16]);
         assert_eq!(
             proof.proof,
-            r2k_core::control::R2oVoiceProofKind::StunBinding
+            r2o_core::control::R2oVoiceProofKind::StunBinding
         );
         assert!(proofs.acknowledge_proof_event(&proof));
         assert!(
@@ -1996,7 +1996,7 @@ mod tests {
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
         let transaction_id = [0x74; 12];
-        let request = r2k_core::stun::binding_request(transaction_id);
+        let request = r2o_core::stun::binding_request(transaction_id);
         let mut proofs = R2oVoiceTrialProofs::default();
         assert!(proofs.note_applied(
             &packet(client, server, 50_000, 50_004, &request),

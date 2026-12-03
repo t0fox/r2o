@@ -3,15 +3,15 @@ use crate::discovery::DiscoveryTarget;
 pub use crate::discovery::plan_model::Order;
 pub(crate) use crate::discovery::plan_model::compatible_profile;
 use crate::discovery::plan_model::{Anchor, PlanParameters};
-use r2k_core::control::{self, SHAPE_LEGACY, SHAPE_MODERN};
-use r2k_core::plan::{Plan, TCP_ORDER_EXEC, TCP_ORDER_MAX_PARTS};
+use r2o_core::control::{self, SHAPE_LEGACY, SHAPE_MODERN};
+use r2o_core::plan::{Plan, TCP_ORDER_EXEC, TCP_ORDER_MAX_PARTS};
 use std::fmt::Write;
 use std::net::SocketAddr;
 
 pub fn valid_shape(shape: u8) -> bool {
     control::is_tcp_context_shape(shape)
         && matches!(
-            control::r2k_link_shape_tcp_base(shape),
+            control::r2o_link_shape_tcp_base(shape),
             SHAPE_LEGACY | SHAPE_MODERN
         )
 }
@@ -23,14 +23,14 @@ pub(crate) fn measured_sni(
     if hello.len() > 16_384 {
         return None;
     }
-    let tls = r2k_core::tls::parse(hello);
-    let sni = r2k_core::tls::complete_sni(hello)?;
+    let tls = r2o_core::tls::parse(hello);
+    let sni = r2o_core::tls::complete_sni(hello)?;
     let endpoint = target.endpoint.parse::<SocketAddr>().ok()?;
     if !matches!(
-        control::r2k_link_shape_tcp_base(target.shape),
+        control::r2o_link_shape_tcp_base(target.shape),
         SHAPE_LEGACY | SHAPE_MODERN
     ) || tls.ech_offer
-        || tls.is_tls13 != (control::r2k_link_shape_tcp_base(target.shape) == SHAPE_MODERN)
+        || tls.is_tls13 != (control::r2o_link_shape_tcp_base(target.shape) == SHAPE_MODERN)
         || !hello[sni.clone()].eq_ignore_ascii_case(target.host.as_bytes())
         || endpoint.is_ipv4() != (target.family == 4)
     {
@@ -192,7 +192,7 @@ impl PlanParameters {
             return None;
         }
         let (sni, endpoint) = measured_sni(target, hello)?;
-        if !r2k_core::plan::TcpOrder::valid_scope(endpoint, &target.host) {
+        if !r2o_core::plan::TcpOrder::valid_scope(endpoint, &target.host) {
             return None;
         }
         let segment = if send_cap == 0 {
@@ -251,7 +251,7 @@ impl Layout<'_> {
                 Some(length.div_ceil(self.segment))
             })
             .sum::<usize>();
-        if count > r2k_core::plan::WIRE_BATCH_MAX {
+        if count > r2o_core::plan::WIRE_BATCH_MAX {
             return None;
         }
         let mut text = String::with_capacity(
@@ -289,7 +289,7 @@ pub fn catalog_key(binding: &Binding, plan: &Plan) -> Option<String> {
         || binding.family != if endpoint.is_ipv4() { 4 } else { 6 }
         || binding.transport != 6
         || !valid_shape(binding.shape)
-        || binding.tcp_profile != control::r2k_link_shape_tcp_profile(binding.shape)
+        || binding.tcp_profile != control::r2o_link_shape_tcp_profile(binding.shape)
         || binding.verified_by != 1
     {
         return None;
@@ -308,7 +308,7 @@ pub(crate) fn save(
     let plan = crate::plan_text::compile_plan(canonical_text)?;
     let plan = plan.plan();
     let shape = if plan.tls_record_split.is_some() {
-        control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile())
+        control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile())
     } else {
         target.shape
     };
@@ -379,7 +379,7 @@ pub(crate) fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r2k_core::plan::PacketInput;
+    use r2o_core::plan::PacketInput;
 
     #[test]
     fn permutation_keeps_byte_ranges_and_validates_complete_layout_and_limits() {
@@ -395,7 +395,7 @@ mod tests {
                 .unwrap();
                 let mut hello = Vec::new();
                 connection.write_tls(&mut hello).unwrap();
-                let sni = r2k_core::tls::complete_sni(&hello).unwrap();
+                let sni = r2o_core::tls::complete_sni(&hello).unwrap();
                 (sni.end < hello.len()).then_some((hello, sni))
             })
             .unwrap();
@@ -404,7 +404,7 @@ mod tests {
         let mut actual = Vec::new();
         shaped.write_tls(&mut actual).unwrap();
         assert_eq!(actual.len(), hello.len());
-        assert_eq!(r2k_core::tls::complete_sni(&actual), Some(sni.clone()));
+        assert_eq!(r2o_core::tls::complete_sni(&actual), Some(sni.clone()));
         let cut = sni.start + 1;
         let seed = format!(
             "r2o-plan 1 5\nid 00000000000000000000000000000000\nproto tcp tls\nwire detect-tcp-v1\nsegment 1400\nsplit payload_start +{cut}\norder forward\n"
@@ -469,7 +469,7 @@ mod tests {
             actual[sni.end + 2..sni.end + 4].try_into().unwrap(),
         ));
         moved[sni.start - 9..sni.end + 4 + following_len].rotate_left(sni.len() + 9);
-        let moved_sni = r2k_core::tls::complete_sni(&moved).unwrap();
+        let moved_sni = r2o_core::tls::complete_sni(&moved).unwrap();
         assert_eq!(&moved[moved_sni.clone()], host.as_bytes());
         assert_ne!(moved_sni.start, sni.start);
         input.payload = &moved;

@@ -1,4 +1,4 @@
-//! C/Rust differential: `d2k_meas_once` response and local-error branches.
+//! Response and local-error outcomes from a single measurement.
 //!
 //! Rust-ветвь использует production `response::probe_trigger` через
 //! `TcpProbeBackend`, как и остальные meas differential.
@@ -86,7 +86,7 @@ fn run_network(
 }
 
 #[test]
-fn d2o_measurement_response_and_local_error_branches_match() {
+fn measurement_response_and_local_error_branches_match() {
     let mut lines = Vec::new();
     lines.push(run_network("pass-any", Some(b"x"), false, Accept::Any));
     lines.push(run_network(

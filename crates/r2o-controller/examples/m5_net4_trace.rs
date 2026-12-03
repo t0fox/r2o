@@ -10,7 +10,7 @@ fn is_local(address: IpAddr) -> bool {
 fn print_parse(text: &str) {
     let name = if text.is_empty() { "empty" } else { text };
     println!("case parse-{name}");
-    match r2k_core::addr::parse_ipv4_legacy(text) {
+    match r2o_core::addr::parse_ipv4_legacy(text) {
         Some(address) => println!("result ok text={address}"),
         None => println!("result err"),
     }

@@ -115,11 +115,11 @@ impl<'de> Deserialize<'de> for PlanParameters {
 }
 
 pub(crate) fn compatible_profile(shape: u8, profile: u8) -> bool {
-    use r2k_core::control::{
-        SHAPE_LEGACY, SHAPE_MODERN, r2k_link_shape_tcp_base, r2k_link_shape_tcp_profile,
+    use r2o_core::control::{
+        SHAPE_LEGACY, SHAPE_MODERN, r2o_link_shape_tcp_base, r2o_link_shape_tcp_profile,
     };
-    let embedded = r2k_link_shape_tcp_profile(shape);
-    matches!(r2k_link_shape_tcp_base(shape), SHAPE_LEGACY | SHAPE_MODERN)
+    let embedded = r2o_link_shape_tcp_profile(shape);
+    matches!(r2o_link_shape_tcp_base(shape), SHAPE_LEGACY | SHAPE_MODERN)
         && matches!(profile, 1 | 2)
         && (embedded == 0 || embedded == profile)
 }
@@ -213,8 +213,8 @@ impl PlanParameters {
 mod tests {
     use super::*;
     use crate::discovery::DiscoveryTarget;
-    use r2k_core::control::{SHAPE_MODERN, SHAPE_MODERN_TS};
-    use r2k_core::plan::Plan;
+    use r2o_core::control::{SHAPE_MODERN, SHAPE_MODERN_TS};
+    use r2o_core::plan::Plan;
 
     #[test]
     fn wire_identity_is_canonical_and_legacy_parameters_are_checked() {
@@ -261,7 +261,7 @@ mod tests {
                 endpoint: "192.0.2.1:443".into(),
             };
             let hello = crate::hello::modern_client_hello(name).unwrap();
-            let sni = r2k_core::tls::complete_sni(&hello).unwrap();
+            let sni = r2o_core::tls::complete_sni(&hello).unwrap();
             for (anchor, offset, expected) in [
                 (Anchor::Start, 1, sni.start + 1),
                 (Anchor::Middle, 0, sni.start + sni.len() / 2),

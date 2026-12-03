@@ -447,7 +447,7 @@ pub(crate) async fn protected_address_lookup(
 pub(crate) struct ProtectedReply {
     pub resolver: &'static str,
     pub ipv6: bool,
-    pub answer: r2k_core::dns::AddressReply,
+    pub answer: r2o_core::dns::AddressReply,
 }
 
 pub(crate) async fn protected_address_replies(domain: &str, tls: &DohTls) -> Vec<ProtectedReply> {
@@ -455,10 +455,10 @@ pub(crate) async fn protected_address_replies(domain: &str, tls: &DohTls) -> Vec
     futures_util::future::join_all(DOH_ENDPOINTS.iter().flat_map(|endpoint| {
         let outbound = &outbound;
         [1, 28].map(move |qtype| async move {
-            let query = r2k_core::dns::build_address_query(rand::random(), domain, qtype).ok()?;
+            let query = r2o_core::dns::build_address_query(rand::random(), domain, qtype).ok()?;
             let wire = query_wire(tls, endpoint, &query, outbound).await.ok()?;
             let answer =
-                r2k_core::dns::parse_address_reply_with_aliases(&wire, &query, domain).ok()?;
+                r2o_core::dns::parse_address_reply_with_aliases(&wire, &query, domain).ok()?;
             Some(ProtectedReply {
                 resolver: endpoint.host,
                 ipv6: qtype == 28,
@@ -592,9 +592,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d2o_route_dns_public_ip_filter_matches_shared_vectors() {
+    async fn route_dns_public_ip_filter_matches_shared_vectors() {
         let mut output = String::new();
-        for line in include_str!("../tests/fixtures/d2o_route_dns_public_ips.tsv").lines() {
+        for line in include_str!("../tests/fixtures/route_dns_public_ips.tsv").lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;

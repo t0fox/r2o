@@ -1,6 +1,5 @@
 #!/bin/sh
-# Сторож проверяет локальную готовность r2o-telegram по heartbeat-файлу,
-# а не доступность внешнего сайта (контракт D2O d2k-tg-watchdog.sh).
+# Сторож проверяет процесс и готовность его слушателя по heartbeat-файлу.
 set -u
 umask 077
 
@@ -14,7 +13,7 @@ CONF=${R2O_CONFIG:-$ROOT/config}
 RUNTIME=${R2O_RUNTIME_DIR:-/tmp/r2o}
 STATE_DIR=${STATE_DIR:-$ROOT/state}
 INIT=${TG_WATCHDOG_INIT:-${R2O_INIT:-/opt/etc/init.d/S99r2o}}
-HEALTH=${TG_WATCHDOG_HEALTH:-$RUNTIME/d2ktg.health}
+HEALTH=${TG_WATCHDOG_HEALTH:-$RUNTIME/r2o-telegram.health}
 STATE=${TG_WATCHDOG_STATE:-$STATE_DIR/telegram-health.failures}
 RESTARTS=${TG_WATCHDOG_RESTARTS:-$STATE_DIR/telegram-health.restarts}
 LIMITED=${TG_WATCHDOG_LIMITED:-$STATE_DIR/telegram-health.restart-limited}
@@ -59,8 +58,15 @@ telegram_configured() {
 }
 
 health_is_fresh() {
-    [ -r "$HEALTH" ] || return 1
-    IFS=' ' read -r magic pid start_ticks heartbeat_ms boot_id _release_id wire _peer _connected ready _external < "$HEALTH" || return 1
+    heartbeat_file=$HEALTH
+    if [ "$heartbeat_file" = "$RUNTIME/d2ktg.health" ] && [ -r "$RUNTIME/r2o-telegram.health" ]; then
+        heartbeat_file=$RUNTIME/r2o-telegram.health
+    fi
+    if [ ! -r "$heartbeat_file" ] && [ -z "${TG_WATCHDOG_HEALTH:-}" ]; then
+        heartbeat_file=$RUNTIME/d2ktg.health
+    fi
+    [ -r "$heartbeat_file" ] || return 1
+    IFS=' ' read -r magic pid start_ticks heartbeat_ms boot_id _release_id wire _peer _connected ready _external < "$heartbeat_file" || return 1
     [ "$magic" = D2KH1 ] && [ "$ready" = 1 ] || return 1
     is_uint "$pid" && [ "$pid" -gt 1 ] || return 1
     is_uint "$start_ticks" && is_uint "$heartbeat_ms" || return 1

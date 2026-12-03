@@ -1,5 +1,5 @@
 use crate::engine::WirePacket;
-use r2k_core::packet::PacketView;
+use r2o_core::packet::PacketView;
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
@@ -496,7 +496,7 @@ fn flow_identity(packet: &[u8]) -> Option<(FlowKey, u8, u8)> {
 mod tests {
     use super::ScheduledQueue;
     use crate::engine::WirePacket;
-    use r2k_core::plan::EmitKind;
+    use r2o_core::plan::EmitKind;
     use std::time::{Duration, Instant};
 
     fn udp_packet(source_port: u16, destination_port: u16, reverse: bool) -> Vec<u8> {

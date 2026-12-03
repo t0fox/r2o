@@ -2301,7 +2301,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "r2k-core"
+name = "r2o-core"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
@@ -2333,7 +2333,7 @@ dependencies = [
  "memchr",
  "proptest",
  "quinn",
- "r2k-core",
+ "r2o-core",
  "r2o-datapath",
  "r2o-manager",
  "r2o-panel",
@@ -2358,7 +2358,7 @@ dependencies = [
  "etherparse",
  "libc",
  "proptest",
- "r2k-core",
+ "r2o-core",
  "serde_json",
  "sha2 0.10.9",
 ]
@@ -2371,7 +2371,7 @@ dependencies = [
  "flate2",
  "libc",
  "lzma-rust2",
- "r2k-core",
+ "r2o-core",
  "ring",
  "rustls",
  "serde",
@@ -2393,7 +2393,7 @@ dependencies = [
  "oxc_minifier",
  "oxc_parser",
  "oxc_span",
- "r2k-core",
+ "r2o-core",
  "serde_json",
  "time",
  "zopfli",
@@ -2419,7 +2419,7 @@ dependencies = [
  "http",
  "httparse",
  "libc",
- "r2k-core",
+ "r2o-core",
  "rand 0.9.5",
  "rcgen",
  "ring",

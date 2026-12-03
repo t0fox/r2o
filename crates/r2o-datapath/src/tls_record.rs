@@ -1,6 +1,6 @@
-use r2k_core::packet::PacketView;
-use r2k_core::tls::ClientHelloRecordSplit;
-use r2k_core::wire::finish_tcp_replacement;
+use r2o_core::packet::PacketView;
+use r2o_core::tls::ClientHelloRecordSplit;
+use r2o_core::wire::finish_tcp_replacement;
 
 const HEADER_LEN: u32 = ClientHelloRecordSplit::HEADER_LEN as u32;
 const ACK: u8 = 0x10;
@@ -219,7 +219,7 @@ fn after(left: u32, right: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r2k_core::wire::tcp_checksum_ok;
+    use r2o_core::wire::tcp_checksum_ok;
 
     fn hello() -> Vec<u8> {
         let handshake =

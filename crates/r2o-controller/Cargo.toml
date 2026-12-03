@@ -2,10 +2,11 @@
 name = "r2o-controller"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Адаптивный контроллер и каталог решений r2o"
 
 [dependencies]
-r2k-core = { package = "r2k-core", path = "../r2k-core" }
+r2o-core = { package = "r2o-core", path = "../r2o-core" }
 r2o-datapath = { package = "r2o-datapath", path = "../r2o-datapath" }
 r2o-manager = { path = "../r2o-manager" }
 r2o-panel = { path = "../r2o-panel" }

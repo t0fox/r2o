@@ -25,7 +25,7 @@ HTTP_KEEPALIVE_PORTS=80
 DNS_PORTS=53,853
 # Числовые адреса DNS с портом через пробел. Для TCP — префикс tcp://. Пусто — отключено.
 DNS_DISCOVERY_ENDPOINTS=
-D2K_GATE=
+R2O_GATE=
 PANEL_LISTEN=127.0.0.1:8090
 TG_ENABLED=1
 TG_MODE=local

@@ -82,7 +82,7 @@ IPv4 и IPv6. Происхождение реализации указано в
 | --- | --- |
 | `cargo fmt --check`, `git diff --check` | Прошли |
 | `cargo check --locked --workspace --all-targets` | Прошла |
-| `cargo test --locked -p r2k-core -p r2o-controller -p r2o-datapath --all-targets` | 2272 прошли, 77 помечены `ignored` |
+| `cargo test --locked -p r2o-core -p r2o-controller -p r2o-datapath --all-targets` | 2272 прошли, 77 помечены `ignored` |
 | TCP loopback с rustls | Завершённые TLS 1.2 и 1.3 через IPv4 и IPv6, с ALPN и без SNI и HTTP |
 | NFQUEUE с OpenSSL на паре veth | Оба процесса R2O выбрали IP сервера для TLS без SNI на порту 44443 по IPv4 и IPv6 |
 | `scripts/test-nfq-netns.sh` | На базовом и изменённом деревьях падает один и тот же сценарий разделения неполного именного ClientHello на границе SNI |

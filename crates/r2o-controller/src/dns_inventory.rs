@@ -1,4 +1,4 @@
-use r2k_core::dns_config::{self, DNS_SERVICE_MAX, DnsService, dns_uri_parse};
+use r2o_core::dns_config::{self, DNS_SERVICE_MAX, DnsService, dns_uri_parse};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

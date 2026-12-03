@@ -340,7 +340,7 @@ def main() -> int:
         raise SystemExit("qemu-system-aarch64 and qemu-img are required in WSL")
     controller = binary_dir / "r2o-controller"
     datapath = binary_dir / "r2o-datapath"
-    seed = repo / "crates" / "r2o-controller" / "tests" / "fixtures" / "d2o_catalog_sync_wire.json"
+    seed = repo / "crates" / "r2o-controller" / "tests" / "fixtures" / "catalog_sync_wire.json"
     apk_queue = image_dir / "kmod-nfnetlink-queue-6.12.94-r1.apk"
     apk_nft_queue = image_dir / "kmod-nft-queue-6.12.94-r1.apk"
     for path, label in [(controller, "controller"), (datapath, "datapath"), (seed, "catalog fixture"), (apk_queue, "NFQUEUE module"), (apk_nft_queue, "nft queue module")]:
@@ -353,7 +353,7 @@ def main() -> int:
     artifacts.mkdir(parents=True, exist_ok=True)
     overlay = artifacts / "overlay.cpio"
     disk = artifacts / "persistent-rootfs.qcow2"
-    # Match the production donor import: the fixture's first plan directive changes from D2K to R2O.
+    # The importer normalizes the first plan directive.
     catalog = json.loads(seed.read_text(encoding="utf-8"))
     box = catalog["boxes"][0]
     box["plans"].append(
@@ -412,7 +412,7 @@ def main() -> int:
     subprocess.run([qemu_img, "create", "-f", "qcow2", "-F", "raw", "-b", str(rootfs), str(disk)], check=True)
     boot_once(qemu, kernel, overlay, disk, artifacts, "first")
     boot_once(qemu, kernel, overlay, disk, artifacts, "reboot")
-    print(f"D2O fixture: {seed}")
+    print(f"Catalog fixture: {seed}")
     print(f"Persistent OpenWrt disk overlay: {disk}")
     print(f"QEMU serial logs: {artifacts}")
     return 0

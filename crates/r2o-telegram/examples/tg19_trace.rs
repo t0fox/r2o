@@ -51,6 +51,6 @@ fn main() {
     }
     stats.record_route_failure(4, true, "cloudflare_worker", 4);
 
-    let snapshot = stats.d2o_snapshot();
+    let snapshot = stats.stats_snapshot();
     println!("{}", serde_json::to_string(&snapshot).unwrap());
 }

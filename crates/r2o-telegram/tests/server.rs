@@ -4,7 +4,7 @@ use r2o_telegram::config::Config;
 use r2o_telegram::server;
 
 #[tokio::test]
-async fn writes_d2o_health_file_before_listener_is_ready() {
+async fn writes_health_file_before_listener_is_ready() {
     let temp = std::env::temp_dir().join(format!(
         "r2o-tg-health-server-{}-{}",
         std::process::id(),
@@ -14,7 +14,7 @@ async fn writes_d2o_health_file_before_listener_is_ready() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&temp).unwrap();
-    let health_path = temp.join("d2ktg.health");
+    let health_path = temp.join("r2o-telegram.health");
     let stats_path = temp.join("stats.sock");
     let config = Config::try_from_cli_line(&format!(
         "--host 127.0.0.1 --port 0 --quiet --health-file {} --stats-socket-path {}",
@@ -66,7 +66,7 @@ async fn writes_d2o_health_file_before_listener_is_ready() {
 }
 
 #[tokio::test]
-async fn connection_limit_and_buffer_stats_match_d2o_contract() {
+async fn connection_limit_and_buffer_stats_match_contract() {
     let temp = std::env::temp_dir().join(format!(
         "r2o-tg-limits-server-{}-{}",
         std::process::id(),
@@ -114,7 +114,7 @@ async fn connection_limit_and_buffer_stats_match_d2o_contract() {
     let snapshot: serde_json::Value = serde_json::from_slice(&snapshot).unwrap();
     assert_eq!(
         snapshot["max_connections"],
-        r2o_telegram::limits::D2O_CONFIGURED_MAX_CONNECTIONS
+        r2o_telegram::limits::R2O_CONFIGURED_MAX_CONNECTIONS
     );
     assert!(snapshot["buffer_bytes_current"].is_u64());
     assert!(snapshot["buffer_bytes_peak"].is_u64());
@@ -126,7 +126,7 @@ async fn connection_limit_and_buffer_stats_match_d2o_contract() {
     assert_eq!(snapshot["route_cooldown_ms"], 30_000);
     assert_eq!(
         snapshot["max_wss_connections"],
-        r2o_telegram::limits::D2O_CONFIGURED_MAX_CONNECTIONS
+        r2o_telegram::limits::R2O_CONFIGURED_MAX_CONNECTIONS
     );
     assert!(snapshot["active_wss_connections"].is_u64());
     assert!(snapshot["connections_started"].is_u64());

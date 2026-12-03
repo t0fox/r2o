@@ -4,9 +4,9 @@ use crate::capture::{
     CaptureResult, CaptureStats, CaptureTable, TcpFlowKey, TcpHello, tcp_hello_from_bytes,
     tcp_http_hello_from_bytes,
 };
-use r2k_core::addr::Address;
-use r2k_core::control::{AppliedEvent, BindingContext, HttpPortalEvent, HttpResponseEvent};
-use r2k_core::packet::{PacketView, TcpSegmentView};
+use r2o_core::addr::Address;
+use r2o_core::control::{AppliedEvent, BindingContext, HttpPortalEvent, HttpResponseEvent};
+use r2o_core::packet::{PacketView, TcpSegmentView};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,7 @@ pub const HOLD_WAIT: Duration = Duration::from_millis(100);
 const HOLD_EARLY_WINDOW: u32 = 16_384;
 const SYN_TRACK_CAPACITY: usize = 1024;
 const SYN_TRACK_TTL: Duration = Duration::from_secs(120);
-/// C `D2K_HTTP80_IDLE_NS` (`datapath/include/d2k_http80.h:50`).
 const HTTP_FLOW_IDLE: Duration = Duration::from_secs(60);
-/// C `D2K_HTTP80_FLOWS=128` (`datapath/include/d2k_http80.h:40`).
 pub const HTTP_FLOW_CAPACITY: usize = 128;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,7 +112,7 @@ pub struct R2oHoldStats {
     pub pending: usize,
 }
 
-/// C `d2k_http80_stats` (`datapath/http80.c:100-115`): снимок счётчиков
+/// Снимок счётчиков
 /// HTTP/80, который C печатает в сводке (`d2kd.c:894-905`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct R2oHttp80Stats {
@@ -149,7 +147,7 @@ struct SynAnchor {
     saw_hello: bool,
     unassembled_reported: bool,
     controller_probe: bool,
-    r2o_http_requests: r2k_core::httpup::R2oHttpRequestSequence,
+    r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence,
 }
 
 struct HttpRequestFlow {
@@ -161,13 +159,13 @@ struct HttpRequestFlow {
     target: Vec<u8>,
     request_sequence: u32,
     request_end: u32,
-    request_stream: r2k_core::httpup::R2oHttpRequestStream,
+    request_stream: r2o_core::httpup::R2oHttpRequestStream,
     client_next: u32,
     next_known: bool,
     request_ms: u64,
     request_no: u64,
     applied: Option<AppliedEvent>,
-    response: r2k_core::http_response::HttpResponseParser,
+    response: r2o_core::http_response::HttpResponseParser,
     response_next: Option<u32>,
     acked_response: u32,
     body_start: Option<u32>,
@@ -264,7 +262,7 @@ impl HoldTable {
         self.stats
     }
 
-    /// C `d2k_http80_get_stats`: снимок счётчиков HTTP/80.
+    /// Снимок счётчиков HTTP/80.
     pub fn r2o_http80_stats(&self) -> R2oHttp80Stats {
         self.http80
     }
@@ -293,7 +291,7 @@ impl HoldTable {
 
     pub fn reject_http_response(
         &mut self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         request_no: u64,
     ) {
         if let Some(flow) = self
@@ -336,7 +334,7 @@ impl HoldTable {
 
     pub fn mark_http_response_answered(
         &mut self,
-        key: &[u8; r2k_core::control::KEY_LEN],
+        key: &[u8; r2o_core::control::KEY_LEN],
         request_no: u64,
     ) -> bool {
         let Some(flow) = self
@@ -351,7 +349,7 @@ impl HoldTable {
         true
     }
 
-    /// C `d2k_http80_swap` (`http80.c:527-545`): успешная замена помечает
+    /// Успешная замена помечает
     /// ответ и portal answered; отказ — `swap_failed`, поток остаётся
     /// INJECTED и получает обычный ACCEPT.
     pub fn r2o_apply_http_swap_result(
@@ -373,7 +371,7 @@ impl HoldTable {
         true
     }
 
-    /// C `d2k_http80_swap`: вердикт с заменой не принят — вставка ушла как есть.
+    /// Вердикт с заменой не принят — вставка ушла как есть.
     pub fn note_http_swap_failed(&mut self) {
         self.http80.swap_failed = self.http80.swap_failed.saturating_add(1);
     }
@@ -632,7 +630,7 @@ impl HoldTable {
         }
         let Some(anchor_index) = anchor_index else {
             if destination.port == 80 && !payload.is_empty() {
-                // C `d2k_http80_packet`: нагрузка клиента к :80 без потока.
+                // Нагрузка клиента к :80 без потока.
                 self.http80.untracked = self.http80.untracked.saturating_add(1);
             }
             if let Some(index) = slot_index {
@@ -735,7 +733,7 @@ impl HoldTable {
                     outcome: HoldOutcome::HttpResponse {
                         event: Box::new(http_response_event(
                             flow,
-                            r2k_core::control::HTTP_RETRY_BEFORE_RESPONSE,
+                            r2o_core::control::HTTP_RETRY_BEFORE_RESPONSE,
                             None,
                         )),
                         portal: None,
@@ -762,14 +760,14 @@ impl HoldTable {
             false
         };
         if r2o_http_request_candidate {
-            let complete = r2k_core::httpup::r2o_http_plan_request(payload).is_some();
+            let complete = r2o_core::httpup::r2o_http_plan_request(payload).is_some();
             if complete || !(allow_http || observe_http) || !incomplete_http_head(payload) {
                 self.syns[anchor_index]
                     .r2o_http_requests
                     .observe(tcp.sequence, payload);
             }
             if !complete && !incomplete_http_head(payload) {
-                // C `d2k_http80_packet`: request_prefix не разобрал запрос.
+                // Request_prefix не разобрал запрос.
                 self.http80.unparsed = self.http80.unparsed.saturating_add(1);
             }
             if !complete && payload.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -829,7 +827,7 @@ impl HoldTable {
                     self.capture.forget(&key);
                     if let Some(mut hello) = tcp_hello_from_bytes(key, &bytes) {
                         hello.note_client_side(view.src, tcp.source_port);
-                        hello.tcp_has_timestamp = r2k_core::packet::tcp_timestamp_metadata(
+                        hello.tcp_has_timestamp = r2o_core::packet::tcp_timestamp_metadata(
                             packet.get(tcp.options.clone()).unwrap_or_default(),
                         );
                         return FeedResult {
@@ -856,7 +854,7 @@ impl HoldTable {
                     self.syns[anchor_index]
                         .r2o_http_requests
                         .observe(sequence, &bytes);
-                    if let Some((host, path)) = r2k_core::httpup::request_target(&bytes) {
+                    if let Some((host, path)) = r2o_core::httpup::request_target(&bytes) {
                         self.remember_http_request(
                             key,
                             source,
@@ -949,7 +947,7 @@ impl HoldTable {
             }
             self.stats.mismatched = self.stats.mismatched.saturating_add(1);
             released.extend(self.remove_slot(index));
-            // C `d2k_hold_feed` (`hold.c:142-149`): после release_slot
+            // После release_slot
             // отпускает и ТЕКУЩИЙ несовместимый сегмент через тот же
             // release-колбэк. `release_original` сначала наблюдает его, затем
             // решает raw-возврат/ACCEPT — как для удержанных.
@@ -1025,7 +1023,7 @@ impl HoldTable {
             CaptureResult::Complete { sequence, bytes } => {
                 if self.slots[index].kind == HoldKind::Http
                     && observe_http
-                    && let Some((host, path)) = r2k_core::httpup::request_target(&bytes)
+                    && let Some((host, path)) = r2o_core::httpup::request_target(&bytes)
                 {
                     self.remember_http_request(
                         key,
@@ -1204,7 +1202,7 @@ impl HoldTable {
         released
     }
 
-    /// C `d2k_hold_next`: абсолютный ближайший deadline; `None` — слотов нет
+    /// Абсолютный ближайший deadline; `None` — слотов нет
     /// (C отдаёт 0).
     pub fn r2o_next_deadline(&self) -> Option<Instant> {
         self.slots.iter().map(|slot| slot.deadline).min()
@@ -1286,7 +1284,7 @@ impl HoldTable {
             saw_hello: false,
             unassembled_reported: false,
             controller_probe,
-            r2o_http_requests: r2k_core::httpup::R2oHttpRequestSequence::new(
+            r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence::new(
                 sequence.wrapping_add(1),
             ),
         };
@@ -1351,7 +1349,7 @@ impl HoldTable {
         } else {
             Vec::new()
         };
-        let mut request_stream = r2k_core::httpup::R2oHttpRequestStream::new(sequence);
+        let mut request_stream = r2o_core::httpup::R2oHttpRequestStream::new(sequence);
         let (client_next, next_known) = request_stream.feed_and_next_known(sequence, request);
         let replacement = HttpRequestFlow {
             key,
@@ -1368,7 +1366,7 @@ impl HoldTable {
             request_ms: monotonic_ms(),
             request_no,
             applied: None,
-            response: r2k_core::http_response::HttpResponseParser::new(
+            response: r2o_core::http_response::HttpResponseParser::new(
                 request.starts_with(b"HEAD "),
             ),
             response_next: previous
@@ -1450,7 +1448,7 @@ impl HoldTable {
             && (tcp.flags & 0x10 == 0 || tcp.acknowledgment == flow.client_next)
         {
             let (event, portal) =
-                finish_http_response(flow, r2k_core::control::HTTP_RESET_BEFORE_RESPONSE, None);
+                finish_http_response(flow, r2o_core::control::HTTP_RESET_BEFORE_RESPONSE, None);
             return Some((event, portal, None, None));
         }
         if tcp.acknowledgment != flow.request_end || tcp.flags & 0x04 != 0 {
@@ -1479,7 +1477,7 @@ impl HoldTable {
         if !had_headers
             && flow.response.headers_complete()
             && let Some(location) =
-                r2k_core::httpup::portal_location(&flow.host, flow.response.headers())
+                r2o_core::httpup::portal_location(&flow.host, flow.response.headers())
         {
             let portal = flow
                 .response_started
@@ -1494,7 +1492,7 @@ impl HoldTable {
                 });
             let redirect = portal.as_ref().and_then(|_| {
                 (flow.response_segments == 1)
-                    .then(|| r2k_core::httpup::redirect_https(&flow.host, &flow.target))
+                    .then(|| r2o_core::httpup::redirect_https(&flow.host, &flow.target))
                     .flatten()
             });
             let log = portal.as_ref().map(|_| {
@@ -1786,7 +1784,7 @@ fn r2o_http_target_ok(request: &[u8]) -> bool {
 
 fn incomplete_http_head(payload: &[u8]) -> bool {
     payload.first().is_some_and(u8::is_ascii_uppercase)
-        && r2k_core::httpup::request_host_range(payload).is_none()
+        && r2o_core::httpup::request_host_range(payload).is_none()
 }
 
 fn synthetic_packet(head: &[u8], hello: &[u8]) -> Option<Vec<u8>> {
@@ -1820,7 +1818,7 @@ mod tests {
         HoldOutcome, HoldTable, HttpRequestObservation,
     };
     use crate::capture::TcpFlowKey;
-    use r2k_core::addr::Address;
+    use r2o_core::addr::Address;
     use std::time::{Duration, Instant};
 
     fn tcp_packet(sequence: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
@@ -2203,7 +2201,7 @@ mod tests {
 
     #[test]
     fn hold_get_stats_returns_counter_snapshot_like_c() {
-        // C `d2k_hold_get_stats` копирует структуру: снимок не меняется
+        // Снимок не меняется
         // последующими операциями таблицы.
         let now = Instant::now();
         let mut hold = HoldTable::default();
@@ -2403,7 +2401,7 @@ mod tests {
         };
         assert!(result.released.is_empty());
         assert_eq!(hello.host.as_deref(), Some(b"example.test".as_slice()));
-        assert_eq!(hello.shape, r2k_core::control::SHAPE_HTTP);
+        assert_eq!(hello.shape, r2o_core::control::SHAPE_HTTP);
         assert_eq!(hold.r2o_capture_stats().tls_completed, 0);
         assert_eq!(
             hold.feed_observing(
@@ -2485,7 +2483,7 @@ mod tests {
             panic!("разделённый keep-alive-запрос после тела должен быть собран");
         };
         assert_eq!(ids, [60, 61]);
-        let view = r2k_core::packet::PacketView::parse(&packet).unwrap();
+        let view = r2o_core::packet::PacketView::parse(&packet).unwrap();
         let tcp = view.tcp_segment(&packet).unwrap();
         assert_eq!(tcp.sequence, sequence);
         assert_eq!(&packet[tcp.payload], request);
@@ -2507,18 +2505,18 @@ mod tests {
         let _ = hold.feed_observing(3, &request_packet, now, options);
 
         let request_end = 1001 + request.len() as u32;
-        let applied = r2k_core::control::AppliedEvent {
+        let applied = r2o_core::control::AppliedEvent {
             key: super::TcpFlowKey::from_packet(&request_packet)
                 .unwrap()
                 .wire_key(),
             plan_id: [0x11; 16],
             trial_id: [0x22; 16],
             execution_id: 7,
-            binding: r2k_core::control::BindingContext {
+            binding: r2o_core::control::BindingContext {
                 generation: 9,
                 kind: 1,
                 family: 4,
-                shape: r2k_core::control::SHAPE_HTTP,
+                shape: r2o_core::control::SHAPE_HTTP,
                 temporary: true,
                 epoch: [0x33; 16],
             },
@@ -2708,7 +2706,7 @@ mod tests {
         assert_eq!(event.code, 3);
         assert_eq!(
             redirect,
-            r2k_core::httpup::redirect_https(b"example.test", b"/path?q=1").unwrap()
+            r2o_core::httpup::redirect_https(b"example.test", b"/path?q=1").unwrap()
         );
         assert!(hold.mark_http_response_answered(&event.key, event.request_no));
         assert_eq!(
@@ -2899,15 +2897,15 @@ mod tests {
         let HoldOutcome::HttpResponse { event, .. } = response.outcome else {
             panic!("ожидался RST до ответа");
         };
-        assert_eq!(event.code, r2k_core::control::HTTP_RESET_BEFORE_RESPONSE);
+        assert_eq!(event.code, r2o_core::control::HTTP_RESET_BEFORE_RESPONSE);
         assert_eq!(event.path, b"/path");
         assert_eq!(event.body_bytes, 0);
-        let controller_event = r2k_core::control::Frame {
-            kind: r2k_core::control::EVENT_HTTP_EARLY_END,
+        let controller_event = r2o_core::control::Frame {
+            kind: r2o_core::control::EVENT_HTTP_EARLY_END,
             body: event.event_body().unwrap(),
         };
         assert_eq!(
-            r2k_core::control::decode_http_response(&controller_event)
+            r2o_core::control::decode_http_response(&controller_event)
                 .unwrap()
                 .code,
             event.code
@@ -2925,7 +2923,7 @@ mod tests {
         let HoldOutcome::HttpResponse { event, .. } = response.outcome else {
             panic!("ожидался повтор до ответа");
         };
-        assert_eq!(event.code, r2k_core::control::HTTP_RETRY_BEFORE_RESPONSE);
+        assert_eq!(event.code, r2o_core::control::HTTP_RETRY_BEFORE_RESPONSE);
         assert_eq!(event.request_no, 1);
         assert_eq!(
             repeat
@@ -3179,7 +3177,7 @@ mod tests {
     }
 
     #[test]
-    fn controller_probe_capture_counts_like_d2o_without_incomplete_diagnostics() {
+    fn controller_probe_capture_counts_without_incomplete_diagnostics() {
         let now = Instant::now();
         let options = HoldOptions {
             revision: 0,
@@ -3330,7 +3328,7 @@ mod tests {
         };
         assert_eq!(ids, [2, 3]);
         assert_eq!(&packet[40..], request);
-        assert!(r2k_core::httpup::request_host_range(&packet[40..]).is_some());
+        assert!(r2o_core::httpup::request_host_range(&packet[40..]).is_some());
     }
 
     fn trace_outcome(label: &str, result: &super::FeedResult) {
@@ -3354,7 +3352,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_hold_candidate_trace() {
+    fn hold_candidate_trace() {
         fn candidate(with_syn: bool, packet: &[u8]) -> u8 {
             let start = Instant::now();
             let options = HoldOptions {
@@ -4085,12 +4083,12 @@ mod tests {
             let key = crate::capture::TcpFlowKey::from_packet(&request_packet)
                 .unwrap()
                 .wire_key();
-            let applied = r2k_core::control::AppliedEvent {
+            let applied = r2o_core::control::AppliedEvent {
                 key,
                 plan_id: std::array::from_fn(|index| index as u8),
                 trial_id: std::array::from_fn(|index| 16 + index as u8),
                 execution_id: 777,
-                binding: r2k_core::control::BindingContext {
+                binding: r2o_core::control::BindingContext {
                     generation: 9,
                     kind: 1,
                     family: 4,

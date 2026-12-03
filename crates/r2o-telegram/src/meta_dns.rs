@@ -4,7 +4,7 @@ use crate::cf_proxy_doh::{doh_tls, interleave_addresses, protected_address_repli
 use crate::meta_edge::{META_HOSTS, MetaTls};
 use crate::meta_knowledge::{Address, DnsAliasPath, Knowledge};
 use futures_util::{StreamExt, stream};
-use r2k_core::meta::{product as meta_family, protection_enabled};
+use r2o_core::meta::{product as meta_family, protection_enabled};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{self, Write};
@@ -156,7 +156,7 @@ impl DirectMetaNetwork {
                 .contains(host)
     }
 
-    fn record_dns_aliases(&self, service: &str, ipv6: bool, answer: &r2k_core::dns::AddressReply) {
+    fn record_dns_aliases(&self, service: &str, ipv6: bool, answer: &r2o_core::dns::AddressReply) {
         if !answer
             .addresses
             .iter()
@@ -403,7 +403,7 @@ impl MetaNetwork for DirectMetaNetwork {
             for (host, replies) in fallback {
                 let ips = results.entry(host.clone()).or_default();
                 for (ipv6, addresses, aliases, provider) in replies {
-                    let reply = r2k_core::dns::AddressReply { addresses, aliases };
+                    let reply = r2o_core::dns::AddressReply { addresses, aliases };
                     self.record_dns_aliases(&host, ipv6, &reply);
                     for ip in reply.addresses {
                         if self.accepts_resolver_candidate(ip)
@@ -493,13 +493,13 @@ fn local_dns_resolver() -> Option<std::net::SocketAddr> {
 async fn system_address_replies(
     resolver: Option<std::net::SocketAddr>,
     host: &str,
-) -> (Vec<(bool, r2k_core::dns::AddressReply)>, bool) {
+) -> (Vec<(bool, r2o_core::dns::AddressReply)>, bool) {
     let Some(resolver) = resolver else {
         return (Vec::new(), false);
     };
     let lookup = |qtype| async move {
         tokio::time::timeout(Duration::from_millis(750), async {
-            let query = r2k_core::dns::build_address_query(rand::random(), host, qtype).ok()?;
+            let query = r2o_core::dns::build_address_query(rand::random(), host, qtype).ok()?;
             let bind = if resolver.is_ipv6() {
                 "[::]:0"
             } else {
@@ -513,7 +513,7 @@ async fn system_address_replies(
             let mut wire = [0; 4096];
             let received = socket.recv(&mut wire).await.ok()?;
             let answer =
-                r2k_core::dns::parse_address_reply_with_aliases(&wire[..received], &query, host);
+                r2o_core::dns::parse_address_reply_with_aliases(&wire[..received], &query, host);
             Some((qtype == 28, answer))
         })
         .await
@@ -525,7 +525,7 @@ async fn system_address_replies(
     let name_not_found = replies
         .iter()
         .flatten()
-        .any(|(_, answer)| matches!(answer, Err(r2k_core::dns::DnsError::NameNotFound)));
+        .any(|(_, answer)| matches!(answer, Err(r2o_core::dns::DnsError::NameNotFound)));
     let addresses = replies
         .into_iter()
         .flatten()
@@ -1494,8 +1494,8 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
     if !protection_enabled(&state) {
         return Err("Meta Protection выключена".into());
     }
-    let check_pid = runtime.join(r2k_core::meta::CHECK_PID_FILE);
-    let check_stage = runtime.join(r2k_core::meta::CHECK_STAGE_FILE);
+    let check_pid = runtime.join(r2o_core::meta::CHECK_PID_FILE);
+    let check_stage = runtime.join(r2o_core::meta::CHECK_STAGE_FILE);
     let _check = atomic_write(&check_pid, format!("{}\n", std::process::id()).as_bytes())
         .map(|()| {
             write_check_stage(&check_stage, "preparing", &paths.log);
@@ -1513,7 +1513,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
     let mut knowledge = Knowledge::load(&state);
     knowledge.retire_obsolete_bootstrap_hosts();
     knowledge.publish_summary(&state)?;
-    let disabled = r2k_core::meta::disabled_products(&state);
+    let disabled = r2o_core::meta::disabled_products(&state);
     if !disabled.is_empty() {
         let mut cleanup = MetaDnsManager::from_system(DirectMetaNetwork::new(None), paths.clone());
         let inactive = |host: &str| is_disabled_host(&disabled, host);
@@ -1782,7 +1782,7 @@ pub fn remove_from_env() -> Result<(), String> {
 }
 
 fn is_disabled_host(disabled: &[&str], host: &str) -> bool {
-    r2k_core::meta::product(host).is_some_and(|name| disabled.contains(&name))
+    r2o_core::meta::product(host).is_some_and(|name| disabled.contains(&name))
 }
 
 fn clear_pin_status(knowledge: &mut Knowledge, matches: impl Fn(&str) -> bool) {
@@ -1799,10 +1799,10 @@ pub fn set_product_from_env(product: &str, mode: &str) -> Result<(), String> {
     let paths = MetaDnsPaths::from_env();
     let (state, _) = state_dirs(&paths);
     let marker =
-        r2k_core::meta::product_marker(&state, product).ok_or("неизвестный сервис Meta")?;
+        r2o_core::meta::product_marker(&state, product).ok_or("неизвестный сервис Meta")?;
     let _lock = state_lock(&state)?;
     let mut knowledge = Knowledge::load(&state);
-    let matches = |host: &str| r2k_core::meta::product(host) == Some(product);
+    let matches = |host: &str| r2o_core::meta::product(host) == Some(product);
     match mode {
         "on" => {
             if marker.exists() {
@@ -1873,7 +1873,7 @@ pub async fn run_scheduler() -> Result<(), String> {
     let mut lists = crate::list_update::ListUpdater::from_env();
     let meta_disabled = std::env::var("R2O_META_DNS_DISABLED").as_deref() == Ok("1");
     let refresh_requested = runtime.join("meta-list-refresh.request");
-    let list_status = runtime.join(r2k_core::meta::LIST_STATUS_FILE);
+    let list_status = runtime.join(r2o_core::meta::LIST_STATUS_FILE);
     let recheck = tokio::sync::Notify::new();
     let mut sync = Box::pin(async {
         let mut next = tokio::time::Instant::now();
@@ -1930,7 +1930,7 @@ pub async fn run_scheduler() -> Result<(), String> {
 }
 
 fn should_restore_hosts(hosts_missing: bool, state: &Path) -> bool {
-    hosts_missing && r2k_core::meta::disabled_products(state).len() < r2k_core::meta::PRODUCTS.len()
+    hosts_missing && r2o_core::meta::disabled_products(state).len() < r2o_core::meta::PRODUCTS.len()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3642,15 +3642,15 @@ esac
         let state = paths.r2o_dir.join("state");
         assert!(should_restore_hosts(true, &state));
         assert!(!should_restore_hosts(false, &state));
-        for product in r2k_core::meta::PRODUCTS {
+        for product in r2o_core::meta::PRODUCTS {
             atomic_write(
-                &r2k_core::meta::product_marker(&state, product).unwrap(),
+                &r2o_core::meta::product_marker(&state, product).unwrap(),
                 b"0\n",
             )
             .unwrap();
         }
         assert!(!should_restore_hosts(true, &state));
-        std::fs::remove_file(r2k_core::meta::product_marker(&state, "instagram").unwrap()).unwrap();
+        std::fs::remove_file(r2o_core::meta::product_marker(&state, "instagram").unwrap()).unwrap();
         assert!(should_restore_hosts(true, &state));
         std::fs::remove_dir_all(paths.r2o_dir).unwrap();
     }
@@ -4093,7 +4093,7 @@ esac
     }
 
     #[test]
-    fn scheduler_offset_parser_matches_d2o_shell_patterns() {
+    fn scheduler_offset_parser_shell_patterns() {
         for (stored, want) in [
             ("v2 0", Some(0)),
             ("v2 9", Some(9)),

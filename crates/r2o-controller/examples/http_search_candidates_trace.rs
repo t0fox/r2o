@@ -1,9 +1,7 @@
-//! Трасса C/Rust differential: список кандидатов HTTP-поиска, stable id,
-//! имена исходов. Печатает ровно те же строки, что C-оракул.
+//! Кандидаты HTTP-поиска, их идентификаторы и названия исходов.
 
 use r2o_controller::http_search::{
-    R2oHsAnswer, candidate_text, d2k_hs_answer_name, d2k_hs_candidate_count, d2k_hs_candidate_key,
-    d2k_stable_id,
+    R2oHsAnswer, answer_name, candidate_count, candidate_key_at, candidate_text, http_plan_id,
 };
 
 fn hex(id: &[u8; 16]) -> String {
@@ -11,28 +9,28 @@ fn hex(id: &[u8; 16]) -> String {
 }
 
 fn main() {
-    println!("count={}", d2k_hs_candidate_count());
-    for index in 0..d2k_hs_candidate_count() {
+    println!("count={}", candidate_count());
+    for index in 0..candidate_count() {
         println!(
             "candidate {index}={}",
-            d2k_hs_candidate_key(index).unwrap_or_default()
+            candidate_key_at(index).unwrap_or_default()
         );
     }
     println!(
         "candidate out_of_range={}",
-        if d2k_hs_candidate_key(d2k_hs_candidate_count()).is_some() {
+        if candidate_key_at(candidate_count()).is_some() {
             "some"
         } else {
             "null"
         }
     );
 
-    println!("stable split={}", hex(&d2k_stable_id("split")));
-    println!("stable disorder={}", hex(&d2k_stable_id("disorder")));
-    println!("stable fake-badsum={}", hex(&d2k_stable_id("fake-badsum")));
+    println!("stable split={}", hex(&http_plan_id("split")));
+    println!("stable disorder={}", hex(&http_plan_id("disorder")));
+    println!("stable fake-badsum={}", hex(&http_plan_id("fake-badsum")));
     println!(
         "stable fake-spec={}",
-        hex(&d2k_stable_id("fake:ttl=5+badsum"))
+        hex(&http_plan_id("fake:ttl=5+badsum"))
     );
 
     let plan_id: [u8; 16] = std::array::from_fn(|index| index as u8);
@@ -48,8 +46,7 @@ fn main() {
         match candidate_text(key, Some(&plan_id)) {
             Some(text) => {
                 println!("plan {key} rc=0");
-                // C-оракул пишет `d2k-plan`; бренд R2O — осознанное отличие.
-                print!("{}", text.replacen("r2o-plan", "d2k-plan", 1));
+                print!("{text}");
             }
             None => println!("plan {key} rc=-1"),
         }
@@ -70,6 +67,6 @@ fn main() {
         R2oHsAnswer::Unknown,
     ];
     for (index, answer) in answers.iter().enumerate() {
-        println!("answer {index}={}", d2k_hs_answer_name(*answer));
+        println!("answer {index}={}", answer_name(*answer));
     }
 }

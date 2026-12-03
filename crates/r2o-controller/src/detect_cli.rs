@@ -1,4 +1,4 @@
-//! Detect-совместимый CLI `d2k-detect classify` (`detect/main.c` донора a378).
+//! Параметры командной строки для диагностики соединений.
 //!
 //! Здесь перенесены точные тексты `print_json`/`print_human`, разбор флагов
 //! и коды возврата C-инструмента. Контроллер `main.rs` не используется:
@@ -13,9 +13,9 @@ use crate::classify::{
     run_with_backend_progress,
 };
 
-/// C `D2K_BYPASS_MARK` (`detect/include/d2k_detect.h:34`).
-const D2K_BYPASS_MARK: u32 = 0x4000_0000;
-const D2K_SKIP_MAX: usize = 32;
+/// C `R2O_BYPASS_MARK` (`detect/include/d2k_detect.h:34`).
+const R2O_BYPASS_MARK: u32 = 0x4000_0000;
+const R2O_SKIP_MAX: usize = 32;
 
 struct DetectOptions {
     repeats: usize,
@@ -48,7 +48,7 @@ impl Default for DetectOptions {
             control: None,
             control_vouched: false,
             no_raw: false,
-            mark: D2K_BYPASS_MARK,
+            mark: R2O_BYPASS_MARK,
             allow_loopback: false,
             json: false,
             dump_trigger: false,
@@ -96,7 +96,7 @@ impl DetectError {
 
 fn usage(out: &mut String) {
     out.push_str(
-        "d2k-detect classify <host:port> [флаги]\n\n  --sni ИМЯ          собрать триггер как ClientHello с этим именем\n  --raw HEX          триггер шестнадцатеричной строкой (для не-TLS протоколов)\n  --repeats N        повторов на зонд; вердикт только при единогласии (3)\n  --timeout MS       сколько ждать ответа (6000)\n  --only ИМЯ         прогнать только эту гипотезу (для отладки зондов)\n  --skip ИМЯ         не пробовать эту гипотезу (можно повторять)\n  --control-sni ИМЯ  имя для контрольного зонда; сервер обязан его обслуживать\n  --white ИМЯ        ECH-приманка вопроса «приветствие под меткой» — то же\n                     белое имя, что даёт планировщик (net.name или hcaptcha.com)\n  --control-raw HEX  байты контрольного зонда шестнадцатеричной строкой.\n                     Нужен сверке: контроль — такой же ВХОД замера, как триггер,\n                     и гипотезы с приманкой берут длину перекрытия равной его длине\n  --hello modern|legacy   какое приветствие TLS мерить\n  --no-raw           выключить сырые зонды\n  --mark HEX         метка SO_MARK для всех зондов (умолчание 0x40000000 — z2k).\n                     У d2k метка своя, её задаёт --mark датапату: с чужой зонд\n                     пойдёт ЧЕРЕЗ наш обход и замерит его, а не коробку\n  --allow-loopback   снять защиту от цели на localhost (для стенда)\n  --json             выдать результат как JSON\n  --progress         печатать каждый зонд по мере готовности.\n                     Трасса печатается в конце, а поиск на трудной цели идёт\n                     десятки минут: без этого «идёт» не отличить от «висит»\n  --dump-trigger     напечатать байты триггера hex и выйти\n                     (тем же hex кормится эталон: z2k-detect classify -raw ...,\n                      только так сверка меряет АЛГОРИТМ, а не разные приветствия)\n",
+        "r2o-detect classify <host:port> [флаги]\n\n  --sni ИМЯ          собрать триггер как ClientHello с этим именем\n  --raw HEX          триггер шестнадцатеричной строкой (для не-TLS протоколов)\n  --repeats N        повторов на зонд; вердикт только при единогласии (3)\n  --timeout MS       сколько ждать ответа (6000)\n  --only ИМЯ         прогнать только эту гипотезу (для отладки зондов)\n  --skip ИМЯ         не пробовать эту гипотезу (можно повторять)\n  --control-sni ИМЯ  имя для контрольного зонда; сервер обязан его обслуживать\n  --white ИМЯ        ECH-приманка вопроса «приветствие под меткой» — то же\n                     белое имя, что даёт планировщик (net.name или hcaptcha.com)\n  --control-raw HEX  байты контрольного зонда шестнадцатеричной строкой.\n                     Нужен сверке: контроль — такой же ВХОД замера, как триггер,\n                     и гипотезы с приманкой берут длину перекрытия равной его длине\n  --hello modern|legacy   какое приветствие TLS мерить\n  --no-raw           выключить сырые зонды\n  --mark HEX         метка SO_MARK для всех зондов (умолчание 0x40000000 — z2k).\n                     У d2k метка своя, её задаёт --mark датапату: с чужой зонд\n                     пойдёт ЧЕРЕЗ наш обход и замерит его, а не коробку\n  --allow-loopback   снять защиту от цели на localhost (для стенда)\n  --json             выдать результат как JSON\n  --progress         печатать каждый зонд по мере готовности.\n                     Трасса печатается в конце, а поиск на трудной цели идёт\n                     десятки минут: без этого «идёт» не отличить от «висит»\n  --dump-trigger     напечатать байты триггера hex и выйти\n                     (тем же hex кормится эталон: z2k-detect classify -raw ...,\n                      только так сверка меряет АЛГОРИТМ, а не разные приветствия)\n",
     );
 }
 
@@ -586,7 +586,7 @@ fn parse_options(
     address: &str,
 ) -> Result<(DetectOptions, Trigger), DetectError> {
     let mut options = DetectOptions {
-        // C `d2k_opts_defaults`: нули заменяются значениями по умолчанию.
+        // Нули заменяются значениями по умолчанию.
         repeats: 0,
         timeout: Duration::ZERO,
         write_gap: Duration::ZERO,
@@ -648,7 +648,7 @@ fn parse_options(
             }
             "--skip" => {
                 let value = next(index)?.to_owned();
-                if options.skip_poisons.len() < D2K_SKIP_MAX {
+                if options.skip_poisons.len() < R2O_SKIP_MAX {
                     options.skip_poisons.push(value);
                 }
                 index += 2;
@@ -751,7 +751,7 @@ fn parse_options(
     Ok((options, trigger))
 }
 
-/// C `main`: `d2k-detect classify <host:port> [флаги]`.
+/// Разобрать аргументы `r2o-detect classify <host:port> [флаги]`.
 pub fn run(
     arguments: &[OsString],
     stdout: &mut impl std::io::Write,
@@ -796,7 +796,7 @@ pub fn run(
         options.long_gap = Duration::from_millis(700);
     }
     if options.mark == 0 {
-        options.mark = D2K_BYPASS_MARK;
+        options.mark = R2O_BYPASS_MARK;
     }
     let started = Instant::now();
     let progress_enabled = options.progress;

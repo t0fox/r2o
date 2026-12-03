@@ -3,12 +3,12 @@ const R2O_TLS13_CLIENT_HELLO_MAX: usize = 4096;
 /// d2o records the peer name separately and does not gate the TLS result on
 /// certificate trust or handshake-signature verification.
 #[derive(Debug)]
-struct R2oD2oServerCertVerifier {
+struct R2oServerCertVerifier {
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
     verify_finished: bool,
 }
 
-impl rustls::client::danger::ServerCertVerifier for R2oD2oServerCertVerifier {
+impl rustls::client::danger::ServerCertVerifier for R2oServerCertVerifier {
     fn verify_server_cert(
         &self,
         _end_entity: &rustls::pki_types::CertificateDer<'_>,
@@ -132,7 +132,7 @@ fn r2o_tls_client_connection_with_alpn_mode(
         &[&rustls::version::TLS13, &rustls::version::TLS12][..]
     };
     let mut provider = rustls::crypto::ring::default_provider();
-    let verifier = R2oD2oServerCertVerifier {
+    let verifier = R2oServerCertVerifier {
         algorithms: provider.signature_verification_algorithms.clone(),
         verify_finished: address_probe || sni_offset.is_some(),
     };
@@ -178,7 +178,7 @@ fn r2o_tls_client_connection_with_alpn_mode(
 /// Вернуть список клиента, если он отсутствует или не содержит HTTP поверх TLS.
 /// `Some([])` означает ClientHello без ALPN; ошибочная форма и HTTP-протоколы
 /// оставляют прежнюю HTTP-проверку.
-/// C `d2k_alpn_is_http`: три HTTP-протокола в списке ALPN.
+/// Три HTTP-протокола в списке ALPN.
 fn alpn_is_http(name: &[u8]) -> bool {
     matches!(name, b"http/1.1" | b"http/1.0" | b"h2")
 }
@@ -238,7 +238,7 @@ fn r2o_tls_client_hello_alpn_inner(
 /// Отсутствие SNI подтверждается обходом всех расширений: повреждённое
 /// server_name нельзя принять за адресный ClientHello.
 pub(crate) fn r2o_tls_client_hello_without_sni(client_hello: &[u8]) -> bool {
-    r2k_core::control::valid_no_sni_client_hello(client_hello)
+    r2o_core::control::valid_no_sni_client_hello(client_hello)
 }
 
 fn r2o_tls_client_hello_extension<'a>(
@@ -278,7 +278,7 @@ fn r2o_tls_client_hello_extensions(client_hello: &[u8], exact: bool) -> Option<&
     offset = r2o_tls_skip_vector(client_hello, offset, end, 2)?;
     offset = r2o_tls_skip_vector(client_hello, offset, end, 1)?;
     if offset == end {
-        // C `d2k_hello_alpn`: расширений нет вовсе — rc 0, клиент без ALPN.
+        // Расширений нет вовсе — rc 0, клиент без ALPN.
         return Some(&[]);
     }
     let (extensions_length, extensions_start) = r2o_tls_u16(client_hello, offset, end)?;
@@ -305,7 +305,7 @@ pub fn r2o_tls_replay_client_hello(
     if crate::tls12::r2o_tls12_write_all(stream, client_hello).is_err() {
         return Ok(false);
     }
-    // C `d2k_verify_replay_on` (`core/verify.c:1530-1549`): ServerHello
+    // ServerHello
     // узнаётся по шести байтам записи (`22 03 03 00 01 02`), а не разбором
     // TLS1.3-расширений. Закрытого ключа клиента нет, поэтому глубже
     // доказательство и не идёт.
@@ -345,7 +345,7 @@ fn r2o_tls_be16(bytes: &[u8], offset: usize) -> Option<u16> {
     ]))
 }
 
-/// C `d2k_t13_sh_version`: версия ServerHello из supported_versions.
+/// Версия ServerHello из supported_versions.
 #[cfg(test)]
 fn r2o_t13_sh_version(server_hello: &[u8]) -> u16 {
     let mut cursor = 4 + 2 + 32;
@@ -388,7 +388,7 @@ fn r2o_t13_sh_version(server_hello: &[u8]) -> u16 {
     legacy
 }
 
-/// C `d2k_t13_sh_parse`: cipher 0x1301 и X25519 key_share.
+/// Cipher 0x1301 и X25519 key_share.
 #[cfg(test)]
 fn r2o_t13_sh_parse(server_hello: &[u8]) -> Result<[u8; 32], String> {
     if server_hello.len() < 4 {
@@ -444,7 +444,7 @@ fn r2o_t13_sh_parse(server_hello: &[u8]) -> Result<[u8; 32], String> {
     Err("сервер не прислал ключ X25519 — TLS 1.3 не согласован".into())
 }
 
-/// C `d2k_t13_flight_next`: следующее handshake-сообщение флайта.
+/// Следующее handshake-сообщение флайта.
 #[cfg(test)]
 fn r2o_t13_flight_next<'a>(buffer: &'a [u8], offset: &mut usize) -> Option<(u8, &'a [u8])> {
     let start = *offset;
@@ -519,7 +519,7 @@ fn r2o_hkdf_expand_label(
     Some(output)
 }
 
-/// C `d2k_t13_derive_secret`: Derive-Secret с Transcript-Hash.
+/// Derive-Secret с Transcript-Hash.
 pub fn r2o_t13_derive_secret(secret: &[u8; 32], label: &str, messages: &[u8]) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
 
@@ -529,7 +529,7 @@ pub fn r2o_t13_derive_secret(secret: &[u8; 32], label: &str, messages: &[u8]) ->
         .ok()
 }
 
-/// C `d2k_t13_schedule_hs`: early→handshake secret, c/s hs traffic.
+/// Early→handshake secret, c/s hs traffic.
 pub fn r2o_t13_schedule_hs(
     shared: &[u8; 32],
     transcript: &[u8],
@@ -543,7 +543,7 @@ pub fn r2o_t13_schedule_hs(
     Some((client, server, handshake))
 }
 
-/// C `d2k_t13_schedule_ap`: master secret, c/s ap traffic.
+/// Master secret, c/s ap traffic.
 pub fn r2o_t13_schedule_ap(
     handshake: &[u8; 32],
     transcript: &[u8],
@@ -556,7 +556,7 @@ pub fn r2o_t13_schedule_ap(
     Some((client, server))
 }
 
-/// C `d2k_t13_finished_mac`: Finished MAC над Transcript-Hash.
+/// Finished MAC над Transcript-Hash.
 pub fn r2o_t13_finished_mac(secret: &[u8; 32], transcript: &[u8]) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
 
@@ -587,9 +587,9 @@ fn r2o_tls_skip_vector(bytes: &[u8], offset: usize, end: usize, prefix: usize) -
     (vector_end <= end).then_some(vector_end)
 }
 
-/// Создать TLS 1.3 измерительное соединение с ECH по правилам d2o.
+/// Создать TLS 1.3 измерительное соединение с ECH.
 ///
-/// C `d2k_tls_connect_ech`: origin и конфигурация обязательны, `client_alpn=0`
+/// Origin и конфигурация обязательны, `client_alpn=0`
 /// (то есть `http/1.1`), TLS 1.2 не предлагается. C `d2k_t13_ech_build`
 /// оставляет в ECH-приветствии одну группу X25519 и один шифр 0x1301 —
 /// ровно их ждёт `d2k_t13_sh_parse`, поэтому rustls получает тот же набор.
@@ -614,7 +614,7 @@ pub(crate) fn r2o_tls_ech_connection(
     }
     let mut provider = rustls::crypto::ring::default_provider();
     let algorithms = provider.signature_verification_algorithms;
-    let verifier = R2oD2oServerCertVerifier {
+    let verifier = R2oServerCertVerifier {
         algorithms: provider.signature_verification_algorithms.clone(),
         verify_finished: true,
     };
@@ -645,7 +645,7 @@ pub(crate) fn r2o_tls_ech_connection(
         .map_err(|error| format!("не удалось начать ECH-рукопожатие: {error}"))
 }
 
-/// C `d2k_tls_ech_accepted`: флаг `t->ech_accepted`.
+/// Флаг `t->ech_accepted`.
 ///
 /// В C сессия без ECH даёт 0, ECH-сессия с подтверждённым accept_confirmation —
 /// 1, а отвергнутый ECH не создаёт сессию вовсе (`d2k_tls_connect_ech`
@@ -1165,10 +1165,10 @@ fn tls12_finish(
     let mut seed = [0_u8; 64];
     seed[..32].copy_from_slice(&c_random);
     seed[32..].copy_from_slice(&s_random);
-    let master = crate::tls12::d2k_tls12_prf_for_test(&shared, "master secret", &seed, 48);
+    let master = crate::tls12::tls12_prf_for_test(&shared, "master secret", &seed, 48);
     seed[..32].copy_from_slice(&s_random);
     seed[32..].copy_from_slice(&c_random);
-    let key_block = crate::tls12::d2k_tls12_prf_for_test(&master, "key expansion", &seed, 40);
+    let key_block = crate::tls12::tls12_prf_for_test(&master, "key expansion", &seed, 40);
     let c_key: [u8; 16] = key_block[..16].try_into().expect("fixed key length");
     let s_key: [u8; 16] = key_block[16..32].try_into().expect("fixed key length");
     let c_salt: [u8; 4] = key_block[32..36].try_into().expect("fixed salt length");
@@ -1186,7 +1186,7 @@ fn tls12_finish(
         use sha2::Digest;
         sha2::Sha256::digest(transcript.as_slice())
     };
-    let verify = crate::tls12::d2k_tls12_prf_for_test(&master, "client finished", &hash, 12);
+    let verify = crate::tls12::tls12_prf_for_test(&master, "client finished", &hash, 12);
     let mut finished = vec![20, 0, 0, 12];
     finished.extend_from_slice(&verify);
     let mut writer = crate::tls12::Tls12RecordWriter::new(c_salt, c_key, 0);
@@ -1254,7 +1254,7 @@ fn tls12_send_plain(
         .map_err(|error| format!("TLS1.2-запись не ушла: {error}"))
 }
 
-/// C `d2k_tls12_connect`: собрать ch12, отправить и довести рукопожатие.
+/// Собрать ch12, отправить и довести рукопожатие.
 pub fn r2o_tls12_connect(
     stream: &mut std::net::TcpStream,
     sni: &str,
@@ -1280,7 +1280,7 @@ pub fn r2o_tls12_connect(
     tls12_finish(stream, sni, deadline, random, &mut transcript, &mut hs)
 }
 
-/// C `d2k_tls12_resume`: продолжить рукопожатие по уже прочитанному флайту
+/// Продолжить рукопожатие по уже прочитанному флайту
 /// сервера после TLS1.3 ClientHello, на который сервер ответил TLS1.2.
 pub fn r2o_tls12_resume(
     stream: &mut std::net::TcpStream,
@@ -1929,7 +1929,7 @@ mod address_tls_tests {
                     assert_eq!(wire.len(), 1200);
                     assert!(r2o_tls_client_hello_without_sni(&wire));
                     assert_eq!(r2o_tls_client_hello_alpn(&wire), Some(alpn));
-                    let parsed = r2k_core::tls::parse(&wire);
+                    let parsed = r2o_core::tls::parse(&wire);
                     assert_eq!(parsed.is_tls13, !tls12);
                     assert!(parsed.sni_range.is_none());
                 }

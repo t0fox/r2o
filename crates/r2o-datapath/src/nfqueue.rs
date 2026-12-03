@@ -14,7 +14,7 @@ pub const RECEIVE_CAPACITY: usize = 1 << 17;
 /// Больше 8 fd в одном `poll` датапату не нужно; API остаётся без аллокаций.
 const R2O_NFQ_MAX_EXTRA_FDS: usize = 7;
 
-/// C `d2k_nfq_recv` (`datapath/nfq.c:254-274`): EAGAIN/EWOULDBLOCK/EINTR —
+/// EAGAIN/EWOULDBLOCK/EINTR —
 /// пустое ожидание (0), ENOBUFS — потеря пакета (-2), иное — ошибка (-1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oNfqRecvOutcome {
@@ -90,7 +90,7 @@ fn set_receive_buffer(fd: RawFd, requested: i32) -> io::Result<i32> {
     )
 }
 
-/// C `d2kd.c:1313-1319`: `SO_TIMESTAMP` включает `NFQA_TIMESTAMP` в пакетах
+/// `SO_TIMESTAMP` включает `NFQA_TIMESTAMP` в пакетах
 /// очереди. По ним HTTP80 меряет RTT без задержки очереди и самой службы.
 /// Отказ не выключает очередь: замер идёт по своим часам, как раньше.
 fn r2o_enable_receive_timestamps(fd: RawFd) -> io::Result<()> {
@@ -611,7 +611,7 @@ impl Drop for QueueSocket {
 }
 
 impl QueueSocket {
-    /// C `d2k_nfq_close`: UNBIND без ACK, `seq++`.
+    /// UNBIND без ACK, `seq++`.
     fn unbind_message(&mut self) -> Vec<u8> {
         // C `d2k_nfq_close` всегда шлёт UNBIND с AF_INET, как и BIND.
         config_command(
@@ -851,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn multipoll_differential_matches_c() {
+    fn multipoll_regression() {
         use std::os::fd::BorrowedFd;
 
         let scenario = std::env::var("R2O_MULTIPOLL_SCENARIO").unwrap_or_else(|_| "both".into());
@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn nfqueue_enables_kernel_timestamps_like_d2kd() {
+    fn nfqueue_enables_kernel_timestamps() {
         let socket = netlink_queue_descriptor();
         assert_eq!(kernel_timestamp_value(socket.as_raw_fd()), Some(0));
         super::r2o_enable_receive_timestamps(socket.as_raw_fd()).unwrap();
@@ -1172,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn nfq_timestamp_differential_matches_c() {
+    fn nfq_timestamp_regression() {
         let socket = netlink_queue_descriptor();
         let set = super::r2o_enable_receive_timestamps(socket.as_raw_fd()).is_ok();
         let readback = kernel_timestamp_value(socket.as_raw_fd());

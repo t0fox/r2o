@@ -1,6 +1,6 @@
 use crate::engine::{R2oTcpExchangeEvent, R2oTcpRstCutEvent, R2oTcpRstEvent};
 use crate::r2o_quic::R2oUdpExchangeEvent;
-use r2k_core::control::{
+use r2o_core::control::{
     AppliedEvent, BindingContext, EVENT_APPLIED, EVENT_HELLO, EVENT_LEGACY_EXCHANGE,
     EVENT_LEGACY_SUSPECT, EVENT_R2O_JOURNAL_END, EVENT_R2O_JOURNAL_ENTRY, EVENT_R2O_QUIC_STALL,
     EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST,
@@ -161,7 +161,7 @@ pub struct R2oFlowJournalEntry {
 }
 
 impl R2oFlowJournalEntry {
-    /// C `d2k_ctlsrv_pump` (`ctlsrv.c:511-694`) для v22: journal entry →
+    /// Journal entry →
     /// один или несколько D2O-совместимых кадров. SHAPE/CLIENT_TCP требуют
     /// session-shape, которого в записи журнала нет, и здесь не выдаются.
     pub fn to_v22_frames(&self) -> Vec<(u16, Vec<u8>)> {
@@ -722,7 +722,7 @@ impl R2oFlowJournal {
     }
 
     pub fn record_applied(&mut self, at_ns: u64, event: &AppliedEvent) -> bool {
-        // C `d2k_journal_add_fate_bound`: plan/trial/execution/binding
+        // Plan/trial/execution/binding
         // пишутся байт-в-байт, без проверки события.
         self.push(R2oFlowJournalEntry {
             at_ns,
@@ -738,7 +738,7 @@ impl R2oFlowJournal {
     }
 
     pub fn record_plan_prepared(&mut self, at_ns: u64, event: &AppliedEvent) -> bool {
-        // C `d2k_journal_add_applied`: plan/trial копируются без проверок.
+        // Plan/trial копируются без проверок.
         self.push(R2oFlowJournalEntry {
             at_ns,
             execution_id: event.execution_id,
@@ -820,7 +820,7 @@ impl R2oFlowJournal {
         code: u8,
         damaged: bool,
     ) -> bool {
-        // C `d2k_journal_add_fate_bound`: без проверки события.
+        // Без проверки события.
         self.push(R2oFlowJournalEntry {
             at_ns,
             execution_id: event.execution_id,
@@ -848,7 +848,7 @@ impl R2oFlowJournal {
         true
     }
 
-    /// C `d2k_journal_add_fate` (`journal.c:178-182`): обёртка
+    /// Обёртка
     /// `add_fate_bound` без execution и binding — они остаются нулевыми.
     pub fn record_fate(
         &mut self,
@@ -1036,12 +1036,12 @@ impl R2oFlowJournal {
             EVENT_R2O_VOICE_PROOF | EVENT_R2O_VOICE_STUN_PROOF | EVENT_R2O_VOICE_RTP_PROOF => {
                 decode_r2o_voice_proof(&frame).map(|event| {
                     let (code, mapped_ip, mapped_port, num) = match event.proof {
-                        r2k_core::control::R2oVoiceProofKind::DiscordDiscovery {
+                        r2o_core::control::R2oVoiceProofKind::DiscordDiscovery {
                             mapped_ip,
                             mapped_port,
                         } => (1, mapped_ip.octets(), mapped_port, 0),
-                        r2k_core::control::R2oVoiceProofKind::StunBinding => (2, [0; 4], 0, 0),
-                        r2k_core::control::R2oVoiceProofKind::RtpMedia {
+                        r2o_core::control::R2oVoiceProofKind::StunBinding => (2, [0; 4], 0, 0),
+                        r2o_core::control::R2oVoiceProofKind::RtpMedia {
                             outbound_packets,
                             inbound_packets,
                         } => (
@@ -1069,7 +1069,7 @@ impl R2oFlowJournal {
         .is_ok()
     }
 
-    fn record_tcp_stall_event(&mut self, at_ns: u64, event: &r2k_core::control::R2oTcpStallEvent) {
+    fn record_tcp_stall_event(&mut self, at_ns: u64, event: &r2o_core::control::R2oTcpStallEvent) {
         // C `suspect_num`: detail.server_hello из потока, planned и num.
         self.push(R2oFlowJournalEntry {
             at_ns,
@@ -1202,7 +1202,7 @@ mod journal_parity_tests {
     #[test]
     fn journal_push_sets_c_default_notes() {
         let mut journal = R2oFlowJournal::with_capacity(4).unwrap();
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[37] = 6;
         journal.push(R2oFlowJournalEntry {

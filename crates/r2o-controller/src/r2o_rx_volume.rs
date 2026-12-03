@@ -73,7 +73,7 @@ pub fn r2o_rx_volume_candidate(index: usize, send_cap: usize) -> Result<Option<S
 
 #[cfg(test)]
 mod tests {
-    use r2k_core::plan::{Plan, WIRE_TCP_TEMPLATE};
+    use r2o_core::plan::{Plan, WIRE_TCP_TEMPLATE};
 
     use super::{
         R2O_RX_VOLUME_NAMES, r2o_rx_volume_candidate, r2o_rx_volume_name, r2o_rx_volume_name_count,
@@ -120,7 +120,7 @@ mod tests {
             assert_eq!(plan.minexec, 13);
             assert_eq!(
                 plan.poisons[0].autottl,
-                Some(r2k_core::plan::AutoTtl {
+                Some(r2o_core::plan::AutoTtl {
                     delta: 1,
                     min: 2,
                     max: 12,

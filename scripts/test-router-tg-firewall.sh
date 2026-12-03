@@ -55,7 +55,7 @@ run_tg sh "$TG_FW" start || fail "не удалось запустить nftable
 rules=$(table)
 [ -n "$rules" ] || fail "таблица Telegram для nftables не установлена"
 printf '%s\n' "$rules" | grep -qF 'comment "r2o-managed"' || fail "ownership marker missing"
-printf '%s\n' "$rules" | grep -qF 'meta mark 0x31 return' || fail "D2O-метка исходящих пакетов r2o-telegram не исключена"
+printf '%s\n' "$rules" | grep -qF 'meta mark 0x31 return' || fail "Метка исходящих пакетов r2o-telegram не исключена"
 for rule in \
     'ip daddr @tg4 tcp dport 443 redirect to :1443' \
     'ip daddr @tg4 tcp dport 5222 redirect to :1443' \

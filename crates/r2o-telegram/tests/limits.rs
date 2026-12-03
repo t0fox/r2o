@@ -1,5 +1,5 @@
 use r2o_telegram::limits::{
-    D2O_CONFIGURED_MAX_CONNECTIONS, MEMORY_BUDGET_MAX, RUNTIME_RESERVE_PER_CONNECTION,
+    MEMORY_BUDGET_MAX, R2O_CONFIGURED_MAX_CONNECTIONS, RUNTIME_RESERVE_PER_CONNECTION,
     WS_RX_INITIAL, auto_max_connections, connection_reserve_bytes, proxy_memory_budget,
     runtime_memory_budget, soft_nofile_limit,
 };
@@ -51,13 +51,13 @@ fn runtime_memory_budget_tracks_router_ram() {
 }
 
 #[test]
-fn default_router_budget_caps_connections_at_d2o_64() {
+fn default_router_budget_caps_connections_at_64() {
     let bytes_per_connection = connection_reserve_bytes() + WS_RX_INITIAL;
     assert!(bytes_per_connection > RUNTIME_RESERVE_PER_CONNECTION);
     let budget = runtime_memory_budget(128 * 1024 * 1024, 96 * 1024 * 1024);
     assert_eq!(
         auto_max_connections(1024, budget, bytes_per_connection, 0, 64),
-        D2O_CONFIGURED_MAX_CONNECTIONS
+        R2O_CONFIGURED_MAX_CONNECTIONS
     );
     // Урезанный бюджет памяти обязан уменьшить предел ниже 64.
     let tiny = bytes_per_connection * 7;
@@ -73,7 +73,7 @@ fn soft_nofile_limit_reports_a_usable_budget() {
     assert!(limit > 0);
     assert!(
         auto_max_connections(limit, 32 * 1024 * 1024, 282 * 1024, 0, 64)
-            <= D2O_CONFIGURED_MAX_CONNECTIONS
+            <= R2O_CONFIGURED_MAX_CONNECTIONS
     );
 }
 

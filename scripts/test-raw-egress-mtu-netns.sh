@@ -37,8 +37,8 @@ command -v ip >/dev/null 2>&1 || {
 }
 
 cleanup_direct() {
-    ip link del d2klow 2>/dev/null || true
-    ip link del d2kout 2>/dev/null || true
+    ip link del r2olow 2>/dev/null || true
+    ip link del r2oout 2>/dev/null || true
 }
 cleanup_named() {
     if ip netns list | awk '{print $1}' | grep -Fxq "$NS"; then
@@ -52,20 +52,20 @@ if [ "${R2O_IN_USERNS:-0}" = 1 ] || [ "${R2O_NO_NAMED_NETNS:-0}" = 1 ]; then
     # создаём dummy-интерфейсы прямо в текущем netns.
     trap cleanup_direct EXIT HUP INT TERM
     ip link set lo up 2>/dev/null || true
-    ip link add d2klow type dummy
-    ip link set d2klow mtu 1280 up
-    ip link add d2kout type dummy
-    ip link set d2kout mtu 1500 up
+    ip link add r2olow type dummy
+    ip link set r2olow mtu 1280 up
+    ip link add r2oout type dummy
+    ip link set r2oout mtu 1500 up
     "$TEST_BIN" raw_socket_tracks_egress_mtu_and_respects_explicit_interface \
         --exact --ignored --nocapture
 else
     trap cleanup_named EXIT HUP INT TERM
     ip netns add "$NS"
     ip netns exec "$NS" ip link set lo up
-    ip netns exec "$NS" ip link add d2klow type dummy
-    ip netns exec "$NS" ip link set d2klow mtu 1280 up
-    ip netns exec "$NS" ip link add d2kout type dummy
-    ip netns exec "$NS" ip link set d2kout mtu 1500 up
+    ip netns exec "$NS" ip link add r2olow type dummy
+    ip netns exec "$NS" ip link set r2olow mtu 1280 up
+    ip netns exec "$NS" ip link add r2oout type dummy
+    ip netns exec "$NS" ip link set r2oout mtu 1500 up
     ip netns exec "$NS" "$TEST_BIN" raw_socket_tracks_egress_mtu_and_respects_explicit_interface \
         --exact --ignored --nocapture
 fi

@@ -24,13 +24,13 @@ pub struct R2oQuicProps {
     pub version2: i8,
     pub clear_fixed_bit: i8,
     pub low_source_port: i8,
-    /// C `d2k_quic_props.server_ttl_in`: TTL или hop limit первого
+    /// TTL или hop limit первого
     /// аутентифицированного ответа. 0 — не измерено.
     pub server_ttl_in: u8,
 }
 
 impl R2oQuicProps {
-    /// C `d2k_quic_props_findings`: донорские тексты только для YES-свойств.
+    /// Донорские тексты только для YES-свойств.
     /// Возвращает число находок и строку, обрезанную до `cap - 1` байт.
     pub fn findings(&self, cap: usize) -> (usize, String) {
         if cap == 0 {

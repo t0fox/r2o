@@ -3,7 +3,7 @@ use crate::netlink::{
     R2O_NF_INET_PRE_ROUTING,
 };
 use crate::r2o_udp_sessions::{R2oUdpFlowKey, flow_key_from_packet};
-use r2k_core::packet::PacketView;
+use r2o_core::packet::PacketView;
 use std::time::{Duration, Instant};
 
 const R2O_UDP_HOLD_SLOTS: usize = 16;
@@ -44,7 +44,7 @@ pub fn r2o_udp_hold_candidate(packet: &[u8], hook: Option<u8>) -> bool {
         return false;
     };
     packet.get(payload_range).is_some_and(|payload| {
-        r2k_core::quic::r2k_quic_initial_flight_id_structural(payload).is_some()
+        r2o_core::quic::r2o_quic_initial_flight_id_structural(payload).is_some()
     })
 }
 
@@ -276,7 +276,7 @@ impl R2oUdpHoldTable {
     }
 
     /// Вернуть срок до ближайшего истечения пачки.
-    /// C `d2k_udp_hold_next_ns`: абсолютный ближайший срок; `None` — пусто
+    /// Абсолютный ближайший срок; `None` — пусто
     /// (C отдаёт 0).
     pub fn r2o_next_deadline(&self) -> Option<Instant> {
         self.slots
@@ -444,7 +444,7 @@ impl R2oUdpDeferredVerdicts {
         ids
     }
 
-    /// C `d2k_udp_release_next_ns`: абсолютный ближайший `due`; `None` —
+    /// Абсолютный ближайший `due`; `None` —
     /// очередь пуста (C отдаёт 0).
     pub fn r2o_next_due(&self) -> Option<Instant> {
         self.slots
@@ -812,7 +812,7 @@ impl R2oUdpDeferredResends {
                 }
             };
             if send_verdict(entry.id, verdict).is_err() {
-                // C `d2k_udp_out_owned_emit`: ошибка вердикта считается,
+                // Ошибка вердикта считается,
                 // но повторного ACCEPT нет.
                 stats.verdict_failed += 1;
             }

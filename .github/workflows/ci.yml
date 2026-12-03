@@ -197,7 +197,7 @@ jobs:
         run: >-
           cargo +nightly-2026-10-17 test -Zbuild-std --locked
           --target x86_64-unknown-linux-gnu
-          --package r2o-datapath --package r2k-core --package r2o-panel
+          --package r2o-datapath --package r2o-core --package r2o-panel
 
   rust-workspace:
     name: Рабочее пространство Rust — формат, тесты и сборка
@@ -219,8 +219,8 @@ jobs:
         run: cargo build --workspace --release --locked
       - name: Проверить расширенную диагностику
         run: |
-          cargo test --locked -p r2k-core --features memory-diagnostics allocator::
-          cargo check --locked --workspace --features r2k-core/memory-diagnostics
+          cargo test --locked -p r2o-core --features memory-diagnostics allocator::
+          cargo check --locked --workspace --features r2o-core/memory-diagnostics
       - name: Проверить обновление при перезапуске панели
         run: python3 -B scripts/test-router-update-panel-restart.py target/release/r2o-manager target/release/r2o-panel
 
@@ -258,7 +258,7 @@ jobs:
         run: |
           export "$COMPILER_VARIABLE=$GITHUB_WORKSPACE/scripts/ci-zig-cross-cc.sh"
           cargo check --locked --target "$TARGET" \
-            --package r2k-core --package r2o-datapath \
+            --package r2o-core --package r2o-datapath \
             --package r2o-controller --package r2o-panel
 
   nfqueue-integration:

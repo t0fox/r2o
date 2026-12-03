@@ -1,4 +1,4 @@
-use r2k_core::plan::{Emission, EmitKind};
+use r2o_core::plan::{Emission, EmitKind};
 use r2o_datapath::raw::RawSocket;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -88,7 +88,7 @@ fn marked_ipv4_tcp_packet_is_visible_on_loopback() {
         bytes: b"raw-smoke".to_vec(),
     };
     let mut packet = [0; 128];
-    let packet_len = r2k_core::wire::build_tcp_packet(&original, &emitted, &mut packet).unwrap();
+    let packet_len = r2o_core::wire::build_tcp_packet(&original, &emitted, &mut packet).unwrap();
     let sender = RawSocket::open(libc::AF_INET, 0x5252, None).unwrap();
     sender.send_packet(&packet[..packet_len]).unwrap();
 
@@ -109,7 +109,7 @@ fn marked_ipv4_tcp_packet_is_visible_on_loopback() {
             );
         }
         let received_packet = &received[..received_len as usize];
-        let Some(view) = r2k_core::packet::PacketView::parse(received_packet) else {
+        let Some(view) = r2o_core::packet::PacketView::parse(received_packet) else {
             continue;
         };
         let Some(tcp) = view.tcp_segment(received_packet) else {
@@ -194,7 +194,7 @@ fn marked_ipv4_udp_packet_is_visible_on_loopback() {
         bytes: b"raw-udp-smoke".to_vec(),
     };
     let mut packet = [0; 128];
-    let packet_len = r2k_core::wire::build_udp_packet(&original, &emitted, &mut packet).unwrap();
+    let packet_len = r2o_core::wire::build_udp_packet(&original, &emitted, &mut packet).unwrap();
     let sender = RawSocket::open(libc::AF_INET, 0x5252, None).unwrap();
     sender.send_packet(&packet[..packet_len]).unwrap();
 
@@ -215,7 +215,7 @@ fn marked_ipv4_udp_packet_is_visible_on_loopback() {
             );
         }
         let received_packet = &received[..received_len as usize];
-        let Some(view) = r2k_core::packet::PacketView::parse(received_packet) else {
+        let Some(view) = r2o_core::packet::PacketView::parse(received_packet) else {
             continue;
         };
         let Some(payload) = view.udp_payload_range(received_packet) else {
@@ -300,7 +300,7 @@ fn marked_ipv4_udp_fragments_reassemble_on_loopback() {
         prefix: Vec::new(),
         bytes: payload.clone(),
     };
-    let fragments = r2k_core::wire::build_udp_fragments(&original, &emitted).unwrap();
+    let fragments = r2o_core::wire::build_udp_fragments(&original, &emitted).unwrap();
     let sender = RawSocket::open(libc::AF_INET, 0x5252, None).unwrap();
     for fragment in &fragments {
         sender.send_packet(fragment).unwrap();

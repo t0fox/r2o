@@ -150,6 +150,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
       - name: Проверить происхождение всех артефактов ABI
         id: artifacts
         env:
@@ -183,7 +184,11 @@ jobs:
           abis=$(python3 scripts/ci-release-artifacts.py prepare "$RUNNER_TEMP/ci-artifacts" "$RUNNER_TEMP/builds" \
             "$RUNNER_TEMP/build-plan.json" "$RELEASE_SHA" "$CI_RUN")
           export RELEASE_SEQUENCE=$((GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))
-          sh scripts/package-release.sh "$RUNNER_TEMP/builds" "$RUNNER_TEMP/release" "$abis"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          sh scripts/package-source.sh "$out"
+          sh scripts/package-release.sh "$RUNNER_TEMP/builds" "$out" "$abis"
+          rm "$out/cargo-licenses.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
@@ -284,7 +289,8 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/release"
           notes="$RUNNER_TEMP/notes.txt"
-          printf '%s\n' "$RELEASE_BODY" > "$notes"
+          printf '%s\n\n[Соответствующие исходники (%s)](https://github.com/%s/releases/download/%s/r2o-source.tar.xz)\n' \
+            "$RELEASE_BODY" "$SHA" "$GITHUB_REPOSITORY" "$RELEASE_ID" > "$notes"
           # gh release create/edit шлёт устаревшие preview Accept-заголовки и
           # получает 403 от GitHub API. Создаём и публикуем выпуск напрямую.
           ref="refs/tags/$RELEASE_ID"
@@ -298,10 +304,10 @@ jobs:
           fi
           response=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="$RELEASE_ID" -F draft=true -F prerelease=false \
-            "${target[@]}" -f name="$TITLE" -f body="$RELEASE_BODY")
+            "${target[@]}" -f name="$TITLE" -F "body=@$notes")
           release_id=$(printf '%s' "$response" | python3 -c \
             'import json,sys; print(json.load(sys.stdin)["id"])')
-          for asset in "$out"/r2o-*.tar.gz "$out"/latest.json* "$out"/catalog.json*; do
+          for asset in "$out"/r2o-*.tar.gz "$out"/latest.json* "$out"/catalog.json* "$out"/r2o-source.tar.xz "$out"/r2o-source.sha256; do
             name=$(basename "$asset")
             curl -fsS --retry 3 -X POST \
               -H "Authorization: Bearer $GH_TOKEN" \
@@ -325,7 +331,7 @@ jobs:
           if [ -n "$R2O_R2_PUBLIC_URL" ]; then
             : "${R2O_R2_ENDPOINT:?}" "${R2O_R2_BUCKET:?}" "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}"
             mirror="s3://$R2O_R2_BUCKET/$RELEASE_ID"
-            for asset in "$verify"/r2o-*.tar.gz "$verify"/latest.json* "$verify"/catalog.json*; do
+            for asset in "$verify"/r2o-*.tar.gz "$verify"/latest.json* "$verify"/catalog.json* "$verify"/r2o-source.tar.xz "$verify"/r2o-source.sha256; do
               name=$(basename "$asset")
               aws --endpoint-url "$R2O_R2_ENDPOINT" s3 cp --only-show-errors "$asset" "$mirror/$name"
               curl -fsSL --max-time 120 --retry 3 -o "$RUNNER_TEMP/r2-object" "${R2O_R2_PUBLIC_URL%/}/$RELEASE_ID/$name"

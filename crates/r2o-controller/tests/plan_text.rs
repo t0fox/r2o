@@ -1,6 +1,6 @@
-use r2k_core::plan::Plan;
 use r2o_controller::http_search::{candidate_keys, candidate_text};
 use r2o_controller::plan_text::compile_text;
+use r2o_core::plan::Plan;
 
 #[test]
 fn compiles_the_canonical_http_split_plan_to_the_r2o_tlv_layout() {
@@ -67,7 +67,7 @@ fn compiles_autottl_poison_for_the_no_timestamp_client_path() {
     let plan = Plan::parse(&compiled).unwrap();
     assert_eq!(
         plan.poisons[0].autottl,
-        Some(r2k_core::plan::AutoTtl {
+        Some(r2o_core::plan::AutoTtl {
             delta: 1,
             min: 2,
             max: 12,
@@ -75,7 +75,7 @@ fn compiles_autottl_poison_for_the_no_timestamp_client_path() {
     );
 
     for (reference_ttl, expected_ttl) in [(57, 8), (120, 9), (250, 6), (34, 12), (64, 2), (0, 0)] {
-        let mut input = r2k_core::plan::PacketInput::new(b"trigger", 0);
+        let mut input = r2o_core::plan::PacketInput::new(b"trigger", 0);
         input.reference_ttl = reference_ttl;
         let actions = plan.apply(&input).unwrap();
         assert_eq!(
@@ -100,7 +100,7 @@ fn rejects_autottl_below_minexec_or_with_an_invalid_range() {
 
 #[test]
 fn r2o_compiles_quic_ttl_probe_and_datapath_accepts_only_its_shape() {
-    let payload = r2k_core::plan::R2K_QUIC_TTL_PROBE_PAYLOAD
+    let payload = r2o_core::plan::R2O_QUIC_TTL_PROBE_PAYLOAD
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
@@ -112,8 +112,8 @@ fn r2o_compiles_quic_ttl_probe_and_datapath_accepts_only_its_shape() {
         );
         let plan = Plan::parse(&compile_text(&text).unwrap()).unwrap();
 
-        assert!(plan.r2k_is_quic_ttl_probe());
-        assert!(plan.r2k_is_quic_address_plan());
+        assert!(plan.r2o_is_quic_ttl_probe());
+        assert!(plan.r2o_is_quic_address_plan());
         assert!(r2o_datapath::engine::validate_runtime_plan(&plan).is_ok());
     }
 }
@@ -123,8 +123,8 @@ fn r2o_compiles_schema_one_quic_clearance_plan() {
     let text = "r2o-plan 1 1\nproto udp quic\npayload 1 00000000000000000000000000000000\nfake payload=1 poison=0 repeats=1 gap_us=0 place=before\n";
     let plan = Plan::parse(&compile_text(text).unwrap()).unwrap();
 
-    assert!(plan.r2k_is_quic_clearance_probe());
-    assert!(plan.r2k_is_quic_address_plan());
+    assert!(plan.r2o_is_quic_clearance_probe());
+    assert!(plan.r2o_is_quic_address_plan());
     assert!(r2o_datapath::engine::validate_runtime_plan(&plan).is_ok());
 }
 
@@ -186,26 +186,29 @@ fn d2kp_header_matches_c_tlv_header_for_question_plan() {
     // нулями, REC_PROTO [6,1]. Проверяем ту же раскладку после перекодировки
     // R2OP → D2KP; остальные записи плана шапкой не ограничены.
     let r2op = compile_text("r2o-plan 1 1\nproto tcp tls\n").unwrap();
-    let d2kp = Plan::to_wire(&r2op, true).unwrap();
-    assert_eq!(&d2kp[..4], b"D2KP");
-    assert_eq!(&d2kp[4..6], &1_u16.to_be_bytes()); // schema
-    assert_eq!(&d2kp[6..8], &1_u16.to_be_bytes()); // minexec
-    assert_eq!(&d2kp[8..10], &[0, 0]); // flags
-    assert_eq!(&d2kp[12..16], &[0x00, 0x01, 0x00, 0x10]); // REC_ID, len 16
-    assert_eq!(&d2kp[16..32], &[0; 16]);
-    assert_eq!(&d2kp[32..38], &[0x00, 0x02, 0x00, 0x02, 6, 1]); // REC_PROTO
+    let legacy_wire = Plan::to_wire(&r2op, true).unwrap();
+    assert_eq!(&legacy_wire[..4], b"D2KP");
+    assert_eq!(&legacy_wire[4..6], &1_u16.to_be_bytes()); // schema
+    assert_eq!(&legacy_wire[6..8], &1_u16.to_be_bytes()); // minexec
+    assert_eq!(&legacy_wire[8..10], &[0, 0]); // flags
+    assert_eq!(&legacy_wire[12..16], &[0x00, 0x01, 0x00, 0x10]); // REC_ID, len 16
+    assert_eq!(&legacy_wire[16..32], &[0; 16]);
+    assert_eq!(&legacy_wire[32..38], &[0x00, 0x02, 0x00, 0x02, 6, 1]); // REC_PROTO
 
     // Остаток — TLV-записи; границы каждой записи должны сходиться.
-    let declared = usize::from(u16::from_be_bytes([d2kp[10], d2kp[11]]));
+    let declared = usize::from(u16::from_be_bytes([legacy_wire[10], legacy_wire[11]]));
     let mut offset = 12;
     let mut records = 0;
-    while offset < d2kp.len() {
-        assert!(offset + 4 <= d2kp.len());
-        let len = usize::from(u16::from_be_bytes([d2kp[offset + 2], d2kp[offset + 3]]));
-        assert!(offset + 4 + len <= d2kp.len());
+    while offset < legacy_wire.len() {
+        assert!(offset + 4 <= legacy_wire.len());
+        let len = usize::from(u16::from_be_bytes([
+            legacy_wire[offset + 2],
+            legacy_wire[offset + 3],
+        ]));
+        assert!(offset + 4 + len <= legacy_wire.len());
         offset += 4 + len;
         records += 1;
     }
-    assert_eq!(offset, d2kp.len());
+    assert_eq!(offset, legacy_wire.len());
     assert_eq!(records, declared);
 }

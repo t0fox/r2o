@@ -1,8 +1,8 @@
 //! Ограниченная сборка TCP ClientHello по таблице потоков датапата r2o.
 
-use r2k_core::addr::Address;
-use r2k_core::control::MAX_DNS_NAME_LEN;
-use r2k_core::packet::PacketView;
+use r2o_core::addr::Address;
+use r2o_core::control::MAX_DNS_NAME_LEN;
+use r2o_core::packet::PacketView;
 use std::time::{Duration, Instant};
 
 pub const CAPTURE_BYTES: usize = 4096;
@@ -50,8 +50,8 @@ impl TcpFlowKey {
         })
     }
 
-    pub fn wire_key(self) -> [u8; r2k_core::control::KEY_LEN] {
-        let mut key = [0; r2k_core::control::KEY_LEN];
+    pub fn wire_key(self) -> [u8; r2o_core::control::KEY_LEN] {
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = self.low_address.family();
         key[1..17].copy_from_slice(&self.low_address.bytes());
         key[17..33].copy_from_slice(&self.high_address.bytes());
@@ -93,15 +93,15 @@ impl TcpHello {
         body.push(self.shape);
         if matches!(
             self.shape,
-            r2k_core::control::SHAPE_MODERN
-                | r2k_core::control::SHAPE_LEGACY
-                | r2k_core::control::SHAPE_ECH_TCP
+            r2o_core::control::SHAPE_MODERN
+                | r2o_core::control::SHAPE_LEGACY
+                | r2o_core::control::SHAPE_ECH_TCP
         ) && let Some(r2o_wire_len) = self
             .r2o_wire_len
             .filter(|length| (5..=4096).contains(length))
         {
             body.extend_from_slice(&(r2o_wire_len as u16).to_be_bytes());
-            r2k_core::control::append_tcp_hello_metadata(
+            r2o_core::control::append_tcp_hello_metadata(
                 &mut body,
                 self.tcp_has_timestamp,
                 self.tcp_client_is_low,
@@ -112,7 +112,7 @@ impl TcpHello {
 
     /// Закодировать точный снимок TCP для повторного измерения слабой привязки.
     pub fn shape_event_body(&self) -> Option<Vec<u8>> {
-        let event = r2k_core::control::ClientShapeEvent {
+        let event = r2o_core::control::ClientShapeEvent {
             key: self.key.wire_key(),
             host: self.host.clone().unwrap_or_default(),
             shape: self.shape,
@@ -125,12 +125,12 @@ impl TcpHello {
 }
 
 pub fn tcp_http_hello_from_bytes(key: TcpFlowKey, bytes: &[u8]) -> Option<TcpHello> {
-    let request = r2k_core::httpup::r2o_http_plan_request(bytes)?;
+    let request = r2o_core::httpup::r2o_http_plan_request(bytes)?;
     let host = bytes.get(request.host_range)?.to_vec();
     Some(TcpHello {
         key,
         host: Some(host),
-        shape: r2k_core::control::SHAPE_HTTP,
+        shape: r2o_core::control::SHAPE_HTTP,
         r2o_wire_len: None,
         client_hello: None,
         tcp_has_timestamp: None,
@@ -153,7 +153,7 @@ pub fn tcp_http_hello_from_packet(packet: &[u8]) -> Option<TcpHello> {
 }
 
 pub fn tcp_hello_from_bytes(key: TcpFlowKey, bytes: &[u8]) -> Option<TcpHello> {
-    let tls = r2k_core::tls::parse(bytes);
+    let tls = r2o_core::tls::parse(bytes);
     if !tls.is_client_hello {
         return None;
     }
@@ -166,16 +166,16 @@ pub fn tcp_hello_from_bytes(key: TcpFlowKey, bytes: &[u8]) -> Option<TcpHello> {
     // Полный, но повреждённый/слишком длинный SNI не превращает доменную
     // цель в адресную. Неполные сегменты остаются доступны сборщику.
     if host.is_none()
-        && record.is_some_and(|record| !r2k_core::control::valid_no_sni_client_hello(record))
+        && record.is_some_and(|record| !r2o_core::control::valid_no_sni_client_hello(record))
     {
         return None;
     }
     let shape = if tls.ech_offer {
-        r2k_core::control::SHAPE_ECH_TCP
+        r2o_core::control::SHAPE_ECH_TCP
     } else if tls.is_tls13 {
-        r2k_core::control::SHAPE_MODERN
+        r2o_core::control::SHAPE_MODERN
     } else {
-        r2k_core::control::SHAPE_LEGACY
+        r2o_core::control::SHAPE_LEGACY
     };
     let client_hello = record
         .filter(|record| host.is_none() || record.len() == bytes.len())
@@ -202,7 +202,7 @@ pub fn tcp_hello_from_packet(packet: &[u8]) -> Option<TcpHello> {
     let mut hello = tcp_hello_from_bytes(key, packet.get(tcp.payload)?)?;
     hello.note_client_side(view.src, tcp.source_port);
     let options = packet.get(tcp.options)?;
-    hello.tcp_has_timestamp = r2k_core::packet::tcp_timestamp_metadata(options);
+    hello.tcp_has_timestamp = r2o_core::packet::tcp_timestamp_metadata(options);
     // C `shape_opts[4][40]`: набор опций ограничен 40 байтами.
     hello.tcp_options = Some(options[..options.len().min(40)].to_vec());
     Some(hello)
@@ -234,7 +234,7 @@ pub fn tcp_timestamp_option_present(options: &[u8]) -> bool {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuicHello {
-    pub key: [u8; r2k_core::control::KEY_LEN],
+    pub key: [u8; r2o_core::control::KEY_LEN],
     pub host: Vec<u8>,
     pub snapshot: Option<Vec<u8>>,
     /// C `first_hello`: имя этого потока отдаётся событием впервые. Снимок
@@ -252,14 +252,14 @@ impl QuicHello {
         let mut body = self.key.to_vec();
         body.push(self.host.len() as u8);
         body.extend_from_slice(&self.host);
-        body.push(r2k_core::control::SHAPE_QUIC);
+        body.push(r2o_core::control::SHAPE_QUIC);
         if let Some(snapshot) = &self.snapshot {
-            if snapshot.len() > r2k_core::quic_snapshot::R2K_QUIC_SNAPSHOT_MAX_BYTES {
+            if snapshot.len() > r2o_core::quic_snapshot::R2O_QUIC_SNAPSHOT_MAX_BYTES {
                 return None;
             }
-            let parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(snapshot)?;
+            let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot)?;
             let snapshot_host =
-                r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(parsed.datagrams())
+                r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(parsed.datagrams())
                     .ok()?;
             if snapshot_host.as_deref() != (!self.host.is_empty()).then_some(self.host.as_slice()) {
                 return None;
@@ -283,7 +283,7 @@ pub fn quic_hello_from_packet(packet: &[u8]) -> Option<QuicHello> {
     if destination_port != 443 {
         return None;
     }
-    let host = r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(&[payload])
+    let host = r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(&[payload])
         .ok()?
         .unwrap_or_default();
     if host.len() > 253 {
@@ -301,14 +301,14 @@ pub fn quic_hello_from_packet(packet: &[u8]) -> Option<QuicHello> {
     } else {
         (destination, source)
     };
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = view.family;
     key[1..17].copy_from_slice(&low.0.bytes());
     key[17..33].copy_from_slice(&high.0.bytes());
     key[33..35].copy_from_slice(&low.1.to_be_bytes());
     key[35..37].copy_from_slice(&high.1.to_be_bytes());
     key[37] = 17;
-    let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[payload])?;
+    let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[payload])?;
     let r2o_first_hello = !host.is_empty();
     Some(QuicHello {
         key,
@@ -841,7 +841,7 @@ fn http_ready(bytes: &[u8; CAPTURE_BYTES], contiguous: usize, high: usize) -> Re
         return Ok(false);
     }
     let input = &bytes[..contiguous];
-    if r2k_core::httpup::request_host_range(input).is_some() {
+    if r2o_core::httpup::request_host_range(input).is_some() {
         return Ok(true);
     }
     if input.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -871,8 +871,8 @@ mod tests {
         CAPTURE_BYTES, CAPTURE_SLOTS, CAPTURE_TTL, CaptureResult, CaptureTable, TcpFlowKey,
         tcp_hello_from_bytes,
     };
-    use r2k_core::addr::Address;
-    use r2k_core::control::SHAPE_ECH_TCP;
+    use r2o_core::addr::Address;
+    use r2o_core::control::SHAPE_ECH_TCP;
     use std::time::{Duration, Instant};
 
     fn key(port: u16) -> TcpFlowKey {
@@ -1011,17 +1011,17 @@ mod tests {
             packet[offset..offset + 2].copy_from_slice(&(length as u16).to_be_bytes());
             let captured = super::tcp_hello_from_packet(&packet).unwrap();
             assert!(captured.host.is_none());
-            let hello = r2k_core::control::decode_hello(&r2k_core::control::Frame {
-                kind: r2k_core::control::EVENT_HELLO,
+            let hello = r2o_core::control::decode_hello(&r2o_core::control::Frame {
+                kind: r2o_core::control::EVENT_HELLO,
                 body: captured.event_body(),
             })
             .unwrap();
             assert_eq!(hello.tcp_client_is_low, Some(true));
-            let frame = r2k_core::control::Frame {
-                kind: r2k_core::control::EVENT_CLIENT_SHAPE,
+            let frame = r2o_core::control::Frame {
+                kind: r2o_core::control::EVENT_CLIENT_SHAPE,
                 body: captured.shape_event_body().unwrap(),
             };
-            let decoded = r2k_core::control::decode_client_shape(&frame).unwrap();
+            let decoded = r2o_core::control::decode_client_shape(&frame).unwrap();
             assert!(decoded.host.is_empty());
             assert_eq!(decoded.client_hello, record);
             assert_eq!(decoded.key, captured.key.wire_key());
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn malformed_or_oversized_sni_is_not_captured_as_an_address_target() {
-        let length = r2k_core::control::MAX_DNS_NAME_LEN + 1;
+        let length = r2o_core::control::MAX_DNS_NAME_LEN + 1;
         let mut oversized = Vec::new();
         oversized.extend_from_slice(&((length + 3) as u16).to_be_bytes());
         oversized.push(0);
@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_capture_ready_trace() {
+    fn capture_ready_trace() {
         fn print(name: &str, result: &CaptureResult, capture: &CaptureTable) {
             let stats = capture.stats();
             let (rc, len, seq) = match result {

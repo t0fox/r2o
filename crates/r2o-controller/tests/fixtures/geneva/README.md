@@ -26,7 +26,7 @@ build/geneva apply \
   контрольная сумма).
 
 `crates/r2o-controller/tests/geneva_compile_differential.rs` компилирует
-эту стратегию в R2OP, собирает оба пакета через `r2k-core::wire` и
+эту стратегию в R2OP, собирает оба пакета через `r2o-core::wire` и
 сравнивает их с эталоном после нормализации IP ID и контрольных сумм.
 
 ## Сетевая проверка

@@ -1,12 +1,12 @@
-use r2k_core::control::{
-    HelloEvent, HttpPortalEvent, SHAPE_ECH_TCP, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN,
-};
 use r2o_controller::catalog::Catalog;
 use r2o_controller::discovery::{DiscoveryTarget, add_measured_binding, has_usable_binding};
 use r2o_controller::http_search::{candidate_text, stable_id};
+use r2o_core::control::{
+    HelloEvent, HttpPortalEvent, SHAPE_ECH_TCP, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN,
+};
 
 fn hello(host: Option<&str>, family: u8, shape: Option<u8>) -> HelloEvent {
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = family;
     if family == 4 {
         key[1..5].copy_from_slice(&[192, 0, 2, 1]);
@@ -102,7 +102,7 @@ fn event_target_formats_ipv6_and_skips_unknown_or_non_tls_events() {
 
 #[test]
 fn http_portal_target_uses_the_endpoint_on_port_80_and_skips_redirects() {
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = 4;
     key[1..5].copy_from_slice(&[192, 0, 2, 1]);
     key[17..21].copy_from_slice(&[198, 51, 100, 2]);
@@ -128,7 +128,7 @@ fn http_portal_target_uses_the_endpoint_on_port_80_and_skips_redirects() {
 
 #[test]
 fn measured_http_plan_is_stored_and_selected_as_an_http_binding() {
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = 4;
     key[1..5].copy_from_slice(&[192, 0, 2, 1]);
     key[17..21].copy_from_slice(&[198, 51, 100, 2]);
@@ -241,7 +241,7 @@ fn repeated_measurement_updates_one_binding_and_keeps_other_shapes_independent()
 fn measured_plan_accepts_and_persists_context_shape() {
     let mut target =
         DiscoveryTarget::from_event(&hello(Some("example.com"), 4, Some(SHAPE_MODERN))).unwrap();
-    target.shape = r2k_core::control::SHAPE_MODERN_TS;
+    target.shape = r2o_core::control::SHAPE_MODERN_TS;
     let mut catalog = Catalog::default();
 
     add_measured_binding(&mut catalog, &target, PLAN_TEXT, 1_800_000_000).unwrap();
@@ -249,7 +249,7 @@ fn measured_plan_accepts_and_persists_context_shape() {
     assert!(has_usable_binding(&catalog, &target));
     assert_eq!(
         catalog.boxes[0].bindings[0].shape,
-        r2k_core::control::SHAPE_MODERN_TS
+        r2o_core::control::SHAPE_MODERN_TS
     );
     let persisted = catalog.to_json_at(1_800_000_000).unwrap();
     let restored = Catalog::parse(persisted.as_bytes()).unwrap();

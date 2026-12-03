@@ -16,7 +16,7 @@ const FDS_PER_CONNECTION: usize = 2;
 /// Верхний предел бюджета динамических буферов Telegram.
 pub const MEMORY_BUDGET_MAX: usize = 192 * 1024 * 1024;
 /// Жёсткий предел D2O `configured_max_connections`.
-pub const D2O_CONFIGURED_MAX_CONNECTIONS: usize = 64;
+pub const R2O_CONFIGURED_MAX_CONNECTIONS: usize = 64;
 /// Резерв C `TG_EPOLL_RUNTIME_RESERVE_PER_CONNECTION`.
 pub const RUNTIME_RESERVE_PER_CONNECTION: usize = 256 * 1024;
 /// Начальный RX-буфер C `TG_WS_PUMP_RX_INITIAL`.
@@ -25,7 +25,7 @@ pub const WS_RX_INITIAL: usize = 16 * 1024;
 ///
 /// 64-битные цели — 20536; ARM/MIPS o32 выравнивают `uint64_t` по 8 и дают
 /// 20256; i386 выравнивает по 4 и даёт 20228.
-pub const fn d2o_connection_struct_bytes() -> usize {
+pub const fn connection_struct_bytes() -> usize {
     if cfg!(target_pointer_width = "64") {
         20_536
     } else if cfg!(target_arch = "x86") {
@@ -37,7 +37,7 @@ pub const fn d2o_connection_struct_bytes() -> usize {
 
 /// Полный резерв D2O на одно соединение без начального WS RX.
 pub fn connection_reserve_bytes() -> usize {
-    d2o_connection_struct_bytes() + RUNTIME_RESERVE_PER_CONNECTION
+    connection_struct_bytes() + RUNTIME_RESERVE_PER_CONNECTION
 }
 
 /// Прочитать мягкий лимит открытых файлов процесса из `/proc/self/limits`.

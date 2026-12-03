@@ -1,5 +1,5 @@
 use super::{Config, read_regular_file};
-use r2k_core::process_diagnostics::{ProcStat, status_number};
+use r2o_core::process_diagnostics::{ProcStat, status_number};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::io::ErrorKind;

@@ -1,7 +1,7 @@
 //! Короткая выборка локальных доказательств из существующих событий и решений.
 
-use r2k_core::control::KEY_LEN;
-use r2k_core::packet::PacketView;
+use r2o_core::control::KEY_LEN;
+use r2o_core::packet::PacketView;
 use r2o_datapath::flow_journal::{R2oFlowJournal, R2oFlowJournalKind as Kind};
 use r2o_datapath::netlink::{QueuePacket, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING};
 use serde_json::{Value, json};

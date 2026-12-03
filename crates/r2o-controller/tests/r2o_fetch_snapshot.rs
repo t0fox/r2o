@@ -13,23 +13,23 @@ fn r2o_fetch_snapshot_берёт_длину_именно_для_запрошен
     let work = std::env::temp_dir().join(format!("r2o-fetch-snapshot-{nonce}"));
     std::fs::create_dir(&work).unwrap();
     let control_socket = work.join("datapath.sock");
-    let snapshot_socket = r2k_core::control::r2k_snapshot_socket_path(&control_socket);
+    let snapshot_socket = r2o_core::control::r2o_snapshot_socket_path(&control_socket);
     let listener = UnixListener::bind(&snapshot_socket).unwrap();
     let datapath = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
-            .write_all(&r2k_core::control::encode_greeting(4096).unwrap())
+            .write_all(&r2o_core::control::encode_greeting(4096).unwrap())
             .unwrap();
         for (host, shape, length) in [
-            ("other.test", r2k_core::control::SHAPE_MODERN, Some(900_u16)),
-            ("example.test", r2k_core::control::SHAPE_HTTP, None),
+            ("other.test", r2o_core::control::SHAPE_MODERN, Some(900_u16)),
+            ("example.test", r2o_core::control::SHAPE_HTTP, None),
             (
                 "example.test",
-                r2k_core::control::SHAPE_MODERN,
+                r2o_core::control::SHAPE_MODERN,
                 Some(1275_u16),
             ),
         ] {
-            let mut body = vec![0; r2k_core::control::KEY_LEN];
+            let mut body = vec![0; r2o_core::control::KEY_LEN];
             body[0] = 4;
             body[37] = 6;
             body.push(host.len() as u8);
@@ -40,7 +40,7 @@ fn r2o_fetch_snapshot_берёт_длину_именно_для_запрошен
             }
             stream
                 .write_all(
-                    &r2k_core::control::encode_frame(r2k_core::control::EVENT_HELLO, &body)
+                    &r2o_core::control::encode_frame(r2o_core::control::EVENT_HELLO, &body)
                         .unwrap(),
                 )
                 .unwrap();

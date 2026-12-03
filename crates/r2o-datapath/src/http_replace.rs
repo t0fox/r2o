@@ -1,5 +1,5 @@
-use r2k_core::addr::Address;
-use r2k_core::packet::PacketView;
+use r2o_core::addr::Address;
+use r2o_core::packet::PacketView;
 
 const IPV4_HEADER_LEN: usize = 20;
 const IPV6_HEADER_LEN: usize = 40;
@@ -170,8 +170,8 @@ fn checksum(mut sum: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::build_http_redirect_packets;
-    use r2k_core::packet::PacketView;
-    use r2k_core::wire::tcp_checksum_ok;
+    use r2o_core::packet::PacketView;
+    use r2o_core::wire::tcp_checksum_ok;
 
     fn server_packet(family: u8) -> Vec<u8> {
         let payload = b"HTTP/1.1 302 Found\r\nLocation: http://lawfilter.example/blocked\r\n\r\n";
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn builds_checksum_valid_307_and_reset_packets_for_ipv4_and_ipv6() {
-        let redirect = r2k_core::httpup::redirect_https(b"example.test", b"/path?q=1").unwrap();
+        let redirect = r2o_core::httpup::redirect_https(b"example.test", b"/path?q=1").unwrap();
         for family in [4, 6] {
             let original = server_packet(family);
             let (response, reset) = build_http_redirect_packets(&original, &redirect).unwrap();
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn pseudo_sum_matches_c_pseudo_header() {
         use super::pseudo_sum;
-        use r2k_core::addr::Address;
+        use r2o_core::addr::Address;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
         fn c_style_sum(bytes: &[u8], mut sum: u64) -> u64 {
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_bytes_differential_matches_c() {
+    fn swap_bytes_regression() {
         use std::fmt::Write as _;
 
         const GET: &[u8] = b"GET /forum/index.php HTTP/1.1\r\nHost: RuTracker.org:80\r\n\
@@ -307,7 +307,7 @@ User-Agent: test\r\nAccept: */*\r\n\r\n";
         const INJECT: &[u8] = b"HTTP/1.1 302 Moved Temporarily\r\n\
 Location: http://lawfilter.ertelecom.ru\r\nConnection: close\r\n\
 Content-Length: 13\r\n\r\nlawfilter.ru\n";
-        let redirect = r2k_core::httpup::redirect_https(b"RuTracker.org", b"/forum/index.php")
+        let redirect = r2o_core::httpup::redirect_https(b"RuTracker.org", b"/forum/index.php")
             .expect("redirect must build");
         // Единственное осознанное отличие — бренд product-заголовка; для
         // побайтовой сверки провода он нормализуется к C `X-D2K`.

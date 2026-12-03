@@ -1,5 +1,5 @@
 use super::{Value, VecDeque, fs, json};
-pub(super) use r2k_core::process_diagnostics::ProcStat as ProcCpuStat;
+pub(super) use r2o_core::process_diagnostics::ProcStat as ProcCpuStat;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -304,7 +304,7 @@ fn heap_payload(bytes: u64, objects: u64, peak_bytes: u64) -> Value {
 }
 
 pub(super) fn local_build() -> Value {
-    use r2k_core::memory_diagnostics::{BUILD, heap, linked_allocator};
+    use r2o_core::memory_diagnostics::{BUILD, heap, linked_allocator};
 
     json!({
         "target": BUILD.target,

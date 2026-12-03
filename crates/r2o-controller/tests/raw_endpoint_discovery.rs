@@ -1,9 +1,9 @@
-use r2k_core::control::{ACK_OK, decode_ack, encode_ack_for_trial, read_frame};
-use r2k_core::packet::PacketView;
-use r2k_core::raw_flow::{COMMAND_RAW_TRIAL, LEASE, MAX_ACTIVE, Report, ResultKind, Sample, Trial};
 use r2o_controller::catalog::Catalog;
 use r2o_controller::r2o_resource_limit::R2oMeasurementGate;
 use r2o_controller::raw_discovery::{Trials, candidate, save_confirmed};
+use r2o_core::control::{ACK_OK, decode_ack, encode_ack_for_trial, read_frame};
+use r2o_core::packet::PacketView;
+use r2o_core::raw_flow::{COMMAND_RAW_TRIAL, LEASE, MAX_ACTIVE, Report, ResultKind, Sample, Trial};
 use r2o_datapath::engine::{PacketDecision, TcpSessions, decide_raw_tcp_packet};
 use r2o_datapath::raw_discovery::{Observation, QueueReception, RawDiscovery};
 use std::time::{Duration, Instant};
@@ -188,7 +188,7 @@ fn raw_tcp_measures_executes_and_reuses_an_atomic_endpoint_binding() {
     else {
         panic!("split did not produce wire packets")
     };
-    assert_eq!(fate, r2k_core::plan::OriginalFate::Drop);
+    assert_eq!(fate, r2o_core::plan::OriginalFate::Drop);
     assert_eq!(packets.len(), 2);
     let rebuilt = packets
         .iter()

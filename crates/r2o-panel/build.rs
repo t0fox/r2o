@@ -119,6 +119,23 @@ fn main() -> io::Result<()> {
             .to_string_lossy()
             .replace('\\', "/");
         let mut bytes = fs::read(&path)?;
+        if name == "index.html"
+            && let Ok(release) = std::env::var("R2O_RELEASE_ID")
+            && release.starts_with("r2o-")
+            && release
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            let releases = "https://github.com/t0fox/r2o/releases";
+            let html = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            bytes = html
+                .replacen(
+                    releases,
+                    &format!("{releases}/download/{release}/r2o-source.tar.xz"),
+                    1,
+                )
+                .into_bytes();
+        }
         if path.extension() == Some(OsStr::new("js"))
             && !matches!(name.as_str(), "gsap.js" | "marked.js")
         {

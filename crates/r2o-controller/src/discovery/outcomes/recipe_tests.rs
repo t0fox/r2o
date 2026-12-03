@@ -638,7 +638,7 @@ fn grease_recipe_is_persisted_without_entering_the_ordinary_queue() {
         .with_recipe(Some(recipe))
         .with_tls_mode(Some(match scope.shape {
             GREASE_HISTORY_SHAPE => TlsEvidenceMode::Grease,
-            r2k_core::control::SHAPE_ECH_TCP => TlsEvidenceMode::Ech,
+            r2o_core::control::SHAPE_ECH_TCP => TlsEvidenceMode::Ech,
             _ => TlsEvidenceMode::Plain,
         }))
         .commit(outcomes, 100);
@@ -660,7 +660,7 @@ fn grease_recipe_is_persisted_without_entering_the_ordinary_queue() {
     observe(
         &mut outcomes,
         ProbeScope {
-            shape: r2k_core::control::SHAPE_ECH_TCP,
+            shape: r2o_core::control::SHAPE_ECH_TCP,
             ..SCOPE
         },
         ResultKind::Handshake,

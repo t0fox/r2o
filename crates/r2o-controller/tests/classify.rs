@@ -616,7 +616,7 @@ fn measured_poison_result_exposes_a_plan_accepted_by_the_datapath_parser() {
 
     assert_eq!(result.verdict, Verdict::Poisonable);
     let hit = result.hit.as_ref().unwrap();
-    assert_eq!(r2k_core::plan::Plan::parse(&hit.plan).unwrap().proto, 1);
+    assert_eq!(r2o_core::plan::Plan::parse(&hit.plan).unwrap().proto, 1);
     assert_eq!(
         r2o_controller::plan_text::compile_text(&hit.plan_text).unwrap(),
         hit.plan

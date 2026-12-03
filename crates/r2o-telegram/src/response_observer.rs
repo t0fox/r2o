@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn shared_vectors() -> String {
-        include_str!("../tests/fixtures/d2o_mtproto_response_observer.tsv").to_string()
+        include_str!("../tests/fixtures/mtproto_response_observer.tsv").to_string()
     }
 
     fn run_vector(line: &str) -> (String, String, String) {
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn observer_matches_d2o_mtproto_response_vectors() {
+    fn observer_mtproto_response_vectors() {
         let mut output = Vec::new();
         for line in shared_vectors().lines().filter(|line| !line.is_empty()) {
             let (name, actual, expected) = run_vector(line);

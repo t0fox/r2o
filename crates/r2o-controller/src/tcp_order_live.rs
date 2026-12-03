@@ -45,7 +45,7 @@ fn tcp_order_nfq_lifecycle() {
             .unwrap();
             let mut hello = Vec::new();
             tls.write_tls(&mut hello).unwrap();
-            let sni = r2k_core::tls::complete_sni(&hello).unwrap();
+            let sni = r2o_core::tls::complete_sni(&hello).unwrap();
             if sni.end < hello.len() {
                 std::fs::write(dir.join(hello_file), hello).unwrap();
                 std::fs::write(
@@ -59,7 +59,7 @@ fn tcp_order_nfq_lifecycle() {
         panic!("fixture could not prepare a measurable ClientHello");
     }
     let hello = std::fs::read(dir.join(hello_file)).unwrap();
-    let sni = r2k_core::tls::complete_sni(&hello).unwrap();
+    let sni = r2o_core::tls::complete_sni(&hello).unwrap();
     if matches!(mode.as_str(), "reuse" | "lan-request") {
         if mode == "reuse" {
             let catalog = Catalog::load(&path).unwrap();
@@ -227,7 +227,7 @@ fn tcp_order_nfq_lifecycle() {
                     &id,
                     text,
                     &target,
-                    control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile()),
+                    control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile()),
                 )
                 .with_recipe(recipe)
                 .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
@@ -273,7 +273,7 @@ fn tcp_order_nfq_lifecycle() {
                 &std::sync::Mutex::new(r2o_controller::r2o_resource::R2oResourceMemory::default()),
                 2,
                 None,
-                r2o_controller::fetch::r2o_d2o_verification_encoding("/"),
+                r2o_controller::fetch::r2o_verification_encoding("/"),
                 false,
                 R2oCandidateTrialPolicy::until(
                     &AtomicBool::new(false),
@@ -435,12 +435,12 @@ fn tcp_order_nfq_lifecycle() {
             outcome,
             &mut catalog,
             &path,
-            r2o_controller::discovery::R2O_D2K_INPUT_CLIENT,
+            r2o_controller::discovery::R2O_INPUT_CLIENT,
             Some(true),
             Some("/"),
             &mut confirmed,
             None,
-            Some(R2O_D2K_VERBY_PROBE),
+            Some(R2O_VERBY_PROBE),
         )
         .unwrap();
     assert!(confirmed);
@@ -453,7 +453,7 @@ fn tcp_order_nfq_lifecycle() {
                 && binding.family == target.family
                 && binding.transport == 6
                 && binding.tcp_profile == target.tcp_profile()
-                && binding.verified_by == R2O_D2K_VERBY_PROBE
+                && binding.verified_by == R2O_VERBY_PROBE
                 && record.plans.iter().any(|p| {
                     p.id == binding.plan_id
                         && p.text.contains(&format!("scope {endpoint} {host}\n"))
@@ -633,7 +633,7 @@ fn generated_tcp_queue_nfq() {
                 &id,
                 &text,
                 &target,
-                control::r2k_link_shape_tcp_context(target.shape, target.tcp_profile()),
+                control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile()),
             )
             .with_recipe(recipe)
             .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());

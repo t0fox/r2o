@@ -1,4 +1,4 @@
-//! C `d2k_session.suspects`: общий счётчик подозрений.
+//! Общий счётчик подозрений.
 
 use std::sync::atomic::Ordering;
 
@@ -63,7 +63,7 @@ impl R2oAtomicU64 {
 
 static SESSION_SUSPECTS: R2oAtomicU64 = R2oAtomicU64::new(0);
 
-/// C `d2k_session_suspects`: число потоков, по которым впервые возникло
+/// Число потоков, по которым впервые возникло
 /// подозрение.
 pub fn r2o_session_suspects() -> u64 {
     SESSION_SUSPECTS.load(Ordering::Relaxed)

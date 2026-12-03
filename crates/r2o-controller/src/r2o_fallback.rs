@@ -459,7 +459,7 @@ pub fn plan_from_arm(a: &Poison, shape: u8, send_cap: usize) -> Option<String> {
         if a.badsum {
             text.push_str(" badsum");
         }
-        // C `d2k_arm_plan`: tcpts/ipidzero — такие же измеренные признаки
+        // Tcpts/ipidzero — такие же измеренные признаки
         // боевых плеч, как битая сумма; без них план отличается от замера.
         if a.tcp_ts {
             text.push_str(" tcpts");
@@ -812,7 +812,7 @@ mod tests {
                     ));
                     if let Some(text) = plan {
                         let records = crate::plan_text::compile_text(&text).unwrap();
-                        r2k_core::plan::Plan::parse(&records).unwrap();
+                        r2o_core::plan::Plan::parse(&records).unwrap();
                         output.push_str(&text.replace("r2o-plan", "d2k-plan"));
                     }
                 }
@@ -843,7 +843,7 @@ mod tests {
         for shape in [1, 2, 4] {
             let text = super::r2o_pad64_seed(shape, 1492).expect("tls seed");
             let bytes = crate::plan_text::compile_text(&text).expect("compile");
-            r2k_core::plan::Plan::parse(&bytes).expect("parse");
+            r2o_core::plan::Plan::parse(&bytes).expect("parse");
             assert!(text.contains("payload-pad64 2 77 15"));
         }
         assert!(super::r2o_pad64_seed(3, 1492).is_none(), "QUIC не TLS");

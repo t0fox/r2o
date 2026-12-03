@@ -74,9 +74,26 @@ for ARCH do
     install -m 0644 "$ROOT/router/files/meta-ranges.txt" "$STAGE/router/files/meta-ranges.txt"
     install -m 0644 "$ROOT/router/controller-applets" "$STAGE/router/controller-applets"
     mkdir -p "$STAGE/router/licenses"
-    for donor in dfw nlink rust-iptables tailscale; do
+    for donor in dfw geneva-c marked nlink public-suffix-list r2o-prior-mit rust-iptables tailscale traffic-components-mit; do
         install -m 0644 "$ROOT/docs/licenses/$donor.txt" "$STAGE/router/licenses/$donor.txt"
     done
+    install -m 0644 "$ROOT/crates/r2o-telegram/LICENSE" "$STAGE/router/licenses/telegram-mit.txt"
+    for license in "$ROOT"/crates/r2o-panel/assets/fonts/OFL-*.txt; do
+        install -m 0644 "$license" "$STAGE/router/licenses/"
+    done
+    install -m 0644 "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/"
+    if [ -f "$OUT/cargo-licenses.txt" ]; then
+        gzip -n9c "$OUT/cargo-licenses.txt" > "$STAGE/router/licenses/cargo-licenses.txt.gz"
+        chmod 0644 "$STAGE/router/licenses/cargo-licenses.txt.gz"
+    fi
+    cat > "$STAGE/SOURCE.txt" <<EOF
+R2O — AGPL-3.0-only
+Исходный коммит: $RELEASE_SHA
+Соответствующие исходники с зависимостями и скриптами сборки:
+https://github.com/t0fox/r2o/releases/download/$RELEASE_ID/r2o-source.tar.xz
+Исходное дерево: https://github.com/t0fox/r2o/tree/$RELEASE_SHA
+Сведения о стороннем коде: THIRD_PARTY_NOTICES.md и router/licenses/.
+EOF
     printf '%s\n' "$RELEASE_SEQUENCE" > "$STAGE/router/update-sequence"
     printf '%s\n' "${R2O_R2_PUBLIC_URL:-}" > "$STAGE/router/update-r2"
     chmod 0644 "$STAGE/router/update-sequence" "$STAGE/router/update-r2"
@@ -113,7 +130,8 @@ PY
     archive="$OUT/r2o-$ARCH.tar.gz"
     # Маркер applets должен быть прочитан до бинарников. Старые менеджеры
     # по-прежнему получают обычные tar-записи без ссылок и новый SHA-256.
-    tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$STAGE" router builds
+    tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$STAGE" \
+        router builds LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt
     digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
     archive_size=$(wc -c < "$archive" | tr -d ' ')
     [ "$archive_size" -le 268435456 ] || {

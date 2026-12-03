@@ -119,8 +119,8 @@ pub fn r2o_tls12_write_all(writer: &mut impl Write, buf: &[u8]) -> Result<(), St
     Ok(())
 }
 
-/// C `d2k_tls12_prf_for_test`: P_SHA256(secret, label || seed).
-pub fn d2k_tls12_prf_for_test(secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> {
+/// C `tls12_prf_for_test`: P_SHA256(secret, label || seed).
+pub fn tls12_prf_for_test(secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> {
     let mut label_seed = Vec::with_capacity(label.len() + seed.len());
     label_seed.extend_from_slice(label.as_bytes());
     label_seed.extend_from_slice(seed);
@@ -138,7 +138,7 @@ pub fn d2k_tls12_prf_for_test(secret: &[u8], label: &str, seed: &[u8], out_len: 
     out
 }
 
-/// C `d2k_tls12` transcript: `tr_add` добавляет сообщение, если оно целиком
+/// `tr_add` добавляет сообщение, если оно целиком
 /// помещается в буфер; частичная запись запрещена.
 #[derive(Clone, Debug, Default)]
 pub struct Tls12Transcript {
@@ -538,7 +538,7 @@ impl Tls13RecordWriter {
     }
 }
 
-/// C `d2k_tls12_read`: app-data с остатком и пропуском не-app записей.
+/// App-data с остатком и пропуском не-app записей.
 pub struct Tls12AppReader {
     records: Tls12RecordReader,
     plain: Vec<u8>,
@@ -592,7 +592,7 @@ impl Tls12AppReader {
     }
 }
 
-/// C `d2k_tls12_write`: запечатать app data и записать в поток.
+/// Запечатать app data и записать в поток.
 pub fn tls12_write(
     stream: &mut impl Write,
     writer: &mut Tls12RecordWriter,
@@ -608,8 +608,8 @@ pub fn tls12_write(
 mod tests {
     use super::{
         TLS_RECORD_APPDATA, TLS_RECORD_MAX, Tls12AppReader, Tls12RecordReader, Tls12RecordWriter,
-        Tls12Transcript, Tls13RecordReader, Tls13RecordWriter, d2k_tls12_prf_for_test, tls12_aad,
-        tls12_nonce, tls12_write,
+        Tls12Transcript, Tls13RecordReader, Tls13RecordWriter, tls12_aad, tls12_nonce,
+        tls12_prf_for_test, tls12_write,
     };
     use std::io::Cursor;
 
@@ -633,7 +633,7 @@ mod tests {
     fn tls12_prf_matches_rfc_5246_vector() {
         let secret = hex("9bbe436ba940f017b17652849a71db35");
         let seed = hex("a0ba9f936cda311827a6f796ffd5198c");
-        let out = d2k_tls12_prf_for_test(&secret, "test label", &seed, 32);
+        let out = tls12_prf_for_test(&secret, "test label", &seed, 32);
         assert_eq!(
             out,
             hex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a")

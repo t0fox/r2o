@@ -1,4 +1,4 @@
-use r2k_core::control::{
+use r2o_core::control::{
     AppliedEvent, BindingContext, EVENT_R2O_QUIC_STALL, EVENT_R2O_QUIC_SUSPECT,
     EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_FIN_RETRY,
     EVENT_R2O_TCP_REPEAT, EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL,
@@ -238,8 +238,8 @@ fn запись_приветствия_сохраняет_ключ_имя_и_в�
 #[test]
 fn повреждённое_приветствие_не_попадает_в_журнал() {
     let mut журнал = R2oFlowJournal::with_capacity(2).unwrap();
-    let mut тело = [0; r2k_core::control::KEY_LEN + 2];
-    тело[r2k_core::control::KEY_LEN] = 2;
+    let mut тело = [0; r2o_core::control::KEY_LEN + 2];
+    тело[r2o_core::control::KEY_LEN] = 2;
 
     assert!(!журнал.record_hello_body(123, &тело));
     assert_eq!(журнал.count(), 0);
@@ -424,7 +424,7 @@ fn отказ_исполнителя_сохраняет_код_плана_поп
 
 #[test]
 fn журнал_пишет_fate_без_execution_и_binding_как_c() {
-    // C `d2k_journal_add_fate`: execution=0, binding=NULL, note по kind.
+    // Execution=0, binding=NULL, note по kind.
     let mut key = [0; KEY_LEN];
     key[0] = 4;
     key[37] = 6;
@@ -502,7 +502,7 @@ fn журнал_пишет_причину_отказа_без_плана_как_
 
 #[test]
 fn журнал_пишет_отказ_none_и_невалидный_ключ_как_c() {
-    // C `d2k_journal_add_refused`: code=NONE и любой ключ попадают в кольцо;
+    // Code=NONE и любой ключ попадают в кольцо;
     // отсев «проба + NONE» делает `refuse_coded`, а не журнал.
     let mut journal = R2oFlowJournal::with_capacity(2).unwrap();
     assert!(journal.record_plan_refused(

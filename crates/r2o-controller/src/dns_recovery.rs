@@ -5,11 +5,11 @@ use super::{
     flow_socket_addresses, r2o_discovery_task_key, r2o_dns_unique_service, r2o_plan_wire_shape,
     random_id,
 };
-use r2k_core::dns_config::DnsService;
 use r2o_controller::discovery::DiscoveryTarget;
 use r2o_controller::dns_health::{DnsHealthFailure, DnsHealthResult, probe_dns_health};
 use r2o_controller::live::{DnsRecoveryPhase, DnsServiceState, DnsVerifiedRecovery};
 use r2o_controller::r2o_resource_limit::R2oMeasurementGate;
+use r2o_core::dns_config::DnsService;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -592,7 +592,7 @@ impl Recovery {
         if let Some(binding) = binding {
             binding.remove(client);
         }
-        if self.cleanup.len() < r2k_core::dns_config::DNS_SERVICE_MAX
+        if self.cleanup.len() < r2o_core::dns_config::DNS_SERVICE_MAX
             && let Some(cleanup) = self.route(request, false, now)
         {
             self.cleanup.push(cleanup);
@@ -980,13 +980,13 @@ impl Recovery {
         {
             return;
         }
-        let Some(parsed) = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(captured) else {
+        let Some(parsed) = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(captured) else {
             return;
         };
         let sni = if request.owner.is_some() {
-            r2k_core::quic::r2k_quic_doh3_sni(parsed.datagrams())
+            r2o_core::quic::r2o_quic_doh3_sni(parsed.datagrams())
         } else {
-            r2k_core::quic::r2k_quic_doq_sni(parsed.datagrams())
+            r2o_core::quic::r2o_quic_doq_sni(parsed.datagrams())
         };
         let Ok(sni) = sni else {
             return;

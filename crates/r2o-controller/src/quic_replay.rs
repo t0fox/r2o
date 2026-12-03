@@ -1,11 +1,11 @@
 //! Повторить ограниченный снимок QUIC Initial через заранее занятый UDP-сокет.
 
-use r2k_core::plan::Plan;
-use r2k_core::quic::{R2kQuicDataVerdict, r2k_quic_data_judge};
-use r2k_core::quic_snapshot::{
-    r2k_quic_snapshot_parse, r2k_quic_snapshot_reseal, r2k_quic_snapshot_verify_bound_response,
+use r2o_core::plan::Plan;
+use r2o_core::quic::{R2oQuicDataVerdict, r2o_quic_data_judge};
+use r2o_core::quic_snapshot::{
+    r2o_quic_snapshot_parse, r2o_quic_snapshot_reseal, r2o_quic_snapshot_verify_bound_response,
 };
-use r2k_core::udp_plan::{R2oUdpRawSink, r2o_udp_plan_send_with_sink};
+use r2o_core::udp_plan::{R2oUdpRawSink, r2o_udp_plan_send_with_sink};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -181,7 +181,7 @@ pub fn r2o_quic_profile_snapshot(server_name: Option<&str>) -> Option<Vec<u8>> {
     r2o_quic_profile_snapshot_sized(server_name, 1200)
 }
 
-/// C `d2k_quic_probe_initial_longer` (`core/quichello.c:281-285`): тот же
+/// Тот же
 /// донорский профиль, но датаграмма ровно 1300 байт.
 pub fn r2o_quic_profile_snapshot_longer(server_name: Option<&str>) -> Option<Vec<u8>> {
     r2o_quic_profile_snapshot_sized(server_name, 1300)
@@ -224,13 +224,13 @@ fn r2o_quic_profile_snapshot_sized(
         .copy_from_slice(&public_key);
     let server_name = server_name.filter(|name| name.parse::<std::net::Ipv4Addr>().is_err());
     let client_hello =
-        r2k_core::quic::r2k_quic_client_hello_rename_sni(&client_hello, server_name)?;
+        r2o_core::quic::r2o_quic_client_hello_rename_sni(&client_hello, server_name)?;
     let initial =
-        r2k_core::quic::r2k_quic_initial_build(&client_hello, &source_connection_id, target_len)?;
-    r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial])
+        r2o_core::quic::r2o_quic_initial_build(&client_hello, &source_connection_id, target_len)?;
+    r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial])
 }
 
-/// C `d2k_quic_prepare_target` (`core/quichello.c:287-310`): пачка `QSN` не
+/// Пачка `QSN` не
 /// пересобирается — отказ; переименовываемый одиночный Initial даёт
 /// `used_sample=1`; иначе свежий донорский профиль (`used_sample=0`).
 /// Результат — упакованный снимок R2O (одна датаграмма).
@@ -240,11 +240,11 @@ pub fn r2o_quic_prepare_target(
 ) -> Option<(Vec<u8>, bool)> {
     let sni = sni.filter(|name| !name.is_empty())?;
     if let Some(sample) = sample.filter(|bytes| !bytes.is_empty()) {
-        if r2k_core::quic_snapshot::r2k_quic_snapshot_is(sample) {
+        if r2o_core::quic_snapshot::r2o_quic_snapshot_is(sample) {
             return None;
         }
-        if let Some(initial) = r2k_core::quic::r2k_quic_initial_rename_sni(sample, sni)
-            && let Some(packed) = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial])
+        if let Some(initial) = r2o_core::quic::r2o_quic_initial_rename_sni(sample, sni)
+            && let Some(packed) = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial])
         {
             return Some((packed, true));
         }
@@ -352,7 +352,6 @@ pub struct R2oQuicFilterResult {
     pub sent: usize,
 }
 
-/// C `D2K_REASON_MAX` (`core/include/d2k_verdict.h:114`).
 pub const R2O_QUIC_REASON_MAX: usize = 384;
 
 /// C `reason_set`/`reason_append` (`core/quicprobe.c:1957-1973`): фиксированный
@@ -439,7 +438,6 @@ pub fn r2o_quic_qp_progress<'a>(sent: usize, question: &'a str) -> Option<(&'a s
     (sent > 0).then_some((question, sent))
 }
 
-/// C `d2k_quic_budget_ms` (`core/quicprobe.c:2096-2105`).
 pub const R2O_QUIC_WAIT_MS_DEFAULT: u32 = 3000;
 pub const R2O_QUIC_GAP_MS: u32 = 60;
 /// `2 + D2K_QUIC_STRATEGY_ASKS_MAX(9) + D2K_QUIC_ARM_QUESTIONS_MAX(18) +
@@ -450,7 +448,7 @@ pub fn r2o_quic_budget_ms_with(rtt_ms: u32, wait_ms: u32, budget_s: Option<u32>)
     if let Some(budget_s) = budget_s {
         return budget_s.saturating_mul(1000);
     }
-    let per_poll = r2k_core::quic::r2k_quic_dynamic_wait_ms(rtt_ms).saturating_add(R2O_QUIC_GAP_MS);
+    let per_poll = r2o_core::quic::r2o_quic_dynamic_wait_ms(rtt_ms).saturating_add(R2O_QUIC_GAP_MS);
     wait_ms.saturating_add(R2O_QUIC_RUN_DYN_POLLS.saturating_mul(per_poll))
 }
 
@@ -504,20 +502,20 @@ pub enum R2oQuicDirectDataAction {
 
 /// Follow d2o `classify_run`'s two-fresh-connection direct HTTP/3 gate.
 pub fn r2o_quic_direct_data_action(
-    first: R2kQuicDataVerdict,
-    repeated: Option<R2kQuicDataVerdict>,
+    first: R2oQuicDataVerdict,
+    repeated: Option<R2oQuicDataVerdict>,
 ) -> R2oQuicDirectDataAction {
     match first {
-        R2kQuicDataVerdict::Pass => R2oQuicDirectDataAction::Clear,
-        R2kQuicDataVerdict::Cut => match repeated {
+        R2oQuicDataVerdict::Pass => R2oQuicDirectDataAction::Clear,
+        R2oQuicDataVerdict::Cut => match repeated {
             None => R2oQuicDirectDataAction::Repeat,
-            Some(R2kQuicDataVerdict::Pass) => R2oQuicDirectDataAction::Flaky,
-            Some(R2kQuicDataVerdict::Cut) => R2oQuicDirectDataAction::CutConfirmed,
-            Some(R2kQuicDataVerdict::NotRun | R2kQuicDataVerdict::NoHandshake) => {
+            Some(R2oQuicDataVerdict::Pass) => R2oQuicDirectDataAction::Flaky,
+            Some(R2oQuicDataVerdict::Cut) => R2oQuicDirectDataAction::CutConfirmed,
+            Some(R2oQuicDataVerdict::NotRun | R2oQuicDataVerdict::NoHandshake) => {
                 R2oQuicDirectDataAction::Inconclusive
             }
         },
-        R2kQuicDataVerdict::NotRun | R2kQuicDataVerdict::NoHandshake => {
+        R2oQuicDataVerdict::NotRun | R2oQuicDataVerdict::NoHandshake => {
             R2oQuicDirectDataAction::Inconclusive
         }
     }
@@ -578,10 +576,10 @@ pub fn r2o_quic_base_result(
 }
 
 const R2O_QUIC_ORIGINAL_BLOBS: [&[u8]; 4] = [
-    include_bytes!("../../r2k-core/src/quic/quic_ttl_probe.bin"),
-    include_bytes!("../../r2k-core/src/quic/quic_google.bin"),
-    include_bytes!("../../r2k-core/src/quic/quic_rutracker.bin"),
-    include_bytes!("../../r2k-core/src/quic/quic_default.bin"),
+    include_bytes!("../../r2o-core/src/quic/quic_ttl_probe.bin"),
+    include_bytes!("../../r2o-core/src/quic/quic_google.bin"),
+    include_bytes!("../../r2o-core/src/quic/quic_rutracker.bin"),
+    include_bytes!("../../r2o-core/src/quic/quic_default.bin"),
 ];
 
 /// Классифицировать серию повторов для одного QUIC-вопроса.
@@ -623,7 +621,7 @@ pub fn r2o_quic_fragment_control_succeeded(
 /// Учесть результат фильтра и этапа данных для одного вопроса стратегии.
 pub fn r2o_quic_strategy_attempt_decision(
     filter_decision: R2oQuicFilterDecision,
-    data_verdict: Option<R2kQuicDataVerdict>,
+    data_verdict: Option<R2oQuicDataVerdict>,
     attempt: usize,
 ) -> R2oQuicFilterDecision {
     if attempt > 1 {
@@ -648,13 +646,13 @@ pub fn r2o_quic_strategy_attempt_decision(
     let Some(data_verdict) = data_verdict else {
         return R2oQuicFilterDecision::Unknown;
     };
-    if data_verdict == R2kQuicDataVerdict::Pass {
+    if data_verdict == R2oQuicDataVerdict::Pass {
         return R2oQuicFilterDecision::Pass;
     }
-    if data_verdict == R2kQuicDataVerdict::NoHandshake || data_verdict == R2kQuicDataVerdict::Cut {
+    if data_verdict == R2oQuicDataVerdict::NoHandshake || data_verdict == R2oQuicDataVerdict::Cut {
         return R2oQuicFilterDecision::No;
     }
-    if data_verdict == R2kQuicDataVerdict::NotRun && attempt == 0 {
+    if data_verdict == R2oQuicDataVerdict::NotRun && attempt == 0 {
         return R2oQuicFilterDecision::Retry;
     }
     R2oQuicFilterDecision::Unknown
@@ -664,19 +662,19 @@ pub fn r2o_quic_strategy_attempt_decision(
 pub fn r2o_quic_data_proof_confirmed(
     handshake_confirmed: bool,
     applied: bool,
-    data_verdict: R2kQuicDataVerdict,
+    data_verdict: R2oQuicDataVerdict,
 ) -> bool {
-    handshake_confirmed && applied && matches!(data_verdict, R2kQuicDataVerdict::Pass)
+    handshake_confirmed && applied && matches!(data_verdict, R2oQuicDataVerdict::Pass)
 }
 
-/// C `d2k_quic_original_arms`: первый кандидат с фильтром 3/3, живым
+/// Первый кандидат с фильтром 3/3, живым
 /// рукопожатием, HTTP/3-данными и точным APPLIED останавливает перебор.
 pub fn r2o_quic_candidate_proves_selection(
     decision: R2oQuicFilterDecision,
     applied: bool,
     stalled: bool,
     handshake_confirmed: bool,
-    data_verdict: R2kQuicDataVerdict,
+    data_verdict: R2oQuicDataVerdict,
 ) -> bool {
     decision == R2oQuicFilterDecision::Pass
         && !stalled
@@ -686,8 +684,8 @@ pub fn r2o_quic_candidate_proves_selection(
 /// Применить вердикт HTTP/3 с ограничением полноты для повторного бюджета.
 pub fn r2o_quic_trial_data_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
-) -> R2kQuicDataVerdict {
-    r2k_quic_data_judge(
+) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge(
         result.handshake_confirmed,
         result.status,
         result.current_app_bytes,
@@ -699,11 +697,11 @@ pub fn r2o_quic_trial_data_verdict(
     )
 }
 
-/// Короткий контрольный ответ засчитывается только после получения FIN, как в D2O.
+/// Короткий контрольный ответ засчитывается только после получения FIN.
 pub fn r2o_quic_short_control_data_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
-) -> R2kQuicDataVerdict {
-    r2k_quic_data_judge(
+) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge(
         result.handshake_confirmed,
         result.status,
         result.current_app_bytes,
@@ -829,7 +827,7 @@ pub fn r2o_quic_plan_text_from_state(state: &R2oQuicPlanState<'_>) -> Result<Str
     Ok(text)
 }
 
-/// C `d2k_quic_arm_kind` (`core/include/d2k_quicprobe.h`): вид измеренного
+/// Вид измеренного
 /// плеча. FLAKY и NOT_FOUND не являются планами, но нужны для compose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum R2oQuicArmKind {
@@ -894,7 +892,7 @@ fn r2o_quic_arm_directives(blob: &[u8], ttl: i32, copies: i32) -> String {
     text
 }
 
-/// C `d2k_quic_arm_plan` (`core/udpplan.c:173-186`): UDPLEN — только отдельное
+/// UDPLEN — только отдельное
 /// удлинение; SPLIT без len — фиксированный split-план; иначе обычный
 /// plan text с измеренной приманкой. Текст собирает production
 /// `r2o_quic_plan_text_from_state`, здесь остаются только проверки C.
@@ -998,7 +996,7 @@ pub fn r2o_quic_arm_plan(arm: &R2oQuicArm<'_>, blob: &[u8]) -> Result<String, St
     })
 }
 
-/// C `d2k_quic_compose_plan` (`core/udpplan.c:188-203`): FLAKY всегда отказ;
+/// FLAKY всегда отказ;
 /// SPLIT без len — split-план; годное плечо — arm_plan; иначе подтверждённые
 /// свойства (junk важнее longer, произведение не выдумывается).
 pub fn r2o_quic_compose_plan(
@@ -1174,7 +1172,7 @@ pub fn r2o_quic_adaptive_split_eligible(
     split_applicable: bool,
     answered: usize,
     measured: usize,
-    data_verdict: Option<R2kQuicDataVerdict>,
+    data_verdict: Option<R2oQuicDataVerdict>,
 ) -> bool {
     split_decision == R2oQuicFilterDecision::No
         && split_applicable
@@ -1182,7 +1180,7 @@ pub fn r2o_quic_adaptive_split_eligible(
         && ((measured == 3 && answered < 3)
             || matches!(
                 data_verdict,
-                Some(R2kQuicDataVerdict::Cut | R2kQuicDataVerdict::NoHandshake)
+                Some(R2oQuicDataVerdict::Cut | R2oQuicDataVerdict::NoHandshake)
             ))
 }
 
@@ -1391,13 +1389,13 @@ impl QuicReplayProbe {
                 "адрес QUIC-узла имеет нулевой порт или неопределённый IP",
             ));
         }
-        let snapshot = r2k_quic_snapshot_reseal(snapshot).ok_or_else(|| {
+        let snapshot = r2o_quic_snapshot_reseal(snapshot).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "снимок QUIC Initial не прошёл проверку или повторную упаковку",
             )
         })?;
-        let parsed = r2k_quic_snapshot_parse(&snapshot).ok_or_else(|| {
+        let parsed = r2o_quic_snapshot_parse(&snapshot).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "перезапечатанный снимок QUIC повреждён",
@@ -1473,13 +1471,13 @@ impl QuicReplayProbe {
         plan: Option<&Plan>,
         timeout: Duration,
     ) -> io::Result<QuicReplayResult> {
-        let snapshot = r2k_quic_snapshot_reseal(&self.snapshot).ok_or_else(|| {
+        let snapshot = r2o_quic_snapshot_reseal(&self.snapshot).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "не удалось создать новый идентификатор соединения QUIC",
             )
         })?;
-        let parsed = r2k_quic_snapshot_parse(&snapshot).ok_or_else(|| {
+        let parsed = r2o_quic_snapshot_parse(&snapshot).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "перезапечатанный снимок QUIC повреждён",
@@ -1540,7 +1538,7 @@ impl QuicReplayProbe {
                 // чужим пакетом: она просто не продвигает обмен.
                 Ok((0, _)) => continue,
                 Ok((length, ttl)) => {
-                    if r2k_quic_snapshot_verify_bound_response(&self.snapshot, &response[..length])
+                    if r2o_quic_snapshot_verify_bound_response(&self.snapshot, &response[..length])
                     {
                         result.handshake_confirmed = true;
                         // C пишет TTL только первого подтверждённого ответа;
@@ -1646,7 +1644,7 @@ async fn r2o_quic_collect_donor_answers(
             loop {
                 match socket.recv(&mut response).await {
                     Ok(length)
-                        if r2k_core::quic::r2k_quic_donor_response_matches(
+                        if r2o_core::quic::r2o_quic_donor_response_matches(
                             version,
                             &dcid,
                             &response[..length],
@@ -1724,7 +1722,7 @@ pub async fn r2o_quic_ask_donor_parallel(
             result.err = result.err.saturating_add(1);
             continue;
         };
-        let Some((version, dcid)) = r2k_core::quic::r2k_quic_initial_flight_id(client_initial)
+        let Some((version, dcid)) = r2o_core::quic::r2o_quic_initial_flight_id(client_initial)
         else {
             result.err = result.err.saturating_add(1);
             continue;
@@ -1825,9 +1823,6 @@ mod tests {
                 text.starts_with("r2o-plan 1 "),
                 "production-заголовок должен быть бренда R2O"
             );
-            // C-оракул печатает `d2k-plan`; сравниваем структуру после
-            // нормализации бренда, как в остальных differential'ах.
-            let text = text.replacen("r2o-plan", "d2k-plan", 1);
             let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
             output.push_str(&format!("{label} 0 {} {hex}\n", text.len()));
         }
@@ -1852,7 +1847,7 @@ mod tests {
         r2o_quic_raw_ask_initial, r2o_quic_short_control_data_verdict,
         r2o_quic_strategy_attempt_decision, r2o_quic_trial_data_verdict,
     };
-    use r2k_core::quic::R2kQuicDataVerdict;
+    use r2o_core::quic::R2oQuicDataVerdict;
     use std::net::{SocketAddr, UdpSocket};
     use std::time::Duration;
 
@@ -1895,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_direct_action_matches_d2o_classify_run() {
+    fn r2o_quic_direct_action_classify_run() {
         let mut output = String::new();
         for (pass, err) in [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1)] {
             let action = r2o_quic_direct_action(pass, err, 3);
@@ -1912,8 +1907,8 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_direct_http3_repeat_gate_matches_d2o_classify_run() {
-        use r2k_core::quic::R2kQuicDataVerdict as Data;
+    fn r2o_quic_direct_http3_repeat_gate_classify_run() {
+        use r2o_core::quic::R2oQuicDataVerdict as Data;
 
         let cases = [
             ("pass", Data::Pass, None, "clear", 1, false),
@@ -2123,8 +2118,8 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_local_address_policy_matches_d2o() {
-        let fixture = include_str!("../tests/fixtures/d2o_quic_local_address.tsv");
+    fn r2o_quic_local_address_policy() {
+        let fixture = include_str!("../tests/fixtures/quic_local_address.tsv");
         let mut output = String::new();
         for line in fixture.lines().filter(|line| !line.trim().is_empty()) {
             let (name, address, expected) = {
@@ -2146,7 +2141,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_version_negotiation_probe_matches_d2o_wire_shape() {
+    fn r2o_quic_version_negotiation_probe_wire_shape() {
         let (packet, dcid) = super::r2o_quic_build_vn_probe().unwrap();
         assert_eq!(packet.len(), 1200);
         assert_eq!(packet[0], 0xc0);
@@ -2156,7 +2151,7 @@ mod tests {
         assert_eq!(packet[14], 8);
         assert_eq!(packet[23], 0);
         assert!(packet[24..].iter().all(|byte| *byte == 0));
-        assert!(r2k_core::quic::r2k_quic_donor_response_matches(
+        assert!(r2o_core::quic::r2o_quic_donor_response_matches(
             1,
             &dcid,
             &[0x80, 0, 0, 0, 0, 0, 0]
@@ -2236,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_donor_parallel_control_matches_d2o() {
+    fn r2o_quic_donor_parallel_control() {
         let server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         server
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -2296,11 +2291,11 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_profile_clienthello_matches_d2o_donor_shape() {
+    fn r2o_quic_profile_clienthello_donor_shape() {
         let packed = super::r2o_quic_profile_snapshot(Some("disk.rzd.ru")).unwrap();
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(&packed).unwrap();
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(&packed).unwrap();
         let mut client_hello =
-            r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(snapshot.datagrams())
+            r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(snapshot.datagrams())
                 .unwrap();
         assert_eq!(client_hello.len(), 271);
         client_hello[6..38].fill(0);
@@ -2327,12 +2322,12 @@ mod tests {
                 output.push_str(&format!("{label},-1\n"));
                 return;
             };
-            let parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(&snapshot).unwrap();
+            let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(&snapshot).unwrap();
             assert_eq!(parsed.datagrams().len(), 1);
             let datagram = parsed.datagrams()[0];
             let client_hello =
-                r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(&[datagram]);
-            let name = r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(&[datagram])
+                r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(&[datagram]);
+            let name = r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(&[datagram])
                 .ok()
                 .flatten()
                 .and_then(|name| String::from_utf8(name).ok())
@@ -2343,7 +2338,7 @@ mod tests {
                 datagram.len(),
                 u8::from(client_hello.is_some()),
                 client_hello.as_ref().map_or(0, Vec::len),
-                u8::from(r2k_core::quic::r2k_quic_hello_incomplete(datagram))
+                u8::from(r2o_core::quic::r2o_quic_hello_incomplete(datagram))
             ));
         };
         run(
@@ -2412,14 +2407,14 @@ mod tests {
             match super::r2o_quic_prepare_target(sample, Some(sni)) {
                 None => output.push_str(&format!("{label},-1,0,-\n")),
                 Some((packed, used)) => {
-                    let parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(&packed).unwrap();
+                    let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(&packed).unwrap();
                     assert_eq!(parsed.datagrams().len(), 1);
                     let datagram = parsed.datagrams()[0];
                     let client_hello =
-                        r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(&[datagram])
+                        r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(&[datagram])
                             .unwrap();
                     let name =
-                        r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(&[datagram])
+                        r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(&[datagram])
                             .unwrap()
                             .and_then(|name| String::from_utf8(name).ok())
                             .unwrap_or_else(|| "-".to_owned());
@@ -2496,9 +2491,9 @@ mod tests {
             candidates[0].directives
         );
         let plan =
-            r2k_core::plan::Plan::parse(&crate::plan_text::compile_text(&plan_text).unwrap())
+            r2o_core::plan::Plan::parse(&crate::plan_text::compile_text(&plan_text).unwrap())
                 .unwrap();
-        assert!(plan.r2k_is_quic_ttl_probe());
+        assert!(plan.r2o_is_quic_ttl_probe());
     }
 
     #[test]
@@ -2555,7 +2550,7 @@ mod tests {
         ] {
             let plan_text = format!("r2o-plan 1 10\nproto udp quic\n{}", candidate.directives);
             let plan =
-                r2k_core::plan::Plan::parse(&crate::plan_text::compile_text(&plan_text).unwrap())
+                r2o_core::plan::Plan::parse(&crate::plan_text::compile_text(&plan_text).unwrap())
                     .unwrap();
             assert_eq!(plan.fakes[0].repeats, expected.1);
             assert_eq!(
@@ -2568,7 +2563,7 @@ mod tests {
         assert_eq!(adaptive.kind, R2oQuicCandidateKind::AdaptiveSplit);
         let plan_text = format!("r2o-plan 1 10\nproto udp quic\n{}", adaptive.directives);
         let plan =
-            r2k_core::plan::Plan::parse(&crate::plan_text::compile_text(&plan_text).unwrap())
+            r2o_core::plan::Plan::parse(&crate::plan_text::compile_text(&plan_text).unwrap())
                 .unwrap();
         assert_eq!(plan.qsplit, 1);
         assert_eq!(plan.fakes[0].repeats, 11);
@@ -2577,7 +2572,7 @@ mod tests {
 
     #[test]
     fn r2o_quic_адаптивный_разрез_запускается_только_по_контрасту_донора() {
-        use R2kQuicDataVerdict::{Cut, NoHandshake, NotRun, Pass};
+        use R2oQuicDataVerdict::{Cut, NoHandshake, NotRun, Pass};
 
         assert!(r2o_quic_adaptive_split_eligible(
             R2oQuicFilterDecision::No,
@@ -2637,18 +2632,18 @@ mod tests {
     fn r2o_quic_профиль_собирает_проверяемый_clienthello_с_sni_и_без_него() {
         for server_name in [Some("quic.example"), None] {
             let packed = super::r2o_quic_profile_snapshot(server_name).unwrap();
-            let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(&packed).unwrap();
+            let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(&packed).unwrap();
             let datagrams = snapshot.datagrams();
             assert_eq!(datagrams.len(), 1);
             assert_eq!(datagrams[0].len(), 1200);
-            assert!(r2k_core::quic::is_authenticated_initial(datagrams[0]));
+            assert!(r2o_core::quic::is_authenticated_initial(datagrams[0]));
             assert_eq!(
-                r2k_core::quic::r2k_quic_initial_sni_result_from_datagrams(datagrams).unwrap(),
+                r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(datagrams).unwrap(),
                 server_name.map(|name| name.as_bytes().to_vec())
             );
 
             let client_hello =
-                r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(datagrams).unwrap();
+                r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(datagrams).unwrap();
             let scid_length_offset = 6 + usize::from(datagrams[0][5]);
             let scid_length = usize::from(datagrams[0][scid_length_offset]);
             let scid_start = scid_length_offset + 1;
@@ -2712,7 +2707,7 @@ mod tests {
         assert_eq!(
             r2o_quic_strategy_attempt_decision(
                 R2oQuicFilterDecision::Pass,
-                Some(R2kQuicDataVerdict::NotRun),
+                Some(R2oQuicDataVerdict::NotRun),
                 0,
             ),
             R2oQuicFilterDecision::Retry
@@ -2720,7 +2715,7 @@ mod tests {
         assert_eq!(
             r2o_quic_strategy_attempt_decision(
                 R2oQuicFilterDecision::Pass,
-                Some(R2kQuicDataVerdict::NotRun),
+                Some(R2oQuicDataVerdict::NotRun),
                 1,
             ),
             R2oQuicFilterDecision::Unknown
@@ -2728,7 +2723,7 @@ mod tests {
         assert_eq!(
             r2o_quic_strategy_attempt_decision(
                 R2oQuicFilterDecision::Pass,
-                Some(R2kQuicDataVerdict::Pass),
+                Some(R2oQuicDataVerdict::Pass),
                 1,
             ),
             R2oQuicFilterDecision::Pass
@@ -2736,7 +2731,7 @@ mod tests {
         assert_eq!(
             r2o_quic_strategy_attempt_decision(
                 R2oQuicFilterDecision::Pass,
-                Some(R2kQuicDataVerdict::NoHandshake),
+                Some(R2oQuicDataVerdict::NoHandshake),
                 0,
             ),
             R2oQuicFilterDecision::No
@@ -2760,13 +2755,13 @@ mod tests {
                 let mut packet = [0; 1500];
                 let (length, peer) = server.recv_from(&mut packet).expect("приём QUIC-пробы");
                 let (_, dcid) =
-                    r2k_core::quic::r2k_quic_initial_flight_id(&packet[..length]).unwrap();
+                    r2o_core::quic::r2o_quic_initial_flight_id(&packet[..length]).unwrap();
                 received.push((dcid, peer));
             }
             received
         });
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial[..]]).unwrap();
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial[..]]).unwrap();
         let mut probe = QuicReplayProbe::prepare(endpoint, &snapshot, None).unwrap();
 
         assert_eq!(
@@ -2816,13 +2811,13 @@ mod tests {
             let mut packet = [0_u8; 2048];
             let (length, peer) = server.recv_from(&mut packet).unwrap();
             let (version, original_dcid) =
-                r2k_core::quic::r2k_quic_initial_flight_id(&packet[..length]).unwrap();
+                r2o_core::quic::r2o_quic_initial_flight_id(&packet[..length]).unwrap();
             // SCID клиента — это DCID ответа; Retry обязан быть привязан к нему.
             let dcid_len = usize::from(packet[5]);
             let scid_len_offset = 6 + dcid_len;
             let scid_len = usize::from(packet[scid_len_offset]);
             let scid = packet[scid_len_offset + 1..scid_len_offset + 1 + scid_len].to_vec();
-            let retry = r2k_core::quic::build_retry(
+            let retry = r2o_core::quic::build_retry(
                 version,
                 &original_dcid,
                 &scid,
@@ -2834,8 +2829,8 @@ mod tests {
             server.send_to(&retry, peer).unwrap();
         });
 
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial[..]]).unwrap();
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial[..]]).unwrap();
         let mut probe = QuicReplayProbe::prepare(endpoint, &snapshot, None).unwrap();
         let result = probe.run(Duration::from_secs(1)).unwrap();
         server_thread.join().unwrap();
@@ -2855,17 +2850,17 @@ mod tests {
         assert!(!r2o_quic_data_proof_confirmed(
             true,
             true,
-            r2k_core::quic::R2kQuicDataVerdict::NotRun,
+            r2o_core::quic::R2oQuicDataVerdict::NotRun,
         ));
         assert!(r2o_quic_data_proof_confirmed(
             true,
             true,
-            r2k_core::quic::R2kQuicDataVerdict::Pass,
+            r2o_core::quic::R2oQuicDataVerdict::Pass,
         ));
         assert!(!r2o_quic_data_proof_confirmed(
             false,
             true,
-            r2k_core::quic::R2kQuicDataVerdict::Pass,
+            r2o_core::quic::R2oQuicDataVerdict::Pass,
         ));
     }
 
@@ -2882,7 +2877,7 @@ mod tests {
 
         assert_eq!(
             r2o_quic_trial_data_verdict(&result),
-            R2kQuicDataVerdict::NotRun
+            R2oQuicDataVerdict::NotRun
         );
     }
 
@@ -2897,7 +2892,7 @@ mod tests {
         };
         assert_eq!(
             r2o_quic_short_control_data_verdict(&incomplete),
-            R2kQuicDataVerdict::NotRun
+            R2oQuicDataVerdict::NotRun
         );
 
         let complete = crate::r2o_quic_http3::R2oQuicHttp3Result {
@@ -2906,7 +2901,7 @@ mod tests {
         };
         assert_eq!(
             r2o_quic_short_control_data_verdict(&complete),
-            R2kQuicDataVerdict::Pass
+            R2oQuicDataVerdict::Pass
         );
     }
 
@@ -2923,7 +2918,7 @@ mod tests {
 
         assert_eq!(
             r2o_quic_trial_data_verdict(&result),
-            R2kQuicDataVerdict::Pass
+            R2oQuicDataVerdict::Pass
         );
         if let Ok(path) = std::env::var("R2O_QUIC_HTTP3_STREAM_BYTES_DIFF_OUTPUT") {
             std::fs::write(path, "stream-bytes=Pass\n").unwrap();
@@ -2943,14 +2938,14 @@ mod tests {
                 let mut packet = [0; 1500];
                 let (length, peer) = server.recv_from(&mut packet).unwrap();
                 let (_, dcid) =
-                    r2k_core::quic::r2k_quic_initial_flight_id(&packet[..length]).unwrap();
+                    r2o_core::quic::r2o_quic_initial_flight_id(&packet[..length]).unwrap();
                 received.push((dcid, peer));
             }
             received
         });
 
-        let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&initial[..]]).unwrap();
+        let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&initial[..]]).unwrap();
         let mut probe = QuicReplayProbe::prepare(endpoint, &snapshot, None).unwrap();
         let local = probe.local_endpoint();
 
@@ -3310,7 +3305,7 @@ mod tests {
     #[test]
     fn quic_adaptive_split_plan_keeps_schema_ten_quicsplit() {
         use super::{R2oQuicCandidateKind, R2oQuicPlanState, r2o_quic_plan_text_from_state};
-        use r2k_core::plan::Plan;
+        use r2o_core::plan::Plan;
 
         let text = r2o_quic_plan_text_from_state(&R2oQuicPlanState {
             kind: Some(R2oQuicCandidateKind::AdaptiveSplit),
@@ -3333,16 +3328,16 @@ mod tests {
     #[test]
     fn quic_run_with_plan_sends_ttl_fakes_head_and_plain_tail() {
         use super::{R2oQuicCandidateKind, R2oQuicPlanState, r2o_quic_plan_text_from_state};
-        use r2k_core::plan::Plan;
+        use r2o_core::plan::Plan;
         use std::net::UdpSocket;
         use std::time::Duration;
 
         let first = super::r2o_quic_profile_snapshot(Some("quic-a.example")).unwrap();
-        let first_parsed = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(&first).unwrap();
+        let first_parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(&first).unwrap();
         let head = first_parsed.datagrams()[0].to_vec();
         let tail = head.clone();
         let snapshot =
-            r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&[&head[..], &tail[..]]).unwrap();
+            r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&[&head[..], &tail[..]]).unwrap();
 
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server
@@ -3388,8 +3383,8 @@ mod tests {
     #[test]
     fn quic_plan_send_routes_ipfrag_to_sink_and_plain_to_socket() {
         use super::{R2oQuicCandidateKind, R2oQuicPlanState, r2o_quic_plan_text_from_state};
-        use r2k_core::plan::Plan;
-        use r2k_core::udp_plan::{R2oUdpRawSink, r2o_udp_plan_send_with_sink};
+        use r2o_core::plan::Plan;
+        use r2o_core::udp_plan::{R2oUdpRawSink, r2o_udp_plan_send_with_sink};
 
         #[derive(Default)]
         struct R2oCaptureSink {
@@ -3461,14 +3456,9 @@ mod tests {
         assert_eq!(&original[..original_len], payload.as_slice());
     }
 
-    /// C/Rust differential qp_send_one/qp_arm_first_send/qp_send_fragmented.
-    ///
-    /// Rust пишет QSN-снимки и trace; C fixture
-    /// `d2o_quic_send_one_differential.c` читает их и повторяет production
-    /// qp_send_one/qp_arm_first_send/qp_send_fragmented через mock-I/O.
-    /// Без `R2O_QUIC_SEND_ONE_DIR` тест ничего не делает.
+    /// По запросу собирает QSN-снимки и трассу отправки через имитацию ввода-вывода.
     #[test]
-    fn quic_send_one_c_differential_harness() {
+    fn export_quic_send_trace() {
         #[cfg(not(target_os = "linux"))]
         {
             return;
@@ -3479,9 +3469,9 @@ mod tests {
                 QuicReplayProbe, R2oQuicCandidateKind, R2oQuicPlanState,
                 r2o_quic_plan_text_from_state, r2o_quic_split_plan_text,
             };
-            use r2k_core::plan::Plan;
-            use r2k_core::quic_snapshot::{r2k_quic_snapshot_pack, r2k_quic_snapshot_parse};
-            use r2k_core::udp_plan::{R2oUdpRawSink, r2o_udp_plan_send_with_sink};
+            use r2o_core::plan::Plan;
+            use r2o_core::quic_snapshot::{r2o_quic_snapshot_pack, r2o_quic_snapshot_parse};
+            use r2o_core::udp_plan::{R2oUdpRawSink, r2o_udp_plan_send_with_sink};
             use std::io;
             use std::os::fd::AsRawFd;
             use std::path::{Path, PathBuf};
@@ -3634,19 +3624,19 @@ mod tests {
 
             fn write_snapshot(path: &Path, probe: &QuicReplayProbe) {
                 let datagrams: Vec<&[u8]> = probe.datagrams.iter().map(Vec::as_slice).collect();
-                let packed = r2k_quic_snapshot_pack(&datagrams).unwrap();
+                let packed = r2o_quic_snapshot_pack(&datagrams).unwrap();
                 std::fs::write(path, packed).unwrap();
             }
 
             fn make_snapshot(two: bool) -> Vec<u8> {
                 let profile =
                     super::r2o_quic_profile_snapshot(Some("quic-send-one.example")).unwrap();
-                let parsed = r2k_quic_snapshot_parse(&profile).unwrap();
+                let parsed = r2o_quic_snapshot_parse(&profile).unwrap();
                 let datagram = parsed.datagrams()[0];
                 if two {
-                    r2k_quic_snapshot_pack(&[datagram, datagram]).unwrap()
+                    r2o_quic_snapshot_pack(&[datagram, datagram]).unwrap()
                 } else {
-                    r2k_quic_snapshot_pack(&[datagram]).unwrap()
+                    r2o_quic_snapshot_pack(&[datagram]).unwrap()
                 }
             }
 
@@ -4053,7 +4043,7 @@ mod tests {
 
     #[test]
     fn quic_original_arms_selection_matches_c() {
-        use r2k_core::quic::R2kQuicDataVerdict;
+        use r2o_core::quic::R2oQuicDataVerdict;
         use std::collections::VecDeque;
 
         #[derive(Clone, Copy, Eq, PartialEq)]
@@ -4192,7 +4182,7 @@ mod tests {
                         true,
                         false,
                         true,
-                        R2kQuicDataVerdict::Pass,
+                        R2oQuicDataVerdict::Pass,
                     )
                 {
                     selected = Some(candidate.kind);
@@ -4216,14 +4206,14 @@ mod tests {
 
     #[test]
     fn quic_strategy_ask_matches_c() {
-        use r2k_core::quic::R2kQuicDataVerdict;
+        use r2o_core::quic::R2oQuicDataVerdict;
 
         #[derive(Clone, Copy)]
         struct Step {
             pass: usize,
             sent: usize,
             err: usize,
-            data: R2kQuicDataVerdict,
+            data: R2oQuicDataVerdict,
         }
 
         fn run(label: &str, steps: &[Step], can_ask: bool) -> String {
@@ -4274,7 +4264,7 @@ mod tests {
             )
         }
 
-        use R2kQuicDataVerdict::{NoHandshake, NotRun, Pass};
+        use R2oQuicDataVerdict::{NoHandshake, NotRun, Pass};
         let mut output = String::new();
         output.push_str(&run(
             "pass-data",
@@ -4415,7 +4405,7 @@ mod tests {
     #[test]
     fn quic_strategy_arms_matches_c() {
         use crate::r2o_quic_http3::R2oQuicHttp3Result;
-        use r2k_core::quic::R2kQuicDataVerdict;
+        use r2o_core::quic::R2oQuicDataVerdict;
         use std::collections::VecDeque;
 
         #[derive(Clone, Copy, Eq, PartialEq)]
@@ -4522,7 +4512,7 @@ mod tests {
                         true,
                         false,
                         true,
-                        R2kQuicDataVerdict::Pass,
+                        R2oQuicDataVerdict::Pass,
                     )
                 {
                     selected = Some(candidate.kind);
@@ -4590,8 +4580,8 @@ mod tests {
 
     #[test]
     fn quic_ask_q_decisions_match_c() {
-        use r2k_core::quic::R2kQuicDataVerdict;
-        use r2k_core::quic::R2kQuicDataVerdict::{NoHandshake, NotRun, Pass};
+        use r2o_core::quic::R2oQuicDataVerdict;
+        use r2o_core::quic::R2oQuicDataVerdict::{NoHandshake, NotRun, Pass};
 
         #[derive(Clone, Copy)]
         struct Case {
@@ -4599,7 +4589,7 @@ mod tests {
             pass: usize,
             sent: usize,
             err: usize,
-            data: R2kQuicDataVerdict,
+            data: R2oQuicDataVerdict,
             budget: bool,
         }
 

@@ -23,7 +23,7 @@ pub fn r2o_voice_discovery_only_plan_text(prefix: &[u8; 20]) -> String {
     let prefix_hex: String = prefix.iter().map(|byte| format!("{byte:02x}")).collect();
     r2o_voice_discovery_plan_text_with_id(
         &prefix_hex,
-        r2k_core::plan::Plan::r2k_discord_discovery_plan_id(prefix),
+        r2o_core::plan::Plan::r2o_discord_discovery_plan_id(prefix),
     )
 }
 
@@ -34,18 +34,18 @@ fn r2o_voice_discovery_plan_text_with_id(r2o_prefix_hex: &str, r2o_id: [u8; 16])
     )
 }
 
-pub fn r2o_voice_arm_plan(r2o_prefix: &[u8; 20]) -> Result<r2k_core::plan::Plan, String> {
+pub fn r2o_voice_arm_plan(r2o_prefix: &[u8; 20]) -> Result<r2o_core::plan::Plan, String> {
     let r2o_text = r2o_voice_arm_plan_text(r2o_prefix);
     let r2o_encoded = crate::plan_text::compile_text(&r2o_text)?;
-    r2k_core::plan::Plan::parse(&r2o_encoded).map_err(|error| error.to_string())
+    r2o_core::plan::Plan::parse(&r2o_encoded).map_err(|error| error.to_string())
 }
 
 pub fn r2o_voice_discovery_prefix_from_plan_text(r2o_text: &str) -> Option<[u8; 20]> {
     let r2o_encoded = crate::plan_text::compile_text(r2o_text).ok()?;
-    let r2o_plan = r2k_core::plan::Plan::parse(&r2o_encoded).ok()?;
+    let r2o_plan = r2o_core::plan::Plan::parse(&r2o_encoded).ok()?;
     let r2o_payload = r2o_plan.payloads.first()?;
     let r2o_prefix: [u8; 20] = r2o_payload.bytes.as_slice().try_into().ok()?;
-    if r2o_plan.payloads.len() != 1 || !r2k_core::stun::is_binding_request(&r2o_prefix) {
+    if r2o_plan.payloads.len() != 1 || !r2o_core::stun::is_binding_request(&r2o_prefix) {
         return None;
     }
     let mut r2o_expected = r2o_voice_arm_plan(&r2o_prefix).ok()?;
@@ -118,7 +118,7 @@ pub fn r2o_legacy_auto_voice_binding(binding: &crate::catalog::Binding) -> bool 
     binding.port == 0
         && binding.transport == 17
         && binding.family == 4
-        && binding.shape == r2k_core::control::SHAPE_VOICE
+        && binding.shape == r2o_core::control::SHAPE_VOICE
         && binding.input == 2
         && matches!(binding.verified_by, 3..=5)
         && (binding.kind == "addr"
@@ -154,22 +154,22 @@ fn r2o_save_confirmed_voice_binding_for_target(
                 .into(),
         );
     }
-    if !((r2o_kind == "addr" && r2k_core::addr::parse_ipv4_legacy(r2o_target).is_some())
+    if !((r2o_kind == "addr" && r2o_core::addr::parse_ipv4_legacy(r2o_target).is_some())
         || (r2o_kind == "name" && r2o_target == "@discord-voice" && r2o_verified_by == 4))
     {
         return Err("недопустимая область постоянной голосовой привязки".into());
     }
     let r2o_bytes = crate::plan_text::compile_text(r2o_text)?;
-    let r2o_plan = r2k_core::plan::Plan::parse(&r2o_bytes).map_err(|error| error.to_string())?;
+    let r2o_plan = r2o_core::plan::Plan::parse(&r2o_bytes).map_err(|error| error.to_string())?;
     if r2o_plan.transport != 17
-        || r2o_plan.proto != r2k_core::plan::PROTO_VOICE
+        || r2o_plan.proto != r2o_core::plan::PROTO_VOICE
         || r2o_plan.payloads.len() != 1
         || r2o_plan.poisons.len() != 1
         || r2o_plan.fakes.len() != 1
     {
         return Err("постоянная голосовая привязка требует проверенный UDP voice-arm план".into());
     }
-    if r2o_plan.r2k_is_discord_discovery_only() {
+    if r2o_plan.r2o_is_discord_discovery_only() {
         if r2o_verified_by != 4 || r2o_kind != "addr" || port == 0 {
             return Err("план Discord IP Discovery требует ответ на точной UDP-точке".into());
         }
@@ -216,7 +216,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
                 && r2o_binding.port == port
                 && r2o_binding.transport == 17
                 && r2o_binding.family == 4
-                && r2o_binding.shape == r2k_core::control::SHAPE_VOICE
+                && r2o_binding.shape == r2o_core::control::SHAPE_VOICE
                 && matches!(r2o_binding.verified_by, 3 | 4 | 5)
             {
                 r2o_prior_successes = r2o_prior_successes.max(r2o_binding.successes);
@@ -228,7 +228,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
                 && r2o_binding.port == port
                 && r2o_binding.transport == 17
                 && r2o_binding.family == 4
-                && r2o_binding.shape == r2k_core::control::SHAPE_VOICE
+                && r2o_binding.shape == r2o_core::control::SHAPE_VOICE
                 && matches!(r2o_binding.verified_by, 3 | 4 | 5))
         });
     }
@@ -266,7 +266,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
         port,
         transport: 17,
         family: 4,
-        shape: r2k_core::control::SHAPE_VOICE,
+        shape: r2o_core::control::SHAPE_VOICE,
         verified_by: r2o_verified_by,
         input: 2,
         ..crate::catalog::Binding::default()
@@ -339,7 +339,7 @@ pub struct R2oVoiceTarget {
 }
 
 pub fn r2o_voice_target_from_event(
-    r2o_event: &r2k_core::control::R2oVoiceSuspectEvent,
+    r2o_event: &r2o_core::control::R2oVoiceSuspectEvent,
 ) -> Option<R2oVoiceTarget> {
     let r2o_key = &r2o_event.key;
     if r2o_key[0] != 4 || r2o_key[37] != 17 {
@@ -364,7 +364,7 @@ pub fn r2o_voice_target_from_event(
 }
 
 pub fn r2o_voice_observed_flow_from_event(
-    r2o_event: &r2k_core::control::R2oVoiceSuspectEvent,
+    r2o_event: &r2o_core::control::R2oVoiceSuspectEvent,
 ) -> Option<crate::voice_targets::R2oVoiceTarget> {
     let r2o_target = r2o_voice_target_from_event(r2o_event)?;
     let r2o_client_port = if r2o_event.client_is_low {
@@ -493,7 +493,7 @@ where
     }
 
     let r2o_prefix = match r2o_make_prefix() {
-        Ok(r2o_prefix) if r2k_core::stun::is_binding_request(&r2o_prefix) => r2o_prefix,
+        Ok(r2o_prefix) if r2o_core::stun::is_binding_request(&r2o_prefix) => r2o_prefix,
         Ok(_) => {
             return R2oDiscoverySearchResult {
                 trace: r2o_trace,
@@ -599,7 +599,7 @@ pub fn r2o_check_initially_silent_discovery(
     r2o_check_initially_silent_discovery_with(
         result,
         || {
-            r2k_core::stun::random_binding_request()
+            r2o_core::stun::random_binding_request()
                 .ok_or_else(|| "не получить случайный STUN ID: OS entropy".to_owned())
         },
         |prefix| {
@@ -635,7 +635,7 @@ fn r2o_check_initially_silent_discovery_with(
             return;
         }
     };
-    if !r2k_core::stun::is_binding_request(&prefix) {
+    if !r2o_core::stun::is_binding_request(&prefix) {
         result.verdict = R2oDiscoveryVerdict::Unmeasured;
         result.error = Some("генератор вернул неверный STUN Binding Request".into());
         return;
@@ -680,8 +680,8 @@ fn r2o_search_discovery_endpoint_with_cancel(
     let mut r2o_result = r2o_search_discovery_with(
         r2o_known_prefix,
         || {
-            // C `d2k_stun_request`: txid рождается внутри сборщика запроса.
-            r2k_core::stun::random_binding_request()
+            // Txid рождается внутри сборщика запроса.
+            r2o_core::stun::random_binding_request()
                 .ok_or_else(|| "не получить случайный STUN ID: OS entropy".to_owned())
         },
         |r2o_prefix| {
@@ -792,7 +792,7 @@ fn r2o_probe_discovery_endpoint_with_cancel(
             {
                 let r2o_plan = r2o_voice_arm_plan(r2o_prefix)?;
                 r2o_check_cancel()?;
-                r2k_core::udp_plan::r2o_udp_plan_send(
+                r2o_core::udp_plan::r2o_udp_plan_send(
                     &r2o_socket,
                     &r2o_plan,
                     &r2o_request,
@@ -848,7 +848,7 @@ fn r2o_probe_discovery_endpoint_with_cancel(
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(format!("не прочитать UDP-ответ Discovery: {error}")),
                 };
-                if r2k_core::stun::is_discord_ip_discovery_response(
+                if r2o_core::stun::is_discord_ip_discovery_response(
                     &r2o_reply[..r2o_received],
                     &r2o_request[4..8]
                         .try_into()
@@ -961,7 +961,7 @@ pub fn evaluate_r2o_discovery(r2o_trace: &R2oDiscoveryTrace) -> R2oDiscoveryVerd
     }
     if r2o_first.received == 0 {
         if let Some(prefix) = r2o_trace.candidate_prefix
-            && r2k_core::stun::is_binding_request(&prefix)
+            && r2o_core::stun::is_binding_request(&prefix)
             && r2o_trace.direct_probes.len() == R2O_DISCOVERY_REPEATS
             && r2o_trace
                 .direct_probes
@@ -1070,7 +1070,7 @@ mod tests {
 
         let endpoint = "198.51.100.27:50004".parse().unwrap();
         let mut catalog = crate::catalog::Catalog::default();
-        let prefix = r2k_core::stun::binding_request([19; 12]);
+        let prefix = r2o_core::stun::binding_request([19; 12]);
         let old_plan = super::r2o_voice_arm_plan_text(&prefix);
         let old_id =
             r2o_save_confirmed_voice_endpoint_binding(&mut catalog, endpoint, &old_plan, 1, 3)
@@ -1097,7 +1097,7 @@ mod tests {
     fn после_первого_молчания_нужны_три_парных_обмена() {
         use super::{R2oDiscoveryProbeOutcome, R2oDiscoverySearchResult};
 
-        let prefix = r2k_core::stun::binding_request([17; 12]);
+        let prefix = r2o_core::stun::binding_request([17; 12]);
         let no_reply = r2o_probe(1, 0);
         let reply = r2o_probe(1, 1);
         let unmarked = R2oDiscoveryProbe {
@@ -1227,10 +1227,10 @@ mod tests {
 
     #[test]
     fn r2o_событие_подозрения_даёт_клиента_и_точку_сервера() {
-        use r2k_core::control::R2oVoiceSuspectEvent;
+        use r2o_core::control::R2oVoiceSuspectEvent;
         use std::net::{Ipv4Addr, SocketAddrV4};
 
-        let mut r2o_key = [0; r2k_core::control::KEY_LEN];
+        let mut r2o_key = [0; r2o_core::control::KEY_LEN];
         r2o_key[0] = 4;
         r2o_key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         r2o_key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -1253,10 +1253,10 @@ mod tests {
 
     #[test]
     fn r2o_повторное_подключение_того_же_клиента_не_меняет_контекст_цели() {
-        use r2k_core::control::R2oVoiceSuspectEvent;
+        use r2o_core::control::R2oVoiceSuspectEvent;
         use std::net::{Ipv4Addr, SocketAddrV4};
 
-        let mut r2o_key = [0; r2k_core::control::KEY_LEN];
+        let mut r2o_key = [0; r2o_core::control::KEY_LEN];
         r2o_key[0] = 4;
         r2o_key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         r2o_key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -1286,9 +1286,9 @@ mod tests {
 
     #[test]
     fn r2o_событие_с_нулевым_портом_не_становится_сетевой_целью() {
-        use r2k_core::control::R2oVoiceSuspectEvent;
+        use r2o_core::control::R2oVoiceSuspectEvent;
 
-        let mut r2o_key = [0; r2k_core::control::KEY_LEN];
+        let mut r2o_key = [0; r2o_core::control::KEY_LEN];
         r2o_key[0] = 4;
         r2o_key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         r2o_key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -1305,7 +1305,7 @@ mod tests {
 
     #[test]
     fn r2o_событие_голоса_сохраняет_клиентский_порт_для_live_flow() {
-        let mut r2o_key = [0; r2k_core::control::KEY_LEN];
+        let mut r2o_key = [0; r2o_core::control::KEY_LEN];
         r2o_key[0] = 4;
         r2o_key[1..5].copy_from_slice(&[192, 0, 2, 10]);
         r2o_key[17..21].copy_from_slice(&[198, 51, 100, 20]);
@@ -1314,7 +1314,7 @@ mod tests {
         r2o_key[37] = 17;
 
         let r2o_flow =
-            super::r2o_voice_observed_flow_from_event(&r2k_core::control::R2oVoiceSuspectEvent {
+            super::r2o_voice_observed_flow_from_event(&r2o_core::control::R2oVoiceSuspectEvent {
                 key: r2o_key,
                 client_is_low: true,
             })
@@ -1331,11 +1331,11 @@ mod tests {
 
     #[test]
     fn r2o_план_ставит_один_stun_пакет_перед_discovery_с_выдержкой() {
-        use r2k_core::packet::PacketView;
-        use r2k_core::plan::EmitKind;
+        use r2o_core::packet::PacketView;
+        use r2o_core::plan::EmitKind;
         use std::net::{Ipv4Addr, SocketAddrV4};
 
-        let r2o_prefix = r2k_core::stun::binding_request([0x81; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x81; 12]);
         let r2o_plan = r2o_voice_arm_plan(&r2o_prefix).unwrap();
         let r2o_request = [
             0, 1, 0, 70, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1372,7 +1372,7 @@ mod tests {
 
     #[test]
     fn r2o_узнаёт_только_точный_план_подтверждённого_voice_discovery() {
-        let r2o_prefix = r2k_core::stun::binding_request([0x91; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x91; 12]);
         let r2o_text = super::r2o_voice_arm_plan_text(&r2o_prefix);
         assert_eq!(
             super::r2o_voice_discovery_prefix_from_plan_text(&r2o_text),
@@ -1388,7 +1388,7 @@ mod tests {
 
     #[test]
     fn r2o_сохраняет_подтверждённый_voice_план_как_адресную_привязку() {
-        let r2o_prefix = r2k_core::stun::binding_request([0x92; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x92; 12]);
         let r2o_text = super::r2o_voice_arm_plan_text(&r2o_prefix);
         let mut r2o_catalog = crate::catalog::Catalog::default();
         let r2o_plan_id = super::r2o_save_confirmed_voice_binding(
@@ -1408,7 +1408,7 @@ mod tests {
         assert_eq!(r2o_binding.target, "198.51.100.20");
         assert_eq!(r2o_binding.transport, 17);
         assert_eq!(r2o_binding.family, 4);
-        assert_eq!(r2o_binding.shape, r2k_core::control::SHAPE_VOICE);
+        assert_eq!(r2o_binding.shape, r2o_core::control::SHAPE_VOICE);
         assert_eq!(r2o_binding.verified_by, 4);
         assert_eq!(r2o_binding.plan_id, r2o_plan_id);
         assert_eq!(
@@ -1418,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_выбирает_область_voice_привязки_по_d2o_критерию_discovery_verified() {
+    fn r2o_выбирает_область_voice_привязки_по_критерию_discovery_verified() {
         assert!(super::r2o_voice_binding_address_scoped(3, false).unwrap());
         assert!(super::r2o_voice_binding_address_scoped(3, true).unwrap());
         assert!(super::r2o_voice_binding_address_scoped(4, true).unwrap());
@@ -1446,7 +1446,7 @@ mod tests {
         assert_eq!(r2o_binding.target, "@discord-voice");
         assert_eq!(r2o_binding.transport, 17);
         assert_eq!(r2o_binding.family, 4);
-        assert_eq!(r2o_binding.shape, r2k_core::control::SHAPE_VOICE);
+        assert_eq!(r2o_binding.shape, r2o_core::control::SHAPE_VOICE);
         assert_eq!(r2o_binding.verified_by, 4);
     }
 
@@ -1486,7 +1486,7 @@ mod tests {
 
     #[test]
     fn r2o_сохраняет_stun_или_discovery_по_донорским_критериям() {
-        let r2o_prefix = r2k_core::stun::binding_request([0x93; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x93; 12]);
         let r2o_text = super::r2o_voice_arm_plan_text(&r2o_prefix);
 
         for r2o_verified_by in [3, 4] {
@@ -1687,7 +1687,7 @@ mod tests {
             while r2o_direct < 39 || r2o_candidate < 3 * R2O_DISCOVERY_EXCHANGES {
                 let (r2o_length, r2o_peer) = r2o_server.recv_from(&mut r2o_data).unwrap();
                 let r2o_request = &r2o_data[..r2o_length];
-                if r2o_request.len() == 20 && r2k_core::stun::is_binding_request(r2o_request) {
+                if r2o_request.len() == 20 && r2o_core::stun::is_binding_request(r2o_request) {
                     r2o_candidate_phase = true;
                     continue;
                 }
@@ -1760,7 +1760,7 @@ mod tests {
     fn r2o_поиск_подтверждает_три_обрыва_и_три_полных_прогона() {
         use super::{R2oDiscoveryProbeOutcome, R2oDiscoveryVerdict, r2o_search_discovery_with};
 
-        let r2o_prefix = r2k_core::stun::binding_request([0x55; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x55; 12]);
         let mut r2o_calls = 0;
         let r2o_result = r2o_search_discovery_with(
             None,
@@ -1855,7 +1855,7 @@ mod tests {
     fn r2o_известный_префикс_останавливает_поиск_после_полной_серии() {
         use super::{R2oDiscoveryProbeOutcome, R2oDiscoveryVerdict, r2o_search_discovery_with};
 
-        let r2o_prefix = r2k_core::stun::binding_request([0x66; 12]);
+        let r2o_prefix = r2o_core::stun::binding_request([0x66; 12]);
         let mut r2o_calls = 0;
         let r2o_result = r2o_search_discovery_with(
             Some(r2o_prefix),
@@ -1882,7 +1882,7 @@ mod tests {
         let mut r2o_calls = 0;
         let r2o_result = r2o_search_discovery_with(
             None,
-            || Ok(r2k_core::stun::binding_request([0x77; 12])),
+            || Ok(r2o_core::stun::binding_request([0x77; 12])),
             |_| {
                 r2o_calls += 1;
                 R2oDiscoveryProbeOutcome {

@@ -1,5 +1,5 @@
 use crate as r2o_panel;
-use r2k_core::control::PROTOCOL_VERSION;
+use r2o_core::control::PROTOCOL_VERSION;
 use r2o_panel::server::{Config, parse_config, serve};
 use std::error::Error;
 use std::net::TcpListener;

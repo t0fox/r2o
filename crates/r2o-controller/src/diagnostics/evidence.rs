@@ -147,7 +147,9 @@ pub(super) fn telegram(
     pid: Option<u64>,
     ticks: Option<u64>,
 ) -> Value {
-    let Some(text) = bounded_text(&health_dir.join("d2ktg.health"), 512) else {
+    let Some(text) = bounded_text(&health_dir.join("r2o-telegram.health"), 512)
+        .or_else(|| bounded_text(&health_dir.join("d2ktg.health"), 512))
+    else {
         return Value::Null;
     };
     let mut fields = text.split_whitespace();
@@ -231,11 +233,11 @@ struct MetaDnsAlias {
 pub(super) fn meta_result(state: &Path) -> Option<MetaResult> {
     let report: MetaResult = saved(&state.join("meta-status.json"), 64 * 1024)?;
     // На данный момент источник пишет только несколько семейств продуктов.
-    (report.families.len() <= r2k_core::meta::PRODUCTS.len()
+    (report.families.len() <= r2o_core::meta::PRODUCTS.len()
         && report
             .families
             .iter()
-            .all(|item| r2k_core::meta::PRODUCTS.contains(&item.product.as_str())))
+            .all(|item| r2o_core::meta::PRODUCTS.contains(&item.product.as_str())))
     .then_some(report)
 }
 

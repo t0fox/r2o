@@ -1,5 +1,5 @@
-use r2k_core::plan::{POISON_BADSUM, Plan};
 use r2o_controller::classify::{Poison, Trigger, plan_for_poison, plan_text_for_poison, poisons};
+use r2o_core::plan::{POISON_BADSUM, Plan};
 use std::net::Ipv4Addr;
 
 fn trigger() -> Trigger {
@@ -151,7 +151,7 @@ fn every_catalog_hypothesis_is_either_planned_or_explicitly_unrepresentable() {
                 else {
                     panic!("{} did not produce a datapath transmission", poison.name);
                 };
-                assert_eq!(fate, r2k_core::plan::OriginalFate::Drop, "{}", poison.name);
+                assert_eq!(fate, r2o_core::plan::OriginalFate::Drop, "{}", poison.name);
                 assert!(!packets.is_empty(), "{}", poison.name);
             }
         }

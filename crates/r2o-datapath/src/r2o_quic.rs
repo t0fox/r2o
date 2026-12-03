@@ -9,14 +9,13 @@ use crate::flow_capacity::R2oFlowCapacity;
 use crate::netlink::{
     R2O_NF_INET_LOCAL_IN, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING, R2O_NF_INET_PRE_ROUTING,
 };
-use r2k_core::addr::Address;
-use r2k_core::control::{KEY_LEN, R2oQuicSuspectEvent};
-use r2k_core::packet::PacketView;
+use r2o_core::addr::Address;
+use r2o_core::control::{KEY_LEN, R2oQuicSuspectEvent};
+use r2o_core::packet::PacketView;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const MAX_INITIAL_RING: usize = 32;
-/// C `D2K_QW_MAX_DGRAM` (`core/include/d2k_quicwire.h:53`).
 const MAX_INITIAL_DGRAM: usize = 1500;
 const MAX_INITIAL_DATAGRAMS: usize = 4;
 const QUIC_SILENCE: Duration = Duration::from_secs(2);
@@ -337,7 +336,7 @@ impl R2oQuicSessions {
         if payload.len() > MAX_INITIAL_DGRAM {
             return None;
         }
-        let (_, dcid) = r2k_core::quic::r2k_quic_initial_flight_id_structural(payload)?;
+        let (_, dcid) = r2o_core::quic::r2o_quic_initial_flight_id_structural(payload)?;
         Some((FlowKey::new(source, destination).0, payload, dcid))
     }
 
@@ -387,7 +386,7 @@ impl R2oQuicSessions {
                 });
             }
             let datagrams: Vec<&[u8]> = ring.iter().map(|entry| entry.bytes.as_slice()).collect();
-            r2k_core::quic::r2k_quic_initial_sni_prefix_result_from_datagrams(&datagrams)
+            r2o_core::quic::r2o_quic_initial_sni_prefix_result_from_datagrams(&datagrams)
                 .ok()?
                 .unwrap_or_default()
         };
@@ -449,13 +448,13 @@ impl R2oQuicSessions {
         let (host, complete, snapshot) = {
             let datagrams = self.r2o_initial_flight(&key, &dcid);
             let complete =
-                r2k_core::quic::r2k_quic_initial_client_hello_from_datagrams(&datagrams).is_some();
+                r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(&datagrams).is_some();
             let host =
-                r2k_core::quic::r2k_quic_initial_sni_prefix_result_from_datagrams(&datagrams)
+                r2o_core::quic::r2o_quic_initial_sni_prefix_result_from_datagrams(&datagrams)
                     .ok()?
                     .unwrap_or_default();
             let snapshot = complete
-                .then(|| r2k_core::quic_snapshot::r2k_quic_snapshot_pack(&datagrams))
+                .then(|| r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&datagrams))
                 .flatten();
             (host, complete, snapshot)
         };
@@ -612,7 +611,7 @@ impl R2oQuicSessions {
         };
 
         if r2o_quic_client_direction(source.port, destination.port, hook)
-            && r2k_core::quic::r2k_quic_is_initial(payload)
+            && r2o_core::quic::r2o_quic_is_initial(payload)
         {
             let (key, client_is_low) = FlowKey::new(source, destination);
             if let Some(last_seen) = self.hello_reported.get_mut(&key) {
@@ -660,8 +659,8 @@ impl R2oQuicSessions {
         };
         if source == flow.client && destination == flow.server {
             #[cfg(target_os = "linux")]
-            if r2k_core::stun::is_binding_request(payload)
-                || r2k_core::stun::is_discord_ip_discovery_request(payload)
+            if r2o_core::stun::is_binding_request(payload)
+                || r2o_core::stun::is_discord_ip_discovery_request(payload)
             {
                 flow.quic_stall_excluded = true;
             }
@@ -957,13 +956,13 @@ mod tests {
         R2O_NF_INET_FORWARD, R2O_NF_INET_LOCAL_IN, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING,
         R2O_NF_INET_PRE_ROUTING,
     };
-    use r2k_core::control::{EVENT_R2O_QUIC_SUSPECT, Frame, decode_r2o_quic_suspect};
+    use r2o_core::control::{EVENT_R2O_QUIC_SUSPECT, Frame, decode_r2o_quic_suspect};
     use std::net::Ipv6Addr;
     use std::time::{Duration, Instant};
 
-    const INITIAL: &[u8] = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+    const INITIAL: &[u8] = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
     const INITIAL_NO_SNI: &[u8] =
-        include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial_no_sni.bin");
+        include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
     const INITIAL_FIRST: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_first.bin");
     const INITIAL_SECOND: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_second.bin");
 
@@ -1093,7 +1092,7 @@ mod tests {
         packet
     }
 
-    fn event_frame(event: &r2k_core::control::R2oQuicSuspectEvent) -> Frame {
+    fn event_frame(event: &r2o_core::control::R2oQuicSuspectEvent) -> Frame {
         Frame {
             kind: EVENT_R2O_QUIC_SUSPECT,
             body: event.event_body().unwrap(),
@@ -1157,7 +1156,7 @@ mod tests {
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
         let initial = ipv4_packet(client, server, 53_123, 443, INITIAL);
-        assert!(r2k_core::quic::is_authenticated_initial(INITIAL));
+        assert!(r2o_core::quic::is_authenticated_initial(INITIAL));
 
         let mut sessions = R2oQuicSessions::default();
         sessions.observe_packet(&initial, start);
@@ -1214,8 +1213,8 @@ mod tests {
         let hello = sessions
             .capture_hello_at_hook_at(&initial, None, start)
             .unwrap();
-        let event = r2k_core::control::decode_hello(&Frame {
-            kind: r2k_core::control::EVENT_HELLO,
+        let event = r2o_core::control::decode_hello(&Frame {
+            kind: r2o_core::control::EVENT_HELLO,
             body: hello.event_body().unwrap(),
         })
         .unwrap();
@@ -1228,7 +1227,7 @@ mod tests {
         assert_eq!(event.key[0], 4);
         assert_eq!(&event.key[1..5], &client);
         assert_eq!(&event.key[17..21], &server);
-        let snapshot = r2k_core::quic_snapshot::r2k_quic_snapshot_parse(
+        let snapshot = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(
             event.quic_snapshot.as_deref().unwrap(),
         )
         .unwrap();
@@ -1258,8 +1257,8 @@ mod tests {
 
         let hello = sessions.capture_hello(&initial).unwrap();
         assert!(hello.host.is_empty());
-        let event = r2k_core::control::decode_hello(&Frame {
-            kind: r2k_core::control::EVENT_HELLO,
+        let event = r2o_core::control::decode_hello(&Frame {
+            kind: r2o_core::control::EVENT_HELLO,
             body: hello.event_body().unwrap(),
         })
         .unwrap();
@@ -1405,7 +1404,7 @@ mod tests {
         assert_eq!(&hello.key[1..5], &client);
         assert_eq!(&hello.key[17..21], &server);
         let snapshot =
-            r2k_core::quic_snapshot::r2k_quic_snapshot_parse(hello.snapshot.as_deref().unwrap())
+            r2o_core::quic_snapshot::r2o_quic_snapshot_parse(hello.snapshot.as_deref().unwrap())
                 .unwrap();
         assert_eq!(snapshot.datagrams(), &[INITIAL_FIRST, INITIAL_SECOND]);
         assert!(
@@ -1590,7 +1589,7 @@ mod tests {
         let mut discovery = [0; 74];
         discovery[..4].copy_from_slice(&[0, 1, 0, 70]);
         discovery[4..8].copy_from_slice(&[1, 2, 3, 4]);
-        let stun = r2k_core::stun::binding_request([5; 12]);
+        let stun = r2o_core::stun::binding_request([5; 12]);
 
         for request in [stun.as_slice(), discovery.as_slice()] {
             let mut sessions = R2oQuicSessions::default();
@@ -1655,8 +1654,8 @@ mod tests {
         let mut corrupted = INITIAL.to_vec();
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
-        assert!(r2k_core::quic::r2k_quic_is_initial(&corrupted));
-        assert!(!r2k_core::quic::is_authenticated_initial(&corrupted));
+        assert!(r2o_core::quic::r2o_quic_is_initial(&corrupted));
+        assert!(!r2o_core::quic::is_authenticated_initial(&corrupted));
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
         let mut sessions = R2oQuicSessions::default();
@@ -1735,9 +1734,9 @@ mod tests {
         out
     }
 
-    fn hold_actions(packet: &[u8]) -> r2k_core::plan::Actions {
-        use r2k_core::plan::{Actions, Emission, EmitKind, OriginalFate};
-        let payload = r2k_core::packet::PacketView::parse(packet)
+    fn hold_actions(packet: &[u8]) -> r2o_core::plan::Actions {
+        use r2o_core::plan::{Actions, Emission, EmitKind, OriginalFate};
+        let payload = r2o_core::packet::PacketView::parse(packet)
             .and_then(|view| view.udp_payload_range(packet))
             .and_then(|range| packet.get(range))
             .unwrap()
@@ -1772,10 +1771,10 @@ mod tests {
     fn many_fake_actions(
         packet: &[u8],
         count: usize,
-        fate: r2k_core::plan::OriginalFate,
-    ) -> r2k_core::plan::Actions {
-        use r2k_core::plan::{Actions, Emission, EmitKind};
-        let payload = r2k_core::packet::PacketView::parse(packet)
+        fate: r2o_core::plan::OriginalFate,
+    ) -> r2o_core::plan::Actions {
+        use r2o_core::plan::{Actions, Emission, EmitKind};
+        let payload = r2o_core::packet::PacketView::parse(packet)
             .and_then(|view| view.udp_payload_range(packet))
             .and_then(|range| packet.get(range))
             .unwrap()
@@ -1807,16 +1806,15 @@ mod tests {
         }
     }
 
-    /// Differential production-состояний `handle_udp`: кольцо до `qsnap_done`,
+    /// Граничные случаи `handle_udp`: кольцо до `qsnap_done`,
     /// пустое имя, Retry/неполный Initial, разрез payload и защитный HOLD.
-    /// Строки сверяются с `d2o_quic_stateful_differential.c`.
     #[test]
     fn stateful_ring_plan_edges_differential() {
         use crate::engine::{PacketDecision, TcpSessions, decide_with_session};
         use crate::netlink::R2O_NF_INET_POST_ROUTING;
         use crate::r2o_udp_hold::{R2oUdpHoldFeed, R2oUdpHoldTable};
         use crate::r2o_udp_sessions::R2oUdpSessions;
-        use r2k_core::plan::Plan;
+        use r2o_core::plan::Plan;
 
         let hook = Some(R2O_NF_INET_POST_ROUTING);
         let client = [192, 0, 2, 10];
@@ -1932,7 +1930,7 @@ mod tests {
             let mut udp = R2oUdpSessions::new().unwrap();
             let mut quic = R2oQuicSessions::default();
             assert!(udp.r2o_observe_packet_at_hook(&first, start, hook));
-            // C `d2k_quic_assembly_feed`: имя из первого Initial уже есть,
+            // Имя из первого Initial уже есть,
             // хотя ClientHello не целый; `qsnap_done` при этом не ставится.
             assert_eq!(
                 quic.capture_hello_at_hook(&first, hook)
@@ -2051,7 +2049,7 @@ mod tests {
                 PacketDecision::Replace(_) => (1, 1),
                 PacketDecision::Transmit { packets, fate } => (
                     packets.len(),
-                    u8::from(*fate == r2k_core::plan::OriginalFate::Drop),
+                    u8::from(*fate == r2o_core::plan::OriginalFate::Drop),
                 ),
                 other => panic!("Q9 ожидался план, получено {other:?}"),
             };
@@ -2110,7 +2108,7 @@ mod tests {
                 PacketDecision::Replace(_) => (1, 1),
                 PacketDecision::Transmit { packets, fate } => (
                     packets.len(),
-                    u8::from(*fate == r2k_core::plan::OriginalFate::Drop),
+                    u8::from(*fate == r2o_core::plan::OriginalFate::Drop),
                 ),
                 other => panic!("Q10 ожидался план, получено {other:?}"),
             };
@@ -2150,8 +2148,8 @@ mod tests {
 
         // Q11/Q12: wire_count > D2K_RESULT_MAX — отказ до судьбы оригинала.
         for (label, fate) in [
-            ("Q11 wire-count accept", r2k_core::plan::OriginalFate::Pass),
-            ("Q12 wire-count hold", r2k_core::plan::OriginalFate::Hold),
+            ("Q11 wire-count accept", r2o_core::plan::OriginalFate::Pass),
+            ("Q12 wire-count hold", r2o_core::plan::OriginalFate::Hold),
         ] {
             let start = Instant::now();
             let plan = Plan::parse_wire(&quic_diff_plan()).expect("quic plan");
@@ -2167,7 +2165,7 @@ mod tests {
             let decision = crate::engine::r2o_decide_udp_actions(
                 &plan,
                 &packet,
-                many_fake_actions(&packet, r2k_core::plan::WIRE_BATCH_MAX + 1, fate),
+                many_fake_actions(&packet, r2o_core::plan::WIRE_BATCH_MAX + 1, fate),
             );
             let PacketDecision::RefusedUdp { note } = decision else {
                 panic!("{label}: ожидался RefusedUdp, получено {decision:?}");
@@ -2210,7 +2208,7 @@ mod tests {
                 PacketDecision::Replace(_) => (1, 1),
                 PacketDecision::Transmit { packets, fate } => (
                     packets.len(),
-                    u8::from(*fate == r2k_core::plan::OriginalFate::Drop),
+                    u8::from(*fate == r2o_core::plan::OriginalFate::Drop),
                 ),
                 other => panic!("Q13 ожидался план, получено {other:?}"),
             };

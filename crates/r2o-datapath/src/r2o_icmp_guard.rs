@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_parse_ip_trace() {
+    fn parse_ip_trace() {
         run("A v4-tcp", &v4(28, 5, 0, 6, 64, 40, 1));
         run("B v4-udp", &v4(28, 5, 0, 17, 63, 40, 2));
         run("C v4-short20", &v4(19, 5, 0, 6, 64, 40, 1));
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_icmp_step_trace() {
+    fn icmp_step_trace() {
         use crate::netlink::{R2O_NF_INET_FORWARD, R2O_NF_INET_LOCAL_IN, R2O_NF_INET_POST_ROUTING};
 
         let short_packet = [0x45_u8];

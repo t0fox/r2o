@@ -44,6 +44,6 @@ fn ech_live_origin_completes_the_application_exchange() {
     assert_eq!(config.public_name, PUBLIC_NAME);
     assert!(outcome.ech_accepted);
     assert_eq!(outcome.name_ok, 1);
-    assert_eq!(outcome.level, r2o_controller::live::D2K_VER_APPLICATION);
+    assert_eq!(outcome.level, r2o_controller::live::R2O_VER_APPLICATION);
     assert!(outcome.body_complete);
 }

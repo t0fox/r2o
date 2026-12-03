@@ -768,7 +768,7 @@ mod tests {
         config.origin_name = config.public_name.clone();
         let ech = super::r2o_ech_tls_config(&config).unwrap();
         let hello = crate::r2o_tls::r2o_tls_ech_client_hello(&config.public_name, ech).unwrap();
-        let shape = r2k_core::tls::parse(&hello);
+        let shape = r2o_core::tls::parse(&hello);
 
         assert!(shape.is_client_hello);
         assert!(shape.is_tls13);

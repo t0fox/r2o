@@ -21,7 +21,7 @@ fn r2o_vol_verdict_code(r2o_verdict: R2oFetchVolumeTxVerdict) -> &'static str {
 }
 
 pub(crate) fn main() {
-    r2k_core::memory_diagnostics::retain_build_identity();
+    r2o_core::memory_diagnostics::retain_build_identity();
     let code = match run() {
         Ok(code) => code,
         Err(error) => {
@@ -377,7 +377,7 @@ fn run() -> Result<i32, String> {
                     "{}",
                     serde_json::json!({
                         "schema": 2,
-                        "client": "d2k-own-profile",
+                        "client": "r2o-own-profile",
                         "name": options.name,
                         "shape": "tcp",
                         "ip": ip.to_string(),
@@ -428,7 +428,7 @@ fn run() -> Result<i32, String> {
             "{}",
             serde_json::json!({
                 "schema": 2,
-                "client": "d2k-own-profile",
+                "client": "r2o-own-profile",
                 "name": options.name,
                 "shape": "tcp",
                 "ip": result.address.ip().to_string(),
@@ -536,7 +536,7 @@ fn r2o_quic_json(
     let handshake = result.data.handshake_confirmed;
     serde_json::json!({
         "schema": 2,
-        "client": "d2k-own-profile",
+        "client": "r2o-own-profile",
         "name": options.name,
         "shape": "quic",
         "ip": result.address.ip().to_string(),

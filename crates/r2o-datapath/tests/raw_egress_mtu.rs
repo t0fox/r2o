@@ -9,10 +9,10 @@ fn interface_index(name: &str) -> u32 {
 #[test]
 #[ignore = "requires an isolated Linux network namespace with CAP_NET_RAW and dummy links"]
 fn raw_socket_tracks_egress_mtu_and_respects_explicit_interface() {
-    let output = interface_index("d2kout");
-    let low = interface_index("d2klow");
-    assert_ne!(output, 0, "интерфейс d2kout отсутствует в namespace");
-    assert_ne!(low, 0, "интерфейс d2klow отсутствует в namespace");
+    let output = interface_index("r2oout");
+    let low = interface_index("r2olow");
+    assert_ne!(output, 0, "интерфейс r2oout отсутствует в namespace");
+    assert_ne!(low, 0, "интерфейс r2olow отсутствует в namespace");
 
     let raw = RawSocket::open(libc::AF_INET, 0x5252, None).expect("открыть raw socket");
     assert_eq!(raw.maxlen(), 1280);
@@ -28,7 +28,7 @@ fn raw_socket_tracks_egress_mtu_and_respects_explicit_interface() {
     assert_eq!(raw.r2o_adopt_egress(&[output]), Some(1500));
     assert_eq!(raw.maxlen(), 1500);
 
-    let explicit = RawSocket::open(libc::AF_INET, 0x5252, Some("d2klow"))
+    let explicit = RawSocket::open(libc::AF_INET, 0x5252, Some("r2olow"))
         .expect("открыть raw socket на заданном интерфейсе");
     assert_eq!(explicit.maxlen(), 1280);
     assert_eq!(explicit.r2o_adopt_egress(&[output]), None);

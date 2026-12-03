@@ -18,7 +18,7 @@ const MAX_TTFB_SAMPLES: usize = 128;
 const MAX_ACTIVE_ROUTE_SESSIONS: usize = 64;
 const MAX_ROUTE_EVENTS: usize = 6;
 /// C `TG_ROUTE_HEALTH_COOLDOWN_MS`.
-const D2O_ROUTE_COOLDOWN_MS: u32 = 30_000;
+const R2O_ROUTE_COOLDOWN_MS: u32 = 30_000;
 /// C `TG_CLIENT_LATENCY_SAMPLE_COUNT`.
 const CLIENT_LATENCY_SAMPLES: usize = 128;
 /// C `TG_EPOLL_MAX_ROUTE_COOLDOWNS`.
@@ -289,14 +289,14 @@ struct RouteCooldown {
 
 /// D2O `stats_socket.c`: точная схема и порядок полей.
 #[derive(Clone, Debug, Serialize)]
-pub struct D2oStatsSnapshot {
+pub struct R2oStatsSnapshot {
     pub active_connections: usize,
     pub process_started_at: u64,
     pub accepted_connections: u64,
-    pub active_sessions: Vec<D2oActiveSession>,
+    pub active_sessions: Vec<R2oActiveSession>,
     pub route_sessions_truncated: bool,
     pub route_cooldown_ms: u32,
-    pub route_cooldowns: Vec<D2oRouteCooldown>,
+    pub route_cooldowns: Vec<R2oRouteCooldown>,
     pub route_cooldowns_truncated: bool,
     pub max_connections: usize,
     pub active_wss_connections: usize,
@@ -341,7 +341,7 @@ pub struct D2oStatsSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct D2oActiveSession {
+pub struct R2oActiveSession {
     pub id: u64,
     pub dc: Option<u32>,
     pub is_media: Option<bool>,
@@ -362,11 +362,11 @@ pub struct D2oActiveSession {
     pub first_response_ms: Option<u64>,
     pub bytes_from_clients: u64,
     pub bytes_from_upstreams: u64,
-    pub events: Vec<D2oRouteEvent>,
+    pub events: Vec<R2oRouteEvent>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct D2oRouteEvent {
+pub struct R2oRouteEvent {
     pub sequence: u64,
     pub age_ms: u64,
     pub failure_stage: u32,
@@ -376,7 +376,7 @@ pub struct D2oRouteEvent {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct D2oRouteCooldown {
+pub struct R2oRouteCooldown {
     pub dc: u32,
     pub is_media: bool,
     pub transport: &'static str,
@@ -511,7 +511,7 @@ impl RuntimeStats {
         cooldowns.insert(
             (dc, is_media, transport),
             RouteCooldown {
-                until_ms: now.saturating_add(u64::from(D2O_ROUTE_COOLDOWN_MS)),
+                until_ms: now.saturating_add(u64::from(R2O_ROUTE_COOLDOWN_MS)),
                 failure_stage,
             },
         );
@@ -646,7 +646,7 @@ impl RuntimeStats {
     }
 
     /// Снимок строгой D2O-схемы `stats_socket.c` плюс R2O-расширения панели.
-    pub fn d2o_snapshot(&self) -> D2oStatsSnapshot {
+    pub fn stats_snapshot(&self) -> R2oStatsSnapshot {
         let now_ms = monotonic_ms();
         let donor = self.snapshot();
         let active_connections = donor.active_connections;
@@ -656,7 +656,7 @@ impl RuntimeStats {
                 .values()
                 .map(|session| {
                     let snapshot = &session.snapshot;
-                    D2oActiveSession {
+                    R2oActiveSession {
                         id: snapshot.id,
                         dc: snapshot.dc,
                         is_media: snapshot.is_media,
@@ -676,7 +676,7 @@ impl RuntimeStats {
                         events: snapshot
                             .events
                             .iter()
-                            .map(|event| D2oRouteEvent {
+                            .map(|event| R2oRouteEvent {
                                 sequence: event.sequence,
                                 age_ms: now_ms.saturating_sub(event.timestamp_ms),
                                 failure_stage: event.failure_stage,
@@ -694,10 +694,10 @@ impl RuntimeStats {
             cooldowns.retain(|_, entry| entry.until_ms > now_ms);
             let values = cooldowns
                 .iter()
-                .map(|((dc, is_media, transport), entry)| D2oRouteCooldown {
+                .map(|((dc, is_media, transport), entry)| R2oRouteCooldown {
                     dc: *dc,
                     is_media: *is_media,
-                    transport: d2o_transport_name(*transport),
+                    transport: transport_name(*transport),
                     remaining_ms: entry.until_ms - now_ms,
                     failure_stage: entry.failure_stage,
                 })
@@ -723,13 +723,13 @@ impl RuntimeStats {
         };
         let last_success_ms = self.last_success_ms.load(Ordering::Acquire);
         let last_failure_ms = self.last_failure_ms.load(Ordering::Acquire);
-        D2oStatsSnapshot {
+        R2oStatsSnapshot {
             active_connections,
             process_started_at: donor.process_started_at,
             accepted_connections: donor.accepted_connections,
             route_sessions_truncated: active_connections > active_sessions.len(),
             active_sessions,
-            route_cooldown_ms: D2O_ROUTE_COOLDOWN_MS,
+            route_cooldown_ms: R2O_ROUTE_COOLDOWN_MS,
             route_cooldowns,
             route_cooldowns_truncated,
             max_connections: donor.max_connections,
@@ -1281,7 +1281,7 @@ pub(crate) async fn serve_with_runtime(
             }
             continue;
         }
-        let response = serde_json::to_vec(&stats.d2o_snapshot())
+        let response = serde_json::to_vec(&stats.stats_snapshot())
             .map_err(|error| format!("сериализация статистики: {error}"))?;
         write_socket_response(&mut stream, &response).await;
     }
@@ -1444,7 +1444,7 @@ fn route_kind_number(transport: &str) -> Option<u32> {
     }
 }
 
-fn d2o_transport_name(transport: u32) -> &'static str {
+fn transport_name(transport: u32) -> &'static str {
     match transport {
         1 => "direct_wss",
         2 => "cloudflare_worker",
@@ -1678,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn d2o_stats_tracks_wss_failures_cooldowns_and_client_latency() {
+    fn stats_tracks_wss_failures_cooldowns_and_client_latency() {
         let stats = Arc::new(RuntimeStats::new());
         let guard = stats.connection_started();
         let telemetry = guard.telemetry();
@@ -1694,7 +1694,7 @@ mod tests {
         );
         stats.record_route_failure(3, true, "cloudflare_worker", 4);
 
-        let snapshot = stats.d2o_snapshot();
+        let snapshot = stats.stats_snapshot();
         assert_eq!(snapshot.wss_attempts, 1);
         assert_eq!(snapshot.wss_responses, 1);
         assert_eq!(snapshot.cf_wss_responses, 0);

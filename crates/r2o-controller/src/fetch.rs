@@ -8,12 +8,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::http_search::repeatable_path;
-use r2k_core::http_response::HttpResponseParser;
+use r2o_core::http_response::HttpResponseParser;
 use rustls::pki_types::ServerName;
 use rustls::{ProtocolVersion, RootCertStore, StreamOwned};
 
 const SO_MARK: libc::c_int = 36;
-pub const R2O_D2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+pub const R2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок сетевой проверки Discovery";
 
 #[derive(Clone, Copy)]
@@ -48,7 +48,7 @@ const R2O_VOLUME_TX_INITIAL_READ: Duration = Duration::from_secs(12);
 const R2O_VOLUME_TX_READ_MIN: Duration = Duration::from_millis(1500);
 const R2O_VOLUME_TX_READ_MAX: Duration = Duration::from_secs(12);
 const R2O_VOLUME_TX_CHUNK_GAP: Duration = Duration::from_millis(50);
-pub const R2O_D2O_VOLUME_RX_TIMEOUT: Duration = Duration::from_secs(6);
+pub const R2O_VOLUME_RX_TIMEOUT: Duration = Duration::from_secs(6);
 pub const R2O_VOLUME_RX_PROBE_GAP: Duration = Duration::from_millis(500);
 /// D2O diagnostic site `tcp.tls_rx_buffer`; учитывает реальный Vec ответа.
 const R2O_DIAG_TCP_TLS_RX_BUFFER: usize = 3;
@@ -83,7 +83,7 @@ pub fn r2o_fetch_snapshot_wire_len(
 ) -> Result<usize, String> {
     let r2o_host = crate::domain::normalize(name)
         .map_err(|error| format!("имя для снимка ClientHello недопустимо: {error}"))?;
-    let r2o_path = r2k_core::control::r2k_snapshot_socket_path(control_path);
+    let r2o_path = r2o_core::control::r2o_snapshot_socket_path(control_path);
     let mut r2o_stream = UnixStream::connect(&r2o_path).map_err(|error| {
         format!(
             "не удалось подключиться к каналу снимка {}: {error}",
@@ -101,7 +101,7 @@ pub fn r2o_fetch_snapshot_wire_len(
         r2o_stream
             .set_read_timeout(Some(r2o_remaining))
             .map_err(|error| format!("не удалось настроить ожидание снимка: {error}"))?;
-        let r2o_frame = r2k_core::control::read_frame(&mut r2o_stream).map_err(|error| {
+        let r2o_frame = r2o_core::control::read_frame(&mut r2o_stream).map_err(|error| {
             if matches!(
                 error.kind(),
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -111,21 +111,21 @@ pub fn r2o_fetch_snapshot_wire_len(
                 format!("связь с каналом снимка прервана: {error}")
             }
         })?;
-        if r2o_frame.kind == r2k_core::control::EVENT_PROTOCOL {
-            break r2k_core::control::decode_greeting(&r2o_frame)
+        if r2o_frame.kind == r2o_core::control::EVENT_PROTOCOL {
+            break r2o_core::control::decode_greeting(&r2o_frame)
                 .map_err(|error| format!("приветствие канала снимка: {error}"))?;
         }
         return Err("канал снимка не прислал приветствие датапата первым".into());
     };
-    if r2o_greeting.version != r2k_core::control::PROTOCOL_VERSION
-        || r2o_greeting.release_id != r2k_core::control::RELEASE_ID
+    if r2o_greeting.version != r2o_core::control::PROTOCOL_VERSION
+        || r2o_greeting.release_id != r2o_core::control::RELEASE_ID
     {
         return Err(format!(
             "несовместимый r2o-datapath: wire={}, release={}, нужен wire={}, release={}",
             r2o_greeting.version,
             r2o_greeting.release_id,
-            r2k_core::control::PROTOCOL_VERSION,
-            r2k_core::control::RELEASE_ID
+            r2o_core::control::PROTOCOL_VERSION,
+            r2o_core::control::RELEASE_ID
         ));
     }
 
@@ -141,7 +141,7 @@ pub fn r2o_fetch_snapshot_wire_len(
         r2o_stream
             .set_read_timeout(Some(r2o_remaining))
             .map_err(|error| format!("не удалось настроить ожидание снимка: {error}"))?;
-        let r2o_frame = r2k_core::control::read_frame(&mut r2o_stream).map_err(|error| {
+        let r2o_frame = r2o_core::control::read_frame(&mut r2o_stream).map_err(|error| {
             if matches!(
                 error.kind(),
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -151,10 +151,10 @@ pub fn r2o_fetch_snapshot_wire_len(
                 format!("связь с каналом снимка прервана: {error}")
             }
         })?;
-        if r2o_frame.kind != r2k_core::control::EVENT_HELLO {
+        if r2o_frame.kind != r2o_core::control::EVENT_HELLO {
             continue;
         }
-        let r2o_hello = r2k_core::control::decode_hello(&r2o_frame)
+        let r2o_hello = r2o_core::control::decode_hello(&r2o_frame)
             .map_err(|error| format!("событие снимка ClientHello: {error}"))?;
         if r2o_hello.key[37] != 6
             || r2o_hello
@@ -253,7 +253,7 @@ pub struct FetchResult {
     pub complete: bool,
     pub application_verified: bool,
     pub handshake_verified: bool,
-    /// C `d2k_ver_result.conn_close`: сервер закроет соединение после ответа
+    /// Сервер закроет соединение после ответа
     /// (HTTP/1.0, `Connection: close` или EOF). `verify_confirm` использует
     /// этот признак в гейте объёмной лестницы: без закрытия соединения
     /// непроверенный бюджет не считается обрывом.
@@ -299,7 +299,7 @@ impl FetchResult {
     }
 }
 
-/// C `d2k_http_read_response`: поля одного разобранного HTTP-ответа.
+/// Поля одного разобранного HTTP-ответа.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oHttpReadResponse {
     pub status: u16,
@@ -909,7 +909,7 @@ impl R2oFetchEncoding {
 /// Обычный verifier d2o использует gzip, deflate без выбранного пути.
 /// В discovery отсутствие пути представлено корнем; явный ресурсный путь
 /// проверяется identity, как в `d2k_verify_probe_path_on(..., encoding=0)`.
-pub fn r2o_d2o_verification_encoding(path: &str) -> R2oFetchEncoding {
+pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     if path == "/" {
         R2oFetchEncoding::GzipDeflate
     } else {
@@ -919,15 +919,15 @@ pub fn r2o_d2o_verification_encoding(path: &str) -> R2oFetchEncoding {
 
 /// Candidate checks after the volume probe use d2o's RX verifier only when
 /// the incoming cut was proved. A TX-only cut keeps the ordinary verifier.
-pub fn r2o_d2o_volume_candidate_encoding(path: &str, rx_cut: bool) -> R2oFetchEncoding {
+pub fn r2o_volume_candidate_encoding(path: &str, rx_cut: bool) -> R2oFetchEncoding {
     if rx_cut {
         R2oFetchEncoding::Identity
     } else {
-        r2o_d2o_verification_encoding(path)
+        r2o_verification_encoding(path)
     }
 }
 
-pub fn r2o_d2o_layered_rx_candidate_encoding(phase: usize) -> Option<R2oFetchEncoding> {
+pub fn r2o_layered_rx_candidate_encoding(phase: usize) -> Option<R2oFetchEncoding> {
     match phase {
         0 | 1 => Some(R2oFetchEncoding::Identity),
         2 => Some(R2oFetchEncoding::Gzip),
@@ -1168,7 +1168,7 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_and_phase_timeout(
         stream,
         packet_budget,
         phase_timeout,
-        r2o_d2o_verification_encoding(&options.path),
+        r2o_verification_encoding(&options.path),
     )
 }
 
@@ -1333,7 +1333,7 @@ const R2O_ECH_PROBE_PATH_REASON: &str = "недопустимый путь style
 const R2O_ECH_PROBE_HOST_REASON: &str = "недопустимый символ в имени HTTP";
 const R2O_ECH_PROBE_WITNESS_REASON: &str = "ECH witness/config не совпали; опыт не состоялся";
 const R2O_ECH_PROBE_MARK_REASON: &str = "метка измерительного сокета не поставилась";
-/// C `D2K_PROPS_ASK_WAIT_MS` (`compose.c`): contact не наследует deadline
+/// Contact не наследует deadline
 /// TLS/HTTP-фазы.
 const R2O_ECH_PROBE_CONTACT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1377,7 +1377,7 @@ impl R2oEchProbeOutcome {
 fn r2o_ech_probe_outcome(stream: Option<TcpStream>) -> R2oEchProbeOutcome {
     let reported_fd = stream.as_ref().map_or(-1, TcpStream::as_raw_fd);
     R2oEchProbeOutcome {
-        level: crate::live::D2K_VER_NOT_MEASURED,
+        level: crate::live::R2O_VER_NOT_MEASURED,
         name_ok: -1,
         ech_accepted: false,
         status: 0,
@@ -1466,38 +1466,38 @@ fn r2o_ech_connect_existing(
 /// CHALLENGE только если ответ ещё не DENIED/BLOCKPAGE.
 fn r2o_ech_fetch_level(fetch: &FetchResult, host: &str) -> i32 {
     let base = if fetch.cloudflare_challenge {
-        crate::live::D2K_VER_CHALLENGE
+        crate::live::R2O_VER_CHALLENGE
     } else if fetch.http_outcome == R2oFetchHttpOutcome::Blocked {
-        crate::live::D2K_VER_BLOCKPAGE
+        crate::live::R2O_VER_BLOCKPAGE
     } else if fetch.http_outcome == R2oFetchHttpOutcome::LegalDenial {
-        crate::live::D2K_VER_DENIED
+        crate::live::R2O_VER_DENIED
     } else if (300..400).contains(&fetch.status) {
         if fetch.complete
             && r2o_fetch_external_https_redirect(fetch.status, fetch.location.as_bytes())
             && r2o_fetch_same_origin_redirect(&fetch.location, host).is_none()
         {
-            crate::live::D2K_VER_APPLICATION
+            crate::live::R2O_VER_APPLICATION
         } else {
-            crate::live::D2K_VER_HANDSHAKE
+            crate::live::R2O_VER_HANDSHAKE
         }
     } else if fetch.status != 0 && fetch.complete && !fetch.r2o_volume_observation.resource_mismatch
     {
-        crate::live::D2K_VER_APPLICATION
+        crate::live::R2O_VER_APPLICATION
     } else {
-        crate::live::D2K_VER_HANDSHAKE
+        crate::live::R2O_VER_HANDSHAKE
     };
     if fetch.status == 429
-        && base != crate::live::D2K_VER_DENIED
-        && base != crate::live::D2K_VER_BLOCKPAGE
+        && base != crate::live::R2O_VER_DENIED
+        && base != crate::live::R2O_VER_BLOCKPAGE
     {
-        crate::live::D2K_VER_CHALLENGE
+        crate::live::R2O_VER_CHALLENGE
     } else {
         base
     }
 }
 
 fn r2o_ech_probe_reason(fetch: &FetchResult, level: i32) -> String {
-    if fetch.status == 429 && level == crate::live::D2K_VER_CHALLENGE {
+    if fetch.status == 429 && level == crate::live::R2O_VER_CHALLENGE {
         return format!(
             "ECH origin ответил HTTP {}; подбор не должен усиливать отказ сервера",
             fetch.status
@@ -1506,7 +1506,7 @@ fn r2o_ech_probe_reason(fetch: &FetchResult, level: i32) -> String {
     fetch.reason.clone().unwrap_or_default()
 }
 
-/// C `d2k_verify_probe_ech_on`: origin + config обязательны, затем
+/// Origin + config обязательны, затем
 /// `verify_probe13_internal` с ECH и `ech_http_denial`.
 ///
 /// `use_fd=None` — C `use_fd < 0`: сокет создаётся здесь с `mark`.
@@ -1597,7 +1597,7 @@ pub fn r2o_verify_probe_ech_on(
         }
     };
     let mut outcome = r2o_ech_probe_outcome(Some(stream));
-    outcome.level = crate::live::D2K_VER_TRANSPORT;
+    outcome.level = crate::live::R2O_VER_TRANSPORT;
     outcome.local_port = r2o_ech_stream_local_port(&outcome.stream);
     let options = FetchOptions {
         name: origin.to_owned(),
@@ -1636,7 +1636,7 @@ pub fn r2o_verify_probe_ech_on(
             outcome.reason = r2o_ech_probe_reason(&fetch, outcome.level);
         }
         Err(error) => {
-            outcome.level = crate::live::D2K_VER_TRANSPORT;
+            outcome.level = crate::live::R2O_VER_TRANSPORT;
             outcome.reason = format!("нет TLS: {error}");
         }
     }
@@ -1696,7 +1696,7 @@ pub fn r2o_verify_probe_ech_origin_on_with_config(
     )
 }
 
-/// C `d2k_verify_probe_ech_origin_on`: bounded HTTPS-RR resolve of origin с
+/// Bounded HTTPS-RR resolve of origin с
 /// `dns_mark`, затем сверка `outer_name == config.public_name`.
 #[allow(clippy::too_many_arguments)]
 pub fn r2o_verify_probe_ech_origin_on(
@@ -1770,7 +1770,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed(
     )
 }
 
-/// C `d2k_http_read_response`: разобрать один HTTP-ответ.
+/// Разобрать один HTTP-ответ.
 pub fn r2o_http_read_response(reader: &mut impl Read) -> std::io::Result<R2oHttpReadResponse> {
     let mut parser = HttpResponseParser::with_verify_header_capacity(false, 65_536);
     let mut buffer = [0_u8; 16 * 1024];
@@ -1826,9 +1826,9 @@ pub fn r2o_http_read_response(reader: &mut impl Read) -> std::io::Result<R2oHttp
     })
 }
 
-/// C `d2k_verify_probe`: один verify-прогон с донорским фазовым сроком.
+/// Один verify-прогон с донорским фазовым сроком.
 pub fn r2o_verify_probe(options: &FetchOptions) -> Result<FetchResult, String> {
-    r2o_fetch_with_phase_timeout(options, R2O_D2O_VERIFY_STEP_TIMEOUT)
+    r2o_fetch_with_phase_timeout(options, R2O_VERIFY_STEP_TIMEOUT)
 }
 
 fn r2o_verify_probe_with_encoding(
@@ -1841,13 +1841,13 @@ fn r2o_verify_probe_with_encoding(
         options,
         encoding,
         roots,
-        Some(R2O_D2O_VERIFY_STEP_TIMEOUT),
-        Some(R2O_D2O_VERIFY_STEP_TIMEOUT),
+        Some(R2O_VERIFY_STEP_TIMEOUT),
+        Some(R2O_VERIFY_STEP_TIMEOUT),
     )
     .map_err(|error| error.message)
 }
 
-/// C `d2k_verify_close`: закрыть fd и обнулить его (−1), идемпотентно.
+/// Закрыть fd и обнулить его (−1), идемпотентно.
 pub fn r2o_verify_close(fd: &mut i32) {
     if *fd >= 0 {
         // SAFETY: вызывающий передал владение этим fd и просит его закрыть,
@@ -1860,17 +1860,17 @@ pub fn r2o_verify_close(fd: &mut i32) {
     }
 }
 
-/// C `d2k_verify_probe_identity_on`: encoding 0, TLS-версия из options.
+/// Encoding 0, TLS-версия из options.
 pub fn r2o_verify_probe_identity(options: &FetchOptions) -> Result<FetchResult, String> {
     r2o_verify_probe_with_encoding(options, R2oFetchEncoding::Identity)
 }
 
-/// C `d2k_verify_probe_gzip_on`: encoding 1, TLS-версия из options.
+/// Encoding 1, TLS-версия из options.
 pub fn r2o_verify_probe_gzip(options: &FetchOptions) -> Result<FetchResult, String> {
     r2o_verify_probe_with_encoding(options, R2oFetchEncoding::Gzip)
 }
 
-/// C `d2k_verify_probe_baseline`: encoding 0/1 (enum исключает иное).
+/// Encoding 0/1 (enum исключает иное).
 pub fn r2o_verify_probe_baseline(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
@@ -1878,7 +1878,7 @@ pub fn r2o_verify_probe_baseline(
     r2o_verify_probe_with_encoding(options, encoding)
 }
 
-/// C `d2k_verify_probe_path_on`: path/mark в options, encoding 0..2.
+/// Path/mark в options, encoding 0..2.
 pub fn r2o_verify_probe_path(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
@@ -1898,7 +1898,7 @@ pub fn r2o_fetch_with_phase_timeout(
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
-        r2o_d2o_verification_encoding(&options.path),
+        r2o_verification_encoding(&options.path),
         roots,
         Some(phase_timeout),
         Some(phase_timeout),
@@ -2177,7 +2177,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         }
     }
     if ech.is_some() && !crate::r2o_tls::r2o_tls_ech_accepted(Some(connection.ech_status())) {
-        // C `d2k_tls_connect_ech`: отвергнутый ECH — ошибка рукопожатия ровно
+        // Отвергнутый ECH — ошибка рукопожатия ровно
         // с этим текстом, а не продолжение обычной внешней сессии.
         return Err(R2O_ECH_PEER_REJECTED.into());
     }
@@ -2208,7 +2208,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         .local_addr()
         .map_err(|error| format!("не удалось получить местный порт: {error}"))?
         .port();
-    // C `d2k_verify_dns_on` (DoT): не HTTP, а length-prefixed DNS-обмен через
+    // Не HTTP, а length-prefixed DNS-обмен через
     // уже установленный TLS. DoH идёт ниже обычным fetch с POST.
     if let Some(frame) = dot_query.as_ref() {
         let mut reason = None;
@@ -2312,7 +2312,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         .transpose()?;
     let root_probe = options.path == "/";
     let mut redirects = 0;
-    // C `d2k_verify_doh_on`: DoH-запрос того же потока. Обычный GET его не
+    // DoH-запрос того же потока. Обычный GET его не
     // несёт; запрос ставится вызывающим до `fetch`.
     // D2O различает корневой verifier-зонд (initial_path == NULL) и явный
     // ресурсный путь. В R2O корневой зонд представлен как "/", поэтому
@@ -2625,7 +2625,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             );
         let is_redirect = (300..400).contains(&parser.status());
         if is_redirect && doh_query.is_some() {
-            // C `d2k_verify_doh_on`: другой цели DoH-зонд не посещает.
+            // Другой цели DoH-зонд не посещает.
             application_verified = false;
             if reason.is_none() {
                 reason = Some(format!(
@@ -3019,7 +3019,7 @@ fn r2o_http_body_expected(parser: &HttpResponseParser, at_eof: Option<u64>) -> O
 fn r2o_http_local_limit(parser: &HttpResponseParser) -> bool {
     parser.line_overflow()
         || (!parser.headers_complete()
-            && parser.headers().len() >= r2k_core::http_response::MAX_HTTP_RESPONSE_HEADER_BYTES)
+            && parser.headers().len() >= r2o_core::http_response::MAX_HTTP_RESPONSE_HEADER_BYTES)
 }
 
 fn r2o_fetch_chunked(headers: &[u8]) -> bool {
@@ -3339,7 +3339,7 @@ fn r2o_fetch_measure_rx_volume_once(
         return r2o_result;
     }
     let mut r2o_options = options.clone();
-    r2o_options.deadline = R2O_D2O_VOLUME_RX_TIMEOUT;
+    r2o_options.deadline = R2O_VOLUME_RX_TIMEOUT;
     let range = (crate::r2o_resource::r2o_resource_path_ok(&options.path)
         && !crate::r2o_resource::r2o_stylesheet_path_ok(&options.path))
     .then_some(2 * crate::r2o_volume::R2O_VOLUME_MIN_BYTES);
@@ -3679,7 +3679,7 @@ const R2O_GATEWAY_BUFFER: usize = 4096;
 
 /// Голосовой шлюз Discord наблюдался на стандартном HTTPS и отдельных RTC-портах.
 pub fn r2o_is_discord_voice_websocket(name: &str, port: u16) -> bool {
-    r2k_core::tls::is_discord_rtc_websocket(name.as_bytes(), port)
+    r2o_core::tls::is_discord_rtc_websocket(name.as_bytes(), port)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -4069,7 +4069,7 @@ thread_local! {
     };
 }
 
-/// C `d2k_verify_doh_on`: включить DoH-запрос для следующего `fetch` в этом
+/// Включить DoH-запрос для следующего `fetch` в этом
 /// потоке. `None` — обычный GET.
 pub fn r2o_fetch_doh_query_set(
     query: Option<crate::dns_health::DohQuery>,
@@ -4082,7 +4082,7 @@ fn r2o_fetch_doh_query() -> Option<DnsTcpQuery<crate::dns_health::DohQuery>> {
     DOH_QUERY.with(|slot| slot.borrow().clone())
 }
 
-/// C `d2k_verify_dns_on` для DoT: length-prefixed DNS-обмен на том же TLS.
+/// Length-prefixed DNS-обмен на том же TLS.
 pub fn r2o_fetch_dot_query_set(query: Option<Vec<u8>>, spki_pin: Option<[u8; 32]>) {
     DOT_QUERY.with(|slot| *slot.borrow_mut() = query.map(|body| DnsTcpQuery { body, spki_pin }));
 }
@@ -4876,7 +4876,7 @@ fn r2o_fetch_external_https_redirect(status: u16, location: &[u8]) -> bool {
             .all(|&byte| byte > 0x20 && byte != 0x7f)
 }
 
-/// C `d2k_http_reply_result`: исход и доказательство.
+/// Исход и доказательство.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oHttpReplyResult {
     pub outcome: R2oFetchHttpOutcome,
@@ -4888,7 +4888,7 @@ const R2O_HTTP_REPLY_NEUTRAL: R2oHttpReplyResult = R2oHttpReplyResult {
     evidence: "",
 };
 
-/// C `d2k_http_reply_classify`: исход и строка-доказательство.
+/// Исход и строка-доказательство.
 ///
 /// HTTP-search использует ту же классификацию тела/редиректа, что и проверка
 /// страницы: без неё `403` с подписью РКН считался бы ответом сервера.
@@ -5934,7 +5934,7 @@ mod tests {
                     .unwrap();
                 });
         });
-        let mut service = r2k_core::dns_config::DnsService {
+        let mut service = r2o_core::dns_config::DnsService {
             protocol: "doh".into(),
             host: address.ip().to_string(),
             sni: "wrong.local".into(),
@@ -5942,7 +5942,7 @@ mod tests {
             path: path.into(),
             ..Default::default()
         };
-        let probe = |service: &r2k_core::dns_config::DnsService| {
+        let probe = |service: &r2o_core::dns_config::DnsService| {
             crate::dns_health::probe_dns_health_with_roots(
                 service,
                 None,
@@ -5974,7 +5974,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let mut json_service = r2k_core::dns_config::parse_keenetic(&format!(
+        let mut json_service = r2o_core::dns_config::parse_keenetic(&format!(
             "proxy-https:\nserver-https:\n  uri: https://localhost:{}{path}\n  format: json\n",
             address.port(),
         ))
@@ -6113,13 +6113,13 @@ mod tests {
     }
 
     #[test]
-    fn обычный_verifier_d2o_выбирает_кодирование_по_наличию_ресурсного_пути() {
+    fn обычный_verifier_выбирает_кодирование_по_наличию_ресурсного_пути() {
         assert_eq!(
-            r2o_d2o_verification_encoding("/"),
+            r2o_verification_encoding("/"),
             R2oFetchEncoding::GzipDeflate
         );
         assert_eq!(
-            r2o_d2o_verification_encoding("/css/site.css"),
+            r2o_verification_encoding("/css/site.css"),
             R2oFetchEncoding::Identity
         );
     }
@@ -6127,27 +6127,27 @@ mod tests {
     #[test]
     fn verifier_объёмного_кандидата_выбирает_identity_только_при_rx_обрыве() {
         assert_eq!(
-            r2o_d2o_volume_candidate_encoding("/", false),
+            r2o_volume_candidate_encoding("/", false),
             R2oFetchEncoding::GzipDeflate
         );
         assert_eq!(
-            r2o_d2o_volume_candidate_encoding("/", true),
+            r2o_volume_candidate_encoding("/", true),
             R2oFetchEncoding::Identity
         );
         assert_eq!(
-            r2o_d2o_volume_candidate_encoding("/css/site.css", false),
+            r2o_volume_candidate_encoding("/css/site.css", false),
             R2oFetchEncoding::Identity
         );
     }
 
     #[test]
-    fn layered_rx_candidate_sequence_matches_d2o() {
+    fn layered_rx_candidate_sequence() {
         use crate::r2o_volume::{
             R2oVolumeObservation, R2oVolumeRxEncoding, r2o_volume_rx_evidence,
             r2o_volume_rx_layered_repeat_agrees,
         };
 
-        let observations = include_str!("../tests/fixtures/d2o_layered_rx.tsv")
+        let observations = include_str!("../tests/fixtures/layered_rx.tsv")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
             .map(|line| {
@@ -6183,9 +6183,7 @@ mod tests {
         );
 
         let encodings = (0..3)
-            .map(|phase| {
-                r2o_d2o_layered_rx_candidate_encoding(phase).expect("d2o layered RX phase")
-            })
+            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("d2o layered RX phase"))
             .map(|encoding| match encoding {
                 R2oFetchEncoding::Identity => "identity",
                 R2oFetchEncoding::Gzip => "gzip",
@@ -8505,20 +8503,20 @@ mod tests {
     #[test]
     fn ech_probe_levels_match_request_page_budget_and_ech_http_denial() {
         use crate::live::{
-            D2K_VER_APPLICATION, D2K_VER_BLOCKPAGE, D2K_VER_CHALLENGE, D2K_VER_DENIED,
-            D2K_VER_HANDSHAKE,
+            R2O_VER_APPLICATION, R2O_VER_BLOCKPAGE, R2O_VER_CHALLENGE, R2O_VER_DENIED,
+            R2O_VER_HANDSHAKE,
         };
 
         let mut fetch = response_for_classification(200, R2oFetchHttpOutcome::Neutral, true, true);
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_APPLICATION
+            R2O_VER_APPLICATION
         );
 
         fetch.complete = false;
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_HANDSHAKE
+            R2O_VER_HANDSHAKE
         );
 
         fetch.status = 403;
@@ -8526,13 +8524,13 @@ mod tests {
         fetch.http_outcome = R2oFetchHttpOutcome::Blocked;
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_BLOCKPAGE
+            R2O_VER_BLOCKPAGE
         );
 
         fetch.http_outcome = R2oFetchHttpOutcome::LegalDenial;
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_DENIED
+            R2O_VER_DENIED
         );
 
         fetch.status = 429;
@@ -8540,22 +8538,22 @@ mod tests {
         fetch.complete = true;
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_CHALLENGE
+            R2O_VER_CHALLENGE
         );
         assert_eq!(
-            r2o_ech_probe_reason(&fetch, D2K_VER_CHALLENGE),
+            r2o_ech_probe_reason(&fetch, R2O_VER_CHALLENGE),
             "ECH origin ответил HTTP 429; подбор не должен усиливать отказ сервера"
         );
 
         fetch.http_outcome = R2oFetchHttpOutcome::Blocked;
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_BLOCKPAGE
+            R2O_VER_BLOCKPAGE
         );
         fetch.http_outcome = R2oFetchHttpOutcome::LegalDenial;
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_DENIED
+            R2O_VER_DENIED
         );
 
         fetch.status = 302;
@@ -8563,12 +8561,12 @@ mod tests {
         fetch.location = "https://other.example/next".into();
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_APPLICATION
+            R2O_VER_APPLICATION
         );
         fetch.location = "/next".into();
         assert_eq!(
             r2o_ech_fetch_level(&fetch, "origin.example"),
-            D2K_VER_HANDSHAKE
+            R2O_VER_HANDSHAKE
         );
     }
 
@@ -8612,7 +8610,7 @@ mod tests {
         let mut response = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
         response.extend(std::iter::repeat_n(
             b'a',
-            r2k_core::http_response::MAX_HTTP_RESPONSE_HEADER_BYTES + 1,
+            r2o_core::http_response::MAX_HTTP_RESPONSE_HEADER_BYTES + 1,
         ));
         header.feed(&response, false);
         assert!(header.is_invalid());
@@ -8697,7 +8695,7 @@ mod tests {
         let mut stream = R2oTlsTcpStream::new(socket);
         let mut buffer = [0_u8; 5];
         stream.read_exact(&mut buffer).expect("прочитать пять байт");
-        // C `d2k_tls12_rx_wire_bytes`/`d2k_tls_rx_wire_bytes`: счётчик
+        // Счётчик
         // увеличивается на каждый принятый байт.
         assert_eq!(stream.r2o_wire_bytes, 5);
         stream.r2o_reset_after_handshake();
@@ -8855,7 +8853,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_upgrade_headers_follow_d2o_parsing() {
+    fn gateway_upgrade_headers_follow_parsing() {
         assert_eq!(
             r2o_gateway_header_value(b"Upgrade: WebSocket", b"Upgrade"),
             Some(b"WebSocket".as_slice())
@@ -8950,7 +8948,7 @@ mod tests {
     }
 
     #[test]
-    fn request_page_budget_c_differential_matches_c() {
+    fn request_page_budget_c_regression() {
         use super::{
             R2oBudgetTcpAction, R2oBudgetTcpState, R2oFetchHttpOutcome, R2oRequestPageBudgetState,
             R2oRequestPageDecision, R2oRequestPageLevel, R2oRequestPageResponse,

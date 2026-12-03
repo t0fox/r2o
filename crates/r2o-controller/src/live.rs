@@ -48,14 +48,13 @@ pub enum DnsTaskState {
     DnsHealth,
 }
 
-/// C `d2k_ver_level` (`core/include/d2k_verify.h:70-77`).
-pub const D2K_VER_NOT_MEASURED: i32 = 0;
-pub const D2K_VER_TRANSPORT: i32 = 1;
-pub const D2K_VER_HANDSHAKE: i32 = 2;
-pub const D2K_VER_APPLICATION: i32 = 3;
-pub const D2K_VER_CHALLENGE: i32 = 4;
-pub const D2K_VER_BLOCKPAGE: i32 = 5;
-pub const D2K_VER_DENIED: i32 = 6;
+pub const R2O_VER_NOT_MEASURED: i32 = 0;
+pub const R2O_VER_TRANSPORT: i32 = 1;
+pub const R2O_VER_HANDSHAKE: i32 = 2;
+pub const R2O_VER_APPLICATION: i32 = 3;
+pub const R2O_VER_CHALLENGE: i32 = 4;
+pub const R2O_VER_BLOCKPAGE: i32 = 5;
+pub const R2O_VER_DENIED: i32 = 6;
 
 /// C `d2k_ver_result` в объёме, который читает `write_live_dns_services`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -125,7 +124,7 @@ impl DnsTask {
     }
 
     /// Отбор задачи в `write_live_dns_services` (`core/sched.c:6656-6666`).
-    pub fn matches_service(&self, service: &r2k_core::dns_config::DnsService) -> bool {
+    pub fn matches_service(&self, service: &r2o_core::dns_config::DnsService) -> bool {
         if self.state == DnsTaskState::Free
             || self.state == DnsTaskState::DnsHealth
             || self.dns_protocol.is_empty()
@@ -477,7 +476,7 @@ pub fn snapshot_with_areas_and_dns(
     measurements: Value,
     discovery_status: DiscoveryStatus,
     areas: &[LiveAreaState],
-    dns_services: &[r2k_core::dns_config::DnsService],
+    dns_services: &[r2o_core::dns_config::DnsService],
     dns_live: &[DnsServiceLive],
     dns_tasks: &[DnsTask],
 ) -> Result<Value, CatalogError> {
@@ -1221,7 +1220,7 @@ fn panel_diagnostics(d: &Diagnostics) -> Value {
 /// `ver_ok` и DNS-ответа задачи.
 fn r2o_live_dns_services(
     catalog: &Catalog,
-    services: &[r2k_core::dns_config::DnsService],
+    services: &[r2o_core::dns_config::DnsService],
     live: &[DnsServiceLive],
     tasks: &[DnsTask],
 ) -> Vec<Value> {
@@ -1300,9 +1299,9 @@ fn r2o_live_dns_services(
                 candidate_plan_applied = task.ver_ok;
                 answered = answered || task.ver.dns_reply;
                 candidate_answer = candidate_plan_applied && task.ver.dns_reply
-                    && task.ver.level == D2K_VER_APPLICATION;
-                tcp_reachable = task.ver.level >= D2K_VER_TRANSPORT;
-                tls_handshake = task.ver.level >= D2K_VER_HANDSHAKE;
+                    && task.ver.level == R2O_VER_APPLICATION;
+                tcp_reachable = task.ver.level >= R2O_VER_TRANSPORT;
+                tls_handshake = task.ver.level >= R2O_VER_HANDSHAKE;
                 http_status = task.ver.status;
             }
 
@@ -1746,7 +1745,7 @@ mod tests {
                 "r2o-plan 1 7\nid 00000000000000000000000000000000\nproto udp quic\nipfrag 1\n"
                     .into()
             };
-            let endpoint = r2k_core::dns_config::PlainDnsEndpoint {
+            let endpoint = r2o_core::dns_config::PlainDnsEndpoint {
                 address: address.parse().unwrap(),
                 transport,
             };
@@ -2358,7 +2357,7 @@ mod tests {
     }
 
     #[test]
-    fn live_groups_differential_matches_c() {
+    fn live_groups_regression() {
         let key = crate::catalog::GroupKey {
             transport: 6,
             family: 4,
@@ -2615,8 +2614,8 @@ mod tests {
     }
 
     #[test]
-    fn live_dns_state_machine_maps_current_d2o_states() {
-        use r2k_core::dns_config::DnsService;
+    fn live_dns_state_machine_maps_current_states() {
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -2727,10 +2726,10 @@ mod tests {
     }
 
     #[test]
-    fn dns_live_differential_matches_current_d2o() {
+    fn dns_live_regression() {
         use crate::catalog::{Binding, BoxRecord, Plan};
         use crate::live::{DnsServiceState, DnsTask, DnsTaskState, DnsTaskVerify};
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let plan_text = "r2o-plan 1 11\nproto tcp tls\nsplit sni_middle +0\n";
         let plan = |id: &str| Plan {
@@ -2898,7 +2897,7 @@ mod tests {
             "dns.example",
             443,
             true,
-            crate::live::D2K_VER_APPLICATION,
+            crate::live::R2O_VER_APPLICATION,
             200,
             false,
             "Кандидат применён, но DNS-ответ не получен.",
@@ -2917,7 +2916,7 @@ mod tests {
             "2001:db8::1",
             853,
             true,
-            crate::live::D2K_VER_APPLICATION,
+            crate::live::R2O_VER_APPLICATION,
             200,
             false,
             "DoQ: кандидат применён, DNS-ответ не получен.",
@@ -2936,7 +2935,7 @@ mod tests {
             "dns.example",
             443,
             true,
-            crate::live::D2K_VER_APPLICATION,
+            crate::live::R2O_VER_APPLICATION,
             200,
             false,
             "Кандидат применён, но DNS-ответ не получен.",
@@ -2965,9 +2964,9 @@ mod tests {
     }
 
     #[test]
-    fn live_dns_services_section_matches_current_d2o_shape() {
+    fn live_dns_services_section_matches_current_shape() {
         use crate::catalog::{Binding, BoxRecord};
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let catalog = Catalog {
             boxes: vec![BoxRecord {
@@ -3073,7 +3072,7 @@ mod tests {
 
     #[test]
     fn live_dns_bypass_state_requires_plan_and_dns_answer() {
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let service = DnsService {
             protocol: "doh".into(),
@@ -3108,7 +3107,7 @@ mod tests {
             dns_service_generation: 1,
             ver_ok: true,
             ver: DnsTaskVerify {
-                level: D2K_VER_APPLICATION,
+                level: R2O_VER_APPLICATION,
                 status: 200,
                 dns_reply: true,
                 reason: "DoH: получен корректный DNS-ответ".into(),
@@ -3261,7 +3260,7 @@ mod tests {
     }
 
     #[test]
-    fn live_snapshot_differential_matches_c() {
+    fn live_snapshot_regression() {
         use crate::catalog::{Binding, BoxRecord, Fingerprint, GroupKey, Plan, Signal};
 
         let key = GroupKey {
@@ -3486,7 +3485,7 @@ mod tests {
     }
 
     #[test]
-    fn live_snapshot_states_differential_matches_c() {
+    fn live_snapshot_states_regression() {
         use crate::catalog::{Binding, BoxRecord, Fingerprint, GroupKey, Plan, Signal};
         use std::collections::HashSet;
         use std::path::Path;
@@ -3903,7 +3902,7 @@ mod tests {
         // direct_ok, plan_applied, bypass_ok, no_bypass, failed,
         // candidate-without-answer и DoQ IPv6.
         use crate::live::{DnsServiceLive, DnsServiceState, DnsTask, DnsTaskState, DnsTaskVerify};
-        use r2k_core::dns_config::DnsService;
+        use r2o_core::dns_config::DnsService;
 
         let dns_catalog = Catalog {
             boxes: vec![BoxRecord {
@@ -4093,7 +4092,7 @@ mod tests {
             DnsTask {
                 ver_ok: true,
                 ver: DnsTaskVerify {
-                    level: D2K_VER_APPLICATION,
+                    level: R2O_VER_APPLICATION,
                     status: 200,
                     dns_reply: true,
                     reason: String::new(),
@@ -4110,7 +4109,7 @@ mod tests {
             DnsTask {
                 ver_ok: true,
                 ver: DnsTaskVerify {
-                    level: D2K_VER_APPLICATION,
+                    level: R2O_VER_APPLICATION,
                     status: 200,
                     dns_reply: false,
                     reason: String::new(),
@@ -4124,7 +4123,7 @@ mod tests {
             DnsTask {
                 ver_ok: true,
                 ver: DnsTaskVerify {
-                    level: D2K_VER_APPLICATION,
+                    level: R2O_VER_APPLICATION,
                     status: 200,
                     dns_reply: false,
                     reason: String::new(),
@@ -4274,7 +4273,7 @@ mod tests {
             doh_path: "/dns-query".into(),
             ver_ok: true,
             ver: DnsTaskVerify {
-                level: D2K_VER_APPLICATION,
+                level: R2O_VER_APPLICATION,
                 status: 200,
                 dns_reply: false,
                 reason: String::new(),

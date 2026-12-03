@@ -78,11 +78,11 @@ impl GeneratedRecipe {
         };
         let endpoint = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
         let profile = target.tcp_profile();
-        let shape = r2k_core::control::r2k_link_shape_tcp_context(target.shape, profile);
+        let shape = r2o_core::control::r2o_link_shape_tcp_context(target.shape, profile);
         if !crate::tcp_order::valid_shape(shape)
-            || !r2k_core::plan::TcpOrder::valid_scope(endpoint, &target.host)
+            || !r2o_core::plan::TcpOrder::valid_scope(endpoint, &target.host)
             || (if endpoint.is_ipv4() { 4 } else { 6 }) != target.family
-            || r2k_core::control::r2k_link_shape_tcp_profile(shape) != profile
+            || r2o_core::control::r2o_link_shape_tcp_profile(shape) != profile
         {
             return None;
         }
@@ -90,11 +90,11 @@ impl GeneratedRecipe {
         // В обоих случаях исполнитель проверяет полную запись на самой пробе.
         if let Some(hello) = hello {
             crate::tcp_order::measured_sni(target, hello)?;
-            r2k_core::tls::ClientHelloRecordSplit::near_end(hello, tail)?;
+            r2o_core::tls::ClientHelloRecordSplit::near_end(hello, tail)?;
         }
         Some(format!(
             "r2o-plan 1 {}\nid 00000000000000000000000000000000\nproto tcp tls\nscope {endpoint} {}\ntls-record-split {tail}\n",
-            r2k_core::plan::TLS_RECORD_SPLIT_EXEC,
+            r2o_core::plan::TLS_RECORD_SPLIT_EXEC,
             target.host
         ))
     }
@@ -118,7 +118,7 @@ impl GeneratedRecipe {
         crate::tcp_order::measured_sni(target, hello)?;
         let hex = text.lines().nth(3)?.strip_prefix("payload 2 ")?;
         let arm = crate::r2o_fallback::fixed_seqovl_arm(hex.len() / 2)?;
-        let shape = r2k_core::control::r2k_link_shape_tcp_base(target.shape);
+        let shape = r2o_core::control::r2o_link_shape_tcp_base(target.shape);
         let expected = crate::r2o_fallback::plan(usize::from(arm), shape, send_cap)?;
         super::matches_canonical_plan_text(text, &expected).then_some(Self::TcpQueue {
             index: arm,
@@ -149,7 +149,7 @@ impl GeneratedRecipe {
             return None;
         }
         let recipe = Self::MeasuredOverlap(length);
-        let shape = r2k_core::control::r2k_link_shape_tcp_base(target.shape);
+        let shape = r2o_core::control::r2o_link_shape_tcp_base(target.shape);
         let expected =
             crate::r2o_fallback::r2o_pad64_seed_with_len(shape, segment + 72, usize::from(length))?;
         super::matches_canonical_plan_text(text, &expected).then_some(recipe)
@@ -165,7 +165,7 @@ impl GeneratedRecipe {
             return None;
         };
         crate::tcp_order::measured_sni(target, hello)?;
-        let shape = r2k_core::control::r2k_link_shape_tcp_base(target.shape);
+        let shape = r2o_core::control::r2o_link_shape_tcp_base(target.shape);
         let segment = if send_cap == 0 {
             1400
         } else {
@@ -230,7 +230,7 @@ mod tests {
             host: "first.example.org".into(),
             endpoint: "[2001:db8::1]:8443".into(),
             family: 6,
-            shape: r2k_core::control::SHAPE_MODERN_TS,
+            shape: r2o_core::control::SHAPE_MODERN_TS,
             tcp_profile: 2,
         };
         let hello = crate::hello::modern_client_hello(&target.host).unwrap();
@@ -278,8 +278,8 @@ mod tests {
             host: "origin.test".into(),
             endpoint: "192.0.2.1:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_LEGACY,
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            shape: r2o_core::control::SHAPE_LEGACY,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let text = GeneratedRecipe::TlsRecord(1)
             .materialize_tls_record(&target, None)
@@ -301,7 +301,7 @@ mod tests {
         let saved = record.plans.iter().find(|plan| plan.id == id).unwrap();
         let saved = compile_plan(&saved.text).unwrap();
         let mut binding = record.bindings[0].clone();
-        assert_eq!(binding.shape, r2k_core::control::SHAPE_LEGACY_TS);
+        assert_eq!(binding.shape, r2o_core::control::SHAPE_LEGACY_TS);
         assert!(crate::tcp_order::catalog_key(&binding, saved.plan()).is_some());
         binding.port = 8443;
         assert!(crate::tcp_order::catalog_key(&binding, saved.plan()).is_none());

@@ -2,7 +2,7 @@
 //! only supply a candidate to a newly measured flow.
 use crate::catalog::{Binding, BoxRecord, Catalog};
 use crate::r2o_resource_limit::R2oMeasurementPermit;
-use r2k_core::raw_flow::{
+use r2o_core::raw_flow::{
     LEASE, MAX_ACTIVE, Profile, Report, ResultKind, SHAPE_RAW_TCP, Sample, Trial,
 };
 use sha2::{Digest, Sha256};
@@ -180,7 +180,7 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
         SHAPE_RAW_TCP,
         sample.profile.tcp,
         VERIFIED_TRANSPORT_ACK,
-        crate::discovery::R2O_D2K_INPUT_CLIENT,
+        crate::discovery::R2O_INPUT_CLIENT,
         now,
         endpoint.port(),
         None,

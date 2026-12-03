@@ -63,7 +63,7 @@ pid4=$!
 "$datapath" --mode apply --controller-only --udp-reverse-hook --mark 19051 --probe-mark 19052 --family ipv6 --queue 65122 --control "$temp/v6.sock" >"$temp/v6.log" 2>&1 &
 pid6=$!
 
-if ! python3 - "$temp" "$root/crates/r2k-core/tests/fixtures" "$stun" <<'PY'
+if ! python3 - "$temp" "$root/crates/r2o-core/tests/fixtures" "$stun" <<'PY'
 import hashlib
 import pathlib
 import socket

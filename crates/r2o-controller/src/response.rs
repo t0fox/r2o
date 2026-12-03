@@ -33,7 +33,7 @@ pub enum ResponseVerdict {
 }
 
 impl ResponseVerdict {
-    /// C `d2k_resp_name`: точные строки ответного вердикта.
+    /// Точные строки ответного вердикта.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Clear => "clear",
@@ -308,7 +308,7 @@ fn require_mark_failed(require_mark: bool, mark: u32, marked: bool) -> bool {
     require_mark && mark != 0 && !marked
 }
 
-/// C `d2k_mark_real` (`core/meas.c:61-70`): `setsockopt(SO_MARK, int mark)`.
+/// `setsockopt(SO_MARK, int mark)`.
 /// Вне Linux/без SO_MARK C возвращает -1; Rust на неподдерживаемой платформе
 /// получит ошибку `setsockopt`/константы.
 fn r2o_mark_real(fd: libc::c_int, mark: u32) -> io::Result<()> {
@@ -1007,7 +1007,7 @@ pub(crate) fn probe_trigger(
     let mut bytes = [0_u8; 512];
     let mut received = 0;
     while received < needed {
-        // Прямая проба завершает чтение при EINTR по правилам D2O.
+        // Прямая проба завершает чтение при EINTR.
         let readiness = if cancel.is_some() {
             poll_until(fd, libc::POLLIN, deadline, cancel)
         } else {
@@ -1241,7 +1241,7 @@ fn handshake(
     let mut bytes = vec![0_u8; RESPONSE_CAP];
     let mut have = 0;
     loop {
-        // Прямой CLI сохраняет завершение прерванного чтения по правилам D2O.
+        // Прямой CLI сохраняет завершение прерванного чтения.
         let readable = if cancel.is_some() {
             poll_until(fd, libc::POLLIN, deadline, cancel)
         } else {
@@ -2089,7 +2089,7 @@ mod tcp_split_transport_tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn production_socket_probe_mark_matches_d2o_setsockopt_result() {
+    fn production_socket_probe_mark_setsockopt_result() {
         use std::os::fd::AsRawFd;
 
         const MARK: u32 = 0x2d;

@@ -269,7 +269,7 @@ pub async fn run_with_listen(
     let bytes_per_connection = connection_reserve.saturating_add(crate::limits::WS_RX_INITIAL);
     let configured_max = config
         .max_connections
-        .unwrap_or(crate::limits::D2O_CONFIGURED_MAX_CONNECTIONS);
+        .unwrap_or(crate::limits::R2O_CONFIGURED_MAX_CONNECTIONS);
     let max_connections = crate::limits::auto_max_connections(
         fd_limit,
         memory_budget_bytes,

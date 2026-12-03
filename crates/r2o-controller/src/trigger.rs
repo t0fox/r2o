@@ -8,7 +8,7 @@ pub(crate) fn tls_profile_without_sni(tls12: bool) -> Result<Vec<u8>, &'static s
     } else {
         crate::hello::modern_client_hello("r2o.invalid")?
     };
-    let handshake = r2k_core::quic::r2k_quic_client_hello_rename_sni(&profile[5..], None)
+    let handshake = r2o_core::quic::r2o_quic_client_hello_rename_sni(&profile[5..], None)
         .ok_or("не удалось удалить SNI из профиля TLS")?;
     let length = u16::try_from(handshake.len()).map_err(|_| "профиль TLS слишком длинный")?;
     let mut record = Vec::with_capacity(5 + handshake.len());
@@ -56,7 +56,7 @@ mod tests {
     use crate::classify::{Accept, Trigger};
 
     #[test]
-    fn accepts_d2o_hex_separators_and_mixed_case() {
+    fn accepts_hex_separators_and_mixed_case() {
         assert_eq!(parse_raw_hex("57 41:06-03\n").unwrap(), b"WA\x06\x03");
     }
 
@@ -69,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_trigger_matches_d2o_name_and_acceptance() {
+    fn raw_trigger_name_and_acceptance() {
         let trigger = Trigger::raw_hex("57 41:06-03").unwrap();
         assert_eq!(trigger.name, "raw:4B");
         assert_eq!(trigger.payload, b"WA\x06\x03");
@@ -80,7 +80,7 @@ mod tests {
     fn адресные_tls_профили_сохраняют_версию_и_не_содержат_sni() {
         for tls12 in [false, true] {
             let trigger = Trigger::tls_without_sni(tls12).unwrap();
-            let parsed = r2k_core::tls::parse(&trigger.payload);
+            let parsed = r2o_core::tls::parse(&trigger.payload);
             assert!(crate::hello::hello_complete(&trigger.payload));
             assert!(parsed.is_client_hello);
             assert_eq!(parsed.is_tls13, !tls12);
@@ -111,9 +111,9 @@ mod tests {
         assert!(Trigger::tls_client_hello("", &named.payload).is_err());
         assert!(Trigger::tls_client_hello("EXAMPLE.TEST", &named.payload).is_ok());
         let mut malformed = named.payload;
-        let start = r2k_core::tls::parse(&malformed).sni_range.unwrap().start;
+        let start = r2o_core::tls::parse(&malformed).sni_range.unwrap().start;
         malformed[start - 2..start].copy_from_slice(&0_u16.to_be_bytes());
-        assert!(r2k_core::tls::parse(&malformed).sni_range.is_none());
+        assert!(r2o_core::tls::parse(&malformed).sni_range.is_none());
         assert!(Trigger::tls_client_hello("", &malformed).is_err());
         let mut unnamed = Trigger::tls_without_sni(false).unwrap().payload;
         assert!(Trigger::tls_client_hello("", &unnamed[..unnamed.len() - 1]).is_err());

@@ -15,17 +15,17 @@ static SIGNAL_LOCK: Mutex<()> = Mutex::new(());
 extern "C" fn ignore_sigusr1(_: libc::c_int) {}
 
 #[test]
-fn d2o_measurement_receive_interruption_matches_silence() {
+fn measurement_receive_interruption_matches_silence() {
     assert_eq!(
-        run_fixture(include_str!("fixtures/d2o_meas_eintr.tsv")),
+        run_fixture(include_str!("fixtures/meas_eintr.tsv")),
         "REJECTED"
     );
 }
 
 #[test]
-fn d2o_measurement_send_interruption_matches_error() {
+fn measurement_send_interruption_matches_error() {
     assert_eq!(
-        run_fixture(include_str!("fixtures/d2o_meas_send_eintr.tsv")),
+        run_fixture(include_str!("fixtures/meas_send_eintr.tsv")),
         "ERROR"
     );
 }

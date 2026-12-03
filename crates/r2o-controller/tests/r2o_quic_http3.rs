@@ -678,7 +678,7 @@ async fn r2o_http3_повторяет_get_до_прохождения_пакет
 #[test]
 #[ignore = "requires router, LAN and WAN network namespaces"]
 fn r2o_http3_lan() {
-    use r2k_core::control::{
+    use r2o_core::control::{
         COMMAND_SET_NAME, EVENT_APPLIED, EVENT_HELLO, KEY_LEN, SHAPE_QUIC, decode_ack,
         decode_applied, decode_hello, encode_set_name, read_frame,
     };
@@ -833,7 +833,7 @@ fn r2o_http3_lan() {
     let mut saw_applied = false;
     let mut applied_events = Vec::new();
     let mut endpoints =
-        [local, address].map(|addr| (r2k_core::addr::Address::new(addr.ip()).bytes(), addr.port()));
+        [local, address].map(|addr| (r2o_core::addr::Address::new(addr.ip()).bytes(), addr.port()));
     endpoints.sort_unstable();
     let [(low, low_port), (high, high_port)] = endpoints;
     let matches_flow = |key: &[u8; KEY_LEN]| {

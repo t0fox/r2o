@@ -14,7 +14,6 @@ use crate::response::{
 };
 
 const TRACE_MAX: usize = 512;
-/// C `D2K_QTRACE_MAX` (`core/include/d2k_verdict.h:147`).
 const QTRACE_MAX: usize = 16;
 const CLEAR_CONFIRM_REPEATS: usize = 2;
 
@@ -24,7 +23,6 @@ const CLEAR_CONFIRM_REPEATS: usize = 2;
 /// собственного флага.
 static R2O_DETECT_STOP_ALL: AtomicBool = AtomicBool::new(false);
 
-/// C `d2k_detect_stop_all` (`detect/bridge.c:45`).
 pub fn r2o_detect_stop_all() {
     R2O_DETECT_STOP_ALL.store(true, Ordering::Relaxed);
 }
@@ -50,7 +48,7 @@ pub struct Span {
 pub fn client_offers_ts(client_profile: Option<bool>, trigger_tcp_profile: u8) -> bool {
     match client_profile {
         Some(offers) => offers,
-        None => trigger_tcp_profile != r2k_core::control::TCP_PROFILE_NO_TS,
+        None => trigger_tcp_profile != r2o_core::control::TCP_PROFILE_NO_TS,
     }
 }
 
@@ -140,7 +138,7 @@ impl Trigger {
         })
     }
 
-    /// C `d2k_trigger_sni`: имя вида `tls:<sni>` даёт SNI, иначе пусто.
+    /// Имя вида `tls:<sni>` даёт SNI, иначе пусто.
     pub fn sni(&self) -> &str {
         self.name.strip_prefix("tls:").unwrap_or("")
     }
@@ -172,7 +170,7 @@ impl Trigger {
 
     /// Собрать триггер из полного ClientHello, снятого с клиентского потока.
     pub fn tls_client_hello(sni: &str, client_hello: &[u8]) -> Result<Self, &'static str> {
-        let tls = r2k_core::tls::parse(client_hello);
+        let tls = r2o_core::tls::parse(client_hello);
         let captured_sni = tls
             .sni_range
             .as_ref()
@@ -223,7 +221,7 @@ pub struct R2oBridgeInput<'a> {
     pub gap_us: u32,
     pub wait_ms: u32,
     pub stop: Option<Arc<AtomicBool>>,
-    /// C `d2k_trigger_offers_ts`: снятый профиль клиента, если байты TCP-опций
+    /// Снятый профиль клиента, если байты TCP-опций
     /// недоступны. При `tcp_known` Rust разбирает сами байты, как C.
     pub client_tcp_has_timestamps: Option<bool>,
 }
@@ -244,7 +242,7 @@ pub struct R2oBridgeProducts {
     pub snapped: bool,
 }
 
-/// C `d2k_trigger_offers_ts` (`detect/trigger.c:182-201`): разобрать набор
+/// Разобрать набор
 /// TCP-опций клиента и ответить, предлагает ли он метку времени (вид 8).
 pub fn r2o_trigger_offers_ts(options: &[u8]) -> bool {
     let mut offset = 0;
@@ -426,15 +424,15 @@ pub struct Poison {
     pub disorder_pos: i32,
     pub tcp_ts: bool,
     pub ip_id_zero: bool,
-    /// C `d2k_poison.autottl`: TTL по измеренному пути — тоже подделка.
+    /// TTL по измеренному пути — тоже подделка.
     pub autottl: bool,
-    /// C `d2k_poison.autottl_delta`: поправка к измеренному TTL.
+    /// Поправка к измеренному TTL.
     pub autottl_delta: i32,
-    /// C `d2k_poison.autottl_min`: минимум autottl, 0 — не задан.
+    /// Минимум autottl, 0 — не задан.
     pub autottl_min: i32,
-    /// C `d2k_poison.autottl_max`: максимум autottl, 0 — не задан.
+    /// Максимум autottl, 0 — не задан.
     pub autottl_max: i32,
-    /// C `d2k_poison.tcp_ts_up`: поднять опцию метки в начало TCP options.
+    /// Поднять опцию метки в начало TCP options.
     pub tcp_ts_up: bool,
     pub gap_ms: i32,
     pub syn_data: bool,
@@ -701,7 +699,7 @@ pub fn poisons() -> &'static [Poison] {
 /// структурой, а не пересчитывают поля заново. Имя в C-структуре — указатель
 /// на живой результат и здесь намеренно отсутствует.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct D2kArm {
+pub struct R2oArm {
     pub seqovl: u32,
     pub seqovl_hello: bool,
     pub badsum: bool,
@@ -725,8 +723,8 @@ pub struct D2kArm {
     pub split_pos: u32,
 }
 
-/// C `d2k_arm_from_poison`: перенести измеренную гипотезу в поля плеча.
-pub fn arm_from_poison(poison: &Poison) -> Result<D2kArm, String> {
+/// Перенести измеренную гипотезу в поля плеча.
+pub fn arm_from_poison(poison: &Poison) -> Result<R2oArm, String> {
     if poison.syn_data {
         return Err("данные в SYN языком плана не выражаются".into());
     }
@@ -736,7 +734,7 @@ pub fn arm_from_poison(poison: &Poison) -> Result<D2kArm, String> {
             poison.seq_shift
         ));
     }
-    let mut arm = D2kArm {
+    let mut arm = R2oArm {
         oob: poison.oob,
         badsum: poison.badsum,
         md5: poison.md5,
@@ -756,7 +754,7 @@ pub fn arm_from_poison(poison: &Poison) -> Result<D2kArm, String> {
         tcpts_up: poison.tcp_ts_up,
         ipidzero: poison.ip_id_zero,
         split_pos: poison.split_pos.max(0) as u32,
-        ..D2kArm::default()
+        ..R2oArm::default()
     };
     if arm.repeats == 0 && poison_has_fake(poison) {
         arm.repeats = 1;
@@ -781,7 +779,7 @@ pub fn poison_has_fake(poison: &Poison) -> bool {
             || poison.tcp_ts)
 }
 
-/// C `d2k_poison_same`: сравнение всех полей, кроме имени; `repeats<=1`
+/// Сравнение всех полей, кроме имени; `repeats<=1`
 /// нормализуется к 1.
 pub fn poison_same(left: &Poison, right: &Poison) -> bool {
     let mut a = left.clone();
@@ -1233,7 +1231,7 @@ pub struct PoisonHit {
     pub plan_text: String,
     /// Проверенная программа R2OP, полученная из успешной измеренной гипотезы.
     pub plan: Vec<u8>,
-    /// C `d2k_poison.gap_ms`: пауза между копиями, которую движок не умеет.
+    /// Пауза между копиями, которую движок не умеет.
     pub gap_ms: i32,
 }
 
@@ -1289,7 +1287,7 @@ pub struct ClassifyOptions {
     pub cancel: Option<Arc<AtomicBool>>,
     pub seed_whole: Option<SeedWhole>,
     pub run_checkpoint: Option<Arc<std::sync::Mutex<ClassifyCheckpoint>>>,
-    /// C `d2k_opts.cross_check_tls12`: режим both, ещё не перенесённый.
+    /// Режим both, ещё не перенесённый.
     pub cross_check_tls12: bool,
 }
 
@@ -1457,10 +1455,10 @@ pub enum Verdict {
     Flaky,
     Unreachable,
     Response,
-    /// C `D2K_V_NO_QUIC`: путь жив, но Initial не отвечает ни цели, ни
+    /// Путь жив, но Initial не отвечает ни цели, ни
     /// нейтральному имени — хост не обслуживает HTTP/3. Планов не предлагать.
     NoQuic,
-    /// C `D2K_V_LOCAL_ADDRESS`: имя разрешается в приватный адрес, замер
+    /// Имя разрешается в приватный адрес, замер
     /// провайдерской блокировки не проводился. Планов не предлагать.
     LocalAddress,
 }
@@ -1583,11 +1581,11 @@ pub struct ClassifyResult {
     pub checkpoint_raw_evidence: bool,
     pub checkpoint_questions: usize,
     pub trace: Vec<Observation>,
-    /// C `d2k_vres.qtrace`: ответы вопросов «свойство:*» для планировщика.
+    /// Ответы вопросов «свойство:*» для планировщика.
     pub qtrace: Vec<QuestionTrace>,
-    /// C `d2k_result.notes`: честные оговорки о неперенесённых режимах.
+    /// Честные оговорки о неперенесённых режимах.
     pub notes: Vec<String>,
-    /// C `d2k_result.covers_tls12`: `Unset` означает «не проверено».
+    /// `Unset` означает «не проверено».
     pub covers_tls12: TriState,
     rst_rule_failure_base: u64,
     raw_dial_base: u64,
@@ -1796,7 +1794,7 @@ fn add_observation(
         result.trace.push(observation);
         result.trace.len() - 1
     } else {
-        // C `d2k_trace_add`: при переполнении возвращает последний слот,
+        // При переполнении возвращает последний слот,
         // и вызывающий перезаписывает его новым наблюдением.
         let last = TRACE_MAX - 1;
         result.trace[last] = observation;
@@ -2088,7 +2086,7 @@ fn measure<B: ProbeBackend>(
     tally
 }
 
-/// C `d2k_dial_deadline_err`: наш срок истёк, а не линия ответила.
+/// Наш срок истёк, а не линия ответила.
 pub fn dial_deadline_err(error: &str) -> bool {
     !error.is_empty() && error.starts_with("dial tcp ") && error.contains(": i/o timeout")
 }
@@ -2315,7 +2313,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         }
 
         result.verdict = Verdict::Clear;
-        // C `d2k_classify_run` (`detect/classify.c:1215-1221`): CLEAR
+        // CLEAR
         // формулируется без оговорки reverse_note; её несёт только
         // отдельное дерево `core/verdict.c`, которого нет в detect-пути.
         result.reason = "триггер проходит как есть — обходить нечего".into();
@@ -2893,7 +2891,7 @@ fn trace_questions(result: &ClassifyResult) -> Vec<QuestionTrace> {
 const NOTES_MAX: usize = 8;
 const NOTE_LEN: usize = 256;
 
-/// C `d2k_note`: не больше `D2K_NOTES_MAX` заметок, каждая усечена до 255
+/// Не больше `D2K_NOTES_MAX` заметок, каждая усечена до 255
 /// байт (в C — `vsnprintf` в `char[256]`).
 fn push_note(result: &mut ClassifyResult, text: String) {
     if result.notes.len() >= NOTES_MAX {
@@ -3938,7 +3936,6 @@ mod qtrace_tests {
 
     #[test]
     fn strategy_for_matches_c_format() {
-        // C `d2k_strategy_for` (`detect/poison.c:401-404`).
         assert_eq!(
             super::strategy_for(1),
             "--lua-desync=multisplit:payload=unknown:dir=out:pos=1"
@@ -4160,7 +4157,7 @@ mod qtrace_tests {
 
     #[test]
     fn client_offers_ts_matches_c_unknown_and_known() {
-        use r2k_core::control::{TCP_PROFILE_NO_TS, TCP_PROFILE_TS, TCP_PROFILE_UNKNOWN};
+        use r2o_core::control::{TCP_PROFILE_NO_TS, TCP_PROFILE_TS, TCP_PROFILE_UNKNOWN};
 
         // Снятые опции клиента важнее профиля триггера.
         assert!(super::client_offers_ts(Some(true), TCP_PROFILE_NO_TS));
@@ -4241,7 +4238,7 @@ mod probes_word_tests {
     }
 
     #[test]
-    fn d2o_arm_from_poison_differential_matches_c() {
+    fn arm_from_poison_regression() {
         fn print_arm(name: &str, poison: &Poison) -> String {
             match arm_from_poison(poison) {
                 Err(why) => format!("arm|{name}|-1|{why}\n"),

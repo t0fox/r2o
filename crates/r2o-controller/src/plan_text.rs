@@ -1,4 +1,4 @@
-use r2k_core::plan::{
+use r2o_core::plan::{
     PLAN_MAGIC, Plan, PlanError, REC_TCP_ORDER, REC_TLS_RECORD_SPLIT, TcpOrder, TlsRecordSplit,
 };
 
@@ -601,7 +601,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
                         plan.permutation = Some(
                             word.split(',')
                                 .map(|part| {
-                                    number(part, r2k_core::plan::TCP_ORDER_MAX_PARTS as u64)
+                                    number(part, r2o_core::plan::TCP_ORDER_MAX_PARTS as u64)
                                         .map(|index| index as u8)
                                         .map_err(|_| parse_error("invalid TCP order index"))
                                 })
@@ -1038,7 +1038,7 @@ mod big_endian_tests {
 #[cfg(test)]
 mod dataofs_tests {
     use super::compile_text;
-    use r2k_core::plan::Plan;
+    use r2o_core::plan::Plan;
 
     #[test]
     fn dataofs_compiles_and_is_read_back() {
@@ -1069,7 +1069,7 @@ mod dataofs_tests {
 #[cfg(test)]
 mod tcp_fields_tests {
     use super::compile_text;
-    use r2k_core::plan::Plan;
+    use r2o_core::plan::Plan;
 
     fn text(poison: &str) -> String {
         format!(
@@ -1120,7 +1120,7 @@ mod tcp_fields_tests {
 #[cfg(test)]
 mod fake_placement_tests {
     use super::compile_text;
-    use r2k_core::plan::Plan;
+    use r2o_core::plan::Plan;
 
     fn text(minexec: u16, placement: &str) -> String {
         format!(

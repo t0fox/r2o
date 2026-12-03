@@ -79,23 +79,23 @@ fn r2o_fetch_snapshot_precedes_address_validation() {
     let work = std::env::temp_dir().join(format!("r2o-fetch-cli-snapshot-{nonce}"));
     std::fs::create_dir(&work).unwrap();
     let control = work.join("datapath.sock");
-    let snapshot = r2k_core::control::r2k_snapshot_socket_path(&control);
+    let snapshot = r2o_core::control::r2o_snapshot_socket_path(&control);
     let listener = UnixListener::bind(&snapshot).unwrap();
     let datapath = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
-            .write_all(&r2k_core::control::encode_greeting(4096).unwrap())
+            .write_all(&r2o_core::control::encode_greeting(4096).unwrap())
             .unwrap();
-        let mut body = vec![0; r2k_core::control::KEY_LEN];
+        let mut body = vec![0; r2o_core::control::KEY_LEN];
         body[0] = 4;
         body[37] = 6;
         body.push(b"example.test".len() as u8);
         body.extend_from_slice(b"example.test");
-        body.push(r2k_core::control::SHAPE_MODERN);
+        body.push(r2o_core::control::SHAPE_MODERN);
         body.extend_from_slice(&1200_u16.to_be_bytes());
         stream
             .write_all(
-                &r2k_core::control::encode_frame(r2k_core::control::EVENT_HELLO, &body).unwrap(),
+                &r2o_core::control::encode_frame(r2o_core::control::EVENT_HELLO, &body).unwrap(),
             )
             .unwrap();
     });
@@ -137,23 +137,23 @@ fn r2o_fetch_quic_snapshot_preserves_client_hello_wire_length() {
     let work = std::env::temp_dir().join(format!("r2o-fetch-quic-snapshot-{nonce}"));
     std::fs::create_dir(&work).unwrap();
     let control = work.join("datapath.sock");
-    let snapshot = r2k_core::control::r2k_snapshot_socket_path(&control);
+    let snapshot = r2o_core::control::r2o_snapshot_socket_path(&control);
     let listener = UnixListener::bind(&snapshot).unwrap();
     let datapath = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
-            .write_all(&r2k_core::control::encode_greeting(4096).unwrap())
+            .write_all(&r2o_core::control::encode_greeting(4096).unwrap())
             .unwrap();
-        let mut body = vec![0; r2k_core::control::KEY_LEN];
+        let mut body = vec![0; r2o_core::control::KEY_LEN];
         body[0] = 4;
         body[37] = 6;
         body.push(b"example.test".len() as u8);
         body.extend_from_slice(b"example.test");
-        body.push(r2k_core::control::SHAPE_MODERN);
+        body.push(r2o_core::control::SHAPE_MODERN);
         body.extend_from_slice(&1200_u16.to_be_bytes());
         stream
             .write_all(
-                &r2k_core::control::encode_frame(r2k_core::control::EVENT_HELLO, &body).unwrap(),
+                &r2o_core::control::encode_frame(r2o_core::control::EVENT_HELLO, &body).unwrap(),
             )
             .unwrap();
     });
@@ -263,7 +263,7 @@ fn r2o_json_reports_tcp_transport_failure_in_the_c_schema() {
     let value: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("TCP --json must return a JSON result");
     assert_eq!(value["schema"], 2);
-    assert_eq!(value["client"], "d2k-own-profile");
+    assert_eq!(value["client"], "r2o-own-profile");
     assert_eq!(value["shape"], "tcp");
     assert_eq!(value["ip"], "127.0.0.1");
     assert_eq!(value["http_status"], 0);

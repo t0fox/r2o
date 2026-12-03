@@ -1,4 +1,4 @@
-use r2k_core::control::{NfqueueStats, nfqueue_kernel_stats};
+use r2o_core::control::{NfqueueStats, nfqueue_kernel_stats};
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2275,7 +2275,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_uses_the_d2o_measurement_start_gap() {
+    fn scheduler_uses_measurement_start_gap() {
         let gate = R2oMeasurementGate::r2o_with_start_gap(64);
         assert_eq!(gate.r2o_max_slots(), 64);
         assert_eq!(
@@ -2410,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_measurement_deadline_matches_the_d2o_strict_timeout() {
+    fn queued_measurement_deadline_matches_strict_timeout() {
         let queued_at = Instant::now();
         let deadline = queued_at + Duration::from_secs(600);
         assert!(!r2o_measurement_deadline_expired(deadline, Some(deadline)));
@@ -3352,8 +3352,8 @@ mod tests {
     }
 
     #[test]
-    fn d2o_quic_does_not_yield_to_quic_only_discovery_queue() {
-        let line = include_str!("../tests/fixtures/d2o_worker_permit.tsv")
+    fn quic_does_not_yield_to_quic_only_discovery_queue() {
+        let line = include_str!("../tests/fixtures/worker_permit.tsv")
             .lines()
             .find(|line| line.starts_with("quic_only "))
             .expect("shared donor QUIC-only queue case");
@@ -3405,8 +3405,8 @@ mod tests {
     }
 
     #[test]
-    fn d2o_parked_quic_resumes_after_one_tcp_admission() {
-        let line = include_str!("../tests/fixtures/d2o_worker_permit.tsv")
+    fn parked_quic_resumes_after_one_tcp_admission() {
+        let line = include_str!("../tests/fixtures/worker_permit.tsv")
             .lines()
             .find(|line| line.starts_with("resume_after_one_tcp "))
             .expect("shared donor one-TCP-turn case");
@@ -3541,9 +3541,9 @@ mod tests {
     }
 
     #[test]
-    fn d2o_scheduler_quic_yield_priority_matches_donor() {
+    fn scheduler_quic_yield_priority_matches_donor() {
         let mut output = Vec::new();
-        for line in include_str!("../tests/fixtures/d2o_scheduler_queue.tsv").lines() {
+        for line in include_str!("../tests/fixtures/scheduler_queue.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.is_empty() || fields[0].starts_with('#') {
                 continue;
@@ -3828,7 +3828,7 @@ mod tests {
     #[test]
     fn r2o_aimd_shared_inputs_match_d2o() {
         let mut output = Vec::new();
-        for line in include_str!("../tests/fixtures/d2o_aimd.tsv").lines() {
+        for line in include_str!("../tests/fixtures/aimd.tsv").lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
             if fields.is_empty() || fields[0].starts_with('#') {
                 continue;

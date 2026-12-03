@@ -8,8 +8,8 @@ mod report;
 use crate::portable_atomic::R2oAtomicU64;
 use process_memory::{Growth, Measurement, ProcCpuStat, ProcessCpu};
 #[cfg(all(test, target_os = "linux"))]
-use r2k_core::process_diagnostics::proc_field;
-use r2k_core::process_diagnostics::status_number;
+use r2o_core::process_diagnostics::proc_field;
+use r2o_core::process_diagnostics::status_number;
 use report::{MemoryRow, Report};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{HashMap, VecDeque};
@@ -68,7 +68,7 @@ impl Drop for TestDir {
 }
 
 pub const MEMORY_SITE_COUNT: usize = 6;
-/// C `D2K_DIAG_MEM_TCP_TLS_RX`: сайт HTTP/TLS receive buffer.
+/// Сайт HTTP/TLS receive buffer.
 pub const MEMORY_SITE_TCP_TLS_RX: usize = 3;
 pub const MADVISE_ERRNO_SLOTS: usize = 4;
 const MEMORY_SITE_SPECS: [(&str, &str, &str); MEMORY_SITE_COUNT] = [
@@ -335,7 +335,7 @@ const TASK_STATE_NAMES: [&str; 15] = [
     "voice_trial",
     "voice_watch",
 ];
-const D2O_PROCESS_CAPACITY: usize = 3;
+const R2O_PROCESS_CAPACITY: usize = 3;
 const PROCESS_SPECS: [ProcessSpec; 6] = [
     ProcessSpec {
         name: "r2o-controller",
@@ -377,7 +377,7 @@ const PROCESS_SPECS: [ProcessSpec; 6] = [
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticProcMem {
+struct R2oDiagnosticProcMem {
     pid: c_long,
     rss: i64,
     hwm: i64,
@@ -389,7 +389,7 @@ struct D2oDiagnosticProcMem {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticMemoryDetail {
+struct R2oDiagnosticMemoryDetail {
     pid: c_long,
     at: i64,
     mono: i64,
@@ -405,7 +405,7 @@ struct D2oDiagnosticMemoryDetail {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticEvent {
+struct R2oDiagnosticEvent {
     id: u64,
     at: i64,
     elapsed: i64,
@@ -425,26 +425,26 @@ struct D2oDiagnosticEvent {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticErrnoCount {
+struct R2oDiagnosticErrnoCount {
     error: c_int,
     count: u64,
 }
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticMadvise {
+struct R2oDiagnosticMadvise {
     successes: u64,
     failures: u64,
     requested_bytes: u64,
     failed_requested_bytes: u64,
     other_errno_count: u64,
     last_errno: c_int,
-    errno_hist: [D2oDiagnosticErrnoCount; 4],
+    errno_hist: [R2oDiagnosticErrnoCount; 4],
 }
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticCounts {
+struct R2oDiagnosticCounts {
     boxes: u64,
     bindings: u64,
     plans: u64,
@@ -509,7 +509,7 @@ struct D2oDiagnosticCounts {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticLimitEvent {
+struct R2oDiagnosticLimitEvent {
     at: i64,
     mono: i64,
     cpu_free_pct: i64,
@@ -528,19 +528,19 @@ struct D2oDiagnosticLimitEvent {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticSample {
+struct R2oDiagnosticSample {
     at: i64,
     mono: i64,
     total: i64,
     available: i64,
     conntrack: i64,
-    counts: D2oDiagnosticCounts,
-    procs: [D2oDiagnosticProcMem; D2O_PROCESS_CAPACITY],
+    counts: R2oDiagnosticCounts,
+    procs: [R2oDiagnosticProcMem; R2O_PROCESS_CAPACITY],
 }
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticMemorySample {
+struct R2oDiagnosticMemorySample {
     at_s: u32,
     mono_s: u32,
     rss: i32,
@@ -549,7 +549,7 @@ struct D2oDiagnosticMemorySample {
     rollup: [i32; 5],
     rollup_errno: i32,
     rollup_status: u8,
-    d2kc_epoch: u16,
+    controller_epoch: u16,
     rss_anon_kib: i32,
     catalog_bytes: i32,
     http_bytes: i32,
@@ -565,7 +565,7 @@ struct D2oDiagnosticMemorySample {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticGrowthPoint {
+struct R2oDiagnosticGrowthPoint {
     mono: i64,
     rss: i32,
     accounted: i32,
@@ -573,7 +573,7 @@ struct D2oDiagnosticGrowthPoint {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticAnomaly {
+struct R2oDiagnosticAnomaly {
     at: u64,
     code: i32,
     rss_delta: i32,
@@ -584,16 +584,16 @@ struct D2oDiagnosticAnomaly {
 
 #[allow(dead_code)]
 #[repr(C)]
-struct D2oDiagnosticRing {
-    first: [D2oDiagnosticMemoryDetail; D2O_PROCESS_CAPACITY],
-    latest: [D2oDiagnosticMemoryDetail; D2O_PROCESS_CAPACITY],
-    events: [D2oDiagnosticEvent; EVENT_CAPACITY],
-    limits: [D2oDiagnosticLimitEvent; LIMIT_CAPACITY],
-    samples: [D2oDiagnosticSample; SAMPLE_CAPACITY],
-    memory_history: [D2oDiagnosticMemorySample; MEMORY_HISTORY_CAPACITY],
-    anomalies: [D2oDiagnosticAnomaly; ANOMALY_CAPACITY],
-    growth: [D2oDiagnosticGrowthPoint; GROWTH_CAPACITY],
-    madvise: D2oDiagnosticMadvise,
+struct R2oDiagnosticRing {
+    first: [R2oDiagnosticMemoryDetail; R2O_PROCESS_CAPACITY],
+    latest: [R2oDiagnosticMemoryDetail; R2O_PROCESS_CAPACITY],
+    events: [R2oDiagnosticEvent; EVENT_CAPACITY],
+    limits: [R2oDiagnosticLimitEvent; LIMIT_CAPACITY],
+    samples: [R2oDiagnosticSample; SAMPLE_CAPACITY],
+    memory_history: [R2oDiagnosticMemorySample; MEMORY_HISTORY_CAPACITY],
+    anomalies: [R2oDiagnosticAnomaly; ANOMALY_CAPACITY],
+    growth: [R2oDiagnosticGrowthPoint; GROWTH_CAPACITY],
+    madvise: R2oDiagnosticMadvise,
     ne: usize,
     nl: usize,
     ns: usize,
@@ -612,13 +612,13 @@ struct D2oDiagnosticRing {
     memory_start_ticks: i64,
     last_unattributed_ms: i64,
     last_ms: i64,
-    d2kc_epoch: u16,
+    controller_epoch: u16,
     memory_pid_seen: c_int,
     sampled: c_int,
 }
 
-fn d2o_ring_bytes() -> usize {
-    size_of::<D2oDiagnosticRing>()
+fn diagnostic_ring_bytes() -> usize {
+    size_of::<R2oDiagnosticRing>()
 }
 
 #[derive(Clone, Copy)]
@@ -942,7 +942,7 @@ impl Recorder {
                 .and_then(|value| value.as_str())
                 .map(str::to_owned)
                 .unwrap_or_default();
-            object.insert(key.into(), json!(d2o_event_text(value, limit)));
+            object.insert(key.into(), json!(bounded_event_text(value, limit)));
         }
         const EVENT_LIMIT: usize = 16 * 1024;
         const EVENT_BYTES: usize = 80 * 1024;
@@ -964,7 +964,7 @@ impl Recorder {
     }
 
     /// Только ответ запроса с подтверждённой владельцем каталога привязкой.
-    pub fn record_client_http(&mut self, response: &r2k_core::control::HttpResponseEvent) {
+    pub fn record_client_http(&mut self, response: &r2o_core::control::HttpResponseEvent) {
         if !self.enabled || self.dir.join("paused").is_file() {
             return;
         }
@@ -1082,7 +1082,7 @@ impl Recorder {
             let ticks = process_memory::start_ticks(&self.proc_dir.join("self"));
             if let Some(ticks) = ticks {
                 let path = self.health_dir.join("r2o-controller6.memory");
-                let _ = r2k_core::memory_diagnostics::publish(&path, ticks);
+                let _ = r2o_core::memory_diagnostics::publish(&path, ticks);
             }
             let current = json!({
                 "schema":2, "enabled":true, "secondary":true, "family":self.family,
@@ -1157,7 +1157,7 @@ impl Recorder {
                 "r2o-datapath" => "datapath-health.4.memory",
                 "r2o-datapath6" => "datapath-health.6.memory",
                 "r2o-panel" => "r2o-panel.memory",
-                "r2o-telegram" => "d2ktg.memory",
+                "r2o-telegram" => "r2o-telegram.memory",
                 _ => "",
             };
             let mut build = ticks.and_then(|ticks| {
@@ -1169,9 +1169,12 @@ impl Recorder {
                 }
                 process_memory::read_build(&self.health_dir.join(sidecar), pid, ticks).or_else(
                     || {
-                        (name == "r2o-datapath")
-                            .then(|| self.health_dir.join("datapath-health.6.memory"))
-                            .and_then(|path| process_memory::read_build(&path, pid, ticks))
+                        let alternate = match name {
+                            "r2o-datapath" => "datapath-health.6.memory",
+                            "r2o-telegram" => "d2ktg.memory",
+                            _ => return None,
+                        };
+                        process_memory::read_build(&self.health_dir.join(alternate), pid, ticks)
                     },
                 )
             });
@@ -1527,7 +1530,7 @@ impl Recorder {
             },
             "release": option_env!("R2O_RELEASE_ID").unwrap_or("dev"),
             "release_source":"controller_build",
-            "ring_bytes": d2o_ring_bytes(),
+            "ring_bytes": diagnostic_ring_bytes(),
             "event_capacity": EVENT_CAPACITY,
             "limit_transition_capacity": LIMIT_CAPACITY,
             "sample_capacity": SAMPLE_CAPACITY,
@@ -1834,7 +1837,7 @@ fn truncate_utf8(mut value: String, max_bytes: usize) -> String {
     value
 }
 
-fn d2o_event_text(value: String, max_bytes: usize) -> String {
+fn bounded_event_text(value: String, max_bytes: usize) -> String {
     let value = value.split('\0').next().unwrap_or_default();
     truncate_utf8(
         value
@@ -2173,8 +2176,8 @@ fn read_fd_count(path: &Path) -> Option<u64> {
 mod tests {
     use super::{
         Counts, EVENT_CAPACITY, MADVISE_ERRNO_SLOTS, MEMORY_SITE_COUNT, MadviseErrno, MadviseStats,
-        Recorder, compact_bytes, compact_bytes_kib, compact_count, compact_kib, d2o_event_text,
-        d2o_ring_bytes, limit_event_json, limit_reason_values, madvise_json, memory_acquire,
+        Recorder, bounded_event_text, compact_bytes, compact_bytes_kib, compact_count, compact_kib,
+        diagnostic_ring_bytes, limit_event_json, limit_reason_values, madvise_json, memory_acquire,
         memory_active, memory_alloc_failure, memory_enable, memory_release, memory_snapshot,
         memory_tracking_json, optional_proc_status, proc_field, proc_pid_dir_present,
         read_smaps_rollup, rollup_status_text, tracked_memory_bytes, truncate_utf8,
@@ -2208,7 +2211,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_tracking_and_madvise_json_match_d2o_shape() {
+    fn memory_tracking_and_madvise_json_match_shape() {
         let _guard = MEMORY_TEST_LOCK.lock().unwrap();
         memory_enable(true);
         let tracked = memory_acquire(2, 77);
@@ -2323,7 +2326,7 @@ mod tests {
     fn memory_tracking_branches_match_c() {
         let _guard = MEMORY_TEST_LOCK.lock().unwrap();
 
-        // C `d2k_diag_memory_enable`/`_active`: выключенный сбор блокирует
+        // Выключенный сбор блокирует
         // acquire и alloc_failure, счётчики не меняются.
         memory_enable(false);
         assert!(!memory_active());
@@ -2491,12 +2494,12 @@ mod tests {
         assert_eq!(truncate_utf8(String::new(), 4), "");
 
         // C `js`: control → '?', \n сохраняется, NUL обрывает строку.
-        assert_eq!(d2o_event_text("a\nb".into(), 255), "a\nb");
-        assert_eq!(d2o_event_text("a\u{1}b".into(), 255), "a?b");
-        assert_eq!(d2o_event_text("a\0b".into(), 255), "a");
-        assert_eq!(d2o_event_text("\"\\".into(), 255), "\"\\");
+        assert_eq!(bounded_event_text("a\nb".into(), 255), "a\nb");
+        assert_eq!(bounded_event_text("a\u{1}b".into(), 255), "a?b");
+        assert_eq!(bounded_event_text("a\0b".into(), 255), "a");
+        assert_eq!(bounded_event_text("\"\\".into(), 255), "\"\\");
         // Валидный UTF-8 проходит без изменений, предел режет по границе.
-        assert_eq!(d2o_event_text("привет".into(), 7), "при");
+        assert_eq!(bounded_event_text("привет".into(), 7), "при");
     }
 
     #[test]
@@ -2643,7 +2646,7 @@ mod tests {
         counts.resources_valid = true;
         counts.cpu_valid = true;
         let event = limit_event_json(100, 200, &counts);
-        // C `d2k_diag_record_limit`/`write_limit_reason`: grow_pending и
+        // Grow_pending и
         // resource/limit sequence берутся из снимка ресурсов.
         assert_eq!(event["grow_pending"], true);
         assert_eq!(event["resource_sequence"], json!(14));
@@ -2733,7 +2736,7 @@ mod tests {
             .unwrap();
 
         let mut recorder = Recorder::new(diag.clone(), run);
-        // C `d2k_diag_new` = calloc: пустые кольца и нулевые счётчики.
+        // Пустые кольца и нулевые счётчики.
         assert!(recorder.events.is_empty());
         assert!(recorder.samples.is_empty());
         assert!(recorder.memory_history.is_empty());
@@ -2748,7 +2751,7 @@ mod tests {
             memory_active(),
             "включённая диагностика включает memory tracking"
         );
-        // C `d2k_diag_sample_count`/`memory_history_count`: tick добавил
+        // Tick добавил
         // по одной записи в каждое кольцо.
         assert_eq!(recorder.samples.len(), 1);
         assert_eq!(recorder.memory_history.len(), 1);
@@ -2822,7 +2825,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn records_only_while_enabled_and_exports_d2o_ring_shape() {
+    fn records_only_while_enabled_and_exports_ring_shape() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let _guard = MEMORY_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("r2o-diagnostics-{}", std::process::id()));
@@ -2983,7 +2986,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn diagnostic_tick_lifecycle_matches_d2o() {
+    fn diagnostic_tick_lifecycle() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         let _guard = MEMORY_TEST_LOCK.lock().unwrap();
@@ -3098,7 +3101,7 @@ mod tests {
         let mut event = report["events"][0].clone();
         event.as_object_mut().unwrap().remove("at");
         let sample = &report["samples"][0];
-        assert_eq!(report["ring_bytes"], d2o_ring_bytes());
+        assert_eq!(report["ring_bytes"], diagnostic_ring_bytes());
         assert_eq!(event["id"], 77);
         assert_eq!(event["reason"], "bad??line\n");
         assert_eq!(event["ip"], "");
@@ -3140,7 +3143,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn first_process_detail_survives_process_exit_like_d2o() {
+    fn first_process_detail_survives_process_exit() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let _guard = MEMORY_TEST_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!("r2o-diag-exit-{}", std::process::id()));

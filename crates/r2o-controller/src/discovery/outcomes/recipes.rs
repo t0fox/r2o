@@ -87,7 +87,7 @@ impl<'de> Deserialize<'de> for Slot {
 pub(super) fn compatible_descriptor(s: ProbeScope, recipe: PlanParameters) -> bool {
     if s.shape == super::GREASE_HISTORY_SHAPE {
         return compatible(ProbeScope {
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
             ..s
         }) && matches!(
             recipe.generated(),

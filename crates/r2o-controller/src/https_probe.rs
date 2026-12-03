@@ -2,7 +2,7 @@
 
 use crate::portable_atomic::R2oAtomicU64;
 use crate::response::{HttpsProbeState, probe_https_state};
-use r2k_core::control::{HttpPortalEvent, HttpResponseEvent, KEY_LEN};
+use r2o_core::control::{HttpPortalEvent, HttpResponseEvent, KEY_LEN};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -60,7 +60,7 @@ fn target_from_http_key(key: &[u8; KEY_LEN], host_bytes: &[u8]) -> Option<(Strin
     }
     let host = std::str::from_utf8(host_bytes).ok()?;
     let host = crate::domain::normalize(host).ok()?;
-    if r2k_core::control::encode_set_https(&host, 1).is_err() {
+    if r2o_core::control::encode_set_https(&host, 1).is_err() {
         return None;
     }
     let low_port = u16::from_be_bytes([key[33], key[34]]);
@@ -167,7 +167,7 @@ pub struct HttpsProbeWorker {
     thread: Option<JoinHandle<()>>,
     /// C `PROBING`-запись: имя и момент постановки; по TTL снимается.
     pending: HashMap<String, Instant>,
-    /// C `d2k_httpsprobe.lost`: результаты, не влезшие в `done[17]`.
+    /// Результаты, не влезшие в `done[17]`.
     /// Заполненная очередь заданий, наоборот, просто не принимает новое имя.
     lost: Arc<R2oAtomicU64>,
     /// Слоты кэша в порядке C-массива: загрузка и сохранение обязаны давать
@@ -175,7 +175,7 @@ pub struct HttpsProbeWorker {
     cache: Vec<CachedResult>,
 }
 
-/// C `d2k_httpsprobe_portal`: rc=2 (resend), 1 (queued) или 0 (busy).
+/// Rc=2 (resend), 1 (queued) или 0 (busy).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpsPortalOutcome {
     Resend { ttl_seconds: u32 },
@@ -214,7 +214,7 @@ impl HttpsProbeWorker {
         worker
     }
 
-    /// C `d2k_httpsprobe_wake_fd`: pollable read-end или -1.
+    /// Pollable read-end или -1.
     pub fn wake_fd(&self) -> i32 {
         self.wake_read
             .as_ref()
@@ -311,7 +311,7 @@ impl HttpsProbeWorker {
                 true
             }
             Err(TrySendError::Full(_)) => {
-                // C `d2k_httpsprobe_portal`: полная очередь заданий просто
+                // Полная очередь заданий просто
                 // возвращает 0, не увеличивая `lost`.
                 false
             }
@@ -330,7 +330,7 @@ impl HttpsProbeWorker {
         }
     }
 
-    /// C `d2k_httpsprobe_portal`: результат постановки/повтора.
+    /// Результат постановки/повтора.
     pub fn portal(
         &mut self,
         host: &str,
@@ -361,7 +361,7 @@ impl HttpsProbeWorker {
         }
     }
 
-    /// C `d2k_httpsprobe_lost`: число запросов, потерянных при полной очереди.
+    /// Число запросов, потерянных при полной очереди.
     pub fn lost(&self) -> u64 {
         self.lost.load(Ordering::Relaxed)
     }
@@ -379,7 +379,7 @@ impl HttpsProbeWorker {
     }
 
     pub fn try_result(&mut self) -> Option<HttpsProbeResult> {
-        // C `d2k_httpsprobe_done`: сначала осушить pipe пробуждения.
+        // Сначала осушить pipe пробуждения.
         self.drain_wake();
         match self.results.try_recv() {
             Ok(result) => {
@@ -492,19 +492,19 @@ impl HttpsProbeWorker {
             .next()
             .ok_or_else(|| format!("{}: пустой кэш HTTPS", path.display()))?;
         let header = std::str::from_utf8(header_bytes)
-            .map_err(|_| format!("{}: не кэш HTTPS d2k", path.display()))?;
+            .map_err(|_| format!("{}: неверный формат кэша HTTPS", path.display()))?;
         let written = if header == "d2k-https 1\n" {
             None
         } else if let Some(rest) = header.strip_prefix("d2k-https 2 ") {
             let number = rest
                 .strip_suffix('\n')
-                .ok_or_else(|| format!("{}: не кэш HTTPS d2k", path.display()))?;
+                .ok_or_else(|| format!("{}: неверный формат кэша HTTPS", path.display()))?;
             let value = parse_signed_decimal(number)
                 .filter(|value| *value >= 0)
-                .ok_or_else(|| format!("{}: не кэш HTTPS d2k", path.display()))?;
+                .ok_or_else(|| format!("{}: неверный формат кэша HTTPS", path.display()))?;
             Some(value)
         } else {
-            return Err(format!("{}: не кэш HTTPS d2k", path.display()));
+            return Err(format!("{}: неверный формат кэша HTTPS", path.display()));
         };
         // Файл записан позже, чем «сейчас»: часы отстают. Не оживляем.
         if written.is_some_and(|written| written > wall_now as i64) {
@@ -652,7 +652,7 @@ mod tests {
     use crate::response::{
         HTTPS_CONNECTED, HTTPS_NO_ANSWER, HTTPS_REFUSED, HttpsProbeState, classify_https_probe,
     };
-    use r2k_core::control::{BindingContext, HttpPortalEvent, HttpResponseEvent, KEY_LEN};
+    use r2o_core::control::{BindingContext, HttpPortalEvent, HttpResponseEvent, KEY_LEN};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_matches_d2o_https_state_machine() {
+    fn classify_https_state_machine() {
         assert_eq!(
             classify_https_probe(HTTPS_REFUSED, true, true, 1),
             HttpsProbeState::Closed
@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn https_cache_reads_d2o_text_format_and_skips_bad_lines() {
+    fn https_cache_reads_text_format_and_skips_bad_lines() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -780,7 +780,7 @@ mod tests {
 
     #[test]
     fn portal_probe_uses_the_server_ip_and_exact_normalized_host() {
-        let mut key = [0; r2k_core::control::KEY_LEN];
+        let mut key = [0; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(&[192, 0, 2, 1]);
         key[17..21].copy_from_slice(&[198, 51, 100, 2]);
@@ -1127,7 +1127,7 @@ mod tests {
             );
         }
         assert!(worker.try_result().is_some());
-        // C `d2k_httpsprobe_done` осушает pipe — после try_result fd не читаем.
+        // После try_result fd не читаем.
         let mut descriptor = libc::pollfd {
             fd,
             events: libc::POLLIN,

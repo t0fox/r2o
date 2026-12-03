@@ -1,5 +1,5 @@
 #!/bin/sh
-# B42: telegram-reapply не запускает остановленный Telegram (как D2O).
+# telegram-reapply сохраняет остановленное состояние Telegram.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)

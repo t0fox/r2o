@@ -1,17 +1,13 @@
-//! D2O-совместимый heartbeat-файл Telegram watchdog.
-//!
-//! C `d2k_runtime_heartbeat` пишет строку `D2KH1`, а
-//! `files/d2k-tg-watchdog.sh` проверяет её поля, свежесть по `/proc/uptime`
-//! и совпадение pid/start_ticks/boot_id. R2O сохраняет тот же формат, чтобы
-//! сторож не зависел от статистического сокета и мог отличить живой процесс
-//! от переиспользованного pid.
+//! Файл готовности для сторожа Telegram. Время сверяется с `/proc/uptime`.
+//! PID, время запуска и идентификатор загрузки позволяют проверить, что запись
+//! принадлежит текущему процессу.
 
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-pub const HEALTH_MAGIC: &str = "D2KH1";
+pub const HEALTH_MAGIC: &str = "D2KH1"; // Формат записи, совместимый со старыми сторожами.
 
 pub struct HealthWriter {
     path: PathBuf,
@@ -39,8 +35,8 @@ impl HealthWriter {
             self.start_ticks,
             heartbeat_ms,
             self.boot_id,
-            r2k_core::control::RELEASE_ID,
-            r2k_core::control::PROTOCOL_VERSION,
+            r2o_core::control::RELEASE_ID,
+            r2o_core::control::PROTOCOL_VERSION,
             u8::from(connected),
             u8::from(ready),
             u8::from(external),
@@ -60,7 +56,7 @@ impl HealthWriter {
         drop(file);
         match std::fs::rename(&temporary, &self.path) {
             Ok(()) => {
-                r2k_core::memory_diagnostics::from_heartbeat(
+                r2o_core::memory_diagnostics::from_heartbeat(
                     &self.path,
                     self.start_ticks,
                     heartbeat_ms,
@@ -123,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_d2o_heartbeat_line_with_expected_field_count() {
+    fn writes_heartbeat_line_with_expected_field_count() {
         let path = std::env::temp_dir().join(format!(
             "r2o-tg-health-{}-{}",
             std::process::id(),

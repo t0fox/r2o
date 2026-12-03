@@ -3,7 +3,7 @@
 use crate::list_update::{ListKind, ListPaths, SOURCES, is_meta_source, verified_meta_source};
 use crate::meta_dns::{atomic_write, parse_meta_ranges};
 use crate::meta_edge::META_HOSTS;
-use r2k_core::meta::product;
+use r2o_core::meta::product;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -239,7 +239,7 @@ impl Knowledge {
     fn summary(&self) -> serde_json::Value {
         use serde_json::json;
         let alias_only = self.alias_only();
-        let families: Vec<_> = r2k_core::meta::PRODUCTS.iter().map(|family| {
+        let families: Vec<_> = r2o_core::meta::PRODUCTS.iter().map(|family| {
             let hosts: Vec<_> = self.hosts.iter().filter(|(name, host)| host.product == *family && !alias_only.contains(*name)).collect();
             let services: Vec<_> = hosts.iter().copied().filter(|(_, host)| !host.is_rejected_observation()).collect();
             let dns_aliases: Vec<_> = hosts.iter().flat_map(|(name, host)| {

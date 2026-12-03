@@ -6,7 +6,7 @@ ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT/target"}
 R2OD_BIN=${R2OD_BIN:-"$TARGET_DIR/release/r2o-datapath"}
 R2OC_BIN=${R2OC_BIN:-"$TARGET_DIR/release/r2o-controller"}
-FIXTURE="$ROOT/crates/r2k-core/tests/fixtures/quic_v1_initial.bin"
+FIXTURE="$ROOT/crates/r2o-core/tests/fixtures/quic_v1_initial.bin"
 QUEUE=65490
 MARK=21082
 NS="r2o-quic-silence-$$"

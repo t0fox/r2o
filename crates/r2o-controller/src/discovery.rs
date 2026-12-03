@@ -5,12 +5,12 @@ pub mod outcomes;
 pub mod plan_model;
 pub mod recipe_use;
 
-use r2k_core::control::{
+use r2o_core::control::{
     HelloEvent, HttpPortalEvent, HttpResponseEvent, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS,
-    SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC, r2k_link_shape_tcp_base,
-    r2k_link_shape_tcp_profile,
+    SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC, r2o_link_shape_tcp_base,
+    r2o_link_shape_tcp_profile,
 };
-use r2k_core::plan::Plan as RuntimePlan;
+use r2o_core::plan::Plan as RuntimePlan;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU64;
@@ -283,7 +283,7 @@ fn collect_own_plans(
     bound_plan_id: Option<&str>,
     experience: Option<&outcomes::Ranking>,
 ) -> Vec<RankedOwnPlan> {
-    let target_shape = r2k_link_shape_tcp_base(target.shape);
+    let target_shape = r2o_link_shape_tcp_base(target.shape);
     if target_shape == SHAPE_ECH_TCP && !ech_replay
         || !matches!(
             target_shape,
@@ -330,7 +330,7 @@ fn collect_own_plans(
             } else {
                 binding.family
             };
-            let binding_shape = r2k_link_shape_tcp_base(binding.shape);
+            let binding_shape = r2o_link_shape_tcp_base(binding.shape);
             let shape_matches = if quic {
                 binding_shape == SHAPE_QUIC && binding.ech_origin.is_empty()
             } else if ech_replay {
@@ -1040,7 +1040,7 @@ impl DiscoveryTarget {
         if self.tcp_profile != 0 {
             self.tcp_profile
         } else {
-            r2k_core::control::r2k_link_shape_tcp_profile(self.shape)
+            r2o_core::control::r2o_link_shape_tcp_profile(self.shape)
         }
     }
 
@@ -1051,7 +1051,7 @@ impl DiscoveryTarget {
 
     /// В v22 HELLO подтверждает наблюдение, а форма передаётся в SUSPECT.
     pub fn from_legacy_suspect(event: &HelloEvent, shape: u8) -> Option<Self> {
-        Self::from_hello(event, r2k_link_shape_tcp_base(shape), true)
+        Self::from_hello(event, r2o_link_shape_tcp_base(shape), true)
     }
 
     fn from_hello(event: &HelloEvent, shape: u8, legacy: bool) -> Option<Self> {
@@ -1085,7 +1085,7 @@ impl DiscoveryTarget {
             None if !address.is_unspecified()
                 && port != 0
                 && (legacy || event.r2o_wire_len.is_some())
-                && matches!(r2k_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY) =>
+                && matches!(r2o_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY) =>
             {
                 address.to_string()
             }
@@ -1100,12 +1100,12 @@ impl DiscoveryTarget {
             endpoint,
             family,
             shape,
-            tcp_profile: r2k_core::control::tcp_profile_from_has_timestamp(event.tcp_has_timestamp),
+            tcp_profile: r2o_core::control::tcp_profile_from_has_timestamp(event.tcp_has_timestamp),
         })
     }
 
     /// Преобразовать полный снимок TCP в цель того же классификатора.
-    pub fn from_client_shape(event: &r2k_core::control::ClientShapeEvent) -> Option<Self> {
+    pub fn from_client_shape(event: &r2o_core::control::ClientShapeEvent) -> Option<Self> {
         Self::from_event(&HelloEvent {
             key: event.key,
             host: Some(event.host.clone()),
@@ -1159,8 +1159,8 @@ impl DiscoveryTarget {
         if !matches!(
             event.code,
             3 | 4
-                | r2k_core::control::HTTP_RESET_BEFORE_RESPONSE
-                | r2k_core::control::HTTP_RETRY_BEFORE_RESPONSE
+                | r2o_core::control::HTTP_RESET_BEFORE_RESPONSE
+                | r2o_core::control::HTTP_RETRY_BEFORE_RESPONSE
         ) || event.key[37] != 6
             || !matches!(event.key[0], 4 | 6)
             || event.trial_id.iter().any(|byte| *byte != 0)
@@ -1299,7 +1299,7 @@ pub fn r2o_ech_witness_challenge_order(
 pub fn matches_confirmed_http_catalog_owner(
     catalog: &Catalog,
     event: &HttpResponseEvent,
-    acknowledged_binding: r2k_core::control::BindingContext,
+    acknowledged_binding: r2o_core::control::BindingContext,
 ) -> bool {
     let zero = [0; 16];
     if !matches!(event.code, 1 | 2)
@@ -1516,7 +1516,7 @@ pub fn has_covering_binding_for_shape(
     shape: u8,
     tcp_profile: u8,
 ) -> bool {
-    let shape = r2k_link_shape_tcp_base(shape);
+    let shape = r2o_link_shape_tcp_base(shape);
     catalog.boxes.iter().any(|box_record| {
         box_record.bindings.iter().any(|binding| {
             let family = if binding.family == 0 {
@@ -1529,7 +1529,7 @@ pub fn has_covering_binding_for_shape(
             } else {
                 binding.transport
             };
-            let binding_shape = r2k_link_shape_tcp_base(binding.shape);
+            let binding_shape = r2o_link_shape_tcp_base(binding.shape);
             binding.enabled
                 && binding.level >= 3
                 && binding.recheck_since.is_none()
@@ -1548,7 +1548,7 @@ pub fn has_covering_binding_for_shape(
 
 /// Проверить профиль привязки независимо от способа его хранения.
 pub fn binding_matches_tcp_profile(binding: &Binding, tcp_profile: u8) -> bool {
-    match r2k_link_shape_tcp_profile(binding.shape) {
+    match r2o_link_shape_tcp_profile(binding.shape) {
         0 => binding.tcp_profile == tcp_profile,
         profile => {
             profile == tcp_profile
@@ -1566,7 +1566,7 @@ pub fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObserv
             let family = normalized_family(binding.family);
             let shape_matches = if transport == 6 {
                 binding.shape == 0
-                    || r2k_core::control::r2k_link_shape_tcp_context(
+                    || r2o_core::control::r2o_link_shape_tcp_context(
                         binding.shape,
                         binding.tcp_profile,
                     ) == observation.key.shape
@@ -1590,7 +1590,7 @@ fn has_usable_binding_with_input(
     target: &DiscoveryTarget,
     input: Option<u8>,
 ) -> bool {
-    let shape = r2k_link_shape_tcp_base(target.shape);
+    let shape = r2o_link_shape_tcp_base(target.shape);
     let tcp_profile = target.tcp_profile();
     catalog.boxes.iter().any(|box_record| {
         box_record.bindings.iter().any(|binding| {
@@ -1605,7 +1605,7 @@ fn has_usable_binding_with_input(
                 || !(binding.family == target.family || binding.family == 0 && target.family == 4)
                 || !(binding.transport == 6 || binding.transport == 0)
                 || !(binding.shape == 0
-                    || r2k_link_shape_tcp_base(binding.shape) == shape
+                    || r2o_link_shape_tcp_base(binding.shape) == shape
                         && (binding_matches_tcp_profile(binding, tcp_profile) || legacy_remeasure))
                 || input.is_some_and(|expected| binding.input != expected)
             {
@@ -1683,7 +1683,7 @@ pub fn r2o_binding_wire_shape(
         binding_transport
     };
     if transport == 6 {
-        r2k_core::control::r2k_link_shape_tcp_context(shape, binding_tcp_profile)
+        r2o_core::control::r2o_link_shape_tcp_context(shape, binding_tcp_profile)
     } else {
         shape
     }
@@ -1818,10 +1818,10 @@ pub fn bind_confirmed(
         "addr" => {
             transport == 17
                 || transport == 6
-                    && (matches!(r2k_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
-                        || shape == r2k_core::control::SHAPE_DNS_TCP)
+                    && (matches!(r2o_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
+                        || shape == r2o_core::control::SHAPE_DNS_TCP)
         }
-        "raw" => transport == 6 && shape == r2k_core::raw_flow::SHAPE_RAW_TCP && proto == "raw",
+        "raw" => transport == 6 && shape == r2o_core::raw_flow::SHAPE_RAW_TCP && proto == "raw",
         "tcpord" => transport == 6 && crate::tcp_order::valid_shape(shape) && proto == "tls",
         _ => false,
     };
@@ -2030,9 +2030,9 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
 
 /// C `D2K_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/d2k_catalog.h:250-256`):
 /// полнота входа, которой добыта привязка.
-pub const R2O_D2K_INPUT_CLIENT: u8 = 1;
-pub const R2O_D2K_INPUT_PROFILE: u8 = 2;
-pub const R2O_D2K_INPUT_TRANSFER: u8 = 3;
+pub const R2O_INPUT_CLIENT: u8 = 1;
+pub const R2O_INPUT_PROFILE: u8 = 2;
+pub const R2O_INPUT_TRANSFER: u8 = 3;
 
 fn add_measured_binding_with_fingerprint_in_box_learn(
     catalog: &mut Catalog,
@@ -2048,10 +2048,10 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         || !(matches!(
             target.shape,
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP | SHAPE_HTTP
-        ) || r2k_core::control::is_tcp_context_shape(target.shape))
+        ) || r2o_core::control::is_tcp_context_shape(target.shape))
         || !matches!(
             input,
-            R2O_D2K_INPUT_CLIENT | R2O_D2K_INPUT_PROFILE | R2O_D2K_INPUT_TRANSFER
+            R2O_INPUT_CLIENT | R2O_INPUT_PROFILE | R2O_INPUT_TRANSFER
         )
     {
         return Err("discovery target or input source is unsupported".into());
@@ -2071,7 +2071,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             );
         }
     } else if !matches!(
-        r2k_link_shape_tcp_base(target.shape),
+        r2o_link_shape_tcp_base(target.shape),
         SHAPE_MODERN | SHAPE_LEGACY
     ) {
         return Err(
@@ -2285,7 +2285,7 @@ pub fn add_confirmed_quic_endpoint_binding(
     now: i64,
 ) -> Result<String, String> {
     // Валидируем полный ключ, который будет отправлен датапату.
-    r2k_core::control::encode_delete_endpoint(endpoint, SHAPE_QUIC)?;
+    r2o_core::control::encode_delete_endpoint(endpoint, SHAPE_QUIC)?;
     if now < 0 {
         return Err("недопустимое время подтверждения QUIC".into());
     }
@@ -2308,8 +2308,8 @@ pub fn add_confirmed_stun_endpoint_binding(
     source_text: &str,
     now: i64,
 ) -> Result<String, String> {
-    let shape = r2k_core::control::SHAPE_VOICE;
-    r2k_core::control::encode_delete_endpoint(endpoint, shape)?;
+    let shape = r2o_core::control::SHAPE_VOICE;
+    r2o_core::control::encode_delete_endpoint(endpoint, shape)?;
     if now < 0 {
         return Err("недопустимое время подтверждения STUN".into());
     }
@@ -2322,7 +2322,7 @@ pub fn add_confirmed_stun_endpoint_binding(
     let plan_text = text_with_id(&canonical, &plan_id)?;
     let compiled = crate::plan_text::compile_plan(&plan_text)?;
     let plan = compiled.plan();
-    if plan.transport != 17 || plan.proto != r2k_core::plan::PROTO_VOICE || plan.ipfrag != 1 {
+    if plan.transport != 17 || plan.proto != r2o_core::plan::PROTO_VOICE || plan.ipfrag != 1 {
         return Err("адресный STUN-план требует UDP voice с ipfrag 1".into());
     }
     r2o_datapath::engine::validate_runtime_plan(plan)?;
@@ -2362,7 +2362,7 @@ pub(crate) fn has_confirmed_voice_endpoint_matching(
         record.bindings.iter().any(|binding| {
             binding.kind == "addr"
                 && binding.transport == 17
-                && binding.shape == r2k_core::control::SHAPE_VOICE
+                && binding.shape == r2o_core::control::SHAPE_VOICE
                 && binding.family == family
                 && binding.target == target
                 && binding.port == endpoint.port()
@@ -2382,11 +2382,11 @@ pub(crate) fn has_confirmed_voice_endpoint_matching(
 
 pub fn dns_endpoint_binding(
     binding: &Binding,
-    endpoint: r2k_core::dns_config::PlainDnsEndpoint,
+    endpoint: r2o_core::dns_config::PlainDnsEndpoint,
 ) -> bool {
     binding.kind == "addr"
         && binding.transport == endpoint.transport
-        && r2k_core::control::dns_endpoint_transport(binding.shape) == Some(endpoint.transport)
+        && r2o_core::control::dns_endpoint_transport(binding.shape) == Some(endpoint.transport)
         && binding.family == if endpoint.address.is_ipv4() { 4 } else { 6 }
         && binding.port == endpoint.address.port()
         && binding.target.parse::<IpAddr>().ok() == Some(endpoint.address.ip())
@@ -2394,7 +2394,7 @@ pub fn dns_endpoint_binding(
 
 pub fn confirmed_dns_endpoint(
     catalog: &Catalog,
-    endpoint: r2k_core::dns_config::PlainDnsEndpoint,
+    endpoint: r2o_core::dns_config::PlainDnsEndpoint,
 ) -> Option<(&Binding, &Plan)> {
     catalog
         .boxes
@@ -2406,7 +2406,7 @@ pub fn confirmed_dns_endpoint(
                 && binding.level >= 3
                 && binding.verified_by == 1
                 && binding.recheck_since.unwrap_or(0) == 0
-                && r2k_core::dns_probe::is_dns_probe_wire_length(
+                && r2o_core::dns_probe::is_dns_probe_wire_length(
                     usize::from(binding.dns_query_bytes),
                     endpoint.transport,
                 )
@@ -2423,12 +2423,12 @@ pub fn confirmed_dns_endpoint(
 
 pub fn add_confirmed_dns_endpoint(
     catalog: &mut Catalog,
-    endpoint: r2k_core::dns_config::PlainDnsEndpoint,
+    endpoint: r2o_core::dns_config::PlainDnsEndpoint,
     source_text: &str,
     query_len: u16,
     now: i64,
 ) -> Result<(), String> {
-    let shape = r2k_core::control::dns_endpoint_shape(endpoint.transport)
+    let shape = r2o_core::control::dns_endpoint_shape(endpoint.transport)
         .ok_or("неподдерживаемый транспорт DNS")?;
     let family = if endpoint.address.is_ipv4() { 4 } else { 6 };
     let canonical = canonical_plan_text(source_text)?;
@@ -2442,7 +2442,7 @@ pub fn add_confirmed_dns_endpoint(
         r2o_datapath::engine::is_dns_udp_fragment_plan(plan)
     };
     if now < 0
-        || !r2k_core::dns_probe::is_dns_probe_wire_length(
+        || !r2o_core::dns_probe::is_dns_probe_wire_length(
             usize::from(query_len),
             endpoint.transport,
         )
@@ -2450,7 +2450,7 @@ pub fn add_confirmed_dns_endpoint(
     {
         return Err("DNS-привязка требует измеренную форму запроса и точный DNS-план".into());
     }
-    r2k_core::control::encode_delete_endpoint(endpoint.address, shape)?;
+    r2o_core::control::encode_delete_endpoint(endpoint.address, shape)?;
     let box_id = format!("auto-{plan_id}");
     bind_confirmed(
         catalog,
@@ -2530,7 +2530,7 @@ fn add_confirmed_quic_binding(
     let plan_text = text_with_id(&canonical, &plan_id)?;
     let compiled = crate::plan_text::compile_plan(&plan_text)?;
     let plan = compiled.plan();
-    if !plan.r2k_is_quic_address_plan() {
+    if !plan.r2o_is_quic_address_plan() {
         return Err("подтверждённый QUIC-кандидат имеет неподдерживаемую форму".into());
     }
     r2o_datapath::engine::validate_runtime_plan(plan)
@@ -2624,7 +2624,7 @@ fn has_usable_quic_binding(catalog: &Catalog, endpoint: std::net::SocketAddr) ->
                     .and_then(|saved| crate::plan_text::compile_plan(&saved.text).ok())
                     .is_some_and(|compiled| {
                         let plan = compiled.plan();
-                        plan.r2k_is_quic_address_plan()
+                        plan.r2o_is_quic_address_plan()
                             && r2o_datapath::engine::validate_runtime_plan(plan).is_ok()
                     })
         })
@@ -2652,11 +2652,11 @@ fn exact_key(binding: &Binding, target: &DiscoveryTarget) -> bool {
 fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
     plan.transport == 6
         && match shape {
-            SHAPE_HTTP => plan.proto == r2k_core::plan::PROTO_HTTP,
+            SHAPE_HTTP => plan.proto == r2o_core::plan::PROTO_HTTP,
             // ECH-предложение — тоже TLS 1.3 по TCP: C-оракул пишет привязку
             // формой D2K_LINK_SHAPE_ECH_TCP и принимает те же TLS-планы.
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.proto == 1,
-            _ if r2k_core::control::is_tcp_context_shape(shape) => plan.proto == 1,
+            _ if r2o_core::control::is_tcp_context_shape(shape) => plan.proto == 1,
             _ => false,
         }
 }
@@ -2828,7 +2828,7 @@ mod tests {
         known_plans, own_first_bound_plan_id, own_first_plans, own_first_result_action,
         r2o_ech_witness_candidates, r2o_ech_witness_challenge_order, update_direct_clear_bindings,
     };
-    use r2k_core::control::{
+    use r2o_core::control::{
         BindingContext, HttpResponseEvent, KEY_LEN, SHAPE_ECH_TCP, SHAPE_HTTP, SHAPE_MODERN,
     };
     use std::net::{IpAddr, Ipv4Addr};
@@ -2875,7 +2875,7 @@ mod tests {
             ),
         ] {
             for host in [None, Some(Vec::new())] {
-                let event = r2k_core::control::HelloEvent {
+                let event = r2o_core::control::HelloEvent {
                     key: hello_key(family, &client, &server, 40_000, 8443),
                     host,
                     shape: Some(SHAPE_MODERN),
@@ -2890,7 +2890,7 @@ mod tests {
                 assert_eq!(target.host, endpoint.ip().to_string());
                 assert_eq!(target.endpoint, expected);
                 assert_eq!(target.family, family);
-                assert_eq!(target.tcp_profile(), r2k_core::control::TCP_PROFILE_TS);
+                assert_eq!(target.tcp_profile(), r2o_core::control::TCP_PROFILE_TS);
             }
         }
     }
@@ -2902,7 +2902,7 @@ mod tests {
             endpoint: "198.51.100.20:8443".into(),
             family: 4,
             shape: SHAPE_MODERN,
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let mut catalog = crate::catalog::Catalog::default();
         super::add_measured_binding(
@@ -2933,7 +2933,7 @@ mod tests {
         assert!(!super::has_usable_binding(&catalog, &wrong_target));
         assert!(!super::has_covering_binding(&catalog, &wrong_target));
         wrong_target = target.clone();
-        wrong_target.tcp_profile = r2k_core::control::TCP_PROFILE_NO_TS;
+        wrong_target.tcp_profile = r2o_core::control::TCP_PROFILE_NO_TS;
         assert!(!super::has_usable_binding(&catalog, &wrong_target));
         assert!(!super::has_covering_binding(&catalog, &wrong_target));
 
@@ -2945,7 +2945,7 @@ mod tests {
 
     #[test]
     fn unnamed_target_requires_a_real_tls_shape_and_consistent_endpoint() {
-        let mut event = r2k_core::control::HelloEvent {
+        let mut event = r2o_core::control::HelloEvent {
             key: hello_key(4, &[192, 0, 2, 10], &[198, 51, 100, 20], 40_000, 443),
             host: None,
             shape: None,
@@ -2994,7 +2994,7 @@ mod tests {
             endpoint: "198.51.100.20:443".into(),
             family: 4,
             shape: SHAPE_MODERN,
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let mut catalog = crate::catalog::Catalog::default();
         let plan_id = super::add_measured_binding(
@@ -3013,7 +3013,7 @@ mod tests {
             super::own_first_plans(&catalog, &peer, false, None, &[], &[]).len(),
             1
         );
-        peer.tcp_profile = r2k_core::control::TCP_PROFILE_NO_TS;
+        peer.tcp_profile = r2o_core::control::TCP_PROFILE_NO_TS;
         assert!(super::own_first_plans(&catalog, &peer, false, None, &[], &[]).is_empty());
 
         // Другая цель с теми же байтами плана не принадлежит этой перепроверке.
@@ -3029,7 +3029,7 @@ mod tests {
         assert!(update.delete_runtime);
         assert_eq!(
             update.delete_endpoint_shapes().collect::<Vec<_>>(),
-            vec![r2k_core::control::SHAPE_MODERN_TS]
+            vec![r2o_core::control::SHAPE_MODERN_TS]
         );
         assert!(catalog.boxes[0].bindings[1].recheck_since.is_none());
         assert!(catalog.boxes[0].bindings[2].recheck_since.is_none());
@@ -3074,7 +3074,7 @@ mod tests {
         );
 
         // Нестандартный серверный порт 8443 теперь тоже даёт цель.
-        let event = r2k_core::control::HelloEvent {
+        let event = r2o_core::control::HelloEvent {
             key: hello_key(4, &client, &server, 40_000, 8443),
             host: Some(b"example.com".to_vec()),
             shape: Some(super::SHAPE_MODERN),
@@ -3087,7 +3087,7 @@ mod tests {
         assert_eq!(target.endpoint, "198.51.100.20:8443");
         assert_eq!(target.host, "example.com");
 
-        let event = r2k_core::control::HelloEvent {
+        let event = r2o_core::control::HelloEvent {
             key: hello_key(4, &client, &server, 8443, 40_000),
             host: Some(b"example.com".to_vec()),
             shape: Some(super::SHAPE_MODERN),
@@ -3099,7 +3099,7 @@ mod tests {
         let target = DiscoveryTarget::from_event(&event).unwrap();
         assert_eq!(target.endpoint, "192.0.2.10:8443");
 
-        let event = r2k_core::control::HelloEvent {
+        let event = r2o_core::control::HelloEvent {
             key: hello_key(4, &client, &server, 443, 443),
             host: Some(b"example.com".to_vec()),
             shape: Some(super::SHAPE_MODERN),
@@ -3117,7 +3117,7 @@ mod tests {
         use super::{DiscoveryTarget, resolve_unspecified_endpoint_with};
 
         let unspecified4 = [0_u8; 4];
-        let event = r2k_core::control::HelloEvent {
+        let event = r2o_core::control::HelloEvent {
             key: hello_key(4, &unspecified4, &unspecified4, 40_000, 443),
             host: Some(b"example.com".to_vec()),
             shape: Some(SHAPE_MODERN),
@@ -3139,7 +3139,7 @@ mod tests {
 
         // IPv6 unspecified: `server_of` даёт `::`, резолв — в AAAA.
         let unspecified6 = [0_u8; 16];
-        let event = r2k_core::control::HelloEvent {
+        let event = r2o_core::control::HelloEvent {
             key: hello_key(6, &unspecified6, &unspecified6, 40_000, 443),
             host: Some(b"example.com".to_vec()),
             shape: Some(SHAPE_MODERN),
@@ -3165,7 +3165,7 @@ mod tests {
         // Конкретный адрес не трогается и резолвер не зовётся.
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
-        let mut concrete = DiscoveryTarget::from_event(&r2k_core::control::HelloEvent {
+        let mut concrete = DiscoveryTarget::from_event(&r2o_core::control::HelloEvent {
             key: hello_key(4, &client, &server, 40_000, 443),
             host: Some(b"example.com".to_vec()),
             shape: Some(SHAPE_MODERN),
@@ -3206,7 +3206,7 @@ mod tests {
     fn quic_direct_clear_marks_then_removes_binding() {
         use super::{DiscoveryTarget, update_direct_clear_bindings};
         use crate::catalog::{Binding, BoxRecord, Catalog};
-        use r2k_core::control::SHAPE_QUIC;
+        use r2o_core::control::SHAPE_QUIC;
         use std::time::{Duration, Instant};
 
         let target = DiscoveryTarget {
@@ -3294,7 +3294,7 @@ mod tests {
 
         let mut catalog = Catalog::default();
         let mut tried = Vec::new();
-        for row in include_str!("../tests/fixtures/d2o_own_first.tsv").lines() {
+        for row in include_str!("../tests/fixtures/own_first.tsv").lines() {
             if row.starts_with('#') || row.is_empty() {
                 continue;
             }
@@ -3568,7 +3568,7 @@ mod tests {
 
     #[test]
     fn prepared_own_batches_are_scoped_to_snapshot_profile_and_binding_kind() {
-        use r2k_core::control::{SHAPE_ECH_TCP, SHAPE_QUIC};
+        use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_QUIC};
         let mut target = DiscoveryTarget {
             tcp_profile: 2,
             host: "new.example".into(),
@@ -3694,7 +3694,7 @@ mod tests {
             tried: Vec<u64>,
         }
         let mut cases: Vec<Case> = Vec::new();
-        for row in include_str!("../tests/fixtures/d2o_known_plans.tsv").lines() {
+        for row in include_str!("../tests/fixtures/known_plans.tsv").lines() {
             if row.starts_with('#') || row.is_empty() {
                 continue;
             }
@@ -3808,7 +3808,7 @@ mod tests {
                 endpoint: "192.0.2.1:443".into(),
                 family: 4,
                 shape: if case.transport == 17 {
-                    r2k_core::control::SHAPE_QUIC
+                    r2o_core::control::SHAPE_QUIC
                 } else {
                     SHAPE_MODERN
                 },
@@ -3851,7 +3851,7 @@ mod tests {
             host: "cloudflare-ech.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_ECH_TCP,
+            shape: r2o_core::control::SHAPE_ECH_TCP,
         };
         let catalog = Catalog {
             boxes: vec![BoxRecord {
@@ -3928,7 +3928,7 @@ mod tests {
         // Цель помнит TCP-метку времени из HELLO, а SUSPECT принёс базовую
         // форму без профиля — как C `binding_covering(ev->client_shape)`.
         let target = DiscoveryTarget {
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
             host: "example.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
@@ -3955,14 +3955,14 @@ mod tests {
             &catalog,
             &target,
             SHAPE_MODERN,
-            r2k_core::control::TCP_PROFILE_UNKNOWN
+            r2o_core::control::TCP_PROFILE_UNKNOWN
         ));
     }
 
     #[test]
     fn сохранённый_tcp_контекст_покрывает_базовую_форму_того_же_профиля() {
         use crate::catalog::{Binding, BoxRecord, Catalog};
-        use r2k_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
+        use r2o_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
 
         let mut target = DiscoveryTarget {
             tcp_profile: TCP_PROFILE_TS,
@@ -4007,7 +4007,7 @@ mod tests {
         use crate::catalog::Catalog;
 
         let target = DiscoveryTarget {
-            tcp_profile: r2k_core::control::TCP_PROFILE_TS,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
             host: "profile.example.com".into(),
             endpoint: "198.51.100.20:443".into(),
             family: 4,
@@ -4024,7 +4024,7 @@ mod tests {
         )
         .unwrap();
         let binding = &catalog.boxes[0].bindings[0];
-        assert_eq!(binding.tcp_profile, r2k_core::control::TCP_PROFILE_TS);
+        assert_eq!(binding.tcp_profile, r2o_core::control::TCP_PROFILE_TS);
     }
 
     #[test]
@@ -4090,7 +4090,7 @@ mod tests {
             host: "cloudflare-ech.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_ECH_TCP,
+            shape: r2o_core::control::SHAPE_ECH_TCP,
         };
         let catalog = Catalog {
             boxes: vec![BoxRecord {
@@ -4179,7 +4179,7 @@ mod tests {
             host: "example.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
         };
         let mut catalog = crate::catalog::Catalog::default();
         super::add_measured_binding(
@@ -4198,7 +4198,7 @@ mod tests {
 
     #[test]
     fn пригодный_план_не_подавляет_поиск_для_другого_tcp_профиля() {
-        use r2k_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
+        use r2o_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
 
         let mut target = DiscoveryTarget {
             tcp_profile: TCP_PROFILE_TS,
@@ -4394,7 +4394,7 @@ mod tests {
             host: "example.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
         };
         let observed = Fingerprint {
             method: 2,
@@ -4489,7 +4489,7 @@ mod tests {
             host: "example.com".into(),
             endpoint: "198.51.100.80:443".into(),
             family: 4,
-            shape: r2k_core::control::SHAPE_MODERN,
+            shape: r2o_core::control::SHAPE_MODERN,
         };
         let observed = Fingerprint {
             method: 2,
@@ -4740,7 +4740,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_confirmed_differential_matches_c() {
+    fn bind_confirmed_regression() {
         use crate::catalog::{Catalog, Fingerprint, Signal};
         use serde_json::{Value, json};
 
@@ -5075,7 +5075,7 @@ mod tests {
         assert_eq!(catalog.boxes[0].bindings[0].transport, 17);
         assert_eq!(
             catalog.boxes[0].bindings[0].shape,
-            r2k_core::control::SHAPE_QUIC
+            r2o_core::control::SHAPE_QUIC
         );
         assert_eq!(catalog.boxes[0].bindings[0].verified_by, 6);
         assert_eq!(catalog.boxes[0].bindings[0].input, 1);
@@ -5104,7 +5104,7 @@ mod tests {
         assert_eq!(binding.kind, "name");
         assert_eq!(binding.target, "media.example.net");
         assert_eq!(binding.transport, 17);
-        assert_eq!(binding.shape, r2k_core::control::SHAPE_QUIC);
+        assert_eq!(binding.shape, r2o_core::control::SHAPE_QUIC);
         assert_eq!(binding.probe_path, "/static/app.css");
         assert_eq!(binding.plan_id, plan_id);
     }
@@ -5210,7 +5210,7 @@ mod tests {
     fn live_http_diagnostic_requires_a_confirmed_catalog_owner() {
         use super::matches_confirmed_http_catalog_owner;
         use crate::catalog::{Binding, BoxRecord, Catalog, Plan};
-        use r2k_core::control::BindingContext;
+        use r2o_core::control::BindingContext;
 
         let mut event = response();
         event.code = 1;
@@ -5307,7 +5307,7 @@ mod tests {
     fn прямой_clear_снимает_только_точную_форму_и_ждёт_независимого_повтора() {
         use super::{DiscoveryTarget, update_direct_clear_bindings};
         use crate::catalog::{Binding, BoxRecord, Catalog};
-        use r2k_core::control::{SHAPE_ECH_TCP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC};
+        use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC};
         use std::time::{Duration, Instant};
 
         let target = DiscoveryTarget {
@@ -5394,7 +5394,7 @@ mod tests {
     fn метка_перепроверки_после_перезапуска_считается_отдельным_замером() {
         use super::{DiscoveryTarget, update_direct_clear_bindings};
         use crate::catalog::{Binding, BoxRecord, Catalog};
-        use r2k_core::control::SHAPE_MODERN;
+        use r2o_core::control::SHAPE_MODERN;
 
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -5431,18 +5431,18 @@ mod tests {
     #[test]
     fn direct_clear_uses_measured_trigger_tcp_profile() {
         use crate::catalog::{Binding, BoxRecord, Catalog};
-        use r2k_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_TS};
+        use r2o_core::control::{SHAPE_MODERN_TS, TCP_PROFILE_TS};
 
         let client = std::net::Ipv4Addr::new(192, 0, 2, 10);
         let server = std::net::Ipv4Addr::new(198, 51, 100, 20);
-        let mut key = [0_u8; r2k_core::control::KEY_LEN];
+        let mut key = [0_u8; r2o_core::control::KEY_LEN];
         key[0] = 4;
         key[1..5].copy_from_slice(&client.octets());
         key[17..21].copy_from_slice(&server.octets());
         key[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
         key[35..37].copy_from_slice(&443_u16.to_be_bytes());
         key[37] = 6;
-        let event = r2k_core::control::HelloEvent {
+        let event = r2o_core::control::HelloEvent {
             key,
             host: Some(b"example.com".to_vec()),
             shape: Some(SHAPE_MODERN),
@@ -5784,7 +5784,7 @@ mod tests {
     fn saved_plans_rank_compatible_successes_and_skip_fixed_split_aliases() {
         use crate::catalog::{Binding, BoxRecord, Catalog, Fingerprint, Plan, Signal};
         use crate::r2o_fallback::tried_key;
-        use r2k_core::control::SHAPE_LEGACY;
+        use r2o_core::control::SHAPE_LEGACY;
 
         let target = DiscoveryTarget {
             tcp_profile: 2,
@@ -6008,7 +6008,7 @@ mod tests {
 
     #[test]
     fn own_first_учитывает_сохранённую_форму_с_tcp_профилем() {
-        use r2k_core::control::{
+        use r2o_core::control::{
             SHAPE_LEGACY, SHAPE_LEGACY_NO_TS, SHAPE_LEGACY_TS, TCP_PROFILE_NO_TS,
         };
 

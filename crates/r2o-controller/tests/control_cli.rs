@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use r2k_core::plan::PLAN_MAGIC;
+use r2o_core::plan::PLAN_MAGIC;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const PROTO_VERSION: u16 = r2k_core::control::PROTOCOL_VERSION;
+const PROTO_VERSION: u16 = r2o_core::control::PROTOCOL_VERSION;
 const KEY_LEN: usize = 38;
 static NEXT_TEMP_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
 
@@ -196,7 +196,7 @@ fn version_reports_control_protocol_and_release_id() {
 
 #[test]
 fn watch_reports_a_tls_hello_and_consumes_tcp_exchange_before_datapath_closes() {
-    use r2k_core::control::{EVENT_R2O_TCP_EXCHANGE, R2oTcpExchangeEvent};
+    use r2o_core::control::{EVENT_R2O_TCP_EXCHANGE, R2oTcpExchangeEvent};
 
     let work = temporary_directory();
     fs::create_dir(&work).unwrap();
@@ -573,7 +573,7 @@ fn serve_discover_remembers_hello_without_starting_a_search() {
         hello.push(1);
         stream.write_all(&frame(0x0001, &hello)).unwrap();
         let key: [u8; KEY_LEN] = hello[..KEY_LEN].try_into().unwrap();
-        let suspicion = r2k_core::control::R2oTcpSilenceEvent {
+        let suspicion = r2o_core::control::R2oTcpSilenceEvent {
             key,
             client_is_low: true,
             planned: false,
@@ -581,7 +581,7 @@ fn serve_discover_remembers_hello_without_starting_a_search() {
         };
         stream
             .write_all(&frame(
-                r2k_core::control::EVENT_R2O_TCP_SILENT,
+                r2o_core::control::EVENT_R2O_TCP_SILENT,
                 &suspicion.event_body().unwrap(),
             ))
             .unwrap();
@@ -677,7 +677,7 @@ fn serve_discover_runs_discord_ip_discovery_in_process_and_closes_cleanly() {
                     }
                     Err(error) => return Err(format!("UDP receive failed: {error}")),
                 };
-                if !r2k_core::stun::is_discord_ip_discovery_request(&request[..length]) {
+                if !r2o_core::stun::is_discord_ip_discovery_request(&request[..length]) {
                     return Err(format!(
                         "unexpected Discord Discovery request length {length}"
                     ));
@@ -733,13 +733,13 @@ fn serve_discover_runs_discord_ip_discovery_in_process_and_closes_cleanly() {
         key[33..35].copy_from_slice(&server_port.to_be_bytes());
         key[35..37].copy_from_slice(&50_000_u16.to_be_bytes());
         key[37] = 17;
-        let event = r2k_core::control::R2oVoiceSuspectEvent {
+        let event = r2o_core::control::R2oVoiceSuspectEvent {
             key,
             client_is_low: false,
         };
         stream
             .write_all(&frame(
-                r2k_core::control::EVENT_R2O_VOICE_SUSPECT,
+                r2o_core::control::EVENT_R2O_VOICE_SUSPECT,
                 &event.event_body().unwrap(),
             ))
             .map_err(|error| format!("write voice event failed: {error}"))?;
@@ -823,7 +823,7 @@ fn serve_discover_runs_discord_ip_discovery_in_process_and_closes_cleanly() {
 #[cfg(target_os = "linux")]
 #[test]
 fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
-    use r2k_core::control::{
+    use r2o_core::control::{
         AppliedEvent, BindingContext, COMMAND_DEL_VOICE_ADDR_PROBE, COMMAND_SET_ADDR,
         COMMAND_SET_VOICE_ADDR, COMMAND_SET_VOICE_ADDR_PROBE, EVENT_APPLIED, EVENT_R2O_VOICE_PROOF,
         R2oVoiceProofEvent, R2oVoiceProofKind, SHAPE_VOICE,
@@ -876,7 +876,7 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
                 }
                 Err(error) => return Err(format!("UDP receive failed: {error}")),
             };
-            if length == 20 && r2k_core::stun::is_binding_request(&request[..length]) {
+            if length == 20 && r2o_core::stun::is_binding_request(&request[..length]) {
                 candidates.insert(peer);
                 continue;
             }
@@ -885,7 +885,7 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
                 candidates.insert(peer);
             }
             if length != 74
-                || (!r2k_core::stun::is_discord_ip_discovery_request(&request[..length])
+                || (!r2o_core::stun::is_discord_ip_discovery_request(&request[..length])
                     && !candidate_request
                     && !candidates.contains(&peer))
             {
@@ -945,13 +945,13 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
         stream
             .write_all(&frame(0x000a, &greeting))
             .map_err(|error| format!("write datapath greeting failed: {error}"))?;
-        let event = r2k_core::control::R2oVoiceSuspectEvent {
+        let event = r2o_core::control::R2oVoiceSuspectEvent {
             key: flow_key,
             client_is_low: false,
         };
         stream
             .write_all(&frame(
-                r2k_core::control::EVENT_R2O_VOICE_SUSPECT,
+                r2o_core::control::EVENT_R2O_VOICE_SUSPECT,
                 &event.event_body().unwrap(),
             ))
             .map_err(|error| format!("write voice event failed: {error}"))?;
@@ -968,9 +968,9 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
             return Err("voice trial command changed its Discovery target".into());
         }
         let plan_records = &body[14..body.len() - 16];
-        let plan = r2k_core::plan::Plan::parse(plan_records)
+        let plan = r2o_core::plan::Plan::parse(plan_records)
             .map_err(|error| format!("invalid voice trial plan: {error}"))?;
-        if plan.transport != 17 || plan.proto != r2k_core::plan::PROTO_VOICE {
+        if plan.transport != 17 || plan.proto != r2o_core::plan::PROTO_VOICE {
             return Err("Discovery candidate was not installed as a UDP voice plan".into());
         }
         let trial_id: [u8; 16] = body[body.len() - 16..]
@@ -1013,13 +1013,13 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
         if kind != COMMAND_SET_VOICE_ADDR || body[..4] != [127, 0, 0, 1] {
             return Err(format!("expected permanent voice command, got {kind:#06x}"));
         }
-        let permanent_plan = r2k_core::plan::Plan::parse(&body[4..])
+        let permanent_plan = r2o_core::plan::Plan::parse(&body[4..])
             .map_err(|error| format!("invalid permanent voice plan: {error}"))?;
         if permanent_plan.id != plan.id {
             return Err("permanent plan ID differs from the tested candidate".into());
         }
         stream
-            .write_all(&r2k_core::control::encode_ack(COMMAND_SET_VOICE_ADDR, true, 0).unwrap())
+            .write_all(&r2o_core::control::encode_ack(COMMAND_SET_VOICE_ADDR, true, 0).unwrap())
             .map_err(|error| format!("ack permanent voice plan failed: {error}"))?;
 
         let (kind, body) = read_frame(&mut stream);
@@ -1031,7 +1031,7 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
         }
         stream
             .write_all(
-                &r2k_core::control::encode_ack_for_trial(
+                &r2o_core::control::encode_ack_for_trial(
                     COMMAND_DEL_VOICE_ADDR_PROBE,
                     true,
                     0,
@@ -1112,7 +1112,7 @@ fn serve_discover_applies_confirms_persists_and_reapplies_voice_candidate() {
         assert_eq!(body[0], 4);
         assert_eq!(body[1..5], [127, 0, 0, 1]);
         assert_eq!(body[17], SHAPE_VOICE);
-        let plan = r2k_core::plan::Plan::parse(&body[18..]).unwrap();
+        let plan = r2o_core::plan::Plan::parse(&body[18..]).unwrap();
         assert_eq!(plan.id, applied_plan_id);
     });
     let reapply = Command::new(env!("CARGO_BIN_EXE_r2o-controller"))

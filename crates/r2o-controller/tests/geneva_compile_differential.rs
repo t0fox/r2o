@@ -11,12 +11,12 @@
 //! Оригинал и изменённая копия сравниваются после нормализации случайных
 //! полей (IP ID и контрольные суммы). Команда также приведена рядом с фикстурами.
 
-use r2k_core::packet::PacketView;
-use r2k_core::plan::{PacketInput, Plan};
-use r2k_core::wire::build_tcp_packet;
 use r2o_controller::discovery::{plan_ident, plan_text_for_trial};
 use r2o_controller::geneva::parse_strategy;
 use r2o_controller::geneva_compile::{compile_plan_for_packet, discovery_midpoint_candidate};
+use r2o_core::packet::PacketView;
+use r2o_core::plan::{PacketInput, Plan};
+use r2o_core::wire::build_tcp_packet;
 use r2o_datapath::engine::{PacketDecision, decide};
 
 const INPUT: &[u8] = include_bytes!("fixtures/geneva/clienthello_in.bin");

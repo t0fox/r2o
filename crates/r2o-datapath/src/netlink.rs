@@ -187,7 +187,7 @@ impl<'a> QueuePacket<'a> {
             }
             offset += step;
         }
-        // C `d2k_nl_packet`: `truncated = cap_len > payload_len`, где
+        // `truncated = cap_len > payload_len`, где
         // `payload_len` по умолчанию 0. Значит, CAP_LEN без PAYLOAD тоже
         // даёт truncated при cap_len > 0.
         let payload_len = packet.payload.map_or(0, <[u8]>::len);
@@ -508,7 +508,7 @@ mod tests {
             ..message
         };
         assert!(QueuePacket::parse(&message).unwrap().truncated);
-        // C `d2k_nl_packet`: CAP_LEN без PAYLOAD при cap>0 тоже truncated.
+        // CAP_LEN без PAYLOAD при cap>0 тоже truncated.
         let mut cap_only = vec![0, 0, 0, 0];
         add_test_attr(&mut cap_only, NFQA_CAP_LEN, &10_u32.to_be_bytes(), true);
         let message = NetlinkMessage {
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_nl_packet_trace() {
+    fn nl_packet_trace() {
         fn parse_body(body: &[u8]) -> Option<QueuePacket<'_>> {
             QueuePacket::parse(&NetlinkMessage {
                 kind: 0,

@@ -42,7 +42,7 @@ fn r2o_quic_packet(destination_port: u16, payload: &[u8]) -> Vec<u8> {
     )
 }
 
-const R2O_QUIC_INITIAL: &[u8] = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+const R2O_QUIC_INITIAL: &[u8] = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
 const R2O_QUIC_INITIAL_FIRST: &[u8] = include_bytes!("../tests/fixtures/quic_v1_initial_first.bin");
 const R2O_QUIC_INITIAL_SECOND: &[u8] =
     include_bytes!("../tests/fixtures/quic_v1_initial_second.bin");
@@ -678,7 +678,7 @@ fn r2o_udp_deferred_verdicts_next_due_абсолютный_как_c() {
     assert_eq!(tried, 2);
     assert!(failing.is_empty());
 
-    // C `d2k_udp_release_new(16, 8)`: пачка до 8, очередь 16.
+    // Пачка до 8, очередь 16.
     let mut sized = R2oUdpDeferredVerdicts::new();
     let eight = [1, 2, 3, 4, 5, 6, 7, 8];
     assert!(sized.r2o_enqueue(now, &eight, &eight, None));

@@ -1,4 +1,4 @@
-use r2k_core::plan::EmitKind;
+use r2o_core::plan::EmitKind;
 use r2o_datapath::engine::WirePacket;
 use r2o_datapath::scheduler::{FlowTicket, ScheduledQueue};
 use std::time::{Duration, Instant};

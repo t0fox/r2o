@@ -1,5 +1,5 @@
-use r2k_core::addr::Address;
-use r2k_core::control::{
+use r2o_core::addr::Address;
+use r2o_core::control::{
     EVENT_CLIENT_SHAPE, EVENT_HELLO, EVENT_HTTP_PORTAL, Frame, HttpPortalEvent, SHAPE_LEGACY,
     SHAPE_MODERN, SHAPE_QUIC, decode_client_shape, decode_hello, decode_http_portal,
 };
@@ -75,7 +75,7 @@ fn captured_client_hello_events_keep_tls12_and_tls13_shapes_distinct() {
 
 #[test]
 fn authenticated_quic_initials_emit_udp_events_with_the_complete_sni() {
-    let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin");
+    let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin");
     let packet = ipv4_udp(initial, 443);
 
     let hello = quic_hello_from_packet(&packet).unwrap();
@@ -92,7 +92,7 @@ fn authenticated_quic_initials_emit_udp_events_with_the_complete_sni() {
     assert_eq!(decoded.host.as_deref(), Some(b"example.com".as_slice()));
     assert_eq!(decoded.shape, Some(SHAPE_QUIC));
     let snapshot =
-        r2k_core::quic_snapshot::r2k_quic_snapshot_parse(decoded.quic_snapshot.as_deref().unwrap())
+        r2o_core::quic_snapshot::r2o_quic_snapshot_parse(decoded.quic_snapshot.as_deref().unwrap())
             .unwrap();
     assert_eq!(snapshot.datagrams(), &[initial.as_slice()]);
 
@@ -101,7 +101,7 @@ fn authenticated_quic_initials_emit_udp_events_with_the_complete_sni() {
     assert!(quic_hello_from_packet(&ipv4_udp(&corrupted, 443)).is_none());
     assert!(quic_hello_from_packet(&ipv4_udp(initial, 8443)).is_none());
 
-    let v2 = include_bytes!("../../r2k-core/tests/fixtures/quic_v2_initial.bin");
+    let v2 = include_bytes!("../../r2o-core/tests/fixtures/quic_v2_initial.bin");
     let hello6 = quic_hello_from_packet(&ipv6_udp(v2)).unwrap();
     assert_eq!(hello6.key[0], 6);
     assert_eq!(&hello6.key[1..17], &ipv6(1));
@@ -111,7 +111,7 @@ fn authenticated_quic_initials_emit_udp_events_with_the_complete_sni() {
 
 #[test]
 fn authenticated_quic_initial_without_sni_emits_an_ip_keyed_event() {
-    let initial = include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial_no_sni.bin");
+    let initial = include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial_no_sni.bin");
     let hello = quic_hello_from_packet(&ipv4_udp(initial, 443)).unwrap();
     assert!(hello.host.is_empty());
 
@@ -128,7 +128,7 @@ fn authenticated_quic_initial_without_sni_emits_an_ip_keyed_event() {
 #[test]
 fn quic_event_body_accepts_the_maximum_dns_name_length() {
     let host = vec![b'a'; 253];
-    let mut key = [0; r2k_core::control::KEY_LEN];
+    let mut key = [0; r2o_core::control::KEY_LEN];
     key[0] = 4;
     key[37] = 17;
     let hello = r2o_datapath::capture::QuicHello {
@@ -193,9 +193,9 @@ fn complete_http_requests_emit_shape_tagged_name_events() {
     .unwrap();
 
     assert_eq!(event.host.as_deref(), Some(b"example.test".as_slice()));
-    assert_eq!(event.shape, r2k_core::control::SHAPE_HTTP);
+    assert_eq!(event.shape, r2o_core::control::SHAPE_HTTP);
     assert_eq!(decoded.host, event.host);
-    assert_eq!(decoded.shape, Some(r2k_core::control::SHAPE_HTTP));
+    assert_eq!(decoded.shape, Some(r2o_core::control::SHAPE_HTTP));
 }
 
 fn ipv4_udp(payload: &[u8], destination_port: u16) -> Vec<u8> {

@@ -1,6 +1,6 @@
 //! Сопоставление меток маршрутизации и выходных интерфейсов для потоков R2O.
 
-use r2k_core::addr::Address;
+use r2o_core::addr::Address;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -52,7 +52,7 @@ pub const R2O_ROUTE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 pub const R2O_ROUTE_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 const R2O_ROUTE_RULE_CAPACITY: usize = 32;
-/// C `D2K_ROUTEMARK_OIF_MAX`: устройства сверх 16 отбрасываются, а не
+/// Устройства сверх 16 отбрасываются, а не
 /// превращают чтение маршрута в ошибку.
 const R2O_ROUTEMARK_OIF_MAX: usize = 16;
 const R2O_LOOKUP_ROUNDS: usize = 4;
@@ -72,7 +72,7 @@ pub enum R2oRoutePartStatus {
     NoDevice,
 }
 
-/// C `d2k_routemark_status`: итог merge/refresh по семействам.
+/// Итог merge/refresh по семействам.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct R2oRouteRefreshStatus {
     pub v4_ok: bool,
@@ -556,7 +556,7 @@ impl R2oRouteGate {
         changed
     }
 
-    /// C `d2k_routemark_describe`: `0xmark/0xmask v4, ...` или `нет`.
+    /// `0xmark/0xmask v4, ...` или `нет`.
     ///
     /// `cap` — размер буфера C; возвращается не больше `cap - 1` байт.
     /// Нулевой `cap` даёт пустую строку, как и C-функция.
@@ -658,7 +658,7 @@ impl R2oRouteGate {
             .any(|rule| ((mark ^ rule.mark) & rule.mask) == 0)
     }
 
-    /// C `d2k_routemark_client`: чужая метка, если она направлена правилом.
+    /// Чужая метка, если она направлена правилом.
     ///
     /// Нет метки/ноль/свои probe и datapath — 0. Иначе routed ? mark : 0.
     /// Гейт политики вызывается отдельно, поэтому функция не смотрит на
@@ -805,7 +805,7 @@ impl R2oRouteMonitor {
 
     /// Открыть watch-сокет с подставляемым `setsockopt(NETLINK_ADD_MEMBERSHIP)`.
     ///
-    /// C `d2k_routemark_watch_open`: группы IPv4 (8/7) обязательны, IPv6
+    /// Группы IPv4 (8/7) обязательны, IPv6
     /// (19/11) — нет. Выделено для unit/differential без LD_PRELOAD.
     fn r2o_open_watch_with(
         mut add_membership: impl FnMut(i32, i32) -> std::io::Result<()>,
@@ -895,7 +895,7 @@ impl R2oRouteMonitor {
                     changed = R2oRouteWatchChanges::all();
                     continue;
                 }
-                // C `d2k_routemark_watch_drain`: любая иная ошибка recv
+                // Любая иная ошибка recv
                 // возвращает уже накопленный `any`, а не Err.
                 Some(libc::EAGAIN) | _ => return Ok(changed),
             }
@@ -908,7 +908,7 @@ impl R2oRouteMonitor {
         self.r2o_refresh_with_status(gate).0
     }
 
-    /// C `d2k_routemark_load/merge`: ошибки плюс `found/truncated/changed`
+    /// Ошибки плюс `found/truncated/changed`
     /// и независимые `v4_ok/v6_ok`.
     ///
     /// `found` считает правила ДО усечения (как C `found += n4/n6`), а
@@ -1237,8 +1237,8 @@ fn r2o_parse_io_error(error: R2oRouteParseError) -> std::io::Error {
 struct R2oRouteFlowKey {
     family: u8,
     protocol: u8,
-    source: r2k_core::addr::Address,
-    destination: r2k_core::addr::Address,
+    source: r2o_core::addr::Address,
+    destination: r2o_core::addr::Address,
     source_port: u16,
     destination_port: u16,
 }
@@ -1284,7 +1284,7 @@ impl R2oRoutedFlows {
         }
     }
 
-    /// C `d2k_session_routed_flows`: кумулятивное число впервые помеченных
+    /// Кумулятивное число впервые помеченных
     /// потоков. Не уменьшается при истечении или новом SYN.
     pub fn routed_flows(&self) -> u64 {
         self.routed_flows
@@ -1308,7 +1308,7 @@ impl R2oRoutedFlows {
 
     /// C `fl->routed`: поток уже пропущен ядром по метке маршрутизатора.
     /// Ключ канонический (low/high), поэтому проверяются оба направления.
-    pub fn r2o_is_routed_key(&self, key: &[u8; r2k_core::control::KEY_LEN]) -> bool {
+    pub fn r2o_is_routed_key(&self, key: &[u8; r2o_core::control::KEY_LEN]) -> bool {
         let Some(low) = r2o_route_key_address(key[0], key.get(1..17)) else {
             return false;
         };
@@ -1348,7 +1348,7 @@ impl R2oRoutedFlows {
             }
             _ => return route_mark != 0,
         }
-        let Some(view) = r2k_core::packet::PacketView::parse(packet) else {
+        let Some(view) = r2o_core::packet::PacketView::parse(packet) else {
             return route_mark != 0;
         };
         if !matches!(view.protocol, 6 | 17)
@@ -1429,7 +1429,7 @@ fn r2o_route_key_address(family: u8, bytes: Option<&[u8]>) -> Option<Address> {
 }
 
 fn r2o_route_flow_key(packet: &[u8]) -> Option<R2oRouteFlowKey> {
-    let view = r2k_core::packet::PacketView::parse(packet)?;
+    let view = r2o_core::packet::PacketView::parse(packet)?;
     let ports = packet.get(view.l4_offset..view.l4_offset.checked_add(4)?)?;
     Some(R2oRouteFlowKey {
         family: view.family,
@@ -1445,7 +1445,7 @@ fn r2o_is_new_syn(packet: &[u8], key: R2oRouteFlowKey) -> bool {
     if key.protocol != 6 {
         return false;
     }
-    let Some(view) = r2k_core::packet::PacketView::parse(packet) else {
+    let Some(view) = r2o_core::packet::PacketView::parse(packet) else {
         return false;
     };
     packet
@@ -1499,13 +1499,13 @@ fn r2o_marked_route_lookup_request(family: R2oRouteFamily, sequence: u32, mark: 
     message
 }
 
-/// C `d2k_routemark_merge`: найденное сверх `D2K_ROUTEMARK_MAX=32`
+/// Найденное сверх `D2K_ROUTEMARK_MAX=32`
 /// усекается, а не превращается в ошибку (`routemark.c:246-261`).
 fn r2o_rules_error_is_empty_success(code: i32) -> bool {
     [-libc::EAFNOSUPPORT, -libc::EOPNOTSUPP].contains(&code)
 }
 
-/// C `d2k_routemark_merge`: `found` считает новые правила для успешных
+/// `found` считает новые правила для успешных
 /// семейств и прежние — для упавших; `truncated` — превышение 32.
 fn r2o_route_merge_status(
     previous4: usize,
@@ -1527,7 +1527,7 @@ fn r2o_route_merge_status(
     }
 }
 
-/// C `d2k_routemark_load`: -1, если упали все четыре части.
+/// -1, если упали все четыре части.
 fn r2o_route_all_failed(
     rules4_ok: bool,
     rules6_ok: bool,
@@ -2033,7 +2033,7 @@ mod tests {
     }
 
     #[test]
-    fn describe_oifs_differential_matches_c() {
+    fn describe_oifs_regression() {
         let loopback = unsafe { libc::if_nametoindex(b"lo\0".as_ptr().cast()) };
         assert_ne!(loopback, 0);
         let oifs = [loopback, 0x7fff_fff0_u32];
@@ -2207,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn route_nl_differential_matches_c() {
+    fn route_nl_regression() {
         fn hex(bytes: &[u8]) -> String {
             bytes.iter().map(|byte| format!("{byte:02x}")).collect()
         }
@@ -2810,7 +2810,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn d2o_routed_flow_trace() {
+    fn routed_flow_trace() {
         fn run_ex(
             name: &str,
             flows: &mut R2oRoutedFlows,
@@ -2918,7 +2918,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn r2o_watch_open_differential_matches_c() {
+    fn r2o_watch_open_regression() {
         let scenario = std::env::var("FAKE_WATCH_SCENARIO").unwrap_or_else(|_| "ok".into());
         let mut monitor = R2oRouteMonitor::default();
         let success = u8::from(monitor.r2o_open_watch().is_ok());

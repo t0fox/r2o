@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use r2k_core::control::{
+use r2o_core::control::{
     EVENT_R2O_STUN_EXCHANGE, Frame, KEY_LEN, SHAPE_VOICE, decode_stun_exchange,
     encode_delete_addr_probe, encode_set_addr_probe, read_frame,
 };
@@ -62,7 +62,7 @@ fn stun_endpoint_применяет_точную_пробу_и_сохраняе�
         assert!(ack.ok);
         assert_eq!(ack.trial_id, Some(trial));
 
-        let binding = r2k_core::stun::binding_request([0x37; 12]);
+        let binding = r2o_core::stun::binding_request([0x37; 12]);
         let request = packet(source, destination, &binding);
         let hook = Some(R2O_NF_INET_POST_ROUTING);
         let plan = plans
@@ -87,7 +87,7 @@ fn stun_endpoint_применяет_точную_пробу_и_сохраняе�
         let PacketDecision::Transmit { packets, fate } = decide(plan, &request) else {
             panic!("STUN ipfrag 1 должен собрать два IP-фрагмента");
         };
-        assert_eq!(fate, r2k_core::plan::OriginalFate::Drop);
+        assert_eq!(fate, r2o_core::plan::OriginalFate::Drop);
         assert_eq!(packets.len(), 2);
         for wire in packets {
             let mut bytes = wire.packet;
@@ -120,7 +120,7 @@ fn stun_endpoint_применяет_точную_пробу_и_сохраняе�
             packet(
                 source,
                 destination,
-                include_bytes!("../../r2k-core/tests/fixtures/quic_v1_initial.bin"),
+                include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin"),
             ),
         ] {
             assert!(
@@ -146,7 +146,7 @@ fn stun_endpoint_применяет_точную_пробу_и_сохраняе�
                 .is_none()
         );
     }
-    if let Some(path) = std::env::var_os("R2O_D2K_STUN_FRAGMENTS") {
+    if let Some(path) = std::env::var_os("R2O_STUN_FRAGMENTS") {
         assert_eq!(trace, std::fs::read_to_string(path).unwrap());
     }
 }

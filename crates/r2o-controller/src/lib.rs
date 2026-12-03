@@ -6,7 +6,7 @@ pub mod catalog;
 pub mod classify;
 pub mod classify_json;
 mod classify_measured;
-pub mod compose_d2o;
+pub mod compose;
 pub mod detect_cli;
 pub mod diagnostics;
 pub mod discovery;

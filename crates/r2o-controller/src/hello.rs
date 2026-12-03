@@ -479,7 +479,7 @@ pub(crate) fn rename_sni(bytes: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     .then_some(renamed)
 }
 
-/// C `d2k_hello_rename` (`core/hello.c:500-535`): принять тело
+/// Принять тело
 /// ClientHello, обернуть его в TLS-запись, заменить SNI и вернуть тело.
 pub fn r2o_hello_rename(client_hello: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     if client_hello.is_empty()

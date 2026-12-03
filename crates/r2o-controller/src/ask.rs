@@ -1,7 +1,7 @@
 //! Измерение базовых свойств TCP-инспектора короткими потоковыми пробами.
 
 use crate::classify::{DpiProps, Poison, Trigger, plan_text_for_poison};
-use r2k_core::plan::Plan;
+use r2o_core::plan::Plan;
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -107,7 +107,7 @@ pub fn parse_ask_options(arguments: &[OsString]) -> Result<AskCliOptions, String
         .ok_or("обязателен --sni <имя цели>")?
         .into_string()
         .map_err(|_| "--sni должен быть UTF-8")?;
-    if sni.len() > r2k_core::control::MAX_DNS_NAME_LEN {
+    if sni.len() > r2o_core::control::MAX_DNS_NAME_LEN {
         return Err("--sni должен занимать от 1 до 253 байт".into());
     }
 
@@ -287,7 +287,7 @@ fn decode_hex(contents: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn hello_sni(bytes: &[u8]) -> Result<String, String> {
-    let tls = r2k_core::tls::parse(bytes);
+    let tls = r2o_core::tls::parse(bytes);
     if !tls.is_client_hello || tls.extensions_truncated || tls.record_end != Some(bytes.len()) {
         return Err("снимок неполон или не является TLS ClientHello".into());
     }
@@ -306,19 +306,19 @@ pub fn validate_hello(bytes: &[u8], expected_sni: &str) -> Result<Trigger, Strin
 }
 
 pub fn hello_shape(bytes: &[u8]) -> Result<u8, String> {
-    let tls = r2k_core::tls::parse(bytes);
+    let tls = r2o_core::tls::parse(bytes);
     if !tls.is_client_hello || tls.record_end != Some(bytes.len()) {
         return Err("снимок неполон или не является TLS ClientHello".into());
     }
     if tls.ech_offer {
-        return Ok(r2k_core::control::SHAPE_ECH_TCP);
+        return Ok(r2o_core::control::SHAPE_ECH_TCP);
     }
     // Вид приветствия решает тот же разбор, что и d2k_hello_shape: UNKNOWN
     // не подменяется на LEGACY — оборванный блок расширений это «не
     // измерено», а не «TLS 1.2».
     match crate::hello::hello_shape(bytes) {
-        crate::hello::HelloShape::Modern => Ok(r2k_core::control::SHAPE_MODERN),
-        crate::hello::HelloShape::Legacy => Ok(r2k_core::control::SHAPE_LEGACY),
+        crate::hello::HelloShape::Modern => Ok(r2o_core::control::SHAPE_MODERN),
+        crate::hello::HelloShape::Legacy => Ok(r2o_core::control::SHAPE_LEGACY),
         crate::hello::HelloShape::Unknown => {
             Err("вид ClientHello не измерен: расширения оборваны".into())
         }
@@ -340,7 +340,7 @@ pub fn compose_plan_texts(
     let mut plans = Vec::new();
     let decoy_hello = decoy_sni
         .map(|name| {
-            if target_shape == r2k_core::control::SHAPE_MODERN {
+            if target_shape == r2o_core::control::SHAPE_MODERN {
                 crate::hello::modern_client_hello(name)
             } else {
                 crate::hello::legacy_client_hello(name)
@@ -532,7 +532,7 @@ pub fn record_question_passed(properties: &mut DpiProps, question: AskQuestion) 
 mod tests {
     use super::{AskQuestion, question_plan, record_question_passed};
     use crate::classify::{DpiProps, TriState, Trigger};
-    use r2k_core::plan::{POISON_BADSUM, Plan};
+    use r2o_core::plan::{POISON_BADSUM, Plan};
     use std::ffi::OsString;
     use std::net::IpAddr;
     use std::time::Duration;
@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(super::hello_sni(&bytes).unwrap(), "ask.example");
         assert_eq!(
             super::hello_shape(&bytes),
-            Ok(r2k_core::control::SHAPE_MODERN)
+            Ok(r2o_core::control::SHAPE_MODERN)
         );
         assert!(super::validate_hello(&bytes, "other.example").is_err());
         assert!(super::validate_hello(&bytes, "ask.example").is_ok());
@@ -912,7 +912,7 @@ mod tests {
         let plans = super::compose_plan_texts(
             &properties,
             &trigger,
-            r2k_core::control::SHAPE_LEGACY,
+            r2o_core::control::SHAPE_LEGACY,
             Some("control.example"),
             0,
         )
@@ -934,7 +934,7 @@ mod tests {
         let plans = super::compose_plan_texts(
             &properties,
             &trigger,
-            r2k_core::control::SHAPE_LEGACY,
+            r2o_core::control::SHAPE_LEGACY,
             Some("control.example"),
             0,
         )
@@ -959,7 +959,7 @@ mod tests {
         let plans = super::compose_plan_texts(
             &properties,
             &trigger,
-            r2k_core::control::SHAPE_LEGACY,
+            r2o_core::control::SHAPE_LEGACY,
             Some("control.example"),
             0,
         )

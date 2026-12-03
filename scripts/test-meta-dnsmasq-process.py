@@ -126,13 +126,13 @@ def build(repo: Path, work: Path, cargo: str, offline: bool, timeout: int) -> Pa
         "type PinPair = (String, String);\nmod dnsmasq;\n\n"
         + "\n\n".join(parent_function(parent, name) for name in helpers) + "\n"
     )
-    shutil.copyfile(repo / "crates/r2k-core/src/meta.rs", crate / "classifier.rs")
+    shutil.copyfile(repo / "crates/r2o-core/src/meta.rs", crate / "classifier.rs")
     shutil.copyfile(repo / "scripts/fixtures/meta-dnsmasq-process.rs", crate / "host_integration.rs")
     provenance = {
         "adapter_source": str(adapter),
         "adapter_sha256": hashlib.sha256(source.encode()).hexdigest(),
         "copied_parent_helpers": helpers,
-        "classifier_source": "crates/r2k-core/src/meta.rs",
+        "classifier_source": "crates/r2o-core/src/meta.rs",
         "injection": "Runtime inspection and signal IPC only; real child receives SIGHUP",
     }
     (work / "source-provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")

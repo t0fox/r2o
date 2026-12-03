@@ -14,7 +14,7 @@ pub mod response {
     }
 
     impl ResponseVerdict {
-        /// C `d2k_resp_name`: строки, которые использует `classify_json`.
+        /// Строки, которые использует `classify_json`.
         pub const fn as_str(self) -> &'static str {
             match self {
                 Self::Clear => "clear",

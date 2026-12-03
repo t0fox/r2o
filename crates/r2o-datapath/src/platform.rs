@@ -306,7 +306,7 @@ impl Platform {
                 Vec::new()
             })
         };
-        let gate_text = value("D2K_GATE", "");
+        let gate_text = std::env::var("R2O_GATE").unwrap_or_else(|_| value("D2K_GATE", ""));
         let gate = gate_text
             .strip_prefix("http://")
             .unwrap_or(&gate_text)

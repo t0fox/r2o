@@ -1,9 +1,4 @@
-//! C/Rust differential входа моста планировщика и нейтрального ACK.
-//!
-//! C-сторона — `tests/d2o_bridge_input_differential.c` и
-//! `tests/d2o_bridge_ack_differential.c`, включающие production
-//! `detect/bridge.c`; Rust-сторона — production `r2o_bridge_input` и
-//! `r2o_detect_sched_tcp_ack_with`.
+//! Входные данные планировщика и исходы нейтральной пробы ACK.
 
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
