@@ -74,6 +74,12 @@ table inet fw4 {
     }
 }
 RULES
+        if [ "${1:-}" = foreign-reference ]; then
+            cat <<'RULES'
+add chain inet fw4 foreign_flow
+add rule inet fw4 foreign_flow tcp dport 8443 flow add @ft
+RULES
+        fi
     } | nft -f -
 }
 platform() { "$R2OD" --platform "$@"; }
@@ -217,12 +223,14 @@ awk '
     END { exit ok != 2 }
 ' /proc/net/netfilter/nfnetlink_queue
 
-# Пересборка fw4 снимает защиту даже при исправном NFQUEUE. Событие возвращает её.
-fw4_reload
-if platform status; then exit 1; fi
-# A foreign reference to ft must make the entire suspension fail atomically.
-nft add chain inet fw4 foreign_flow
-nft add rule inet fw4 foreign_flow tcp dport 8443 flow add @ft
+# Чужая ссылка создаётся в той же транзакции, что и перезагрузка fw4.
+# Фоновый worker не успеет заменить flowtable между этими изменениями.
+fw4_reload foreign-reference
+if platform status; then
+    echo 'fw4: штатный допуск в flowtable ошибочно признан приостановленным' >&2
+    exit 1
+fi
+# Чужая ссылка должна отклонить всю транзакцию приостановки.
 platform event
 for _ in $(seq 1 40); do
     [ ! -s "$R2O_RUN_DIR/platform.offload-error" ] || break
