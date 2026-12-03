@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::classify::{
-    ProbeError, ProbeOutcome, ProbeTarget, Trigger, split_offsets_checked, trigger_accepts,
+    Accept, ProbeError, ProbeOutcome, ProbeTarget, Trigger, split_offsets_checked, trigger_accepts,
 };
 use crate::hello::legacy_client_hello;
 use serde::{Deserialize, Serialize};
@@ -997,48 +997,57 @@ pub(crate) fn probe_trigger(
         }
     }
 
-    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    loop {
-        if cancelled() {
-            return Err(ProbeError::Local("context canceled".into()));
-        }
-        let wait_until = if cancel.is_some() {
-            deadline.min(Instant::now() + PROBE_CANCEL_INTERVAL)
-        } else {
-            deadline
-        };
-        let readiness = poll_once(fd, libc::POLLIN, wait_until);
-        if cancelled() {
-            return Err(ProbeError::Local("context canceled".into()));
-        }
-        match readiness {
-            Ok(true) => break,
-            Ok(false) if wait_until < deadline => continue,
-            Ok(false) => return Ok(ProbeOutcome::Rejected.with_mark_status(marked)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                // Как в D2O, системное прерывание ожидания считается молчанием.
-                return Ok(ProbeOutcome::Rejected.with_mark_status(marked));
-            }
-            Err(error) => {
-                return Err(ProbeError::Local(format!(
-                    "ошибка ожидания ответа: {error}"
-                )));
-            }
-        }
-    }
+    // Собираем только префикс, необходимый для распознавания. Полный обмен проверяется отдельно.
+    let needed = match trigger.accept {
+        Accept::Any => 1,
+        Accept::TlsRecord => 3,
+        Accept::ServerHello => 6,
+    };
     let mut bytes = [0_u8; 512];
-    let received = unsafe { libc::recv(fd, bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if received <= 0 {
-        return Ok(ProbeOutcome::Rejected.with_mark_status(marked));
-    }
-    Ok(
-        if trigger_accepts(trigger.accept, &bytes[..received as usize]) {
-            ProbeOutcome::Accepted
-        } else {
-            ProbeOutcome::Unproven
+    let mut received = 0;
+    while received < needed {
+        let readiness = poll_until(fd, libc::POLLIN, deadline, cancel);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(ProbeError::Local("context canceled".into()));
         }
-        .with_mark_status(marked),
-    )
+        if !readiness
+            .map_err(|error| ProbeError::Local(format!("ошибка ожидания ответа: {error}")))?
+        {
+            break;
+        }
+        let remaining = &mut bytes[received..];
+        let count = unsafe { libc::recv(fd, remaining.as_mut_ptr().cast(), remaining.len(), 0) };
+        if count < 0 {
+            let error = io::Error::last_os_error();
+            if would_block(&error) || error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == io::ErrorKind::ConnectionReset {
+                break;
+            }
+            return Err(ProbeError::Transport(format!("read: {error}")));
+        }
+        if count == 0 {
+            break;
+        }
+        received += count as usize;
+        if received >= needed {
+            break;
+        }
+        let possible_tls_type =
+            bytes[0] == 0x16 || (trigger.accept == Accept::TlsRecord && bytes[0] == 0x15);
+        if !possible_tls_type || (received >= 2 && bytes[1] != 0x03) {
+            break;
+        }
+    }
+    let outcome = if received == 0 {
+        ProbeOutcome::Rejected
+    } else if trigger_accepts(trigger.accept, &bytes[..received]) {
+        ProbeOutcome::Accepted
+    } else {
+        ProbeOutcome::Unproven
+    };
+    Ok(outcome.with_mark_status(marked))
 }
 
 fn raw_split_enabled(cuts: &[usize], no_raw: bool, raw_supported: impl FnOnce() -> bool) -> bool {
@@ -1671,6 +1680,77 @@ mod tcp_split_transport_tests {
                 ),
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn socket_probe_collects_a_fragmented_tls_prefix() {
+        for (accept, first, rest, expected) in [
+            (
+                Accept::ServerHello,
+                &b"\x16"[..],
+                &b"\x03\x03\x00\x02\x02\x00"[..],
+                ProbeOutcome::Accepted,
+            ),
+            (
+                Accept::TlsRecord,
+                &b"\x15\x03"[..],
+                &b"\x03\x00\x02\x02\x28"[..],
+                ProbeOutcome::Accepted,
+            ),
+            (
+                Accept::ServerHello,
+                &b"\x16\x03\x03\x00\x02"[..],
+                &b""[..],
+                ProbeOutcome::Unproven,
+            ),
+            (
+                Accept::ServerHello,
+                &b"HTTP/1.1 403 Forbidden"[..],
+                &b""[..],
+                ProbeOutcome::Unproven,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = ProbeTarget {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            };
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_nodelay(true).unwrap();
+                let mut request = [0; 4];
+                stream.read_exact(&mut request).unwrap();
+                stream.write_all(first).unwrap();
+                if !rest.is_empty() {
+                    thread::sleep(Duration::from_millis(120));
+                    let _ = stream.write_all(rest);
+                }
+            });
+            let trigger = Trigger {
+                name: "fragmented-tls".into(),
+                payload: b"PING".to_vec(),
+                accept,
+            };
+            let started = Instant::now();
+            let result = probe_trigger(
+                &target,
+                &trigger,
+                &[],
+                Duration::ZERO,
+                Duration::from_secs(2),
+                Some(0),
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            println!(
+                "TLS_PREFIX {accept:?} {result:?} {} мкс",
+                started.elapsed().as_micros()
+            );
+            server.join().unwrap();
+            assert_eq!(result, expected);
         }
     }
 
