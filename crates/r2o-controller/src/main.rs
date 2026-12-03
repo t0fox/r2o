@@ -4045,6 +4045,41 @@ struct CatalogConfirmation {
 
 #[cfg(unix)]
 impl CatalogConfirmation {
+    fn independent_of_family_target(
+        &self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+    ) -> bool {
+        use r2o_controller::domain::registrable_domain;
+
+        let is_named_tls = |target: &r2o_controller::discovery::DiscoveryTarget| {
+            target.address_key().is_none()
+                && matches!(
+                    control::r2k_link_shape_tcp_base(target.shape),
+                    SHAPE_MODERN | SHAPE_LEGACY
+                )
+        };
+        if !is_named_tls(target) || !is_named_tls(&self.target) {
+            return false;
+        }
+        let (Ok(endpoint), Ok(publishing_endpoint)) = (
+            target.endpoint.parse::<std::net::SocketAddr>(),
+            self.target.endpoint.parse::<std::net::SocketAddr>(),
+        ) else {
+            return false;
+        };
+        if endpoint.ip().to_canonical() == publishing_endpoint.ip().to_canonical() {
+            return false;
+        }
+        let (Some(domain), Some(publishing_domain)) = (
+            registrable_domain(&target.host),
+            registrable_domain(&self.target.host),
+        ) else {
+            return false;
+        };
+        // Совпадающий первый ярлык используется для семейных кандидатов между зонами.
+        domain.split('.').next() != publishing_domain.split('.').next()
+    }
+
     fn records<'a>(&self, host: &str, command: &'a [u8]) -> Option<&'a [u8]> {
         if host != self.target.host {
             return None;
@@ -9452,6 +9487,7 @@ struct R2oFamilyRecoveryWorker {
     jobs: Arc<R2oFamilyRecoveryJobs>,
     outcome_sender: SyncSender<R2oFamilyRecoveryOutcome>,
     outcomes: Receiver<R2oFamilyRecoveryOutcome>,
+    deferred_outcomes: VecDeque<R2oFamilyRecoveryOutcome>,
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     trial_commands: SyncSender<HttpSearchCommand>,
     wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
@@ -9476,6 +9512,7 @@ impl R2oFamilyRecoveryWorker {
             jobs: Arc::new(Default::default()),
             outcome_sender,
             outcomes,
+            deferred_outcomes: VecDeque::new(),
             measurement_gate,
             trial_commands,
             wake,
@@ -9618,8 +9655,32 @@ impl R2oFamilyRecoveryWorker {
         true
     }
 
-    fn try_outcome(&self) -> Option<R2oFamilyRecoveryOutcome> {
-        self.outcomes.try_recv().ok()
+    fn try_outcome(&mut self) -> Option<R2oFamilyRecoveryOutcome> {
+        self.deferred_outcomes
+            .pop_front()
+            .or_else(|| self.outcomes.try_recv().ok())
+    }
+
+    fn try_ready_outcome(
+        &mut self,
+        catalog_confirmation_pending: bool,
+        mut try_reclassify: impl FnMut(&r2o_controller::discovery::DiscoveryTarget) -> bool,
+    ) -> Option<R2oFamilyRecoveryOutcome> {
+        if !catalog_confirmation_pending {
+            return self.try_outcome();
+        }
+        while let Ok(outcome) = self.outcomes.try_recv() {
+            if matches!(outcome.mode, R2oFamilyRecoveryMode::Discovery)
+                && r2o_family_recovery_decision(&outcome.result, outcome.applied)
+                    == R2oFamilyRecoveryDecision::Reclassify
+                && try_reclassify(&outcome.target)
+            {
+                return Some(outcome);
+            }
+            // Цель остаётся в active, поэтому ожидание делит лимит с остальными задачами.
+            self.deferred_outcomes.push_back(outcome);
+        }
+        None
     }
 
     fn complete(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
@@ -30376,10 +30437,25 @@ impl ControlClient {
                     std::io::stdout().flush()?;
                     continue;
                 }
-                if !catalog_confirmation_pending
-                    && let Some(outcome) = family_recovery
-                        .as_ref()
-                        .and_then(R2oFamilyRecoveryWorker::try_outcome)
+                let awaiting_binding_ack = catalog_sync
+                    .as_ref()
+                    .filter(|cursor| {
+                        queued_catalog_confirmation.is_none() && cursor.pending_area_ack.is_none()
+                    })
+                    .and_then(|cursor| cursor.binding.as_ref())
+                    .filter(|binding| binding.sent_at.is_some());
+                if (!catalog_confirmation_pending || awaiting_binding_ack.is_some())
+                    && let Some(outcome) = family_recovery.as_mut().and_then(|worker| {
+                        worker.try_ready_outcome(catalog_confirmation_pending, |target| {
+                            awaiting_binding_ack.is_some_and(|binding| {
+                                binding.confirmation.independent_of_family_target(target)
+                            }) && discovery.as_mut().is_some_and(|(worker, _, _, _)| {
+                                // Снимок уже найден. Постановка не ждёт IPC захвата.
+                                worker.family_client_hello(target).is_some()
+                                    && worker.queue_after_confirmed_failure(target.clone())
+                            })
+                        })
+                    })
                 {
                     let mut decision =
                         r2o_family_recovery_decision(&outcome.result, outcome.applied);
@@ -30466,9 +30542,13 @@ impl ControlClient {
                                 continue;
                             }
                             let bootstrap = outcome.bootstrap;
-                            let queued = discovery.as_mut().is_some_and(|(worker, _, _, _)| {
-                                self.r2o_queue_after_family_failure(worker, outcome.target.clone())
-                            });
+                            let queued = catalog_confirmation_pending
+                                || discovery.as_mut().is_some_and(|(worker, _, _, _)| {
+                                    self.r2o_queue_after_family_failure(
+                                        worker,
+                                        outcome.target.clone(),
+                                    )
+                                });
                             println!(
                                 "сохранённые планы {} не подтвердились для {}: {}; {}",
                                 if bootstrap {
@@ -50211,6 +50291,127 @@ mod tests {
         assert!(
             matches!(next, Ok(super::HttpSearchCommand::InstallProbe { ref host, .. }) if host == "next.test"),
             "проверка другой цели ждала ACK первого зонда"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ready_family_failure_can_pass_an_unrelated_catalog_ack() {
+        use super::{R2oFamilyRecoveryMode as Mode, R2oFamilyRecoveryOutcome};
+        use std::time::{Duration, Instant};
+
+        let target = |host: &str, endpoint: &str| DiscoveryTarget {
+            host: host.into(),
+            endpoint: endpoint.into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let publishing = target("approved.publish-example.com", "192.0.2.10:443");
+        let independent = target("probe.measure-example.net", "192.0.2.20:443");
+        let awaiting_snapshot = target("probe.wait-example.org", "192.0.2.30:443");
+        let verified = target("verified.ready-example.net", "192.0.2.40:443");
+        let awaiting_capacity = target("probe.busy-example.org", "192.0.2.50:443");
+        let sent_at = Instant::now();
+        let ack = super::PendingCatalogBindingAck {
+            confirmation: super::CatalogConfirmation {
+                target: publishing.clone(),
+                plan_id: "77".repeat(16),
+                wire_id: [0x77; 16],
+                scoped: false,
+                partial: false,
+                confirmed_at: sent_at,
+            },
+            id: [0x11; 16],
+            generation: 1,
+            sent_at: Some(sent_at),
+        };
+        let (commands, _receiver) = std::sync::mpsc::sync_channel(1);
+        let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+        let mut worker = super::R2oFamilyRecoveryWorker::new(gate, commands, None, None);
+        for (target, applied) in [
+            (publishing.clone(), false),
+            (verified.clone(), true),
+            (awaiting_snapshot.clone(), false),
+            (awaiting_capacity.clone(), false),
+            (independent.clone(), false),
+        ] {
+            assert!(worker.active.insert(target.clone()));
+            worker
+                .outcome_sender
+                .send(R2oFamilyRecoveryOutcome {
+                    target,
+                    plan_id: [0x11; 16],
+                    result: if applied {
+                        Ok(r2o_test_fetch_result())
+                    } else {
+                        Err("HTTPS не подтверждён".into())
+                    },
+                    applied,
+                    bootstrap: false,
+                    mode: Mode::Discovery,
+                    temporary_candidate: None,
+                    client_input: false,
+                })
+                .unwrap();
+        }
+
+        assert!(ack.confirmation.independent_of_family_target(&independent));
+        assert!(
+            !ack.confirmation.independent_of_family_target(&target(
+                "probe.publish-example.net",
+                "192.0.2.20:443"
+            ))
+        );
+        assert!(
+            !ack.confirmation.independent_of_family_target(&target(
+                "probe.measure-example.net",
+                "192.0.2.10:8443"
+            ))
+        );
+        let admission_attempts = std::cell::Cell::new(0);
+        let can_reclassify = |target: &DiscoveryTarget| {
+            if target == &awaiting_capacity {
+                assert!(ack.confirmation.independent_of_family_target(target));
+                admission_attempts.set(admission_attempts.get() + 1);
+                return false;
+            }
+            (target == &independent || target == &verified)
+                && ack.confirmation.independent_of_family_target(target)
+        };
+        let started = Instant::now();
+        let early = worker.try_ready_outcome(true, can_reclassify);
+        assert!(Instant::now() < ack.deadline().unwrap());
+        if early.is_none() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let released = if let Some(outcome) = early.as_ref() {
+            outcome.target.clone()
+        } else {
+            std::iter::from_fn(|| worker.try_ready_outcome(false, can_reclassify))
+                .find(|outcome| outcome.target == independent)
+                .expect("отказ потерялся после подтверждения каталога")
+                .target
+        };
+        println!(
+            "R2O_FAMILY_ACK lat_us={} while_pending={}",
+            started.elapsed().as_micros(),
+            early.is_some()
+        );
+        assert_eq!(released, independent);
+        assert!(early.is_some(), "независимый отказ ждёт ACK каталога");
+        assert!(worker.active.contains(&independent));
+        worker.complete(&independent);
+        assert!(!worker.active.contains(&independent));
+        assert!(worker.try_ready_outcome(true, can_reclassify).is_none());
+        assert_eq!(admission_attempts.get(), 1);
+        let deferred: Vec<_> =
+            std::iter::from_fn(|| worker.try_ready_outcome(false, can_reclassify))
+                .map(|outcome| outcome.target)
+                .collect();
+        assert_eq!(
+            deferred,
+            [publishing, verified, awaiting_snapshot, awaiting_capacity]
         );
     }
 
