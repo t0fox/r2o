@@ -9,6 +9,7 @@ USE_PROCD=1
 
 extra_command boot_wait 'Wait for /opt and boot R2O'
 extra_command detach 'Cancel the boot waiter without stopping R2O'
+extra_command usb_rps_refresh 'Обновить распределение приёма USB WAN'
 
 recovery_interval() {
     r2o_recovery_interval=${R2O_RECOVERY_INTERVAL:-60}
@@ -66,8 +67,21 @@ status_service() {
     [ ! -x /opt/etc/init.d/S99r2o ] || /opt/etc/init.d/S99r2o status
 }
 
+usb_rps_refresh() {
+    [ ! -x /opt/etc/init.d/S99r2o ] || /opt/etc/init.d/S99r2o usb-rps-refresh
+}
+
 service_triggers() {
     procd_add_reload_trigger firewall
+    [ -r /etc/openwrt_release ] || return 0
+    case "$(sed -n 's/^DISTRIB_ARCH=//p' /etc/openwrt_release | tr -d "'\"")" in
+        mipsel|mipsel_*)
+            if command -v procd_add_raw_trigger >/dev/null 2>&1; then
+                # Штатный packet_steering получает событие раньше.
+                procd_add_raw_trigger 'interface.*' 2500 /etc/init.d/r2o usb_rps_refresh
+            fi
+            ;;
+    esac
 }
 
 reload_service() {

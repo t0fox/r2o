@@ -611,7 +611,23 @@ wait_queue() {
     wait_until 50 queue_ready "$1" "$2"
 }
 
+r2o_usb_rps_action() (
+    [ -r "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh" ] || return 0
+    case "${R2O_PLATFORM:-}" in
+        openwrt) ;;
+        '')
+            [ -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] || return 0
+            if [ -d /opt/etc/ndm ] && [ -x /opt/bin/opkg ]; then return 0; fi
+            ;;
+        *) return 0 ;;
+    esac
+    # shellcheck source=router/r2o-openwrt-usb-rps.sh
+    . "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh"
+    usb_rps_run "$1"
+)
+
 engine_stop() {
+    r2o_usb_rps_action stop || true
     firewall_rc=0
     firewall_watchdog_stop
     flowoffload_hook_remove || { firewall_rc=1; say "не удалось удалить старый hook flow offload"; }
@@ -662,6 +678,7 @@ engine_start() {
     log_maintenance_start || say "ротация журналов не запустилась"
     if engine_components_running; then
         "$FIREWALL" event || return 1
+        r2o_usb_rps_action start || true
         say "datapath уже запущен"
         return 0
     fi
@@ -674,6 +691,7 @@ engine_start() {
     if [ "$SPLIT_RUNTIME" = 1 ]; then
         say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
     elif start_engine_merged "$controller_mark"; then
+        r2o_usb_rps_action start || true
         say "datapath запущен: один процесс, IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
         return 0
     else
@@ -685,6 +703,7 @@ engine_start() {
         say "не удалось запустить datapath ни в объединённом, ни в раздельном режиме"
         return 1
     fi
+    r2o_usb_rps_action start || true
     say "datapath запущен раздельно: IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
 }
 
@@ -1522,6 +1541,7 @@ case "${1:-}" in
     uninstall-stop) stop uninstall ;;
     restart) stop && start ;;
     supervise) supervise ;;
+    usb-rps-refresh) r2o_usb_rps_action refresh || true ;;
     status)
         shift
         if [ "${1:-}" = "--d2k" ]; then

@@ -37,6 +37,7 @@ printf '%s\n' \
     router/r2o-telegram-watchdog.sh \
     router/r2o-firewall-watchdog.sh \
     router/r2o-ppe-deoffload.sh \
+    router/r2o-openwrt-usb-rps.sh \
     router/001-r2o.sh \
     router/select-panel-ip.sh | sort > "$TEMP/expected"
 printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 \
