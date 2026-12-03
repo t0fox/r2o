@@ -6,7 +6,6 @@ use crate::meta_knowledge::{Address, DnsAliasPath, Knowledge};
 use futures_util::{StreamExt, stream};
 use r2k_core::meta::{product as meta_family, protection_enabled};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::IpAddr;
@@ -536,15 +535,26 @@ pub async fn resolve_meta_direct() -> Result<DnsAnswers, String> {
     DirectMetaNetwork::new(None).resolve().await
 }
 
+#[derive(Default)]
 pub struct SystemNdm {
-    executable: OsString,
+    #[cfg(all(test, unix))]
+    script: Option<PathBuf>,
 }
 
-impl Default for SystemNdm {
-    fn default() -> Self {
-        Self {
-            executable: OsString::from("ndmc"),
+impl SystemNdm {
+    fn run(&self, command: &str) -> Result<std::process::Output, String> {
+        let mut process = Command::new("ndmc");
+        #[cfg(all(test, unix))]
+        if let Some(script) = &self.script {
+            // Ядро может отклонить прямой запуск файла, пока открыт дескриптор записи.
+            process = Command::new("/bin/sh");
+            process.arg(script);
         }
+        process
+            .env("LD_LIBRARY_PATH", "")
+            .args(["-c", command])
+            .output()
+            .map_err(|error| format!("не удалось запустить ndmc: {error}"))
     }
 }
 
@@ -559,7 +569,7 @@ impl Ndm for SystemNdm {
     }
 
     fn running_config(&mut self) -> Result<String, String> {
-        let output = ndmc(&self.executable, "show running-config")?;
+        let output = self.run("show running-config")?;
         let config = String::from_utf8(output.stdout)
             .map_err(|_| "ndmc вернул конфигурацию в неподдерживаемой кодировке".to_string())?;
         if !output.status.success() || config.trim().is_empty() {
@@ -569,28 +579,21 @@ impl Ndm for SystemNdm {
     }
 
     fn add(&mut self, host: &str, address: IpAddr) -> Result<(), String> {
-        ndmc(&self.executable, &format!("ip host {host} {address}"))
+        self.run(&format!("ip host {host} {address}"))
             .and_then(command_success("ndmc отклонил добавление DNS-записи"))
     }
 
     fn remove(&mut self, host: &str, address: IpAddr) -> Result<(), String> {
-        ndmc(&self.executable, &format!("no ip host {host} {address}"))
+        self.run(&format!("no ip host {host} {address}"))
             .and_then(command_success("ndmc отклонил удаление DNS-записи"))
     }
 
     fn save(&mut self) -> Result<(), String> {
-        ndmc(&self.executable, "system configuration save").and_then(command_success(
-            "ndmc не смог сохранить конфигурацию роутера",
-        ))
+        self.run("system configuration save")
+            .and_then(command_success(
+                "ndmc не смог сохранить конфигурацию роутера",
+            ))
     }
-}
-
-fn ndmc(executable: &OsString, command: &str) -> Result<std::process::Output, String> {
-    Command::new(executable)
-        .env("LD_LIBRARY_PATH", "")
-        .args(["-c", command])
-        .output()
-        .map_err(|error| format!("не удалось запустить ndmc: {error}"))
 }
 
 /// Проверить наличие программы в PATH без запуска.
@@ -2548,12 +2551,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn system_ndm_uses_the_expected_cli_and_reports_command_failures() {
-        use std::os::unix::fs::PermissionsExt;
-
         let paths = paths("system-ndmc");
-        let executable = paths.r2o_dir.join("ndmc");
+        let script = paths.r2o_dir.join("ndmc");
         std::fs::write(
-            &executable,
+            &script,
             r##"#!/bin/sh
 printf '%s\n' "$*" >> "${0%/*}/commands"
 case "$*" in
@@ -2563,10 +2564,13 @@ esac
 "##,
         )
         .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
 
         let mut ndm = SystemNdm {
-            executable: executable.into_os_string(),
+            script: Some(script),
         };
         assert_eq!(ndm.running_config().unwrap(), "system name test-router\n");
         let address = "157.240.9.174".parse().unwrap();
@@ -2575,6 +2579,7 @@ esac
         ndm.save().unwrap();
         let failure = ndm.add("reject.test", "203.0.113.9".parse().unwrap());
         assert!(failure.unwrap_err().contains("exit 7"));
+        drop(writer);
 
         assert_eq!(
             std::fs::read_to_string(paths.r2o_dir.join("commands")).unwrap(),
@@ -2592,10 +2597,8 @@ esac
     #[cfg(unix)]
     #[test]
     fn system_ndm_removes_only_manifest_owned_records_and_saves_once() {
-        use std::os::unix::fs::PermissionsExt;
-
         let paths = paths("system-ndmc-remove-owned");
-        let executable = paths.r2o_dir.join("ndmc");
+        let script = paths.r2o_dir.join("ndmc");
         let state = paths.r2o_dir.join("running-config");
         std::fs::write(
             &state,
@@ -2609,7 +2612,7 @@ esac
         )
         .unwrap();
         std::fs::write(
-            &executable,
+            &script,
             r##"#!/bin/sh
 command=$2
 printf '%s\n' "$*" >> "${0%/*}/commands"
@@ -2630,7 +2633,6 @@ esac
 "##,
         )
         .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(
             &paths.manifest,
             concat!(
@@ -2643,7 +2645,7 @@ esac
 
         let network = FakeNetwork::with_answers(BTreeMap::new());
         let ndm = SystemNdm {
-            executable: executable.into_os_string(),
+            script: Some(script),
         };
         let mut manager = MetaDnsManager::new(network, ndm, paths.clone());
         manager.remove_owned().unwrap();
