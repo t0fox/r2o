@@ -9449,23 +9449,23 @@ impl HttpSearchCommandSink for SyncSender<HttpSearchCommand> {
 }
 
 #[cfg(unix)]
-struct FamilyCommandSender {
+struct DiscoveryCommandSender {
     queue: SyncSender<HttpSearchCommand>,
     wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
 }
 
 #[cfg(unix)]
-impl FamilyCommandSender {
+impl DiscoveryCommandSender {
     fn notify(&self) {
         if let Some(wake) = &self.wake {
-            // A full send buffer already has a notification waiting.
+            // Если буфер заполнен, в нём уже есть уведомление.
             let _ = wake.send(&[1]);
         }
     }
 }
 
 #[cfg(unix)]
-impl HttpSearchCommandSink for FamilyCommandSender {
+impl HttpSearchCommandSink for DiscoveryCommandSender {
     fn try_send(
         &self,
         command: HttpSearchCommand,
@@ -9540,7 +9540,7 @@ impl R2oFamilyRecoveryWorker {
         let outcome_sender = self.outcome_sender.clone();
         let worker_cancel = Arc::clone(&self.cancel);
         let worker_gate = self.measurement_gate.clone();
-        let worker_commands = FamilyCommandSender {
+        let worker_commands = DiscoveryCommandSender {
             queue: self.trial_commands.clone(),
             wake: self.wake.clone(),
         };
@@ -19777,7 +19777,7 @@ impl DiscoveryWorker {
         send_cap: Arc<AtomicUsize>,
         dropped_events: Arc<AtomicUsize>,
         measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
-        commands: SyncSender<HttpSearchCommand>,
+        commands: DiscoveryCommandSender,
         recent_tcp_names: Arc<std::sync::Mutex<R2oRecentTcpNameCache>>,
         network_whitelist_updates: Arc<std::sync::Mutex<VecDeque<R2oNetworkWhitelistUpdate>>>,
         catalog_snapshot: CatalogSnapshot,
@@ -29316,6 +29316,22 @@ impl ControlClient {
                 (persistence, Arc::new(std::sync::Mutex::new(outcomes)))
             })
             .unzip();
+        let (discovery_wake, discovery_notify) = if discovery.is_some() {
+            let sockets = std::os::unix::net::UnixDatagram::pair().and_then(|(rx, tx)| {
+                rx.set_nonblocking(true)?;
+                tx.set_nonblocking(true)?;
+                Ok((rx, tx))
+            });
+            match sockets {
+                Ok((rx, tx)) => (Some(rx), Some(Arc::new(tx))),
+                Err(error) => {
+                    eprintln!("не удалось подключить уведомления Discovery: {error}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         let mut discovery = discovery.map(|(catalog, path, mark)| {
             let mut worker = DiscoveryWorker::new_with_confirmation(
                 mark,
@@ -29323,10 +29339,13 @@ impl ControlClient {
                 Arc::clone(&self.send_cap),
                 Arc::clone(&self.dropped_events),
                 measurement_gate.clone(),
-                http_search
-                    .as_ref()
-                    .expect("HTTP worker существует при активном Discovery")
-                    .command_sender(),
+                DiscoveryCommandSender {
+                    queue: http_search
+                        .as_ref()
+                        .expect("HTTP worker существует при активном Discovery")
+                        .command_sender(),
+                    wake: discovery_notify.clone(),
+                },
                 Arc::clone(&tcp_witness_names),
                 Arc::clone(&network_whitelist_updates),
                 Arc::clone(catalog_snapshot.as_ref().expect("каталог Discovery создан")),
@@ -29347,22 +29366,6 @@ impl ControlClient {
                 Arc::clone(&worker.searches),
             )
         });
-        let (family_wake, family_notify) = if discovery.is_some() {
-            let sockets = std::os::unix::net::UnixDatagram::pair().and_then(|(rx, tx)| {
-                rx.set_nonblocking(true)?;
-                tx.set_nonblocking(true)?;
-                Ok((rx, tx))
-            });
-            match sockets {
-                Ok((rx, tx)) => (Some(rx), Some(Arc::new(tx))),
-                Err(error) => {
-                    eprintln!("не удалось подключить уведомления семейной проверки: {error}");
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
-        };
         let mut family_recovery = discovery.as_ref().map(|_| {
             R2oFamilyRecoveryWorker::new(
                 measurement_gate.clone(),
@@ -29371,7 +29374,7 @@ impl ControlClient {
                     .expect("HTTP worker существует при активном Discovery")
                     .command_sender(),
                 confirm_mark,
-                family_notify,
+                discovery_notify,
             )
         });
         let mut syn_probes: Vec<R2oSynProbe> = Vec::new();
@@ -31680,7 +31683,7 @@ impl ControlClient {
                     let frame = match self.input.read_with_worker(
                         &mut self.socket,
                         wait,
-                        family_wake.as_ref(),
+                        discovery_wake.as_ref(),
                     )? {
                         ControlRead::Frame(frame) => frame,
                         ControlRead::Pending => {
@@ -47878,9 +47881,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn queued_family_command_wakes_control_without_consuming_a_socket_frame() {
+    fn queued_discovery_command_wakes_control_without_consuming_a_socket_frame() {
         use super::{
-            ControlInput, ControlRead, FamilyCommandSender, HttpSearchCommand,
+            ControlInput, ControlRead, DiscoveryCommandSender, HttpSearchCommand,
             HttpSearchCommandSink,
         };
         use std::io::Write as _;
@@ -47891,7 +47894,7 @@ mod tests {
         wake_rx.set_nonblocking(true).unwrap();
         wake_tx.set_nonblocking(true).unwrap();
         let (queue, commands) = std::sync::mpsc::sync_channel(1);
-        let sender = FamilyCommandSender {
+        let sender = DiscoveryCommandSender {
             queue,
             wake: Some(Arc::new(wake_tx)),
         };
