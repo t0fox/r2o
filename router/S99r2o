@@ -147,6 +147,7 @@ r2o_usb_rps_action() (
         [ -r "$SCRIPT_DIR/integration.sh" ] || return 1
         # shellcheck source=router/integration.sh
         . "$SCRIPT_DIR/integration.sh"
+        # shellcheck disable=SC2034 # Путь читает обработчик RPS из подключённого файла.
         USB_RPS_HOOK=$SCRIPT_DIR/r2o-ndm-usb-rps.sh
     fi
     usb_rps_run "$1"
