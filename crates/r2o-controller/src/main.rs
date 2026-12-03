@@ -10466,11 +10466,11 @@ fn r2o_collect_family_trial_events(
     plan_id: [u8; 16],
     trial_id: [u8; 16],
     timeout: std::time::Duration,
+    take_refusal: impl Fn() -> Option<u8>,
 ) -> (
     Result<Vec<r2k_core::control::AppliedEvent>, String>,
     Option<u8>,
 ) {
-    let take_refusal = || r2o_take_early_refusal(target, plan_id, Some(trial_id));
     let refusal = std::cell::Cell::new(take_refusal());
     let events = if refusal.get().is_some() {
         Ok(Vec::new())
@@ -10652,12 +10652,19 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             .then_some(client_hello)
             .flatten();
         let fetch_result = match connected {
-            Ok((stream, _, connected_port, _)) if connected_port == local_port => {
+            Ok((stream, local_ip, connected_port, _)) if connected_port == local_port => {
                 transport_established = true;
                 match stream.try_clone() {
                     Err(error) => Err(format!("не удалось удержать сокет до APPLIED: {error}")),
                     Ok(held) => {
-                        socket_hold = Some(held);
+                        socket_hold = Some(R2oFamilyProbeSocket::hold(
+                            R2oFamilyRefusalKey {
+                                flow: r2o_ask_flow_key(local_ip, local_port, destination),
+                                plan_id: candidate.plan_id,
+                                trial_id,
+                            },
+                            held,
+                        ));
                         let options = r2o_controller::fetch::FetchOptions {
                             name: if address_alpn.is_some() {
                                 target.host.clone()
@@ -10742,6 +10749,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         } else {
             r2o_family_applied_grace(&fetch_result)
         });
+        let take_refusal = || socket_hold.as_ref().and_then(R2oFamilyProbeSocket::refusal);
         let (events, refusal) = if connect_timeout {
             // До TCP-соединения приветствие не отправлено и APPLIED ожидать нельзя.
             (Ok(Vec::new()), None)
@@ -10753,6 +10761,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 candidate.plan_id,
                 trial_id,
                 applied_grace,
+                take_refusal,
             )
         };
         let applied_us = phase_elapsed_us();
@@ -10791,14 +10800,13 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 fetch.is_some_and(|result| result.complete),
             );
         }
+        let refusal = refusal.or_else(take_refusal);
         drop(socket_hold);
         let mut events = events?;
         events.extend(delete_result?);
         // C `ver_unsent_early`: отказ может прийти раньше сетевого результата.
         // Параллельные проверки одного плана различаются по trial ID.
-        if let Some(code) =
-            refusal.or_else(|| r2o_take_early_refusal(target, candidate.plan_id, Some(trial_id)))
-        {
+        if let Some(code) = refusal {
             return Err(format!(
                 "план отвергнут исполнителем: {} (код {code})",
                 r2o_datapath::flow_journal::r2o_refuse_text(code)
@@ -38544,7 +38552,7 @@ fn r2o_plan_id_is_ours(plan_id: [u8; 16], event_plan_id: [u8; 16]) -> bool {
 /// C `applied_of_candidate`: REFUSED принадлежит кандидату этой цели.
 /// Семейство 0 в ключе нормализуется в IPv4, как в C. Для by_addr/QUIC
 /// trial обязателен, для name — достаточно family/transport/plan/endpoint.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn r2o_applied_of_candidate(
     event: &r2k_core::control::RefusedEvent,
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -38600,11 +38608,95 @@ fn r2o_applied_of_candidate(
 type R2oEarlyRefusal = (r2k_core::control::RefusedEvent, std::time::Instant);
 
 #[cfg(unix)]
-fn r2o_early_refusals() -> &'static std::sync::Mutex<std::collections::VecDeque<R2oEarlyRefusal>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<R2oEarlyRefusal>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+const R2O_EARLY_REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct R2oFamilyRefusalKey {
+    flow: [u8; r2k_core::control::KEY_LEN],
+    plan_id: [u8; 16],
+    trial_id: [u8; 16],
+}
+
+#[cfg(unix)]
+impl R2oFamilyRefusalKey {
+    fn from_event(event: &r2k_core::control::RefusedEvent) -> Option<Self> {
+        if event.plan_id == [0; 16] || event.trial_id == [0; 16] {
+            return None;
+        }
+        let mut flow = event.key;
+        if flow[0] == 0 {
+            flow[0] = 4;
+        }
+        Some(Self {
+            flow,
+            plan_id: event.plan_id,
+            trial_id: event.trial_id,
+        })
+    }
+}
+
+#[cfg(unix)]
+struct R2oFamilyProbeSocket {
+    key: R2oFamilyRefusalKey,
+}
+
+#[cfg(unix)]
+impl R2oFamilyProbeSocket {
+    fn hold(key: R2oFamilyRefusalKey, socket: std::net::TcpStream) -> Self {
+        let mut cache = r2o_early_refusals()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        let refusal = cache
+            .events
+            .iter()
+            .position(|(event, at)| {
+                now.saturating_duration_since(*at) <= R2O_EARLY_REFUSAL_TTL
+                    && R2oFamilyRefusalKey::from_event(event) == Some(key)
+            })
+            .and_then(|index| cache.events.remove(index))
+            .map(|(event, _)| event.code);
+        if refusal.is_some() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        cache.active_family.insert(key, (socket, refusal));
+        Self { key }
+    }
+
+    fn refusal(&self) -> Option<u8> {
+        r2o_early_refusals()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_family
+            .get(&self.key)
+            .and_then(|(_, code)| *code)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for R2oFamilyProbeSocket {
+    fn drop(&mut self) {
+        r2o_early_refusals()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_family
+            .remove(&self.key);
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct R2oEarlyRefusalState {
+    events: VecDeque<R2oEarlyRefusal>,
+    active_family: HashMap<R2oFamilyRefusalKey, (std::net::TcpStream, Option<u8>)>,
+}
+
+#[cfg(unix)]
+fn r2o_early_refusals() -> &'static std::sync::Mutex<R2oEarlyRefusalState> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<R2oEarlyRefusalState>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 /// C `ver_unsent_early`: ранний REFUSED приходит до того, как зонд назовёт
@@ -38615,8 +38707,18 @@ fn r2o_note_early_refusal(event: &r2k_core::control::RefusedEvent) {
     let mut cache = r2o_early_refusals()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache
-        .retain(|(_, at)| now.saturating_duration_since(*at) <= std::time::Duration::from_secs(15));
+    if let Some(key) = R2oFamilyRefusalKey::from_event(event)
+        && let Some((socket, code)) = cache.active_family.get_mut(&key)
+    {
+        if code.is_none() {
+            // Сохраняем причину до пробуждения читающего потока.
+            *code = Some(event.code);
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        return;
+    }
+    let cache = &mut cache.events;
+    cache.retain(|(_, at)| now.saturating_duration_since(*at) <= R2O_EARLY_REFUSAL_TTL);
     if cache.len() >= 32 {
         cache.pop_front();
     }
@@ -38625,7 +38727,7 @@ fn r2o_note_early_refusal(event: &r2k_core::control::RefusedEvent) {
 
 /// C `take_early_refusal`: забрать отказ, относящийся к кандидату, и тем
 /// самым отменить его подтверждение.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn r2o_take_early_refusal(
     target: &r2o_controller::discovery::DiscoveryTarget,
     plan_id: [u8; 16],
@@ -38635,8 +38737,8 @@ fn r2o_take_early_refusal(
     let mut cache = r2o_early_refusals()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache
-        .retain(|(_, at)| now.saturating_duration_since(*at) <= std::time::Duration::from_secs(15));
+    let cache = &mut cache.events;
+    cache.retain(|(_, at)| now.saturating_duration_since(*at) <= R2O_EARLY_REFUSAL_TTL);
     let index = cache
         .iter()
         .position(|(event, _)| r2o_applied_of_candidate(event, target, plan_id, trial_id))?;
@@ -59910,13 +60012,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap();
         let expected_hello = hello.clone();
+        let (first_hello_sent, first_hello_seen) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
+            assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
+            first_hello_sent.send(()).unwrap();
             let connection = rustls::ServerConnection::new(config).unwrap();
             let mut stream = rustls::StreamOwned::new(connection, socket);
+            std::thread::sleep(Duration::from_millis(250));
             let mut tail = [0; 4];
             while tail != *b"\r\n\r\n" {
                 tail.rotate_left(1);
@@ -59949,8 +60055,25 @@ mod tests {
                         reply,
                         ..
                     } => {
+                        let key = super::r2o_ask_flow_key(endpoint.ip(), port, endpoint);
+                        let refusal = r2k_core::control::RefusedEvent {
+                            key: super::r2o_ask_flow_key(endpoint.ip(), port ^ 1, endpoint),
+                            code: r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE,
+                            plan_id,
+                            trial_id,
+                            client_shape: None,
+                            execution_id: None,
+                            binding: None,
+                        };
+                        let mut other_trial = trial_id;
+                        other_trial[0] ^= 1;
+                        super::r2o_note_early_refusal(&r2k_core::control::RefusedEvent {
+                            key,
+                            trial_id: other_trial,
+                            ..refusal.clone()
+                        });
                         event = Some(r2k_core::control::AppliedEvent {
-                            key: super::r2o_ask_flow_key(endpoint.ip(), port, endpoint),
+                            key,
                             plan_id,
                             trial_id,
                             execution_id: 1,
@@ -59964,6 +60087,12 @@ mod tests {
                             },
                         });
                         reply.send(Ok(None)).unwrap();
+                        if removed == 0 {
+                            first_hello_seen
+                                .recv_timeout(Duration::from_secs(1))
+                                .unwrap();
+                            super::r2o_note_early_refusal(&refusal);
+                        }
                     }
                     super::HttpSearchCommand::CollectApplied {
                         trial_id, reply, ..
@@ -66770,6 +66899,7 @@ group_block_proven: false,
             plan_id,
             trial_id,
             std::time::Duration::from_secs(5),
+            || super::r2o_take_early_refusal(&target, plan_id, Some(trial_id)),
         );
         controller.join().unwrap();
         assert!(events.unwrap().is_empty());
@@ -66779,6 +66909,97 @@ group_block_proven: false,
             Some(R2O_JOURNAL_REFUSE_ROUTE)
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn точный_отказ_прерывает_сетевое_ожидание_семейной_пробы() {
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = listener.local_addr().unwrap();
+        let (hello_sent, hello_seen) = std::sync::mpsc::channel();
+        let (refused_sent, refused_seen) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, client) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(stream.peek(&mut [0]).unwrap(), 1);
+            hello_sent.send(client).unwrap();
+            refused_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(1_200));
+            drop(stream);
+        });
+        let plan_id = [0x42; 16];
+        let (commands, requests) = std::sync::mpsc::sync_channel(1);
+        let controller = std::thread::spawn(move || {
+            let HttpSearchCommand::InstallProbe {
+                port,
+                trial_id,
+                reply,
+                ..
+            } = requests.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("ожидалась установка семейной пробы");
+            };
+            reply.send(Ok(None)).unwrap();
+            let client = hello_seen.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(client.port(), port);
+            let started = Instant::now();
+            super::r2o_note_early_refusal(&r2k_core::control::RefusedEvent {
+                key: super::r2o_ask_flow_key(client.ip(), port, destination),
+                code: r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE,
+                plan_id,
+                trial_id,
+                client_shape: None,
+                execution_id: None,
+                binding: None,
+            });
+            refused_sent.send(()).unwrap();
+            let HttpSearchCommand::DeleteProbe {
+                port: removed,
+                trial_id: removed_trial,
+                reply,
+                ..
+            } = requests.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("ожидалось снятие отклонённой пробы");
+            };
+            assert_eq!((removed, removed_trial), (port, trial_id));
+            reply.send(Ok(Vec::new())).unwrap();
+            started.elapsed()
+        });
+        let target = DiscoveryTarget {
+            host: "localhost".into(),
+            endpoint: destination.to_string(),
+            family: 4,
+            shape: SHAPE_LEGACY,
+            tcp_profile: 0,
+        };
+        let candidate = super::R2oFamilyRecoveryCandidate {
+            prepared: None,
+            plan_id,
+            plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
+            group_plan: false,
+            probe_path: "/".into(),
+        };
+        let (result, applied) = super::r2o_family_recovery_sibling_trial(
+            &target,
+            destination,
+            &candidate,
+            Some(0),
+            &commands,
+            None,
+            Some(Instant::now() + Duration::from_secs(4)),
+        );
+        let elapsed = controller.join().unwrap();
+        server.join().unwrap();
+        println!("FAMILY_REFUSAL_REMOVAL_MS={}", elapsed.as_millis());
+        assert!(!applied);
+        assert!(result.unwrap_err().contains("план отвергнут исполнителем"));
+        assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
     }
 
     #[cfg(unix)]
