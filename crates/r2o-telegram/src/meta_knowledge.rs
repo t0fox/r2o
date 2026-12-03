@@ -33,8 +33,16 @@ pub(crate) struct Host {
     pub dns_addresses: usize,
     #[serde(default)]
     pub local_dns: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_aliases: Vec<DnsAliasPath>,
     pub addresses: Vec<Address>,
     pub last_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DnsAliasPath {
+    pub ipv6: bool,
+    pub targets: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,6 +95,52 @@ fn digest(value: &Knowledge) -> Result<String, serde_json::Error> {
 }
 
 impl Knowledge {
+    pub fn https_services(&self) -> std::collections::BTreeSet<String> {
+        META_HOSTS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .chain(
+                self.hosts
+                    .iter()
+                    .filter(|(_, host)| {
+                        host.sources
+                            .iter()
+                            .any(|source| matches!(source.as_str(), "tls-sni" | "quic-sni"))
+                            || host
+                                .addresses
+                                .iter()
+                                .any(|address| address.verified_at != 0)
+                    })
+                    .map(|(name, _)| name.clone()),
+            )
+            .collect()
+    }
+
+    pub fn alias_targets(&self) -> std::collections::BTreeSet<String> {
+        self.hosts
+            .values()
+            .flat_map(|host| &host.dns_aliases)
+            .flat_map(|path| path.targets.iter().cloned())
+            .collect()
+    }
+
+    fn alias_only(&self) -> std::collections::BTreeSet<String> {
+        let services = self.https_services();
+        self.alias_targets()
+            .into_iter()
+            .filter(|name| !services.contains(name))
+            .collect()
+    }
+
+    pub fn record_dns_aliases(&mut self, origin: &str, paths: Vec<DnsAliasPath>) {
+        if let Some(host) = self.hosts.get_mut(origin) {
+            for path in paths {
+                host.dns_aliases.retain(|old| old.ipv6 != path.ipv6);
+                host.dns_aliases.push(path);
+            }
+        }
+    }
+
     pub fn load(state: &Path) -> Self {
         let read = |name| {
             let raw = read_bounded(&state.join(name), MAX_BYTES)?;
@@ -134,8 +188,14 @@ impl Knowledge {
 
     fn summary(&self) -> serde_json::Value {
         use serde_json::json;
+        let alias_only = self.alias_only();
         let families: Vec<_> = r2k_core::meta::PRODUCTS.iter().map(|family| {
-            let hosts: Vec<_> = self.hosts.iter().filter(|(_, host)| host.product == *family).collect();
+            let hosts: Vec<_> = self.hosts.iter().filter(|(name, host)| host.product == *family && !alias_only.contains(*name)).collect();
+            let dns_aliases: Vec<_> = hosts.iter().flat_map(|(name, host)| {
+                host.dns_aliases.iter().filter(|path| !path.targets.is_empty()).map(move |path| json!({
+                    "service":name, "family":if path.ipv6 { 6 } else { 4 }, "targets":path.targets,
+                }))
+            }).take(3).collect();
             let verified = |a: &Address| a.verified_at != 0 && a.verified_at == a.checked_at;
             let ips: Vec<_> = hosts.iter().flat_map(|(_, host)| &host.addresses).collect();
             let last_failure = hosts.iter().filter(|(_, host)| host.last_failure.is_some())
@@ -161,7 +221,7 @@ impl Knowledge {
                 "ipv4":unique(false, true), "ipv6":unique(true, true),
                 "unverified":unique(false, false) + unique(true, false),
                 "pinned":ips.iter().filter(|ip| ip.pinned).count(),
-                "last_failure":last_failure, "sample":samples,
+                "last_failure":last_failure, "sample":samples, "dns_aliases":dns_aliases,
                 "checked_at":hosts.iter().map(|(_, host)| host.checked_at).max().unwrap_or_default(),
             })
         }).collect();
@@ -296,10 +356,11 @@ impl Knowledge {
     }
 
     pub fn due(&self, now: u64, force: bool, allowed: impl Fn(&str) -> bool) -> Vec<String> {
+        let alias_only = self.alias_only();
         let mut due: Vec<_> = self
             .hosts
             .iter()
-            .filter(|(name, _)| allowed(name))
+            .filter(|(name, _)| allowed(name) && !alias_only.contains(*name))
             .filter(|(_, host)| {
                 force
                     || host.checked_at == 0
@@ -376,6 +437,67 @@ fn asn_for_source(source: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn цепочка_cname_не_превращает_алиас_в_сбой_https() {
+        let origin = "service.instagram.com";
+        let alias = "middle.edge.instagram.com";
+        let target = "final.edge.instagram.com";
+        let mut kb = Knowledge::default();
+        kb.add_host(origin, "tls-sni", 10);
+        kb.add_host(alias, "dns", 10);
+        kb.add_host(target, "certificate", 0);
+        let alias_host = kb.hosts.get_mut(alias).unwrap();
+        alias_host.checked_at = 12;
+        alias_host.last_failure = Some("старое несовпадение имени".into());
+        let origin_host = kb.hosts.get_mut(origin).unwrap();
+        origin_host.checked_at = 11;
+        origin_host.last_failure = Some("действительный отказ сертификата сервиса".into());
+        kb.record_dns_aliases(
+            origin,
+            vec![
+                DnsAliasPath {
+                    ipv6: false,
+                    targets: vec![alias.into(), target.into()],
+                },
+                DnsAliasPath {
+                    ipv6: true,
+                    targets: vec![target.into()],
+                },
+            ],
+        );
+        assert_eq!(kb.due(12, true, |_| true), [origin]);
+        let report = kb.summary();
+        let row = report["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["product"] == "instagram")
+            .unwrap();
+        assert_eq!(row["checked"], 1);
+        assert_eq!(row["last_failure"]["host"], origin);
+        assert_eq!(
+            row["dns_aliases"][0]["targets"],
+            serde_json::json!([alias, target])
+        );
+        assert_eq!(row["dns_aliases"][1]["family"], 6);
+        let reloaded: Knowledge =
+            serde_json::from_slice(&serde_json::to_vec(&kb).unwrap()).unwrap();
+        assert_eq!(reloaded.due(20, true, |_| true), [origin]);
+        kb.add_host(alias, "tls-sni", 20);
+        assert!(kb.due(20, true, |_| true).iter().any(|name| name == alias));
+        let prior = kb.hosts.get_mut(target).unwrap();
+        prior.addresses.push(Address {
+            ip: "2001:db8::1".parse().unwrap(),
+            asn: None,
+            resolver: "сохранённый адрес".into(),
+            checked_at: 20,
+            verified_at: 20,
+            result: "TLS подтверждён".into(),
+            pinned: false,
+        });
+        assert!(kb.due(21, true, |_| true).iter().any(|name| name == target));
+    }
 
     #[test]
     fn daily_selection_covers_the_bounded_database_and_prioritizes_unchecked_hosts() {

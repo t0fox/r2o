@@ -1870,6 +1870,16 @@
           content.push(add(dns, el(doc, "h3", "", "Локальный DNS"),
             metaObservation(doc, "div", row.local_dns.host, "", row.local_dns.status, "", "", "")));
         }
+        var aliases = list(row.dns_aliases);
+        if (aliases.length) {
+          var dnsAliases = el(doc, "div", "meta-product-section");
+          var paths = el(doc, "ul", "meta-observations");
+          aliases.forEach(function (path) {
+            add(paths, metaObservation(doc, "li", path.service, list(path.targets).join(" → "),
+              path.family === 6 ? "CNAME · IPv6" : "CNAME · IPv4", "", "", ""));
+          });
+          content.push(add(dnsAliases, el(doc, "h3", "", "DNS-алиасы"), paths));
+        }
         if (row.last_failure) {
           var issue = el(doc, "div", "meta-product-section"), failure = row.last_failure;
           content.push(add(issue, el(doc, "h3", "", "Последний сбой"),

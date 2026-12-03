@@ -151,6 +151,21 @@ pub fn parse_address_reply(
     query: &[u8],
     qname: &str,
 ) -> Result<Vec<IpAddr>, DnsError> {
+    Ok(parse_address_reply_with_aliases(message, query, qname)?.addresses)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AddressReply {
+    pub addresses: Vec<IpAddr>,
+    /// Цели CNAME по порядку, без исходного имени из вопроса.
+    pub aliases: Vec<String>,
+}
+
+pub fn parse_address_reply_with_aliases(
+    message: &[u8],
+    query: &[u8],
+    qname: &str,
+) -> Result<AddressReply, DnsError> {
     if query.len() < 17 || message.len() < query.len() {
         return Err(DnsError::Malformed);
     }
@@ -220,35 +235,46 @@ pub fn parse_address_reply(
         offset = data_end;
     }
 
-    let mut result = Vec::with_capacity(MAX_ADDRESSES);
-    let mut current = qname.to_ascii_lowercase();
-    for _ in 0..8 {
+    let mut query_name_offset = 12;
+    let origin = read_name(query, &mut query_name_offset)?;
+    if !origin.eq_ignore_ascii_case(qname) || query_name_offset + 4 != query.len() {
+        return Err(DnsError::InvalidQuery);
+    }
+    let mut result = AddressReply::default();
+    let mut current = origin.as_str();
+    loop {
+        let mut cname = None;
         for record in &records {
             if record.owner != current {
                 continue;
             }
-            if let RecordData::Address(address) = &record.data
-                && !result.contains(address)
-                && result.len() < MAX_ADDRESSES
-            {
-                result.push(*address);
+            match &record.data {
+                RecordData::Address(address)
+                    if !result.addresses.contains(address)
+                        && result.addresses.len() < MAX_ADDRESSES =>
+                {
+                    result.addresses.push(*address);
+                }
+                RecordData::Cname(target) => {
+                    if cname.is_some_and(|known| known != target) {
+                        return Err(DnsError::Malformed);
+                    }
+                    cname = Some(target);
+                }
+                RecordData::Address(_) => {}
             }
         }
-        let cname = records.iter().find_map(|record| {
-            if record.owner != current {
-                return None;
-            }
-            match &record.data {
-                RecordData::Cname(target) => Some(target.clone()),
-                RecordData::Address(_) => None,
-            }
-        });
         let Some(target) = cname else {
             break;
         };
-        if target == current {
-            break;
+        if !result.addresses.is_empty()
+            || *target == origin
+            || result.aliases.contains(target)
+            || result.aliases.len() == 8
+        {
+            return Err(DnsError::Malformed);
         }
+        result.aliases.push(target.clone());
         current = target;
     }
     Ok(result)
@@ -305,8 +331,95 @@ fn read_name(message: &[u8], offset: &mut usize) -> Result<String, DnsError> {
             return Err(DnsError::Malformed);
         }
         let label = std::str::from_utf8(label).map_err(|_| DnsError::Malformed)?;
+        if label.contains('.') {
+            return Err(DnsError::Malformed);
+        }
         labels.push(label.to_ascii_lowercase());
         position = label_end;
     }
     Ok(labels.join("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name_wire(name: &str) -> Vec<u8> {
+        let query = build_a_query(0, name).unwrap();
+        query[12..query.len() - 4].to_vec()
+    }
+
+    fn answer(query: &[u8], records: &[(&str, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut wire = query.to_vec();
+        wire[2] = 0x81;
+        wire[3] = 0x80;
+        wire[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        for (owner, kind, value) in records {
+            wire.extend(name_wire(owner));
+            wire.extend_from_slice(&kind.to_be_bytes());
+            wire.extend_from_slice(&[0, 1, 0, 0, 0, 30]);
+            wire.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            wire.extend_from_slice(value);
+        }
+        wire
+    }
+
+    #[test]
+    fn сохраняет_цепочку_cname_из_запросов_a_и_aaaa() {
+        let origin = "service.example";
+        let first = "first.edge.example";
+        let second = "second.edge.example";
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let ip = ip.parse::<IpAddr>().unwrap();
+            let (kind, raw) = match ip {
+                IpAddr::V4(ip) => (1, ip.octets().to_vec()),
+                IpAddr::V6(ip) => (28, ip.octets().to_vec()),
+            };
+            let query = build_address_query(19, origin, kind).unwrap();
+            let wire = answer(
+                &query,
+                &[
+                    (second, kind, raw.clone()),
+                    ("unrelated.example", 5, name_wire("not-an-alias.example")),
+                    ("unrelated.example", kind, raw),
+                    (first, 5, name_wire(second)),
+                    (origin, 5, name_wire(first)),
+                ],
+            );
+            assert_eq!(
+                parse_address_reply_with_aliases(&wire, &query, origin),
+                Ok(AddressReply {
+                    addresses: vec![ip],
+                    aliases: vec![first.into(), second.into()],
+                })
+            );
+            assert_eq!(parse_address_reply(&wire, &query, origin), Ok(vec![ip]));
+        }
+    }
+
+    #[test]
+    fn не_учитывает_циклические_и_неоднозначные_связи_cname() {
+        let origin = "service.example";
+        let target = "edge.example";
+        let query = build_a_query(19, origin).unwrap();
+        for records in [
+            vec![
+                (origin, 5, name_wire(target)),
+                (target, 5, name_wire(origin)),
+            ],
+            vec![
+                (origin, 5, name_wire(target)),
+                (origin, 5, name_wire("other.example")),
+            ],
+            vec![
+                (origin, 5, name_wire(target)),
+                (origin, 1, vec![192, 0, 2, 1]),
+            ],
+        ] {
+            assert_eq!(
+                parse_address_reply_with_aliases(&answer(&query, &records), &query, origin),
+                Err(DnsError::Malformed)
+            );
+        }
+    }
 }

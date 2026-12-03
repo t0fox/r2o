@@ -38,7 +38,6 @@ pub const META_HOSTS: &[&str] = &[
     "graph.instagram.com",
     "api.instagram.com",
     "i.instagram.com",
-    "instagram.c10r.instagram.com",
     "static.cdninstagram.com",
     "scontent.cdninstagram.com",
     "static.xx.fbcdn.net",
@@ -53,18 +52,12 @@ pub const META_HOSTS: &[&str] = &[
     "pps.whatsapp.net",
 ];
 
-/// Возвращает имя, которому должен соответствовать сертификат.
-/// `instagram.c10r.instagram.com` — единственный alias с отдельным именем.
+/// Возвращает точное имя HTTPS-сервиса из списка для ручной проверки.
 pub fn certificate_name(host: &str) -> Option<&'static str> {
-    META_HOSTS.iter().find(|&&candidate| candidate == host)?;
-    Some(if host == "instagram.c10r.instagram.com" {
-        "instagram.com"
-    } else {
-        META_HOSTS
-            .iter()
-            .copied()
-            .find(|&candidate| candidate == host)?
-    })
+    META_HOSTS
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == host)
 }
 
 /// Подключается к IPv4:443 с нейтральным SNI, но проверяет сертификат для `host`.
@@ -103,14 +96,17 @@ impl MetaTls {
         })
     }
 
-    pub async fn check(&self, host: &str, peer: SocketAddr) -> Result<MetaEdgeEvidence, String> {
+    pub async fn check(&self, service: &str, peer: SocketAddr) -> Result<MetaEdgeEvidence, String> {
         // На сетях с DPI точный SNI режется, а сертификат можно проверить и
         // с нейтральным SNI, привязав его к точному имени. Нейтральная
         // проверка идёт первой, точный SNI остаётся запасным путём.
-        match self.check_with(host, peer, NEUTRAL_SNI, Some(host)).await {
+        match self
+            .check_with(service, peer, NEUTRAL_SNI, Some(service))
+            .await
+        {
             Ok(evidence) => Ok(evidence),
             Err(neutral) => self
-                .check_with(host, peer, host, None)
+                .check_with(service, peer, service, None)
                 .await
                 .map_err(|exact| format!("{neutral}; проверка с точным SNI: {exact}")),
         }
@@ -349,7 +345,7 @@ mod tests {
     use super::*;
     use rcgen::generate_simple_self_signed;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
@@ -377,12 +373,9 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_maps_the_c10r_alias_to_instagram_certificate_name() {
+    fn список_ручных_проверок_содержит_исходное_https_имя() {
         assert_eq!(certificate_name("instagram.com"), Some("instagram.com"));
-        assert_eq!(
-            certificate_name("instagram.c10r.instagram.com"),
-            Some("instagram.com")
-        );
+        assert_eq!(certificate_name("instagram.c10r.instagram.com"), None);
         assert_eq!(certificate_name("example.com"), None);
         assert_eq!(certificate_name("Instagram.com"), None);
     }
@@ -417,28 +410,34 @@ mod tests {
     /// Сервер с захватом SNI из ClientHello до проверки сертификата.
     async fn sni_capture_server(
         server_config: Arc<rustls::ServerConfig>,
-    ) -> (SocketAddr, tokio::task::JoinHandle<Option<String>>) {
-        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-            .await
-            .unwrap();
+        ip: IpAddr,
+        attempts: usize,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.ok()?;
-            let acceptor =
-                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
-            tokio::pin!(acceptor);
-            let start = acceptor.as_mut().await.ok()?;
-            let sni = start.client_hello().server_name().map(str::to_owned);
-            // Для неверного имени/CA клиент прерывает рукопожатие; сервер
-            // должен лишь зафиксировать SNI и не зависнуть.
-            let _ = start.into_stream(server_config).await;
-            sni
+            let mut names = Vec::new();
+            for _ in 0..attempts {
+                let (stream, _) = timeout(TOTAL_TIMEOUT, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let start = tokio_rustls::LazyConfigAcceptor::new(
+                    rustls::server::Acceptor::default(),
+                    stream,
+                )
+                .await
+                .unwrap();
+                names.extend(start.client_hello().server_name().map(str::to_owned));
+                let _ = start.into_stream(Arc::clone(&server_config)).await;
+            }
+            names
         });
         (address, handle)
     }
 
     #[tokio::test]
-    async fn protection_verifies_exact_certificate_name_with_neutral_sni() {
+    async fn ipv4_и_ipv6_проверяют_сертификат_исходного_сервиса() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (ca, leaf, key) = test_certificate("www.threads.com");
         let config = Arc::new(
@@ -448,12 +447,22 @@ mod tests {
                 .unwrap(),
         );
         let client = MetaTls::new(Some(&ca)).unwrap();
-        let (endpoint, sni) = sni_capture_server(config.clone()).await;
-        client.check("www.threads.com", endpoint).await.unwrap();
-        assert_eq!(sni.await.unwrap().as_deref(), Some(NEUTRAL_SNI));
-        let (endpoint, sni) = sni_capture_server(config).await;
-        assert!(client.check("www.threads.net", endpoint).await.is_err());
-        assert_eq!(sni.await.unwrap().as_deref(), Some(NEUTRAL_SNI));
+        for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
+            let (endpoint, sni) = sni_capture_server(config.clone(), ip, 1).await;
+            client.check("www.threads.com", endpoint).await.unwrap();
+            assert_eq!(sni.await.unwrap(), [NEUTRAL_SNI]);
+
+            // Доверенный сертификат покрывает другое имя, поэтому оба прохода
+            // должны отвергнуть его для исходного HTTPS-сервиса.
+            let (endpoint, sni) = sni_capture_server(config.clone(), ip, 2).await;
+            let error = client
+                .check("www.threads.net", endpoint)
+                .await
+                .err()
+                .unwrap();
+            assert!(error.contains("certificate not valid for name"), "{error}");
+            assert_eq!(sni.await.unwrap(), [NEUTRAL_SNI, "www.threads.net"]);
+        }
         std::fs::remove_file(ca).unwrap();
     }
 

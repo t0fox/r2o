@@ -217,6 +217,15 @@ struct MetaFamily {
     dns_ok: usize,
     verified_domains: usize,
     checked_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dns_aliases: Vec<MetaDnsAlias>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct MetaDnsAlias {
+    service: String,
+    family: u8,
+    targets: Vec<String>,
 }
 
 pub(super) fn meta_result(state: &Path) -> Option<MetaResult> {

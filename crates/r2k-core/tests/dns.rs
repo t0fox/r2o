@@ -51,9 +51,9 @@ fn parses_and_deduplicates_a_answers() {
 fn follows_cname_in_the_same_dns_reply() {
     let query = build_a_query(0x1234, "example.com").unwrap();
     let mut message = answer_header(&query, 2);
-    let target_offset = message.len();
     message.extend_from_slice(&0xc00cu16.to_be_bytes());
     message.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 30, 0, 17]);
+    let target_offset = message.len();
     message.extend_from_slice(&[
         3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
     ]);
@@ -63,6 +63,9 @@ fn follows_cname_in_the_same_dns_reply() {
         parse_a_reply(&message, &query, "example.com").unwrap(),
         [Ipv4Addr::new(203, 0, 113, 9)]
     );
+    let reply =
+        r2k_core::dns::parse_address_reply_with_aliases(&message, &query, "example.com").unwrap();
+    assert_eq!(reply.aliases, ["www.example.com"]);
 }
 
 #[test]

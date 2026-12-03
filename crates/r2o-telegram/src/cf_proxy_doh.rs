@@ -17,8 +17,8 @@ use crate::outbound::OutboundConnector;
 
 /// C `TG_ROUTE_DOH_TIMEOUT_MS`: deadline одного DoH-запроса.
 const DOH_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-/// Верхняя граница всего DoH-этапа: 4 endpoint × (A + AAAA) × 2 c.
-const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(16);
+/// Верхняя граница последовательных запросов A и AAAA к доступным резолверам.
+const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(DOH_ENDPOINTS.len() as u64 * 4);
 const CF_DNS_TIMEOUT: Duration = Duration::from_millis(500);
 const CF_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CF_DNS_CACHE_ENTRIES: usize = 256;
@@ -48,11 +48,6 @@ const DOH_ENDPOINTS: &[DohEndpoint] = &[
     DohEndpoint {
         host: "cloudflare-dns.com",
         ip: "1.1.1.1",
-        http2: false,
-    },
-    DohEndpoint {
-        host: "dns.google",
-        ip: "8.8.8.8",
         http2: false,
     },
     DohEndpoint {
@@ -445,29 +440,48 @@ pub(crate) async fn protected_address_lookup(
     domain: &str,
     tls: &DohTls,
 ) -> Vec<(IpAddr, &'static str)> {
+    let replies = protected_address_replies(domain, tls).await;
+    interleave_addresses(&replies)
+}
+
+pub(crate) struct ProtectedReply {
+    pub resolver: &'static str,
+    pub ipv6: bool,
+    pub answer: r2k_core::dns::AddressReply,
+}
+
+pub(crate) async fn protected_address_replies(domain: &str, tls: &DohTls) -> Vec<ProtectedReply> {
     let outbound = OutboundConnector::direct();
-    let replies = futures_util::future::join_all(DOH_ENDPOINTS.iter().flat_map(|endpoint| {
+    futures_util::future::join_all(DOH_ENDPOINTS.iter().flat_map(|endpoint| {
         let outbound = &outbound;
         [1, 28].map(move |qtype| async move {
-            let parsed = async {
-                let query =
-                    r2k_core::dns::build_address_query(rand::random(), domain, qtype).ok()?;
-                let wire = query_wire(tls, endpoint, &query, outbound).await.ok()?;
-                r2k_core::dns::parse_address_reply(&wire, &query, domain).ok()
-            };
-            (endpoint.host, parsed.await.unwrap_or_default())
+            let query = r2k_core::dns::build_address_query(rand::random(), domain, qtype).ok()?;
+            let wire = query_wire(tls, endpoint, &query, outbound).await.ok()?;
+            let answer =
+                r2k_core::dns::parse_address_reply_with_aliases(&wire, &query, domain).ok()?;
+            Some(ProtectedReply {
+                resolver: endpoint.host,
+                ipv6: qtype == 28,
+                answer,
+            })
         })
     }))
-    .await;
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+pub(crate) fn interleave_addresses(replies: &[ProtectedReply]) -> Vec<(IpAddr, &'static str)> {
     // Каждый источник получает место в очереди до повторного адреса другого источника.
     let mut result = Vec::new();
     for i in 0..crate::doh_wire::MAX_ADDRESSES {
-        for (source, addresses) in &replies {
-            if let Some(ip) = addresses.get(i)
+        for reply in replies {
+            if let Some(ip) = reply.answer.addresses.get(i)
                 && is_usable_edge_ip(ip)
                 && !result.iter().any(|(found, _)| found == ip)
             {
-                result.push((*ip, *source));
+                result.push((*ip, reply.resolver));
             }
         }
     }
@@ -561,8 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn doh_endpoint_order_and_transport_match_d2o() {
-        // Зафиксированный порядок и h1/h2 из C `doh_endpoints`.
+    fn doh_сохраняет_порядок_и_транспорт_доступных_резолверов() {
         assert_eq!(
             super::DOH_ENDPOINTS
                 .iter()
@@ -571,12 +584,11 @@ mod tests {
             [
                 ("d.webshiftvpn.ru", "31.31.207.68", true),
                 ("cloudflare-dns.com", "1.1.1.1", false),
-                ("dns.google", "8.8.8.8", false),
                 ("dns.sb", "185.222.222.222", true),
             ]
         );
         assert_eq!(super::DOH_REQUEST_TIMEOUT, Duration::from_secs(2));
-        assert_eq!(super::DOH_TOTAL_TIMEOUT, Duration::from_secs(16));
+        assert_eq!(super::DOH_TOTAL_TIMEOUT, Duration::from_secs(12));
     }
 
     #[tokio::test]

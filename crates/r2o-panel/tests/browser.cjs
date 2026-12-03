@@ -343,6 +343,7 @@ esac
       { product: "instagram", checked: 6, verified_domains: 5, domains: 12, dns_ok: 5, ipv4: 3, ipv6: 2, pinned: 1,
         checked_at: metaTime,
         local_dns: { host: "i.instagram.com", status: "получены адреса Meta" },
+        dns_aliases: [{ service: "i.instagram.com", family: 6, targets: ["first.edge.instagram.com", "second.edge.instagram.com"] }],
         last_failure: { host: "failed.instagram.com", at: metaTime, detail: metaCertificateError },
         sample: [
           { host: "i.instagram.com", address: { ip: "2a03:2880::1", asn: 32934, result: "TLS подтверждён · HTTP 404", verified_at: metaTime, checked_at: metaTime } },
@@ -735,7 +736,8 @@ esac
   const metaDetails = "[data-family=instagram] .meta-detail-body";
   const metaLastFailure = metaDetails + " .meta-technical[data-key='last-failure']";
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("${metaDetails} h3"), el => el.textContent)`),
-    ["Локальный DNS", "Последний сбой", "Примеры проверок"]);
+    ["Локальный DNS", "DNS-алиасы", "Последний сбой", "Примеры проверок"]);
+  assert.match(await evaluate(`document.querySelector("${metaDetails}").innerText`), /first\.edge\.instagram\.com → second\.edge\.instagram\.com/);
   assert.match(await evaluate(`document.querySelector("${metaDetails}").innerText`), /2a03:2880::1 · AS32934 · HTTP 404/);
   assert.match(await evaluate(`document.querySelector("${metaDetails}").innerText`), /Сертификат не соответствует имени/);
   assert.doesNotMatch(await evaluate(`document.querySelector("${metaDetails}").innerText`), /certificate not valid/);

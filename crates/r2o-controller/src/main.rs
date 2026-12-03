@@ -1113,7 +1113,13 @@ fn run(arguments: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
                 if r2k_core::meta::product(name).is_some() {
                     result.insert(
                         name,
-                        r2o_controller::dns_health::meta_address_fallback(name).await,
+                        r2o_controller::dns_health::meta_address_fallback(name)
+                            .await
+                            .into_iter()
+                            .map(|(ipv6, answer, resolver)| {
+                                (ipv6, answer.addresses, answer.aliases, resolver)
+                            })
+                            .collect::<Vec<_>>(),
                     );
                 }
             }

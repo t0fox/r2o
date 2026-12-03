@@ -1811,7 +1811,7 @@ async fn probe_doq_wire(
     timeout: Duration,
     roots: Arc<RootCertStore>,
     question: Option<(&[u8], &str)>,
-) -> (DnsHealthResult, Vec<std::net::IpAddr>) {
+) -> (DnsHealthResult, r2k_core::dns::AddressReply) {
     let started = Instant::now();
     let mut result = DnsHealthResult::default();
     let endpoint = match trusted_quic_dns_endpoint(socket, b"doq", roots) {
@@ -1819,7 +1819,7 @@ async fn probe_doq_wire(
         Err(error) => {
             return (
                 result.fail(DnsHealthFailure::Local, format!("DoQ: {error}")),
-                Vec::new(),
+                r2k_core::dns::AddressReply::default(),
             );
         }
     };
@@ -1873,14 +1873,14 @@ async fn probe_doq_wire(
     })
     .await;
     endpoint.close(quinn::VarInt::from_u32(0), b"");
-    let mut addresses = Vec::new();
+    let mut answer = r2k_core::dns::AddressReply::default();
     match result_from_runtime {
         Ok(Ok((body, roundtrip))) => {
             let status = match question {
                 Some((query, name)) => {
-                    addresses =
-                        r2k_core::dns::parse_address_reply(&body, query, name).unwrap_or_default();
-                    if addresses.is_empty() {
+                    answer = r2k_core::dns::parse_address_reply_with_aliases(&body, query, name)
+                        .unwrap_or_default();
+                    if answer.addresses.is_empty() {
                         DnsMessageStatus::Invalid
                     } else {
                         DnsMessageStatus::Answer
@@ -1902,7 +1902,7 @@ async fn probe_doq_wire(
         Err(_) => result = result.fail(DnsHealthFailure::Network, "DoQ: истёк срок проверки"),
     }
     result.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-    (result, addresses)
+    (result, answer)
 }
 
 async fn probe_doh3_on(
@@ -2064,53 +2064,20 @@ fn frame_query(query: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Строгий A/AAAA fallback через те же DoT и DoQ транспорты, что и DNS recovery.
-pub async fn meta_address_fallback(name: &str) -> Vec<(std::net::IpAddr, &'static str)> {
-    use r2k_core::dns::{build_address_query, parse_address_reply};
+/// Строгий A/AAAA fallback с сохранением CNAME для исходного имени.
+pub async fn meta_address_fallback(
+    name: &str,
+) -> Vec<(bool, r2k_core::dns::AddressReply, &'static str)> {
+    use r2k_core::dns::build_address_query;
     use std::net::{Ipv4Addr, UdpSocket};
     if r2k_core::meta::product(name).is_none() {
         return Vec::new();
     }
-    let name_for_dot = name.to_owned();
-    let dot = tokio::task::spawn_blocking(move || -> Option<Vec<std::net::IpAddr>> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let address = SocketAddr::new(Ipv4Addr::new(8, 8, 8, 8).into(), 853);
-        let stream = connect_tcp(address, None, Duration::from_secs(3)).ok()?;
-        let mut tls = tls_connect(
-            stream,
-            "dns.google",
-            &[b"dot".to_vec()],
-            deadline,
-            dns_roots(),
-            None,
-        )
-        .ok()?;
-        let mut ips = Vec::new();
-        for (id, qtype) in [(1, 1), (2, 28)] {
-            let query = build_address_query(id, &name_for_dot, qtype).ok()?;
-            let reply = set_tcp_timeout(&tls.sock, deadline)
-                .and_then(|()| tls.write_all(&frame_query(&query)))
-                .and_then(|()| tls.flush())
-                .and_then(|()| read_dns_frame(&mut tls, deadline));
-            if let Ok(reply) = reply {
-                ips.extend(parse_address_reply(&reply, &query, &name_for_dot).unwrap_or_default());
-            } else {
-                break;
-            }
-        }
-        Some(ips)
-    });
     let quic_query = |qtype| async move {
-        let Ok(query) = build_address_query(0, name, qtype) else {
-            return Vec::new();
-        };
-        let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            return Vec::new();
-        };
-        if socket.set_nonblocking(true).is_err() {
-            return Vec::new();
-        }
-        probe_doq_wire(
+        let query = build_address_query(0, name, qtype).ok()?;
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        let (health, answer) = probe_doq_wire(
             socket,
             SocketAddr::new(Ipv4Addr::new(94, 140, 14, 140).into(), 853),
             "unfiltered.adguard-dns.com",
@@ -2118,21 +2085,13 @@ pub async fn meta_address_fallback(name: &str) -> Vec<(std::net::IpAddr, &'stati
             dns_roots(),
             Some((&query, name)),
         )
-        .await
-        .1
+        .await;
+        health
+            .dns_reply
+            .then_some((qtype == 28, answer, "doq:unfiltered.adguard-dns.com"))
     };
-    let (dot, ipv4, ipv6) = tokio::join!(dot, quic_query(1), quic_query(28));
-    ipv4.into_iter()
-        .chain(ipv6)
-        .map(|ip| (ip, "doq:unfiltered.adguard-dns.com"))
-        .chain(
-            dot.ok()
-                .flatten()
-                .into_iter()
-                .flatten()
-                .map(|ip| (ip, "dot:dns.google")),
-        )
-        .collect()
+    let (ipv4, ipv6) = tokio::join!(quic_query(1), quic_query(28));
+    [ipv4, ipv6].into_iter().flatten().collect()
 }
 
 /// Проверить DNS endpoint из конфигурации `dns_services`.
