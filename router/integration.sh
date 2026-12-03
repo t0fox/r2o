@@ -145,7 +145,8 @@ integration_save_recovery() (
     fi
     integration_directory "$ROOT/.integration" || return 1
     for integration_name in uninstall.sh integration.sh S99r2o r2o-firewall.sh \
-        r2o-tg-firewall.sh r2o-ppe-deoffload.sh r2o-remove-legacy-rt.sh; do
+        r2o-tg-firewall.sh r2o-ppe-deoffload.sh r2o-remove-legacy-rt.sh \
+        r2o-openwrt-usb-rps.sh r2o-ndm-usb-rps.sh; do
         integration_source=$integration_router/$integration_name
         integration_saved=$ROOT/.integration/$integration_name
         integration_regular "$integration_source" || continue

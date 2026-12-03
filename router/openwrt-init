@@ -73,15 +73,10 @@ usb_rps_refresh() {
 
 service_triggers() {
     procd_add_reload_trigger firewall
-    [ -r /etc/openwrt_release ] || return 0
-    case "$(sed -n 's/^DISTRIB_ARCH=//p' /etc/openwrt_release | tr -d "'\"")" in
-        mipsel|mipsel_*)
-            if command -v procd_add_raw_trigger >/dev/null 2>&1; then
-                # Штатный packet_steering получает событие раньше.
-                procd_add_raw_trigger 'interface.*' 2500 /etc/init.d/r2o usb_rps_refresh
-            fi
-            ;;
-    esac
+    if command -v procd_add_raw_trigger >/dev/null 2>&1; then
+        # Штатный packet_steering получает событие раньше.
+        procd_add_raw_trigger 'interface.*' 2500 /etc/init.d/r2o usb_rps_refresh
+    fi
 }
 
 reload_service() {

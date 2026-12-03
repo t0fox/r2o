@@ -2,15 +2,21 @@
 # Настройка очередей физического USB WAN для жизненного цикла R2O.
 
 USB_RPS_SYS=/sys
-USB_RPS_RELEASE=${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}
 USB_RPS_STATE=$RUNTIME/usb-rps
 USB_RPS_OPT_OUT=$ROOT/usb-rps.disabled
 USB_RPS_SUPERVISOR_DISABLED=$SUPERVISOR_DISABLED
 
-usb_rps_supported() {
-    [ -r "$USB_RPS_RELEASE" ] || return 1
-    case "$(sed -n 's/^DISTRIB_ARCH=//p' "$USB_RPS_RELEASE" | tr -d "'\"")" in
-        mipsel|mipsel_*) return 0 ;;
+usb_rps_platform() {
+    case "${R2O_PLATFORM:-}" in
+        openwrt|keenetic) printf '%s\n' "$R2O_PLATFORM" ;;
+        '')
+            if [ -d "$1" ] && [ -x "${R2O_ENTWARE_OPKG:-/opt/bin/opkg}" ]; then
+                printf 'keenetic\n'
+            elif [ -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ]; then
+                printf 'openwrt\n'
+            else
+                return 1
+            fi ;;
         *) return 1 ;;
     esac
 }
@@ -20,21 +26,31 @@ usb_rps_online_mask() {
     awk -F, '
         NR != 1 { exit 1 }
         {
+            highest = 0
             for (i = 1; i <= NF; i++) {
                 if ($i !~ /^[0-9]+(-[0-9]+)?$/) exit 1
                 n = split($i, range, "-")
                 first = range[1] + 0
                 last = n == 1 ? first : range[2] + 0
-                if (first > last || last > 31) exit 1
+                if (first > last || last > 65535) exit 1
                 for (cpu = first; cpu <= last; cpu++) {
                     if (seen[cpu]++) exit 1
-                    mask += 2 ^ cpu
+                    half = int(cpu / 16)
+                    words[half] += 2 ^ (cpu % 16)
+                    if (half > highest) highest = half
                     count++
                 }
             }
             if (count < 2) exit 1
-            printf "%x\n", mask
+            # Полуслова не переполняют форматирование awk на 32-битных системах.
+            group = int(highest / 2)
+            if (highest % 2) printf "%x%04x", words[highest], words[highest - 1]
+            else printf "%x", words[highest]
+            for (group--; group >= 0; group--)
+                printf ",%04x%04x", words[2 * group + 1], words[2 * group]
+            printf "\n"
         }
+        END { if (NR == 0) exit 1 }
     ' "$USB_RPS_SYS/devices/system/cpu/online"
 }
 
@@ -82,9 +98,21 @@ usb_rps_valid_queue() {
 }
 
 usb_rps_read_mask() {
-    mask=$(cat "$1" 2>/dev/null) || return 1
-    case "$mask" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
-    printf '%s\n' "$mask" | tr 'A-F' 'a-f' | sed 's/^0*//;s/^$/0/'
+    awk -F, '
+        NR != 1 { exit 1 }
+        {
+            for (i = 1; i <= NF; i++)
+                if ($i !~ /^[0-9a-fA-F]+$/ || length($i) > 8) exit 1
+            if (NF == 0) exit 1
+            for (i = 1; i < NF && $i ~ /^0+$/; i++) {}
+            sub(/^0+/, "", $i)
+            printf "%s", $i == "" ? "0" : tolower($i)
+            for (i++; i <= NF; i++)
+                printf ",%s%s", substr("00000000", 1, 8 - length($i)), tolower($i)
+            printf "\n"
+        }
+        END { if (NR == 0) exit 1 }
+    ' "$1" 2>/dev/null
 }
 
 usb_rps_reconcile() (
@@ -165,34 +193,106 @@ usb_rps_finish_pending() (
     rm -f "$pending"
 )
 
+usb_rps_hooks() (
+    [ "$USB_RPS_PLATFORM" = keenetic ] || return 0
+    integration_regular "$USB_RPS_HOOK" && integration_directory "$USB_RPS_NDM" || return 0
+    prepared=
+    trap '[ -z "$prepared" ] || rm -f "$prepared"' EXIT
+    trap 'exit 1' HUP INT TERM
+    rc=0
+    for dir in "$USB_RPS_NDM/wan.d" "$USB_RPS_NDM/iflayerchanged.d"; do
+        if [ "$1" = install ] && ! integration_exists "$dir"; then
+            mkdir -m 0755 "$dir" || { rc=1; continue; }
+        fi
+        integration_directory "$dir" || continue
+        hook=$dir/030-r2o-usb-rps.sh
+        if integration_exists "$hook"; then
+            if [ "$1" = remove ] && integration_regular "$hook" && cmp -s "$USB_RPS_HOOK" "$hook"; then
+                rm -f "$hook" || rc=1
+            fi
+            continue
+        fi
+        [ "$1" = install ] || continue
+        prepared=$(mktemp "$USB_RPS_NDM/.r2o-usb-rps.XXXXXX") || return 1
+        cat "$USB_RPS_HOOK" > "$prepared" && chmod 0755 "$prepared" || return 1
+        # Ссылка публикует готовый файл и не заменяет чужой обработчик.
+        ln -T "$prepared" "$hook" || rc=1
+        rm -f "$prepared" || return 1
+        prepared=
+    done
+    return "$rc"
+)
+
+usb_rps_wait_lock() {
+    [ "$1" != refresh ] && [ "$lock_attempts" -lt 5 ] || return 1
+    sleep 1 || return 1
+    lock_attempts=$((lock_attempts + 1))
+}
+
+usb_rps_directory_lock() {
+    lock_dir=$USB_RPS_STATE/lock.d
+    lock_tmp=$(mktemp -d "$USB_RPS_STATE/.lock.XXXXXX") || return 1
+    lock_owner=pid-$$-${lock_tmp##*.}
+    trap 'rm -f "$lock_tmp/$lock_owner" "$lock_dir/$lock_owner"; rmdir "$lock_tmp" "$lock_dir" 2>/dev/null || true' EXIT
+    trap 'exit 1' HUP INT TERM
+    : > "$lock_tmp/$lock_owner" || return 1
+    while ! mv -T "$lock_tmp" "$lock_dir" 2>/dev/null; do
+        for stale in "$lock_dir"/pid-*; do
+            [ -f "$stale" ] || continue
+            owner=${stale##*/pid-}
+            owner=${owner%%-*}
+            case "$owner" in ''|*[!0-9]*) continue ;; esac
+            kill -0 "$owner" 2>/dev/null && continue
+            rm -f "$stale" || continue
+            rmdir "$lock_dir" 2>/dev/null || true
+        done
+        # Публикуем каталог сразу с владельцем. Поздний rmdir чужой каталог не удалит.
+        if mv -T "$lock_tmp" "$lock_dir" 2>/dev/null; then
+            return 0
+        fi
+        usb_rps_wait_lock "$1" || return 1
+    done
+}
+
 usb_rps_run() (
     if [ "$1" = start ]; then
-        usb_rps_supported || return 0
         (umask 077; mkdir -p "$USB_RPS_STATE") || return 1
     fi
-    [ -d "$USB_RPS_STATE" ] && [ ! -L "$USB_RPS_STATE" ] || return 0
-    command -v flock >/dev/null 2>&1 || return 0
-    umask 077
-    exec 9> "$USB_RPS_STATE/lock" || return 1
-    case "$1" in
-        stop)
-            flock 9 || return 1
-            rm -f "$USB_RPS_STATE/active" || return 1 ;;
-        *)
-            flock -n 9 || return 0
-            [ ! -e "$USB_RPS_SUPERVISOR_DISABLED" ] || return 0
-            if [ "$1" = start ]; then
-                : > "$USB_RPS_STATE/active" || return 1
-            fi
-            [ -f "$USB_RPS_STATE/active" ] || return 0 ;;
-    esac
-    if [ "$1" = stop ] || [ -e "$USB_RPS_OPT_OUT" ] || ! usb_rps_supported; then
-        usb_rps_finish_pending || true
-        usb_rps_reconcile restore
+    if [ ! -e "$USB_RPS_STATE" ] && [ ! -L "$USB_RPS_STATE" ]; then
+        [ "$1" != stop ] || usb_rps_hooks remove
         return
     fi
+    [ -d "$USB_RPS_STATE" ] && [ ! -L "$USB_RPS_STATE" ] || return 1
+    umask 077
+    lock_attempts=0
+    # Entware на Keenetic не гарантирует наличие flock.
+    if [ "$USB_RPS_PLATFORM" = keenetic ] || ! command -v flock >/dev/null 2>&1; then
+        usb_rps_directory_lock "$1" || { [ "$1" = refresh ]; return; }
+    else
+        exec 9> "$USB_RPS_STATE/lock" || return 1
+        while ! flock -n 9; do
+            usb_rps_wait_lock "$1" || { [ "$1" = refresh ]; return; }
+        done
+    fi
+    if [ "$1" = stop ]; then
+        rm -f "$USB_RPS_STATE/active" || return 1
+    else
+        [ ! -e "$USB_RPS_SUPERVISOR_DISABLED" ] || return 0
+        [ "$1" != start ] || : > "$USB_RPS_STATE/active" || return 1
+        [ -f "$USB_RPS_STATE/active" ] || return 0
+    fi
+    if [ "$1" = stop ] || [ -e "$USB_RPS_OPT_OUT" ]; then
+        usb_rps_finish_pending || true
+        usb_rps_reconcile restore
+        usb_rps_hooks remove
+        return $?
+    fi
+    hooks_rc=0
+    usb_rps_hooks install || hooks_rc=1
     usb_rps_finish_pending || return 1
     usb_rps_reconcile prune
-    wanted=$(usb_rps_online_mask) || return 0
-    usb_rps_apply "$wanted"
+    if wanted=$(usb_rps_online_mask); then
+        usb_rps_apply "$wanted" || return 1
+    fi
+    return "$hooks_rc"
 )

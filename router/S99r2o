@@ -136,6 +136,27 @@ if [ "${ACTION:-}" = includes ] || [ "${1:-}" = firewall-heal ]; then
     exec "$FIREWALL" event
 fi
 
+r2o_usb_rps_action() (
+    [ -r "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh" ] || return 0
+    # shellcheck source=router/r2o-openwrt-usb-rps.sh
+    . "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh"
+    ndm_hook_dir=${R2O_NDM_DIR:-/opt/etc/ndm/netfilter.d}
+    USB_RPS_NDM=${R2O_NDM_PLATFORM_DIR:-${ndm_hook_dir%/*}}
+    USB_RPS_PLATFORM=$(usb_rps_platform "$USB_RPS_NDM") || return 0
+    if [ "$USB_RPS_PLATFORM" = keenetic ]; then
+        [ -r "$SCRIPT_DIR/integration.sh" ] || return 1
+        # shellcheck source=router/integration.sh
+        . "$SCRIPT_DIR/integration.sh"
+        USB_RPS_HOOK=$SCRIPT_DIR/r2o-ndm-usb-rps.sh
+    fi
+    usb_rps_run "$1"
+)
+
+case "${1:-}" in
+    usb-rps-refresh) r2o_usb_rps_action refresh || true; exit 0 ;;
+    heal) r2o_usb_rps_action refresh || true ;;
+esac
+
 say() { echo "r2o: $*"; }
 die() { say "$*" >&2; exit 1; }
 
@@ -610,21 +631,6 @@ queue_ready() {
 wait_queue() {
     wait_until 50 queue_ready "$1" "$2"
 }
-
-r2o_usb_rps_action() (
-    [ -r "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh" ] || return 0
-    case "${R2O_PLATFORM:-}" in
-        openwrt) ;;
-        '')
-            [ -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] || return 0
-            if [ -d /opt/etc/ndm ] && [ -x /opt/bin/opkg ]; then return 0; fi
-            ;;
-        *) return 0 ;;
-    esac
-    # shellcheck source=router/r2o-openwrt-usb-rps.sh
-    . "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh"
-    usb_rps_run "$1"
-)
 
 engine_stop() {
     r2o_usb_rps_action stop || true
@@ -1541,7 +1547,6 @@ case "${1:-}" in
     uninstall-stop) stop uninstall ;;
     restart) stop && start ;;
     supervise) supervise ;;
-    usb-rps-refresh) r2o_usb_rps_action refresh || true ;;
     status)
         shift
         if [ "${1:-}" = "--d2k" ]; then

@@ -18,7 +18,6 @@ sed \
     -e "s#/opt/etc/init.d/S99r2o#$SERVICE#g" \
     -e "s#/opt/r2o/r2o-manager#$MANAGER#g" \
     -e "s#/opt/r2o/config#$CONFIG#g" \
-    -e "s#/etc/openwrt_release#$TEMP/openwrt_release#g" \
     "$ROOT/router/openwrt-init" > "$TEST_INIT"
 
 EXTRA_COMMANDS=
@@ -40,7 +39,8 @@ SUPERVISOR_DISABLED=$TEMP/supervisor-disabled
 # shellcheck source=../router/r2o-openwrt-usb-rps.sh
 . "$ROOT/router/r2o-openwrt-usb-rps.sh"
 USB_RPS_SYS=$TEMP/sys
-USB_RPS_RELEASE=$TEMP/openwrt_release
+USB_RPS_PLATFORM=$(R2O_PLATFORM=openwrt usb_rps_platform "$TEMP/absent")
+[ "$USB_RPS_PLATFORM" = openwrt ] || fail "не распознана платформа OpenWrt"
 USB_RPS_STATE=$RUNTIME/rps-state
 USB_RPS_OPT_OUT=$TEMP/usb-rps.disabled
 case " $EXTRA_COMMANDS " in
@@ -120,19 +120,9 @@ rps_device vlan cdc_mbim 14 usb 10
 mkdir -p "$USB_RPS_SYS/class/net/cell_qmi/queues/rx-1"
 printf '00000002\n' > "$USB_RPS_SYS/class/net/cell_qmi/queues/rx-1/rps_cpus"
 
-printf "DISTRIB_ARCH='aarch64_cortex-a53'\n" > "$USB_RPS_RELEASE"
-start_service
-usb_rps_run start
-rps_check cell_mbim 0
-[ ! -e "$USB_RPS_STATE" ] || fail "создано состояние на другой архитектуре"
 : > "$CALLS"
 service_triggers
 grep -qx 'reload:firewall' "$CALLS" || fail "потерян существующий триггер firewall"
-if grep -q '^raw:' "$CALLS"; then fail "добавлен триггер на другой архитектуре"; fi
-
-printf "DISTRIB_ARCH='mipsel_24kc'\n" > "$USB_RPS_RELEASE"
-start_service
-service_triggers
 grep -qx 'raw:interface.\* 2500 /etc/init.d/r2o usb_rps_refresh' "$CALLS" || fail "пропущен триггер переподключения"
 usb_rps_refresh
 grep -qx 'service-usb-rps-refresh' "$CALLS" || fail "событие не передано активному адаптеру"
@@ -157,6 +147,13 @@ printf '0\n' > "$USB_RPS_SYS/class/net/cell_mbim/queues/rx-0/rps_cpus"
 usb_rps_run refresh
 rps_check cell_mbim d
 
+# Биты 31 и 63 форматируются и на 32-битном awk, а нулевые старшие группы не меняют владение.
+printf '0-1,33,63,64\n' > "$USB_RPS_SYS/devices/system/cpu/online"
+usb_rps_run refresh
+rps_check cell_mbim '1,80000002,00000003'
+printf '00000000,00000001,80000002,3\n' > "$USB_RPS_SYS/class/net/cell_mbim/queues/rx-0/rps_cpus"
+rps_check cell_mbim '1,80000002,00000003'
+
 # Явно изменённую маску R2O оставляет при отключении своей настройки.
 printf '4\n' > "$USB_RPS_SYS/class/net/cell_qmi/queues/rx-0/rps_cpus"
 : > "$USB_RPS_OPT_OUT"
@@ -167,6 +164,9 @@ rps_check cell_qmi 2 rx-1
 rm -f "$USB_RPS_OPT_OUT"
 
 printf '2\n' > "$USB_RPS_SYS/devices/system/cpu/online"
+usb_rps_run refresh
+rps_check cell_mbim 0
+: > "$USB_RPS_SYS/devices/system/cpu/online"
 usb_rps_run refresh
 rps_check cell_mbim 0
 printf '0-1\n' > "$USB_RPS_SYS/devices/system/cpu/online"
