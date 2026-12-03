@@ -5,6 +5,8 @@ RELEASE_ID=${2:?не задан идентификатор выпуска}
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 openssl pkeyutl -verify -pubin -inkey "$ROOT/crates/r2o-manager/release-public.pem" \
     -rawin -in "$DIR/latest.json" -sigfile "$DIR/latest.json.sig"
+openssl pkeyutl -verify -pubin -inkey "$ROOT/crates/r2o-manager/release-public.pem" \
+    -rawin -in "$DIR/r2o-source.sha256" -sigfile "$DIR/r2o-source.sha256.sig"
 
 if [ -e "$DIR/catalog.json" ] || [ -e "$DIR/catalog.json.sig" ]; then
     openssl pkeyutl -verify -pubin -inkey "$ROOT/crates/r2o-manager/release-public.pem" \
@@ -29,7 +31,9 @@ if catalog_path.exists() and json.loads(catalog_path.read_bytes())["releases"][0
 source_path = root / "r2o-source.tar.xz"
 with source_path.open("rb") as source:
     digest = hashlib.file_digest(source, "sha256").hexdigest()
-if (root / "r2o-source.sha256").read_text().split() != [digest, source_path.name]:
+if (root / "r2o-source.sha256").read_text().split() not in (
+    [digest, source_path.name], [digest, f"*{source_path.name}"]
+):
     raise SystemExit("контрольная сумма архива исходников не совпадает")
 commit = manifest["metadata"]["commit"]
 with tarfile.open(source_path, "r:xz") as source:

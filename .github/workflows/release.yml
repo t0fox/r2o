@@ -258,6 +258,8 @@ jobs:
             -in "$out/latest.json" -out "$out/latest.json.sig"
           openssl pkeyutl -verify -pubin -inkey crates/r2o-manager/release-public.pem \
             -rawin -in "$out/latest.json" -sigfile "$out/latest.json.sig"
+          openssl pkeyutl -sign -inkey "$key" -rawin \
+            -in "$out/r2o-source.sha256" -out "$out/r2o-source.sha256.sig"
           old_catalog="$RUNNER_TEMP/previous-catalog.json"
           published="$RUNNER_TEMP/published-update-tags.txt"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -307,7 +309,7 @@ jobs:
             "${target[@]}" -f name="$TITLE" -F "body=@$notes")
           release_id=$(printf '%s' "$response" | python3 -c \
             'import json,sys; print(json.load(sys.stdin)["id"])')
-          for asset in "$out"/r2o-*.tar.gz "$out"/latest.json* "$out"/catalog.json* "$out"/r2o-source.tar.xz "$out"/r2o-source.sha256; do
+          for asset in "$out"/r2o-*.tar.gz "$out"/latest.json* "$out"/catalog.json* "$out"/r2o-source.tar.xz "$out"/r2o-source.sha256*; do
             name=$(basename "$asset")
             curl -fsS --retry 3 -X POST \
               -H "Authorization: Bearer $GH_TOKEN" \
@@ -331,7 +333,7 @@ jobs:
           if [ -n "$R2O_R2_PUBLIC_URL" ]; then
             : "${R2O_R2_ENDPOINT:?}" "${R2O_R2_BUCKET:?}" "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}"
             mirror="s3://$R2O_R2_BUCKET/$RELEASE_ID"
-            for asset in "$verify"/r2o-*.tar.gz "$verify"/latest.json* "$verify"/catalog.json* "$verify"/r2o-source.tar.xz "$verify"/r2o-source.sha256; do
+            for asset in "$verify"/r2o-*.tar.gz "$verify"/latest.json* "$verify"/catalog.json* "$verify"/r2o-source.tar.xz "$verify"/r2o-source.sha256*; do
               name=$(basename "$asset")
               aws --endpoint-url "$R2O_R2_ENDPOINT" s3 cp --only-show-errors "$asset" "$mirror/$name"
               curl -fsSL --max-time 120 --retry 3 -o "$RUNNER_TEMP/r2-object" "${R2O_R2_PUBLIC_URL%/}/$RELEASE_ID/$name"

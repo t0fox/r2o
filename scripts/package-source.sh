@@ -8,7 +8,7 @@ ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
-git -C "$ROOT" archive --format=tar --prefix=r2o-source/ "$RELEASE_SHA" > "$WORK/tree.tar"
+git -c core.autocrlf=false -C "$ROOT" archive --format=tar --prefix=r2o-source/ "$RELEASE_SHA" > "$WORK/tree.tar"
 tar -xf "$WORK/tree.tar" -C "$WORK"
 cd "$WORK/r2o-source"
 printf '%s\n' "$RELEASE_SHA" > SOURCE_COMMIT

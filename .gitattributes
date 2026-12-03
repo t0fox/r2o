@@ -45,6 +45,9 @@ scripts/**/*.py -linguist-detectable
 tools/**/*.py -linguist-detectable
 tools/**/*.mjs -linguist-detectable
 
+# Release packages verify the license text against the source archive.
+LICENSE text eol=lf
+
 # Embedded text resources are read by include_str! and must keep LF on every host.
 crates/r2o-datapath/src/platform/firewall.nft text eol=lf
 crates/r2o-controller/src/profiles/*.hex text eol=lf
