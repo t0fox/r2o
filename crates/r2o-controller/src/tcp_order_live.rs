@@ -155,7 +155,7 @@ fn tcp_order_nfq_lifecycle() {
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(0);
     assert!(ready_events <= 16);
-    let (text, fetch, mut client) = std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| {
         let catalog_path = &path;
         let service = scope.spawn(move || {
             let mut client = ControlClient::connect(socket).unwrap();
@@ -301,13 +301,32 @@ fn tcp_order_nfq_lifecycle() {
                 Some(recipe),
             );
             drop(commands);
-            return (text, fetch.unwrap(), service.join().unwrap());
+            return Some((text, fetch.unwrap(), service.join().unwrap()));
         }
         if mode == "without-recipe" {
             assert!(saved_recipe.is_none());
             assert_eq!(outcomes.lock().unwrap().diagnostics().recipe.lookups, 0);
         }
-        let mut tried = Vec::new();
+        let prior_forward = matches!(
+            mode.as_str(),
+            "skipped-forward" | "reverse-alone" | "forward-rejected" | "forward-other-route"
+        )
+        .then(|| experiment.control(false).unwrap());
+        let mut tried = prior_forward
+            .iter()
+            .map(|text| r2o_controller::r2o_fallback::tried_key(text))
+            .collect();
+        let recipe_rejection = prior_forward
+            .as_deref()
+            .and_then(|text| match mode.as_str() {
+                "forward-rejected" => Some((text, lookup_route().unwrap())),
+                "forward-other-route" => {
+                    let mut scope = lookup_route().unwrap();
+                    scope.path[0] ^= 1;
+                    Some((text, scope))
+                }
+                _ => None,
+            });
         let result = r2o_run_tcp_order_experiment(
             &target,
             &experiment,
@@ -321,14 +340,40 @@ fn tcp_order_nfq_lifecycle() {
             &begin,
             &record,
             &mut tried,
+            recipe_rejection,
             3,
             &mut probes,
         );
         drop(commands);
         let client = service.join().unwrap();
+        if prior_forward.is_some() {
+            let expected_probes = if mode == "forward-rejected" { 2 } else { 1 };
+            assert_eq!(
+                probes, expected_probes,
+                "без доказательства forward допустим только reverse"
+            );
+            match mode.as_str() {
+                "reverse-alone" | "forward-rejected" => {
+                    let (text, fetch, _) = result.expect("ожидался полный HTTPS");
+                    let order = if mode == "reverse-alone" {
+                        "2,1"
+                    } else {
+                        "1,3,2"
+                    };
+                    assert!(text.contains(&format!("order {order}")));
+                    assert_eq!(fetch.body_bytes, 9);
+                }
+                _ => assert!(result.is_none()),
+            }
+            println!("TCP order: {mode}, {probes} probes");
+            return None;
+        }
         let (text, fetch, _recipe) = result.expect("exact executed plan and full HTTPS proof");
-        (text, fetch, client)
+        Some((text, fetch, client))
     });
+    let Some((text, fetch, mut client)) = result else {
+        return;
+    };
     if new_target {
         assert_eq!(probes, if mode == "recipe" { 2 } else { 3 });
         let diagnostics = outcomes.lock().unwrap().diagnostics();

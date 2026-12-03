@@ -12172,6 +12172,7 @@ fn r2o_run_tcp_order_experiment(
     begin_attempt: &dyn Fn() -> Option<discovery_outcomes::ProbeScope>,
     record_attempt: &R2oOrderAttemptRecorder<'_>,
     tried: &mut Vec<u64>,
+    recipe_rejection: Option<(&str, discovery_outcomes::ProbeScope)>,
     max_probes: usize,
     probes: &mut usize,
 ) -> Option<(
@@ -12182,6 +12183,9 @@ fn r2o_run_tcp_order_experiment(
     use r2o_controller::tcp_order::Order;
     let destination = target.endpoint.parse().ok()?;
     let encoding = r2o_controller::fetch::r2o_d2o_verification_encoding(probe_path);
+    let mut strict_failures = 0;
+    let mut previous_control_route = None;
+    let mut recipe_failure_route = None;
     for (index, name, order) in [
         (0, "forward", Order::Forward),
         (1, "reverse", Order::Reverse),
@@ -12193,6 +12197,7 @@ fn r2o_run_tcp_order_experiment(
         let now = std::time::Instant::now();
         if cancel.load(Ordering::Relaxed)
             || deadline.saturating_duration_since(now) < std::time::Duration::from_secs(10)
+            || (order == Order::Mixed && strict_failures != 2)
         {
             return None;
         }
@@ -12201,14 +12206,31 @@ fn r2o_run_tcp_order_experiment(
         } else {
             experiment.control(index == 1)?
         };
-        // Одинаковый текст уже проверялся в этом поиске: не тратим пробу повторно.
+        // Запись в tried означает расход попытки. Зачесть отказ можно
+        // только для точного текста рецепта, проверенного в этой задаче.
         let key = r2o_controller::r2o_fallback::tried_key(&text);
         if tried.contains(&key) {
+            if order != Order::Mixed
+                && let Some((rejected_text, scope)) = recipe_rejection
+                && rejected_text == text
+                && (order == Order::Forward || previous_control_route == Some(scope))
+            {
+                strict_failures += 1;
+                recipe_failure_route = Some(scope);
+            }
             println!(
-                "TCP order {} {}: {name} already measured in this search",
+                "TCP order {} {}: {name} already attempted in this search",
                 target.host, destination
             );
             continue;
+        }
+        let route_before = begin_attempt();
+        if recipe_failure_route.is_some_and(|scope| route_before != Some(scope)) {
+            if order == Order::Mixed {
+                return None;
+            }
+            strict_failures -= 1;
+            recipe_failure_route = None;
         }
         *probes += 1;
         let candidate = r2o_prepare_discovery_candidate(target, &text).ok()?;
@@ -12216,7 +12238,6 @@ fn r2o_run_tcp_order_experiment(
             "TCP order {} {}: built {name}, plan={:02x?}",
             target.host, destination, candidate.plan_id
         );
-        let route_before = begin_attempt();
         let started = std::time::Instant::now();
         let before = dropped_events.load(Ordering::Relaxed) as u32;
         let (result, applied, established, _) = r2o_family_recovery_sibling_trial_with_ech_state(
@@ -12277,6 +12298,8 @@ fn r2o_run_tcp_order_experiment(
             );
             return None;
         }
+        strict_failures += 1;
+        previous_control_route = route_before;
         println!(
             "TCP order {} {}: {name} applied, exchange failed",
             target.host, destination
@@ -21480,6 +21503,7 @@ group_block_proven: false,
                         note_selection(recipe_use::Path::Measured, trace);
                         preferred
                     };
+                    let mut recipe_rejection = None;
                     if let Some((recipe, recipe_text, recipe_route)) = preferred_recipe {
                         runner_searches
                             .lock()
@@ -21553,20 +21577,23 @@ group_block_proven: false,
                             discovery_tried
                                 .push(r2o_controller::r2o_fallback::tried_key(&recipe_text));
                         }
-                        if learn_tls && let Some(id) = r2o_catalog_plan_id(&recipe_text) {
-                            record_attempt(
-                                &id,
-                                &recipe_text,
-                                &recipe_result,
-                                recipe_applied,
-                                recipe_evidence,
-                                recipe_attempts,
-                                attempt_started,
-                                Some(recipe_route),
-                                Some(recipe),
-                                true,
-                            );
-                        }
+                        let recorded_recipe_route =
+                            if learn_tls && let Some(id) = r2o_catalog_plan_id(&recipe_text) {
+                                record_attempt(
+                                    &id,
+                                    &recipe_text,
+                                    &recipe_result,
+                                    recipe_applied,
+                                    recipe_evidence,
+                                    recipe_attempts,
+                                    attempt_started,
+                                    Some(recipe_route),
+                                    Some(recipe),
+                                    true,
+                                )
+                            } else {
+                                None
+                            };
                         let mut recipe_trial = r2o_recipe_trial_result(
                             &recipe_result,
                             recipe_applied,
@@ -21643,6 +21670,10 @@ group_block_proven: false,
                             recipe_use::Path::Measured,
                             R2oRecipeProgress::Trial(recipe_trial),
                         );
+                        if recipe_attempts == 1 && recipe_trial.outcome == ResultKind::Rejected {
+                            recipe_rejection =
+                                recorded_recipe_route.map(|scope| (recipe_text, scope));
+                        }
                     }
                     if r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls) >= 3
                         && let Some(experiment) =
@@ -21690,6 +21721,9 @@ group_block_proven: false,
                             &begin_attempt,
                             &record_order_attempt,
                             &mut discovery_tried,
+                            recipe_rejection
+                                .as_ref()
+                                .map(|(text, scope)| (text.as_str(), *scope)),
                             r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
                             &mut order_probes,
                         );

@@ -108,7 +108,9 @@ lan = ('-new', new[-1][1], 'lan')
 recipe = [new[-1], ('-new', new[-1][1], None), lan]
 control = new + [lan]
 followups = recipe + control if sys.argv[3] == 'recipe-first' else control + recipe
+reverse_only = ('', old[1][1], True)
 expected_cases = old + [old[-1], ('', [0, cut], True)] + followups
+expected_cases += [old[1], reverse_only, old[1], old[2], old[1]]
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(work / 'cert.pem', work / 'key.pem')
 with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800)) as trace, socket.socket() as listener:
@@ -226,6 +228,11 @@ else
     run_followup without-recipe
     run_followup recipe
 fi
+for phase in skipped-forward reverse-alone forward-rejected forward-other-route; do
+    start_datapath "$phase"
+    run_phase "$phase"
+    stop_datapath
+done
 wait "$server"
 server=
 cat "$work/server.log"
