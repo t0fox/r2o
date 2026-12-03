@@ -81,6 +81,40 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertEqual(summaries, {current[:12]: [f"- {SECOND}"]})
         self.assertEqual(metadata, {current[:12]: [".changes/new.json"]})
 
+    def test_prune_removes_only_unchanged_published_fragments(self):
+        self.fragment("released[1]")
+        self.fragment("edited")
+        self.fragment("already-removed")
+        self.write(".changes/nested/example.json", "{}")
+        self.write(".changes/README.md", "Формат записей.")
+        release = self.commit("published source")
+        self.git("rm", ".changes/already-removed.json")
+        self.fragment("edited", [SECOND])
+        self.fragment("new", [SECOND])
+        self.commit("new source after release")
+
+        self.assertEqual(notes.prune_released_fragments(release), 1)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), ".changes/released[1].json")
+        self.assertEqual(set(path.name for path in (self.root / ".changes").iterdir()),
+                         {"edited.json", "new.json", "nested", "README.md"})
+        self.git("commit", "-qm", "cleanup")
+        self.assertEqual(notes.prune_released_fragments(release), 0)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_prune_refuses_dirty_fragments_and_unrelated_history(self):
+        self.fragment("released")
+        release = self.commit("published source")
+        self.fragment("released", [SECOND])
+        with self.assertRaisesRegex(ValueError, "должен быть чистым"):
+            notes.prune_released_fragments(release)
+        self.assertIn(SECOND, (self.root / ".changes/released.json").read_text(encoding="utf-8"))
+        self.git("restore", ".changes/released.json")
+        root = self.git("commit-tree", self.git("rev-parse", "HEAD^{tree}"), "-m", "new root")
+        self.git("switch", "--detach", root)
+        with self.assertRaisesRegex(ValueError, "отсутствует в текущей истории"):
+            notes.prune_released_fragments(release)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def test_explicit_backfill_belongs_only_to_named_product_commit(self):
         self.write("source.rs", "legacy product change\n")
         source = self.commit("fix(discovery): legacy product change")

@@ -70,6 +70,57 @@ def validate_fragment(fragment, component=None):
     return fragment
 
 
+def fragment_entries(commit):
+    entries = git("ls-tree", "-r", "-z", "-l", commit, "--", ".changes")
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        header, raw_path = entry.split(b"\t", 1)
+        path = raw_path.decode("utf-8")
+        parsed_path = PurePosixPath(path)
+        if parsed_path.parent == PurePosixPath(".changes") and parsed_path.suffix == ".json":
+            mode, kind, blob, size = header.split()
+            yield path, mode, kind, blob, size
+
+
+def prune_released_fragments(released):
+    """Подготовить удаление неизменившихся фрагментов из выпущенного дерева."""
+    if not COMMIT.fullmatch(released):
+        raise ValueError("нужен полный SHA опубликованного выпуска")
+    head = git("rev-parse", "HEAD").decode("ascii").strip()
+    ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", released, head])
+    if ancestor.returncode == 1:
+        raise ValueError("опубликованный выпуск отсутствует в текущей истории main")
+    ancestor.check_returncode()
+    if git("status", "--porcelain", "--untracked-files=normal", "--", ".changes"):
+        raise ValueError("каталог .changes должен быть чистым перед очисткой")
+
+    published = {
+        path: (mode, blob) for path, mode, kind, blob, _ in fragment_entries(released)
+        if kind == b"blob" and mode in {b"100644", b"100755"}
+    }
+    removal = [path for path, mode, kind, blob, _ in fragment_entries(head)
+               if kind == b"blob" and published.get(path) == (mode, blob)]
+    if removal:
+        subprocess.run(["git", "--literal-pathspecs", "rm", "--quiet",
+                        "--pathspec-from-file=-", "--pathspec-file-nul"],
+                       input=b"".join(path.encode("utf-8") + b"\0" for path in removal), check=True)
+    return len(removal)
+
+
+def load_reset_fragments(base, head):
+    """Взять новые фрагменты между независимыми опубликованным и текущим деревьями."""
+    published = {path for path, *_ in fragment_entries(base)}
+    for path, mode, kind, blob, size in fragment_entries(head):
+        if path in published:
+            continue
+        if mode not in {b"100644", b"100755"} or kind != b"blob" or int(size) > MAX_FRAGMENT_BYTES:
+            raise ValueError(f"{path}: ожидается обычный JSON-файл до 16 КиБ")
+        fragment = validate_fragment(parse_fragment(git("cat-file", "blob", blob.decode("ascii"))))
+        if "commit" not in fragment:
+            yield path, fragment
+
+
 def load_release_notes(revisions, head, changes):
     """Return ({change ID: bullet lines}, {change ID: source fragment paths}).
 
@@ -90,16 +141,7 @@ def load_release_notes(revisions, head, changes):
             if sha in commits:
                 by_commit[sha] = change
     summaries, metadata = {}, {}
-    entries = git("ls-tree", "-r", "-z", "-l", head, "--", ".changes")
-    for entry in entries.split(b"\0"):
-        if not entry:
-            continue
-        header, raw_path = entry.split(b"\t", 1)
-        path = raw_path.decode("utf-8")
-        parsed_path = PurePosixPath(path)
-        if parsed_path.parent != PurePosixPath(".changes") or parsed_path.suffix != ".json":
-            continue
-        mode, kind, blob, size = header.split()
+    for path, mode, kind, blob, size in fragment_entries(head):
         touched = bool(git("log", "-1", "--format=%H", revisions, "--", path).strip())
         current_source = False
         try:
@@ -168,8 +210,12 @@ def check_fragments(directory=Path(".changes")):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] != ["check"]:
-            raise ValueError("использование: release_notes.py check")
-        print(f"Проверено фрагментов описания выпуска: {check_fragments()}")
+        args = sys.argv[1:]
+        if args == ["check"]:
+            print(f"Проверено фрагментов описания выпуска: {check_fragments()}")
+        elif len(args) == 2 and args[0] == "prune":
+            print(f"Подготовлено к удалению опубликованных фрагментов: {prune_released_fragments(args[1])}")
+        else:
+            raise ValueError("использование: release_notes.py check | prune SHA")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"Некорректные заметки выпуска: {error}")

@@ -346,6 +346,36 @@ jobs:
             aws --endpoint-url "$R2O_R2_ENDPOINT" s3 cp --only-show-errors \
               --cache-control no-cache "$RUNNER_TEMP/r2-latest" "s3://$R2O_R2_BUCKET/latest"
           fi
+      - name: Удалить опубликованные фрагменты заметок из main
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          gh auth setup-git --hostname github.com
+          git fetch --no-tags origin "refs/tags/$RELEASE_ID"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SHA"
+          cleanup=$(mktemp -d "$RUNNER_TEMP/r2o-changes.XXXXXX")
+          git worktree add --detach "$cleanup" "$SHA"
+          for attempt in 1 2; do
+            git fetch --no-tags origin refs/heads/main
+            previous=$(git rev-parse FETCH_HEAD)
+            git -C "$cleanup" switch --detach "$previous"
+            (cd "$cleanup"; python3 -B "$GITHUB_WORKSPACE/scripts/release_notes.py" prune "$SHA")
+            if git -C "$cleanup" diff --cached --quiet -- .changes; then
+              exit 0
+            fi
+            git -C "$cleanup" -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'chore(release): убрать опубликованные фрагменты'
+            if git -C "$cleanup" push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            current=$(git ls-remote --heads origin refs/heads/main | cut -f1)
+            if [ -z "$current" ] || [ "$current" = "$previous" ]; then
+              exit 1
+            fi
+            echo "main обновилась во время очистки, попытка $attempt из 2"
+          done
+          exit 1
       - name: Ротация опубликованных выпусков (последние 15)
         id: retention
         continue-on-error: true

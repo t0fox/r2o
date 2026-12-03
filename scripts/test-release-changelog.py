@@ -69,6 +69,41 @@ class ChangelogTests(unittest.TestCase):
         self.assertEqual(result["source"], "manual")
         self.assertFalse(result["model_verified"])
 
+    def test_history_reset_uses_only_new_reviewed_fragments(self):
+        component = "Discovery и подключения"
+        previous = "Исправили старое подключение."
+        new = "Исправили новое подключение."
+        edited = "Обновили старую запись."
+        backfill = "Уточнили старое изменение."
+        with repository() as (git, commit):
+            def fragment(line, **extra):
+                return json.dumps({"component": component, "notes": [line], **extra}, ensure_ascii=False)
+
+            old = commit("old notes", ".changes/old.json", fragment(previous))
+            git("tag", "--force", "r2o-published", old)
+            commit("changed old path", ".changes/old.json", fragment(edited))
+            commit("new notes", ".changes/new.json", fragment(new))
+            commit("backfill", ".changes/backfill.json", fragment(backfill, commit=old))
+            commit("new behavior")
+            new_root = git("commit-tree", git("rev-parse", "HEAD^{tree}").strip(), "-m", "new root").strip()
+            self.assertFalse(changelog.needs_model("r2o-published", new_root))
+            with patch.object(changelog, "install", side_effect=AssertionError("модель не нужна")):
+                output = changelog.generate("", "r2o-published", new_root, Path("/unused"))
+
+        self.assertEqual(output["source"], "release-note-after-history-reset")
+        self.assertEqual(output["body"], f"### {component}\n\n- {new}")
+        self.assertEqual(output["coverage"]["changes"][0]["fragments"], [".changes/new.json"])
+
+    def test_history_reset_does_not_accept_a_diverging_branch(self):
+        with repository() as (git, commit):
+            common = git("rev-parse", "HEAD").strip()
+            published = commit("new release")
+            git("tag", "--force", "r2o-published", published)
+            git("switch", "--detach", common)
+            divergent = commit("other change")
+            with self.assertRaisesRegex(ValueError, "отсутствует в истории коммита"):
+                changelog.release_range("r2o-published", divergent)
+
     def test_generated_notes_require_complete_russian_bullets(self):
         self.assertEqual(changelog.validate_generated(f"\n{EXAMPLE}\n"), EXAMPLE)
         for bad in ("## Выпуск", "- Fixed a bug.", "- Исправили ⚠️.", "- Исправили",

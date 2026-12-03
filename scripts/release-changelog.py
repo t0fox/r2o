@@ -13,7 +13,7 @@ import tempfile
 import time
 import unicodedata
 
-from release_notes import load_release_notes
+from release_notes import load_release_notes, load_reset_fragments
 
 
 MODEL_URL = (
@@ -51,12 +51,24 @@ def git(*args):
     return subprocess.check_output(["git", *args], encoding="utf-8", errors="replace")
 
 
+class ReleaseHistoryReset(ValueError):
+    def __init__(self, base):
+        super().__init__("коммиты выпуска принадлежат разным историям")
+        self.base = base
+
+
 def release_range(base_tag, head):
     if not base_tag.startswith("r2o-") or not re.fullmatch(r"[0-9a-f]{40}", head):
         raise ValueError("некорректный тег или коммит выпуска")
     base = git("rev-parse", "--verify", f"refs/tags/{base_tag}^{{commit}}").strip()
-    if subprocess.run(["git", "merge-base", "--is-ancestor", base, head]).returncode:
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", base, head])
+    if ancestry.returncode == 1:
+        common = subprocess.run(["git", "merge-base", base, head], stdout=subprocess.DEVNULL)
+        if common.returncode == 1:
+            raise ReleaseHistoryReset(base)
+        common.check_returncode()
         raise ValueError("предыдущий опубликованный выпуск отсутствует в истории коммита")
+    ancestry.check_returncode()
     return f"{base}..{head}"
 
 
@@ -372,12 +384,35 @@ def result(body, source, model_verified=False, coverage=None):
             "model_verified": model_verified, "coverage": coverage or {}}
 
 
+def generate_after_history_reset(base, head):
+    revisions = f"{base}..{head}"
+    if not git("diff", "--name-only", revisions).strip():
+        return result(NO_CHANGES, "empty-diff")
+    if not git("diff", "--name-only", revisions, "--", *PRODUCT_PATHS).strip():
+        return result(INTERNAL_ONLY, "internal-only")
+    source = "release-note-after-history-reset"
+    changes, summaries = [], {}
+    for path, fragment in load_reset_fragments(base, head):
+        lines = [f"- {note}" for note in fragment["notes"]]
+        summaries[path] = lines
+        changes.append({"id": path, "commits": [head], "subject": path,
+                        "component": fragment["component"], "source": source,
+                        "notes": lines, "fragments": [path]})
+    if not changes:
+        raise ValueError("для первого выпуска после смены истории нужны новые фрагменты или ручные заметки")
+    body = render_body(changes, summaries)
+    return result(body, source, coverage={"range": revisions, "changes": changes})
+
+
 def generate(notes, base_tag, head, model):
     if notes:
         validate_manifest_notes(notes)
         return result(notes, "manual")
 
-    revisions = release_range(base_tag, head)
+    try:
+        revisions = release_range(base_tag, head)
+    except ReleaseHistoryReset as reset:
+        return generate_after_history_reset(reset.base, head)
     if not git("diff", "--name-only", revisions).strip():
         return result(NO_CHANGES, "empty-diff")
     changes, skipped = collect_changes(revisions)
@@ -451,7 +486,10 @@ def apply_notes(manifest, notes):
 
 
 def needs_model(base_tag, head):
-    revisions = release_range(base_tag, head)
+    try:
+        revisions = release_range(base_tag, head)
+    except ReleaseHistoryReset:
+        return False
     changes, _ = collect_changes(revisions)
     if not changes:
         return False
