@@ -2362,7 +2362,6 @@ mod app {
                     Vec::new()
                 };
                 let observations = r2o_conntrack_observations(
-                    Path::new(PROC_CONNTRACK_PATH),
                     tcp_probes
                         .iter()
                         .map(|probe| probe.tuple)
@@ -2370,6 +2369,16 @@ mod app {
                     |tuple| match conntrack.as_mut().filter(|_| ct_up) {
                         Some(client) => client.query_observation(tuple),
                         None => Err(io::ErrorKind::Unsupported.into()),
+                    },
+                    |unresolved| {
+                        let snapshot = R2oProcSnapshot::read(
+                            Path::new(PROC_CONNTRACK_PATH),
+                            unresolved.iter().copied(),
+                        );
+                        unresolved.into_iter().map(move |tuple| {
+                            let result = snapshot.get(&tuple);
+                            (tuple, result)
+                        })
                     },
                 );
                 for probe in tcp_probes {
@@ -5263,11 +5272,14 @@ mod app {
         R2O_HEALTH_LAST_MS.store(now_ms, Ordering::Relaxed);
     }
 
-    fn r2o_conntrack_observations(
-        path: &Path,
+    fn r2o_conntrack_observations<I>(
         tuples: impl IntoIterator<Item = R2oConntrackTuple>,
         mut netlink: impl FnMut(&R2oConntrackTuple) -> io::Result<R2oConntrackWatchResult>,
-    ) -> HashMap<R2oConntrackTuple, R2oConntrackObservation> {
+        proc: impl FnOnce(Vec<R2oConntrackTuple>) -> I,
+    ) -> HashMap<R2oConntrackTuple, R2oConntrackObservation>
+    where
+        I: IntoIterator<Item = (R2oConntrackTuple, R2oProcMatch)>,
+    {
         let mut observations = HashMap::new();
         let mut unresolved = Vec::new();
         for tuple in tuples {
@@ -5281,9 +5293,8 @@ mod app {
             }
         }
         if !unresolved.is_empty() {
-            let snapshot = R2oProcSnapshot::read(path, unresolved.iter().copied());
-            for tuple in unresolved {
-                if let R2oProcMatch::Found(entry) = snapshot.get(&tuple)
+            for (tuple, result) in proc(unresolved) {
+                if let R2oProcMatch::Found(entry) = result
                     && let Some(info) = entry.info
                 {
                     observations.insert(
@@ -10002,40 +10013,55 @@ mod app {
                 R2oConntrackInfo, R2oConntrackObservation, R2oConntrackOrigin, R2oConntrackTuple,
                 R2oConntrackWatchResult, tuple_from_socket_addrs,
             };
+            use r2o_datapath::proc_nat::{R2oProcEntry, R2oProcMatch};
+            use std::cell::Cell;
 
             let tuple = tuple_from_socket_addrs(
                 "192.0.2.1:53000".parse().unwrap(),
                 "198.51.100.1:443".parse().unwrap(),
             )
             .unwrap();
-            let path = std::env::temp_dir().join(format!("r2o-stall-proc-{}", std::process::id()));
-            let row = "ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 packets=4 bytes=280 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 packets=2 bytes=120 zone=5 use=2\n";
-            std::fs::write(&path, row).unwrap();
+            let reply = tuple_from_socket_addrs(
+                "198.51.100.1:443".parse().unwrap(),
+                "203.0.113.1:38000".parse().unwrap(),
+            )
+            .unwrap();
+            let info = R2oConntrackInfo {
+                original_packets: 4,
+                reply_packets: 2,
+                tcp_state: Some(3),
+            };
+            let zones = [None, None, Some(5)];
+            let reads = Cell::new(0);
+            let proc = |candidate_tuples: Vec<R2oConntrackTuple>| {
+                assert_eq!(candidate_tuples, [tuple]);
+                reads.set(reads.get() + 1);
+                [(
+                    tuple,
+                    R2oProcMatch::Found(R2oProcEntry {
+                        reply,
+                        zones,
+                        info: Some(info),
+                    }),
+                )]
+            };
             let disconnected = |_: &R2oConntrackTuple| Err(std::io::ErrorKind::Unsupported.into());
-            let observations = super::r2o_conntrack_observations(&path, [tuple], disconnected);
-            let sample = observations[&tuple];
+            let observations = super::r2o_conntrack_observations([tuple], disconnected, proc);
             assert_eq!(
-                sample.info,
-                R2oConntrackInfo {
-                    original_packets: 4,
-                    reply_packets: 2,
-                    tcp_state: Some(3),
+                observations[&tuple],
+                R2oConntrackObservation {
+                    info,
+                    origin: R2oConntrackOrigin::Proc { reply, zones },
                 }
             );
-            assert!(matches!(
-                sample.origin,
-                R2oConntrackOrigin::Proc {
-                    zones: [None, None, Some(5)],
-                    ..
-                }
-            ));
+            assert_eq!(reads.get(), 1);
 
             for authoritative in [
                 R2oConntrackWatchResult::Missing,
                 R2oConntrackWatchResult::NoCounters,
             ] {
                 assert!(
-                    super::r2o_conntrack_observations(&path, [tuple], |_| Ok(authoritative))
+                    super::r2o_conntrack_observations([tuple], |_| Ok(authoritative), proc)
                         .is_empty()
                 );
             }
@@ -10046,18 +10072,27 @@ mod app {
                 },
                 info: R2oConntrackInfo {
                     reply_packets: 50,
-                    ..sample.info
+                    ..info
                 },
             };
             assert_eq!(
-                super::r2o_conntrack_observations(&path, [tuple], |_| {
-                    Ok(R2oConntrackWatchResult::Observed(direct))
-                })[&tuple],
+                super::r2o_conntrack_observations(
+                    [tuple],
+                    |_| Ok(R2oConntrackWatchResult::Observed(direct)),
+                    proc,
+                )[&tuple],
                 direct
             );
-            std::fs::write(&path, format!("{row}{}", row.replace("zone=5", "zone=8"))).unwrap();
-            assert!(super::r2o_conntrack_observations(&path, [tuple], disconnected).is_empty());
-            std::fs::remove_file(path).unwrap();
+            assert_eq!(reads.get(), 1);
+            for unresolved in [R2oProcMatch::Ambiguous, R2oProcMatch::Incomplete] {
+                assert!(
+                    super::r2o_conntrack_observations([tuple], disconnected, |candidates| {
+                        assert_eq!(candidates, [tuple]);
+                        [(tuple, unresolved)]
+                    })
+                    .is_empty()
+                );
+            }
         }
 
         #[test]
