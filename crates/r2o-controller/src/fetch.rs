@@ -7622,6 +7622,120 @@ mod tests {
     }
 
     #[test]
+    fn rx_не_запрашивает_gzip_для_несовместимых_обрывов() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        fn measure(second_body_bytes: usize) -> (Vec<String>, R2oFetchVolumeRxResult, Duration) {
+            let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+                .expect("создать сертификат localhost");
+            let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+            let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certificate.serialize_private_key_der(),
+            ));
+            let server_config = Arc::new(
+                ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![certificate_der.clone()], private_key)
+                    .unwrap(),
+            );
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate_der).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (finished, stop) = mpsc::channel();
+            let server = thread::spawn(move || {
+                let mut requests = Vec::new();
+                while let Err(mpsc::TryRecvError::Empty) = stop.try_recv() {
+                    let (socket, _) = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("принять локальный HTTPS-запрос: {error}"),
+                    };
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let connection = ServerConnection::new(Arc::clone(&server_config)).unwrap();
+                    let mut stream = StreamOwned::new(connection, socket);
+                    let mut request = Vec::new();
+                    let mut byte = [0; 1];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    if request.contains("accept-encoding: gzip\r\n") {
+                        let gzip = [
+                            31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 206, 207, 43, 41, 202, 207, 1,
+                            0, 75, 44, 219, 237, 7, 0, 0, 0,
+                        ];
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                            gzip.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&gzip).unwrap();
+                    } else {
+                        assert!(request.contains("accept-encoding: identity\r\n"));
+                        let bytes = if requests.is_empty() {
+                            16 * 1024
+                        } else {
+                            second_body_bytes
+                        };
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n")
+                            .unwrap();
+                        stream.write_all(&vec![b'x'; bytes]).unwrap();
+                    }
+                    requests.push(request);
+                    stream.conn.send_close_notify();
+                    stream.flush().unwrap();
+                }
+                requests
+            });
+            let options = FetchOptions {
+                name: "localhost".into(),
+                ip: Some(address.ip()),
+                port: address.port(),
+                path: "/".into(),
+                deadline: Duration::from_secs(3),
+                tls12: false,
+                wire_len: None,
+                mark: None,
+            };
+            let started = Instant::now();
+            let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+            let elapsed = started.elapsed();
+            finished.send(()).unwrap();
+            (server.join().unwrap(), result, elapsed)
+        }
+
+        let (compatible, accepted, compatible_time) = measure(20 * 1024);
+        let (incompatible, rejected, incompatible_time) = measure(20 * 1024 + 1);
+        println!(
+            "Совместимая пара: {} запросов за {:?}; несовместимая пара: {} запросов за {:?}",
+            compatible.len(),
+            compatible_time,
+            incompatible.len(),
+            incompatible_time
+        );
+        assert_eq!(compatible.len(), 3);
+        assert!(compatible[2].contains("accept-encoding: gzip\r\n"));
+        assert!(accepted.evidence.unwrap().compressed_complete);
+        assert!(rejected.evidence.is_none());
+        assert_eq!(incompatible.len(), 2);
+        assert!(rejected.gzip.is_none());
+    }
+
+    #[test]
     fn rx_короткий_html_один_раз_повторяется_по_css_того_же_имени() {
         let result = r2o_test_rx_relative_stylesheet("200 OK", "text/css", vec![b'x'; 128]);
         assert_eq!(result.short_bytes, Some(128));

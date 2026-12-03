@@ -102,10 +102,12 @@ pub fn r2o_volume_rx_pair_agrees(
     }
     if first_is_wire {
         first.negotiated_tls == second.negotiated_tls
+            && first.rx_tls_wire_bytes.abs_diff(second.rx_tls_wire_bytes) <= R2O_VOLUME_BYTE_SLACK
     } else {
         first.body_has_length == second.body_has_length
             && first.body_chunked == second.body_chunked
             && r2o_volume_rx_range_agrees(first, second)
+            && first.body_bytes.abs_diff(second.body_bytes) <= R2O_VOLUME_BYTE_SLACK
     }
 }
 
@@ -149,10 +151,10 @@ pub fn r2o_volume_rx_evidence(
     second: &R2oVolumeObservation,
     gzip: &R2oVolumeObservation,
 ) -> Option<R2oVolumeRxEvidence> {
-    if first.resource_mismatch || second.resource_mismatch || gzip.resource_mismatch {
+    if gzip.resource_mismatch || !r2o_volume_rx_pair_agrees(first, second) {
         return None;
     }
-    if r2o_volume_rx_wire_partial(first) || r2o_volume_rx_wire_partial(second) {
+    if r2o_volume_rx_wire_partial(first) {
         return r2o_volume_rx_wire_evidence(first, second, gzip);
     }
     r2o_volume_rx_body_evidence(first, second, gzip)
@@ -175,10 +177,7 @@ fn r2o_volume_rx_wire_evidence(
     gzip: &R2oVolumeObservation,
 ) -> Option<R2oVolumeRxEvidence> {
     let tls = first.negotiated_tls?;
-    if !r2o_volume_rx_wire_partial(first)
-        || !r2o_volume_rx_wire_partial(second)
-        || second.negotiated_tls != Some(tls)
-        || gzip.negotiated_tls != Some(tls)
+    if gzip.negotiated_tls != Some(tls)
         || gzip.stage != R2oVolumeProbeStage::Application
         || !gzip.name_valid
         || gzip.local_limit
@@ -196,9 +195,6 @@ fn r2o_volume_rx_wire_evidence(
     }
     let lower = first.rx_tls_wire_bytes.min(second.rx_tls_wire_bytes);
     let upper = first.rx_tls_wire_bytes.max(second.rx_tls_wire_bytes);
-    if upper - lower > R2O_VOLUME_BYTE_SLACK {
-        return None;
-    }
     let cut_kb = r2o_volume_kilobytes(lower + (upper - lower) / 2);
     Some(R2oVolumeRxEvidence {
         domain: R2oVolumeRxDomain::TlsWire,
@@ -217,30 +213,7 @@ fn r2o_volume_rx_body_evidence(
     second: &R2oVolumeObservation,
     gzip: &R2oVolumeObservation,
 ) -> Option<R2oVolumeRxEvidence> {
-    if first.local_limit
-        || second.local_limit
-        || gzip.local_limit
-        || !(200..300).contains(&first.status)
-        || !(200..300).contains(&second.status)
-        || first.body_complete
-        || second.body_complete
-        || first.body_encoding != R2oVolumeRxEncoding::Identity
-        || second.body_encoding != R2oVolumeRxEncoding::Identity
-        || !first.body_framing_valid
-        || !second.body_framing_valid
-        || first.body_bytes < R2O_VOLUME_MIN_BYTES
-        || second.body_bytes < R2O_VOLUME_MIN_BYTES
-        || first.body_has_length != second.body_has_length
-        || first.body_chunked != second.body_chunked
-        || !r2o_volume_rx_range_agrees(first, second)
-        || first.body_has_length == first.body_chunked
-        || first.body_has_length && first.body_expected <= first.body_bytes
-        || first.body_has_length && second.body_expected <= second.body_bytes
-    {
-        return None;
-    }
-    let delta = first.body_bytes.abs_diff(second.body_bytes);
-    if delta > R2O_VOLUME_BYTE_SLACK
+    if gzip.local_limit
         || !(200..300).contains(&gzip.status)
         || !gzip.body_framing_valid
         || gzip.body_encoding != R2oVolumeRxEncoding::Gzip
@@ -269,7 +242,8 @@ fn r2o_volume_rx_body_evidence(
         true
     };
 
-    let midpoint = first.body_bytes.min(second.body_bytes) + delta / 2;
+    let midpoint =
+        first.body_bytes.min(second.body_bytes) + first.body_bytes.abs_diff(second.body_bytes) / 2;
     let cut_kb = r2o_volume_kilobytes(midpoint);
     let expected_kb = if first.body_has_length && first.body_expected <= i32::MAX as u64 * 1024 {
         r2o_volume_kilobytes(first.body_expected)
@@ -317,6 +291,41 @@ fn r2o_volume_kilobytes(bytes: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn повтор_tls_сверяет_порог_перед_контролем_gzip() {
+        let first = R2oVolumeObservation {
+            stage: R2oVolumeProbeStage::Handshake,
+            name_valid: true,
+            negotiated_tls: Some(0x0304),
+            rx_tls_wire_bytes: 16 * 1024,
+            rx_tls_record_missing: 1,
+            ..Default::default()
+        };
+        let gzip = R2oVolumeObservation {
+            stage: R2oVolumeProbeStage::Application,
+            name_valid: true,
+            negotiated_tls: Some(0x0304),
+            status: 200,
+            body_complete: true,
+            body_encoding: R2oVolumeRxEncoding::Gzip,
+            body_framing_valid: true,
+            body_bytes: 2048,
+            rx_tls_wire_bytes: 4096,
+            ..Default::default()
+        };
+        for (difference, expected) in [(4096, true), (4097, false)] {
+            let second = R2oVolumeObservation {
+                rx_tls_wire_bytes: first.rx_tls_wire_bytes + difference,
+                ..first
+            };
+            assert_eq!(r2o_volume_rx_pair_agrees(&first, &second), expected);
+            assert_eq!(
+                r2o_volume_rx_evidence(&first, &second, &gzip).is_some(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn повтор_206_подтверждает_только_тот_же_диапазон() {
