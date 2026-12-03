@@ -5,6 +5,7 @@ use r2k_core::addr::Address;
 use r2k_core::control::{AppliedEvent, KEY_LEN, R2oVoiceSuspectEvent};
 use r2k_core::packet::PacketView;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::{Duration, Instant};
 
 const VOICE_SILENCE: Duration = Duration::from_secs(2);
@@ -568,12 +569,12 @@ impl R2oVoiceSessions {
         });
         let is_voice_request = r2k_core::stun::is_discord_voice_request(payload, destination.port);
 
+        let idle_timeout = self.r2o_idle_timeout;
+        let expired =
+            |flow: &FlowState| now.saturating_duration_since(flow.last_seen) >= idle_timeout;
         if is_voice_request {
-            let first_request = !self.flows.contains_key(&key);
-            if first_request && self.flows.len() >= self.flow_limit {
-                return;
-            }
-            let flow = self.flows.entry(key).or_insert_with(|| FlowState {
+            let at_capacity = self.flows.len() >= self.flow_limit;
+            let new_flow = || FlowState {
                 client: source,
                 server: destination,
                 client_is_low,
@@ -584,23 +585,34 @@ impl R2oVoiceSessions {
                 last_seen: now,
                 forward_after_hello: 0,
                 suspected: false,
-            });
-            if source == flow.client && destination == flow.server {
-                // Match D2O: the first Discovery SSRC and one-shot suspicion
-                // stay latched to this 5-tuple until the flow expires.
-                if flow.voice_ssrc.is_none() {
-                    flow.voice_ssrc = voice_ssrc;
+            };
+            match self.flows.entry(key) {
+                Entry::Vacant(entry) if !at_capacity => {
+                    entry.insert(new_flow());
                 }
-                if !first_request {
-                    flow.forward_after_hello = flow.forward_after_hello.saturating_add(1);
+                Entry::Occupied(mut entry) => {
+                    let flow = entry.get_mut();
+                    // Срок состояния определяется последним пакетом, даже если
+                    // очередной обход таблицы ещё не успел его удалить.
+                    if expired(flow) {
+                        *flow = new_flow();
+                    } else if source == flow.client && destination == flow.server {
+                        // У активного потока сохраняем первый SSRC и отметку о
+                        // ранее отправленном подозрении.
+                        if flow.voice_ssrc.is_none() {
+                            flow.voice_ssrc = voice_ssrc;
+                        }
+                        flow.forward_after_hello = flow.forward_after_hello.saturating_add(1);
+                        flow.last_forward = now;
+                        flow.last_seen = now;
+                    }
                 }
-                flow.last_forward = now;
-                flow.last_seen = now;
+                Entry::Vacant(_) => {}
             }
             return;
         }
 
-        let Some(flow) = self.flows.get_mut(&key) else {
+        let Some(flow) = self.flows.get_mut(&key).filter(|flow| !expired(flow)) else {
             return;
         };
         if source == flow.client && destination == flow.server {
@@ -1921,5 +1933,83 @@ mod tests {
             reconnected.is_empty(),
             "new SSRC does not rearm a suspected D2O 5-tuple"
         );
+    }
+
+    #[test]
+    fn повторный_discovery_начинает_новый_поток_после_истечения_срока() {
+        let start = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let mut sessions = R2oVoiceSessions::default();
+        let media = packet(client, server, 50_000, 50_004, b"media");
+        let last = start + Duration::from_millis(100);
+        sessions.observe_packet(
+            &packet(
+                client,
+                server,
+                50_000,
+                50_004,
+                &discovery_request([1, 2, 3, 4]),
+            ),
+            start,
+        );
+        sessions.observe_packet(&media, last);
+        let first = sessions.sweep(start + VOICE_SILENCE, true);
+        assert_eq!(first.len(), 1);
+        sessions.mark_suspected(&first[0].key);
+
+        let restart = last + super::VOICE_IDLE;
+        assert!(
+            sessions
+                .sweep(restart - Duration::from_millis(1), true)
+                .is_empty()
+        );
+        assert_eq!(sessions.len(), 1);
+        sessions.observe_packet(
+            &packet(
+                client,
+                server,
+                50_000,
+                50_004,
+                &discovery_request([5, 6, 7, 8]),
+            ),
+            restart,
+        );
+        assert_eq!(
+            sessions.flows.values().next().unwrap().voice_ssrc,
+            Some([5, 6, 7, 8])
+        );
+        assert!(
+            sessions
+                .sweep(restart + Duration::from_millis(1), true)
+                .is_empty()
+        );
+        sessions.observe_packet(&media, restart + Duration::from_millis(100));
+        let second = sessions.sweep(restart + VOICE_SILENCE, true);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn обычный_udp_после_истечения_срока_не_продлевает_голосовой_поток() {
+        let start = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let request = packet(
+            client,
+            server,
+            50_000,
+            50_004,
+            &discovery_request([1, 2, 3, 4]),
+        );
+        let response = packet(server, client, 50_004, 50_000, b"media");
+        for idle in [Duration::ZERO, super::VOICE_IDLE] {
+            let mut sessions = R2oVoiceSessions::default();
+            sessions.r2o_set_idle_timeout(idle);
+            sessions.observe_packet(&request, start);
+            let expired = start + idle + Duration::from_millis(1);
+            sessions.observe_packet(&response, expired);
+            assert!(sessions.sweep(expired, true).is_empty());
+            assert!(sessions.is_empty());
+        }
     }
 }
