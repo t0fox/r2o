@@ -9288,6 +9288,27 @@ struct R2oLateRxOutcome {
 }
 
 #[cfg(unix)]
+impl R2oLateRxOutcome {
+    fn admit_route(self, current_route: Option<[u8; 16]>) -> Option<Self> {
+        if self.key.route.is_none() || self.key.route == current_route {
+            return Some(self);
+        }
+        let host = self.input.options.name;
+        let detail = match &self.result.evidence {
+            Some(evidence) => format!(
+                "обрыв на границе {} КБ из {} КБ",
+                evidence.cut_kb, evidence.expected_kb
+            ),
+            None => self.result.reason,
+        };
+        println!(
+            "парная RX-проверка {host}: исходный маршрут больше не подтверждается, результат оставлен в диагностике ({detail})"
+        );
+        None
+    }
+}
+
+#[cfg(unix)]
 struct R2oLateRxWorker {
     jobs: Option<SyncSender<(R2oLateRxKey, R2oLateRxInput)>>,
     outcome_sender: SyncSender<R2oLateRxOutcome>,
@@ -23741,17 +23762,9 @@ group_block_proven: false,
     fn finish_proven_late_rx(
         &mut self,
         outcome: R2oLateRxOutcome,
-        current_route: Option<[u8; 16]>,
         now: std::time::Instant,
     ) -> bool {
         let R2oLateRxOutcome { key, input, result } = outcome;
-        if key.route.is_some() && key.route != current_route {
-            println!(
-                "парная RX-проверка {}: исходный маршрут больше не подтверждается, результат оставлен в диагностике",
-                key.target.host
-            );
-            return false;
-        }
         if let Some(path) = result.measured_path.as_deref() {
             self.remember_proven_resource(&input.options.name, path, now);
         }
@@ -31630,6 +31643,14 @@ impl ControlClient {
                     continue;
                 }
                 if let Some(outcome) = r2o_late_rx.as_mut().and_then(R2oLateRxWorker::try_outcome) {
+                    let key = &outcome.key;
+                    let route = key.route.and_then(|_| {
+                        r2o_local_probe_scope(&key.target, Some(key.mark)).map(|scope| scope.path)
+                    });
+                    let Some(outcome) = outcome.admit_route(route) else {
+                        std::io::stdout().flush()?;
+                        continue;
+                    };
                     let host = outcome.input.options.name.clone();
                     let discovery_target = outcome.input.discovery_target.as_ref();
                     if let Some(evidence) = outcome.result.evidence.as_ref() {
@@ -31637,18 +31658,10 @@ impl ControlClient {
                             "парная RX-проверка {host}: обрыв подтверждён по identity/gzip, граница около {} КБ из {} КБ; событие не устанавливает план само по себе",
                             evidence.cut_kb, evidence.expected_kb
                         );
-                        if let Some((worker, _, _, _)) = &mut discovery {
-                            let key = &outcome.key;
-                            let route = key.route.and_then(|_| {
-                                r2o_local_probe_scope(&key.target, Some(key.mark)).map(|s| s.path)
-                            });
-                            if worker.finish_proven_late_rx(
-                                outcome,
-                                route,
-                                std::time::Instant::now(),
-                            ) {
-                                println!("подтверждённый RX-обрыв передан классификации {host}");
-                            }
+                        if let Some((worker, _, _, _)) = &mut discovery
+                            && worker.finish_proven_late_rx(outcome, std::time::Instant::now())
+                        {
+                            println!("подтверждённый RX-обрыв передан классификации {host}");
                         }
                     } else {
                         // C `rx_saved_bootstrap`: TLS под TCP не поднялся —
@@ -31685,11 +31698,7 @@ impl ControlClient {
                             {
                                 if outcome.key.route.is_none() {
                                     worker.r2o_record_late_rst_only_cooldown(target);
-                                } else if outcome.result.direct_complete
-                                    && outcome.key.route
-                                        == r2o_local_probe_scope(target, Some(outcome.key.mark))
-                                            .map(|scope| scope.path)
-                                {
+                                } else if outcome.result.direct_complete {
                                     worker
                                         .volume_searches
                                         .lock()
@@ -51060,7 +51069,7 @@ mod tests {
                 mark: 0,
                 route: requested_route,
             };
-            let input = super::R2oLateRxInput {
+            let make_input = || super::R2oLateRxInput {
                 options: FetchOptions {
                     name: target.host.clone(),
                     ip: Some("192.0.2.1".parse().unwrap()),
@@ -51083,7 +51092,26 @@ mod tests {
                     .outcome_sender
                     .send(super::R2oLateRxOutcome {
                         key: key.clone(),
-                        input,
+                        input: make_input(),
+                        result: R2oFetchVolumeRxResult {
+                            rx_tls_unavailable: true,
+                            reason: "TLS недоступен".into(),
+                            ..Default::default()
+                        },
+                    })
+                    .is_ok()
+            );
+            let outcome = diagnostic.try_outcome().unwrap();
+            assert_eq!(outcome.admit_route(current_route).is_some(), accepted);
+            assert!(!diagnostic.active.contains(&key));
+
+            assert!(diagnostic.active.insert(key.clone()));
+            assert!(
+                diagnostic
+                    .outcome_sender
+                    .send(super::R2oLateRxOutcome {
+                        key: key.clone(),
+                        input: make_input(),
                         result: R2oFetchVolumeRxResult {
                             evidence: Some(R2oVolumeRxEvidence {
                                 domain: R2oVolumeRxDomain::HttpBody,
@@ -51102,7 +51130,9 @@ mod tests {
 
             let outcome = diagnostic.try_outcome().unwrap();
             assert_eq!(
-                worker.finish_proven_late_rx(outcome, current_route, now),
+                outcome
+                    .admit_route(current_route)
+                    .is_some_and(|outcome| worker.finish_proven_late_rx(outcome, now)),
                 accepted
             );
             assert!(!diagnostic.active.contains(&key));
