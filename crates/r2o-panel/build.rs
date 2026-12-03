@@ -1,8 +1,15 @@
-use flate2::{Compression, write::GzEncoder};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+fn etag(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    });
+    format!("\"{:x}-{:x}\"", bytes.len(), hash)
+}
 
 fn main() -> io::Result<()> {
     // option_env! не отслеживается Cargo: без этих строк смена release-метаданных
@@ -18,24 +25,70 @@ fn main() -> io::Result<()> {
 
     println!("cargo:rerun-if-changed=assets");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo передаёт OUT_DIR"));
-    for entry in fs::read_dir("assets")? {
-        let path = entry?.path();
-        if !matches!(
+    let mut assets = Vec::new();
+    for (directory, extensions) in [
+        ("assets", &["html", "css", "js", "svg", "png"][..]),
+        ("assets/fonts", &["woff2"][..]),
+    ] {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| extensions.contains(&ext))
+            {
+                assets.push(path);
+            }
+        }
+    }
+    assets.sort_unstable();
+    let mut manifest = File::create(out.join("embedded_assets.rs"))?;
+    writeln!(
+        manifest,
+        "fn embedded_asset(name: &str) -> Option<EmbeddedAsset> {{\n    Some(match name {{"
+    )?;
+    for path in assets {
+        let name = path
+            .strip_prefix(Path::new("assets"))
+            .expect("ресурс находится в assets")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = fs::read(&path)?;
+        let (payload, tag, plain) = if matches!(
             path.extension().and_then(OsStr::to_str),
             Some("html" | "css" | "js")
         ) {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .expect("ресурс имеет имя")
-            .to_string_lossy();
-        let mut output = GzEncoder::new(
-            File::create(out.join(format!("{name}.gz")))?,
-            Compression::best(),
-        );
-        io::copy(&mut File::open(&path)?, &mut output)?;
-        output.finish()?;
+            let packed_name = format!("{name}.gz");
+            let mut writer = GzEncoder::new(Vec::new(), Compression::best());
+            writer.write_all(&bytes)?;
+            let compressed = writer.finish()?;
+            // Декодер панели получает только собственный DEFLATE из gzip с фиксированным заголовком.
+            if !compressed.starts_with(&[0x1f, 0x8b, 8, 0]) || compressed.len() < 18 {
+                return Err(io::Error::other("неожиданный формат встроенного gzip"));
+            }
+            let mut verified = Vec::new();
+            GzDecoder::new(compressed.as_slice()).read_to_end(&mut verified)?;
+            if verified != bytes {
+                return Err(io::Error::other("содержимое встроенного gzip не совпадает"));
+            }
+            fs::write(out.join(&packed_name), &compressed)?;
+            (
+                format!("concat!(env!(\"OUT_DIR\"), \"/\", {packed_name:?})"),
+                etag(&compressed),
+                format!("Some(({:?}, {}))", etag(&bytes), bytes.len()),
+            )
+        } else {
+            (
+                format!("concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/\", {name:?})"),
+                etag(&bytes),
+                "None".to_owned(),
+            )
+        };
+        writeln!(
+            manifest,
+            "        {name:?} => EmbeddedAsset {{ bytes: include_bytes!({payload}), etag: {tag:?}, plain: {plain} }},"
+        )?;
     }
+    writeln!(manifest, "        _ => return None,\n    }})\n}}")?;
     Ok(())
 }

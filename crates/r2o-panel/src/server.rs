@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -148,16 +149,20 @@ impl Default for Config {
 pub struct Response {
     pub status: u16,
     pub content_type: String,
-    pub body: Vec<u8>,
+    pub body: Cow<'static, [u8]>,
     pub headers: Vec<(String, String)>,
 }
 
 impl Response {
     fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        Self::with_body(status, content_type, Cow::Owned(body.into()))
+    }
+
+    fn with_body(status: u16, content_type: &str, body: Cow<'static, [u8]>) -> Self {
         Self {
             status,
             content_type: content_type.into(),
-            body: body.into(),
+            body,
             headers: Vec::new(),
         }
     }
@@ -170,6 +175,12 @@ impl Response {
     /// Полные байты HTTP/1.1-ответа в том же порядке заголовков, что C
     /// `response_ex`. Нужен differential-тестам и не скрывает extra-заголовки.
     pub fn to_http_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.http_head();
+        bytes.extend_from_slice(&self.body);
+        bytes
+    }
+
+    fn http_head(&self) -> Vec<u8> {
         let reason = match self.status {
             200 => "OK",
             202 => "Accepted",
@@ -200,7 +211,6 @@ impl Response {
             write!(&mut bytes, "{name}: {value}\r\n").expect("Vec writer is infallible");
         }
         bytes.extend_from_slice(b"\r\n");
-        bytes.extend_from_slice(&self.body);
         bytes
     }
 
@@ -213,12 +223,13 @@ impl Response {
         stream: &mut TcpStream,
         deadline: std::time::Instant,
     ) -> std::io::Result<()> {
-        let bytes = self.to_http_bytes();
+        let head = self.http_head();
+        let mut parts = [IoSlice::new(&head), IoSlice::new(&self.body)];
+        let mut remaining_parts = &mut parts[..];
 
         // D2O `response_ex`: один абсолютный дедлайн на заголовки и тело,
         // включая повторные частичные записи.
-        let mut offset = 0;
-        while offset < bytes.len() {
+        while !remaining_parts.is_empty() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return Err(std::io::Error::new(
@@ -227,14 +238,14 @@ impl Response {
                 ));
             }
             stream.set_write_timeout(Some(remaining))?;
-            match stream.write(&bytes[offset..]) {
+            match stream.write_vectored(remaining_parts) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
                         "panel response write returned zero",
                     ));
                 }
-                Ok(written) => offset += written,
+                Ok(written) => IoSlice::advance_slices(&mut remaining_parts, written),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error)
                     if matches!(
@@ -548,7 +559,7 @@ pub fn serve(listener: TcpListener, config: Config) -> std::io::Result<()> {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
+                wait_for_connection(&listener)?;
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -558,6 +569,31 @@ pub fn serve(listener: TcpListener, config: Config) -> std::io::Result<()> {
             continue;
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_connection(listener: &TcpListener) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut watch = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // Таймаут сохраняет период проверки heartbeat, а входящее соединение будит панель раньше.
+    if unsafe { libc::poll(&mut watch, 1, 100) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn wait_for_connection(_: &TcpListener) -> std::io::Result<()> {
+    std::thread::sleep(Duration::from_millis(100));
     Ok(())
 }
 
@@ -2807,7 +2843,28 @@ fn static_asset(
     name: &str,
     content_type: &str,
 ) -> Response {
-    let accepts_gzip = request.header("Accept-Encoding").is_some_and(|header| {
+    match fs::symlink_metadata(&config.asset_dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return embedded_response(request, name, content_type);
+        }
+        _ => return text_response(404, "not found\n"),
+    }
+
+    let Ok((bytes, metadata)) = read_asset(config, name) else {
+        return text_response(404, "not found\n");
+    };
+    let etag = format!(
+        "\"{:x}-{:x}\"",
+        metadata.len(),
+        asset_modified_time(&metadata)
+    );
+    let not_modified = request.header("If-None-Match") == Some(etag.as_str());
+    asset_response(Cow::Owned(bytes), content_type, etag, false, not_modified)
+}
+
+fn accepts_gzip(request: &Request<'_>) -> bool {
+    request.header("Accept-Encoding").is_some_and(|header| {
         header.split(',').any(|entry| {
             let (encoding, params) = entry.split_once(';').unwrap_or((entry, ""));
             encoding.trim().eq_ignore_ascii_case("gzip")
@@ -2817,83 +2874,78 @@ fn static_asset(
                         .split_once('=')
                         .is_some_and(|(parameter, value)| {
                             parameter.trim().eq_ignore_ascii_case("q")
-                                && value
-                                    .trim()
-                                    .parse::<f32>()
-                                    .is_ok_and(|q| q > 0.0 && q <= 1.0)
+                                && positive_quality(value.trim())
                         }))
         })
-    });
-    let (bytes, metadata, gzip) = match read_asset(config, name, accepts_gzip) {
-        Ok(data) => data,
-        Err(_) => return text_response(404, "not found\n"),
+    })
+}
+
+fn positive_quality(value: &str) -> bool {
+    let (whole, digits) = value.split_once('.').unwrap_or((value, ""));
+    if digits.len() > 3 || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        return false;
+    }
+    let nonzero = digits.bytes().any(|digit| digit != b'0');
+    match whole {
+        "0" => nonzero,
+        "1" => !nonzero,
+        _ => false,
+    }
+}
+
+struct EmbeddedAsset {
+    bytes: &'static [u8],
+    etag: &'static str,
+    plain: Option<(&'static str, usize)>,
+}
+
+include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
+
+fn embedded_response(request: &Request<'_>, name: &str, content_type: &str) -> Response {
+    let Some(asset) = embedded_asset(name) else {
+        return text_response(404, "not found\n");
     };
-    let etag = if let Some(metadata) = metadata {
-        format!(
-            "\"{:x}-{:x}\"",
-            metadata.len(),
-            asset_modified_time(&metadata)
-        )
+    let gzip = asset.plain.is_some() && accepts_gzip(request);
+    let plain = asset.plain.filter(|_| !gzip);
+    let etag = plain.map_or(asset.etag, |(tag, _)| tag);
+    let not_modified = request.header("If-None-Match") == Some(etag);
+    let mut body = Cow::Borrowed(asset.bytes);
+    if let Some((_, size)) = plain.filter(|_| !not_modified) {
+        let deflate = &asset.bytes[10..asset.bytes.len() - 8];
+        let Ok(decoded) = miniz_oxide::inflate::decompress_to_vec_with_limit(deflate, size) else {
+            return text_response(404, "not found\n");
+        };
+        if decoded.len() != size {
+            return text_response(404, "not found\n");
+        }
+        body = Cow::Owned(decoded);
+    }
+    asset_response(body, content_type, etag, gzip, not_modified)
+}
+
+fn asset_response(
+    body: Cow<'static, [u8]>,
+    content_type: &str,
+    etag: impl Into<String>,
+    gzip: bool,
+    not_modified: bool,
+) -> Response {
+    let (status, body) = if not_modified {
+        (304, Cow::Borrowed(&[][..]))
     } else {
-        let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-        });
-        format!("\"{:x}-{:x}\"", bytes.len(), hash)
+        (200, body)
     };
-    let mut response = Response::new(200, content_type, bytes);
-    response = response
+    let mut response = Response::with_body(status, content_type, body)
         .header("Cache-Control", "no-cache")
-        .header("ETag", etag.clone())
+        .header("ETag", etag)
         .header("Vary", "Accept-Encoding");
     if gzip {
         response = response.header("Content-Encoding", "gzip");
     }
-    if request.header("If-None-Match") == Some(etag.as_str()) {
-        response.status = 304;
-        response.body.clear();
-    }
     response
 }
 
-fn read_asset(
-    config: &Config,
-    name: &str,
-    accepts_gzip: bool,
-) -> std::io::Result<(Vec<u8>, Option<fs::Metadata>, bool)> {
-    let asset_dir_state = fs::symlink_metadata(&config.asset_dir);
-    match asset_dir_state {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => {
-            // C `static_file`: каталог-символ или не-каталог — 404, без подмены.
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "asset root unsafe",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // R2O extension: выпуск без отдельного каталога panel отдаёт
-            // встроенные ассеты. C в этом случае всегда 404.
-            if let Some(bytes) = embedded_gzip(name) {
-                if accepts_gzip {
-                    return Ok((bytes.to_vec(), None, true));
-                }
-                let mut decoded = Vec::new();
-                flate2::read::GzDecoder::new(bytes).read_to_end(&mut decoded)?;
-                return Ok((decoded, None, false));
-            }
-            return embedded_asset(name)
-                .map(|bytes| (bytes.to_vec(), None, false))
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "asset root unavailable")
-                });
-        }
-        Err(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "asset root unavailable",
-            ));
-        }
-    }
+fn read_asset(config: &Config, name: &str) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
     if name.starts_with("fonts/")
         && fs::symlink_metadata(config.asset_dir.join("fonts"))
             .is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink())
@@ -2913,8 +2965,6 @@ fn read_asset(
         ));
     }
     read_regular_file_with_metadata(&path, STATIC_ASSET_MAX)
-        .map(|(bytes, metadata)| (bytes, Some(metadata), false))
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotFound, "asset missing"))
 }
 
 fn asset_modified_time(metadata: &fs::Metadata) -> u64 {
@@ -2931,56 +2981,6 @@ fn asset_modified_time(metadata: &fs::Metadata) -> u64 {
             .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |duration| duration.as_secs())
     }
-}
-
-fn embedded_gzip(name: &str) -> Option<&'static [u8]> {
-    macro_rules! gzip {
-        ($asset:literal) => {
-            include_bytes!(concat!(env!("OUT_DIR"), "/", $asset, ".gz"))
-        };
-    }
-    Some(match name {
-        "index.html" => gzip!("index.html"),
-        "panel.css" => gzip!("panel.css"),
-        "panel.js" => gzip!("panel.js"),
-        "marked.js" => gzip!("marked.js"),
-        "release-markdown.js" => gzip!("release-markdown.js"),
-        "diagnostics.js" => gzip!("diagnostics.js"),
-        "telegram-flow.js" => gzip!("telegram-flow.js"),
-        "telegram-flow-prototype.js" => gzip!("telegram-flow-prototype.js"),
-        "gsap.js" => gzip!("gsap.js"),
-        "panel-motion.js" => gzip!("panel-motion.js"),
-        "supporter-gallery.css" => gzip!("supporter-gallery.css"),
-        "supporter-gallery.js" => gzip!("supporter-gallery.js"),
-        "supporter-art.js" => gzip!("supporter-art.js"),
-        "supporters.js" => gzip!("supporters.js"),
-        _ => return None,
-    })
-}
-
-fn embedded_asset(name: &str) -> Option<&'static [u8]> {
-    Some(match name {
-        "favicon.svg" => include_bytes!("../assets/favicon.svg"),
-        "meta-marks.png" => include_bytes!("../assets/meta-marks.png"),
-        "refresh-mask.svg" => include_bytes!("../assets/refresh-mask.svg"),
-        "fonts/manrope-cyrillic.woff2" => include_bytes!("../assets/fonts/manrope-cyrillic.woff2"),
-        "fonts/manrope-latin.woff2" => include_bytes!("../assets/fonts/manrope-latin.woff2"),
-        "fonts/unbounded-cyrillic.woff2" => {
-            include_bytes!("../assets/fonts/unbounded-cyrillic.woff2")
-        }
-        "fonts/unbounded-latin.woff2" => include_bytes!("../assets/fonts/unbounded-latin.woff2"),
-        "fonts/plexmono-cyrillic.woff2" => {
-            include_bytes!("../assets/fonts/plexmono-cyrillic.woff2")
-        }
-        "fonts/plexmono-latin.woff2" => include_bytes!("../assets/fonts/plexmono-latin.woff2"),
-        "fonts/plexmono-semibold-cyrillic.woff2" => {
-            include_bytes!("../assets/fonts/plexmono-semibold-cyrillic.woff2")
-        }
-        "fonts/plexmono-semibold-latin.woff2" => {
-            include_bytes!("../assets/fonts/plexmono-semibold-latin.woff2")
-        }
-        _ => return None,
-    })
 }
 
 fn read_json_object(path: &Path, limit: usize) -> Option<Value> {

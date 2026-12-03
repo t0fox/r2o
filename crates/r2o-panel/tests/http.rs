@@ -33,7 +33,7 @@ fn request(config: &Config, raw: &str) -> (u16, String, String) {
     (
         response.status,
         response.content_type,
-        String::from_utf8(response.body).unwrap(),
+        String::from_utf8(response.body.into_owned()).unwrap(),
     )
 }
 
@@ -92,7 +92,7 @@ fn diagnostics_api_matches_d2o_opt_in_download_and_same_origin_contract() {
         b"GET /api/diagnostics?report HTTP/1.1\r\nHost: router.local\r\n\r\n",
     );
     assert_eq!(disabled.status, 200);
-    assert_eq!(disabled.body, br#"{"enabled":false}"#);
+    assert_eq!(disabled.body.as_ref(), br#"{"enabled":false}"#);
     assert!(
         disabled
             .headers
@@ -130,7 +130,7 @@ fn diagnostics_api_matches_d2o_opt_in_download_and_same_origin_contract() {
         b"GET /api/diagnostics?report HTTP/1.1\r\nHost: router.local\r\n\r\n",
     );
     assert_eq!(pending.status, 503);
-    assert_eq!(pending.body, br#"{"enabled":true,"pending":true}"#);
+    assert_eq!(pending.body.as_ref(), br#"{"enabled":true,"pending":true}"#);
     fs::write(
         dir.join("report.json"),
         br#"{"schema":1,"events":[],"samples":[]}"#,
@@ -479,14 +479,14 @@ fn installed_manager_exposes_update_state_and_drives_update_actions() {
     );
     assert_eq!(status, 202);
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+    let expected = format!("update-check\n--root\n{}\n", root.display());
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !arguments.exists() && Instant::now() < deadline {
+    while fs::read_to_string(&arguments).ok().as_deref() != Some(expected.as_str())
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        fs::read_to_string(arguments).unwrap(),
-        format!("update-check\n--root\n{}\n", root.display())
-    );
+    assert_eq!(fs::read_to_string(arguments).unwrap(), expected);
 
     for action in [
         "update-auto-on",
@@ -854,7 +854,7 @@ fn embedded_gzip_asset_preserves_identity_bytes_and_has_a_distinct_etag() {
     let temp = TempDir::new();
     let mut config = Config::default();
     config.asset_dir = temp.file("missing-assets");
-    let get = |encoding| {
+    let get = |encoding: &str| {
         handle_request(
             &config,
             format!("GET /assets/panel.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {encoding}\r\n\r\n").as_bytes(),
@@ -875,12 +875,36 @@ fn embedded_gzip_asset_preserves_identity_bytes_and_has_a_distinct_etag() {
     assert_eq!(header(&identity, "Content-Encoding"), None);
     assert_eq!(header(&compressed, "Vary"), Some("Accept-Encoding"));
     assert_ne!(header(&compressed, "ETag"), header(&identity, "ETag"));
+    for (quality, uses_gzip) in [
+        ("0.000", false),
+        ("0.001", true),
+        ("1.000", true),
+        ("1.001", false),
+        ("NaN", false),
+    ] {
+        let response = get(&format!("GZip; q={quality}"));
+        assert_eq!(
+            header(&response, "Content-Encoding") == Some("gzip"),
+            uses_gzip
+        );
+    }
 
     let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(compressed.body.as_slice())
+    flate2::read::GzDecoder::new(compressed.body.as_ref())
         .read_to_end(&mut decoded)
         .unwrap();
-    assert_eq!(decoded, identity.body);
+    assert_eq!(decoded, identity.body.as_ref());
+    assert!(matches!(compressed.body, std::borrow::Cow::Borrowed(_)));
+    let unchanged = handle_request(
+        &config,
+        format!(
+            "GET /assets/panel.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip;q=0\r\nIf-None-Match: {}\r\n\r\n",
+            header(&identity, "ETag").unwrap()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(unchanged.status, 304);
+    assert!(matches!(unchanged.body, std::borrow::Cow::Borrowed([])));
     assert_eq!(decoded, include_bytes!("../assets/panel.js"));
 }
 

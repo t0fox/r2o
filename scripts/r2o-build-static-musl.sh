@@ -49,7 +49,13 @@ case "$ABI" in
         if ! rustup component list --toolchain "$NIGHTLY" --installed 2>/dev/null | grep -qx rust-src; then
             rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
         fi
-        cargo +"$NIGHTLY" -Z build-std=std,panic_abort build --workspace --release --locked --target "$TARGET"
+        if [ "$ABI" = mipsel ]; then
+            export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+            cargo +"$NIGHTLY" -Z build-std=std,panic_abort build --workspace --exclude r2o-panel --release --locked --target "$TARGET"
+            sh "$ROOT/scripts/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET"
+        else
+            cargo +"$NIGHTLY" -Z build-std=std,panic_abort build --workspace --release --locked --target "$TARGET"
+        fi
         ;;
     *)
         if ! rustup run "$STABLE" rustc --version >/dev/null 2>&1; then

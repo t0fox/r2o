@@ -5,13 +5,16 @@ edition = "2024"
 description = "HTTP-панель управления r2o"
 
 [dependencies]
-flate2 = "1.1"
 libc = "0.2"
+miniz_oxide = "0.9.1"
 r2k-core = { package = "r2k-core", path = "../r2k-core" }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
 
 [build-dependencies]
+flate2 = "1.1"
+
+[dev-dependencies]
 flate2 = "1.1"
 
 [lib]

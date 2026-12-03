@@ -325,8 +325,8 @@
     var doc = global && global.document;
     var mq = global && global.matchMedia ? global.matchMedia("(prefers-reduced-motion: reduce)") : null;
     if (g) {
-      var plugins = [global.Flip, global.MotionPathPlugin, global.DrawSVGPlugin, global.MorphSVGPlugin,
-        global.ScrollToPlugin, global.SplitText, global.CustomEase, global.CustomWiggle].filter(Boolean);
+      var plugins = [global.Flip, global.DrawSVGPlugin, global.MorphSVGPlugin, global.CustomEase, global.CustomWiggle]
+        .filter(Boolean);
       if (plugins.length) g.registerPlugin.apply(g, plugins);
       if (global.CustomEase) global.CustomEase.create("r2o", ".16,1,.3,1");
       g.defaults({ ease: global.CustomEase ? "r2o" : "power3.out", duration: 0.35 });

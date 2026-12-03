@@ -76,14 +76,12 @@ if [ ! -x "$LINKER" ] || [ ! -x "$ARCHIVER" ]; then
 fi
 
 cd "$ROOT"
-CARGO_TARGET_DIR="$TARGET_DIR" \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$LINKER" \
-CC_aarch64_unknown_linux_musl="$LINKER" \
-AR_aarch64_unknown_linux_musl="$ARCHIVER" \
-STAGING_DIR="$SDK" \
-CARGO_PROFILE_RELEASE_PANIC=abort \
-    cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
-        --workspace --release --locked --target "$TARGET"
+export CARGO_TARGET_DIR="$TARGET_DIR" STAGING_DIR="$SDK" CARGO_PROFILE_RELEASE_PANIC=abort
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$LINKER"
+export CC_aarch64_unknown_linux_musl="$LINKER" AR_aarch64_unknown_linux_musl="$ARCHIVER"
+cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
+    --workspace --exclude r2o-panel --release --locked --target "$TARGET"
+sh "$SCRIPT_DIR/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET"
 
 BIN_DIR="$TARGET_DIR/$TARGET/release"
 for component in r2o-datapath r2o-controller r2o-telegram r2o-panel r2o-manager r2o-fetch; do
