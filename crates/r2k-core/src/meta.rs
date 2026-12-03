@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const LIST_STATUS_FILE: &str = "meta-list-status.json";
 pub const CHECK_PID_FILE: &str = "meta-dns-check.pid";
+pub const CHECK_STAGE_FILE: &str = "meta-dns-check.stage";
 
 pub const PRODUCTS: &[&str] = &[
     "facebook",

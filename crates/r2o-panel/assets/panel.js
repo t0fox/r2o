@@ -1767,6 +1767,21 @@
     return "Проверка не прошла";
   }
 
+  function metaCheckLabel(stage, elapsed) {
+    var labels = {
+      preparing: "Подготовка проверки…",
+      stored: "Проверяем сохранённые адреса…",
+      resolving: "Подбираем DNS-адреса…",
+      verifying: "Проверяем сертификаты TLS…",
+      applying: "Применяем DNS-записи…"
+    };
+    var label = labels[stage] || "Проверяем DNS и TLS…";
+    if (!Number.isFinite(elapsed) || elapsed <= 0) return label;
+    var seconds = Math.floor(elapsed);
+    var minutes = Math.floor(seconds / 60);
+    return label + " · " + (minutes ? minutes + " мин " : "") + (seconds % 60) + " с";
+  }
+
   function metaObservation(doc, tagName, host, facts, label, tone, details, key) {
     var row = el(doc, tagName, "meta-observation");
     var status = el(doc, "span", "meta-observation-result", label);
@@ -1819,14 +1834,15 @@
     this.$("meta-protection-infrastructure").hidden = !enabled;
     if (!enabled) return;
     var refresh = this.$("meta-lists-refresh");
-    refresh.disabled = !available || busy || requesting || !!activeSource;
+    refresh.disabled = !available || busy || requesting || !!activeSource || checking;
     this.$("meta-protection-sync").hidden = !requesting && !activeSource && !checking;
     var progress = this.$("meta-protection-progress");
     var percent = sync.total > 0 ? Math.min(100, Math.max(0, Math.floor(100 * sync.processed / sync.total))) : 0;
     progress.hidden = !activeSource;
     if (activeSource) progress.value = percent;
     var phase = activeSource ? "Загрузка базы · " + percent + "%"
-      : requesting ? "Ожидаем загрузку базы…" : checking ? "Проверяем и применяем DNS…" : "";
+      : checking ? metaCheckLabel(status.check_stage, status.check_elapsed_seconds)
+      : requesting ? "Ожидаем загрузку базы…" : "";
     var phaseLine = this.$("meta-protection-sync-state");
     if (phaseLine.textContent !== phase) phaseLine.textContent = phase;
     var rows = list(status.families), searches = list(status.searches);

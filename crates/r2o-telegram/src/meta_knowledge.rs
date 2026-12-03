@@ -39,6 +39,28 @@ pub(crate) struct Host {
     pub last_failure: Option<String>,
 }
 
+impl Host {
+    fn is_rejected_observation(&self) -> bool {
+        // Одно наблюдение SNI или DNS не подтверждает, что имя обслуживает HTTPS.
+        let Some(failure) = self.last_failure.as_deref() else {
+            return false;
+        };
+        let exact_sni = failure
+            .rsplit_once("; проверка с точным SNI: ")
+            .map_or(failure, |(_, exact)| exact);
+        exact_sni.starts_with("TLS: invalid peer certificate: certificate not valid for name ")
+            && !self.sources.is_empty()
+            && self
+                .sources
+                .iter()
+                .all(|source| matches!(source.as_str(), "tls-sni" | "quic-sni" | "dns"))
+            && self
+                .addresses
+                .iter()
+                .all(|address| !address.pinned && address.verified_at == 0)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DnsAliasPath {
     pub ipv6: bool,
@@ -141,6 +163,25 @@ impl Knowledge {
         }
     }
 
+    pub fn retire_obsolete_bootstrap_hosts(&mut self) -> bool {
+        let before = self.hosts.len();
+        self.hosts.retain(|name, host| {
+            // Снимки предыдущих версий могли запомнить алиас как исходный узел.
+            // Отсутствие в новом списке само по себе не отменяет другие доказательства.
+            META_HOSTS.contains(&name.as_str())
+                || host.sources.as_slice() != ["bootstrap"]
+                || host
+                    .addresses
+                    .iter()
+                    .any(|entry| entry.pinned || entry.verified_at != 0)
+        });
+        self.hosts.len() != before
+    }
+
+    pub fn publish_summary(&self, state: &Path) -> Result<(), String> {
+        write_summary(state, &self.summary())
+    }
+
     pub fn load(state: &Path) -> Self {
         let read = |name| {
             let raw = read_bounded(&state.join(name), MAX_BYTES)?;
@@ -191,17 +232,18 @@ impl Knowledge {
         let alias_only = self.alias_only();
         let families: Vec<_> = r2k_core::meta::PRODUCTS.iter().map(|family| {
             let hosts: Vec<_> = self.hosts.iter().filter(|(name, host)| host.product == *family && !alias_only.contains(*name)).collect();
+            let services: Vec<_> = hosts.iter().copied().filter(|(_, host)| !host.is_rejected_observation()).collect();
             let dns_aliases: Vec<_> = hosts.iter().flat_map(|(name, host)| {
                 host.dns_aliases.iter().filter(|path| !path.targets.is_empty()).map(move |path| json!({
                     "service":name, "family":if path.ipv6 { 6 } else { 4 }, "targets":path.targets,
                 }))
             }).take(3).collect();
             let verified = |a: &Address| a.verified_at != 0 && a.verified_at == a.checked_at;
-            let ips: Vec<_> = hosts.iter().flat_map(|(_, host)| &host.addresses).collect();
-            let last_failure = hosts.iter().filter(|(_, host)| host.last_failure.is_some())
+            let ips: Vec<_> = services.iter().flat_map(|(_, host)| &host.addresses).collect();
+            let last_failure = services.iter().filter(|(_, host)| host.last_failure.is_some())
                 .max_by_key(|(_, host)| host.checked_at)
                 .map(|(name, host)| json!({"host":name,"detail":host.last_failure,"at":host.checked_at}));
-            let mut samples: Vec<_> = hosts.iter().flat_map(|(name, host)| {
+            let mut samples: Vec<_> = services.iter().flat_map(|(name, host)| {
                 host.addresses.iter().map(move |address| (*name, address))
             }).collect();
             samples.sort_unstable_by_key(|(_, address)| std::cmp::Reverse(address.checked_at));
@@ -210,14 +252,14 @@ impl Knowledge {
                 .map(|(name, address)| json!({"host":name,"address":address})).collect();
             let unique = |v6, passed| ips.iter().filter(|a| a.ip.is_ipv6() == v6 && verified(a) == passed)
                 .map(|a| a.ip).collect::<std::collections::BTreeSet<_>>().len();
-            let local_dns = hosts.iter().filter(|(_, host)| !host.local_dns.is_empty()).max_by_key(|(_, host)| host.checked_at)
+            let local_dns = services.iter().filter(|(_, host)| !host.local_dns.is_empty()).max_by_key(|(_, host)| host.checked_at)
                 .map(|(name, host)| json!({"host":name,"status":host.local_dns}));
             json!({
                 "product":family,"local_dns":local_dns, "domains":hosts.len(),
                 "observed":hosts.iter().filter(|(_, host)| host.observed_at != 0).count(),
                 "dns_ok":hosts.iter().filter(|(_, host)| host.dns_addresses != 0).count(),
-                "checked":hosts.iter().filter(|(_, host)| host.checked_at != 0).count(),
-                "verified_domains":hosts.iter().filter(|(_, host)| host.addresses.iter().any(verified)).count(),
+                "checked":services.iter().filter(|(_, host)| host.checked_at != 0).count(),
+                "verified_domains":services.iter().filter(|(_, host)| host.addresses.iter().any(verified)).count(),
                 "ipv4":unique(false, true), "ipv6":unique(true, true),
                 "unverified":unique(false, false) + unique(true, false),
                 "pinned":ips.iter().filter(|ip| ip.pinned).count(),
@@ -437,6 +479,86 @@ fn asn_for_source(source: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn убирает_устаревший_узел_из_снимка_без_других_доказательств() {
+        let alias = "old.edge.instagram.com";
+        let observed = "active.edge.instagram.com";
+        let pinned = "pinned.edge.instagram.com";
+        let mut kb = Knowledge::default();
+        for name in [alias, observed, pinned, "www.instagram.com"] {
+            kb.add_host(name, "bootstrap", 0);
+            let host = kb.hosts.get_mut(name).unwrap();
+            host.checked_at = 10;
+            host.last_failure = Some("несовпадение имени".into());
+        }
+        kb.add_host(observed, "tls-sni", 11);
+        kb.hosts.get_mut(pinned).unwrap().addresses.push(Address {
+            ip: "157.240.9.174".parse().unwrap(),
+            asn: None,
+            resolver: "сохранённый адрес".into(),
+            checked_at: 10,
+            verified_at: 0,
+            result: "ожидает проверки".into(),
+            pinned: true,
+        });
+        assert!(kb.retire_obsolete_bootstrap_hosts());
+        assert!(!kb.hosts.contains_key(alias));
+        assert!(kb.hosts.contains_key(observed));
+        assert!(kb.hosts.contains_key(pinned));
+        assert!(kb.hosts.contains_key("www.instagram.com"));
+        assert!(!kb.summary().to_string().contains(alias));
+        assert!(!kb.retire_obsolete_bootstrap_hosts());
+    }
+
+    #[test]
+    fn точный_tls_отказ_наблюдаемого_имени_не_искажает_сводку_сервиса() {
+        let observed = "seen.edge.instagram.com";
+        let known = "www.instagram.com";
+        let mismatch = "TLS: тайм-аут; проверка с точным SNI: TLS: invalid peer certificate: certificate not valid for name \"узел\"";
+        let mut kb = Knowledge::default();
+        for (host, source, seen, at) in [(observed, "tls-sni", 19, 20), (known, "bootstrap", 0, 10)]
+        {
+            kb.add_host(host, source, seen);
+            let entry = kb.hosts.get_mut(host).unwrap();
+            entry.checked_at = at;
+            entry.local_dns = "получены адреса Meta".into();
+            entry.last_failure = Some(mismatch.into());
+            entry.addresses.push(Address {
+                ip: "157.240.9.174".parse().unwrap(),
+                asn: None,
+                resolver: "системный DNS".into(),
+                checked_at: at,
+                verified_at: 0,
+                result: mismatch.into(),
+                pinned: false,
+            });
+        }
+        let report = kb.summary();
+        let row = report["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["product"] == "instagram")
+            .unwrap();
+        assert_eq!(row["checked"], 1);
+        assert_eq!(row["observed"], 1);
+        assert_eq!(row["last_failure"]["host"], known);
+        assert_eq!(row["sample"].as_array().unwrap().len(), 1);
+        assert_eq!(row["local_dns"]["host"], known);
+        assert!(
+            kb.due(20, true, |_| true)
+                .iter()
+                .any(|name| name == observed)
+        );
+
+        let observed = kb.hosts.get_mut(observed).unwrap();
+        observed.addresses[0].verified_at = 15;
+        assert!(!observed.is_rejected_observation());
+        observed.addresses[0].verified_at = 0;
+        observed.last_failure = Some("TLS: тайм-аут".into());
+        assert!(!observed.is_rejected_observation());
+    }
 
     #[test]
     fn цепочка_cname_не_превращает_алиас_в_сбой_https() {

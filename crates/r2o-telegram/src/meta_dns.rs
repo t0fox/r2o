@@ -699,6 +699,7 @@ pub struct MetaDnsManager<N, D> {
     resolve_attempts: usize,
     resolve_retry_delay: Duration,
     deadline: tokio::time::Instant,
+    check_stage: Option<PathBuf>,
 }
 
 impl<N: MetaNetwork> MetaDnsManager<N, SystemNdm> {
@@ -734,6 +735,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
                 120,
             )),
             deadline: tokio::time::Instant::now() + REFRESH_BUDGET,
+            check_stage: None,
         }
     }
 
@@ -741,6 +743,12 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
         match &self.dnsmasq {
             Some(dnsmasq) => dnsmasq.records(),
             None => read_manifest(&self.paths.manifest),
+        }
+    }
+
+    fn report_stage(&self, phase: &str) {
+        if let Some(path) = &self.check_stage {
+            write_check_stage(path, phase, &self.paths.log);
         }
     }
 
@@ -796,6 +804,9 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
         let prior_deadline = self
             .deadline
             .min(tokio::time::Instant::now() + RESOLVE_BUDGET);
+        if !prior_checks.is_empty() {
+            self.report_stage("stored");
+        }
         let mut dead = Vec::new();
         let mut retained_verified = BTreeMap::<String, Vec<IpAddr>>::new();
         {
@@ -835,6 +846,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
             }
         }
 
+        self.report_stage("resolving");
         let answers = match resolve_with_retry(
             &self.network,
             self.resolve_attempts,
@@ -857,6 +869,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
             }
         };
 
+        self.report_stage("verifying");
         let mut filtered = BTreeMap::<String, Vec<IpAddr>>::new();
         let mut ordered_answers: Vec<_> = answers.iter().collect();
         ordered_answers
@@ -951,6 +964,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
         if !protection_enabled(&state_dirs(&self.paths).0) {
             return Err("Meta Protection выключена".into());
         }
+        self.report_stage("applying");
         if let Some(dnsmasq) = &self.dnsmasq {
             let legacy = dnsmasq::retire_legacy(&self.paths.manifest)?;
             if !legacy.is_empty() {
@@ -1415,11 +1429,22 @@ pub async fn refresh_from_env() -> Result<(), String> {
     refresh_knowledge(true).await
 }
 
-struct CheckPid(PathBuf);
+struct CheckPid {
+    pid: PathBuf,
+    stage: PathBuf,
+}
 
 impl Drop for CheckPid {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.stage);
+        let _ = std::fs::remove_file(&self.pid);
+    }
+}
+
+fn write_check_stage(path: &Path, phase: &str, log: &Path) {
+    let data = format!("{} {phase}\n", std::process::id());
+    if let Err(error) = atomic_write(path, data.as_bytes()) {
+        append_log(log, &format!("Этап проверки Meta DNS: {error}"));
     }
 }
 
@@ -1431,8 +1456,15 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
         return Err("Meta Protection выключена".into());
     }
     let check_pid = runtime.join(r2k_core::meta::CHECK_PID_FILE);
+    let check_stage = runtime.join(r2k_core::meta::CHECK_STAGE_FILE);
     let _check = atomic_write(&check_pid, format!("{}\n", std::process::id()).as_bytes())
-        .map(|()| CheckPid(check_pid))
+        .map(|()| {
+            write_check_stage(&check_stage, "preparing", &paths.log);
+            CheckPid {
+                pid: check_pid,
+                stage: check_stage,
+            }
+        })
         .map_err(|error| append_log(&paths.log, &format!("Состояние проверки Meta DNS: {error}")))
         .ok();
     let now = SystemTime::now()
@@ -1440,6 +1472,8 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .as_secs();
     let mut knowledge = Knowledge::load(&state);
+    knowledge.retire_obsolete_bootstrap_hosts();
+    knowledge.publish_summary(&state)?;
     let disabled = r2k_core::meta::disabled_products(&state);
     if !disabled.is_empty() {
         let mut cleanup = MetaDnsManager::from_system(DirectMetaNetwork::new(None), paths.clone());
@@ -1452,6 +1486,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
     knowledge.refresh_sources(&crate::list_update::ListPaths::from_env(), &runtime, now);
     let network = DirectMetaNetwork::new(std::env::var_os("R2O_IP_CA_BUNDLE").map(PathBuf::from));
     let mut manager = MetaDnsManager::from_system(network, paths);
+    manager.check_stage = _check.as_ref().map(|check| check.stage.clone());
     let restore = manager
         .dnsmasq
         .as_ref()
@@ -1764,6 +1799,7 @@ fn reconcile_pin_status(state: &Path, pins: &[(String, IpAddr)]) -> Result<(), S
             address.pinned = pinned;
         }
     }
+    changed |= knowledge.retire_obsolete_bootstrap_hosts();
     if knowledge
         .error
         .as_deref()
@@ -1775,7 +1811,7 @@ fn reconcile_pin_status(state: &Path, pins: &[(String, IpAddr)]) -> Result<(), S
     if changed {
         knowledge.persist(state)
     } else {
-        Ok(())
+        knowledge.publish_summary(state)
     }
 }
 

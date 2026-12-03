@@ -1941,10 +1941,18 @@ fn snapshot(
     meta["enabled"] = json!(meta_enabled);
     meta["running"] = json!(meta_running);
     if let Some(runtime) = config.live_path.parent() {
-        meta["checking"] = json!(
-            meta_enabled
-                && pid_path_running(&runtime.join(r2k_core::meta::CHECK_PID_FILE)).is_some()
-        );
+        let check = meta_enabled
+            .then(|| pid_path_running(&runtime.join(r2k_core::meta::CHECK_PID_FILE)))
+            .flatten();
+        meta["checking"] = json!(check.is_some());
+        if let Some((pid, started)) = check {
+            let stage = read_regular_file(&runtime.join(r2k_core::meta::CHECK_STAGE_FILE), 64)
+                .ok()
+                .and_then(|raw| meta_check_stage(&raw, pid));
+            meta["check_stage"] = json!(stage);
+            meta["check_elapsed_seconds"] =
+                json!((now.unix_timestamp().max(0) as u64).saturating_sub(started));
+        }
         meta["list_refresh_requested"] = json!(runtime.join("meta-list-refresh.request").is_file());
         if let Some(lists) =
             read_json_object(&runtime.join(r2k_core::meta::LIST_STATUS_FILE), 32 * 1024)
@@ -1964,6 +1972,28 @@ fn snapshot(
         "meta_protection":meta,
         "telegram_diagnostics":telegram_diagnostics_snapshot(config)
     })
+}
+
+fn meta_check_stage(raw: &[u8], pid: u32) -> Option<&'static str> {
+    let (writer, phase) = std::str::from_utf8(raw).ok()?.trim().split_once(' ')?;
+    if writer.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    match phase {
+        "preparing" => Some("preparing"),
+        "stored" => Some("stored"),
+        "resolving" => Some("resolving"),
+        "verifying" => Some("verifying"),
+        "applying" => Some("applying"),
+        _ => None,
+    }
+}
+
+#[test]
+fn этап_meta_засчитывается_только_для_текущего_процесса() {
+    assert_eq!(meta_check_stage(b"42 applying\n", 42), Some("applying"));
+    assert_eq!(meta_check_stage(b"41 verifying\n", 42), None);
+    assert_eq!(meta_check_stage(b"42 unknown\n", 42), None);
 }
 
 fn stage(key: &str, title: &str, built: bool, detail: &str) -> Value {
