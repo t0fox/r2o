@@ -287,9 +287,18 @@ jobs:
           printf '%s\n' "$RELEASE_BODY" > "$notes"
           # gh release create/edit шлёт устаревшие preview Accept-заголовки и
           # получает 403 от GitHub API. Создаём и публикуем выпуск напрямую.
+          ref="refs/tags/$RELEASE_ID"
+          tag=$(git ls-remote --refs origin "$ref")
+          target=()
+          if [ -n "$tag" ]; then
+            git fetch --no-tags origin "$ref"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$SHA"
+          else
+            target=(-f "target_commitish=$SHA")
+          fi
           response=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
             -f tag_name="$RELEASE_ID" -F draft=true -F prerelease=false \
-            -f target_commitish="$SHA" -f name="$TITLE" -f body="$RELEASE_BODY")
+            "${target[@]}" -f name="$TITLE" -f body="$RELEASE_BODY")
           release_id=$(printf '%s' "$response" | python3 -c \
             'import json,sys; print(json.load(sys.stdin)["id"])')
           for asset in "$out"/r2o-*.tar.gz "$out"/latest.json* "$out"/catalog.json*; do
