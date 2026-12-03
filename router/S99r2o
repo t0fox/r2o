@@ -1,0 +1,1585 @@
+#!/bin/sh
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+PATH=/opt/sbin:/opt/bin:/opt/usr/sbin:/opt/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+[ ! -r "$SCRIPT_DIR/r2o-policy-mark.sh" ] || . "$SCRIPT_DIR/r2o-policy-mark.sh"
+
+ROOT=${R2O_DIR:-/opt/r2o}
+
+clear_inherited_release_paths() {
+    # После смены слота его скрипты определяет новый адаптер.
+    case "${R2O_FIREWALL:-}" in
+        "${ROOT%/}"/releases/*/router/r2o-firewall.sh) unset R2O_FIREWALL ;;
+    esac
+    case "${R2O_PPE_ADAPTER:-}" in
+        "${ROOT%/}"/releases/*/router/r2o-ppe-deoffload.sh) unset R2O_PPE_ADAPTER ;;
+    esac
+}
+clear_inherited_release_paths
+
+CONF=${R2O_CONFIG:-$ROOT/config}
+INIT=${R2O_INIT:-/opt/etc/init.d/S99r2o}
+PROC=${R2O_PROC:-/proc}
+NFQUEUE_STATUS=${R2O_NFQUEUE_STATUS:-$PROC/net/netfilter/nfnetlink_queue}
+MANAGER=${R2O_MANAGER:-$ROOT/r2o-manager}
+RUN=$ROOT/run
+STATE=${STATE_DIR:-$ROOT/state}
+LOG=$ROOT/log
+RUNTIME=${R2O_RUNTIME_DIR:-/tmp/r2o}
+SUPERVISOR_DISABLED=$RUNTIME/supervisor-disabled
+R2O_META_RANGES=${R2O_META_RANGES:-}
+R2O_INSTAGRAM_SCHED_ATTEMPT=${R2O_INSTAGRAM_SCHED_ATTEMPT:-$RUNTIME/r2o-instagram-dns-last-attempt}
+SOCK4=$RUN/r2o-datapath4.sock
+SOCK6=$RUN/r2o-datapath6.sock
+CATALOG=$STATE/catalog.json
+# Объединённый режим: один процесс на компонент, внутри независимые
+# IPv4/IPv6-обработчики. Раздельные PID-файлы остаются для аварийного
+# отката и для совместимости со старыми release.
+DP_PID=$RUN/r2o-datapath.pid
+CT_PID=$RUN/r2o-controller.pid
+DP4_PID=$RUN/r2o-datapath4.pid
+DP6_PID=$RUN/r2o-datapath6.pid
+CT4_PID=$RUN/r2o-controller4.pid
+CT6_PID=$RUN/r2o-controller6.pid
+PN_PID=$RUN/r2o-panel.pid
+QUEUE4=${QUEUE_NUM:-2000}
+QUEUE6=${QUEUE_NUM6:-2001}
+R2O_FLOW_CAPACITY=${R2O_FLOW_CAPACITY:-2048}
+MODE=${MODE:-apply}
+MARK=${MARK:-45}
+PROBE_MARK=${PROBE_MARK:-46}
+MEASURE_MARK=${MEASURE_MARK:-47}
+ONLY_MARK=${ONLY_MARK:-}
+KEENETIC_POLICY=${KEENETIC_POLICY:-}
+IPV6_ENABLED=${IPV6_ENABLED:-1}
+# Аварийный и тестовый запуск старым раздельным способом. По умолчанию
+# работает объединённый процесс; R2O_SPLIT_RUNTIME=1 возвращает split.
+SPLIT_RUNTIME=${R2O_SPLIT_RUNTIME:-0}
+PANEL_LISTEN=${PANEL_LISTEN-127.0.0.1:8090}
+TG_ENABLED=${TG_ENABLED:-0}
+TG_MODE=${TG_MODE:-local}
+TG_PORT=${TG_PORT:-1443}
+TG_STATUS=${TG_STATUS:-$STATE/telegram.status}
+TG_STATS_SOCKET=${TG_STATS_SOCKET:-$STATE/telegram.stats.sock}
+TG_FIREWALL=${R2O_TG_FIREWALL:-$SCRIPT_DIR/r2o-tg-firewall.sh}
+TG_PID=$RUN/r2o-telegram.pid
+TG_WATCHDOG=${R2O_TG_WATCHDOG:-$SCRIPT_DIR/r2o-telegram-watchdog.sh}
+TG_WD_PID=$RUN/r2o-telegram-watchdog.pid
+FW_WATCHDOG=${R2O_FIREWALL_WATCHDOG:-$SCRIPT_DIR/r2o-firewall-watchdog.sh}
+FW_WD_PID=$RUN/r2o-firewall-watchdog.pid
+AUTOUPDATE=1
+UPDATER=$SCRIPT_DIR/r2o-update-scheduler.sh
+UPD_PID=$RUN/update-scheduler.pid
+LOG_WORKER=${R2O_LOG_MAINTENANCE:-$SCRIPT_DIR/r2o-log-maintenance.sh}
+LM_PID=$RUN/r2o-log-maintenance.pid
+META_DNS_PID=$RUN/meta-dns-scheduler.pid
+# shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
+[ ! -r "$CONF" ] || . "$CONF"
+R2O_RAW_DISCOVERY=${R2O_RAW_DISCOVERY:-1}
+export R2O_RAW_DISCOVERY
+export R2O_GITHUB_MIRRORS
+FIREWALL=${R2O_FIREWALL:-$SCRIPT_DIR/r2o-firewall.sh}
+STATE=${STATE_DIR:-$ROOT/state}
+QUEUE4=${QUEUE_NUM:-2000}
+QUEUE6=${QUEUE_NUM6:-2001}
+R2O_FLOW_CAPACITY=${R2O_FLOW_CAPACITY:-2048}
+MODE=${MODE:-apply}
+MARK=${MARK:-45}
+PROBE_MARK=${PROBE_MARK:-46}
+MEASURE_MARK=${MEASURE_MARK:-47}
+ONLY_MARK=${ONLY_MARK:-}
+KEENETIC_POLICY=${KEENETIC_POLICY:-}
+IPV6_ENABLED=${IPV6_ENABLED:-1}
+# Аварийный и тестовый запуск старым раздельным способом. По умолчанию
+# работает объединённый процесс; R2O_SPLIT_RUNTIME=1 возвращает split.
+SPLIT_RUNTIME=${R2O_SPLIT_RUNTIME:-0}
+PANEL_LISTEN=${PANEL_LISTEN-127.0.0.1:8090}
+TG_ENABLED=${TG_ENABLED:-0}
+TG_MODE=${TG_MODE:-local}
+TG_PORT=${TG_PORT:-1443}
+# Политика прозрачного перехвата. Без этих аргументов r2o-telegram отклоняет
+# все SO_ORIGINAL_DST как чужие: destination_allowed требует непустые списки.
+TG_TCP_PORTS=${TG_TCP_PORTS:-"443 5222"}
+TG_CIDRS4=${TG_CIDRS4:-"149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24"}
+TG_CIDRS6=${TG_CIDRS6:-"2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280:203::/48"}
+tg_ports_csv() {
+    printf '%s' "$TG_TCP_PORTS" | sed 's/[[:space:]][[:space:]]*/,/g; s/,,*/,/g; s/^,//; s/,$//'
+}
+tg_cidrs_csv() {
+    printf '%s %s' "$TG_CIDRS4" "$TG_CIDRS6" | sed 's/[[:space:]][[:space:]]*/,/g; s/,,*/,/g; s/^,//; s/,$//'
+}
+TG_STATUS=${TG_STATUS:-$STATE/telegram.status}
+TG_STATS_SOCKET=${TG_STATS_SOCKET:-$STATE/telegram.stats.sock}
+TG_FIREWALL=${R2O_TG_FIREWALL:-$SCRIPT_DIR/r2o-tg-firewall.sh}
+TG_PID=$RUN/r2o-telegram.pid
+TG_WATCHDOG=${R2O_TG_WATCHDOG:-$SCRIPT_DIR/r2o-telegram-watchdog.sh}
+TG_WD_PID=$RUN/r2o-telegram-watchdog.pid
+FW_WATCHDOG=${R2O_FIREWALL_WATCHDOG:-$SCRIPT_DIR/r2o-firewall-watchdog.sh}
+FW_WD_PID=$RUN/r2o-firewall-watchdog.pid
+UPDATER=$SCRIPT_DIR/r2o-update-scheduler.sh
+UPD_PID=$RUN/update-scheduler.pid
+LOG_WORKER=${R2O_LOG_MAINTENANCE:-$SCRIPT_DIR/r2o-log-maintenance.sh}
+LM_PID=$RUN/r2o-log-maintenance.pid
+PPE_ADAPTER=${R2O_PPE_ADAPTER:-$SCRIPT_DIR/r2o-ppe-deoffload.sh}
+R2O_PPE_DEOFFLOAD=${R2O_PPE_DEOFFLOAD:-1}
+CATALOG=$STATE/catalog.json
+META_ENABLED=$STATE/meta-protection.enabled
+META_DISABLED=$STATE/meta-protection.disabled
+export R2O_META_STATE_DIR="$STATE" R2O_MANAGER="$MANAGER"
+export R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" R2O_PPE_ADAPTER="$PPE_ADAPTER" \
+    R2O_RUNTIME_DIR="$RUNTIME" R2O_FIREWALL="$FIREWALL" R2O_DNS_MODE="$MODE" \
+    R2O_MEASUREMENT_LIMIT \
+    R2O_META_RANGES R2O_INSTAGRAM_SCHED_ATTEMPT DNS_DISCOVERY_ENDPOINTS
+
+if [ "${ACTION:-}" = includes ] || [ "${1:-}" = firewall-heal ]; then
+    exec "$FIREWALL" event
+fi
+
+say() { echo "r2o: $*"; }
+die() { say "$*" >&2; exit 1; }
+
+select_command_shell() {
+    # PATH выше предпочитает Entware. /bin/sh в Keenetic — NDM wrapper,
+    # который при -c не передаёт позиционные аргументы дочерней оболочке.
+    COMMAND_SHELL=$(command -v sh) || return 1
+    "$COMMAND_SHELL" -c '[ "$#" -eq 1 ] && [ "$1" = r2o-shell-probe ]' r2o-shell r2o-shell-probe || {
+        say "оболочка $COMMAND_SHELL не сохраняет аргументы -c; проверьте установку Entware/BusyBox" >&2
+        return 1
+    }
+}
+
+spawn_logged() {
+    command_pidfile=$1
+    command_log=$2
+    shift 2
+    select_command_shell || return 1
+    # shellcheck disable=SC2016 # Эти переменные раскрывает дочерняя оболочка.
+    start-stop-daemon -S -b -m -p "$command_pidfile" -x "$COMMAND_SHELL" -- \
+        -c 'log=$1; shift; exec "$@" >> "$log" 2>&1' r2o-spawn "$command_log" "$@"
+}
+
+ppe_call() {
+    if [ "${1:-}" = status ]; then
+        R2O_PPE_CONFIG="$CONF" \
+        R2O_PPE_DEOFFLOAD="$R2O_PPE_DEOFFLOAD" \
+        PORTS="${PORTS:-0:65535}" \
+        VOICE_PORTS="${VOICE_PORTS:-50000:50099,1400,3478:3481,5349,19294:19344}" \
+        HTTP_KEEPALIVE_PORTS="${HTTP_KEEPALIVE_PORTS:-80}" \
+            "$PPE_ADAPTER" "$@"
+    else
+        R2O_PPE_ADAPTER="$PPE_ADAPTER" \
+        R2O_PPE_CONFIG="$CONF" \
+        R2O_PPE_DEOFFLOAD="$R2O_PPE_DEOFFLOAD" \
+        PORTS="${PORTS:-0:65535}" \
+        VOICE_PORTS="${VOICE_PORTS:-50000:50099,1400,3478:3481,5349,19294:19344}" \
+        HTTP_KEEPALIVE_PORTS="${HTTP_KEEPALIVE_PORTS:-80}" \
+            "$FIREWALL" ppe "$@"
+    fi
+}
+
+ppe_ensure() {
+    [ "$R2O_FW" = iptables ] || return 0
+    [ -x "$PPE_ADAPTER" ] || { say "нет PPE adapter $PPE_ADAPTER"; return 0; }
+    component_running r2o-datapath "$DP_PID" || component_running r2o-datapath "$DP4_PID" || return 0
+    if ppe_call ensure; then ppe_rc=0; else ppe_rc=$?; fi
+    case "$ppe_rc" in
+        0) ;;
+        2) say "разгрузка PPE не ставится: в прошивке нет цели PPE" ;;
+        3) say "разгрузка PPE выключена владельцем (R2O_PPE_DEOFFLOAD=0)" ;;
+        *) say "разгрузка PPE не установлена полностью; NFQUEUE продолжает работать" ;;
+    esac
+    return 0
+}
+
+ppe_remove() {
+    [ ! -x "$PPE_ADAPTER" ] || ppe_call remove || say "не удалось полностью снять правила PPE"
+    return 0
+}
+
+ppe_status() {
+    if [ -x "$PPE_ADAPTER" ]; then ppe_call status "$@" || say "не удалось прочитать состояние PPE"
+    else say "нет PPE adapter $PPE_ADAPTER"; fi
+}
+
+valid_number() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -le "$2" ]
+}
+
+valid_positive_decimal() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    r2o_positive_value=$1
+    while [ "${r2o_positive_value#0}" != "$r2o_positive_value" ]; do
+        r2o_positive_value=${r2o_positive_value#0}
+    done
+    [ -n "$r2o_positive_value" ]
+}
+
+R2O_FW=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" "$SCRIPT_DIR/r2o-firewall.sh" backend) ||
+    die "не удалось определить FW_BACKEND для дочерних процессов"
+case "$R2O_FW" in nft|iptables) ;; *) die "адаптер вернул неизвестный FW_BACKEND: $R2O_FW" ;; esac
+export R2O_FW
+R2O_RUNTIME_DIR=$RUNTIME
+R2O_TG_MANAGER=$MANAGER
+export R2O_RUNTIME_DIR R2O_TG_MANAGER
+
+configure_ipv6() {
+    IPV6_ENABLED_RUNTIME=$(R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" \
+        R2O_IPV6_ENABLED_RUNTIME='' "$FIREWALL" ipv6-enabled) || die "не определить поддержку IPv6 NFQUEUE"
+    R2O_IPV6_ENABLED_RUNTIME=$IPV6_ENABLED_RUNTIME
+    export R2O_IPV6_ENABLED_RUNTIME
+}
+configure_ipv6
+case "$IPV6_ENABLED_RUNTIME" in
+    0|1) ;;
+    '') IPV6_ENABLED_RUNTIME=$IPV6_ENABLED ;;
+    *) die "адаптер вернул неизвестное состояние IPv6" ;;
+esac
+export QUEUE_NUM QUEUE_NUM6 MARK PROBE_MARK MEASURE_MARK FW_BACKEND IPV6_ENABLED PORTS CONNBYTES \
+    VOICE_PORTS VOICE_CONNBYTES HTTP_KEEPALIVE_PORTS DNS_PORTS D2K_GATE HEAL_EVERY \
+    R2O_SOFTWARE_PATH_ENDPOINTS R2O_PPE_DEOFFLOAD R2O_PPE_TARGET R2O_PPE_CONNSKIP R2O_PPE_HTTP_CONNSKIP \
+    R2O_PPE_TCP_PORTS R2O_PPE_UDP_PORTS R2O_PPE_HTTP_PORTS
+
+r2o_normalize_mark() {
+    r2o_mark_value=$1
+    case "$r2o_mark_value" in
+        0x*|0X*) r2o_mark_value=$(printf '%d' "$r2o_mark_value") || return 1 ;;
+    esac
+    valid_number "$r2o_mark_value" 4294967295 || return 1
+    printf '%s' "$r2o_mark_value"
+}
+
+r2o_normalize_only_mark() {
+    case "$1" in
+        ''|none) printf '%s' "$1" ;;
+        */*)
+            r2o_only_value=${1%%/*}
+            r2o_only_mask=${1#*/}
+            case "$r2o_only_mask" in */*) return 1 ;; esac
+            r2o_only_value=$(r2o_normalize_mark "$r2o_only_value") || return 1
+            r2o_only_mask=$(r2o_normalize_mark "$r2o_only_mask") || return 1
+            [ "$r2o_only_mask" -ne 0 ] || return 1
+            printf '%s/%s' "$r2o_only_value" "$r2o_only_mask"
+            ;;
+        *) r2o_normalize_mark "$1" ;;
+    esac
+}
+
+valid_number "$QUEUE4" 65535 || die "неверный QUEUE_NUM"
+valid_number "$QUEUE6" 65535 || die "неверный QUEUE_NUM6"
+valid_positive_decimal "$R2O_FLOW_CAPACITY" || die "неверный R2O_FLOW_CAPACITY"
+[ "$QUEUE4" != "$QUEUE6" ] || die "QUEUE_NUM и QUEUE_NUM6 должны различаться"
+case "$MODE" in off|observe|apply) ;; *) die "неверный MODE" ;; esac
+case "$IPV6_ENABLED" in 0|1) ;; *) die "IPV6_ENABLED должен быть 0 или 1" ;; esac
+case "$SPLIT_RUNTIME" in 0|1) ;; *) die "R2O_SPLIT_RUNTIME должен быть 0 или 1" ;; esac
+case "$AUTOUPDATE" in 1|yes) AUTOUPDATE=1 ;; 0|no) AUTOUPDATE=0 ;; *) die "AUTOUPDATE должен быть 0, 1, yes или no" ;; esac
+case "$TG_ENABLED" in 1|yes) TG_ENABLED=1 ;; 0|no) TG_ENABLED=0 ;; *) die "TG_ENABLED должен быть 0, 1, yes или no" ;; esac
+case "$R2O_PPE_DEOFFLOAD" in 0|1) ;; *) die "R2O_PPE_DEOFFLOAD должен быть 0 или 1" ;; esac
+# shellcheck disable=SC2015 # fail unless the port is within range
+valid_number "$TG_PORT" 65535 && [ "$TG_PORT" -gt 0 ] || die "неверный TG_PORT"
+MARK=$(r2o_normalize_mark "$MARK") || die "неверный MARK"
+PROBE_MARK=$(r2o_normalize_mark "$PROBE_MARK") || die "неверный PROBE_MARK"
+[ "$PROBE_MARK" = 0 ] || [ "$PROBE_MARK" != "$MARK" ] || die "PROBE_MARK и MARK должны различаться"
+MEASURE_MARK=$(r2o_normalize_mark "$MEASURE_MARK") || die "неверный MEASURE_MARK"
+[ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$MARK" ] || die "MEASURE_MARK и MARK должны различаться"
+[ "$PROBE_MARK" = 0 ] || [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$PROBE_MARK" ] || die "MEASURE_MARK и PROBE_MARK должны различаться"
+if [ -z "$ONLY_MARK" ] && [ -n "${KEENETIC_POLICY:-}" ]; then
+    keenetic_mark=$(r2o_keenetic_policy_mark "$KEENETIC_POLICY")
+    case "$keenetic_mark" in
+        ''|*[!0-9a-fA-F]*)
+            ONLY_MARK=none
+            echo "r2o: ВНИМАНИЕ: политика Keenetic «$KEENETIC_POLICY» не найдена (ndmc show ip policy) — устройства не обрабатываются; проверьте KEENETIC_POLICY в $CONF" >&2
+            ;;
+        *)
+            ONLY_MARK="0x$keenetic_mark/0xffffffff"
+            echo "r2o: только политика Keenetic «$KEENETIC_POLICY» (метка 0x$keenetic_mark); остальные устройства идут как без R2O" >&2
+            ;;
+    esac
+fi
+ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
+
+prepare_dirs() {
+    [ ! -L "$RUN" ] || die "каталог run не должен быть ссылкой"
+    [ ! -L "$STATE" ] || die "каталог state не должен быть ссылкой"
+    [ ! -L "$RUNTIME" ] || die "каталог runtime не должен быть ссылкой"
+    mkdir -p "$RUN" "$STATE" "$LOG" "$RUNTIME" || die "не создать рабочие каталоги"
+    chmod 0700 "$RUN" "$RUNTIME" 2>/dev/null || die "не закрыть права рабочих каталогов"
+    if [ ! -e "$CATALOG" ]; then
+        (umask 077; printf '{"schema":1,"boxes":[]}\n' > "$CATALOG") || die "не создать каталог решений"
+    fi
+    # shellcheck disable=SC2015 # fail unless the catalog is a regular file
+    [ ! -L "$CATALOG" ] && [ -f "$CATALOG" ] || die "catalog должен быть обычным файлом"
+}
+
+disable_supervisor() {
+    [ ! -L "$RUNTIME" ] || return 1
+    mkdir -p "$RUNTIME" && chmod 0700 "$RUNTIME" || return 1
+    [ ! -L "$SUPERVISOR_DISABLED" ] || return 1
+    (umask 077; : > "$SUPERVISOR_DISABLED")
+}
+
+enable_supervisor() {
+    [ ! -L "$RUNTIME" ] && [ ! -L "$SUPERVISOR_DISABLED" ] || return 1
+    rm -f "$SUPERVISOR_DISABLED"
+}
+
+supervise() {
+    if [ -e "$ROOT/state/update-pending.json" ]; then
+        "$MANAGER" update-recover --root "$ROOT" || return 0
+        exec "$INIT" start
+    fi
+    if [ -f "$SCRIPT_DIR/update-schema" ] && [ -s "$ROOT/state/update.json" ]; then
+        "$MANAGER" update-recover --root "$ROOT" || return 0
+    fi
+    [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
+    start
+}
+
+service_pid_alive() {
+    kill -0 "$1" 2>/dev/null || return 1
+    # Завершённый процесс уже отпустил сокеты, даже пока родитель не забрал его статус.
+    if IFS= read -r service_stat 2>/dev/null < "$PROC/$1/stat"; then
+        case "${service_stat##*) }" in Z\ *|X\ *) return 1 ;; esac
+    fi
+    return 0
+}
+
+process_path() {
+    pidfile=$1
+    pid=$(cat "$pidfile" 2>/dev/null) || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    readlink "$PROC/$pid/exe" 2>/dev/null
+}
+
+component_running() {
+    component=$1
+    pidfile=$2
+    exe=$(process_path "$pidfile") || return 1
+    case "$exe" in
+        "$ROOT"/releases/*/builds/"$component"-linux-*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+telegram_auxiliary_process() {
+    aux_cmdline=$(tr '\000' ' ' < "$PROC/$1/cmdline" 2>/dev/null) || return 1
+    case " $aux_cmdline " in
+        *" --meta-dns-scheduler "*|*" --meta-protection-product "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Entware BusyBox may only accept whole seconds. Count the actual sleep in
+# tenths of a second so the service deadlines are the same on both shells.
+wait_ticks=1
+wait_tick() {
+    if [ "$wait_ticks" -eq 1 ]; then
+        if sleep 0.1 2>/dev/null; then return 0; fi
+        wait_ticks=10
+    fi
+    sleep 1
+}
+
+wait_until() {
+    poll_limit=$1
+    shift
+    poll_elapsed=0
+    while ! "$@"; do
+        [ "$poll_elapsed" -lt "$poll_limit" ] || return 1
+        wait_tick || return 1
+        poll_elapsed=$((poll_elapsed + wait_ticks))
+    done
+}
+
+# Погасить все процессы компонента, даже если pid-файл потерян или
+# перезаписан неудачным запуском. Иначе старый datapath держит NFQUEUE и
+# удалённые control-сокеты, а новый controller не может к ним подключиться.
+stop_component_processes() {
+    component=$1
+    attempt=0
+    while [ "$attempt" -lt 50 ]; do
+        alive=0
+        for link in "$PROC"/[0-9]*/exe; do
+            [ -L "$link" ] || continue
+            exe=$(readlink "$link" 2>/dev/null) || continue
+            case "$exe" in
+                "$ROOT"/releases/*/builds/"$component"-linux-*) ;;
+                *) continue ;;
+            esac
+            pid=${link#"$PROC"/}
+            pid=${pid%/exe}
+            if [ "$component" = r2o-telegram ] && telegram_auxiliary_process "$pid"; then continue; fi
+            if [ "$attempt" -eq 0 ]; then
+                kill -TERM "$pid" 2>/dev/null || true
+            fi
+            alive=1
+        done
+        [ "$alive" -eq 0 ] && return 0
+        if [ "$attempt" -ge 10 ]; then
+            for link in "$PROC"/[0-9]*/exe; do
+                [ -L "$link" ] || continue
+                exe=$(readlink "$link" 2>/dev/null) || continue
+                case "$exe" in
+                    "$ROOT"/releases/*/builds/"$component"-linux-*) ;;
+                    *) continue ;;
+                esac
+                pid=${link#"$PROC"/}
+                pid=${pid%/exe}
+                if [ "$component" = r2o-telegram ] && telegram_auxiliary_process "$pid"; then continue; fi
+                kill -KILL "$pid" 2>/dev/null || true
+            done
+        fi
+        wait_tick || break
+        attempt=$((attempt + wait_ticks))
+    done
+    return 0
+}
+
+stop_component() {
+    component=$1
+    pidfile=$2
+    if component_running "$component" "$pidfile"; then
+        pid=$(cat "$pidfile")
+        kill -TERM "$pid" 2>/dev/null || true
+        attempt=0
+        while service_pid_alive "$pid" && [ "$attempt" -lt 50 ]; do
+            wait_tick || break
+            attempt=$((attempt + wait_ticks))
+        done
+        if service_pid_alive "$pid"; then
+            exe=$(readlink "$PROC/$pid/exe" 2>/dev/null || true)
+            case "$exe" in "$ROOT"/releases/*/builds/"$component"-linux-*) kill -KILL "$pid" 2>/dev/null || true ;; esac
+        fi
+    fi
+    stop_component_processes "$component"
+    rm -f "$pidfile"
+}
+
+spawn_component() {
+    component=$1
+    pidfile=$2
+    logfile=$3
+    shift 3
+    component_running "$component" "$pidfile" && return 0
+    case "$pidfile" in
+        "$DP4_PID"|"$DP6_PID"|"$CT4_PID"|"$CT6_PID")
+            # engine_stop уже очистил старые экземпляры перед запуском пары.
+            # Общий поиск по имени здесь остановит уже запущенное семейство.
+            rm -f "$pidfile" || return 1 ;;
+        *) stop_component "$component" "$pidfile" ;;
+    esac
+    [ -x "$MANAGER" ] || die "нет executable manager $MANAGER"
+    if ! ( : >> "$logfile" ); then
+        printf 'r2o: %s: не удалось открыть журнал запуска %s\n' "$component" "$logfile" >&2
+        return 1
+    fi
+    spawn_logged "$pidfile" "$logfile" \
+        "$MANAGER" exec --root "$ROOT" --component "$component" -- "$@" || {
+            printf 'r2o: %s: start-stop-daemon завершился с кодом %s\n' "$component" "$?" >&2
+            return 1
+        }
+    wait_until 50 component_running "$component" "$pidfile" && return 0
+    if IFS= read -r start_pid 2>/dev/null < "$pidfile"; then
+        start_exe=$(process_path "$pidfile" || true)
+        if [ -n "$start_exe" ]; then
+            say "$component не запустился: PID $start_pid исполняет $start_exe; журнал: $logfile" >&2
+        else
+            say "$component не запустился: процесс PID $start_pid завершился или недоступен в $PROC; журнал: $logfile" >&2
+        fi
+    else
+        say "$component не запустился: start-stop-daemon не записал PID в $pidfile; журнал: $logfile" >&2
+    fi
+    return 1
+}
+
+start_datapath() {
+    r2o_dp_queue=$1
+    r2o_dp_family=$2
+    r2o_dp_pid=$3
+    r2o_dp_log=$4
+    r2o_dp_control=$5
+    set -- --queue "$r2o_dp_queue" --family "$r2o_dp_family" --mode "$MODE" --mark "$MARK" \
+        --r2o-flow-capacity "$R2O_FLOW_CAPACITY" --stats "${STATS_SEC:-900}"
+    [ "$PROBE_MARK" = 0 ] || set -- "$@" --probe-mark "$PROBE_MARK"
+    [ -z "$ONLY_MARK" ] || set -- "$@" --only-mark "$ONLY_MARK"
+    set -- "$@" --controller-only --control "$r2o_dp_control" --r2o-udp-reverse-visible
+    R2O_PLATFORM_RUNTIME=1 spawn_component r2o-datapath "$r2o_dp_pid" "$r2o_dp_log" "$@"
+}
+
+# Один процесс датапата обслуживает обе очереди. Семейные обработчики
+# внутри процесса независимы: свои сокеты управления, потоки и состояние.
+start_datapath_both() {
+    set -- --both --queue4 "$QUEUE4" --control4 "$SOCK4" --mode "$MODE" --mark "$MARK" \
+        --r2o-flow-capacity "$R2O_FLOW_CAPACITY" --stats "${STATS_SEC:-900}"
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        set -- "$@" --queue6 "$QUEUE6" --control6 "$SOCK6"
+    fi
+    [ "$PROBE_MARK" = 0 ] || set -- "$@" --probe-mark "$PROBE_MARK"
+    [ -z "$ONLY_MARK" ] || set -- "$@" --only-mark "$ONLY_MARK"
+    set -- "$@" --controller-only --r2o-udp-reverse-visible
+    R2O_PLATFORM_RUNTIME=1 spawn_component r2o-datapath "$DP_PID" "$LOG/r2o-datapath.log" "$@"
+}
+
+# Один контроллер ведёт оба семейных serve-потока. Потоки записывают
+# раздельные журналы диагностики, системный снимок собирается один раз.
+start_controller_both() {
+    r2o_ct_mark=$1
+    set -- --serve-both --serve4 "$SOCK4" "$CATALOG" --discover --mark "$r2o_ct_mark" \
+        --measure-mark "$MEASURE_MARK" --live4 "$RUNTIME/live4.json"
+    r2o_ct_dns_family=${R2O_CONTROLLER_DNS_FAMILY:-}
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        set -- "$@" --serve6 "$SOCK6" --live6 "$RUNTIME/live6.json"
+    else
+        r2o_ct_dns_family=4
+    fi
+    R2O_CONTROLLER_DNS_FAMILY="$r2o_ct_dns_family" \
+        spawn_component r2o-controller "$CT_PID" "$LOG/r2o-controller.log" "$@"
+}
+
+engine_firewall_up() {
+    R2O_IPV6_ENABLED_RUNTIME='' "$FIREWALL" up || return 1
+    return 0
+}
+
+start_engine_merged() {
+    r2o_merged_mark=$1
+    start_datapath_both || return 1
+    wait_queue "$QUEUE4" "$SOCK4" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        wait_queue "$QUEUE6" "$SOCK6" || return 1
+    fi
+    engine_firewall_up || return 1
+    start_controller_both "$r2o_merged_mark"
+}
+
+start_engine_split() {
+    r2o_split_mark=$1
+    start_datapath "$QUEUE4" ipv4 "$DP4_PID" "$LOG/r2o-datapath4.log" "$SOCK4" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        start_datapath "$QUEUE6" ipv6 "$DP6_PID" "$LOG/r2o-datapath6.log" "$SOCK6" || return 1
+    fi
+    wait_queue "$QUEUE4" "$SOCK4" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        wait_queue "$QUEUE6" "$SOCK6" || return 1
+    fi
+    engine_firewall_up || return 1
+    R2O_CONTROLLER_DNS_FAMILY=4 R2O_DNS_DISCOVERY_FAMILY=4 spawn_component r2o-controller "$CT4_PID" "$LOG/r2o-controller4.log" \
+        --serve "$SOCK4" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live4.json" || return 1
+    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
+        R2O_CONTROLLER_DNS_FAMILY=6 R2O_DNS_DISCOVERY_FAMILY=6 spawn_component r2o-controller "$CT6_PID" "$LOG/r2o-controller6.log" \
+            --serve "$SOCK6" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live6.json" || return 1
+    fi
+}
+
+merged_components_running() {
+    component_running r2o-datapath "$DP_PID" \
+        && component_running r2o-controller "$CT_PID"
+}
+
+split_components_running() {
+    component_running r2o-datapath "$DP4_PID" \
+        && component_running r2o-controller "$CT4_PID" && ipv6_components_running
+}
+
+engine_components_running() {
+    merged_components_running || split_components_running
+}
+
+queue_bound() {
+    queue=$1
+    [ -r "$NFQUEUE_STATUS" ] || return 1
+    awk -v q="$queue" '$1 == q && $2 != 0 { found=1 } END { exit !found }' "$NFQUEUE_STATUS"
+}
+
+ipv6_components_running() {
+    if [ "$IPV6_ENABLED_RUNTIME" = 0 ]; then
+        ! component_running r2o-datapath "$DP6_PID" \
+            && ! component_running r2o-controller "$CT6_PID"
+    else
+        component_running r2o-datapath "$DP6_PID" \
+            && component_running r2o-controller "$CT6_PID"
+    fi
+}
+
+queue_ready() {
+    queue_bound "$1" && [ -S "$2" ]
+}
+
+wait_queue() {
+    wait_until 50 queue_ready "$1" "$2"
+}
+
+engine_stop() {
+    firewall_rc=0
+    firewall_watchdog_stop
+    flowoffload_hook_remove || { firewall_rc=1; say "не удалось удалить старый hook flow offload"; }
+    "$FIREWALL" down || { firewall_rc=1; say "не удалось полностью снять правила firewall"; }
+    stop_component r2o-controller "$CT_PID"
+    stop_component r2o-controller "$CT4_PID"
+    stop_component r2o-controller "$CT6_PID"
+    stop_component r2o-datapath "$DP_PID"
+    stop_component r2o-datapath "$DP4_PID"
+    stop_component r2o-datapath "$DP6_PID"
+    rm -f "$SOCK4" "$SOCK6"
+    say "datapath остановлен"
+    return "$firewall_rc"
+}
+
+flowoffload_restore() {
+    [ "${R2O_FLOWOFFLOAD_SKIP_RESTORE:-0}" != 1 ] || return 0
+    [ ! -x "$FIREWALL" ] || "$FIREWALL" flowoffload-restore
+}
+
+flowoffload_hook_remove() {
+    command -v uci >/dev/null 2>&1 || return 0
+    hook_section=firewall.r2o_flowoffload_hook
+    hook_marker=$RUN/flowoffload-hook.created
+    [ -f "$hook_marker" ] || return 0
+    if uci -q get "$hook_section" >/dev/null 2>&1; then
+        hook_path=$(uci -q get "$hook_section.path" 2>/dev/null || true)
+        if [ "$(uci -q get "$hook_section.type" 2>/dev/null || true)" = script ] \
+            && { [ "$hook_path" = "$INIT" ] \
+                || [ "$hook_path" = "${INIT%/*}/r2o-firewall-fw3-include.sh" ]; }; then
+            hook_pending_changes=$(uci changes firewall 2>/dev/null) || return 1
+            [ -z "$hook_pending_changes" ] || {
+                say "есть неподтверждённые изменения firewall UCI; hook flow offload оставлен до следующего вызова"
+                return 1
+            }
+            uci -q delete "$hook_section" && uci commit firewall || return 1
+        fi
+    fi
+    rm -f "$hook_marker"
+}
+
+engine_start() {
+    [ "$MODE" != off ] || { say "MODE=off — datapath не запускается"; return 1; }
+    prepare_dirs
+    enable_supervisor || die "не снять ручную блокировку супервизора"
+    [ -x "$FIREWALL" ] || die "нет firewall adapter $FIREWALL"
+    [ -x "$MANAGER" ] || die "нет release manager $MANAGER"
+    log_maintenance_start || say "ротация журналов не запустилась"
+    if engine_components_running; then
+        "$FIREWALL" event || return 1
+        say "datapath уже запущен"
+        return 0
+    fi
+    engine_stop || return 1
+    mark=$MARK
+    case "$mark" in 0x*|0X*) mark=$(printf '%d' "$mark") ;; esac
+    # Nonzero PROBE_MARK sends controller verifier traffic through NFQUEUE.
+    controller_mark=$mark
+    [ "$PROBE_MARK" = 0 ] || controller_mark=$PROBE_MARK
+    if [ "$SPLIT_RUNTIME" = 1 ]; then
+        say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
+    elif start_engine_merged "$controller_mark"; then
+        say "datapath запущен: один процесс, IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
+        return 0
+    else
+        say "объединённый runtime не поднялся; откат на раздельные процессы"
+    fi
+    engine_stop || return 1
+    if ! start_engine_split "$controller_mark"; then
+        engine_stop
+        say "не удалось запустить datapath ни в объединённом, ни в раздельном режиме"
+        return 1
+    fi
+    say "datapath запущен раздельно: IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
+}
+
+settings_restart() {
+    if [ "$MODE" = off ]; then
+        engine_stop || return 1
+    else
+        engine_stop && engine_start || return 1
+    fi
+    telegram_restart
+}
+
+update_scheduler_running() {
+    [ -s "$UPD_PID" ] || return 1
+    update_pid=$(cat "$UPD_PID" 2>/dev/null) || return 1
+    case "$update_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$update_pid" 2>/dev/null || return 1
+    update_cmdline=$(tr '\000' ' ' < "$PROC/$update_pid/cmdline" 2>/dev/null) || return 1
+    case "$update_cmdline" in *" update-schedule "*) return 0 ;; *) return 1 ;; esac
+}
+
+update_scheduler_start() {
+    [ -x "$UPDATER" ] || return 0
+    update_scheduler_running && return 0
+    rm -f "$UPD_PID"
+    start-stop-daemon -S -b -m -p "$UPD_PID" -x "$UPDATER" -- "$AUTOUPDATE" || return 1
+    wait_until 20 update_scheduler_running
+}
+
+update_scheduler_stop() {
+    if update_scheduler_running; then
+        update_pid=$(cat "$UPD_PID")
+        kill -TERM "$update_pid" 2>/dev/null || true
+        attempt=0
+        while service_pid_alive "$update_pid" && [ "$attempt" -lt 50 ]; do
+            wait_tick || break
+            attempt=$((attempt + wait_ticks))
+        done
+        # shellcheck disable=SC2015 # killing an already exited updater is harmless
+        service_pid_alive "$update_pid" && kill -KILL "$update_pid" 2>/dev/null || true
+    fi
+    rm -f "$UPD_PID"
+}
+
+meta_dns_scheduler_pids() {
+    for link in "$PROC"/[0-9]*/cmdline; do
+        [ -r "$link" ] || continue
+        cmdline=$(tr '\000' ' ' < "$link" 2>/dev/null) || continue
+        case " $cmdline " in *" --meta-dns-scheduler "*) ;; *) continue ;; esac
+        case "$cmdline" in
+            "$MANAGER "*|"$ROOT"/releases/*/builds/r2o-telegram-linux-*|*"/r2o-telegram "*) ;;
+            *) continue ;;
+        esac
+        pid=${link#"$PROC"/}
+        pid=${pid%/cmdline}
+        printf '%s\n' "$pid"
+    done
+}
+
+meta_dns_scheduler_running() {
+    for pid in $(meta_dns_scheduler_pids); do
+        return 0
+    done
+    return 1
+}
+
+meta_protection_enabled() {
+    [ -f "$META_ENABLED" ] && [ ! -e "$META_DISABLED" ]
+}
+
+meta_dns_scheduler_start() {
+    if ! meta_protection_enabled; then
+        if [ -f "$META_DISABLED" ] && [ -x "$MANAGER" ] &&
+            [ -x /etc/init.d/dnsmasq ] && ! command -v ndmc >/dev/null 2>&1 &&
+            { [ -e /tmp/hosts/.r2o-meta.notify ] ||
+                grep -q '^[^#[:space:]]' /tmp/hosts/r2o-meta 2>/dev/null; }; then
+            "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --remove-meta-dns ||
+                say "Meta DNS ожидает повторного применения при отключении"
+        fi
+        return 0
+    fi
+    if type ndmc >/dev/null 2>&1; then
+        export R2O_META_DNS_DISABLED=0
+        case "$R2O_META_RANGES" in
+            '') ;; # путь по умолчанию выбирает state/lists или files
+            *)
+                [ -r "$R2O_META_RANGES" ] || {
+                    say "нет списка диапазонов Meta $R2O_META_RANGES; планировщик DNS пропущен"
+                    return 0
+                }
+                ;;
+        esac
+    elif command -v uci >/dev/null 2>&1 && [ -x /etc/init.d/dnsmasq ]; then
+        # OpenWrt использует управляемый файл в каталоге hosts dnsmasq.
+        export R2O_META_DNS_DISABLED=0
+    else
+        say "нет ndmc/dnsmasq: нет поддерживаемого backend Meta DNS"
+        return 1
+    fi
+    meta_dns_scheduler_running && return 0
+    # Это второй процесс того же бинарника, что и прокси. Обычный
+    # stop_component_processes убил бы и рабочий listener, поэтому здесь
+    # останавливаются только процессы с --meta-dns-scheduler.
+    meta_dns_scheduler_stop
+    [ -x "$MANAGER" ] || return 1
+    spawn_logged "$META_DNS_PID" "$LOG/instagram-dns-scheduler.log" \
+        "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --meta-dns-scheduler ||
+        return 1
+    wait_until 50 meta_dns_scheduler_running
+}
+
+meta_dns_scheduler_stop() {
+    pids=$(meta_dns_scheduler_pids)
+    if [ -n "$pids" ]; then
+        for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
+        attempt=0
+        while [ "$attempt" -lt 50 ]; do
+            alive=0
+            for pid in $pids; do
+                service_pid_alive "$pid" && alive=1
+            done
+            [ "$alive" -eq 0 ] && break
+            wait_tick || break
+            attempt=$((attempt + wait_ticks))
+        done
+        for pid in $pids; do
+            service_pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+        done
+    fi
+    rm -f "$META_DNS_PID"
+}
+
+meta_protection_enable() {
+    prepare_dirs || return 1
+    if ! meta_protection_enabled; then
+        rm -f "${R2O_INSTAGRAM_SCHED_STATE:-$ROOT/state/instagram-dns-last-success}" || return 1
+    fi
+    if [ ! -f "$META_ENABLED" ]; then
+        [ ! -e "$META_ENABLED" ] || return 1
+        meta_marker=$(mktemp "$STATE/.meta-protection.XXXXXX") || return 1
+        printf '1\n' > "$meta_marker" && mv -f "$meta_marker" "$META_ENABLED" || {
+            rm -f "$meta_marker"
+            return 1
+        }
+    fi
+    rm -f "$META_DISABLED" || return 1
+    meta_dns_scheduler_start
+}
+
+meta_protection_disable() {
+    prepare_dirs || return 1
+    if [ ! -e "$META_DISABLED" ]; then
+        meta_marker=$(mktemp "$STATE/.meta-protection.XXXXXX") || return 1
+        printf '0\n' > "$meta_marker" && mv -f "$meta_marker" "$META_DISABLED" || {
+            rm -f "$meta_marker"
+            return 1
+        }
+    fi
+    rm -f "$META_ENABLED" || return 1
+    meta_dns_scheduler_stop || return 1
+    "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --remove-meta-dns
+}
+
+meta_protection_product() {
+    [ "$#" -eq 2 ] || return 2
+    case "$1" in facebook|instagram|whatsapp|messenger|threads|quest|fbcdn) ;; *) return 2 ;; esac
+    case "$2" in on|off) ;; *) return 2 ;; esac
+    prepare_dirs || return 1
+    meta_dns_scheduler_stop || return 1
+    meta_result=0
+    "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --meta-protection-product "$1" "$2" ||
+        meta_result=$?
+    meta_dns_scheduler_start || return 1
+    return "$meta_result"
+}
+
+
+log_maintenance_running() {
+    [ -s "$LM_PID" ] || return 1
+    log_pid=$(cat "$LM_PID" 2>/dev/null) || return 1
+    case "$log_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$log_pid" 2>/dev/null || return 1
+    log_cmdline=$(tr '\000' ' ' < "$PROC/$log_pid/cmdline" 2>/dev/null) || return 1
+    case "$log_cmdline" in *r2o-log-maintenance.sh*) return 0 ;; *) return 1 ;; esac
+}
+
+log_maintenance_start() {
+    [ -x "$LOG_WORKER" ] || return 0
+    log_maintenance_running && return 0
+    prepare_dirs || return 1
+    command -v start-stop-daemon >/dev/null 2>&1 || return 1
+    rm -f "$LM_PID"
+    start-stop-daemon -S -b -m -p "$LM_PID" -x "$LOG_WORKER" -- run || return 1
+    wait_until 20 log_maintenance_running
+}
+
+log_maintenance_stop() {
+    if log_maintenance_running; then
+        log_pid=$(cat "$LM_PID")
+        kill -TERM "$log_pid" 2>/dev/null || true
+        attempt=0
+        while service_pid_alive "$log_pid" && [ "$attempt" -lt 50 ]; do
+            wait_tick || break
+            attempt=$((attempt + wait_ticks))
+        done
+        if service_pid_alive "$log_pid"; then kill -KILL "$log_pid" 2>/dev/null || true; fi
+    fi
+    rm -f "$LM_PID"
+}
+
+firewall_watchdog_running() {
+    [ -s "$FW_WD_PID" ] || return 1
+    fw_wd_pid=$(cat "$FW_WD_PID" 2>/dev/null) || return 1
+    case "$fw_wd_pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$fw_wd_pid" 2>/dev/null || return 1
+    fw_wd_cmdline=$(tr '\000' ' ' < "$PROC/$fw_wd_pid/cmdline" 2>/dev/null) || return 1
+    case "$fw_wd_cmdline" in *"$FW_WATCHDOG"*) return 0 ;; *) return 1 ;; esac
+}
+
+firewall_watchdog_stop() {
+    if firewall_watchdog_running; then
+        fw_wd_pid=$(cat "$FW_WD_PID")
+        kill -TERM "$fw_wd_pid" 2>/dev/null || true
+        attempt=0
+        while service_pid_alive "$fw_wd_pid" && [ "$attempt" -lt 50 ]; do
+            wait_tick || break
+            attempt=$((attempt + wait_ticks))
+        done
+        if service_pid_alive "$fw_wd_pid"; then kill -KILL "$fw_wd_pid" 2>/dev/null || true; fi
+    fi
+    rm -f "$FW_WD_PID"
+}
+
+telegram_watchdog_script() (
+    # У запущенного через shebang сторожа второй аргумент — путь к скрипту.
+    # У sh -c это -c, даже если исходник команды содержит имя сторожа.
+    watchdog_script=$(tr '\000' '\n' 2>/dev/null < "$PROC/$1/cmdline" | sed -n '2{p;q;}')
+    case "$watchdog_script" in
+        "$TG_WATCHDOG") ;;
+        "$ROOT"/releases/*/router/r2o-telegram-watchdog.sh)
+            watchdog_release=${watchdog_script#"$ROOT/releases/"}
+            watchdog_release=${watchdog_release%/router/r2o-telegram-watchdog.sh}
+            case "$watchdog_release" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+            ;;
+        *) return 1 ;;
+    esac
+    watchdog_exe=$(readlink "$PROC/$1/exe" 2>/dev/null) || return 1
+    watchdog_exe=${watchdog_exe%" (deleted)"}
+    case "${watchdog_exe##*/}" in ash|bash|busybox|dash|sh) ;; *) return 1 ;; esac
+    printf '%s\n' "$watchdog_script"
+)
+
+telegram_watchdog_pids() {
+    for link in "$PROC"/[0-9]*/cmdline; do
+        [ -r "$link" ] || continue
+        pid=${link#"$PROC"/}
+        pid=${pid%/cmdline}
+        if telegram_watchdog_script "$pid" >/dev/null; then printf '%s\n' "$pid"; fi
+    done
+}
+
+telegram_watchdog_running() {
+    for pid in $(telegram_watchdog_pids); do
+        return 0
+    done
+    return 1
+}
+
+telegram_watchdog_current_running() {
+    for pid in $(telegram_watchdog_pids); do
+        if [ "$(telegram_watchdog_script "$pid")" = "$TG_WATCHDOG" ]; then return 0; fi
+    done
+    return 1
+}
+
+telegram_watchdog_start() {
+    [ -x "$TG_WATCHDOG" ] || return 0
+    telegram_watchdog_current_running && return 0
+    telegram_watchdog_stop
+    prepare_dirs || return 1
+    command -v start-stop-daemon >/dev/null 2>&1 || return 1
+    rm -f "$TG_WD_PID"
+    start-stop-daemon -S -b -m -p "$TG_WD_PID" -x "$TG_WATCHDOG" -- run || return 1
+    wait_until 50 telegram_watchdog_current_running
+}
+
+telegram_watchdog_stop() {
+    pids=$(telegram_watchdog_pids)
+    if [ -n "$pids" ]; then
+        for pid in $pids; do
+            telegram_watchdog_script "$pid" >/dev/null && kill -TERM "$pid" 2>/dev/null || true
+        done
+        attempt=0
+        while [ "$attempt" -lt 50 ]; do
+            alive=0
+            for pid in $pids; do
+                service_pid_alive "$pid" && alive=1
+            done
+            [ "$alive" -eq 0 ] && break
+            wait_tick || break
+            attempt=$((attempt + wait_ticks))
+        done
+        for pid in $pids; do
+            telegram_watchdog_script "$pid" >/dev/null && kill -KILL "$pid" 2>/dev/null || true
+        done
+    fi
+    rm -f "$TG_WD_PID"
+}
+
+clear_found() {
+    prepare_dirs || return 1
+    [ -x "$MANAGER" ] || die "нет release manager $MANAGER"
+    clear_found_restart=0
+    if component_running r2o-datapath "$DP_PID" || component_running r2o-datapath "$DP4_PID" \
+        || component_running r2o-datapath "$DP6_PID" \
+        || component_running r2o-controller "$CT_PID" \
+        || component_running r2o-controller "$CT4_PID" || component_running r2o-controller "$CT6_PID"; then
+        clear_found_restart=1
+    fi
+    engine_stop || return 1
+    clear_found_result=0
+    "$MANAGER" exec --root "$ROOT" --component r2o-controller -- \
+        --clear-catalog "$CATALOG" || clear_found_result=$?
+    if [ "$clear_found_result" -eq 0 ]; then
+        rm -f "$RUNTIME/live4.json" "$RUNTIME/live6.json" || clear_found_result=$?
+    fi
+    if [ "$clear_found_restart" = 1 ] && [ "$MODE" != off ]; then
+        engine_start || return 1
+    fi
+    [ "$clear_found_result" -eq 0 ] || return "$clear_found_result"
+    say "подобранные данные очищены"
+}
+
+write_telegram_status() {
+    status_dir=$(dirname "$TG_STATUS")
+    mkdir -p "$status_dir" || return 1
+    temporary=$TG_STATUS.new.$$
+    (umask 022; printf '%s\n' "$1" > "$temporary") || return 1
+    chmod 0644 "$temporary" || { rm -f "$temporary"; return 1; }
+    mv -f "$temporary" "$TG_STATUS" || { rm -f "$temporary"; return 1; }
+}
+
+telegram_ready() {
+    component_running r2o-telegram "$TG_PID" || return 1
+    snapshot=$("$MANAGER" exec --root "$ROOT" --component r2o-telegram -- \
+        --stats --stats-socket-path "$TG_STATS_SOCKET" 2>/dev/null) || return 1
+    case "$snapshot" in *'"listener_ready":true'*) return 0 ;; *) return 1 ;; esac
+}
+
+export_telegram_config() {
+    for variable in TG_CA_BUNDLE TG_DC_MAP_REFRESH_SECS TG_HOST TG_MAX_CONNECTIONS \
+        TG_VERBOSE TG_QUIET TG_LOG_FILE TG_CF_DOMAIN TG_CF_WORKER_DOMAIN TG_CF_BALANCE \
+        TG_CF_TRANSPORT TG_CF_IP TG_DIRECT_WSS TG_WS_ROUTING TG_WS_HEDGE_DELAY_MS TG_WS_HEDGE_LIMIT \
+        TG_WS_CONNECT_TIMEOUT TG_WS_FAIL_PROBE_TIMEOUT TG_WS_FAIL_COOLDOWN \
+        TG_WS_REDIRECT_COOLDOWN TG_IP_FAIL_COOLDOWN TG_HANDSHAKE_TIMEOUT \
+        TG_TCP_FALLBACK_TIMEOUT TG_CF_CONNECT_TIMEOUT TG_CF_FAIL_COOLDOWN \
+        TG_DEFAULT_DOMAINS; do
+        eval "is_set=\${$variable+x}"
+        # shellcheck disable=SC2154 # eval above sets this indirectly
+        if [ "$is_set" = x ]; then
+            # shellcheck disable=SC2163 # variable names come from this explicit allowlist
+            export "$variable"
+        fi
+    done
+}
+
+telegram_lock() {
+    lock=${1:-$RUN/telegram.lock}
+    mkdir -p "$RUN" 2>/dev/null || return 1
+    attempt=0
+    while ! mkdir "$lock" 2>/dev/null; do
+        owner=$(cat "$lock/pid" 2>/dev/null || true)
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -f "$lock/pid"
+            rmdir "$lock" 2>/dev/null || true
+            continue
+        fi
+        now=$(date +%s 2>/dev/null || echo 0)
+        mtime=$(date -r "$lock" +%s 2>/dev/null || echo "$now")
+        age=$((now - mtime))
+        if [ "$age" -gt 300 ]; then
+            rm -f "$lock/pid"
+            rmdir "$lock" 2>/dev/null || true
+            continue
+        fi
+        [ "$attempt" -lt 600 ] || return 1
+        wait_tick || return 1
+        attempt=$((attempt + wait_ticks))
+    done
+    (umask 077; printf '%s\n' "$$" > "$lock/pid") 2>/dev/null || true
+    return 0
+}
+
+telegram_unlock() {
+    rm -f "$lock/pid" 2>/dev/null || true
+    rmdir "$lock" 2>/dev/null || true
+}
+
+telegram_stop_locked() {
+    if [ -x "$TG_FIREWALL" ]; then
+        "$TG_FIREWALL" stop || { say "не удалось снять Telegram firewall; listener оставлен запущенным"; return 1; }
+    fi
+    telegram_watchdog_stop
+    stop_component r2o-telegram "$TG_PID" || return 1
+    rm -f "$TG_STATS_SOCKET"
+    write_telegram_status stopped
+}
+
+telegram_start_locked() {
+    if [ "$TG_ENABLED" != 1 ]; then
+        telegram_stop_locked || return 1
+        return 0
+    fi
+    if [ "$TG_MODE" != local ]; then
+        write_telegram_status not_configured
+        say "Telegram включён, но поддерживается только TG_MODE=local"
+        return 1
+    fi
+    [ -x "$MANAGER" ] || return 1
+    [ -x "$TG_FIREWALL" ] || { write_telegram_status error; say "нет Telegram firewall adapter $TG_FIREWALL"; return 1; }
+    prepare_dirs || return 1
+    log_maintenance_start || say "ротация журналов не запустилась"
+    if component_running r2o-telegram "$TG_PID"; then
+        if telegram_ready; then
+            telegram_apply_firewall
+            return $?
+        fi
+    fi
+    "$TG_FIREWALL" stop || { write_telegram_status error; return 1; }
+    stop_component r2o-telegram "$TG_PID" || return 1
+    rm -f "$TG_STATS_SOCKET" "$RUNTIME/d2ktg.health"
+    write_telegram_status connecting || return 1
+    export_telegram_config
+    R2O_TG_DC_MAP_ENDPOINTS_PATH="$STATE/telegram-dc-endpoints.tsv"
+    R2O_TG_DC_MAP_SYNC="$TG_FIREWALL"
+    export R2O_TG_DC_MAP_ENDPOINTS_PATH R2O_TG_DC_MAP_SYNC
+    spawn_component r2o-telegram "$TG_PID" "$LOG/telegram.log" \
+        --port "$TG_PORT" --stats-socket-path "$TG_STATS_SOCKET" \
+        --check-progress-path "$RUNTIME/telegram-diagnostics-progress.json" \
+        --transparent-ports "$(tg_ports_csv)" \
+        --transparent-cidrs "$(tg_cidrs_csv)" \
+        --health-file "$RUNTIME/d2ktg.health" \
+        --dc-map-path "$STATE/telegram-dc-map.json" \
+        --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv" \
+        --default-domains || {
+        write_telegram_status error
+        return 1
+    }
+    if ! wait_until 300 telegram_ready; then
+        stop_component r2o-telegram "$TG_PID"
+        rm -f "$TG_STATS_SOCKET"
+        write_telegram_status error
+        say "r2o-telegram не подтвердил готовность listener; см. $LOG/telegram.log"
+        return 1
+    fi
+    if ! "$TG_FIREWALL" start; then
+        write_telegram_status firewall_error
+        telegram_watchdog_start || say "сторож Telegram не запустился"
+        say "Telegram listener готов, ни один стек firewall не активирован"
+        return 1
+    fi
+    "$TG_FIREWALL" sync-dc-map || say "не удалось синхронизировать динамическую карту Telegram DC"
+    write_telegram_status local
+    telegram_watchdog_start || say "сторож Telegram не запустился"
+    say "локальный Telegram прокси готов на :$TG_PORT"
+}
+
+telegram_stop() {
+    telegram_lock || return 1
+    telegram_stop_locked
+    result=$?
+    telegram_unlock
+    return "$result"
+}
+
+telegram_start() {
+    telegram_lock || return 1
+    telegram_start_locked
+    result=$?
+    telegram_unlock
+    return "$result"
+}
+
+set_config_key() {
+    key=$1
+    value=$2
+    file_mode=$3
+    [ -f "$CONF" ] && [ ! -L "$CONF" ] || return 1
+    temporary=$CONF.new.$$
+    (umask 077; awk -v key="$key" -v value="$value" '
+        $0 ~ "^[[:space:]]*" key "=" { if (!done) print key "=" value; done=1; next }
+        { print }
+        END { if (!done) print key "=" value }
+    ' "$CONF" > "$temporary") || { rm -f "$temporary"; return 1; }
+    chmod "$file_mode" "$temporary" || { rm -f "$temporary"; return 1; }
+    mv -f "$temporary" "$CONF" || { rm -f "$temporary"; return 1; }
+}
+
+set_telegram_enabled() { set_config_key TG_ENABLED "$1" 0600; }
+
+set_update_auto() {
+    value=$1
+    set_config_key AUTOUPDATE "$value" 0600 || die "не изменить AUTOUPDATE"
+    "$MANAGER" update-auto --root "$ROOT" --enabled "$value"
+    AUTOUPDATE=$value
+}
+
+telegram_enable() {
+    set_telegram_enabled 1 || die "не изменить TG_ENABLED"
+    TG_ENABLED=1
+    telegram_start
+}
+
+telegram_disable() {
+    set_telegram_enabled 0 || die "не изменить TG_ENABLED"
+    TG_ENABLED=0
+    telegram_stop || return 1
+}
+
+telegram_restart() {
+    telegram_lock || return 1
+    if telegram_ready; then
+        telegram_apply_firewall
+        result=$?
+    else
+        telegram_stop_locked && telegram_start_locked
+        result=$?
+    fi
+    telegram_unlock
+    return "$result"
+}
+
+telegram_check() (
+    [ "$TG_MODE" = local ] || die "проверка Telegram требует TG_MODE=local"
+    [ -x "$MANAGER" ] || die "нет менеджера релизов $MANAGER"
+    prepare_dirs || return 1
+    telegram_lock "$RUN/telegram-check.lock" || return 1
+    trap telegram_unlock EXIT
+    export_telegram_config
+    tg_check_report=$STATE/telegram-diagnostics.json
+    tg_check_temporary=$tg_check_report.new.$$
+    tg_check_progress=$RUNTIME/telegram-diagnostics-progress.json
+    rm -f "$tg_check_temporary" "$tg_check_progress"
+    if [ "${1:-}" = extended ]; then
+        set -- --check --check-extended
+    else
+        set -- --check
+    fi
+    if component_running r2o-telegram "$TG_PID" && [ -S "$TG_STATS_SOCKET" ]; then
+        set -- "$@" --check-live --stats-socket-path "$TG_STATS_SOCKET"
+    fi
+    if "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- \
+        "$@" --dc-map-path "$STATE/telegram-dc-map.json" \
+        --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv" \
+        --check-progress-path "$tg_check_progress" \
+        >"$tg_check_temporary" 2>>"$LOG/telegram.log"; then
+        tg_check_result=0
+    else
+        tg_check_result=$?
+    fi
+    if { [ "$tg_check_result" -eq 0 ] || [ "$tg_check_result" -eq 2 ]; } && [ -s "$tg_check_temporary" ]; then
+        chmod 0600 "$tg_check_temporary" && mv -f "$tg_check_temporary" "$tg_check_report" || {
+            rm -f "$tg_check_temporary"
+            return 1
+        }
+        rm -f "$tg_check_progress"
+        say "проверка Telegram DC сохранена: $tg_check_report"
+        return 0
+    fi
+    rm -f "$tg_check_temporary"
+    if [ -s "$tg_check_progress" ]; then
+        cp "$tg_check_progress" "$tg_check_temporary" || return 1
+    elif [ ! -s "$tg_check_report" ]; then
+        printf '%s\n' '{"state":"error","message":"Не удалось выполнить проверку маршрутов Telegram; подробности в журнале службы."}' >"$tg_check_temporary" || return 1
+    fi
+    if [ -s "$tg_check_temporary" ]; then
+        chmod 0600 "$tg_check_temporary" && mv -f "$tg_check_temporary" "$tg_check_report" || return 1
+    fi
+    rm -f "$tg_check_progress"
+    say "проверка Telegram не завершилась; см. $LOG/telegram.log"
+    return 1
+)
+
+reapply() {
+    component_running r2o-datapath "$DP_PID" || component_running r2o-datapath "$DP4_PID" \
+        || die "r2o-datapath не работает"
+    R2O_IPV6_ENABLED_RUNTIME='' "$FIREWALL" up || die "не поставить полный набор правил"
+}
+
+telegram_apply_firewall() {
+    if ! "$TG_FIREWALL" heal; then
+        write_telegram_status firewall_error
+        return 1
+    fi
+    "$TG_FIREWALL" sync-dc-map || say "не удалось синхронизировать динамическую карту Telegram DC"
+    if [ "$(cat "$TG_STATUS" 2>/dev/null)" != local ]; then write_telegram_status local; fi
+    telegram_watchdog_start || say "сторож Telegram не запустился"
+}
+
+telegram_reapply() (
+    telegram_lock || exit 1
+    trap telegram_unlock EXIT
+    [ "$TG_ENABLED" = 1 ] || exit 0
+    if telegram_ready; then
+        telegram_apply_firewall
+    elif ! component_running r2o-telegram "$TG_PID"; then
+        "$TG_FIREWALL" stop
+    fi
+)
+
+firewall_heal() {
+    "$FIREWALL" event
+}
+
+heal() {
+    firewall_heal || return 1
+    telegram_reapply
+}
+
+panel_stop() { stop_component r2o-panel "$PN_PID"; }
+
+panel_start() {
+    prepare_dirs
+    log_maintenance_start || say "ротация журналов не запустилась"
+    [ -n "$PANEL_LISTEN" ] || return 0
+    [ -x "$MANAGER" ] || return 1
+    if component_running r2o-panel "$PN_PID"; then return 0; fi
+    rm -f "$RUNTIME/r2o-panel.health"
+    spawn_component r2o-panel "$PN_PID" "$LOG/panel.log" serve \
+        --health-file "$RUNTIME/r2o-panel.health" --config "$CONF" \
+        --live "$RUNTIME/live4.json" --live-extra "$RUNTIME/live6.json" \
+        --assets "$ROOT/panel" --listen "$PANEL_LISTEN" \
+        --state-dir "$STATE" --mode "$MODE" --queue "$QUEUE4" \
+        --service "$INIT" --manager "$MANAGER" --manager-root "$ROOT" \
+        --engine-pid "$DP_PID" --engine-pid-fallback "$DP4_PID" \
+        --controller-pid "$CT_PID" --controller-pid-fallback "$CT4_PID" \
+        --telegram-pid "$TG_PID" --telegram-status "$TG_STATUS" \
+        --telegram-stats "$TG_STATS_SOCKET" --log "$LOG/panel.log"
+}
+
+start() {
+    if [ -e "$ROOT/.integration/stopped" ] || [ -L "$ROOT/.integration/stopped" ]; then
+        say "удаление R2O ещё не завершено"
+        return 1
+    fi
+    if [ -x "$SCRIPT_DIR/r2o-remove-legacy-rt.sh" ]; then
+        R2O_DIR=$ROOT R2O_CONFIG=$CONF R2O_STATE_DIR=$STATE R2O_RUN_DIR=$RUN R2O_RUNTIME_DIR=$RUNTIME \
+            "$SCRIPT_DIR/r2o-remove-legacy-rt.sh" || return 1
+    fi
+    [ "$MODE" = off ] && { say "MODE=off — R2O остаётся остановленным"; return 1; }
+    if [ -f "$SCRIPT_DIR/controller-applets" ]; then
+        "$MANAGER" exec --root "$ROOT" --component r2o-manager -- link-active-applets --root "$ROOT" ||
+            say "не удалось объединить бинарники активного выпуска"
+    fi
+    engine_start || return 1
+    telegram_start || say "Telegram не запущен; см. $LOG/telegram.log и $TG_STATUS"
+    panel_start || say "панель не запущена; datapath продолжает работу"
+    if ! meta_protection_enabled; then
+        meta_protection_disable || say "не удалось снять принадлежащие R2O записи Meta DNS"
+    else
+        meta_dns_scheduler_start || say "планировщик Meta DNS не запустился"
+    fi
+    update_scheduler_start || say "ночная проверка обновлений не запустилась"
+}
+
+stop() {
+    stop_rc=0
+    disable_supervisor || stop_failure "не удалось отключить автоматическое восстановление" "${1:-}"
+    meta_dns_scheduler_stop || stop_failure "не удалось остановить планировщик Meta DNS" "${1:-}"
+    update_scheduler_stop || stop_failure "не удалось остановить планировщик обновлений" "${1:-}"
+    if [ "${1:-}" = uninstall ]; then
+        if [ -n "${R2O_UNINSTALL_TELEGRAM:-}" ]; then
+            "$R2O_UNINSTALL_TELEGRAM" --remove-meta-dns || stop_rc=1
+        else
+            "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --remove-meta-dns || stop_rc=1
+        fi
+    fi
+    telegram_stop || stop_failure "не удалось безопасно остановить Telegram" "${1:-}"
+    engine_stop || stop_rc=1
+    panel_stop
+    log_maintenance_stop
+    "$FIREWALL" rst-down || { stop_rc=1; say "не удалось снять RST таблицу firewall"; }
+    return "$stop_rc"
+}
+
+stop_failure() {
+    say "$1"
+    if [ "$2" = uninstall ]; then stop_rc=1; fi
+}
+
+update_health() {
+    engine_components_running && queue_bound "$QUEUE4" && [ -S "$SOCK4" ] && [ -s "$RUNTIME/live4.json" ] \
+        && { [ "$IPV6_ENABLED_RUNTIME" = 0 ] || { queue_bound "$QUEUE6" && [ -S "$SOCK6" ] && [ -s "$RUNTIME/live6.json" ]; }; } \
+        && "$FIREWALL" status \
+        && { [ -z "$PANEL_LISTEN" ] || "$MANAGER" update-ping-panel "$PANEL_LISTEN"; } \
+        && { [ "$TG_ENABLED" = 0 ] || telegram_ready; } \
+        && { ! meta_protection_enabled || meta_dns_scheduler_running; } \
+        && update_scheduler_running
+}
+
+status_d2k() {
+    echo "${NAME:-r2o}"
+    if component_running r2o-datapath "$DP_PID"; then
+        # Merged-runtime печатается в формате C-оракула D2O, чтобы
+        # status --d2k оставался дифференциально совместимым.
+        echo "  датапат: работает (pid $(cat "$DP_PID"))"
+    elif component_running r2o-datapath "$DP4_PID"; then
+        echo "  датапат: работает раздельно (pid $(cat "$DP4_PID") IPv4)"
+    else
+        echo "  датапат: не работает"
+    fi
+    if component_running r2o-controller "$CT_PID"; then
+        echo "  контроллер: работает (pid $(cat "$CT_PID"))"
+    elif component_running r2o-controller "$CT4_PID"; then
+        echo "  контроллер: работает раздельно (pid $(cat "$CT4_PID") IPv4)"
+    else
+        echo "  контроллер: не работает"
+    fi
+    component_running r2o-panel "$PN_PID" && echo "  панель: работает (pid $(cat "$PN_PID"))" \
+        || echo "  панель: не работает"
+    component_running r2o-telegram "$TG_PID" && echo "  Telegram tunnel: работает (pid $(cat "$TG_PID"))" \
+        || echo "  Telegram tunnel: не работает (enabled=${TG_ENABLED:-0})"
+    meta_dns_scheduler_running && echo "  Instagram DNS: суточное обновление запланировано (pid $(cat "$META_DNS_PID"))" \
+        || echo "  Instagram DNS: планировщик не работает"
+    update_scheduler_running && echo "  автообновление: ночная проверка запланирована (pid $(cat "$UPD_PID"))" \
+        || echo "  автообновление: не запланировано"
+    firewall_watchdog_running && echo "  сторож правил: работает (pid $(cat "$FW_WD_PID"))" \
+        || echo "  сторож правил: не работает"
+    "$FIREWALL" status >/dev/null 2>&1 && echo "  правила: стоят" || echo "  правила: отсутствуют или неполны"
+    if [ -n "${KEENETIC_POLICY:-}" ]; then
+        pm=$(r2o_keenetic_policy_mark "$KEENETIC_POLICY")
+        if [ -n "$pm" ]; then
+            echo "  политика Keenetic: «${KEENETIC_POLICY}» (метка 0x$pm) — остальные устройства идут как без D2K"
+        else
+            echo "  политика Keenetic: «${KEENETIC_POLICY}» НЕ НАЙДЕНА — устройства не обрабатываются"
+        fi
+    fi
+    [ ! -f "${FW_V4ONLY:-$RUN/fw-v4only}" ] || echo "  IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4"
+    if [ "$FW_BACKEND" = iptables ] && command -v d2k_ppe_status >/dev/null 2>&1; then
+        d2k_ppe_status
+    fi
+    bound=$(awk -v q="$QUEUE4" '$1==q{print $2}' "$NFQUEUE_STATUS" 2>/dev/null)
+    if [ -n "$bound" ] && [ "$bound" != "0" ]; then
+        echo "  очередь $QUEUE4: привязана к $bound"
+    else
+        echo "  очередь $QUEUE4: НЕ привязана"
+    fi
+    if [ -x "$MANAGER" ]; then
+        "$MANAGER" exec --root "$ROOT" --component r2o-datapath -- --version 2>/dev/null | sed 's/^/  /'
+    fi
+}
+
+status() {
+    ppe_target_ip=${1:-}
+    echo "r2o"
+    if component_running r2o-datapath "$DP_PID"; then
+        echo "  r2o-datapath: работает (IPv4+IPv6, pid $(cat "$DP_PID"))"
+    elif component_running r2o-datapath "$DP4_PID"; then
+        echo "  r2o-datapath IPv4: работает (раздельный режим)"
+        if [ "$IPV6_ENABLED" = 1 ]; then
+            component_running r2o-datapath "$DP6_PID" && echo "  r2o-datapath IPv6: работает (раздельный режим)" || echo "  r2o-datapath IPv6: не работает"
+        else
+            echo "  r2o-datapath IPv6: выключен конфигурацией"
+        fi
+    else
+        echo "  r2o-datapath: не работает"
+    fi
+    if [ "$IPV6_ENABLED" = 1 ] && [ "$IPV6_ENABLED_RUNTIME" = 0 ]; then
+        echo "  IPv6: не обслуживается — нет ip6tables mangle, работа только по IPv4"
+    fi
+    if component_running r2o-controller "$CT_PID"; then
+        echo "  r2o-controller: работает (IPv4+IPv6, pid $(cat "$CT_PID"))"
+    elif component_running r2o-controller "$CT4_PID"; then
+        echo "  r2o-controller IPv4: работает (раздельный режим)"
+        if [ "$IPV6_ENABLED" = 1 ]; then
+            component_running r2o-controller "$CT6_PID" && echo "  r2o-controller IPv6: работает (раздельный режим)" || echo "  r2o-controller IPv6: не работает"
+        fi
+    else
+        echo "  r2o-controller: не работает"
+    fi
+    if [ "$TG_ENABLED" = 1 ]; then
+        component_running r2o-telegram "$TG_PID" && echo "  r2o-telegram: работает ($TG_MODE, :$TG_PORT)" || echo "  r2o-telegram: не работает (TG_ENABLED=1)"
+        telegram_watchdog_running && echo "  сторож Telegram: работает" || echo "  сторож Telegram: не работает"
+        [ ! -r "$TG_STATUS" ] || { printf '  Telegram status: '; cat "$TG_STATUS"; }
+    else
+        echo "  r2o-telegram: выключен конфигурацией"
+    fi
+    if ! meta_protection_enabled; then
+        echo "  Meta Protection: выключена"
+    else
+        meta_dns_scheduler_running && echo "  Meta Protection: планировщик работает" || echo "  Meta Protection: планировщик не работает"
+    fi
+    component_running r2o-panel "$PN_PID" && echo "  панель: работает" || echo "  панель: не работает"
+    log_maintenance_running && echo "  ротация журналов: работает" || echo "  ротация журналов: не работает"
+    update_scheduler_running && echo "  обновления: ночная проверка запланирована" || echo "  обновления: планировщик не работает"
+    queue_bound "$QUEUE4" && echo "  очередь IPv4 $QUEUE4: привязана" || echo "  очередь IPv4 $QUEUE4: не привязана"
+    if [ "$IPV6_ENABLED" = 1 ]; then
+        queue_bound "$QUEUE6" && echo "  очередь IPv6 $QUEUE6: привязана" || echo "  очередь IPv6 $QUEUE6: не привязана"
+    fi
+    "$FIREWALL" status || echo "  firewall: текущее состояние не подтверждено"
+    [ -z "$ppe_target_ip" ] || ppe_status "$ppe_target_ip"
+}
+
+case "${1:-}" in
+    "") echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    start)
+        if [ -e "$ROOT/state/update-pending.json" ]; then
+            "$MANAGER" update-recover --root "$ROOT" || exit 1
+            clear_inherited_release_paths
+            exec "$INIT" start
+        fi
+        if [ -f "$SCRIPT_DIR/update-schema" ]; then
+            "$MANAGER" update-recover --root "$ROOT" || exit 1
+        fi
+        start
+        ;;
+    update-start)
+        rm -f "$RUNTIME/live4.json" "$RUNTIME/live6.json"
+        start
+        ;;
+    update-save-recovery)
+        if [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ]; then
+            (
+                # shellcheck source=router/integration.sh
+                . "$SCRIPT_DIR/integration.sh"
+                integration_abi=$(cat "$SCRIPT_DIR/../release-architecture") || exit 1
+                integration_save_recovery "$SCRIPT_DIR" "$SCRIPT_DIR/../builds" "$integration_abi"
+            ) >> "$LOG/update-scheduler.log" 2>&1 ||
+                { say "не удалось сохранить данные аварийного удаления" >&2; exit 1; }
+        fi
+        ;;
+    update-stop) stop ;;
+    update-health) update_health ;;
+    stop) stop ;;
+    uninstall-stop) stop uninstall ;;
+    restart) stop && start ;;
+    supervise) supervise ;;
+    status)
+        shift
+        if [ "${1:-}" = "--d2k" ]; then
+            status_d2k
+            exit 0
+        fi
+        [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address|--d2k]"
+        status "${1:-}"
+        ;;
+    engine-start) engine_start ;;
+    engine-stop) disable_supervisor || die "не отключить автоматическое восстановление"; engine_stop ;;
+    engine-restart)
+        [ "$MODE" != off ] || die "MODE=off — перезапуск невозможен"
+        engine_stop && engine_start
+        ;;
+    settings-restart) settings_restart ;;
+    reapply)
+        reapply
+        ;;
+    flowoffload-ensure)
+        "$FIREWALL" event
+        ;;
+    flowoffload-restore)
+        flowoffload_restore
+        ;;
+    ppe-ensure) ppe_ensure ;;
+    ppe-remove) ppe_remove ;;
+    ppe-status)
+        shift
+        [ "$#" -le 1 ] || die "использование: $0 ppe-status [IPv4-address]"
+        ppe_status "${1:-}"
+        ;;
+    telegram-enable) telegram_enable ;;
+    telegram-disable) telegram_disable ;;
+    telegram-restart) telegram_restart ;;
+    telegram-check) telegram_check ;;
+    telegram-check-extended) telegram_check extended ;;
+    telegram-reapply) telegram_reapply ;;
+    meta-protection-on) meta_protection_enable ;;
+    meta-protection-off) meta_protection_disable ;;
+    meta-protection-product) shift; meta_protection_product "$@" ;;
+    meta-dns-refresh) "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --refresh-meta-dns ;;
+    lists-refresh) "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --refresh-lists ;;
+    meta-dns-remove) "$MANAGER" exec --root "$ROOT" --component r2o-telegram -- --remove-meta-dns ;;
+    update-check) "$MANAGER" update-check --root "$ROOT" ;;
+    update-install|update-install-auto|update-rollback)
+        update_action=$1
+        shift
+        exec "$MANAGER" "$update_action" --root "$ROOT" --service "$INIT" "$@"
+        ;;
+    update-cancel) exec "$MANAGER" update-cancel --root "$ROOT" ;;
+    update-auto-on) set_update_auto 1 ;;
+    update-auto-off) set_update_auto 0 ;;
+    clear-found) clear_found ;;
+    log-tick) "$LOG_WORKER" tick ;;
+    firewall-heal) firewall_heal ;;
+    heal) heal ;;
+    tg-heal) telegram_reapply ;;
+    tg-stop-rules) "$TG_FIREWALL" stop ;;
+    *) echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+esac

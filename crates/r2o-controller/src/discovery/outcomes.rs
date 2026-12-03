@@ -1,0 +1,2249 @@
+//! Bounded evidence for ranking discovery candidates.
+
+mod client;
+#[cfg(test)]
+mod recipe_tests;
+mod recipes;
+use crate::discovery::plan_model::PlanParameters;
+pub use client::{ClientDiagnostics, applies_to_client_tls};
+use recipes::Slot;
+pub use recipes::{RecipeDiagnostics, RecipeRejection};
+
+use crate::catalog::{CatalogError, write_atomic};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize, ser::SerializeMap};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const CAPACITY: usize = 64;
+const MAX_FILE_BYTES: u64 = 24 * 1024;
+const DAY: u64 = 24 * 60 * 60;
+const MAX_AGE: u64 = 7 * DAY;
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
+// Верхняя граница оценки затрат помещается в 17 бит вместе с надбавками.
+pub(super) const REPEATED_EVIDENCE_RANK: u32 = 1 << 17;
+
+/// Форма TLS 1.3 GREASE только в истории, без изменений форм на проводе.
+pub const GREASE_HISTORY_SHAPE: u8 = 254;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct ProbeScope {
+    pub path: [u8; 16],
+    pub port: u16,
+    pub family: u8,
+    pub shape: u8,
+    pub profile: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultKind {
+    Application,
+    Handshake,
+    TransportAck,
+    ProtocolResponse,
+    /// Транспортный уровень явно отверг продолжение, но прикладной
+    /// подтверждённый отказ не получен. Не участвует в ранжировании.
+    TransportRejected,
+    Rejected,
+    Unknown,
+    LocalError,
+    Cancelled,
+}
+
+/// Семейство описывает состав или протокол плана. Числовые значения хранятся
+/// в компактных тегах PlanModel.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum PlanFamily {
+    #[default]
+    Other = 1,
+    MeasuredSplit = 2,
+    TcpOrder = 3,
+    Pad64 = 4,
+    Fake = 5,
+    Seqovl = 6,
+    Composite = 7,
+    Raw = 8,
+    Quic = 9,
+    Http = 10,
+    Dns = 11,
+    Voice = 12,
+    TlsRecord = 13,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FamilyHistory {
+    ScopedTcp,
+    RuntimeOnly,
+    SeparateProtocol,
+}
+
+impl PlanFamily {
+    pub(crate) const ALL: [Self; 13] = [
+        Self::Other,
+        Self::MeasuredSplit,
+        Self::TcpOrder,
+        Self::Pad64,
+        Self::Fake,
+        Self::Seqovl,
+        Self::Composite,
+        Self::Raw,
+        Self::Quic,
+        Self::Http,
+        Self::Dns,
+        Self::Voice,
+        Self::TlsRecord,
+    ];
+
+    pub(crate) fn from_code(code: u16) -> Option<Self> {
+        Self::ALL.get(usize::from(code.checked_sub(1)?)).copied()
+    }
+
+    pub(crate) fn history(self) -> FamilyHistory {
+        match self {
+            Self::Raw | Self::Quic => FamilyHistory::RuntimeOnly,
+            Self::Http | Self::Dns | Self::Voice => FamilyHistory::SeparateProtocol,
+            _ => FamilyHistory::ScopedTcp,
+        }
+    }
+
+    pub(crate) fn history_ranks_plans(self) -> bool {
+        // TCP-order uses an exact tcpord binding and its own recipe path.
+        self.history() == FamilyHistory::ScopedTcp
+            && !matches!(self, Self::TcpOrder | Self::TlsRecord)
+    }
+
+    pub fn classify(text: &str) -> Self {
+        let mut proto = "";
+        let mut wire = "";
+        let mut pad64 = false;
+        let mut fake = false;
+        let mut seqovl = false;
+        let mut scoped_order = false;
+        let mut tls_record = false;
+        let mut split = false;
+        let mut quicsplit = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if let Some(value) = line.strip_prefix("proto ") {
+                proto = value.trim();
+            } else if let Some(value) = line.strip_prefix("wire ") {
+                wire = value.trim();
+            } else if line.starts_with("payload-pad64 ") {
+                pad64 = true;
+            } else if line.starts_with("fake ") || line.starts_with("poison ") {
+                fake = true;
+            } else if line.starts_with("seqovl ") {
+                seqovl = true;
+            } else if line.starts_with("split ") {
+                split = true;
+            } else if line.starts_with("quicsplit ") {
+                quicsplit = true;
+            } else if line.starts_with("tls-record-split ") {
+                tls_record = true;
+            } else if line.starts_with("scope ") {
+                scoped_order = true;
+            } else if line.starts_with("order ") && line.contains(',') {
+                scoped_order = true;
+            }
+        }
+        if proto.contains("quic") || quicsplit {
+            return Self::Quic;
+        }
+        if proto.contains("http") || wire.contains("http") {
+            return Self::Http;
+        }
+        if proto.contains("dns") {
+            return Self::Dns;
+        }
+        if proto.contains("voice") {
+            return Self::Voice;
+        }
+        if proto == "tcp unknown" || wire.starts_with("raw") {
+            return Self::Raw;
+        }
+        if tls_record {
+            return Self::TlsRecord;
+        }
+        if scoped_order {
+            return Self::TcpOrder;
+        }
+        match (pad64, fake, seqovl) {
+            (true, true, _) | (true, _, true) | (false, true, true) => Self::Composite,
+            (true, false, false) => Self::Pad64,
+            (false, true, false) => Self::Fake,
+            (false, false, true) => Self::Seqovl,
+            (false, false, false) if split => Self::MeasuredSplit,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn supports_recipe(self) -> bool {
+        // Поддержка семейства означает, что часть его вариантов имеет генератор.
+        matches!(
+            self,
+            Self::MeasuredSplit
+                | Self::TcpOrder
+                | Self::TlsRecord
+                | Self::Fake
+                | Self::Seqovl
+                | Self::Composite
+                | Self::Other
+        )
+    }
+
+    /// Стабильное имя для сводок `/api/status`. Совпадает с serde-именем и
+    /// не создаёт отдельный словарь семейств в панели.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::MeasuredSplit => "measured_split",
+            Self::TcpOrder => "tcp_order",
+            Self::TlsRecord => "tls_record",
+            Self::Pad64 => "pad64",
+            Self::Fake => "fake",
+            Self::Seqovl => "seqovl",
+            Self::Composite => "composite",
+            Self::Raw => "raw",
+            Self::Quic => "quic",
+            Self::Http => "http",
+            Self::Dns => "dns",
+            Self::Voice => "voice",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeSkip {
+    #[default]
+    UnsupportedFamily,
+    MissingClientHello,
+    InvalidDescriptor,
+    InapplicableScope,
+    UnsupportedTlsMode,
+    InsufficientEvidence,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct FamilyOutcomes {
+    pub events: u32,
+    pub applied: u32,
+    pub transport_established: u32,
+    pub application: u32,
+    pub handshake: u32,
+    pub transport_ack: u32,
+    pub protocol_response: u32,
+    pub transport_rejected: u32,
+    pub rejected: u32,
+    pub unknown: u32,
+    pub local_error: u32,
+    pub cancelled: u32,
+    pub probes: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanFamilyCounts([FamilyOutcomes; PlanFamily::ALL.len()]);
+
+impl PlanFamilyCounts {
+    pub(crate) fn get(&self, family: PlanFamily) -> &FamilyOutcomes {
+        &self.0[family as usize - 1]
+    }
+
+    fn record(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
+        let counts = &mut self.0[family as usize - 1];
+        counts.events = counts.events.saturating_add(1);
+        counts.applied = counts.applied.saturating_add(u32::from(evidence.applied));
+        counts.transport_established = counts
+            .transport_established
+            .saturating_add(u32::from(evidence.transport_established));
+        counts.probes = counts
+            .probes
+            .saturating_add(probes.min(u32::MAX as usize) as u32);
+        let counter = match evidence.result {
+            ResultKind::Application => &mut counts.application,
+            ResultKind::Handshake => &mut counts.handshake,
+            ResultKind::TransportAck => &mut counts.transport_ack,
+            ResultKind::ProtocolResponse => &mut counts.protocol_response,
+            ResultKind::TransportRejected => &mut counts.transport_rejected,
+            ResultKind::Rejected => &mut counts.rejected,
+            ResultKind::Unknown => &mut counts.unknown,
+            ResultKind::LocalError => &mut counts.local_error,
+            ResultKind::Cancelled => &mut counts.cancelled,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+impl Serialize for PlanFamilyCounts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        for family in PlanFamily::ALL {
+            let counts = self.get(family);
+            if counts.events != 0 {
+                map.serialize_entry(family.name(), counts)?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct RecipeSkipCounts {
+    pub unsupported_family: u64,
+    pub missing_client_hello: u64,
+    pub invalid_descriptor: u64,
+    pub inapplicable_scope: u64,
+    pub unsupported_tls_mode: u64,
+    pub insufficient_evidence: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TlsEvidenceMode {
+    Plain,
+    Grease,
+    Ech,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct TlsProofCounts {
+    application: u64,
+    handshake: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct TlsEvidenceCounts {
+    plain: TlsProofCounts,
+    grease: TlsProofCounts,
+    ech: TlsProofCounts,
+}
+
+impl TlsEvidenceCounts {
+    fn record(&mut self, mode: TlsEvidenceMode, result: ResultKind) {
+        let counts = match mode {
+            TlsEvidenceMode::Plain => &mut self.plain,
+            TlsEvidenceMode::Grease => &mut self.grease,
+            TlsEvidenceMode::Ech => &mut self.ech,
+        };
+        match result {
+            ResultKind::Application => counts.application = counts.application.saturating_add(1),
+            ResultKind::Handshake => counts.handshake = counts.handshake.saturating_add(1),
+            _ => {}
+        }
+    }
+}
+
+impl RecipeSkipCounts {
+    fn add(&mut self, reason: RecipeSkip) {
+        let counter = match reason {
+            RecipeSkip::UnsupportedFamily => &mut self.unsupported_family,
+            RecipeSkip::MissingClientHello => &mut self.missing_client_hello,
+            RecipeSkip::InvalidDescriptor => &mut self.invalid_descriptor,
+            RecipeSkip::InapplicableScope => &mut self.inapplicable_scope,
+            RecipeSkip::UnsupportedTlsMode => &mut self.unsupported_tls_mode,
+            RecipeSkip::InsufficientEvidence => &mut self.insufficient_evidence,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
+/// Одна сохранённая строка истории. Полная модель плана остаётся в каталоге;
+/// здесь хранится только компактный тег на случай отсутствия плана.
+#[derive(Clone, Copy, Debug)]
+pub struct HistorySnapshot {
+    pub plan: u64,
+    pub program: u64,
+    pub scope: ProbeScope,
+    pub successes: u16,
+    pub success_at: u64,
+    pub rejected_at: u64,
+    pub fresh: bool,
+    pub rejection_fresh: bool,
+    pub average_ms: u16,
+    pub average_probes: u8,
+    pub recipe: Option<PlanParameters>,
+    pub vetoed: bool,
+    pub plan_model: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Diagnostics {
+    pub application: u64,
+    pub handshake: u64,
+    pub transport_ack: u64,
+    pub protocol_response: u64,
+    pub transport_rejected: u64,
+    pub rejected: u64,
+    pub unknown: u64,
+    pub local_error: u64,
+    pub cancelled: u64,
+    pub applied: u64,
+    pub transport_established: u64,
+    pub charged_probes: u64,
+    pub unknown_path: u64,
+    pub ranked_searches: u64,
+    pub changed_first: u64,
+    pub records: usize,
+    pub evicted: u64,
+    pub saves: u64,
+    pub save_errors: u64,
+    pub families: PlanFamilyCounts,
+    pub tls_evidence: TlsEvidenceCounts,
+    pub last_family: PlanFamily,
+    pub last_found_family: Option<PlanFamily>,
+    pub last_result: Option<ResultKind>,
+    pub recipe_skipped: RecipeSkipCounts,
+    pub last_recipe_skip: Option<RecipeSkip>,
+    pub last_found_recipe_skip: Option<RecipeSkip>,
+    pub client: ClientDiagnostics,
+    pub recipe: RecipeDiagnostics,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Entry {
+    scope: ProbeScope,
+    plan: u64,
+    program: u64,
+    successes: u16,
+    success_at: u64,
+    average_ms: u16,
+    average_probes: u8,
+    #[serde(skip)]
+    cost_fraction: u8,
+    #[serde(skip)]
+    plan_model: u16,
+    rejected_at: u64,
+    rejected_target: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_strike: Option<client::Strike>,
+    #[serde(
+        default,
+        rename = "recipe_hint",
+        alias = "recipe",
+        skip_serializing_if = "Slot::absent_from_legacy"
+    )]
+    recipe: Slot,
+}
+
+impl Entry {
+    fn fresh_success(&self, now: u64) -> bool {
+        self.successes != 0 && fresh(self.success_at, now)
+    }
+
+    fn rejected_here(&self, target: u64, now: u64) -> bool {
+        self.rejected_target == target && fresh(self.rejected_at, now)
+            || self
+                .client_strike
+                .is_some_and(|strike| strike.affects(target, now))
+    }
+
+    fn recent(&self) -> u64 {
+        self.success_at.max(self.rejected_at)
+    }
+
+    fn record_cost(&mut self, ms: u16, probes: u8, now: u64) {
+        if self.successes != 0 && fresh(self.success_at, now) {
+            let previous_weight = i32::from(self.successes.min(3));
+            let (ms, time_fraction) = blend_cost(
+                self.average_ms,
+                ms,
+                self.cost_fraction >> 4,
+                previous_weight,
+            );
+            let (probes, probe_fraction) = blend_cost(
+                u16::from(self.average_probes),
+                u16::from(probes),
+                self.cost_fraction,
+                previous_weight,
+            );
+            self.average_ms = ms;
+            self.average_probes = probes as u8;
+            self.cost_fraction = (time_fraction << 4) | probe_fraction;
+            self.successes = self.successes.saturating_add(1);
+        } else {
+            self.average_ms = ms;
+            self.average_probes = probes;
+            self.cost_fraction = 0;
+            self.successes = 1;
+        }
+    }
+}
+
+// Между успешными наблюдениями сохраняются четыре дробных бита.
+// Первые четыре наблюдения имеют равный вес. Дальше доля нового измерения — четверть.
+fn blend_cost(average: u16, sample: u16, fraction: u8, previous_weight: i32) -> (u16, u8) {
+    let offset = i32::from(((fraction << 4) as i8) >> 4);
+    let previous = (i32::from(average) * 16 + offset).max(0);
+    let weight = previous_weight + 1;
+    let weighted = (previous * previous_weight + i32::from(sample) * 16 + weight / 2) / weight;
+    (((weighted + 8) / 16) as u16, (weighted & 15) as u8)
+}
+
+#[derive(Default)]
+pub struct Outcomes {
+    entries: Vec<Entry>,
+    // Номера строк с параметрами по трём существующим режимам подготовки плана.
+    parameter_rows: [u64; 3],
+    client: client::ClientFlows,
+    diagnostics: Diagnostics,
+    dirty: bool,
+}
+
+/// Correlated verifier result and independently observed execution and transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub result: ResultKind,
+    pub applied: bool,
+    pub transport_established: bool,
+}
+
+impl Evidence {
+    pub const fn new(result: ResultKind, applied: bool, transport_established: bool) -> Self {
+        Self {
+            result,
+            applied,
+            transport_established,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Observation {
+    pub scope: Option<ProbeScope>,
+    pub plan: u64,
+    pub program: u64,
+    pub target: u64,
+    pub evidence: Evidence,
+    pub probes: usize,
+    pub elapsed: Duration,
+}
+
+impl Observation {
+    fn history_scope(&self) -> Option<ProbeScope> {
+        self.scope.filter(|_| {
+            self.evidence.applied
+                && self.probes != 0
+                && matches!(
+                    self.evidence.result,
+                    ResultKind::Application | ResultKind::Rejected
+                )
+        })
+    }
+}
+
+/// A candidate (including its internal retries) has one terminal result.
+/// The worker hands it off once. IPC events never write directly into history.
+#[derive(Default)]
+pub struct Completion {
+    observation: Option<Observation>,
+    recipe: Option<PlanParameters>,
+    family: PlanFamily,
+    recipe_skip: Option<RecipeSkip>,
+    tls_mode: Option<TlsEvidenceMode>,
+    legacy_program: Option<u64>,
+    plan_model: u16,
+}
+
+impl Completion {
+    pub fn new(observation: Observation) -> Self {
+        Self {
+            observation: Some(observation),
+            ..Self::default()
+        }
+    }
+
+    /// Use the same canonical program for attribution to the catalog and for
+    /// matching persisted history. Session-only outcomes need no history key.
+    pub fn for_candidate(
+        mut observation: Observation,
+        id: &str,
+        text: &str,
+        target: &super::DiscoveryTarget,
+        catalog_shape: u8,
+    ) -> Self {
+        if observation.history_scope().is_none() {
+            return Self::new(observation).with_family(PlanFamily::classify(text));
+        }
+        let model = super::plan_model::PlanModel::compact(text);
+        let legacy = plan_key(text);
+        (observation.plan, observation.program) = if id == "00000000000000000000000000000000" {
+            super::canonical_plan_text(text).map_or((legacy, legacy), |program| {
+                (
+                    plan_key(&super::stable_plan_id(
+                        target.family,
+                        catalog_shape,
+                        &program,
+                    )),
+                    plan_key(&program),
+                )
+            })
+        } else {
+            (plan_key(id), canonical_program_key(text).unwrap_or(legacy))
+        };
+        observation.target = target_key(target);
+        Self {
+            observation: Some(observation),
+            family: model.family,
+            legacy_program: (legacy != observation.program).then_some(legacy),
+            plan_model: model.tag(),
+            ..Self::default()
+        }
+    }
+
+    pub fn family(&self) -> PlanFamily {
+        self.family
+    }
+
+    pub fn with_recipe(mut self, recipe: Option<PlanParameters>) -> Self {
+        self.recipe = recipe;
+        self
+    }
+
+    pub fn with_family(mut self, family: PlanFamily) -> Self {
+        self.family = family;
+        self
+    }
+
+    pub fn with_recipe_skip(mut self, reason: Option<RecipeSkip>) -> Self {
+        self.recipe_skip = reason;
+        self
+    }
+
+    pub fn with_tls_mode(mut self, mode: Option<TlsEvidenceMode>) -> Self {
+        self.tls_mode = mode;
+        self
+    }
+
+    /// Хеш программы до перехода на канонический текст. Позволяет найти и
+    /// обновить строку, записанную прежней версией, без второй истории.
+    pub fn with_program_legacy(mut self, program: Option<u64>) -> Self {
+        self.legacy_program = program;
+        self
+    }
+
+    /// Компактный versioned-тег семейства и состава плана для истории.
+    pub fn with_plan_model(mut self, model: u16) -> Self {
+        self.plan_model = model;
+        self
+    }
+
+    pub fn commit(&mut self, outcomes: &mut Outcomes, now: u64) {
+        if let Some(observation) = self.observation.take() {
+            if let Some(mode) = self.tls_mode {
+                outcomes
+                    .diagnostics
+                    .tls_evidence
+                    .record(mode, observation.evidence.result);
+            }
+            outcomes.record(
+                observation,
+                self.recipe.take(),
+                self.family,
+                self.recipe_skip.take(),
+                self.legacy_program.take(),
+                self.plan_model,
+                now,
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Ranking(Vec<(u64, u64, u32)>);
+
+impl Ranking {
+    pub fn for_plan(&self, id: &str, text: &str) -> u32 {
+        if self.0.is_empty() {
+            return 0;
+        }
+        let key = plan_key(id);
+        let index = self.0.partition_point(|entry| entry.0 < key);
+        let matching = &self.0[index..];
+        if matching.first().is_none_or(|entry| entry.0 != key) {
+            return 0;
+        }
+        let program = program_key(text);
+        let mut legacy = None;
+        matching.iter().take_while(|entry| entry.0 == key).fold(
+            0,
+            |best, &(_, entry_program, rank)| {
+                if rank > best
+                    && (entry_program == program
+                        || entry_program == *legacy.get_or_insert_with(|| plan_key(text)))
+                {
+                    rank
+                } else {
+                    best
+                }
+            },
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+pub fn plan_key(id: &str) -> u64 {
+    crate::r2o_fallback::tried_key(id)
+}
+
+/// Идентичность программы не должна зависеть от id, который каталог
+/// подставляет после подтверждения. Канонический текст с нулевым id
+/// используется и при записи, и при поиске опыта для сохранённого плана.
+pub fn program_key(text: &str) -> u64 {
+    canonical_program_key(text).unwrap_or_else(|| plan_key(text))
+}
+
+fn canonical_program_key(text: &str) -> Option<u64> {
+    let mut hash = crate::r2o_fallback::TriedHash::new();
+    super::visit_canonical_plan(text, |part| hash.write(part)).ok()?;
+    Some(hash.finish())
+}
+
+pub fn target_key(target: &super::DiscoveryTarget) -> u64 {
+    plan_key(&target.host) ^ plan_key(&target.endpoint).rotate_left(19)
+}
+
+fn fresh(at: u64, now: u64) -> bool {
+    at != 0 && at <= now && now - at <= MAX_AGE
+}
+
+fn evidence_rank(entry: &Entry, now: u64) -> u32 {
+    let age = ((now - entry.success_at) / DAY) as u32;
+    // Доверие уменьшается вдвое каждые три дня. Учитываем до восьми подтверждений.
+    let samples = usize::from(entry.successes.min(8)) >> (age / 3);
+    if samples < 2 {
+        return 8 - age;
+    }
+
+    // Условная стоимость дополнительной пробы, одного дня и неопределённости
+    // по малой выборке. Все надбавки выражены в единицах времени.
+    const PROBE_COST: u32 = 25;
+    const AGE_COST: u32 = 25;
+    const UNCERTAINTY: [u32; 9] = [0, 0, 80, 54, 40, 32, 27, 23, 20];
+    let cost = u32::from(entry.average_ms)
+        + u32::from(entry.average_probes) * PROBE_COST
+        + age * AGE_COST
+        + UNCERTAINTY[samples];
+    REPEATED_EVIDENCE_RANK * 2 - cost
+}
+
+impl Outcomes {
+    /// Terminal protocol results without a TCP ranking key. Supply a probe
+    /// count only when the verifier reports it.
+    pub fn record_session(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
+        self.record_diagnostics(family, evidence, probes);
+    }
+
+    fn record_diagnostics(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
+        use ResultKind::*;
+        let d = &mut self.diagnostics;
+        let counter = match evidence.result {
+            Application => &mut d.application,
+            Handshake => &mut d.handshake,
+            TransportAck => &mut d.transport_ack,
+            ProtocolResponse => &mut d.protocol_response,
+            TransportRejected => &mut d.transport_rejected,
+            Rejected => &mut d.rejected,
+            Unknown => &mut d.unknown,
+            LocalError => &mut d.local_error,
+            Cancelled => &mut d.cancelled,
+        };
+        *counter = counter.saturating_add(1);
+        d.applied = d.applied.saturating_add(u64::from(evidence.applied));
+        d.transport_established = d
+            .transport_established
+            .saturating_add(u64::from(evidence.transport_established));
+        d.charged_probes = d.charged_probes.saturating_add(probes as u64);
+        d.families.record(family, evidence, probes);
+        d.last_family = family;
+        d.last_result = Some(evidence.result);
+    }
+
+    fn record(
+        &mut self,
+        observation: Observation,
+        recipe: Option<PlanParameters>,
+        family: PlanFamily,
+        recipe_skip: Option<RecipeSkip>,
+        legacy_program: Option<u64>,
+        plan_model: u16,
+        now: u64,
+    ) {
+        use ResultKind::{Application, Rejected};
+        self.record_diagnostics(family, observation.evidence, observation.probes);
+        let result = observation.evidence.result;
+        let d = &mut self.diagnostics;
+        d.unknown_path = d
+            .unknown_path
+            .saturating_add(u64::from(observation.scope.is_none()));
+        let recipe_skip = recipe_skip.or_else(|| {
+            if result != Application {
+                return None;
+            }
+            if let Some(recipe) = recipe {
+                if !observation
+                    .scope
+                    .is_some_and(|scope| recipes::compatible_descriptor(scope, recipe))
+                {
+                    return Some(RecipeSkip::InapplicableScope);
+                }
+                return (!observation.evidence.transport_established
+                    || !matches_recipe_model(recipe, family, plan_model))
+                .then_some(RecipeSkip::InvalidDescriptor);
+            }
+            Some(if family.supports_recipe() {
+                RecipeSkip::InvalidDescriptor
+            } else {
+                RecipeSkip::UnsupportedFamily
+            })
+        });
+        if let Some(reason) = recipe_skip {
+            d.recipe_skipped.add(reason);
+        }
+        d.last_recipe_skip = recipe_skip;
+        if result == Application {
+            d.last_found_family = Some(family);
+            d.last_found_recipe_skip = recipe_skip;
+        }
+
+        let Some(scope) = observation.history_scope().filter(|_| now != 0) else {
+            return;
+        };
+        let mut eviction = (0, (true, u64::MAX));
+        let mut found = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.scope == scope
+                && entry.plan == observation.plan
+                && (entry.program == observation.program || legacy_program == Some(entry.program))
+            {
+                found = Some(index);
+                break;
+            }
+            let priority = (fresh(entry.success_at, now), entry.recent());
+            if priority < eviction.1 {
+                eviction = (index, priority);
+            }
+        }
+        let mut entry = found
+            .map(|index| self.entries[index])
+            .filter(|entry| fresh(entry.recent(), now))
+            .unwrap_or(Entry {
+                scope,
+                plan: observation.plan,
+                program: observation.program,
+                successes: 0,
+                success_at: 0,
+                average_ms: 0,
+                average_probes: 0,
+                cost_fraction: 0,
+                plan_model: 0,
+                rejected_at: 0,
+                rejected_target: 0,
+                client_strike: None,
+                recipe: Slot::EMPTY,
+            });
+        // Старая строка с хешем «сырого» текста мигрирует на канонический
+        // program при следующем терминальном событии.
+        entry.program = observation.program;
+        if plan_model != 0 {
+            entry.plan_model = plan_model;
+        }
+        let recipe = recipe.filter(|&recipe| {
+            observation.evidence.transport_established
+                && recipes::compatible_descriptor(scope, recipe)
+                && matches_recipe_model(recipe, family, plan_model)
+                && (recipe.generated().is_none()
+                    || entry
+                        .recipe
+                        .get()
+                        .is_none_or(|existing| existing.generated().is_some()))
+        });
+        if result == Application {
+            if let Some(r) = recipe {
+                entry.recipe = Slot::valid(r);
+            } else if let Some(previous) = entry.recipe.confirmed()
+                && !fresh(entry.success_at, now)
+            {
+                // Успех без дескриптора сохраняет свежий рецепт. Просроченный
+                // рецепт нельзя подтвердить заново без его собственных данных.
+                entry.recipe = if (entry.rejected_target != observation.target
+                    && fresh(entry.rejected_at, now))
+                    || entry.client_strike.is_some_and(|strike| strike.fresh(now))
+                {
+                    Slot::veto(previous)
+                } else {
+                    Slot::EMPTY
+                };
+            }
+        } else if let Some(r) = recipe
+            && entry.recipe.confirmed() != Some(r)
+        {
+            // This rejection must never borrow a prior unlabeled success.
+            entry.recipe = Slot::veto(r);
+        }
+        match result {
+            Application => {
+                let ms = observation.elapsed.as_millis().clamp(1, u16::MAX.into()) as u16;
+                let probes = observation.probes.min(u8::MAX.into()) as u8;
+                entry.record_cost(ms, probes, now);
+                entry.success_at = now;
+                if entry.rejected_target == observation.target {
+                    entry.rejected_at = 0;
+                }
+            }
+            Rejected => {
+                entry.rejected_at = now;
+                entry.rejected_target = observation.target;
+            }
+            _ => unreachable!(),
+        }
+        let index = if let Some(index) = found {
+            self.entries[index] = entry;
+            index
+        } else if self.entries.len() == CAPACITY {
+            self.entries[eviction.0] = entry;
+            d.evicted = d.evicted.saturating_add(1);
+            eviction.0
+        } else {
+            if self.entries.capacity() == 0 {
+                self.entries.reserve_exact(CAPACITY);
+            }
+            self.entries.push(entry);
+            self.entries.len() - 1
+        };
+        if self.update_plan_parameters(index) {
+            self.diagnostics.recipe.evicted = self.diagnostics.recipe.evicted.saturating_add(1);
+        }
+        self.dirty = true;
+    }
+
+    pub fn ranking(&self, scope: ProbeScope, target: u64, now: u64) -> Ranking {
+        let mut ranking = Ranking::default();
+        for entry in &self.entries {
+            if entry.scope != scope || !entry.fresh_success(now) {
+                continue;
+            }
+            // A rejection only withdraws our extra preference for the same
+            // target and local route. It never changes eligibility or catalog proof.
+            if entry.rejected_here(target, now) {
+                continue;
+            }
+            ranking
+                .0
+                .push((entry.plan, entry.program, evidence_rank(entry, now)));
+        }
+        ranking.0.sort_unstable_by_key(|entry| entry.0);
+        ranking
+    }
+
+    pub fn note_ranked(&mut self, changed_first: bool) {
+        self.diagnostics.ranked_searches = self.diagnostics.ranked_searches.saturating_add(1);
+        self.diagnostics.changed_first = self
+            .diagnostics
+            .changed_first
+            .saturating_add(u64::from(changed_first));
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        Diagnostics {
+            records: self.entries.len(),
+            client: self.client.diagnostics(),
+            recipe: self.recipe_diagnostics(),
+            ..self.diagnostics
+        }
+    }
+
+    /// Все сохранённые строки истории, включая записи без рецепта и без
+    /// текущего плана. Порядок остаётся ограниченным существующим capacity.
+    pub fn history_snapshots(&self, now: u64) -> Vec<HistorySnapshot> {
+        self.entries
+            .iter()
+            .map(|entry| HistorySnapshot {
+                plan: entry.plan,
+                program: entry.program,
+                scope: entry.scope,
+                successes: entry.successes,
+                success_at: entry.success_at,
+                rejected_at: entry.rejected_at,
+                fresh: fresh(entry.success_at, now),
+                rejection_fresh: fresh(entry.rejected_at, now),
+                average_ms: entry.average_ms,
+                average_probes: entry.average_probes,
+                recipe: entry.recipe.get(),
+                vetoed: entry.recipe.is_veto(),
+                plan_model: entry.plan_model,
+            })
+            .collect()
+    }
+}
+
+const MODELS_PREFIX: &str = "1:";
+const COST_PREFIX: &str = "1:";
+
+fn matches_recipe_model(recipe: PlanParameters, family: PlanFamily, tag: u16) -> bool {
+    recipe.generated().is_none_or(|descriptor| {
+        descriptor.family() == family
+            && super::plan_model::decode_tag(tag).is_some_and(|model| model.family == family)
+    })
+}
+
+/// Массив истории с необязательными полями первой строки. `pm` хранит теги
+/// семейств, `cf` хранит дробные части стоимости. Старые читатели видят
+/// прежний массив с целочисленными оценками.
+struct Snapshot<'a> {
+    entries: &'a [Entry],
+    models: Option<String>,
+    cost_fractions: Option<String>,
+    generated: Option<String>,
+    measured_overlap: Option<String>,
+    grease: Option<String>,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(entries: &'a [Entry]) -> Self {
+        let [generated, measured_overlap, grease] = encode_generated(entries);
+        Self {
+            entries,
+            models: encode_models(entries),
+            cost_fractions: encode_cost_fractions(entries),
+            generated,
+            measured_overlap,
+            grease,
+        }
+    }
+
+    fn persist(mut self, path: &Path) -> Result<(), CatalogError> {
+        let write = |snapshot: &Self| {
+            let mut limit_reached = false;
+            let result = write_atomic(path, 1024, MAX_FILE_BYTES, true, |writer| {
+                serde_json::to_writer(writer, snapshot).map_err(|error| {
+                    limit_reached = error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge);
+                    CatalogError::new(format!("write Discovery outcomes: {error}"))
+                })
+            });
+            (result, limit_reached)
+        };
+
+        let (result, limit_reached) = write(&self);
+        // При заполненном файле приоритет имеют строки истории и целые оценки.
+        if limit_reached && self.cost_fractions.take().is_some() {
+            write(&self).0
+        } else {
+            result
+        }
+    }
+}
+
+impl Serialize for Snapshot<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.entries.len()))?;
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index == 0
+                && (self.models.is_some()
+                    || self.cost_fractions.is_some()
+                    || self.generated.is_some()
+                    || self.measured_overlap.is_some()
+                    || self.grease.is_some())
+            {
+                sequence.serialize_element(&SnapshotEntry {
+                    entry,
+                    pm: self.models.as_deref(),
+                    cf: self.cost_fractions.as_deref(),
+                    gr: self.generated.as_deref(),
+                    mo: self.measured_overlap.as_deref(),
+                    gg: self.grease.as_deref(),
+                })?;
+            } else {
+                sequence.serialize_element(entry)?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SnapshotEntry<'a> {
+    #[serde(flatten)]
+    entry: &'a Entry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pm: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cf: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gr: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mo: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gg: Option<&'a str>,
+}
+
+#[derive(Default, Deserialize)]
+struct WireMetadata<'a> {
+    #[serde(borrow)]
+    pm: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    cf: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    gr: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    mo: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    gg: Option<&'a serde_json::value::RawValue>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GeneratedStore {
+    Queue,
+    MeasuredOverlap,
+    Grease,
+}
+
+fn generated_store(
+    scope: ProbeScope,
+    recipe: super::generated_recipe::GeneratedRecipe,
+) -> GeneratedStore {
+    if scope.shape == GREASE_HISTORY_SHAPE {
+        GeneratedStore::Grease
+    } else if matches!(
+        recipe,
+        super::generated_recipe::GeneratedRecipe::MeasuredOverlap(_)
+    ) {
+        GeneratedStore::MeasuredOverlap
+    } else {
+        GeneratedStore::Queue
+    }
+}
+
+fn encode_generated(entries: &[Entry]) -> [Option<String>; 3] {
+    const RECORD_SIZE: usize = 9;
+    let mut groups = [([0_u8; recipes::LIMIT * RECORD_SIZE], 0); 3];
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(recipe) = entry.recipe.get().and_then(|recipe| recipe.generated()) else {
+            continue;
+        };
+        let (bytes, used) = &mut groups[generated_store(entry.scope, recipe) as usize];
+        if *used == bytes.len() {
+            return [None, None, None];
+        }
+        bytes[*used] = index as u8 | (u8::from(entry.recipe.is_veto()) << 7);
+        bytes[*used + 1..*used + RECORD_SIZE].copy_from_slice(&recipe.id().to_le_bytes());
+        *used += RECORD_SIZE;
+    }
+    groups.map(|(bytes, used)| {
+        (used != 0).then(|| base64::engine::general_purpose::STANDARD.encode(&bytes[..used]))
+    })
+}
+
+fn apply_generated(entries: &mut [Entry], encoded: &str, store: GeneratedStore) -> bool {
+    const RECORD_SIZE: usize = 9;
+    let mut bytes = [0_u8; recipes::LIMIT * RECORD_SIZE + 2];
+    let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(encoded, &mut bytes)
+    else {
+        return false;
+    };
+    if used > recipes::LIMIT * RECORD_SIZE || used % RECORD_SIZE != 0 {
+        return false;
+    }
+    let mut updated = [(0_u8, Slot::EMPTY); recipes::LIMIT];
+    let mut seen = 0_u64;
+    for (output, chunk) in updated
+        .iter_mut()
+        .zip(bytes[..used].chunks_exact(RECORD_SIZE))
+    {
+        let index = chunk[0] & 0x7f;
+        let Some(entry) = entries
+            .get(usize::from(index))
+            .filter(|entry| entry.recipe.empty())
+        else {
+            return false;
+        };
+        let Some(decoded) = super::generated_recipe::GeneratedRecipe::from_id(u64::from_le_bytes(
+            chunk[1..].try_into().unwrap(),
+        )) else {
+            return false;
+        };
+        let recipe = PlanParameters::from_generated(decoded);
+        if seen & (1_u64 << index) != 0
+            || generated_store(entry.scope, decoded) != store
+            || !recipes::compatible_descriptor(entry.scope, recipe)
+            || !matches_recipe_model(recipe, decoded.family(), entry.plan_model)
+        {
+            return false;
+        }
+        seen |= 1_u64 << index;
+        *output = (
+            index,
+            if chunk[0] & 0x80 != 0 {
+                Slot::veto(recipe)
+            } else {
+                Slot::valid(recipe)
+            },
+        );
+    }
+    for &(row, slot) in &updated[..used / RECORD_SIZE] {
+        entries[usize::from(row)].recipe = slot;
+    }
+    true
+}
+
+fn encode_models(entries: &[Entry]) -> Option<String> {
+    if !entries.iter().any(|entry| entry.plan_model != 0) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(entries.len() * 2);
+    for entry in entries {
+        bytes.extend_from_slice(&entry.plan_model.to_le_bytes());
+    }
+    let mut text = String::from(MODELS_PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut text);
+    Some(text)
+}
+
+fn apply_models(entries: &mut [Entry], encoded: &str) {
+    let Some(data) = encoded.strip_prefix(MODELS_PREFIX) else {
+        return;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return;
+    };
+    if bytes.len() != entries.len() * 2 {
+        return;
+    }
+    for (entry, chunk) in entries.iter_mut().zip(bytes.chunks_exact(2)) {
+        entry.plan_model = u16::from_le_bytes([chunk[0], chunk[1]]);
+    }
+}
+
+fn encode_cost_fractions(entries: &[Entry]) -> Option<String> {
+    let used = entries.iter().rposition(|entry| entry.cost_fraction != 0)? + 1;
+    let mut fractions = [0_u8; CAPACITY];
+    for (fraction, entry) in fractions.iter_mut().zip(&entries[..used]) {
+        *fraction = entry.cost_fraction;
+    }
+    let mut text = String::with_capacity(COST_PREFIX.len() + used.div_ceil(3) * 4);
+    text.push_str(COST_PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(&fractions[..used], &mut text);
+    Some(text)
+}
+
+fn apply_cost_fractions(entries: &mut [Entry], encoded: &str) {
+    let Some(data) = encoded.strip_prefix(COST_PREFIX) else {
+        return;
+    };
+    let mut fractions = [0_u8; CAPACITY + 2];
+    let Ok(used) = base64::engine::general_purpose::STANDARD.decode_slice(data, &mut fractions)
+    else {
+        return;
+    };
+    if used > entries.len() {
+        return;
+    }
+    for (entry, fraction) in entries.iter_mut().zip(fractions[..used].iter().copied()) {
+        entry.cost_fraction = fraction;
+    }
+}
+
+/// Ограничивает число строк при чтении, включая повреждённые снимки.
+fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
+    use serde::Deserializer;
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct Entries;
+
+    impl<'de> Visitor<'de> for Entries {
+        type Value = (Vec<Entry>, bool);
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "at most {CAPACITY} Discovery outcomes")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            use serde_json::value::RawValue;
+            let mut entries = Vec::new();
+            let mut metadata = WireMetadata::default();
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                if entries.len() == CAPACITY {
+                    return Err(A::Error::invalid_length(CAPACITY + 1, &self));
+                }
+                let entry: Entry = serde_json::from_str(raw.get()).map_err(A::Error::custom)?;
+                if entries.is_empty() {
+                    metadata = serde_json::from_str(raw.get()).unwrap_or_default();
+                    entries.reserve_exact(CAPACITY);
+                }
+                entries.push(entry);
+            }
+            if let Some(raw) = metadata.pm
+                && let Ok(models) = serde_json::from_str::<String>(raw.get())
+            {
+                apply_models(&mut entries, &models);
+            }
+            let mut invalid_generated = false;
+            for (raw, store) in [
+                (metadata.gr, GeneratedStore::Queue),
+                (metadata.mo, GeneratedStore::MeasuredOverlap),
+                (metadata.gg, GeneratedStore::Grease),
+            ] {
+                invalid_generated |= raw.is_some_and(|raw| {
+                    !serde_json::from_str::<&str>(raw.get())
+                        .is_ok_and(|encoded| apply_generated(&mut entries, encoded, store))
+                });
+            }
+            if let Some(raw) = metadata.cf
+                && let Ok(fractions) = serde_json::from_str::<String>(raw.get())
+            {
+                apply_cost_fractions(&mut entries, &fractions);
+            }
+            Ok((entries, invalid_generated))
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let entries = decoder.deserialize_seq(Entries)?;
+    decoder.end()?;
+    Ok(entries)
+}
+
+pub struct Persistence {
+    path: PathBuf,
+    last_write: Instant,
+    load_error: Option<String>,
+}
+
+impl Persistence {
+    pub fn snapshot_path(catalog: &Path, ipv6: Option<bool>) -> PathBuf {
+        catalog.with_extension(match ipv6 {
+            Some(false) => "outcomes4.json",
+            Some(true) => "outcomes6.json",
+            None => "outcomes.json",
+        })
+    }
+
+    pub fn load(catalog: &Path, ipv6: Option<bool>, now: Instant) -> (Self, Outcomes) {
+        let path = Self::snapshot_path(catalog, ipv6);
+        let mut outcomes = Outcomes::default();
+        let snapshot = match std::fs::File::open(&path) {
+            Ok(file) => (|| {
+                let mut bytes = Vec::new();
+                file.take(MAX_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                if bytes.len() as u64 > MAX_FILE_BYTES {
+                    return Err("снимок опыта превышает допустимый размер".into());
+                }
+                decode_snapshot(&bytes)
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            })(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let load_error = match snapshot {
+            Ok(Some((mut entries, invalid_generated))) => {
+                // При неоднозначном запрете не восстанавливаем положительные подсказки.
+                let invalid = entries
+                    .iter()
+                    .filter(|e| {
+                        e.recipe == Slot::INVALID
+                            || e.recipe.get().is_some_and(|recipe| {
+                                !recipes::compatible_descriptor(e.scope, recipe)
+                            })
+                    })
+                    .count();
+                let excess =
+                    entries.iter().filter(|e| e.recipe.get().is_some()).count() > recipes::LIMIT;
+                outcomes.diagnostics.recipe.invalid_descriptors =
+                    invalid as u32 + u32::from(invalid_generated);
+                outcomes.diagnostics.recipe.excess_snapshots = u32::from(excess);
+                entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.recent()));
+                let mut kept = 0;
+                let mut ambiguous = false;
+                for i in 0..entries.len() {
+                    let e = &entries[i];
+                    if let Some(other) = entries[..kept]
+                        .iter()
+                        .find(|v| (v.scope, v.plan, v.program) == (e.scope, e.plan, e.program))
+                    {
+                        ambiguous |= !e.recipe.empty() || !other.recipe.empty();
+                    } else {
+                        entries.swap(kept, i);
+                        kept += 1;
+                    }
+                }
+                let duplicates = entries.len() - kept;
+                entries.truncate(kept);
+                outcomes.diagnostics.recipe.duplicate_snapshots = u32::from(ambiguous);
+                if invalid != 0 || excess || ambiguous {
+                    for e in &mut entries {
+                        e.recipe = Slot::EMPTY;
+                    }
+                }
+                outcomes.dirty = duplicates != 0 || invalid != 0 || invalid_generated || excess;
+                outcomes.entries = entries;
+                outcomes.rebuild_recipe_index();
+                None
+            }
+            Ok(None) => None,
+            Err(error) => {
+                outcomes.diagnostics.recipe.invalid_snapshots = 1;
+                Some(error)
+            }
+        };
+        (
+            Self {
+                path,
+                last_write: now,
+                load_error,
+            },
+            outcomes,
+        )
+    }
+
+    pub fn save(
+        &mut self,
+        outcomes: &std::sync::Mutex<Outcomes>,
+        now: Instant,
+        wall: u64,
+        shutdown: bool,
+    ) -> Result<(), CatalogError> {
+        if !shutdown && now.saturating_duration_since(self.last_write) < SAVE_INTERVAL {
+            return Ok(());
+        }
+        self.last_write = now;
+        let entries = {
+            let mut outcomes = outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(error) = &self.load_error {
+                if !outcomes.dirty {
+                    return Ok(());
+                }
+                // Опыт этого запуска неполон без старого снимка. Сохраняем
+                // его в памяти и не заменяем файл поверх ошибки чтения.
+                outcomes.diagnostics.save_errors =
+                    outcomes.diagnostics.save_errors.saturating_add(1);
+                return Err(CatalogError::new(format!(
+                    "не заменяю непрочитанный снимок опыта {}: {error}",
+                    self.path.display()
+                )));
+            }
+            let previous_len = outcomes.entries.len();
+            outcomes.entries.retain(|entry| {
+                let recent = entry.recent();
+                recent != 0 && wall.saturating_sub(recent) <= MAX_AGE
+            });
+            let removed = outcomes.entries.len() != previous_len;
+            if removed {
+                outcomes.rebuild_recipe_index();
+            }
+            if !removed && !outcomes.dirty {
+                return Ok(());
+            }
+            outcomes.dirty = false;
+            outcomes.entries.clone()
+        };
+        let result = Snapshot::new(&entries).persist(&self.path);
+        let mut outcomes = outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if result.is_ok() {
+            outcomes.diagnostics.saves = outcomes.diagnostics.saves.saturating_add(1);
+        } else {
+            outcomes.diagnostics.save_errors = outcomes.diagnostics.save_errors.saturating_add(1);
+            outcomes.dirty = true;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) const SCOPE: ProbeScope = ProbeScope {
+        path: [7; 16],
+        port: 443,
+        family: 4,
+        shape: 1,
+        profile: 1,
+    };
+
+    pub(super) fn observation(result: ResultKind) -> Observation {
+        Observation {
+            scope: Some(SCOPE),
+            plan: plan_key("ready"),
+            program: plan_key("ready program"),
+            target: 1,
+            evidence: Evidence::new(result, true, true),
+            probes: 2,
+            elapsed: Duration::from_millis(70),
+        }
+    }
+
+    #[test]
+    fn successful_cost_keeps_fraction_across_reload_and_ignores_other_outcomes() {
+        let mut outcomes = Outcomes::default();
+        let initial = observation(ResultKind::Application);
+        let changed = Observation {
+            probes: 3,
+            elapsed: Duration::from_millis(73),
+            ..initial
+        };
+        let tag = super::super::plan_model::PlanModel::tag_from_text(
+            "proto tcp tls\nsplit hello_middle +0\n",
+        );
+        Completion::new(initial)
+            .with_plan_model(tag)
+            .commit(&mut outcomes, 50);
+        let old = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert_eq!(decode_snapshot(&old).unwrap().0[0].cost_fraction, 0);
+        Completion::new(changed).commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries[0].average_probes, 3);
+        assert_eq!(outcomes.entries[0].average_ms, 72);
+        let bytes = serde_json::to_vec(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert_ne!(decode_snapshot(&bytes).unwrap().0[0].cost_fraction, 0);
+        let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        damaged[0]["cf"] = serde_json::Value::Bool(true);
+        let (recovered, _) = decode_snapshot(&serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert_eq!(
+            (recovered[0].plan_model, recovered[0].cost_fraction),
+            (tag, 0)
+        );
+        outcomes.entries = decode_snapshot(&bytes).unwrap().0;
+        Completion::new(changed).commit(&mut outcomes, 52);
+        Completion::new(changed).commit(&mut outcomes, 53);
+        let before = outcomes.entries[0];
+        assert_eq!((before.average_probes, before.average_ms), (3, 72));
+        for kind in [
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
+            ResultKind::Handshake,
+            ResultKind::Rejected,
+            ResultKind::TransportRejected,
+            ResultKind::Unknown,
+            ResultKind::LocalError,
+            ResultKind::Cancelled,
+        ] {
+            Completion::new(Observation {
+                evidence: Evidence::new(kind, true, true),
+                probes: 255,
+                elapsed: Duration::from_secs(65),
+                ..initial
+            })
+            .commit(&mut outcomes, 54);
+        }
+        let after = outcomes.entries[0];
+        assert_eq!(after.average_probes, before.average_probes);
+        assert_eq!(after.average_ms, before.average_ms);
+        assert_eq!(after.cost_fraction, before.cost_fraction);
+        assert_eq!((after.successes, after.success_at), (4, 53));
+        assert_eq!(after.rejected_at, 54);
+        assert!(outcomes.ranking(SCOPE, initial.target, 54).is_empty());
+        assert!(!outcomes.ranking(SCOPE, initial.target + 1, 54).is_empty());
+
+        Completion::new(initial).commit(&mut outcomes, 54 + MAX_AGE);
+        let fresh = outcomes.entries[0];
+        assert_eq!(
+            (fresh.successes, fresh.average_probes, fresh.average_ms),
+            (1, 2, 70)
+        );
+        assert_eq!(fresh.cost_fraction, 0);
+    }
+
+    #[test]
+    fn ranking_considers_canonical_and_raw_keys_in_either_order() {
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let text = "r2o-plan 1 1\nid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nproto tcp tls\n";
+        let plan = plan_key(id);
+        let canonical = program_key(text);
+        let raw = plan_key(text);
+        assert_ne!(canonical, raw);
+        let mut entries = vec![(plan, canonical, 50), (plan, raw, 60), (plan, !raw, 90)];
+        for _ in 0..2 {
+            assert_eq!(Ranking(entries.clone()).for_plan(id, text), 60);
+            entries.reverse();
+        }
+        assert_eq!(
+            Ranking(vec![(plan, canonical, 60), (plan, raw, 50)]).for_plan(id, text),
+            60
+        );
+    }
+
+    #[test]
+    fn plan_families_and_missing_recipe_reasons_are_diagnosed() {
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\nsplit payload_start +10\norder forward\n"
+            ),
+            PlanFamily::MeasuredSplit
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\nsplit sni_middle +0\norder forward\n"
+            ),
+            PlanFamily::MeasuredSplit
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\nscope 198.51.100.1:443 example.com\nsplit payload_start +10\norder 1,3,2\n"
+            ),
+            PlanFamily::TcpOrder
+        );
+        assert_eq!(
+            PlanFamily::classify("r2o-plan 1 1\nproto udp quic\nquicsplit -10\n"),
+            PlanFamily::Quic
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 1\nproto tcp unknown\nsplit payload_start +10\norder forward\n"
+            ),
+            PlanFamily::Raw
+        );
+        assert_eq!(
+            PlanFamily::classify(
+                "r2o-plan 1 5\nproto tcp tls\npayload-pad64 2 172 15\nseqovl payload=2 poison=0\norder forward\n"
+            ),
+            PlanFamily::Composite
+        );
+        assert!(PlanFamily::MeasuredSplit.supports_recipe());
+        assert!(PlanFamily::TcpOrder.supports_recipe());
+        assert!(PlanFamily::Composite.supports_recipe());
+
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            plan: plan_key("pad64"),
+            program: plan_key("pad64 program"),
+            ..observation(ResultKind::Application)
+        })
+        .with_family(PlanFamily::Pad64)
+        .commit(&mut outcomes, 50);
+        let d = outcomes.diagnostics();
+        assert_eq!(d.families.get(PlanFamily::Pad64).application, 1);
+        assert_eq!(d.last_family, PlanFamily::Pad64);
+        assert_eq!(d.last_result, Some(ResultKind::Application));
+        assert_eq!(d.last_recipe_skip, Some(RecipeSkip::UnsupportedFamily));
+
+        Completion::new(Observation {
+            plan: plan_key("measured"),
+            program: plan_key("measured program"),
+            ..observation(ResultKind::Application)
+        })
+        .with_family(PlanFamily::MeasuredSplit)
+        .commit(&mut outcomes, 51);
+        let d = outcomes.diagnostics();
+        assert_eq!(d.families.get(PlanFamily::MeasuredSplit).application, 1);
+        assert_eq!(d.last_recipe_skip, Some(RecipeSkip::InvalidDescriptor));
+
+        outcomes.record_session(
+            PlanFamily::Raw,
+            Evidence::new(ResultKind::TransportAck, true, true),
+            1,
+        );
+        assert_eq!(
+            outcomes.diagnostics().last_result,
+            Some(ResultKind::TransportAck)
+        );
+        assert_eq!(outcomes.diagnostics().handshake, 0);
+        outcomes.record_session(
+            PlanFamily::Quic,
+            Evidence::new(ResultKind::ProtocolResponse, true, true),
+            0,
+        );
+        let d = serde_json::to_value(outcomes.diagnostics()).unwrap();
+        assert_eq!(d["families"]["raw"]["transport_established"], 1);
+        assert_eq!(d["families"]["raw"]["protocol_response"], 0);
+        assert_eq!(d["families"]["quic"]["protocol_response"], 1);
+        assert_eq!(d["families"]["quic"]["application"], 0);
+        assert!(d["families"].get("dns").is_none());
+    }
+
+    #[test]
+    fn program_identity_ignores_the_catalog_plan_id() {
+        let first = "r2o-plan 1 5\nid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nproto tcp tls\nsplit payload_start +10\n";
+        let second = "r2o-plan 1 5\nid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nproto tcp tls\nsplit payload_start +10\n";
+        assert_eq!(program_key(first), program_key(second));
+        assert_ne!(
+            plan_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            plan_key("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+    }
+
+    #[test]
+    fn streamed_program_keys_match_persisted_keys() {
+        let lf = "r2o-plan 1 5\nid abcd0123456789efabcd0123456789ef\nproto tcp tls\n# r2o-plan";
+        for text in [
+            lf.into(),
+            format!("{lf}\n\n"),
+            format!("\n{}\r\n", lf.replace('\n', "\r\n")),
+            lf.replacen("r2o-plan", "d2k-plan", 1),
+            format!("{lf}\nid 00000000000000000000000000000000"),
+            "id invalid\nproto tcp tls".into(),
+            "proto tcp tls\n".into(),
+        ] {
+            let saved = super::super::canonical_plan_text(&text);
+            assert_eq!(
+                program_key(&text),
+                plan_key(saved.as_deref().unwrap_or(&text)),
+                "{text:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn successful_descriptor_without_compatible_scope_is_counted_as_skipped() {
+        let recipe = serde_json::from_str("\"0102010000000000\"").unwrap();
+        let mut outcomes = Outcomes::default();
+        for scope in [
+            None,
+            Some(ProbeScope {
+                profile: 0,
+                ..SCOPE
+            }),
+        ] {
+            Completion::new(Observation {
+                scope,
+                ..observation(ResultKind::Application)
+            })
+            .with_family(PlanFamily::MeasuredSplit)
+            .with_recipe(Some(recipe))
+            .commit(&mut outcomes, 50);
+        }
+        let d = outcomes.diagnostics();
+        assert_eq!(d.recipe_skipped.inapplicable_scope, 2);
+        assert_eq!(
+            d.last_found_recipe_skip,
+            Some(RecipeSkip::InapplicableScope)
+        );
+        assert!(!outcomes.has_recipes());
+    }
+
+    #[test]
+    fn legacy_program_hash_is_migrated_without_a_second_row() {
+        let text = "r2o-plan 1 5\nid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nproto tcp tls\nsplit payload_start +10\n";
+        let canonical = program_key(text);
+        let legacy = plan_key(text);
+        assert_ne!(canonical, legacy);
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            program: legacy,
+            ..observation(ResultKind::Application)
+        })
+        .commit(&mut outcomes, 50);
+        Completion::new(Observation {
+            program: canonical,
+            ..observation(ResultKind::Application)
+        })
+        .with_program_legacy(Some(legacy))
+        .commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries.len(), 1);
+        assert_eq!(outcomes.entries[0].program, canonical);
+        assert_eq!(outcomes.entries[0].successes, 2);
+        assert!(outcomes.ranking(SCOPE, 1, 52).for_plan("ready", text) > 0);
+    }
+
+    #[test]
+    fn plan_model_tag_is_optional_and_survives_older_rows_without_migration() {
+        use crate::discovery::plan_model::PlanModel;
+
+        let text =
+            "r2o-plan 1 5\nproto tcp tls\npayload-pad64 1 3128 15\nfake payload=1 poison=1\n";
+        let tag = PlanModel::tag_from_text(text);
+        assert_ne!(tag, 0);
+
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let old = serde_json::to_string(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert!(
+            !old.contains("plan_model"),
+            "zero tag must stay hidden: {old}"
+        );
+        assert!(
+            !old.contains("\"pm\""),
+            "empty sidecar must stay hidden: {old}"
+        );
+        assert_eq!(decode_snapshot(old.as_bytes()).unwrap().0[0].plan_model, 0);
+
+        Completion::new(observation(ResultKind::Application))
+            .with_plan_model(tag)
+            .commit(&mut outcomes, 51);
+        assert_eq!(outcomes.entries.len(), 1);
+        assert_eq!(outcomes.entries[0].plan_model, tag);
+        assert_eq!(outcomes.history_snapshots(51)[0].plan_model, tag);
+
+        // Терминальное событие без тега не должно стирать уже записанный
+        // компактный признак семейства.
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 52);
+        assert_eq!(outcomes.entries[0].plan_model, tag);
+        let new = serde_json::to_string(&Snapshot::new(&outcomes.entries)).unwrap();
+        assert!(new.contains(&format!("\"pm\":\"{MODELS_PREFIX}")), "{new}");
+        assert_eq!(
+            decode_snapshot(new.as_bytes()).unwrap().0[0].plan_model,
+            tag
+        );
+
+        // Старый читатель не знает поле pm и должен по-прежнему разобрать
+        // строку, просто без компактного тега.
+        let rows: serde_json::Value = serde_json::from_str(&new).unwrap();
+        let old_reader: Entry = serde_json::from_value(rows[0].clone()).unwrap();
+        assert_eq!(old_reader.plan_model, 0);
+    }
+
+    #[test]
+    fn malformed_or_unknown_model_sidecar_is_ignored() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let mut entries = outcomes.entries.clone();
+        apply_models(&mut entries, "2:AAAA");
+        assert_eq!(entries[0].plan_model, 0);
+        apply_models(&mut entries, "1:not-base64");
+        assert_eq!(entries[0].plan_model, 0);
+        apply_models(&mut entries, "1:AAAA");
+        assert_eq!(entries[0].plan_model, 0);
+    }
+
+    #[test]
+    fn history_snapshots_include_rows_without_recipes_or_current_plans() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            plan: plan_key("removed"),
+            program: plan_key("removed program"),
+            ..observation(ResultKind::Application)
+        })
+        .with_plan_model(crate::discovery::plan_model::PlanModel::tag_from_text(
+            "r2o-plan 1 10\nproto udp quic\nquicsplit 1\n",
+        ))
+        .commit(&mut outcomes, 50);
+        Completion::new(observation(ResultKind::Rejected)).commit(&mut outcomes, 51);
+
+        let snapshots = outcomes.history_snapshots(52);
+        assert_eq!(snapshots.len(), 2);
+        assert!(
+            snapshots
+                .iter()
+                .any(|snapshot| snapshot.plan == plan_key("removed")
+                    && snapshot.plan_model != 0
+                    && snapshot.recipe.is_none())
+        );
+        assert!(snapshots.iter().any(|snapshot| snapshot.successes == 0
+            && snapshot.rejection_fresh
+            && snapshot.recipe.is_none()));
+        assert_eq!(outcomes.diagnostics().recipe.records, 0);
+    }
+
+    #[test]
+    fn a_later_application_without_recipe_keeps_the_existing_descriptor() {
+        let mut outcomes = Outcomes::default();
+        let recipe: PlanParameters = serde_json::from_str("\"010203ffff00ea60\"").unwrap();
+        Completion::new(observation(ResultKind::Application))
+            .with_recipe(Some(recipe))
+            .commit(&mut outcomes, 50);
+        // Тот же план и область, но ClientHello/дескриптор в этот раз
+        // недоступны: успех обязан сохранить ранее подтверждённый рецепт.
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 51);
+
+        assert_eq!(outcomes.diagnostics().recipe.records, 1);
+        assert_eq!(outcomes.preferred_recipe(Some(SCOPE), 1, 52), Ok(recipe));
+    }
+
+    #[test]
+    fn transport_rejection_is_not_an_application_rejection_or_history_row() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::TransportRejected)).commit(&mut outcomes, 50);
+        let diagnostics = outcomes.diagnostics();
+        assert_eq!(diagnostics.transport_rejected, 1);
+        assert_eq!(diagnostics.rejected, 0);
+        assert_eq!(diagnostics.records, 0);
+        assert_eq!(diagnostics.last_result, Some(ResultKind::TransportRejected));
+    }
+
+    #[test]
+    fn only_terminal_authenticated_outcomes_can_supply_a_preference() {
+        let mut outcomes = Outcomes::default();
+        for result in [
+            ResultKind::Cancelled,
+            ResultKind::LocalError,
+            ResultKind::Unknown,
+            ResultKind::Handshake,
+            ResultKind::TransportAck,
+            ResultKind::ProtocolResponse,
+            ResultKind::TransportRejected,
+        ] {
+            Completion::new(observation(result)).commit(&mut outcomes, 50);
+        }
+        let good = observation(ResultKind::Application);
+        Completion::new(Observation {
+            scope: None,
+            ..good
+        })
+        .commit(&mut outcomes, 50);
+        Completion::new(Observation {
+            evidence: Evidence {
+                applied: false,
+                ..good.evidence
+            },
+            ..good
+        })
+        .commit(&mut outcomes, 50);
+        assert_eq!(outcomes.diagnostics().records, 0);
+        let mut completion = Completion::new(good);
+        completion.commit(&mut outcomes, 51);
+        completion.commit(&mut outcomes, 52);
+        assert_eq!(outcomes.entries[0].successes, 1);
+        assert_eq!(outcomes.diagnostics().application, 3);
+        assert!(
+            outcomes
+                .ranking(SCOPE, 2, 52)
+                .for_plan("ready", "ready program")
+                > 0
+        );
+        assert!(
+            outcomes
+                .ranking(
+                    ProbeScope {
+                        path: [8; 16],
+                        ..SCOPE
+                    },
+                    2,
+                    52
+                )
+                .is_empty()
+        );
+        assert!(outcomes.ranking(SCOPE, 2, 52 + MAX_AGE).is_empty());
+        Completion::new(observation(ResultKind::Rejected)).commit(&mut outcomes, 55);
+        assert_eq!(
+            outcomes
+                .ranking(SCOPE, 1, 55)
+                .for_plan("ready", "ready program"),
+            0
+        );
+        assert!(
+            outcomes
+                .ranking(SCOPE, 2, 55)
+                .for_plan("ready", "ready program")
+                > 0
+        );
+    }
+
+    #[test]
+    fn another_targets_success_keeps_a_fresh_rejection_in_effect() {
+        let mut outcomes = Outcomes::default();
+        let app_a = observation(ResultKind::Application);
+        let app_b = Observation { target: 2, ..app_a };
+        let rank = |outcomes: &Outcomes, target, now| {
+            outcomes
+                .ranking(SCOPE, target, now)
+                .for_plan("ready", "ready program")
+        };
+
+        Completion::new(app_a).commit(&mut outcomes, 50);
+        Completion::new(Observation {
+            evidence: Evidence {
+                result: ResultKind::Rejected,
+                ..app_b.evidence
+            },
+            ..app_b
+        })
+        .commit(&mut outcomes, 51);
+        Completion::new(app_a).commit(&mut outcomes, 53);
+
+        assert_eq!(rank(&outcomes, 2, 53), 0);
+        assert!(rank(&outcomes, 1, 53) > 0);
+        assert!(rank(&outcomes, 3, 53) > 0);
+        assert!(rank(&outcomes, 2, 51 + MAX_AGE + 1) > 0);
+
+        Completion::new(app_b).commit(&mut outcomes, 54);
+        assert!(rank(&outcomes, 2, 54) > 0);
+    }
+
+    #[test]
+    fn snapshot_decoder_stops_at_first_extra_row_and_requires_complete_json() {
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
+        let row = serde_json::to_string(&outcomes.entries[0]).unwrap();
+        let full = vec![row.as_str(); CAPACITY].join(",");
+        assert_eq!(decode_snapshot(b"[]").unwrap().0.len(), 0);
+        assert_eq!(
+            decode_snapshot(format!("[{full}] ").as_bytes())
+                .unwrap()
+                .0
+                .len(),
+            CAPACITY
+        );
+        assert!(decode_snapshot(format!("[{full}] null").as_bytes()).is_err());
+
+        // Invalid JSON after row 65 distinguishes early rejection from reading
+        // the entire snapshot and inspecting its length afterwards.
+        let oversized = format!("[{full},{row},!");
+        assert!(oversized.len() as u64 <= MAX_FILE_BYTES);
+        let error = decode_snapshot(oversized.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("invalid length 65"), "{error}");
+    }
+
+    #[test]
+    fn ошибка_чтения_не_позволяет_затереть_снимок_опыта() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("r2o-outcomes-read-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let catalog = directory.join("catalog.json");
+        let snapshot = Persistence::snapshot_path(&catalog, Some(false));
+        let mut previous = Outcomes::default();
+        Completion::new(observation(ResultKind::Application)).commit(&mut previous, 100);
+        let previous_bytes = serde_json::to_vec(&previous.entries).unwrap();
+
+        std::fs::create_dir(&snapshot).unwrap();
+        let now = Instant::now();
+        let (mut persistence, mut outcomes) = Persistence::load(&catalog, Some(false), now);
+        assert_eq!(outcomes.diagnostics.recipe.invalid_snapshots, 1);
+        std::fs::remove_dir(&snapshot).unwrap();
+        std::fs::write(&snapshot, &previous_bytes).unwrap();
+
+        Completion::new(Observation {
+            plan: 42,
+            ..observation(ResultKind::Application)
+        })
+        .commit(&mut outcomes, 101);
+        let outcomes = std::sync::Mutex::new(outcomes);
+        assert!(persistence.save(&outcomes, now, 101, true).is_err());
+        assert!(outcomes.lock().unwrap().dirty);
+        assert_eq!(std::fs::read(&snapshot).unwrap(), previous_bytes);
+
+        let (mut persistence, restored) = Persistence::load(&catalog, Some(false), now);
+        assert_eq!(restored.entries.len(), 1);
+        let restored = std::sync::Mutex::new(restored);
+        persistence.save(&restored, now, 101, true).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), previous_bytes);
+        std::fs::remove_file(snapshot).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn bounded_persistence_survives_restart_and_keeps_catalog_independent() {
+        let dir = std::env::temp_dir().join(format!("r2o-outcomes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("catalog.json");
+        std::fs::write(&path, b"{\"boxes\":[]}").unwrap();
+        let now = Instant::now();
+        let (mut persistence, mut outcomes) = Persistence::load(&path, Some(false), now);
+        let observation = observation(ResultKind::Application);
+        for plan in 1..=CAPACITY as u64 + 1 {
+            Completion::new(Observation {
+                plan,
+                ..observation
+            })
+            .with_plan_model(plan as u16)
+            .commit(&mut outcomes, plan);
+        }
+        assert_eq!(outcomes.entries.len(), CAPACITY);
+        assert_eq!(outcomes.diagnostics().evicted, 1);
+        assert!(outcomes.entries.iter().all(|entry| entry.plan != 1));
+        assert!(outcomes.entries.capacity() <= CAPACITY);
+        let outcomes = std::sync::Mutex::new(outcomes);
+        persistence.save(&outcomes, now, 80, false).unwrap();
+        assert!(!persistence.path.exists());
+        persistence
+            .save(&outcomes, now + SAVE_INTERVAL, 80, false)
+            .unwrap();
+        assert!(std::fs::metadata(&persistence.path).unwrap().len() <= MAX_FILE_BYTES);
+        let (_, restored) = Persistence::load(&path, Some(false), now);
+        assert_eq!(restored.entries.len(), CAPACITY);
+        assert!(restored.entries.iter().all(|entry| entry.plan_model != 0));
+        let (_, ipv6) = Persistence::load(&path, Some(true), now);
+        assert!(ipv6.entries.is_empty());
+        std::fs::remove_file(&persistence.path).unwrap();
+        assert_eq!(
+            crate::catalog::Catalog::load(&path).unwrap(),
+            crate::catalog::Catalog::default()
+        );
+        let (_, rolled_back) = Persistence::load(&path, Some(false), now);
+        assert!(rolled_back.entries.is_empty());
+        assert!(CAPACITY * std::mem::size_of::<Entry>() < 8192);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_history_without_recipes_expires_with_one_bounded_write() {
+        let dir = std::env::temp_dir().join(format!("r2o-outcomes-idle-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let catalog = dir.join("catalog.json");
+        let now = Instant::now();
+        let start = 100;
+        let (mut persistence, mut outcomes) = Persistence::load(&catalog, None, now);
+        let success = observation(ResultKind::Application);
+        Completion::new(success)
+            .with_family(PlanFamily::Composite)
+            .commit(&mut outcomes, start);
+        let outcomes = std::sync::Mutex::new(outcomes);
+        persistence.save(&outcomes, now, start, true).unwrap();
+
+        let (mut persistence, restored) = Persistence::load(&catalog, None, now);
+        assert!(restored.parameter_entries().next().is_none());
+        let restored = std::sync::Mutex::new(restored);
+        let boundary = start + MAX_AGE;
+        persistence
+            .save(&restored, now + SAVE_INTERVAL, boundary, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().records, 1);
+        assert_eq!(restored.lock().unwrap().diagnostics().saves, 0);
+
+        persistence
+            .save(&restored, now + SAVE_INTERVAL * 2, boundary + 1, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().records, 0);
+        assert_eq!(std::fs::read(&persistence.path).unwrap(), b"[]");
+        persistence
+            .save(&restored, now + SAVE_INTERVAL * 3, boundary + 2, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().saves, 1);
+        let (_, restored) = Persistence::load(&catalog, None, now);
+        assert_eq!(restored.diagnostics().records, 0);
+        std::fs::remove_file(&persistence.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_rows_are_rewritten_once_and_future_history_stays_inactive() {
+        let dir =
+            std::env::temp_dir().join(format!("r2o-outcomes-normalized-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let catalog = dir.join("catalog.json");
+        let now = Instant::now();
+        let (persistence, mut outcomes) = Persistence::load(&catalog, None, now);
+        let success = observation(ResultKind::Application);
+        Completion::new(success).commit(&mut outcomes, 100);
+        let previous = outcomes.entries[0];
+        Completion::new(success).commit(&mut outcomes, 101);
+        Snapshot::new(&[previous, outcomes.entries[0]])
+            .persist(&persistence.path)
+            .unwrap();
+
+        let (mut persistence, restored) = Persistence::load(&catalog, None, now);
+        assert_eq!(restored.history_snapshots(100).len(), 1);
+        assert_eq!(restored.history_snapshots(100)[0].successes, 2);
+        assert!(restored.ranking(SCOPE, success.target, 100).is_empty());
+        let restored = std::sync::Mutex::new(restored);
+        persistence
+            .save(&restored, now + SAVE_INTERVAL, 99, false)
+            .unwrap();
+        assert_eq!(restored.lock().unwrap().diagnostics().saves, 1);
+        let (_, reloaded) = Persistence::load(&catalog, None, now);
+        assert_eq!(reloaded.diagnostics().records, 1);
+        assert!(!reloaded.ranking(SCOPE, success.target, 101).is_empty());
+        assert!(!reloaded.dirty);
+        std::fs::remove_file(&persistence.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_experience_reorders_compatible_plans_but_keeps_bound_and_shape_priority() {
+        use crate::catalog::{Binding, BoxRecord, Catalog, Plan};
+        use crate::discovery::{DiscoveryTarget, OwnFirstBatches};
+        let target = DiscoveryTarget {
+            host: "test.example.net".into(),
+            endpoint: "198.51.100.1:443".into(),
+            family: 4,
+            shape: 1,
+            tcp_profile: 1,
+        };
+        let candidate = |index, id: &str, proto: &str, profile, successes| BoxRecord {
+            id: id.into(),
+            plans: vec![Plan {
+                id: id.into(),
+                text: format!("r2o-plan 1 10\nproto tcp tls\nsplit payload_start +{index}\n"),
+                proto: proto.into(),
+                enabled: true,
+                successes,
+                ..Plan::default()
+            }],
+            bindings: vec![Binding {
+                kind: "name".into(),
+                target: "saved.example.net".into(),
+                plan_id: id.into(),
+                enabled: true,
+                level: 3,
+                family: 4,
+                transport: 6,
+                shape: 1,
+                tcp_profile: profile,
+                successes,
+                ..Binding::default()
+            }],
+            ..BoxRecord::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![
+                candidate(1, "legacy-rank", "tls", 1, 20),
+                candidate(2, "ready", "tls", 1, 1),
+                candidate(3, "wrong-profile", "tls", 2, 1),
+                candidate(4, "wrong-protocol", "quic", 1, 1),
+            ],
+            ..Catalog::default()
+        };
+        let mut outcomes = Outcomes::default();
+        for entry in &catalog.boxes[1..] {
+            let plan = &entry.plans[0];
+            Completion::new(Observation {
+                plan: plan_key(&plan.id),
+                program: program_key(&plan.text),
+                ..observation(ResultKind::Application)
+            })
+            .commit(&mut outcomes, 100);
+        }
+        let single = outcomes.ranking(SCOPE, 2, 101);
+        let ready = &catalog.boxes[1].plans[0];
+        Completion::new(Observation {
+            plan: plan_key(&ready.id),
+            program: program_key(&ready.text),
+            ..observation(ResultKind::Application)
+        })
+        .commit(&mut outcomes, 101);
+        let repeated = outcomes.ranking(SCOPE, 2, 102);
+        let aged = outcomes.ranking(SCOPE, 2, 101 + 3 * DAY);
+        let select = |catalog: &Catalog, bound, score| {
+            OwnFirstBatches::with_experience(catalog, &target, false, bound, &[], &[], score)
+                .next_batch()
+                .into_iter()
+                .map(|value| value.plan.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(select(&catalog, None, None), ["legacy-rank", "ready"]);
+        assert_eq!(
+            select(&catalog, None, Some(&single)),
+            ["legacy-rank", "ready"]
+        );
+        assert_eq!(
+            select(&catalog, None, Some(&repeated)),
+            ["ready", "legacy-rank"]
+        );
+        assert_eq!(
+            select(&catalog, None, Some(&aged)),
+            ["legacy-rank", "ready"]
+        );
+        assert_eq!(
+            select(&catalog, Some("legacy-rank"), Some(&repeated)),
+            ["legacy-rank", "ready"]
+        );
+
+        let mut equal = catalog;
+        equal.boxes[0].plans[0].successes = 1;
+        equal.boxes[0].bindings[0].successes = 1;
+        assert_eq!(select(&equal, None, None), ["legacy-rank", "ready"]);
+        assert_eq!(
+            select(&equal, None, Some(&single)),
+            ["ready", "legacy-rank"]
+        );
+        assert!(
+            OwnFirstBatches::with_experience(&equal, &target, false, None, &[], &[], Some(&single))
+                .first_reordered
+        );
+    }
+}

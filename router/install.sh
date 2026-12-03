@@ -1,0 +1,316 @@
+#!/bin/sh
+set -eu
+
+BUNDLE=${1:?использование: install.sh КАТАЛОГ ИД_ВЫПУСКА АРХИТЕКТУРА}
+RELEASE_ID=${2:?использование: install.sh КАТАЛОГ ИД_ВЫПУСКА АРХИТЕКТУРА}
+ARCH=${3:?использование: install.sh КАТАЛОГ ИД_ВЫПУСКА АРХИТЕКТУРА}
+case "$RELEASE_ID" in .|..|*[!A-Za-z0-9._-]*) exit 2 ;; esac
+case "$ARCH" in .|..|*[!A-Za-z0-9._-]*) exit 2 ;; esac
+ROOT=${R2O_DIR:-/opt/r2o}
+INIT_DIR=${R2O_INIT_DIR:-/opt/etc/init.d}
+NDM_DIR=${R2O_NDM_DIR:-/opt/etc/ndm/netfilter.d}
+OPENWRT_INIT_DIR=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}
+NDM_HOOK=$NDM_DIR/001-r2o.sh
+INIT_SHIM=$INIT_DIR/S99r2o
+FW3_INCLUDE=$INIT_DIR/r2o-firewall-fw3-include.sh
+OPENWRT_SERVICE=$OPENWRT_INIT_DIR/r2o
+MANAGER=$BUNDLE/builds/r2o-manager-linux-$ARCH
+
+[ ! -L "$BUNDLE/router" ] && [ ! -L "$BUNDLE/router/integration.sh" ] &&
+    [ -f "$BUNDLE/router/integration.sh" ] || { echo 'в выпуске нет проверки файлов интеграции' >&2; exit 2; }
+# shellcheck source=router/integration.sh
+. "$BUNDLE/router/integration.sh"
+
+check_owned_file() (
+    destination=$1
+    source=$2
+    relative_file=$3
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        if ! integration_regular "$destination"; then
+            echo "файл интеграции занят небезопасным объектом: $destination" >&2
+            exit 2
+        fi
+        if ! integration_matches "$destination" "$relative_file" "$source"; then
+            echo "чужой файл интеграции сохранён: $destination" >&2
+            exit 2
+        fi
+    fi
+)
+
+# shellcheck disable=SC2015 # fail unless both validations succeed
+[ -d "$BUNDLE" ] && [ ! -L "$BUNDLE" ] || { echo "каталог выпуска должен быть обычным каталогом" >&2; exit 2; }
+# shellcheck disable=SC2015 # fail unless both validations succeed
+[ -x "$MANAGER" ] && [ ! -L "$MANAGER" ] || { echo "в выпуске нет исполняемого менеджера для $ARCH" >&2; exit 2; }
+# shellcheck disable=SC2015 # fail unless both required files exist
+[ -f "$BUNDLE/router/S99r2o.shim" ] && [ -f "$BUNDLE/router/r2o-firewall-fw3-include.sh" ] \
+    && [ -f "$BUNDLE/router/config.default" ] || {
+    echo "в выпуске отсутствуют файлы адаптера роутера" >&2
+    exit 2
+}
+[ -f "$BUNDLE/router/select-panel-ip.sh" ] && [ ! -L "$BUNDLE/router/select-panel-ip.sh" ] || {
+    echo "в выпуске отсутствует выбор безопасного LAN-адреса панели" >&2
+    exit 2
+}
+if [ -L "$BUNDLE/router/001-r2o.sh" ] || [ ! -f "$BUNDLE/router/001-r2o.sh" ] \
+    || [ -L "$BUNDLE/router/r2o-ppe-deoffload.sh" ] || [ ! -f "$BUNDLE/router/r2o-ppe-deoffload.sh" ]; then
+    echo "в выпуске отсутствует адаптер NDM или PPE" >&2
+    exit 2
+fi
+LEGACY_RT_REMOVAL=$BUNDLE/router/r2o-remove-legacy-rt.sh
+if [ -L "$LEGACY_RT_REMOVAL" ] || [ ! -f "$LEGACY_RT_REMOVAL" ] || [ ! -x "$LEGACY_RT_REMOVAL" ]; then
+    echo 'в выпуске отсутствует средство миграции прежнего RuTracker' >&2
+    exit 2
+fi
+
+if [ -e "$ROOT" ] || [ -L "$ROOT" ]; then
+    if ! integration_directory "$ROOT"; then
+        echo "каталог установки должен быть обычным каталогом: $ROOT" >&2
+        exit 2
+    fi
+fi
+integration_restore || { echo 'не удалось восстановить предыдущую запись файлов интеграции' >&2; exit 2; }
+if [ -e "$INIT_DIR" ] || [ -L "$INIT_DIR" ]; then
+    if [ -L "$INIT_DIR" ] || [ ! -d "$INIT_DIR" ]; then
+        echo "каталог автозапуска должен быть обычным каталогом: $INIT_DIR" >&2
+        exit 2
+    fi
+fi
+check_owned_file "$INIT_SHIM" "$BUNDLE/router/S99r2o.shim" S99r2o.shim
+check_owned_file "$FW3_INCLUDE" "$BUNDLE/router/r2o-firewall-fw3-include.sh" r2o-firewall-fw3-include.sh
+if [ -e "$ROOT/releases" ] || [ -L "$ROOT/releases" ]; then
+    if [ -L "$ROOT/releases" ] || [ ! -d "$ROOT/releases" ]; then
+        echo "каталог выпусков должен быть обычным каталогом: $ROOT/releases" >&2
+        exit 2
+    fi
+fi
+
+INSTALL_NDM_HOOK=0
+if [ -e "$NDM_DIR" ] || [ -L "$NDM_DIR" ]; then
+    if [ -L "$NDM_DIR" ] || [ ! -d "$NDM_DIR" ]; then
+        echo "каталог NDM должен быть обычным каталогом" >&2
+        exit 2
+    fi
+    check_owned_file "$NDM_HOOK" "$BUNDLE/router/001-r2o.sh" 001-r2o.sh
+    INSTALL_NDM_HOOK=1
+fi
+
+PLATFORM=${R2O_PLATFORM:-}
+if [ -z "$PLATFORM" ] && [ -f "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] &&
+    ! { [ -d /opt/etc/ndm ] && [ -x /opt/bin/opkg ]; }; then
+    PLATFORM=openwrt
+fi
+if [ "$PLATFORM" = openwrt ]; then
+    if [ -L "$OPENWRT_INIT_DIR" ] || [ ! -d "$OPENWRT_INIT_DIR" ]; then
+        echo "каталог служб OpenWrt должен быть обычным каталогом: $OPENWRT_INIT_DIR" >&2
+        exit 2
+    fi
+    check_owned_file "$OPENWRT_SERVICE" "$BUNDLE/router/openwrt-init" openwrt-init
+    integration_check_rc_links "$OPENWRT_SERVICE" || exit 2
+fi
+
+INSTALL_LOCAL=1
+CURRENT=
+SLOTS=$ROOT/release-slots
+if [ -e "$SLOTS" ] || [ -L "$SLOTS" ]; then
+    if [ -L "$SLOTS" ] || [ ! -f "$SLOTS" ] \
+        || [ "$(sed -n '1p' "$SLOTS")" != R2O-RELEASE-SLOTS-1 ]; then
+        echo "файл активного выпуска небезопасен или повреждён: $SLOTS" >&2
+        exit 2
+    fi
+    CURRENT=$(sed -n '2p' "$SLOTS")
+    case "$CURRENT" in ''|.|..|*[!A-Za-z0-9._-]*) echo "идентификатор активного выпуска повреждён" >&2; exit 2 ;; esac
+    if [ "$CURRENT" = "$RELEASE_ID" ]; then
+        ACTIVE_BUNDLE=$ROOT/releases/$RELEASE_ID
+        if [ -L "$ACTIVE_BUNDLE" ] || [ ! -d "$ACTIVE_BUNDLE" ] \
+            || [ -L "$ACTIVE_BUNDLE/release-architecture" ] \
+            || [ ! -f "$ACTIVE_BUNDLE/release-architecture" ] \
+            || [ "$(cat "$ACTIVE_BUNDLE/release-architecture")" != "$ARCH" ]; then
+            echo "активный выпуск $RELEASE_ID не соответствует ABI $ARCH" >&2
+            exit 2
+        fi
+        INSTALL_LOCAL=0
+    fi
+fi
+
+# Миграция нужна и после оборванной установки, когда служба ещё не запускается.
+R2O_DIR=$ROOT R2O_CONFIG=${R2O_CONFIG:-$ROOT/config} "$LEGACY_RT_REMOVAL"
+
+mkdir -p "$ROOT" "$INIT_DIR"
+INTEGRATION_CREATED=0
+if ! integration_exists "$ROOT/.integration"; then
+    (umask 077; mkdir "$ROOT/.integration")
+    INTEGRATION_CREATED=1
+fi
+integration_directory "$ROOT/.integration" || { echo 'небезопасный каталог файлов интеграции' >&2; exit 2; }
+INTEGRATION_STAGE=$(mktemp -d "$ROOT/.integration/.stage.XXXXXX")
+INTEGRATION_PENDING=$ROOT/.integration/pending
+INTEGRATION_ACTIVE=0
+INSTALL_STARTED=0
+install_integration_exit() {
+    result=$?
+    trap - EXIT HUP INT TERM
+    if [ "$result" -ne 0 ] && [ "$INTEGRATION_ACTIVE" = 1 ]; then
+        if [ "$INSTALL_STARTED" = 1 ] && integration_regular "$INIT_SHIM" &&
+            cmp -s "$INIT_SHIM" "$INTEGRATION_PENDING/S99r2o.shim.new"; then
+            "$INIT_SHIM" stop || echo 'r2o: пробный выпуск не подтвердил остановку' >&2
+        fi
+        if ! integration_restore; then
+            echo 'r2o: резервные файлы интеграции сохранены для повторного восстановления' >&2
+        elif [ "$INSTALL_LOCAL" = 1 ] && [ -n "$CURRENT" ] &&
+            [ "$(sed -n '2p' "$SLOTS" 2>/dev/null)" = "$RELEASE_ID" ] &&
+            [ "$(sed -n '3p' "$SLOTS" 2>/dev/null)" = "$CURRENT" ]; then
+            if "$MANAGER" rollback --root "$ROOT"; then
+                "$INIT_SHIM" start || echo 'r2o: прежний выпуск не подтвердил запуск' >&2
+                "$MANAGER" compact-rollback --root "$ROOT" ||
+                    echo 'r2o: не удалось убрать неудачный выпуск' >&2
+            else
+                echo 'r2o: не удалось вернуть прежний выпуск' >&2
+            fi
+        fi
+    fi
+    [ ! -d "$INTEGRATION_STAGE" ] || rm -rf "$INTEGRATION_STAGE"
+    if [ "$result" -ne 0 ] && [ "$INTEGRATION_CREATED" = 1 ]; then
+        rmdir "$ROOT/.integration" 2>/dev/null || true
+    fi
+    exit "$result"
+}
+trap install_integration_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+INTEGRATION_FILES='S99r2o.shim r2o-firewall-fw3-include.sh'
+[ "$INSTALL_NDM_HOOK" != 1 ] || INTEGRATION_FILES="$INTEGRATION_FILES 001-r2o.sh"
+[ "$PLATFORM" != openwrt ] || INTEGRATION_FILES="$INTEGRATION_FILES openwrt-init"
+for name in $INTEGRATION_FILES; do
+    destination=$(integration_destination "$name")
+    source=$BUNDLE/router/$name
+    integration_directory "${destination%/*}" && integration_regular "$source" ||
+        { echo "небезопасный путь интеграции: $destination" >&2; exit 2; }
+    check_owned_file "$destination" "$source" "$name"
+    if integration_exists "$destination"; then
+        cp -p "$destination" "$INTEGRATION_STAGE/$name.old"
+    fi
+    printf '%s\n' "$destination" > "$INTEGRATION_STAGE/$name.path"
+    cp "$source" "$INTEGRATION_STAGE/$name.new"
+    chmod 0755 "$INTEGRATION_STAGE/$name.new"
+done
+if [ "$PLATFORM" = openwrt ]; then
+    integration_check_rc_links "$OPENWRT_SERVICE" "$INTEGRATION_STAGE" || exit 2
+fi
+printf '%s\n' "$$" > "$INTEGRATION_STAGE/pid"
+integration_process_start "$$" > "$INTEGRATION_STAGE/start"
+cat /proc/sys/kernel/random/boot_id > "$INTEGRATION_STAGE/boot"
+sync -f "$INTEGRATION_STAGE"
+mv -T "$INTEGRATION_STAGE" "$INTEGRATION_PENDING"
+INTEGRATION_ACTIVE=1
+sync -f "$ROOT/.integration"
+
+if [ "$INSTALL_LOCAL" = 1 ]; then
+    integration_activate_bundle "$MANAGER" install-local --root "$ROOT" --bundle "$BUNDLE" \
+        --release-id "$RELEASE_ID" --architecture "$ARCH"
+else
+    echo "r2o: выпуск $RELEASE_ID уже активен; восстанавливаю конфигурацию и интеграцию служб"
+fi
+
+DONOR_CONFIG=${R2O_DONOR_CONFIG:-/opt/d2k/config}
+if [ -f "$DONOR_CONFIG" ]; then
+    CONFIG_INIT_RESULT=$("$MANAGER" config-init --root "$ROOT" --defaults "$BUNDLE/router/config.default" \
+        --donor-config "$DONOR_CONFIG"
+    )
+else
+    CONFIG_INIT_RESULT=$("$MANAGER" config-init --root "$ROOT" --defaults "$BUNDLE/router/config.default")
+fi
+printf '%s\n' "$CONFIG_INIT_RESULT"
+
+# Match D2O's first-install behavior: convert only the loopback template to a
+# private router address. Explicit owner-managed PANEL_LISTEN values survive.
+PANEL_LISTEN_CURRENT=$(sed -n 's/^PANEL_LISTEN=//p' "$ROOT/config" | tail -n 1)
+if [ "$PANEL_LISTEN_CURRENT" = "127.0.0.1:8090" ]; then
+    PANEL_LAN_IP=$(ip -4 -o addr show scope global 2>/dev/null |
+        sh "$BUNDLE/router/select-panel-ip.sh") || {
+        echo "r2o: не удалось определить LAN-адрес панели" >&2
+        exit 1
+    }
+    [ -n "$PANEL_LAN_IP" ] || {
+        echo "r2o: не найден частный LAN IPv4-адрес; панель не будет выставлена в интернет" >&2
+        exit 1
+    }
+    PANEL_CONFIG_TMP=$(mktemp "$ROOT/.config.panel.XXXXXX")
+    if ! sed "s|^PANEL_LISTEN=.*|PANEL_LISTEN=$PANEL_LAN_IP:8090|" \
+        "$ROOT/config" > "$PANEL_CONFIG_TMP"; then
+        rm -f "$PANEL_CONFIG_TMP"
+        echo "r2o: не удалось подготовить LAN-адрес панели" >&2
+        exit 1
+    fi
+    chmod 0600 "$PANEL_CONFIG_TMP"
+    mv -f "$PANEL_CONFIG_TMP" "$ROOT/config"
+    echo "r2o: панель доступна в LAN: http://$PANEL_LAN_IP:8090/"
+fi
+
+STATE_DIR=$(printf '%s\n' "$CONFIG_INIT_RESULT" | sed -n 's/.*"state_dir":"\([^"]*\)".*/\1/p')
+DONOR_STATE_DIR=$(printf '%s\n' "$CONFIG_INIT_RESULT" | sed -n 's/.*"donor_state_dir":"\([^"]*\)".*/\1/p')
+DONOR_STATE_DIR=${DONOR_STATE_DIR:-/opt/d2k/state}
+DONOR_CATALOG=${R2O_DONOR_CATALOG:-$DONOR_STATE_DIR/catalog.json}
+if [ -n "${R2O_TARGET_CATALOG:-}" ]; then
+    TARGET_CATALOG=$R2O_TARGET_CATALOG
+elif [ -n "$STATE_DIR" ]; then
+    TARGET_CATALOG=$STATE_DIR/catalog.json
+else
+    TARGET_CATALOG=
+fi
+if [ -n "$TARGET_CATALOG" ] && [ -f "$DONOR_CATALOG" ] && [ ! -e "$TARGET_CATALOG" ]; then
+    if ! "$MANAGER" exec --root "$ROOT" --component r2o-controller -- \
+        --import-donor-catalog "$DONOR_CATALOG" "$TARGET_CATALOG"; then
+        echo "r2o: каталог донора не перенесён; исходный файл сохранён" >&2
+    fi
+fi
+for name in $INTEGRATION_FILES; do
+    destination=$(integration_destination "$name")
+    check_owned_file "$destination" "$BUNDLE/router/$name" "$name"
+    if [ -f "$INTEGRATION_PENDING/$name.old" ]; then
+        cmp -s "$INTEGRATION_PENDING/$name.old" "$destination" ||
+            { echo "файл интеграции изменился во время установки: $destination" >&2; exit 2; }
+    elif integration_exists "$destination"; then
+        echo "файл интеграции появился во время установки: $destination" >&2
+        exit 2
+    fi
+    integration_replace "$INTEGRATION_PENDING/$name.new" "$destination"
+done
+
+if [ "$PLATFORM" = openwrt ]; then
+    "$OPENWRT_SERVICE" enable
+fi
+
+# D2O S99d2k start возвращает 1 при MODE=off: служба обязана остаться
+# остановленной. Установка при этом успешна, поэтому код возврата не
+# пробрасываем; для рабочих режимов ошибка запуска остаётся фатальной.
+INSTALL_CONFIG=${R2O_CONFIG:-$ROOT/config}
+INSTALL_MODE=$(sed -n 's/^MODE=//p' "$INSTALL_CONFIG" | tail -n 1)
+if integration_exists "$ROOT/.integration/stopped"; then
+    integration_regular "$ROOT/.integration/stopped" ||
+        { echo 'небезопасная запись остановки' >&2; exit 2; }
+    rm -f "$ROOT/.integration/stopped"
+fi
+INSTALL_STARTED=1
+if [ "$INSTALL_MODE" = off ]; then
+    "$INIT_SHIM" start || true
+else
+    "$INIT_SHIM" start
+    integration_wait_install_health "$INIT_SHIM"
+fi
+for name in $INTEGRATION_FILES; do
+    integration_record "$INTEGRATION_PENDING/$name.new" "$name"
+done
+integration_save_recovery "$BUNDLE/router" "$ROOT/releases/$RELEASE_ID/builds" "$ARCH"
+touch "$INTEGRATION_PENDING/committed"
+sync -f "$INTEGRATION_PENDING"
+integration_restore
+INTEGRATION_ACTIVE=0
+if [ "$INSTALL_MODE" != off ]; then
+    INSTALL_PREVIOUS=$(sed -n '3p' "$SLOTS")
+    if [ -n "$INSTALL_PREVIOUS" ] && [ "$INSTALL_PREVIOUS" != - ] \
+        && "$INIT_SHIM" update-health >/dev/null 2>&1; then
+        "$MANAGER" compact-rollback --root "$ROOT" || echo 'r2o: резервный слот сохранён в исходном виде' >&2
+    fi
+fi

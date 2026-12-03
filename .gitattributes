@@ -1,0 +1,49 @@
+scripts/r2o-tcp-rst-cut-differential.sh text eol=lf
+scripts/r2o-tcp-rst-observation-differential.sh text eol=lf
+scripts/r2o-quic-stun-watch-differential.sh text eol=lf
+scripts/r2o-discovery-coalesce-differential.sh text eol=lf
+scripts/r2o-udp-session-table-check.sh text eol=lf
+scripts/r2o-discord-discovery-differential.sh text eol=lf
+scripts/r2o-tcp-reply-hidden-differential.sh text eol=lf
+scripts/r2o-raw-emission-cancel-differential.sh text eol=lf
+scripts/r2o-socket-split-deadline-differential.sh text eol=lf
+scripts/r2o-raw-split-support-differential.sh text eol=lf
+scripts/r2o-build-openwrt-armv7-musl.sh text eol=lf
+scripts/package-release.sh text eol=lf
+scripts/test-package-release.sh text eol=lf
+scripts/install.sh text eol=lf
+scripts/uninstall.sh text eol=lf
+scripts/test-router-install-bootstrap.sh text eol=lf
+scripts/test-router-install-lifecycle.sh text eol=lf
+scripts/test-nfq-netns.sh text eol=lf
+scripts/r2o-quic-silence-netns.sh text eol=lf
+scripts/*.sh text eol=lf
+router/* text eol=lf
+crates/r2o-controller/tests/fixtures/r2o-rx-volume-hcaptcha-split2-c.txt text eol=lf
+crates/r2o-controller/tests/fixtures/r2o-rx-volume-hcaptcha-split5-c.txt text eol=lf
+crates/r2o-controller/tests/fixtures/r2o-rx-volume-longname-c.txt text eol=lf
+
+# GitHub Linguist: show the Rust core and shell integration in language statistics.
+# C reference implementations, differential tests and test fixtures.
+crates/*/tests/**/*.c -linguist-detectable
+crates/*/tests/**/*.h -linguist-detectable
+scripts/**/*.c -linguist-detectable
+scripts/**/*.h -linguist-detectable
+
+# Web panel assets and browser tests.
+crates/r2o-panel/assets/*.js -linguist-detectable
+crates/r2o-panel/assets/*.css -linguist-detectable
+crates/r2o-panel/assets/*.html -linguist-detectable
+crates/r2o-panel/tests/*.cjs -linguist-detectable
+
+# UI prototypes, installer documentation and development tooling.
+prototype/panel/** -linguist-detectable
+docs/installer/** -linguist-detectable
+scripts/**/*.py -linguist-detectable
+tools/**/*.py -linguist-detectable
+tools/**/*.mjs -linguist-detectable
+
+# Embedded text resources are read by include_str! and must keep LF on every host.
+crates/r2o-datapath/src/platform/firewall.nft text eol=lf
+crates/r2o-controller/src/profiles/*.hex text eol=lf
+crates/r2o-controller/data/*.txt text eol=lf

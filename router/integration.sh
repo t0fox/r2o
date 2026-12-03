@@ -1,0 +1,401 @@
+#!/bin/sh
+# Общая проверка файлов интеграции для установки и удаления.
+
+integration_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# BEGIN OWNERSHIP CHECKS
+integration_owned_path() (
+    [ ! -L "$1" ] || return 1
+    case "$2" in
+        d) [ -d "$1" ] || return 1 ;;
+        -) [ -f "$1" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    # Штатный OpenWrt не включает stat. У ls -ldn нужны только права, число ссылок и UID.
+    integration_metadata=$(LC_ALL=C ls -ldn -- "$1") || return 1
+    read -r integration_mode integration_links integration_uid _ <<EOF
+$integration_metadata
+EOF
+    [ "$integration_uid" = "$(id -u)" ] || return 1
+    case "$integration_mode" in "$2"????-??-?*) ;; *) return 1 ;; esac
+    [ "$2" = d ] || [ "$integration_links" = 1 ]
+)
+
+integration_regular() { integration_owned_path "$1" -; }
+integration_directory() { integration_owned_path "$1" d; }
+
+integration_same_file() (
+    if integration_identity=$(stat -Lc '%d:%i' "$1" 2>/dev/null) &&
+        integration_other_identity=$(stat -Lc '%d:%i' "$2" 2>/dev/null); then
+        [ -n "$integration_identity" ] && [ "$integration_identity" = "$integration_other_identity" ]
+    else
+        # BusyBox OpenWrt сравнивает устройство и inode через test -ef.
+        # shellcheck disable=SC3013
+        [ "$1" -ef "$2" ] 2>/dev/null
+    fi
+)
+# END OWNERSHIP CHECKS
+
+# BEGIN INSTALL HELPERS
+integration_activate_bundle() {
+    if [ -n "${R2O_INSTALL_SIGNED_ARCHIVE:-}" ]; then
+        "$1" install-archive --root "$ROOT" --architecture "$ARCH" \
+            --archive "$R2O_INSTALL_SIGNED_ARCHIVE" \
+            --manifest "$R2O_INSTALL_VERIFICATION_DIR/latest.json" \
+            --signature "$R2O_INSTALL_VERIFICATION_DIR/latest.json.sig" \
+            --public-key "$R2O_INSTALL_VERIFICATION_DIR/release-public.pem"
+    else
+        "$@"
+    fi
+}
+
+integration_wait_install_health() (
+    for _ in 1 2 3 4 5; do
+        "$1" update-health >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    "$1" update-health && return 0
+    echo 'r2o: службы или HTTP API панели не подтвердили готовность' >&2
+    return 1
+)
+# END INSTALL HELPERS
+
+integration_digest() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        integration_sum=$(sha256sum "$1") || return 1
+        printf '%s\n' "${integration_sum%% *}"
+    elif command -v openssl >/dev/null 2>&1; then
+        integration_sum=$(openssl dgst -sha256 "$1") || return 1
+        printf '%s\n' "${integration_sum##* }"
+    else
+        return 1
+    fi
+}
+
+integration_official_digest() {
+    # Байты из опубликованных пакетов формата 2 до 0818660 включительно.
+    case "$1:$2" in
+        S99r2o.shim:21d6f584805a352857cd841cc478b5b4ab835620dff4fb9e3d1d766398c839f4|\
+        001-r2o.sh:9a61d716518112a9a5e723a90b986924011f1e1a9649b124de4e0c7cc36c7156|\
+        r2o-firewall-fw3-include.sh:c82ac2b6dbf373fe1e99796c5b73039cc37c8d62629e6da300c06dafe5c0cfa2|\
+        openwrt-init:7308cecbe97b0753c885edb7fc69950b112eaf22e56338021b10bcb353a01e1b|\
+        openwrt-init:ae91555c8cada9c3b8768210bdef5a311f9349ada3961e9736c4711b4ab512a8)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+integration_matches() (
+    integration_target=$1
+    integration_name=$2
+    integration_source=${3:-}
+    integration_regular "$integration_target" || return 1
+    if [ -n "$integration_source" ] && integration_regular "$integration_source" \
+        && cmp -s "$integration_target" "$integration_source"; then
+        return 0
+    fi
+    if integration_directory "$ROOT/releases"; then
+        for integration_release in "$ROOT"/releases/*; do
+            integration_directory "$integration_release" &&
+                integration_directory "$integration_release/router" &&
+                integration_regular "$integration_release/release-id" &&
+                [ "$(cat "$integration_release/release-id")" = "${integration_release##*/}" ] &&
+                integration_regular "$integration_release/router/$integration_name" || continue
+            cmp -s "$integration_target" "$integration_release/router/$integration_name" && return 0
+        done
+    fi
+    integration_hash=$(integration_digest "$integration_target") || return 1
+    integration_official_digest "$integration_name" "$integration_hash" && return 0
+    integration_directory "$ROOT/.integration" &&
+        integration_regular "$ROOT/.integration/$integration_name.sha256" &&
+        [ "$(cat "$ROOT/.integration/$integration_name.sha256")" = "$integration_hash" ]
+)
+
+integration_replace() (
+    integration_from=$1
+    integration_to=$2
+    integration_directory "${integration_to%/*}" || return 1
+    if integration_exists "$integration_to"; then
+        integration_regular "$integration_to" || return 1
+    fi
+    integration_tmp=$(mktemp "${integration_to%/*}/.r2o-integration.XXXXXX") || return 1
+    trap 'rm -f "$integration_tmp"' EXIT
+    cp -p "$integration_from" "$integration_tmp" &&
+        sync -f "$integration_tmp" &&
+        mv -fT "$integration_tmp" "$integration_to" &&
+        sync -f "${integration_to%/*}"
+)
+
+integration_record() (
+    integration_hash=$(integration_digest "$1") || return 1
+    integration_tmp=$(mktemp "$ROOT/.integration/.sha256.XXXXXX") || return 1
+    trap 'rm -f "$integration_tmp"' EXIT
+    printf '%s\n' "$integration_hash" > "$integration_tmp" &&
+        integration_replace "$integration_tmp" "$ROOT/.integration/$2.sha256"
+)
+
+integration_save_recovery() (
+    integration_router=$1
+    integration_builds=${2:-}
+    integration_arch=${3:-}
+    if ! integration_exists "$ROOT/.integration"; then
+        (umask 077; mkdir "$ROOT/.integration") || return 1
+    fi
+    integration_directory "$ROOT/.integration" || return 1
+    for integration_name in uninstall.sh integration.sh S99r2o r2o-firewall.sh \
+        r2o-tg-firewall.sh r2o-ppe-deoffload.sh r2o-remove-legacy-rt.sh; do
+        integration_source=$integration_router/$integration_name
+        integration_saved=$ROOT/.integration/$integration_name
+        integration_regular "$integration_source" || continue
+        if integration_regular "$integration_saved" && cmp -s "$integration_source" "$integration_saved"; then
+            continue
+        fi
+        integration_replace "$integration_source" "$integration_saved" || return 1
+    done
+    [ -n "$integration_builds" ] && [ -n "$integration_arch" ] || return 0
+    integration_directory "$integration_builds" || return 1
+    integration_pin=
+    for integration_component in r2o-datapath r2o-telegram; do
+        integration_source=$integration_builds/$integration_component-linux-$integration_arch
+        integration_saved=$ROOT/.integration/$integration_component
+        [ -f "$integration_source" ] && [ -x "$integration_source" ] && [ ! -L "$integration_source" ] || continue
+        if integration_exists "$integration_saved"; then
+            [ -f "$integration_saved" ] && [ ! -L "$integration_saved" ] || return 1
+            integration_same_file "$integration_saved" "$integration_source" && continue
+        fi
+        if [ -z "$integration_pin" ]; then
+            integration_pin=$(mktemp -d "$ROOT/.integration/.pin.XXXXXX") || return 1
+            trap 'rm -rf "$integration_pin"' EXIT
+        fi
+        # Никаких дополнительных копий ELF. Ссылка остаётся на том же разделе.
+        ln "$integration_source" "$integration_pin/$integration_component" &&
+            mv -fT "$integration_pin/$integration_component" "$integration_saved" &&
+            sync -f "$ROOT/.integration" || return 1
+    done
+)
+
+integration_destination() {
+    case "$1" in
+        S99r2o.shim) printf '%s\n' "$INIT_DIR/S99r2o" ;;
+        r2o-firewall-fw3-include.sh) printf '%s\n' "$INIT_DIR/r2o-firewall-fw3-include.sh" ;;
+        001-r2o.sh) printf '%s\n' "$NDM_DIR/001-r2o.sh" ;;
+        openwrt-init) printf '%s\n' "$OPENWRT_INIT_DIR/r2o" ;;
+        *) return 1 ;;
+    esac
+}
+
+integration_restore() (
+    integration_tx=$ROOT/.integration/pending
+    integration_exists "$integration_tx" || return 0
+    integration_directory "$ROOT/.integration" && integration_directory "$integration_tx" || return 1
+    integration_regular "$integration_tx/pid" || return 1
+    integration_pid=$(cat "$integration_tx/pid") || return 1
+    case "$integration_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    if [ "$integration_pid" != "$$" ] && kill -0 "$integration_pid" 2>/dev/null &&
+        integration_regular "$integration_tx/start" &&
+        integration_regular "$integration_tx/boot" &&
+        [ "$(cat "$integration_tx/start")" = "$(integration_process_start "$integration_pid")" ] &&
+        [ "$(cat "$integration_tx/boot")" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then
+        echo 'r2o: другая установка ещё обновляет файлы интеграции' >&2
+        return 1
+    fi
+    if ! integration_regular "$integration_tx/committed"; then
+        for integration_name in S99r2o.shim r2o-firewall-fw3-include.sh 001-r2o.sh openwrt-init; do
+            integration_next=$integration_tx/$integration_name.new
+            integration_exists "$integration_next" || continue
+            integration_regular "$integration_next" &&
+                integration_regular "$integration_tx/$integration_name.path" || return 1
+            integration_target=$(integration_destination "$integration_name") || return 1
+            [ "$integration_target" = "$(cat "$integration_tx/$integration_name.path")" ] &&
+                integration_directory "${integration_target%/*}" || return 1
+            integration_old=$integration_tx/$integration_name.old
+            if integration_exists "$integration_old"; then
+                integration_regular "$integration_old" || return 1
+                if integration_regular "$integration_target" && cmp -s "$integration_old" "$integration_target"; then
+                    :
+                else
+                    integration_regular "$integration_target" &&
+                        cmp -s "$integration_next" "$integration_target" &&
+                        integration_replace "$integration_old" "$integration_target" || return 1
+                fi
+            elif integration_exists "$integration_target"; then
+                integration_regular "$integration_target" &&
+                    cmp -s "$integration_next" "$integration_target" || return 1
+                rm -f "$integration_target" && sync -f "${integration_target%/*}" || return 1
+            fi
+            if [ "$integration_name" = openwrt-init ]; then
+                integration_restore_rc_links "$integration_target" "$integration_tx" || return 1
+            fi
+        done
+    fi
+    rm -rf "$integration_tx" && sync -f "$ROOT/.integration"
+)
+
+integration_remove_rc_links() (
+    integration_target=$1
+    integration_rc=${R2O_OPENWRT_RC_DIR:-/etc/rc.d}
+    integration_exists "$integration_rc" || return 0
+    integration_directory "$integration_rc" || return 1
+    for integration_link in "$integration_rc"/[SK][0-9][0-9]r2o; do
+        if integration_rc_link_matches "$integration_link" "$integration_target"; then
+            rm -f "$integration_link" || return 1
+        fi
+    done
+)
+
+integration_rc_link_matches() (
+    [ -L "$1" ] || return 1
+    integration_link_target=$(readlink "$1") || return 1
+    [ "$integration_link_target" = "$2" ] ||
+        { [ "$integration_link_target" = ../init.d/r2o ] && integration_same_file "${1%/*}/../init.d" "${2%/*}"; }
+)
+
+integration_check_rc_links() (
+    integration_target=$1
+    integration_stage=${2:-}
+    integration_rc=${R2O_OPENWRT_RC_DIR:-/etc/rc.d}
+    integration_exists "$integration_rc" || return 0
+    integration_directory "$integration_rc" || return 1
+    for integration_name in S99r2o K10r2o; do
+        integration_link=$integration_rc/$integration_name
+        integration_exists "$integration_link" || continue
+        if ! integration_rc_link_matches "$integration_link" "$integration_target"; then
+            echo "чужая запись автозапуска сохранена: $integration_link" >&2
+            return 1
+        fi
+        [ -z "$integration_stage" ] || touch "$integration_stage/$integration_name.present" || return 1
+    done
+)
+
+integration_restore_rc_links() (
+    integration_target=$1
+    integration_stage=$2
+    integration_rc=${R2O_OPENWRT_RC_DIR:-/etc/rc.d}
+    integration_exists "$integration_rc" || return 0
+    integration_directory "$integration_rc" || return 1
+    for integration_name in S99r2o K10r2o; do
+        [ ! -e "$integration_stage/$integration_name.present" ] || continue
+        integration_link=$integration_rc/$integration_name
+        if integration_rc_link_matches "$integration_link" "$integration_target"; then
+            rm -f "$integration_link" || return 1
+        fi
+    done
+)
+
+integration_pid_identity() (
+    integration_pid=$1
+    integration_kind=$2
+    case "$integration_pid" in ''|0|1|*[!0-9]*) return 1 ;; esac
+    integration_proc=/proc/$integration_pid
+    integration_exe=$(readlink "$integration_proc/exe") || return 1
+    integration_exe=${integration_exe%" (deleted)"}
+    case "$integration_kind" in
+        r2o-firewall-watchdog.sh|r2o-telegram-watchdog.sh|r2o-log-maintenance.sh)
+            case "${integration_exe##*/}" in ash|bash|busybox|dash|sh) ;; *) return 1 ;; esac
+            integration_script=$(tr '\000' '\n' < "$integration_proc/cmdline" | sed -n '2p')
+            case "$integration_script" in
+                "$ROOT"/releases/*/router/"$integration_kind") ;;
+                *) return 1 ;;
+            esac
+            integration_release=${integration_script#"$ROOT/releases/"}
+            integration_release=${integration_release%/router/"$integration_kind"}
+            ;;
+        *)
+            case "$integration_exe" in
+                "$ROOT"/releases/*/builds/"$integration_kind"-linux-*) ;;
+                *) return 1 ;;
+            esac
+            integration_release=${integration_exe#"$ROOT/releases/"}
+            integration_release=${integration_release%%/*}
+            integration_arch=${integration_exe##*/"$integration_kind"-linux-}
+            case "$integration_arch" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+            [ "$integration_exe" = "$ROOT/releases/$integration_release/builds/$integration_kind-linux-$integration_arch" ] || return 1
+            if integration_exists "$integration_exe"; then
+                [ -f "$integration_exe" ] && [ ! -L "$integration_exe" ] &&
+                    integration_same_file "$integration_proc/exe" "$integration_exe" || return 1
+            fi
+            ;;
+    esac
+    case "$integration_release" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    integration_process_start "$integration_pid"
+)
+
+integration_process_start() {
+    # Признак поколения PID проверяется повторно перед каждым сигналом.
+    sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null |
+        awk '$1 != "Z" && $20 ~ /^[0-9]+$/ { print $20; found=1 } END { exit !found }'
+}
+
+integration_stop_pid() (
+    integration_pid=$1
+    integration_kind=$2
+    integration_stamp=$(integration_pid_identity "$integration_pid" "$integration_kind") || return 0
+    [ -n "$integration_stamp" ] || return 0
+    if [ "$(integration_pid_identity "$integration_pid" "$integration_kind")" = "$integration_stamp" ]; then
+        kill -TERM "$integration_pid" 2>/dev/null || true
+    fi
+    integration_wait=0
+    while [ "$(integration_pid_identity "$integration_pid" "$integration_kind")" = "$integration_stamp" ] &&
+        [ "$integration_wait" -lt 5 ]; do
+        sleep 1
+        integration_wait=$((integration_wait + 1))
+    done
+    if [ "$(integration_pid_identity "$integration_pid" "$integration_kind")" = "$integration_stamp" ]; then
+        kill -KILL "$integration_pid" 2>/dev/null || true
+        sleep 1
+    fi
+    [ "$(integration_pid_identity "$integration_pid" "$integration_kind")" != "$integration_stamp" ]
+)
+
+integration_stop_pids() (
+    integration_result=0
+    if integration_exists "$ROOT/run"; then
+        integration_directory "$ROOT/run" || return 1
+    fi
+    for integration_pidfile in "$ROOT"/run/*.pid; do
+        integration_regular "$integration_pidfile" || continue
+        case "${integration_pidfile##*/}" in
+            r2o-datapath[46].pid|r2o-datapath.pid) integration_kind=r2o-datapath ;;
+            r2o-controller[46].pid|r2o-controller.pid) integration_kind=r2o-controller ;;
+            r2o-panel.pid) integration_kind=r2o-panel ;;
+            r2o-telegram.pid|meta-dns-scheduler.pid) integration_kind=r2o-telegram ;;
+            update-scheduler.pid) integration_kind=r2o-manager ;;
+            r2o-firewall-watchdog.pid|r2o-telegram-watchdog.pid|r2o-log-maintenance.pid)
+                integration_kind=${integration_pidfile##*/}
+                integration_kind=${integration_kind%.pid}.sh ;;
+            *) continue ;;
+        esac
+        integration_pid=$(cat "$integration_pidfile") || continue
+        integration_stop_pid "$integration_pid" "$integration_kind" || integration_result=1
+    done
+    # Адаптер мог удалить потерявший актуальность PID-файл до остановки процесса.
+    for integration_link in /proc/[0-9]*/exe; do
+        [ -L "$integration_link" ] || continue
+        integration_exe=$(readlink "$integration_link" 2>/dev/null) || continue
+        integration_pid=${integration_link#/proc/}
+        integration_pid=${integration_pid%/exe}
+        case "$integration_exe" in
+            "$ROOT"/releases/*/builds/*-linux-*)
+                integration_kind=${integration_exe##*/}
+                integration_kind=${integration_kind%%-linux-*}
+                case "$integration_kind" in
+                    r2o-controller|r2o-datapath|r2o-manager|r2o-panel|r2o-telegram) ;;
+                    *) continue ;;
+                esac
+                ;;
+            */ash|*/bash|*/busybox|*/dash|*/sh)
+                integration_script=$(tr '\000' '\n' < "/proc/$integration_pid/cmdline" 2>/dev/null | sed -n '2p')
+                integration_kind=${integration_script##*/}
+                case "$integration_kind" in
+                    r2o-firewall-watchdog.sh|r2o-telegram-watchdog.sh|r2o-log-maintenance.sh) ;;
+                    *) continue ;;
+                esac
+                ;;
+            *) continue ;;
+        esac
+        integration_stop_pid "$integration_pid" "$integration_kind" || integration_result=1
+    done
+    return "$integration_result"
+)

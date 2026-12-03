@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0d0f">
+  <title>R2O — панель управления</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+  <link rel="preload" href="/assets/manrope-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/unbounded-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/unbounded-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/plexmono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/gsap.js" defer></script>
+  <script src="/assets/telegram-flow.js" defer></script>
+  <script src="/assets/telegram-flow-prototype.js" defer></script>
+  <script src="/assets/marked.js" defer></script>
+  <script src="/assets/release-markdown.js" defer></script>
+  <script src="/assets/panel.js" defer></script>
+  <script src="/assets/diagnostics.js" defer></script>
+  <script src="/assets/panel-motion.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#app">К содержимому</a>
+
+<svg class="svg-defs" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="r2o-mark-gradient" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7fd0d4"/>
+      <stop offset="1" stop-color="#d7a45b"/>
+    </linearGradient>
+    <path id="r2o-loop" pathLength="100" d="M20 20h-2.5v-2.5H15V15h-2.5v-2.5h-5V15H5v2.5H2.5v5H5V25h2.5v2.5h5V25H15v-2.5h2.5V20h5v-2.5H25V15h2.5v-2.5h5V15H35v2.5h2.5v5H35V25h-2.5v2.5h-5V25H25v-2.5h-2.5V20Z"/>
+    <symbol id="r2o-mark" viewBox="0 0 40 40">
+      <use href="#r2o-loop" fill="none" stroke="url(#r2o-mark-gradient)" stroke-width="2.5"/>
+    </symbol>
+    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="4" rx="1.4"/><rect x="14" y="11" width="7" height="10" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/></symbol>
+    <symbol id="i-families" viewBox="0 0 24 24"><path d="M12 3v5"/><path d="M5 21v-4a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v4"/><circle cx="12" cy="10" r="2.4"/><circle cx="5" cy="21" r="1.5"/><circle cx="19" cy="21" r="1.5"/></symbol>
+    <symbol id="i-boxes" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4.4 7.7 7.6 4.4 7.6-4.4"/><path d="M12 12v9"/></symbol>
+    <symbol id="i-telegram" viewBox="0 0 24 24"><path d="m21 3-7 18-3.2-7.1L3 10.5 21 3Z"/><path d="m10.8 13.9 4.4-4.4"/></symbol>
+    <symbol id="i-updates" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+    <symbol id="i-diagnostics" viewBox="0 0 24 24"><path d="M3 12h4l2.2-6 4 12 2.2-6H21"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 9V6a3 3 0 1 0-3 3h3Zm0 0h6m-6 0v6m6-6V6a3 3 0 1 1 3 3h-3Zm0 0v6m0 0h3a3 3 0 1 1-3 3v-3Zm0 0H9m0 0v3a3 3 0 1 1-3-3h3Z"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m14 7 5 5-5 5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </defs>
+</svg>
+
+<div class="shell">
+  <aside class="rail">
+    <button class="brand" type="button" aria-label="R2O" aria-haspopup="dialog">
+      <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/></svg>
+      <span class="brand-text"><strong>r2o</strong></span>
+    </button>
+
+    <nav class="index" aria-label="Разделы панели">
+      <div class="index-group">
+        <span class="index-label">Пульт</span>
+        <a href="#now" data-nav="now" aria-current="page" title="Обзор">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-overview"></use></svg>
+          <span class="nav-label"><span class="nav-full">Обзор</span><span class="nav-short">Обзор</span></span>
+          <b id="nav-now"></b>
+        </a>
+      </div>
+      <div class="index-group">
+        <span class="index-label">Каталог</span>
+        <a href="#boxes" data-nav="boxes" title="Обходы: семейства и коробки">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"></use></svg>
+          <span class="nav-label"><span class="nav-full">Обходы</span><span class="nav-short">Обходы</span></span>
+          <b id="nav-boxes"></b>
+        </a>
+      </div>
+      <div class="index-group">
+        <span class="index-label">Сервисы</span>
+        <a href="#telegram" data-nav="telegram" title="Telegram-прокси">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-telegram"></use></svg>
+          <span class="nav-label"><span class="nav-full">Telegram</span><span class="nav-short">TG</span></span>
+          <b id="nav-telegram"></b>
+        </a>
+        <a href="#updates" data-nav="updates" title="Обновления">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"></use></svg>
+          <span class="nav-label"><span class="nav-full">Обновления</span><span class="nav-short">Обновл.</span></span>
+          <b id="nav-updates"></b>
+        </a>
+      </div>
+      <div class="index-group">
+        <span class="index-label">Система</span>
+        <a href="#diagnostics" data-nav="diagnostics" title="Диагностика">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"></use></svg>
+          <span class="nav-label"><span class="nav-full">Диагностика</span><span class="nav-short">Диагн.</span></span>
+          <b id="nav-diagnostics"></b>
+        </a>
+      </div>
+    </nav>
+
+    <div class="rail-foot">
+      <button class="rail-search" id="command-open" type="button" aria-haspopup="dialog" aria-controls="command">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
+        <span>Найти</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+      <div class="rail-version" id="rail-version">R2O</div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="mast" id="mast">
+      <div class="mast-id">
+        <button class="mast-brand" type="button" aria-label="R2O" aria-haspopup="dialog">
+          <svg class="mast-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/></svg>
+          <span>r2o</span>
+        </button>
+        <div class="mast-context">
+          <span class="mast-kicker" id="screen-kicker">Пульт</span>
+          <span class="mast-title" id="screen-title">Обзор</span>
+        </div>
+        <span class="mast-host" id="host"></span>
+      </div>
+      <div class="mast-state" id="engine-state" role="status">
+        <span class="lamp" data-tone="idle" aria-hidden="true"></span>
+        <span class="mast-state-text">Получаем состояние…</span>
+      </div>
+      <div class="mast-actions" id="engine-actions" role="group" aria-label="Управление движком"></div>
+    </header>
+
+    <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+
+    <main id="app">
+      <section class="sheet screen-now" id="now" data-screen="now" data-title="Обзор" data-kicker="Пульт" aria-labelledby="now-title">
+        <section class="status-panel" id="status-panel" data-tone="idle" aria-labelledby="now-title">
+          <div class="discovery-head">
+            <canvas class="pixel-trail" width="1" height="1" aria-hidden="true"></canvas>
+            <div class="discovery-copy">
+              <span class="eyebrow">Discovery</span>
+              <h1 class="statement" id="now-title">Получаем состояние…</h1>
+              <p class="lede" id="now-lede"></p>
+            </div>
+            <div class="discovery-instrument">
+              <figure class="discovery-capacity">
+                <figcaption class="discovery-capacity-head">
+                  <strong>Слоты замеров</strong><span id="discovery-capacity-status">Нет данных</span>
+                </figcaption>
+                <div class="discovery-slots" id="discovery-slots" role="img" aria-label="Загрузка слотов неизвестна"></div>
+              </figure>
+              <p class="discovery-capacity-note" id="discovery-limit-note" hidden></p>
+              <div class="discovery-cpu" id="discovery-cpu">
+                <span id="discovery-cpu-label">Общая нагрузка CPU</span>
+                <span class="discovery-gauge" aria-hidden="true"><span id="discovery-cpu-fill"></span></span>
+                <span id="discovery-cpu-value" class="discovery-cpu-value">—</span>
+              </div>
+              <dl class="discovery-cpu-details">
+                <div><dt>Самое загруженное ядро</dt><dd id="discovery-cpu-core" class="discovery-cpu-value">—</dd></div>
+                <div><dt title="Сглаженная оценка свободного CPU для допуска новых замеров">Резерв планировщика</dt><dd id="discovery-cpu-reserve" class="discovery-cpu-value">—</dd></div>
+              </dl>
+            </div>
+          </div>
+          <div class="overview-metrics" id="overview-metrics" aria-label="Показатели Discovery"></div>
+        </section>
+
+        <section class="overview-dns" id="dns-protection" aria-labelledby="dns-protection-title">
+          <header class="card-head overview-dns-head">
+            <h2 id="dns-protection-title">Зашифрованный DNS</h2>
+            <p id="dns-protection-summary" class="dns-summary" role="status">Ожидаем данные контроллера.</p>
+          </header>
+          <ul id="dns-protection-list" class="dns-list" aria-label="Зашифрованные DNS-серверы"></ul>
+          <details id="dns-protection-more" hidden>
+            <summary></summary>
+            <ul id="dns-protection-extra" class="dns-list" aria-label="Остальные зашифрованные DNS-серверы"></ul>
+          </details>
+        </section>
+
+        <section class="card meta-protection" id="meta-protection" aria-labelledby="meta-protection-title">
+          <header class="meta-protection-head">
+            <div class="meta-identity">
+              <span class="meta-icon" aria-hidden="true"><span class="meta-mark meta-mark-quest"></span></span>
+              <div>
+                <h2 id="meta-protection-title" translate="no">Meta Protection</h2>
+                <p class="meta-state"><span class="lamp" id="meta-protection-lamp" aria-hidden="true"></span>
+                  <span id="meta-protection-state" role="status">Ожидаем данные…</span>
+                </p>
+              </div>
+            </div>
+            <button type="button" class="meta-switch" id="meta-protection-switch" role="switch"
+              aria-labelledby="meta-protection-title" aria-controls="meta-protection-families meta-protection-infrastructure" aria-checked="false" disabled>
+              <span class="meta-switch-track" aria-hidden="true"><span class="meta-switch-thumb"></span></span>
+            </button>
+          </header>
+          <div id="meta-protection-families" class="meta-families" hidden></div>
+          <div id="meta-protection-infrastructure" class="meta-infrastructure" hidden>
+            <div id="meta-protection-cdn"></div>
+            <details class="meta-details card">
+              <summary class="meta-family-head">
+                <span class="meta-icon"><svg aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></svg></span>
+                <span class="meta-copy">
+                  <strong>Источники базы</strong>
+                  <span class="meta-subtitle" id="meta-protection-source-count">Ожидаем данные…</span>
+                </span>
+                <svg class="meta-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
+              </summary>
+              <ul id="meta-protection-sources" class="meta-detail-body meta-records"></ul>
+            </details>
+          </div>
+        </section>
+
+        <div class="overview-grid">
+          <section class="card workload-card" aria-labelledby="workload-title">
+            <header class="card-head">
+              <div>
+                <span class="eyebrow">Подбор</span>
+                <h2 id="workload-title">Живые поиски</h2>
+              </div>
+              <span class="card-meta mono" id="workload-meta"></span>
+            </header>
+            <ol class="searches" id="searches" aria-label="Текущие поиски"></ol>
+          </section>
+          <aside class="overview-side">
+            <div class="service-stack" id="overview-services" aria-label="Сервисы R2O"></div>
+            <section class="card catalog-card" aria-labelledby="overview-catalog-title">
+              <header class="card-head">
+                <div>
+                  <span class="eyebrow">Каталог</span>
+                  <h2 id="overview-catalog-title">Найденное</h2>
+                </div>
+              </header>
+              <div id="overview-catalog"></div>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <section class="sheet" id="boxes" data-screen="boxes" data-title="Обходы" data-kicker="Каталог" aria-labelledby="boxes-title">
+        <header class="screen-head">
+          <div class="screen-head-copy">
+            <span class="kicker">Каталог</span>
+            <h2 id="boxes-title">Обходы</h2>
+            <p>Подтверждённые семейства доменов, найденные планы и их привязки к целям.</p>
+          </div>
+        </header>
+        <section class="card catalog-overview" aria-labelledby="catalog-overview-title">
+          <header class="card-head">
+            <h3 id="catalog-overview-title">Сводка каталога</h3>
+            <p class="card-meta" id="catalog-status">Получаем данные…</p>
+          </header>
+          <dl class="catalog-overview-metrics">
+            <div><dt>Семейства</dt><dd id="catalog-family-count">—</dd></div>
+            <div><dt>Коробки</dt><dd id="catalog-box-count">—</dd></div>
+            <div><dt>Привязки к целям</dt><dd id="catalog-binding-count">—</dd></div>
+          </dl>
+        </section>
+        <div class="context-bar" id="context-bar">
+          <div class="catalog-search" role="search" aria-label="Поиск по каталогу обходов">
+            <label class="filter" for="filter">
+              <svg class="filter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
+              <span class="visually-hidden">Найти домен, IP-адрес или коробку</span>
+              <input id="filter" type="search" placeholder="Домен, IP-адрес или коробка" autocomplete="off" spellcheck="false">
+              <kbd class="filter-key" aria-hidden="true">/</kbd>
+            </label>
+            <button class="filter-clear" id="filter-clear" type="button" aria-label="Очистить поиск" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close"></use></svg>
+            </button>
+          </div>
+          <nav class="catalog-jumps" aria-label="Разделы каталога">
+            <a href="#families-title" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-families"/></svg>Семейства</a>
+            <a href="#boxes-list-title" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg>Коробки</a>
+            <a href="#recipes-heading" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Опыт Discovery</a>
+          </nav>
+          <p class="filter-count" id="filter-count" role="status"></p>
+        </div>
+        <section class="card catalog-section" aria-labelledby="families-title">
+          <header class="card-head catalog-section-head">
+            <div class="catalog-section-copy">
+              <h3 id="families-title" tabindex="-1">Семейства доменов</h3>
+              <p>Суффиксы с подтверждённым обходом. У каждого варианта свой контекст и план.</p>
+            </div>
+            <span class="card-meta" id="families-meta"></span>
+          </header>
+          <div id="families-body" class="family-list"></div>
+        </section>
+        <section class="card catalog-section" aria-labelledby="boxes-list-title">
+          <header class="card-head catalog-section-head">
+            <div class="catalog-section-copy">
+              <h3 id="boxes-list-title" tabindex="-1">Коробки</h3>
+              <p>Измеренное поведение блокировки, сохранённые планы и точные привязки.</p>
+            </div>
+          </header>
+          <div id="boxes-body" class="box-list"></div>
+        </section>
+        <details class="recipe-panel card" id="discovery-recipes">
+          <summary class="recipe-header" id="recipes-heading">
+            <span class="recipe-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-diagnostics"/></svg></span>
+            <span class="recipe-heading">Опыт Discovery</span>
+            <svg class="recipe-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
+          </summary>
+          <p class="empty" id="recipes-summary" role="status">Получаем данные от контроллера…</p>
+          <div id="recipes-list" hidden>
+            <div class="experience-tabs catalog-overview-metrics" id="experience-tabs" role="tablist" aria-label="Сохранённый опыт Discovery">
+              <button id="experience-tab-plans" type="button" role="tab" aria-selected="true" aria-controls="experience-panel-plans">
+                <span>Планы</span><strong id="experience-count-plans">—</strong>
+              </button>
+              <button id="experience-tab-history" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-history" tabindex="-1">
+                <span>История</span><strong id="experience-count-history">—</strong>
+              </button>
+              <button id="experience-tab-bindings" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-bindings" tabindex="-1">
+                <span>Привязки</span><strong id="experience-count-bindings">—</strong>
+              </button>
+            </div>
+            <div class="experience-content" id="experience-content">
+              <div class="experience-panel" id="experience-panel-plans" role="tabpanel" aria-labelledby="experience-tab-plans" tabindex="0"></div>
+              <div class="experience-panel" id="experience-panel-history" role="tabpanel" aria-labelledby="experience-tab-history" tabindex="0" hidden></div>
+              <div class="experience-panel" id="experience-panel-bindings" role="tabpanel" aria-labelledby="experience-tab-bindings" tabindex="0" hidden></div>
+            </div>
+          </div>
+          <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
+        </details>
+      </section>
+
+      <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-kicker="Сервисы" aria-labelledby="telegram-title">
+        <header class="screen-head">
+          <div class="screen-head-copy">
+            <span class="kicker">Служба</span>
+            <h2 id="telegram-title">Telegram-прокси</h2>
+            <p>Локальный MTProto-прокси для Telegram. Работает отдельно от обходов R2O.</p>
+          </div>
+        </header>
+        <div class="tg-proxy" id="telegram-body"></div>
+      </section>
+
+      <section class="sheet" id="updates" data-screen="updates" data-title="Обновления" data-kicker="Сервисы" aria-labelledby="updates-title">
+        <header class="screen-head">
+          <div class="screen-head-copy">
+            <span class="kicker">Выпуски</span>
+            <h2 id="updates-title">Обновления</h2>
+            <p>Новые выпуски R2O. Настройки, регистрация Telegram и найденные обходы сохраняются.</p>
+          </div>
+          <div class="screen-head-meta" id="updates-meta"></div>
+        </header>
+        <div id="updates-body" class="upd" data-mode="loading">
+          <section class="release-hero">
+            <div class="release-mark" aria-hidden="true">
+              <span class="lamp" id="update-lamp" data-tone="idle"></span>
+              <span class="release-wave"></span>
+            </div>
+            <div class="upd-text update-status">
+              <span class="eyebrow">Состояние выпуска</span>
+              <h3 id="update-state">Обновления ещё не проверялись</h3>
+              <p class="upd-meta"><span class="update-installed">Версия <span id="update-current" class="mono">—</span></span><span class="upd-sep" aria-hidden="true"> · </span><span id="update-checked">проверка при открытии панели</span></p>
+              <p id="update-reason" hidden></p>
+            </div>
+            <div class="update-actions">
+              <button type="button" class="btn" id="update-install" data-variant="primary" hidden>Установить сейчас</button>
+              <button type="button" class="btn" id="update-check" data-variant="ghost">Проверить</button>
+            </div>
+          </section>
+
+          <div class="release-grid">
+            <section class="card release-card" aria-label="Детали выпуска">
+              <p class="release-empty" id="update-empty">Проверьте обновления, чтобы увидеть описание нового выпуска.</p>
+              <div class="update-release" id="update-release" hidden>
+                <details class="update-notes" id="update-notes">
+                  <summary><span id="update-version"></span></summary>
+                  <div class="update-notes-content"><div id="update-notes-text" class="release-markdown"></div></div>
+                </details>
+              </div>
+              <div id="update-selection" class="update-selection" hidden>
+                <label for="update-target">Выпуск</label>
+                <select class="panel-select" id="update-target"></select>
+                <p class="upd-meta" id="update-target-meta"></p>
+                <label for="update-source">Источник загрузки</label>
+                <select class="panel-select" id="update-source"></select>
+                <button type="button" class="btn" id="update-selected">Установить выбранную версию</button>
+              </div>
+              <div class="update-transfer">
+                <progress id="update-progress" max="100" value="0" aria-label="Загрузка выпуска" hidden></progress>
+                <p class="upd-meta" id="update-progress-text" hidden></p>
+              </div>
+              <button type="button" class="btn" id="update-cancel" hidden>Отменить обновление</button>
+              <p class="upd-meta" id="update-warning" hidden></p>
+              <p class="upd-meta" id="update-previous" hidden></p>
+              <button type="button" class="btn" id="update-rollback" hidden>Вернуться к предыдущей версии</button>
+              <p class="update-action" id="update-action" role="status" aria-live="polite" hidden></p>
+              <p class="upd-meta update-result" id="update-result" hidden></p>
+              <details class="update-notes" id="update-history" hidden>
+                <summary>История обновлений</summary>
+                <ul id="update-history-list"></ul>
+              </details>
+            </section>
+
+            <aside class="card auto-card" aria-label="Автообновление">
+              <span class="eyebrow">Ночное окно</span>
+              <div class="update-night">
+                <label class="upd-switch" for="update-auto"><input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span><span>Автообновление</span></label>
+                <p id="update-schedule">03:00–05:00 по времени роутера</p>
+              </div>
+              <p class="auto-note">Новый выпуск ставится только в ночное окно. Проверка и установка вручную доступны в любое время.</p>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <section class="sheet" id="diagnostics" data-screen="diagnostics" data-title="Диагностика" data-kicker="Система" aria-labelledby="diagnostics-title">
+        <header class="screen-head">
+          <div class="screen-head-copy">
+            <h2 id="diagnostics-title">Диагностика</h2>
+            <p>Память движка и история подбора на роутере.</p>
+          </div>
+        </header>
+        <section class="diag-history" aria-labelledby="diagnostic-history-title">
+          <header class="diag-collector">
+            <div class="diag-history-head">
+              <span class="diag-collector-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><use href="#i-diagnostics"/></svg>
+              </span>
+              <div>
+                <div class="diag-collector-title">
+                  <h3 id="diagnostic-history-title">Сбор диагностики</h3>
+                  <span class="diag-collection-state" id="diagnostic-state">Проверяем…</span>
+                </div>
+                <p id="diagnostic-status" class="diag-history-note" role="status">Читаем состояние сбора…</p>
+              </div>
+            </div>
+            <div class="diag-history-actions">
+              <button type="button" class="btn" data-variant="primary" id="diagnostic-toggle" disabled>Включить сбор</button>
+              <button type="button" class="btn" id="diagnostic-refresh" hidden>Обновить</button>
+              <a class="btn" id="diagnostic-download" href="/api/diagnostics?download" download="r2o-diagnostics.json" hidden>Скачать JSON</a>
+            </div>
+            <div class="diag-collector-footer">
+              <details class="diag-history-help" id="diagnostic-history-help">
+                <summary>Что сохраняется</summary>
+                <p>Роутер хранит до 120 подробных минутных снимков, до 24 часов истории памяти и до 64 исходов подбора. Отчёт содержит домены и IP-адреса и никуда не отправляется автоматически. После остановки сбора отчёт остаётся доступным для просмотра и скачивания.</p>
+                <p id="diagnostic-report-size" hidden></p>
+              </details>
+              <button type="button" class="btn" data-variant="ghost" id="diagnostic-clear" hidden>Очистить историю…</button>
+            </div>
+          </header>
+          <dialog class="diag-confirm" id="diagnostic-stop-dialog" aria-labelledby="diagnostic-stop-title" aria-describedby="diagnostic-stop-note">
+            <form method="dialog">
+              <h4 id="diagnostic-stop-title">Очистить историю диагностики?</h4>
+              <p id="diagnostic-stop-note">Роутер удалит накопленные снимки и журнал подбора. Если нужен отчёт, скачайте его перед выключением.</p>
+              <div class="diag-history-actions">
+                <button class="btn" value="cancel">Отмена</button>
+                <button class="btn" data-variant="danger" value="clear">Очистить историю</button>
+              </div>
+            </form>
+          </dialog>
+          <div id="diagnostic-data" class="diag-history-data" hidden>
+            <div id="diagnostic-warnings" class="diag-warning-list" role="status" hidden></div>
+            <section class="diag-card diag-memory-panel" aria-labelledby="diagnostic-memory-title">
+              <div class="diag-card-head">
+                <div>
+                  <h4 id="diagnostic-memory-title">История памяти</h4>
+                  <p id="diagnostic-memory-interval">Интервал указан в отчёте · значения в МиБ</p>
+                </div>
+                <div class="diag-chart-controls">
+                  <div class="panel-native-select" hidden>
+                    <select id="diagnostic-memory-process" class="panel-select" aria-label="Процесс" data-native-select>
+                      <option value="r2o-controller">Контроллер</option>
+                    </select>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg>
+                  </div>
+                  <div class="diag-range" role="group" aria-label="Период графика памяти">
+                    <button type="button" data-memory-range="2" aria-pressed="true">2 часа</button>
+                    <button type="button" data-memory-range="24" aria-pressed="false">24 часа</button>
+                  </div>
+                </div>
+              </div>
+              <dl class="diag-stat-strip">
+                <div><dt>RSS сейчас</dt><dd id="diagnostic-latest-rss">—</dd><dd class="diag-stat-change" id="diagnostic-rss-change" hidden></dd></div>
+                <div><dt>Анонимная память</dt><dd id="diagnostic-latest-anon">—</dd></div>
+                <div><dt>Снимки в истории</dt><dd id="diagnostic-latest-count">—</dd></div>
+              </dl>
+              <div class="diag-plot-heading">
+                <ul class="diag-legend" id="diagnostic-legend" aria-label="Линии графика"></ul>
+                <p id="diagnostic-history-coverage" class="diag-history-note">Длительность истории определяется по снимкам.</p>
+              </div>
+              <div class="diag-plot" id="diagnostic-plot">
+                <svg id="diagnostic-memory-chart" class="diag-memory-chart" viewBox="0 0 320 240" role="img" aria-label="История памяти" hidden></svg>
+                <p id="diagnostic-memory-empty" class="diag-empty" role="status" hidden>Для выбранного периода нет доступных снимков памяти.</p>
+              </div>
+              <label class="diag-cursor" id="diagnostic-cursor" hidden>
+                <span>Снимок</span>
+                <input type="range" id="diagnostic-cursor-input" name="snapshot" min="0" max="0" value="0">
+                <output id="diagnostic-cursor-value" for="diagnostic-cursor-input" aria-live="off"></output>
+              </label>
+              <details class="diag-series-options" id="diagnostic-series-options">
+                <summary>Показатели графика</summary>
+                <div class="diag-series">
+                  <label data-series-option="rss"><input type="checkbox" data-memory-series="rss" checked><span>RSS</span></label>
+                  <label data-series-option="rss_anon"><input type="checkbox" data-memory-series="rss_anon" checked><span>RssAnon</span></label>
+                  <label data-series-option="heap_live"><input type="checkbox" data-memory-series="heap_live"><span>Живые аллокации</span></label>
+                  <label data-series-option="heap_peak"><input type="checkbox" data-memory-series="heap_peak"><span>Пик аллокаций</span></label>
+                  <label data-series-option="vm_data"><input type="checkbox" data-memory-series="vm_data"><span>VmData</span></label>
+                  <label data-series-option="anonymous"><input type="checkbox" data-memory-series="anonymous"><span>Anonymous</span></label>
+                  <label data-series-option="private_dirty"><input type="checkbox" data-memory-series="private_dirty"><span>Private_Dirty</span></label>
+                  <label data-series-option="catalog"><input type="checkbox" data-memory-series="catalog"><span>Каталог</span></label>
+                  <label data-series-option="http"><input type="checkbox" data-memory-series="http"><span>HTTP</span></label>
+                  <label data-series-option="snapshot"><input type="checkbox" data-memory-series="snapshot"><span>Снимки</span></label>
+                  <label data-series-option="tracked_tcp"><input type="checkbox" data-memory-series="tracked_tcp"><span>TCP</span></label>
+                  <label data-series-option="tracked_quic"><input type="checkbox" data-memory-series="tracked_quic"><span>QUIC</span></label>
+                  <label data-series-option="tracked_tls"><input type="checkbox" data-memory-series="tracked_tls"><span>TLS</span></label>
+                </div>
+              </details>
+              <details id="diagnostic-process-detail" class="diag-series-options" hidden>
+                <summary>Подробности процесса</summary>
+                <dl id="diagnostic-process-facts" class="diag-facts"></dl>
+                <p id="diagnostic-process-coverage" class="diag-history-note"></p>
+                <div class="table-scroll" hidden>
+                  <table class="diag-memory">
+                    <thead><tr><th scope="col">Таблица</th><th scope="col">Занято</th><th scope="col">Ёмкость</th></tr></thead>
+                    <tbody id="diagnostic-process-tables"></tbody>
+                  </table>
+                </div>
+              </details>
+            </section>
+
+            <section class="diag-card diag-search-panel" aria-labelledby="diagnostic-search-title">
+              <div class="diag-card-head">
+                <div><h4 id="diagnostic-search-title">Журнал подбора</h4><p id="diagnostic-event-summary"></p></div>
+                <select class="panel-select" id="diagnostic-event-filter" name="journal" aria-label="Фильтр журнала подбора">
+                  <option value="all">Все исходы</option>
+                  <option value="unconfirmed">Без подтверждения</option>
+                </select>
+              </div>
+              <ol id="diagnostic-event-list" class="diag-event-list"></ol>
+              <p id="diagnostic-event-empty" class="diag-history-note" hidden></p>
+            </section>
+
+            <details class="diag-more">
+              <summary>Процессы и рабочие задачи</summary>
+              <div class="diag-more-grid">
+                <section class="diag-card diag-process-panel" aria-labelledby="diagnostic-process-title">
+                  <h4 id="diagnostic-process-title">Память процессов</h4>
+                  <div class="table-scroll">
+                    <table class="diag-memory"><thead><tr><th scope="col">Процесс</th><th scope="col">RSS</th><th scope="col">RssAnon</th><th scope="col">Изменение RSS</th></tr></thead><tbody id="diagnostic-processes"></tbody></table>
+                  </div>
+                  <p id="diagnostic-process-note" class="diag-history-note">Изменение считается от первого сохранённого снимка процесса.</p>
+                </section>
+
+                <section class="diag-card diag-workers-panel" aria-labelledby="diagnostic-workers-title">
+                  <h4 id="diagnostic-workers-title">Рабочие задачи</h4>
+                  <dl class="diag-history-counts">
+                    <div><dt>Активные замеры</dt><dd id="diagnostic-workers-running">—</dd></div>
+                    <div><dt>Готовые результаты</dt><dd id="diagnostic-workers-result">—</dd></div>
+                    <div><dt>Выходящие потоки</dt><dd id="diagnostic-workers-join">—</dd></div>
+                    <div><dt>Самая долгая задача</dt><dd id="diagnostic-workers-oldest">—</dd></div>
+                    <div><dt>Ошибки запуска / завершения</dt><dd id="diagnostic-workers-errors">—</dd></div>
+                    <div><dt>Задачи / исполнители за 24 часа</dt><dd id="diagnostic-workers-trend">—</dd></div>
+                  </dl>
+                </section>
+              </div>
+            </details>
+
+            <details class="diag-more" id="diagnostic-technical" hidden>
+              <summary>Технические подробности</summary>
+              <div class="diag-more-grid">
+                <section class="diag-card diag-subsystems-panel" aria-labelledby="diagnostic-subsystems-title">
+                  <h4 id="diagnostic-subsystems-title">Инструментированная память</h4>
+                  <p id="diagnostic-memory-tracking-coverage" class="diag-history-note">—</p>
+                  <ul id="diagnostic-memory-sites" class="diag-memory-sites"></ul>
+                </section>
+
+                <section class="diag-card diag-catalog-panel" aria-labelledby="diagnostic-catalog-title">
+                  <h4 id="diagnostic-catalog-title">Каталог</h4>
+                  <dl class="diag-history-counts">
+                    <div><dt>Занято каталогом</dt><dd id="diagnostic-catalog-bytes">—</dd></div>
+                    <div><dt>Снимки</dt><dd id="diagnostic-snapshot-bytes">—</dd></div>
+                    <div><dt>Коробки / привязки / планы</dt><dd id="diagnostic-catalog-counts">—</dd></div>
+                  </dl>
+                  <p id="diagnostic-catalog-note" class="diag-history-note">Объём берётся из последнего снимка графика.</p>
+                </section>
+
+                <section class="diag-card diag-http-panel" aria-labelledby="diagnostic-http-title">
+                  <h4 id="diagnostic-http-title">HTTP-хранилище</h4>
+                  <dl class="diag-history-counts">
+                    <div><dt>Занято всего</dt><dd id="diagnostic-http-bytes">—</dd></div>
+                    <div><dt>Записи</dt><dd id="diagnostic-http-records">—</dd></div>
+                    <div><dt>Очередь</dt><dd id="diagnostic-http-queue">—</dd></div>
+                    <div><dt>Ошибки: всего / на сайт</dt><dd id="diagnostic-http-evidence">—</dd></div>
+                    <div><dt>Срабатывания лимитов и ошибки выделения</dt><dd id="diagnostic-http-overflows">—</dd></div>
+                  </dl>
+                  <p id="diagnostic-http-note" class="diag-history-note">Объём берётся из последнего снимка графика.</p>
+                </section>
+
+                <section class="diag-card diag-madvise-panel" aria-labelledby="diagnostic-madvise-title">
+                  <h4 id="diagnostic-madvise-title">Возврат страниц</h4>
+                  <dl class="diag-history-counts">
+                    <div><dt>Вызовы madvise</dt><dd id="diagnostic-madvise-results">—</dd></div>
+                    <div><dt>Запрошено к возврату</dt><dd id="diagnostic-madvise-bytes">—</dd></div>
+                    <div><dt>Ошибки по errno</dt><dd id="diagnostic-madvise-errors">—</dd></div>
+                  </dl>
+                  <p class="diag-history-note">Успешный вызов не гарантирует такого же уменьшения RSS.</p>
+                </section>
+
+                <section class="diag-card diag-limiter-panel" aria-labelledby="diagnostic-limiter-title">
+                  <h4 id="diagnostic-limiter-title">Переходы AIMD</h4>
+                  <p id="diagnostic-aimd-current" class="diag-history-note">—</p>
+                  <ol id="diagnostic-aimd-history" class="diag-transition-list"></ol>
+                </section>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <details class="diag-more diag-engine-details">
+          <summary>Движок и конфигурация</summary>
+          <div class="screen-head-meta" id="diagnostics-meta"></div>
+          <div id="diagnostics-body"></div>
+        </details>
+      </section>
+
+      <footer class="foot">
+        <div class="foot-brand">
+          <svg class="foot-mark" viewBox="0 0 40 40" aria-hidden="true"><use href="#r2o-mark"></use></svg>
+          <span>r2o · панель R2O</span>
+        </div>
+        <div class="colophon" id="colophon"></div>
+        <p class="foot-legal">Панель работает локально на роутере и обращается только к его /api.</p>
+      </footer>
+    </main>
+  </div>
+</div>
+
+<dialog class="command" id="command" aria-labelledby="command-title">
+  <div class="command-shell">
+    <div class="command-head">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
+      <input id="command-input" type="search" placeholder="Перейти в раздел или найти цель…" autocomplete="off" spellcheck="false" aria-labelledby="command-title">
+      <kbd>Esc</kbd>
+    </div>
+    <div class="command-body">
+      <p class="command-label" id="command-title">Навигация и цели</p>
+      <ul class="command-list" id="command-list" role="listbox" aria-label="Результаты поиска"></ul>
+      <p class="command-empty" id="command-empty" hidden>Ничего не найдено. Попробуйте домен, адрес или название раздела.</p>
+    </div>
+    <div class="command-foot">
+      <span><kbd>↑</kbd><kbd>↓</kbd> выбрать</span>
+      <span><kbd>Enter</kbd> открыть</span>
+      <span>Поиск идёт по разделам, семействам и коробкам</span>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="ask" id="ask" aria-labelledby="ask-title" aria-describedby="ask-text">
+  <span class="ask-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></span>
+  <h2 id="ask-title"></h2>
+  <p id="ask-text"></p>
+  <div class="ask-actions">
+    <button type="button" class="btn" data-ask="no">Отмена</button>
+    <button type="button" class="btn" data-variant="confirm" data-ask="yes"></button>
+  </div>
+</dialog>
+</body>
+</html>

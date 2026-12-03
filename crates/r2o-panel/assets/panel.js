@@ -1,0 +1,4987 @@
+/* R2O — локальная панель. Состояние движка, управление службами и обновления.
+   Данные из сети попадают в DOM исключительно через textContent. */
+(function (global) {
+  "use strict";
+
+  var POLL_MS = 2000;
+  var SEARCH_RESULT_MS = 5000;
+  var IDLE_POLL_MS = 6000;
+  var UPDATE_IDLE_POLL_MS = 60000;
+  var STALE_MS = 9000;
+
+  /* ─── Словарь ─── */
+
+  var SHAPES = {
+    0: "", 1: "TLS 1.3", 2: "TLS 1.2", 3: "QUIC", 4: "любая форма", 5: "голос",
+    6: "TLS 1.3 + ECH", 7: "HTTP", 8: "TLS 1.3 без TCP-меток", 9: "TLS 1.2 без TCP-меток",
+    10: "TLS 1.3 + ECH без TCP-меток", 11: "TLS 1.3 с TCP-метками", 12: "TLS 1.2 с TCP-метками",
+    13: "TLS 1.3 + ECH с TCP-метками", 14: "DNS-проба", 15: "DNS/TCP"
+  };
+  var MODES = { apply: "применение", observe: "наблюдение", off: "выключен" };
+  var ENGINE_TRANSITIONS = {
+    start: "Движок запускается",
+    restart: "Движок перезапускается",
+    stop: "Движок останавливается"
+  };
+
+  var TRACK = [
+    { label: "Очередь", phases: ["ожидает безопасного слота замера", "заводим поиск"] },
+    { label: "Форма", phases: ["ждём форму приветствия"] },
+    { label: "Распознаём", phases: ["распознаём поведение"] },
+    { label: "Свойства", phases: ["спрашиваем коробку о свойствах"] },
+    { label: "Планы", phases: ["выводим планы"] },
+    { label: "Проверка", phases: ["проверяем готовое узнанной коробки", "проверяем выведенный план", "проверяем свои планы", "проверяем рецепт синтеза"] },
+    { label: "Подтверждено", phases: ["подтверждено, смотрим живой трафик"] }
+  ];
+  var VOICE_TRACK = [
+    { label: "Замер голоса", phases: ["измеряем живой голосовой поток"] },
+    { label: "Приём стоит", phases: ["приём голоса стоит, ждём разговора"] },
+    { label: "Ждём ответа", phases: ["приём применился к разговору, ждём ответа сервера"] }
+  ];
+
+  var TRACK_ICONS = [
+    "M3 5h7M3 8h10M3 11h6",
+    "M8 2.2 13.2 5v6L8 13.8 2.8 11V5Z",
+    "M8 2.8a5.2 5.2 0 1 0 5.2 5.2M8 8l4-2.4",
+    "M3 5h10M3 8h10M3 11h10M5.5 3.5v3M10 6.5v3M7 9.5v3",
+    "M3 4h7v9H3zM6 2h7v9",
+    "M2 8h8M13 8h1M10 5l3 3-3 3",
+    "M3 8.5l3 3 7-7"
+  ];
+  var VOICE_ICONS = [
+    "M2 8h2l1.5-4 2 8 2-6 1.5 2H14",
+    "M2 8h2l1.5-3 2 6 2-4 1.5 1H14",
+    "M2 8h2l1.5-4 2 8 2-6 1.5 2H14"
+  ];
+
+  function plural(n, one, few, many) {
+    var m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return one;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+    return many;
+  }
+  function count(n, one, few, many) { return n + " " + plural(n, one, few, many); }
+
+  function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  function list(v) { return Array.isArray(v) ? v : []; }
+  function str(v) { return v === undefined || v === null ? "" : String(v); }
+  function bodyAttribute(doc, name) {
+    var body = doc && doc.body;
+    return body && typeof body.getAttribute === "function" ? body.getAttribute(name) : null;
+  }
+
+  function shapeLabel(shape, transport) {
+    if (shape === 254) return "TLS 1.3 GREASE";
+    var s = SHAPES[shape];
+    if (s) return s;
+    if (transport === 17) return "UDP";
+    if (transport === 6) return "TCP";
+    return "протокол не указан";
+  }
+  function familyLabel(f) { return f === 6 ? "IPv6" : f === 4 ? "IPv4" : "IP?"; }
+  function targetLabel(t) {
+    if (t === "@discord-voice") return "Голос Discord";
+    return str(t) || "цель без имени";
+  }
+
+  function trackFor(phase) {
+    var tracks = [TRACK, VOICE_TRACK];
+    for (var t = 0; t < tracks.length; t++) {
+      for (var i = 0; i < tracks[t].length; i++) {
+        if (tracks[t][i].phases.indexOf(phase) >= 0) return { steps: tracks[t], at: i, voice: t === 1 };
+      }
+    }
+    /* Фазы D2O и старых сборок могут отличаться формулировкой. Не оставляем
+       карточку без дорожки: узнаём этап по ключевому слову. */
+    var text = str(phase).toLowerCase();
+    var rules = [
+      [/подтвержд/, 6],
+      [/провер/, 5],
+      [/свойств/, 3],
+      [/распозна|классифиц/, 2],
+      [/план|вывед/, 4],
+      [/форм|приветств/, 1],
+      [/очеред|слот|завод|старт/, 0]
+    ];
+    for (var r = 0; r < rules.length; r++) {
+      if (rules[r][0].test(text)) return { steps: TRACK, at: rules[r][1], voice: false };
+    }
+    return null;
+  }
+
+  function parseTime(iso) {
+    var t = Date.parse(iso);
+    return isFinite(t) && t > 86400000 ? t : null;
+  }
+
+  function duration(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000));
+    if (s < 60) return s + " с";
+    var m = Math.floor(s / 60);
+    if (m < 60) return m + " мин " + (s % 60 < 10 ? "0" : "") + (s % 60) + " с";
+    var h = Math.floor(m / 60);
+    if (h < 48) return h + " ч " + (m % 60) + " мин";
+    return Math.floor(h / 24) + " дн " + (h % 24) + " ч";
+  }
+  function telegramRouteName(route) {
+    return route === 1 ? "прямой WSS" :
+      route === 2 ? "Worker Cloudflare" :
+      route === 3 ? "CF proxy" : route === 4 ? "прямой TCP" : "неизвестный маршрут";
+  }
+  function telegramFailureStage(stage) {
+    return stage === 1 ? "DNS" :
+      stage === 2 ? "TCP" :
+      stage === 3 ? "TLS" :
+      stage === 4 ? "WebSocket" :
+      stage === 5 ? "MTProto" :
+      stage === 6 ? "настройка маршрута" : "неизвестный этап";
+  }
+  function telegramAge(ms) { return ms < 1000 ? "только что" : duration(ms); }
+  function telegramMilliseconds(ms) {
+    return Number.isFinite(Number(ms)) ? Math.max(0, Math.round(Number(ms))) + " мс" : "—";
+  }
+  function telegramBytes(bytes) {
+    var value = Math.max(0, Number(bytes) || 0), units = ["Б", "КБ", "МБ", "ГБ"];
+    var unit = 0;
+    while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+    return (unit ? new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(value) : String(value)) + " " + units[unit];
+  }
+  function clock(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000));
+    var m = Math.floor(s / 60), h = Math.floor(m / 60);
+    var pad = function (x) { return (x < 10 ? "0" : "") + x; };
+    return (h ? h + ":" + pad(m % 60) : m) + ":" + pad(s % 60);
+  }
+  function ago(ms) {
+    if (ms < 45000) return "только что";
+    return duration(ms).replace(/ \d+ с$/, "").replace(/ 0 (мин|ч)$/, "") + " назад";
+  }
+  function localTime(t) {
+    try {
+      return new Date(t).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    } catch (e) { return new Date(t).toISOString(); }
+  }
+
+  /* Краткая выжимка плана — только директивы, без полезной нагрузки. */
+  function planGist(text) {
+    var skip = { "r2o-plan": 1, id: 1, proto: 1, payload: 1, wire: 1, input: 1 };
+    return str(text).split("\n").map(function (line) { return line.trim(); }).filter(function (line) {
+      return line && !skip[line.split(/\s+/)[0]];
+    }).map(function (line) {
+      var parts = line.split(/\s+/);
+      return parts.length > 3 ? parts.slice(0, 3).join(" ") + "…" : line;
+    }).join(" · ");
+  }
+
+  function planMicros(value) {
+    var n = Number(value);
+    if (!isFinite(n)) return str(value) + " мкс";
+    return n >= 1000 ? (n / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 3 }) + " мс" : n + " мкс";
+  }
+
+  function describePlan(text) {
+    var anchors = { sni_middle: "середины имени сервера (SNI)", sni_start: "начала имени сервера",
+      sni_end: "конца имени сервера", hello_middle: "середины приветствия", record_end: "конца записи", payload_start: "начала данных" };
+    var place = { "place=before": "перед разрезом", "place=between": "между сегментами", "place=after": "после разреза" };
+    return str(text).split(/\r?\n/).map(function (line) {
+      var parts = line.trim().split(/\s+/), op = parts[0], a = parts[1], b = parts[2];
+      switch (op) {
+        case "": case "r2o-plan": case "d2k-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
+        case "segment": return "Размер TCP-сегмента — " + a + " байт.";
+        case "settle": return "Время ожидания перед продолжением — " + planMicros(a) + ".";
+        case "pace": case "delay": return (op === "pace" ? "Пауза между отправками" : "Задержка отправки") + " — " + planMicros(a) + ".";
+        case "split":
+          if (a === "sni_middle" && Number(b) === 0) return "Разделяет TLS-приветствие в середине имени сервера (SNI).";
+          return "Разделяет данные относительно " + (anchors[a] || a) + " со смещением " + b + " байт.";
+        case "payload-pad64": case "payload-pad":
+          var fill = parts[3];
+          var padded = "Создаёт блок №" + a + " длиной " + b + " байт";
+          if (fill !== undefined) padded += ", заполнитель " + fill;
+          if (parts[4]) padded += ", " + (op === "payload-pad64" ? "base64" : "hex") + "-префикс";
+          return padded + ".";
+        case "seqovl":
+          return "Отправляет TCP-сегменты с перекрытием последовательности; полезная нагрузка №" + (parts[1] || "?").replace("payload=", "") + ".";
+        case "fake":
+          var fake = "Добавляет ложный сегмент из блока №" + (parts[1] || "?").replace("payload=", "");
+          if (parts[3]) fake += ", повторов " + parts[3].replace("repeats=", "");
+          if (parts[5] && place[parts[5]]) fake += ", " + place[parts[5]];
+          return fake + ".";
+        case "poison":
+          var flags = parts.slice(2).filter(function (value) { return value.indexOf("=") < 0; });
+          var known = { badsum: "неверная контрольная сумма", tcpts: "сдвиг TCP timestamp", ipidzero: "нулевой IP ID", md5: "подмена MD5", tsup: "timestamp вверх" };
+          var names = flags.map(function (value) { return known[value] || value; });
+          return "Профиль ложного пакета №" + a + (names.length ? ": " + names.join(", ") : "") + ".";
+        case "payload-slice": return "Берёт фрагмент блока №" + b + ": смещение " + parts[3] + ", длина " + parts[4] + ".";
+        case "oob": return "Добавляет внеполосные данные TCP.";
+        case "ipfrag": return "Разбивает IP-пакет на фрагменты.";
+        case "quicsplit": return "Разделяет начальные данные QUIC.";
+        case "quicdeny": return "Блокирует попытку соединения по QUIC.";
+        case "udplen": return "Меняет длину UDP-пакета.";
+        case "guard": if (a === "rst_alien") return "Включает защиту от посторонних пакетов сброса TCP."; break;
+        case "scope": return "Ограничивает план точным адресом и именем из строки scope.";
+        case "order":
+          if (a === "forward" || a === "reverse") return "Отправляет сегменты в " + (a === "forward" ? "прямом" : "обратном") + " порядке.";
+          if (a) return "Отправляет сегменты в порядке " + a + ".";
+          break;
+      }
+      return "Дополнительная директива «" + op + "». Параметры указаны в исходном плане.";
+    }).filter(Boolean);
+  }
+
+  function planExplanation(doc, text) {
+    var lines = describePlan(text);
+    if (!lines.length) return null;
+    var panel = el(doc, "div", "plan-explanation");
+    var steps = el(doc, "ul");
+    lines.forEach(function (line) { steps.appendChild(el(doc, "li", "", line)); });
+    add(panel, el(doc, "strong", "", "Как работает план"), steps);
+    return panel;
+  }
+
+  function normName(n) { return str(n).toLowerCase().replace(/\.$/, ""); }
+
+  /* Привязка, уже покрытая применяемым семейством, не дублируется как отдельный результат.
+     Исключения семейства остаются видимыми. */
+  function coveredBy(binding, groups) {
+    if (binding.kind && binding.kind !== "name") return null;
+    var name = normName(binding.target);
+    for (var i = 0; i < groups.length; i++) {
+      var g = groups[i];
+      var suffix = normName(g.suffix);
+      if (!g.active || (binding.transport || 6) !== g.transport || (binding.family || 4) !== g.family ||
+          (binding.shape || 0) !== g.shape ||
+          (binding.probe_path || "/") !== (g.probe_path || "/") ||
+          (binding.ech_origin || "") !== (g.ech_origin || "")) continue;
+      if (name !== suffix && name.slice(-suffix.length - 1) !== "." + suffix) continue;
+      var excepted = list(g.exceptions).some(function (ex) {
+        return normName(ex && typeof ex === "object" ? ex.name : ex) === name;
+      });
+      if (!excepted) return g;
+    }
+    return null;
+  }
+
+  /* ─── Модель: что можно честно утверждать по снимку ─── */
+
+  var DISCOVERY_QUEUED = "ожидает безопасного слота замера";
+
+  function model(status, received, now) {
+    var snap = (status && status.snapshot) || {};
+    var k = (status && status.knowledge) || {};
+    var linked = !!k.linked;
+    var engine = !!snap.engine_running;
+    var searches = linked ? list(k.searches) : [];
+    var active = searches.filter(function (s) { return !s.completed_at && s.phase !== "подтверждено, смотрим живой трафик"; });
+    var m = {
+      snap: snap, k: k, linked: linked, engine: engine,
+      fresh: snap.live_fresh !== false,
+      searches: searches, hunting: active.length,
+      running: searches.filter(function (s) { return s.phase !== DISCOVERY_QUEUED; }),
+      queued: searches.filter(function (s) { return s.phase === DISCOVERY_QUEUED; }),
+      groups: list(k.groups), boxes: list(k.boxes),
+      mode: str(snap.mode) || "observe"
+    };
+
+    if (!engine) {
+      m.tone = "bad"; m.lamp = "bad";
+      m.headline = ["Подбор ", "приостановлен"];
+      m.state = "Движок остановлен";
+      m.lede = m.snap.mode === "off"
+        ? "В конфигурации задан режим MODE=off. Трафик не читается и обходы не применяются."
+        : "Трафик не читается, подбор не идёт, сохранённые обходы не применяются. Каталог ниже — последнее сохранённое состояние.";
+    } else if (!linked) {
+      m.tone = "bad"; m.lamp = "warn";
+      m.headline = ["Данные о поисках ", "недоступны"];
+      m.state = "Нет связи с датапатом";
+      m.lede = (k.link_note ? "Причина: " + k.link_note + ". " : "") +
+        "Идут ли поиски и применяются ли обходы, отсюда не видно. Это не «ноль поисков», а отсутствие измерения.";
+    } else if (m.hunting > 0) {
+      m.tone = "live"; m.lamp = "ok";
+      m.headline = ["Идёт ", "подбор"];
+      m.state = "Движок работает";
+      m.lede = "Измеряем сетевые сбои и проверяем стратегии.";
+    } else {
+      m.tone = "ok"; m.lamp = "ok";
+      m.headline = ["Наблюдаем ", "за трафиком"];
+      m.state = "Движок работает";
+      m.lede = "При устойчивом сетевом сбое запустится проверка.";
+    }
+    if (engine && !m.fresh) {
+      m.lamp = "warn";
+      m.state = "Снимок движка устарел";
+    }
+    /* uptime_seconds — время работы процесса панели, а не движка. */
+    m.panelUptime = num(snap.uptime_seconds);
+    m.stateDetail = "режим: " + (MODES[m.mode] || m.mode);
+    return m;
+  }
+
+  /* ─── Движение ───
+     GSAP — локальный /assets/gsap.js. Без него (или при «уменьшить движение»)
+     панель полностью работает: состояния выставляются сразу, без переходов. */
+
+  var Motion = (function () {
+    var g = global && global.gsap;
+    var doc = global && global.document;
+    var mq = global && global.matchMedia ? global.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    if (g) {
+      var plugins = [global.Flip, global.MotionPathPlugin, global.DrawSVGPlugin, global.MorphSVGPlugin,
+        global.ScrollToPlugin, global.SplitText, global.CustomEase, global.CustomWiggle].filter(Boolean);
+      if (plugins.length) g.registerPlugin.apply(g, plugins);
+      if (global.CustomEase) global.CustomEase.create("r2o", ".16,1,.3,1");
+      g.defaults({ ease: global.CustomEase ? "r2o" : "power3.out", duration: 0.35 });
+      if (global.CustomWiggle) global.CustomWiggle.create("r2oShake", { wiggles: 5, type: "easeOut" });
+      if (doc && doc.documentElement) doc.documentElement.classList.add("has-gsap");
+    }
+    function on() { return !!g && !(mq && mq.matches); }
+    /* Перестроения раскладки (Flip) при смене размера окна завершаются сразу:
+       иначе зафиксированные на время анимации размеры вылезают за новый край. */
+    var live = new Set();
+    function track(anim) {
+      if (!anim) return anim;
+      live.add(anim);
+      ["onComplete", "onInterrupt"].forEach(function (event) {
+        var previous = anim.eventCallback(event);
+        anim.eventCallback(event, function () {
+          live.delete(anim);
+          if (previous) previous.apply(this, arguments);
+        }, anim.vars[event + "Params"]);
+      });
+      return anim;
+    }
+    function finishLive() {
+      Array.from(live).forEach(function (anim) { anim.progress(1); });
+    }
+    if (g && global.addEventListener) global.addEventListener("resize", finishLive);
+    if (mq && mq.addEventListener) mq.addEventListener("change", finishLive);
+    if (doc) {
+      var syncVisibility = function () {
+        doc.documentElement.toggleAttribute("data-motion-paused", doc.hidden);
+      };
+      doc.addEventListener("visibilitychange", syncVisibility);
+      syncVisibility();
+    }
+    return { g: g, on: on, Flip: global && global.Flip, track: track };
+  })();
+
+  /* ─── DOM ─── */
+
+  var SVG = "http://www.w3.org/2000/svg";
+  var ICONS = {
+    play: "M8 5.5v13l10.5-6.5z",
+    stop: "M7 7h10v10H7z",
+    restart: "M20 11.5a8 8 0 1 1-2.3-5.6M20 4.5v5h-5",
+    reapply: "M4 7h11M4 12h16M4 17h9M17 15l3 2-3 2",
+    erase: "M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12M10.5 10.5v6M13.5 10.5v6",
+    check: "M5 12.5l4.5 4.5L19 7.5",
+    cross: "M6.5 6.5l11 11M17.5 6.5l-11 11",
+    dash: "M6 12h12",
+    send: "M21 3 3 10.5l7 2.5 2.5 7zM10 13l5-5",
+    chevron: "m7 10 5 5 5-5",
+    boxes: "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3ZM4.4 7.7l7.6 4.4 7.6-4.4M12 12v9"
+  };
+
+  function el(doc, tag, cls, text) {
+    var n = doc.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+  function add(parent) {
+    for (var i = 1; i < arguments.length; i++) {
+      var c = arguments[i];
+      if (c === null || c === undefined || c === false) continue;
+      parent.appendChild(typeof c === "string" ? parent.ownerDocument.createTextNode(c) : c);
+    }
+    return parent;
+  }
+  function icon(doc, name) {
+    var s = doc.createElementNS(SVG, "svg");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("aria-hidden", "true");
+    var p = doc.createElementNS(SVG, "path");
+    p.setAttribute("d", ICONS[name]);
+    s.appendChild(p);
+    return s;
+  }
+  function tag(doc, text, tone) {
+    var t = el(doc, "span", "tag", text);
+    if (tone) t.setAttribute("data-tone", tone);
+    return t;
+  }
+
+  /* Раздел перерисовывается, только если изменились его данные: так не теряются
+     раскрытые подробности, фокус и выделение текста. */
+  function section(node, key, build) {
+    if (node.__r2oKey === key) return false;
+    var open = {};
+    var nodes = node.querySelectorAll("details[data-key]");
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].__foldMotion) nodes[i].__foldMotion.progress(1);
+      if (nodes[i].open) open[nodes[i].getAttribute("data-key")] = true;
+    }
+    var fresh = build();
+    if (Motion.g) {
+      /* Анимации уходящих узлов не должны доживать после перерисовки. */
+      var gone = node.querySelectorAll("[style]");
+      if (gone.length) Motion.g.killTweensOf(gone);
+      var tls = node.querySelectorAll(".box-card, .family-card");
+      for (var ti = 0; ti < tls.length; ti++) if (tls[ti].__tl) tls[ti].__tl.kill();
+    }
+    /* Пересборка не должна проигрывать переходы раскрытия заново: открытые
+       карточки на миг схлопывались в 0fr и разворачивались обратно. Пока
+       секция собирается, переходы выключены; снимаем запрет после кадра. */
+    node.setAttribute("data-rerender", "");
+    node.replaceChildren.apply(node, fresh);
+    var again = node.querySelectorAll("details[data-key]");
+    for (var j = 0; j < again.length; j++) {
+      if (!open[again[j].getAttribute("data-key")]) continue;
+      /* Программное раскрытие не должно запускать анимацию появления
+         содержимого: это выглядело как быстрое сворачивание и разворот. */
+      again[j].__restoring = true;
+      again[j].open = true;
+    }
+    var view = (node.ownerDocument && node.ownerDocument.defaultView) || global;
+    if (view.requestAnimationFrame) {
+      view.requestAnimationFrame(function () {
+        view.requestAnimationFrame(function () { node.removeAttribute("data-rerender"); });
+      });
+    } else {
+      node.removeAttribute("data-rerender");
+    }
+    node.__r2oKey = key;
+    return true;
+  }
+
+  function App(doc, win) {
+    this.doc = doc;
+    this.win = win;
+    this.status = null;
+    this.catalogRevision = null;
+    this.lastPoll = 0;
+    this.lastUpdatePoll = null;
+    this.received = 0;
+    this.lastOk = 0;
+    this.failed = false;
+    this.pending = null;
+    this.engineCommand = null;
+    this.armed = null;
+    this.filter = "";
+    this.flash = null;
+    this.workerDialog = null;
+    this.workerDomains = [];
+    this.screen = "now";
+    this.screenTitle = "Обзор";
+    this.screenKicker = "Пульт";
+    this.commandItems = [];
+    this.commandIndex = 0;
+    this.commandOpened = false;
+    this.$ = function (id) { return doc.getElementById(id); };
+  }
+
+  App.prototype.trackMastHeight = function () {
+    var doc = this.doc, win = this.win;
+    var mast = doc.querySelector && doc.querySelector(".mast");
+    var root = doc.documentElement;
+    if (!mast || !root || !root.style || !root.style.setProperty) return;
+    var update = function () {
+      root.style.setProperty("--mast-offset", Math.ceil(mast.getBoundingClientRect().height) + "px");
+    };
+    update();
+    if (win.ResizeObserver) {
+      this.mastObserver = new win.ResizeObserver(update);
+      this.mastObserver.observe(mast);
+    } else { win.addEventListener("resize", update); }
+  };
+
+  /* Экраны вместо длинной ленты: один активный раздел, глубокие ссылки
+     сохраняются в hash, а рабочие данные продолжают обновляться во всех. */
+  App.prototype.initRouter = function () {
+    var self = this, doc = this.doc, win = this.win;
+    this.screens = [].slice.call(doc.querySelectorAll("#app > section[data-screen]"));
+    this.screenLinks = [].slice.call(doc.querySelectorAll(".index a[data-nav]"));
+    var valid = {};
+    this.screens.forEach(function (screen) { valid[screen.id] = screen; });
+    this.validScreens = valid;
+    doc.addEventListener("click", function (event) {
+      var summary = event.target.closest(".family-card > summary, .box-card > summary, .meta-details > summary");
+      if (!summary || !Motion.on() || event.defaultPrevented || event.target.closest("a,button,input")) return;
+      event.preventDefault();
+      var card = summary.parentElement;
+      var start = card.getBoundingClientRect().height;
+      var opening = card.__foldMotion ? !card.__opening : !card.open;
+      if (card.__foldMotion) card.__foldMotion.kill();
+      card.__opening = opening;
+      card.style.removeProperty("height");
+      card.setAttribute("data-open-motion", opening ? "opening" : "closing");
+      card.open = true;
+      var end = opening ? card.getBoundingClientRect().height : summary.offsetHeight + card.offsetHeight - card.clientHeight;
+      card.__foldMotion = Motion.track(Motion.g.fromTo(card, { height: start, overflow: "hidden" }, {
+        height: end, duration: .34, ease: "power3.out",
+        onComplete: function () {
+          card.open = opening;
+          card.removeAttribute("data-open-motion");
+          card.style.removeProperty("height");
+          card.style.removeProperty("overflow");
+          card.__foldMotion = null;
+        }
+      }));
+    });
+    var fromHash = function () {
+      var id = (win.location.hash || "").replace(/^#/, "");
+      if (id === "families") id = "boxes";
+      return valid[id] ? id : "now";
+    };
+    doc.addEventListener("click", function (event) {
+      var link = event.target.closest ? event.target.closest("a[href^='#']") : null;
+      if (!link) return;
+      var id = (link.getAttribute("href") || "").replace(/^#/, "");
+      if (id === "families") id = "boxes";
+      if (!valid[id]) return;
+      event.preventDefault();
+      self.showScreen(id);
+    });
+    win.addEventListener("hashchange", function () { self.showScreen(fromHash(), { fromHash: true }); });
+    this.showScreen(fromHash(), { instant: true, fromHash: true });
+  };
+
+  App.prototype.showScreen = function (id, options) {
+    options = options || {};
+    var doc = this.doc, win = this.win;
+    if (!this.validScreens || !this.validScreens[id]) id = "now";
+    var screen = this.validScreens[id];
+    var previous = this.screen;
+    var changed = previous !== id || options.instant;
+    var oldLink = doc.querySelector(".index a[aria-current='page']");
+    var origin = oldLink && oldLink.getBoundingClientRect();
+    var navX = oldLink ? parseFloat(oldLink.style.getPropertyValue("--motion-x")) || 0 : 0;
+    var navY = oldLink ? parseFloat(oldLink.style.getPropertyValue("--motion-y")) || 0 : 0;
+    if (this.navMotion) this.navMotion.progress(1);
+    if (this.screenMotion) this.screenMotion.progress(1);
+    this.screen = id;
+    this.screenTitle = screen.getAttribute("data-title") || "Обзор";
+    this.screenKicker = screen.getAttribute("data-kicker") || "Пульт";
+    this.screens.forEach(function (item) { item.hidden = item !== screen; });
+    this.screenLinks.forEach(function (link) {
+      var current = link.getAttribute("data-nav") === id;
+      if (current) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    var kicker = this.$("screen-kicker"), title = this.$("screen-title");
+    if (kicker) kicker.textContent = this.screenKicker;
+    if (title) title.textContent = this.screenTitle;
+    this.updateTitle();
+    if (options.fromHash !== true && win.location.hash !== "#" + id && win.history && win.history.pushState) {
+      win.history.pushState(null, "", "#" + id);
+    }
+    if (!changed) return;
+    if (win.scrollTo) win.scrollTo(0, 0);
+    if (options.fromHash === true) {
+      var resetScroll = function () { if (win.scrollTo) win.scrollTo(0, 0); };
+      if (win.requestAnimationFrame) win.requestAnimationFrame(resetScroll);
+      else win.setTimeout(resetScroll, 0);
+    }
+    if (id === "telegram") {
+      var body = this.$("telegram-body");
+      if (body && body.__tgUi && body.__tgUi.scene && body.__tgUi.scene.__flow) {
+        body.__tgUi.scene.__flow.attach();
+      }
+      if (this.m) this.renderTelegram(this.m, true);
+    }
+    if (global.R2oPanelMotion && previous !== id) global.R2oPanelMotion.enter(screen);
+    if (Motion.on() && !options.instant) {
+      var g = Motion.g;
+      var link = doc.querySelector(".index a[aria-current='page']");
+      if (link && origin && oldLink !== link) {
+        var dest = link.getBoundingClientRect();
+        link.setAttribute("data-nav-motion", "");
+        this.navMotion = Motion.track(g.fromTo(link, {
+          "--motion-x": (origin.left + navX - dest.left) + "px",
+          "--motion-y": (origin.top + navY - dest.top) + "px"
+        }, { "--motion-x": "0px", "--motion-y": "0px", duration: .32, ease: "power3.out",
+          onComplete: function () {
+            link.removeAttribute("data-nav-motion");
+            link.style.removeProperty("--motion-x");
+            link.style.removeProperty("--motion-y");
+          }
+        }));
+      }
+      var parts = [].slice.call(screen.querySelectorAll(".screen-head, .status-panel, .overview-metric, .metric-card, .card, .family-card, .recipe-panel, .box-card, .diag-card, .tg-proxy, .release-hero, .diag-history"));
+      if (screen.id === "now") parts = [].slice.call(screen.querySelectorAll(".status-panel, .workload-card, .overview-side > *"));
+      g.killTweensOf(screen);
+      g.killTweensOf(parts);
+      this.screenMotion = Motion.track(g.timeline({ defaults: { ease: "power3.out", clearProps: "transform,opacity,visibility" } })
+        .fromTo(screen, { opacity: .65, y: 4 }, { opacity: 1, y: 0, duration: .2 }, 0)
+        .fromTo(parts, { y: 5 }, { y: 0, duration: .30, stagger: { amount: .06 } }, 0));
+    }
+  };
+
+  App.prototype.updateTitle = function () {
+    var live = this.m && this.m.hunting ? "● " : "";
+    this.doc.title = live + "R2O — " + (this.screenTitle || "Обзор");
+  };
+
+  App.prototype.navigate = function (id) {
+    if (id === "families") id = "boxes";
+    if (!this.validScreens || !this.validScreens[id]) return;
+    if (this.doc.location.hash === "#" + id) this.showScreen(id, { instant: false });
+    else this.doc.location.hash = "#" + id;
+  };
+
+  /* Командная палитра: единая точка входа в разделы и найденные сущности. */
+  App.prototype.initCommand = function () {
+    var self = this, doc = this.doc;
+    var dialog = this.$("command"), input = this.$("command-input"), list = this.$("command-list");
+    if (!dialog || !input || !list) return;
+    this.commandDialog = dialog;
+    this.commandInput = input;
+    this.commandList = list;
+    var opener = this.$("command-open");
+    if (opener) opener.addEventListener("click", function () { self.openCommand(); });
+    input.addEventListener("input", function () { self.renderCommand(input.value); });
+    input.addEventListener("keydown", function (event) {
+      if (event.key === "ArrowDown") { event.preventDefault(); self.moveCommand(1); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); self.moveCommand(-1); }
+      else if (event.key === "Enter") { event.preventDefault(); self.chooseCommand(); }
+    });
+    list.addEventListener("click", function (event) {
+      var button = event.target.closest ? event.target.closest(".command-item") : null;
+      if (!button) return;
+      self.commandIndex = Number(button.getAttribute("data-index")) || 0;
+      self.chooseCommand();
+    });
+    dialog.addEventListener("click", function (event) { if (event.target === dialog) dialog.close(); });
+    dialog.addEventListener("close", function () { self.commandOpened = false; });
+  };
+
+  App.prototype.openCommand = function () {
+    var dialog = this.commandDialog, input = this.commandInput;
+    if (!dialog || !input) return;
+    this.commandOpened = true;
+    this.commandIndex = 0;
+    input.value = "";
+    this.renderCommand("");
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    } else if (!dialog.hasAttribute("open")) dialog.setAttribute("open", "");
+    input.focus();
+  };
+
+  App.prototype.commandCatalog = function () {
+    var self = this, m = this.m;
+    var out = [];
+    var maps = [
+      { id: "now", title: "Обзор", meta: "Состояние движка и живые поиски", icon: "i-overview" },
+      { id: "boxes", title: "Обходы", meta: "Семейства, коробки, планы и привязки", icon: "i-boxes" },
+      { id: "telegram", title: "Telegram-прокси", meta: "Служба, маршруты DC1–DC5 и Workers", icon: "i-telegram" },
+      { id: "updates", title: "Обновления", meta: "Выпуски, автообновление и заметки", icon: "i-updates" },
+      { id: "diagnostics", title: "Диагностика", meta: "Цепочка движка, память и подборы", icon: "i-diagnostics" }
+    ];
+    maps.forEach(function (item) {
+      out.push({ kind: "route", route: item.id, title: item.title, meta: item.meta, icon: item.icon });
+    });
+    if (!m) return out;
+    var families = {};
+    m.groups.forEach(function (group) {
+      var suffix = str(group.suffix) || "без суффикса";
+      if (!families[suffix]) families[suffix] = [];
+      families[suffix].push(group);
+    });
+    Object.keys(families).forEach(function (suffix) {
+      var variants = families[suffix];
+      var evidenceCount = variants.reduce(function (sum, group) {
+        return sum + (num(group.evidence_count) || list(group.evidence).length);
+      }, 0);
+      var meta = "Семейство доменов · " + count(evidenceCount, "домен", "домена", "доменов");
+      if (variants.length > 1) meta += " · " + count(variants.length, "вариант", "варианта", "вариантов");
+      out.push({
+        kind: "family", route: "boxes", filter: suffix,
+        title: "*." + suffix,
+        meta: meta,
+        icon: "i-families"
+      });
+    });
+    m.boxes.forEach(function (box, index) {
+      var sigs = list(box.signals);
+      var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
+      out.push({
+        kind: "box", route: "boxes", boxId: str(box.id),
+        title: "Коробка " + (index + 1) + " · " + str(box.id),
+        meta: first + " · " + count(list(box.bindings).length, "цель", "цели", "целей"),
+        icon: "i-boxes"
+      });
+    });
+    return out;
+  };
+
+  App.prototype.renderCommand = function (query) {
+    var doc = this.doc, list = this.commandList, empty = this.$("command-empty");
+    if (!list) return;
+    var needle = normName(query || "");
+    var items = this.commandCatalog().filter(function (item) {
+      if (!needle) return true;
+      return normName(item.title + " " + item.meta).indexOf(needle) >= 0 ||
+        normName(item.filter || "").indexOf(needle) >= 0;
+    }).slice(0, 14);
+    this.commandItems = items;
+    if (this.commandIndex >= items.length) this.commandIndex = Math.max(0, items.length - 1);
+    list.replaceChildren();
+    if (empty) empty.hidden = items.length > 0;
+    items.forEach(function (item, index) {
+      var button = el(doc, "button", "command-item");
+      button.type = "button";
+      button.setAttribute("role", "option");
+      button.setAttribute("data-index", String(index));
+      button.setAttribute("aria-selected", String(index === this.commandIndex));
+      var svg = doc.createElementNS(SVG, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("aria-hidden", "true");
+      var use = doc.createElementNS(SVG, "use");
+      use.setAttribute("href", "#" + item.icon);
+      svg.appendChild(use);
+      var copy = el(doc, "span", "command-item-copy");
+      add(copy, el(doc, "strong", "", item.title), el(doc, "small", "", item.meta));
+      var key = el(doc, "kbd", "", item.kind === "route" ? "→" : "↵");
+      add(button, svg, copy, key);
+      list.appendChild(button);
+    }, this);
+    this.markCommand();
+  };
+
+  App.prototype.markCommand = function () {
+    if (!this.commandList) return;
+    var buttons = this.commandList.children;
+    for (var i = 0; i < buttons.length; i++) {
+      var selected = i === this.commandIndex;
+      buttons[i].setAttribute("aria-selected", String(selected));
+      if (selected && buttons[i].scrollIntoView) buttons[i].scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  App.prototype.moveCommand = function (step) {
+    if (!this.commandItems.length) return;
+    this.commandIndex = (this.commandIndex + step + this.commandItems.length) % this.commandItems.length;
+    this.markCommand();
+  };
+
+  App.prototype.chooseCommand = function () {
+    var item = this.commandItems[this.commandIndex];
+    if (!item) return;
+    if (this.commandDialog) this.commandDialog.close();
+    if (item.kind === "route") { this.navigate(item.route); return; }
+    if (item.kind === "family") {
+      var self = this;
+      this.filter = normName(item.filter);
+      var input = this.$("filter");
+      if (input) input.value = item.filter;
+      var clear = this.$("filter-clear");
+      if (clear) clear.hidden = false;
+      this.renderCatalog(true);
+      this.navigate("boxes");
+      this.win.setTimeout(function () { self.focusFamily(item.filter); }, 80);
+      return;
+    }
+    if (item.kind === "box") {
+      this.navigate("boxes");
+      this.showBox(item.boxId);
+    }
+  };
+
+  App.prototype.focusFamily = function (suffix) {
+    var self = this, doc = this.doc;
+    var locate = function () {
+      var cards = doc.querySelectorAll("#families-body .family-card");
+      for (var i = 0; i < cards.length; i++) {
+        var name = cards[i].querySelector(".family-name");
+        if (name && normName(name.textContent.replace("*.", "")) === normName(suffix)) {
+          cards[i].open = true;
+          cards[i].scrollIntoView({ block: "center", behavior: Motion.on() ? "smooth" : "auto" });
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!locate()) {
+      this.filter = "";
+      var input = this.$("filter");
+      if (input) input.value = "";
+      this.renderCatalog(true);
+      this.win.setTimeout(locate, 60);
+    }
+  };
+
+  App.prototype.start = function () {
+    var self = this, doc = this.doc, win = this.win;
+    this.trackMastHeight();
+    var input = this.$("filter");
+    var clear = this.$("filter-clear");
+    input.addEventListener("input", function () {
+      self.filter = input.value.trim().toLowerCase();
+      if (clear) clear.hidden = !self.filter;
+      var flip = Motion.on() && Motion.Flip;
+      var state = flip ? Motion.Flip.getState(".family-card, .box-card") : null;
+      self.renderCatalog(true);
+      if (state) {
+        /* Оставшиеся карточки съезжаются; найденные проявляются на месте. */
+        Motion.track(Motion.Flip.from(state, {
+          targets: doc.querySelectorAll(".family-card, .box-card"),
+          duration: 0.28, ease: "power3.inOut", absolute: false, nested: true, scale: true, simple: true,
+          onEnter: function (els) { return Motion.g.fromTo(els, { autoAlpha: 0, y: 8 }, { autoAlpha: 1, y: 0, duration: 0.34, clearProps: "transform,opacity,visibility" }); }
+        }));
+      }
+    });
+    if (clear) clear.addEventListener("click", function () {
+      input.value = "";
+      self.filter = "";
+      clear.hidden = true;
+      self.renderCatalog(true);
+      input.focus();
+    });
+    var experience = this.$("discovery-recipes");
+    if (experience) {
+      experience.addEventListener("toggle", function () { self.renderRecipes(self.m); });
+    }
+    this.$("context-bar").addEventListener("click", function (event) {
+      var link = event.target.closest("[data-catalog-jump]");
+      if (!link) return;
+      event.preventDefault();
+      var target = doc.querySelector(link.hash);
+      if (experience && target.id === "recipes-heading") experience.open = true;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+    });
+    this.initExperienceTabs();
+    doc.addEventListener("visibilitychange", function () {
+      if (doc.hidden) {
+        if (Motion.g) Motion.g.killTweensOf(self.$("update-state"));
+        var state = self.$("update-state");
+        if (state && state.style) { state.style.opacity = ""; state.style.transform = ""; }
+      } else { self.poll(); self.pollUpdates(); }
+    });
+    doc.addEventListener("keydown", function (e) {
+      if (doc.getElementById("supporter-gallery")?.open) return;
+      if (e.key === "Escape" && self.armed) { self.armed = null; self.renderActions(); }
+      if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        self.openCommand();
+        return;
+      }
+      if (e.key === "/" && doc.activeElement && doc.activeElement.tagName !== "INPUT" && doc.activeElement.tagName !== "TEXTAREA") {
+        e.preventDefault();
+        if (self.screen !== "boxes") self.showScreen("boxes", { instant: true });
+        input.focus();
+      }
+    });
+    this.initRouter();
+    this.initCommand();
+    this.drawMark();
+    this.poll();
+    this.initUpdates();
+    this.checkUpdates(false);
+    win.setInterval(function () { if (!doc.hidden) self.poll(true); }, POLL_MS);
+    win.setInterval(function () { if (!doc.hidden) self.pollUpdates(true); }, POLL_MS);
+    win.setInterval(function () { self.tick(); }, 1000);
+  };
+
+  App.prototype.poll = function (scheduled) {
+    var self = this;
+    if (this.inflight) return;
+    var idle = this.m && !this.m.hunting &&
+      (!this.m.snap.engine_running || this.m.linked) &&
+      this.m.snap.control_state !== "running" && !this.pending && !this.failed;
+    if (scheduled && idle && Date.now() - this.lastPoll < IDLE_POLL_MS) return;
+    this.lastPoll = Date.now();
+    this.inflight = true;
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = this.win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
+    var url = "/api/status" + (this.catalogRevision ? "?catalog_revision=" + encodeURIComponent(this.catalogRevision) : "");
+    this.win.fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (data) {
+        if (data.catalog_unchanged === true) {
+          if (!self.status || !self.status.knowledge || !data.knowledge ||
+              !data.catalog_revision || data.catalog_revision !== self.status.catalog_revision) {
+            throw new Error("catalog cache mismatch");
+          }
+          data.knowledge.boxes = self.status.knowledge.boxes;
+          data.knowledge.groups = self.status.knowledge.groups;
+        }
+        self.catalogRevision = typeof data.catalog_revision === "string" ? data.catalog_revision : null;
+        self.status = data;
+        self.received = Date.now();
+        self.lastOk = self.received;
+        self.failed = false;
+        self.render();
+      })
+      .catch(function () {
+        self.catalogRevision = null;
+        self.failed = true;
+        self.renderEngineStatus(self.m);
+        if (self.m) self.renderNow(self.m);
+        self.renderRecipes(self.m);
+        self.renderDnsProtection(self.m);
+        self.renderMetaProtection(self.m);
+        var staleBefore = bodyAttribute(self.doc, "data-stale");
+        self.renderNotice();
+        var staleAfter = bodyAttribute(self.doc, "data-stale");
+        if (self.m && staleBefore !== staleAfter) self.renderTelegram(self.m);
+      })
+      .then(function () { self.win.clearTimeout(timer); self.inflight = false; });
+  };
+
+  /* Автообновление: состояние — update.json (GET /api/update), действия —
+     команды router service. Установка перезапускает и панель. */
+  App.prototype.initUpdates = function () {
+    var self = this;
+    if (!this.$("updates-body") || this.updatesInitialized) return;
+    this.updatesInitialized = true;
+    this.$("update-check").addEventListener("click", function () { return self.checkUpdates(true); });
+    this.$("update-install").addEventListener("click", function () {
+      if (self.$("update-install").disabled) return;
+      self.ask({ title: "Установить обновление R2O?", text: "Роутер загрузит и проверит выпуск. Службы R2O кратковременно перезапустятся.", yes: "Установить" }, function () { self.updateCommand("install"); });
+    });
+    this.$("update-target").addEventListener("change", function () { self.renderUpdates(self.updateStatus); });
+    this.$("update-selected").addEventListener("click", function () {
+      var target = self.$("update-target").value, source = self.$("update-source").value;
+      self.ask({ title: "Установить выбранный выпуск?", text: target + ". Службы R2O перезапустятся.", yes: "Установить" },
+        function () { self.updateCommand("install", "select/" + encodeURIComponent(target) + "/" + encodeURIComponent(source)); });
+    });
+    this.$("update-rollback").addEventListener("click", function () {
+      self.ask({ title: "Вернуться к предыдущей версии?", text: "Службы R2O перезапустятся.", yes: "Откатить" },
+        function () { self.updateCommand("install", "rollback"); });
+    });
+    this.$("update-cancel").addEventListener("click", function () {
+      return self.updateRequest("/api/control/update-cancel", true).then(function (reply) {
+        self.updateMessage(reply.ok ? "Запрошена отмена" : "Отмена недоступна");
+      }).catch(function () { self.updateMessage("Нет связи с панелью"); });
+    });
+    this.$("update-auto").addEventListener("change", function () {
+      return self.updateCommand(self.$("update-auto").checked ? "auto-on" : "auto-off");
+    });
+  };
+
+  App.prototype.updateRequest = function (path, post) {
+    var win = this.win, ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
+    return win.fetch(path, {
+      method: post ? "POST" : "GET", cache: "no-store", credentials: "same-origin",
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      return r.json().then(function (data) { return { ok: r.ok, code: r.status, data: data || {} }; },
+        function () { return { ok: false, code: r.status, data: {} }; });
+    }).finally(function () { win.clearTimeout(timer); });
+  };
+
+  /* Без нажатия — только прочитать состояние: проверка по сети идёт ночью. */
+  App.prototype.checkUpdates = function (force) {
+    return force ? this.updateCommand("check") : this.pollUpdates();
+  };
+
+  var UPDATE_ACTIONS = {
+    check: "Проверяем обновления…",
+    install: "Идёт установка обновления",
+    "auto-on": "Включаем автообновление…", "auto-off": "Выключаем автообновление…"
+  };
+
+  App.prototype.updateCommand = function (action, route) {
+    var self = this;
+    if (!this.$("updates-body") || this.updatePending) return Promise.resolve();
+    this.updatePending = { action: action, at: Date.now() };
+    this.updateMessage("");
+    this.renderUpdates(this.updateStatus);
+    return this.updateRequest("/api/control/update-" + (route || action), true).then(function (reply) {
+      if (!reply.ok) {
+        self.updatePending = null;
+        self.updateMessage(reply.code === 409 ? "Служба выполняет другую команду. Повторите через минуту." :
+          reply.code === 403 ? "Управление разрешено только с этой панели." : "Команда не выполнена.");
+      }
+    }).catch(function () {
+      /* Ответ на установку теряется законно: панель перезапускается. */
+      if (action !== "install") { self.updatePending = null; self.updateMessage("Нет связи с панелью. Повторите позже."); }
+    }).finally(function () {
+      self.renderUpdates(self.updateStatus);
+      return self.pollUpdates();
+    });
+  };
+
+  App.prototype.updateMessage = function (text) {
+    var node = this.$("update-action");
+    if (node) { node.textContent = text; node.hidden = !text; }
+  };
+
+  App.prototype.pollUpdates = function (scheduled) {
+    var self = this;
+    var body = this.$("updates-body");
+    if (this.doc.hidden || this.updateInflight || !body) return Promise.resolve();
+    var controlState = this.m && this.m.snap.control_state;
+    var showingInstall = body.dataset && body.dataset.install === "install";
+    var idle = !this.updatePending && !this.updateFailed &&
+      !showingInstall && !(this.updateStatus && (this.updateStatus.busy || updateApplying(this.updateStatus, controlState)));
+    if (scheduled && idle && this.lastUpdatePoll !== null && Date.now() - this.lastUpdatePoll < UPDATE_IDLE_POLL_MS) return Promise.resolve();
+    this.lastUpdatePoll = Date.now();
+    this.updateInflight = true;
+    return this.updateRequest("/api/update").then(function (reply) {
+      if (!reply.ok) throw new Error("HTTP " + reply.code);
+      var s = reply.data, pending = self.updatePending;
+      self.updateFailed = false;
+      self.updateStatus = s;
+      var catalogKey = String(s.checked_utc || "initial");
+      if (s.latest && num(s.latest.sequence) > 0 && catalogKey !== self.updateCatalogKey) {
+        self.updateRequest("/api/update/catalog").then(function (reply) {
+          if (!reply.ok) return;
+          self.updateCatalogKey = catalogKey;
+          self.updateCatalog = Array.isArray(reply.data.releases) ? reply.data.releases : [];
+          self.renderUpdates(self.updateStatus);
+        }).catch(function () {});
+      }
+      /* Команда завершена, когда служба снова свободна и состояние новее нажатия
+         (установка — когда записан её итог). Тумблер завершается сразу. */
+      if (pending && !s.busy && !updateApplying(s, controlState)) {
+        var since = Math.floor(pending.at / 1000) - 5;
+        var done = pending.action === "install" ? num(s.last_utc) >= since :
+          pending.action === "check" ? num(s.checked_utc) >= since : true;
+        var timeout = pending.action === "install" ? 30 * 60000 : 5 * 60000;
+        if (done || Date.now() - pending.at > timeout) self.updatePending = null;
+      }
+      self.renderUpdates(s);
+    }).catch(function () {
+      self.updateFailed = true;
+      self.renderUpdates(self.updateStatus);
+    }).finally(function () { self.updateInflight = false; });
+  };
+
+  function activationTimedOut(s, controlState) {
+    return !s.busy && s.install_stage === 2 && s.last_ok === true && controlState === "timeout";
+  }
+
+  function updateApplying(s, controlState) {
+    return ["installing", "staging", "activating", "health"].indexOf(s.busy) !== -1 ||
+      ((s.install_stage === 2 || s.install_stage === 3) && s.last_ok === true &&
+        !activationTimedOut(s, controlState) && Math.abs(Date.now() / 1000 - num(s.last_utc)) < 900);
+  }
+
+  App.prototype.renderUpdates = function (status) {
+    if (!this.$("updates-body")) return;
+    if (status) this.updateStatus = status;
+    var self = this, s = status || {}, pending = this.updatePending;
+    var absent = !!s.absent, latest = s.latest || null, current = str(s.current);
+    var controlState = this.m && this.m.snap.control_state;
+    var interrupted = activationTimedOut(s, controlState);
+    var busy = str(s.busy), action = updateApplying(s, controlState) ? "install" : busy === "checking" ? "check" : pending && pending.action;
+    var newer = latest && latest.release_id && latest.release_id !== current;
+    var failedInstall = interrupted || (s.last_ok === false && num(s.last_utc) > 0 &&
+      (Number.isInteger(s.install_stage) || str(s.last_release)) && num(s.last_utc) >= num(s.checked_utc) - 5);
+    var tone = "", reason = "", text;
+    if (absent) { text = "Автообновление не подключено"; reason = "Эта установка обновляется командой установки."; }
+    else if (action === "install" || action === "check") {
+      text = UPDATE_ACTIONS[action];
+      if (this.updateFailed) reason = "Связь с панелью прервалась. Ждём нового ответа роутера.";
+    }
+    else if (this.updateFailed && !s.current && !s.never && !latest) { text = "Нет связи с панелью"; tone = "warn"; }
+    else if (s.never) text = "Обновления ещё не проверялись";
+    else if (failedInstall) {
+      text = "Не удалось установить обновление";
+      tone = "warn";
+      reason = interrupted ? "Пакет подготовлен. Активация не завершилась вовремя. Повторите установку." : str(s.last_message);
+    }
+    else if (s.check_ok === false) { text = "Не удалось проверить обновления"; tone = "warn"; reason = str(s.check_error); }
+    else if (newer) text = "Доступна версия " + (str(latest.version) || latest.release_id);
+    else text = "Установлена последняя версия";
+    function write(id, value) { var node = self.$(id); if (node.textContent !== value) node.textContent = value; return node; }
+    var body = this.$("updates-body");
+    if (body.setAttribute) body.setAttribute("data-mode", absent ? "absent" : "ready");
+    write("update-current", absent ? "без автообновления" : current || "не определена");
+    var state = this.$("update-state"), changed = state.textContent !== text;
+    write("update-state", text);
+    if (state.parentElement) state.parentElement.setAttribute("data-tone", tone);
+    var lamp = this.$("update-lamp");
+    if (lamp) lamp.setAttribute("data-tone", tone || (action || newer ? "live" : !absent && s.check_ok === true ? "ok" : "idle"));
+    if (changed && !this.doc.hidden && Motion.on()) {
+      if (global.R2oPanelMotion) global.R2oPanelMotion.reveal(state);
+    }
+    write("update-reason", reason).hidden = !reason;
+    write("update-checked", num(s.checked_utc) > 0 ? "проверено " + localTime(num(s.checked_utc) * 1000) : "проверки ещё не было");
+    this.$("update-release").hidden = !newer;
+    var empty = this.$("update-empty");
+    if (empty) {
+      empty.hidden = !!newer || action === "install";
+      empty.textContent = absent ? "Автообновление не подключено. Эта установка обновляется командой установки."
+        : s.never ? "Проверьте обновления, чтобы увидеть описание нового выпуска."
+          : "Новых выпусков нет. Установленная версия актуальна.";
+    }
+    write("update-version", newer ? "Что изменилось в " + (str(latest.version) || latest.release_id) : "");
+    var install = this.$("update-install");
+    install.hidden = !newer;
+    install.disabled = !!action || absent;
+    write("update-install", failedInstall ? "Повторить установку" : "Установить сейчас");
+    this.$("update-check").disabled = !!action || absent;
+    this.$("update-check").setAttribute("data-variant", "ghost");
+    write("update-warning", "Службы кратковременно перезапустятся. Закрытие вкладки не отменяет установку.").hidden = !newer;
+    var stages = ["Загрузка и проверка выпуска", "Проверка пакета", "Активация версии", "Запуск и проверка служб"];
+    var progress = this.$("update-progress");
+    var rail = this.$("install-steps");
+    if (!rail) {
+      rail = el(this.doc, "ol", "install-steps");
+      rail.id = "install-steps";
+      rail.setAttribute("aria-label", "Этапы установки");
+      ["Загрузка", "Пакет", "Активация", "Запуск"].forEach(function (label) {
+        rail.appendChild(el(self.doc, "li", "", label));
+      });
+      progress.before(rail);
+      this.$("update-progress-text").setAttribute("role", "status");
+    }
+    var stage = s.install_stage;
+    if (action === "install" && pending && num(s.last_utc) < Math.floor(pending.at / 1000) - 5 &&
+        busy !== "installing" && busy !== "staging") stage = 0;
+    if (action === "install" && !Number.isInteger(stage)) stage = 0;
+    var showStage = Number.isInteger(stage) && stage >= 0 && stage <= stages.length;
+    progress.hidden = !showStage;
+    rail.hidden = !showStage;
+    Array.from(rail.children).forEach(function (item, index) {
+      item.dataset.phase = index < stage ? "done" : index === stage ?
+        (action === "install" ? "active" : "error") : "waiting";
+      if (showStage && index === stage && action === "install") item.setAttribute("aria-current", "step");
+      else item.removeAttribute("aria-current");
+    });
+    progress.max = stages.length;
+    progress.value = showStage ? stage : 0;
+    progress.setAttribute("aria-label", "Завершено этапов установки");
+    body.dataset.install = failedInstall && !action ? "error" : action || (stage === stages.length ? "done" : "idle");
+    var stepText = !showStage ? "" : stage === stages.length ? "4 из 4 · Службы запущены" :
+      (stage + 1) + " из 4 · " + stages[stage] +
+        (this.updateFailed && action === "install" ? " · ждём связи с роутером" : !action ? " · не завершён" : "");
+    var phaseLabel = {
+      check: "Проверка подписанного каталога", download: "Загрузка архива",
+      verify: "Проверка подписи, SHA-256 и ABI", stage: "Подготовка выпуска",
+      migrate: "Проверка форматов данных", activate: "Переключение версии",
+      health: "Проверка готовности служб", commit: "Фиксация установленной версии"
+    }[s.phase];
+    if (action === "install" && phaseLabel) stepText = phaseLabel;
+    var transfer = s.transfer;
+    if (action === "install" && busy === "staging" && transfer && num(transfer.total) > 0) {
+      var percent = Math.min(100, Math.floor(100 * num(transfer.bytes) / num(transfer.total)));
+      progress.max = 100;
+      progress.value = percent;
+      progress.setAttribute("aria-label", "Загружено процентов");
+      stepText = "Загрузка · " + percent + "% · " + str(transfer.source)
+        + (num(transfer.speed) > 0 ? " · " + telegramBytes(transfer.speed) + "/с" : "")
+        + (num(transfer.eta) > 0 ? " · осталось " + duration(transfer.eta * 1000) : "");
+    }
+    write("update-progress-text", stepText).hidden = !showStage;
+    this.$("update-cancel").hidden = busy !== "staging";
+    var describedRelease = this.renderUpdateSelection(s, action, write);
+    var notes = str(describedRelease && describedRelease.notes) || "Описание изменений не опубликовано.";
+    if (global.R2oMarkdown) global.R2oMarkdown.render(this.$("update-notes-text"), notes);
+    else write("update-notes-text", notes);
+
+    var auto = this.$("update-auto");
+    if (!(pending && /^auto-/.test(pending.action))) auto.checked = !absent && s.auto !== false;
+    auto.disabled = absent || !!action || !!pending;
+    var schedule = absent ? "Станет доступно, когда автообновление будет подключено" :
+      "Ставит новые выпуски в 03:00–05:00 по времени роутера" + (s.auto === false ? " · выключено: ночью только проверка" : "");
+    write("update-schedule", schedule);
+    var result = !absent && num(s.last_utc) > 0 && str(s.last_message) ?
+      "Последний результат: " + str(s.last_message) + " · " + localTime(num(s.last_utc) * 1000) : "";
+    write("update-result", result).hidden = !result;
+    var nav = write("nav-updates", absent ? "" : newer ? "новая" : action ? "…" : tone ? "!" : "");
+    nav.setAttribute("data-tone", tone || "idle");
+    var meta = this.$("updates-meta");
+    if (meta) {
+      var metaKey = JSON.stringify([absent, current, newer, str(latest && latest.version), tone, action]);
+      if (meta.__r2oKey !== metaKey) {
+        meta.__r2oKey = metaKey;
+        meta.replaceChildren();
+        var chip = el(this.doc, "span", "meta-chip", absent ? "без автообновления" : "версия " + (current || "—"));
+        if (newer) { chip.setAttribute("data-tone", "live"); chip.textContent = "доступна " + (str(latest.version) || latest.release_id); }
+        if (tone) chip.setAttribute("data-tone", tone);
+        meta.appendChild(chip);
+      }
+    }
+    if (this.m) this.renderOverview(this.m);
+  };
+
+  App.prototype.renderUpdateSelection = function (s, action, write) {
+    var releases = this.updateCatalog || [], target = this.$("update-target"), source = this.$("update-source");
+    var previous = str(s.previous), history = Array.isArray(s.history) ? s.history : [];
+    var current = releases.find(function (release) { return release.release_id === s.current; });
+    var latest = s.latest || {};
+    var available = releases.find(function (release) { return release.release_id === latest.release_id; });
+    if (current) write("update-current", current.title || current.version);
+    if (available || latest.release_id) {
+      write("update-checked", "Последняя: " + (latest.title || latest.version || latest.release_id)
+        + (num(s.checked_utc) ? " · проверено " + localTime(num(s.checked_utc) * 1000) : ""));
+    }
+    var previousRelease = releases.find(function (release) { return release.release_id === previous; });
+    write("update-previous", previous ? "Предыдущая: " + (previousRelease ? previousRelease.title || previous : previous) : "").hidden = !previous;
+    var rollback = this.$("update-rollback");
+    rollback.hidden = !previous;
+    rollback.disabled = !!action;
+    this.$("update-selection").hidden = !releases.length;
+    if (releases.length) {
+      var options = releases.map(function (release) {
+        return [release.release_id, (release.title || release.version || release.release_id)
+          + (release.release_id === s.current ? " · текущий" : "")];
+      });
+      this.updateOptions(target, options);
+      var chosen = releases.find(function (release) { return release.release_id === target.value; }) || releases[0];
+      var labels = { github: "GitHub", r2: "Зеркало R2O", "gh-proxy": "gh-proxy.com", ghproxy: "ghproxy.net", ghfast: "ghfast.top" };
+      var sources = (chosen.sources || []).filter(function (name) { return Object.hasOwn(labels, name); });
+      this.updateOptions(source, [["auto", "Автоматически"]].concat(sources.map(function (name) { return [name, labels[name]]; })));
+      write("update-target-meta", [chosen.version, chosen.created_utc && localTime(chosen.created_utc * 1000),
+        chosen.commit && chosen.commit, chosen.size && telegramBytes(chosen.size), chosen.architecture].filter(Boolean).join(" · "));
+      this.$("update-selected").disabled = !!action || chosen.release_id === s.current;
+      target.disabled = !!action;
+      source.disabled = !!action;
+      this.$("update-release").hidden = false;
+      write("update-version", "Изменения в " + (chosen.title || chosen.version || chosen.release_id));
+    }
+    this.$("update-history").hidden = !history.length;
+    var list = this.$("update-history-list"), key = JSON.stringify(history);
+    if (list.__r2oKey !== key) {
+      list.__r2oKey = key;
+      var doc = this.doc;
+      list.replaceChildren.apply(list, history.slice().reverse().map(function (item) {
+        return el(doc, "li", "upd-meta", localTime(item.utc * 1000) + " · " + item.release_id + " · " + item.message);
+      }));
+    }
+    return chosen || latest;
+  };
+
+  App.prototype.updateOptions = function (select, options) {
+    var key = JSON.stringify(options), value = select.value, doc = this.doc;
+    if (select.__r2oKey === key) return;
+    select.__r2oKey = key;
+    select.replaceChildren.apply(select, options.map(function (item) {
+      var option = el(doc, "option", "", item[1]);
+      option.value = item[0];
+      return option;
+    }));
+    if (options.some(function (item) { return item[0] === value; })) select.value = value;
+  };
+
+  App.prototype.telegramState = function (m) {
+    if (!m) return "stopped";
+    var snap = m.snap, stats = snap.telegram_stats;
+    var st = TG[snap.telegram_status] ? snap.telegram_status : (snap.telegram_configured ? "stopped" : "not_configured");
+    var routeFailure = (st === "connected" || st === "local") && stats && global.R2oTelegramFlow &&
+      global.R2oTelegramFlow.hasCurrentRouteFailure(stats);
+    return routeFailure ? "unavailable" : st;
+  };
+
+  App.prototype.renderOverview = function (m) {
+    var doc = this.doc;
+    var metrics = this.$("overview-metrics");
+    if (!metrics) return;
+    var st = this.telegramState(m);
+    var info = TG[st] || TG.stopped;
+    var stages = list(m.snap.stages);
+    var broken = stages.filter(function (stage) { return !stage.built; }).length;
+    var update = this.updateStatus || {};
+    var newer = update.latest && update.latest.release_id && update.latest.release_id !== str(update.current);
+    var bindings = 0;
+    m.boxes.forEach(function (box) { bindings += list(box.bindings).length; });
+    var services = this.$("overview-services");
+    if (services) {
+      var updateState = newer ? "доступна " + (str(update.latest.version) || update.latest.release_id) :
+        update.absent ? "не подключено" : update.never || !update.checked_utc ? "не проверялось" : "актуальна";
+      var updateTone = newer ? "live" : update.check_ok === false || update.last_ok === false ? "warn" : "";
+      var diagState = broken ? "требует внимания" : "цепочка собрана";
+      var serviceKey = JSON.stringify([st, info.word, updateState, updateTone, broken, m.snap.telegram_stats]);
+      if (services.__r2oKey !== serviceKey) {
+        services.__r2oKey = serviceKey;
+        services.replaceChildren();
+        [
+          { route: "telegram", icon: "i-telegram", title: "Telegram-прокси", note: info.note, state: info.word, tone: st === "connected" || st === "local" ? "live" : info.lamp === "bad" ? "bad" : info.lamp === "warn" ? "warn" : "" },
+          { route: "updates", icon: "i-updates", title: "Обновления", note: updateState, state: newer ? "новая" : "проверка", tone: updateTone },
+          { route: "diagnostics", icon: "i-diagnostics", title: "Диагностика", note: broken ? count(broken, "звено", "звена", "звеньев") + " без подтверждения" : "все звенья на месте", state: broken ? "!" + broken : "ок", tone: broken ? "warn" : "ok" }
+        ].forEach(function (item) {
+          var card = el(doc, "a", "service-card");
+          card.href = "#" + item.route;
+          if (item.tone) card.setAttribute("data-tone", item.tone);
+          var icon = el(doc, "span", "service-icon");
+          var svg = doc.createElementNS(SVG, "svg");
+          svg.setAttribute("viewBox", "0 0 24 24");
+          svg.setAttribute("aria-hidden", "true");
+          var use = doc.createElementNS(SVG, "use");
+          use.setAttribute("href", "#" + item.icon);
+          svg.appendChild(use);
+          icon.appendChild(svg);
+          var copy = el(doc, "span", "service-copy");
+          add(copy, el(doc, "strong", "", item.title), el(doc, "small", "", item.note));
+          var state = el(doc, "span", "service-state", item.state);
+          var arrow = doc.createElementNS(SVG, "svg");
+          arrow.setAttribute("class", "service-arrow");
+          arrow.setAttribute("viewBox", "0 0 24 24");
+          arrow.setAttribute("aria-hidden", "true");
+          var arrowUse = doc.createElementNS(SVG, "use");
+          arrowUse.setAttribute("href", "#i-arrow");
+          arrow.appendChild(arrowUse);
+          add(card, icon, copy, state, arrow);
+          services.appendChild(card);
+        });
+      }
+    }
+
+    var catalog = this.$("overview-catalog");
+    if (catalog) {
+      var catalogKey = JSON.stringify([m.groups.length, m.boxes.length, bindings, m.k.catalog_at]);
+      if (catalog.__r2oKey !== catalogKey) {
+        catalog.__r2oKey = catalogKey;
+        catalog.replaceChildren();
+        var grid = el(doc, "dl", "catalog-grid");
+        var catalogAt = parseTime(m.k.catalog_at);
+        var catalogAge = catalogAt ? this.serverNow() - catalogAt : null;
+        var catalogAgeText = catalogAge === null ? "—"
+          : catalogAge < 45000 ? "сейчас"
+            : catalogAge < 3600000 ? Math.max(1, Math.round(catalogAge / 60000)) + " мин"
+              : Math.round(catalogAge / 3600000) + " ч";
+        [
+          ["Семейства", String(m.groups.length)],
+          ["Коробки", String(m.boxes.length)],
+          ["Цели", String(bindings)],
+          ["Обновлён", catalogAgeText]
+        ].forEach(function (item) {
+          var cell = el(doc, "div", "catalog-cell");
+          add(cell, el(doc, "dt", "", item[0]), el(doc, "dd", "", item[1]));
+          grid.appendChild(cell);
+        });
+        var actions = el(doc, "div", "catalog-actions");
+        var link = el(doc, "a", "catalog-link");
+        link.href = "#boxes";
+        link.title = "Семейства / коробки";
+        add(link, el(doc, "span", "", "Обходы"),
+          el(doc, "span", "", m.groups.length + " / " + m.boxes.length));
+        actions.appendChild(link);
+        catalog.append(grid, actions);
+      }
+    }
+
+    var workload = this.$("workload-meta");
+    if (workload) {
+      var text = m.hunting ? (m.hunting - m.queued.length) + " в работе" + (m.queued.length ? " · " + m.queued.length + " ждут" : "") : "очередь пуста";
+      var now = this.serverNow();
+      var recent = m.running.some(function (s) {
+        var at = searchResultTime(s);
+        return at && now - at < SEARCH_RESULT_MS;
+      });
+      if (!m.hunting && recent) text = "Последние результаты";
+      if (workload.textContent !== text) workload.textContent = text;
+    }
+    var tm = this.$("telegram-meta");
+    if (tm) {
+      var metaWord = st === "local" ? "Работает"
+        : st === "connected" ? "Подключён"
+          : st === "firewall_error" ? "Ошибка firewall"
+          : st === "connecting" ? "Подключение"
+            : st === "unavailable" ? "Нет маршрута" : info.word;
+      var tgKey = JSON.stringify([st, metaWord]);
+      if (tm.__r2oKey !== tgKey) {
+        tm.__r2oKey = tgKey;
+        tm.replaceChildren();
+        var chip = el(doc, "span", "meta-chip", metaWord);
+        chip.setAttribute("data-tone", st === "connected" || st === "local" ? "live" : info.lamp === "bad" ? "bad" : info.lamp === "warn" ? "warn" : "");
+        tm.appendChild(chip);
+      }
+    }
+  };
+
+  App.prototype.serverNow = function () {
+    var taken = this.status && parseTime(this.status.snapshot && this.status.snapshot.taken);
+    return taken ? taken + (Date.now() - this.received) : Date.now();
+  };
+
+  var CONTROL_RESULT = {
+    done: { tone: "ok", text: "Команда службы выполнена." },
+    failed: { tone: "bad", text: "Команда службы завершилась ошибкой." },
+    timeout: { tone: "bad", text: "Команда службы не завершилась вовремя и была прервана." }
+  };
+
+  App.prototype.render = function () {
+    var m = model(this.status, this.received, Date.now());
+    var cs = str(m.snap.control_state);
+    if (cs !== "running") this.engineCommand = null;
+    if (this.lastControl === "running" && CONTROL_RESULT[cs]) {
+      this.flash = { tone: CONTROL_RESULT[cs].tone, text: CONTROL_RESULT[cs].text, what: this.lastAction || "", at: Date.now() };
+    }
+    this.lastControl = cs;
+    this.m = m;
+    this.renderMast(m);
+    this.renderNotice();
+    this.renderNow(m);
+    this.renderRecipes(m);
+    this.renderCatalog(false);
+    this.renderTelegram(m);
+    this.renderDnsProtection(m);
+    this.renderMetaProtection(m);
+    this.renderDiagnostics(m);
+    this.renderOverview(m);
+    this.renderNav(m);
+    if (!this.arrived) {
+      this.arrived = true;
+      if (Motion.on()) {
+        var d = this.doc;
+        var rows = [].slice.call(d.querySelectorAll("#searches > li")).slice(0, 4);
+        var cells = [].slice.call(d.querySelectorAll(".slot-cell"));
+        var intro = Motion.g.timeline({ defaults: { ease: "power4.out", clearProps: "transform,opacity,visibility" } })
+          .from("#now-title", { y: 22, autoAlpha: 0, duration: 0.45 })
+          .from("#now-lede", { y: 10, autoAlpha: 0, duration: 0.35 }, "-=0.32");
+        if (cells.length) intro.from(cells, { scale: 0.3, autoAlpha: 0, duration: 0.36, stagger: 0.045, ease: "back.out(2.4)" }, "-=0.38");
+        if (rows.length) intro.from(rows, { y: 12, autoAlpha: 0, duration: 0.35, stagger: 0.05 }, "-=0.22");
+      }
+    }
+  };
+
+  /* ─── Мачта ─── */
+
+  App.prototype.renderMast = function (m) {
+    var host = this.$("host");
+    host.textContent = str(m.snap.panel_listen);
+    this.updateTitle();
+    this.renderActions();
+  };
+
+  App.prototype.renderEngineStatus = function (m) {
+    var state = this.$("engine-state");
+    var lamp = state.querySelector(".lamp");
+    var transition = ENGINE_TRANSITIONS[this.pending || this.engineCommand];
+    var text = state.querySelector(".mast-state-text");
+    var label = this.failed ? "Статус движка неизвестен" : transition || m.state;
+    var detail = this.failed ? "" : m.stateDetail;
+    lamp.setAttribute("data-tone", this.failed ? "warn" : transition ? "live" : m.lamp);
+    var stateKey = label + "|" + detail;
+    if (text.__r2oKey !== stateKey) {
+      text.__r2oKey = stateKey;
+      if (detail) text.replaceChildren(this.doc.createTextNode(label + " "), el(this.doc, "small", "", detail));
+      else text.textContent = label;
+    }
+  };
+
+  App.prototype.renderActions = function () {
+    var doc = this.doc, m = this.m;
+    var box = this.$("engine-actions");
+    if (!m) return;
+    this.renderEngineStatus(m);
+    var snap = m.snap;
+    var busy = snap.control_state === "running" || !!this.pending;
+    var key = JSON.stringify([snap.controls_enabled, m.engine, busy, this.pending, this.armed, snap.mode]);
+    if (box.__r2oKey === key) return;
+    box.__r2oKey = key;
+    var focused = doc.activeElement && box.contains(doc.activeElement) ? doc.activeElement.getAttribute("data-control") : null;
+    var buttons = [];
+    if (!snap.controls_enabled) {
+      buttons.push(el(doc, "span", "tag", "Управление отключено в конфигурации"));
+    } else {
+      if (m.engine) {
+        if (this.armed === "stop") {
+          buttons.push(this.button("stop", "Остановить движок?", "stop", "confirm", busy));
+          buttons.push(this.button("cancel", "Отмена", null, "ghost", false));
+        } else {
+          /* «Очистить подобранное» стоит там, где прежде была «Восстановить
+             правила»: правила и без кнопки ставит сторож (S99r2o heal каждые
+             60 с), а снять найденное замером руками было нечем. Вариант
+             danger, и нажатие само ничего не делает — спрашивает диалог. */
+          buttons.push(this.button("clear-found", "Очистить подобранное", "erase", "danger", busy, "Очистить"));
+          buttons.push(this.button("restart", "Перезапустить", "restart", null, busy));
+          buttons.push(this.button("stop", "Остановить", "stop", "danger", busy));
+        }
+      } else {
+        buttons.push(this.button("start", "Запустить движок", "play", "primary", busy || snap.mode === "off"));
+      }
+    }
+    var flipState = Motion.on() && Motion.Flip && box.children.length ? Motion.Flip.getState(box.children) : null;
+    var oldIcons = {};
+    for (var oi = 0; oi < box.children.length; oi++) {
+      var op = box.children[oi].querySelector && box.children[oi].querySelector("svg path");
+      if (op) oldIcons[box.children[oi].getAttribute("data-flip-id")] = op.getAttribute("d");
+    }
+    box.replaceChildren.apply(box, buttons);
+    if (flipState) {
+      /* Кнопки перетекают: «Остановить» ↔ «Остановить движок?», «стоп» ↔ «запуск». */
+      Motion.track(Motion.Flip.from(flipState, {
+        targets: box.children, duration: 0.25, ease: "power3.inOut", scale: false, simple: true,
+        onEnter: function (els) { return Motion.g.fromTo(els, { autoAlpha: 0, scale: 0.85 }, { autoAlpha: 1, scale: 1, duration: 0.35, clearProps: "transform,opacity,visibility" }); }
+      }));
+      if (global.MorphSVGPlugin) {
+        for (var ni = 0; ni < box.children.length; ni++) {
+          var np = box.children[ni].querySelector && box.children[ni].querySelector("svg path");
+          var was = oldIcons[box.children[ni].getAttribute("data-flip-id")];
+          if (np && was && was !== np.getAttribute("d")) Motion.g.from(np, { morphSVG: was, duration: 0.3, ease: "power2.inOut" });
+        }
+      }
+    }
+    if (focused) {
+      var again = box.querySelector('[data-control="' + focused + '"]') || box.querySelector("button");
+      if (again) again.focus();
+    }
+  };
+
+  App.prototype.button = function (action, label, iconName, variant, disabled, shortLabel) {
+    var self = this, doc = this.doc;
+    var b = el(doc, "button", "btn");
+    b.type = "button";
+    b.setAttribute("data-control", action);
+    b.setAttribute("data-flip-id", action === "start" || action === "stop" ? "power" : action);
+    if (variant) b.setAttribute("data-variant", variant);
+    if (this.pending === action) b.setAttribute("data-busy", "true");
+    if (iconName) add(b, icon(doc, this.pending === action ? "restart" : iconName));
+    if (shortLabel) {
+      add(b, el(doc, "span", "btn-label-long", label));
+      b.setAttribute("aria-label", label);
+    } else {
+      add(b, el(doc, "span", "", label));
+    }
+    b.setAttribute("aria-label", label);
+    b.title = label;
+    if (disabled) b.disabled = true;
+    b.addEventListener("click", function () { self.act(action); });
+    return b;
+  };
+
+  var META_PRODUCTS = {
+    facebook: "Facebook", instagram: "Instagram", whatsapp: "WhatsApp", messenger: "Messenger",
+    threads: "Threads", quest: "Meta Quest", fbcdn: "Meta CDN"
+  };
+
+  function bindMetaSwitch(button, app) {
+    var track = button.querySelector(".meta-switch-track"), grip, skipClick = false;
+    function usable() { return !button.disabled && button.getAttribute("aria-disabled") !== "true"; }
+    function toggle() { if (usable()) app.act(button.dataset.control); }
+    function finish() {
+      grip = null;
+      track.style.removeProperty("--meta-progress");
+      button.removeAttribute("data-held");
+    }
+    button.addEventListener("pointerdown", function (event) {
+      if (!usable() || grip || event.button !== 0) return;
+      skipClick = false;
+      grip = { id: event.pointerId, start: event.clientX, rect: track.getBoundingClientRect() };
+      button.setPointerCapture(event.pointerId);
+    });
+    button.addEventListener("pointermove", function (event) {
+      if (!grip || event.pointerId !== grip.id) return;
+      if (!grip.moved && Math.abs(event.clientX - grip.start) < (event.pointerType === "touch" ? 8 : 4)) return;
+      grip.moved = true;
+      grip.position = Math.max(0, Math.min(1, (event.clientX - grip.rect.left) / grip.rect.width));
+      button.setAttribute("data-held", "");
+      track.style.setProperty("--meta-progress", grip.position);
+    });
+    button.addEventListener("pointerup", function (event) {
+      if (!grip || event.pointerId !== grip.id) return;
+      var checked = button.getAttribute("aria-checked") === "true";
+      var changed = grip.moved && (grip.position > .5) !== checked;
+      skipClick = grip.moved;
+      finish();
+      if (changed) toggle();
+    });
+    button.addEventListener("lostpointercapture", finish);
+    button.addEventListener("keydown", function (event) {
+      if (!grip || event.key !== "Escape") return;
+      button.releasePointerCapture(grip.id);
+      skipClick = true;
+      finish();
+    });
+    button.addEventListener("click", function (event) {
+      if (!skipClick || event.detail === 0) toggle();
+      skipClick = false;
+    });
+  }
+
+  function showMetaSwitch(button, value, available, busy, action) {
+    var checked = String(value), previous = button.getAttribute("aria-checked");
+    button.setAttribute("aria-checked", checked);
+    button.setAttribute("aria-disabled", String(busy));
+    button.disabled = !available;
+    button.dataset.control = action;
+    if (previous !== checked && Motion.on()) {
+      Motion.g.fromTo(button.querySelector(".meta-switch-thumb"), { scaleX: 1.23, scaleY: .82 }, {
+        scaleX: 1, scaleY: 1, duration: .34, ease: "back.out(2)", overwrite: true, clearProps: "transform"
+      });
+    }
+  }
+
+  function metaFamilyCard(doc, app, key) {
+    var card = el(doc, "div", "meta-unit");
+    var details = el(doc, "details", "meta-details meta-family card");
+    var head = el(doc, "summary", "meta-family-head");
+    var brand = el(doc, "span", "meta-icon"), copy = el(doc, "span", "meta-copy");
+    var title = el(doc, "strong", "", META_PRODUCTS[key]);
+    var subtitle = el(doc, "span", "meta-subtitle");
+    var score = el(doc, "span", "meta-score");
+    var chevron = icon(doc, "chevron"), body = el(doc, "div", "meta-detail-body");
+    var button = el(doc, "button", "meta-switch meta-switch-small");
+    button.type = "button";
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-label", "Защита " + META_PRODUCTS[key]);
+    add(button, add(el(doc, "span", "meta-switch-track"), el(doc, "span", "meta-switch-thumb")));
+    button.firstElementChild.setAttribute("aria-hidden", "true");
+    bindMetaSwitch(button, app);
+    card.dataset.family = key;
+    brand.setAttribute("aria-hidden", "true");
+    add(brand, key === "fbcdn" ? icon(doc, "boxes") : el(doc, "span", "meta-mark meta-mark-" + key));
+    title.setAttribute("translate", "no");
+    chevron.setAttribute("class", "meta-chevron");
+    add(head, brand, add(copy, title, subtitle), chevron);
+    add(card, add(details, head, body), button);
+    return { card: card, details: details, subtitle: subtitle, score: score, body: body, button: button };
+  }
+
+  App.prototype.renderMetaProtection = function (m) {
+    var doc = this.doc, self = this, button = this.$("meta-protection-switch");
+    if (!button) return;
+    var snapshot = m ? m.snap : {}, status = snapshot.meta_protection || {}, enabled = status.enabled === true;
+    var known = typeof status.enabled === "boolean", available = known && snapshot.controls_enabled && !this.failed;
+    var busy = !!this.pending || snapshot.control_state === "running";
+    var saving = this.pending && /^meta[-/]/.test(this.pending);
+    var disabled = list(status.disabled_products);
+    if (!this.metaCards) {
+      this.metaCards = {};
+      bindMetaSwitch(button, this);
+      Object.keys(META_PRODUCTS).forEach(function (key) {
+        var view = metaFamilyCard(doc, self, key);
+        self.metaCards[key] = view;
+        self.$(key === "fbcdn" ? "meta-protection-cdn" : "meta-protection-families").append(view.card);
+      });
+    }
+    showMetaSwitch(button, enabled, available, busy, enabled ? "meta-protection-off" : "meta-protection-on");
+    var summary = this.failed ? "Нет связи с панелью" : !known ? "Нет данных контроллера"
+      : saving ? "Сохраняем настройку…"
+      : !enabled ? "Защита выключена" : !status.running ? "Планировщик остановлен"
+      : status.error ? "Проверка завершилась с ошибкой"
+      : status.checked_at ? "Защита включена" : "Первая проверка…";
+    var state = this.$("meta-protection-state"), lamp = this.$("meta-protection-lamp");
+    if (state.textContent !== summary) state.textContent = summary;
+    lamp.dataset.tone = saving ? "live" : !enabled ? "" : this.failed || !status.running || status.error ? "warn" : status.checked_at ? "ok" : "live";
+    this.$("meta-protection-families").hidden = !enabled;
+    this.$("meta-protection-infrastructure").hidden = !enabled;
+    if (!enabled) return;
+    var rows = list(status.families), searches = list(status.searches);
+    var checked = function (epoch) { return epoch ? new Date(epoch * 1000).toLocaleString() : "Ещё не проверено"; };
+    var metric = function (stats, label, value) { stats.append(el(doc, "dt", "", label), el(doc, "dd", "", value)); };
+    Object.keys(this.metaCards).forEach(function (key) {
+      var view = self.metaCards[key];
+      var active = disabled.indexOf(key) === -1;
+      showMetaSwitch(view.button, active && known, available, busy, "meta-product/" + key + "/" + (active ? "off" : "on"));
+      var row = rows.find(function (family) { return family.product === key; }) || {};
+      var jobs = searches.filter(function (search) { return search.product === key; });
+      var signature = JSON.stringify([row, jobs, known, enabled, active]);
+      if (view.signature === signature) return;
+      view.signature = signature;
+      var total = row.checked || 0, verified = row.verified_domains || 0;
+      var tone = !active || !enabled || !total ? "" : verified === total ? "ok" : verified ? "warn" : "bad";
+      view.details.dataset.tone = tone;
+      view.subtitle.textContent = !known ? "Нет данных" : !active ? "Защита выключена"
+        : !enabled ? "Общая защита выключена"
+        : tone === "ok" ? "TLS подтверждён" : tone === "warn" ? "TLS частично"
+        : tone === "bad" ? "TLS не подтверждён" : "Нет проверок";
+      if (tone) {
+        view.score.textContent = verified + "/" + total;
+        view.subtitle.append(" ", view.score);
+      }
+      var stats = el(doc, "dl");
+      metric(stats, "Домены / в трафике", (row.domains || 0) + " / " + (row.observed || 0));
+      metric(stats, "Защищённый DNS", (row.dns_ok || 0) + " / " + total);
+      metric(stats, "Подтверждены IPv4 / IPv6", (row.ipv4 || 0) + " / " + (row.ipv6 || 0));
+      metric(stats, "IP без подтверждения", row.unverified || 0);
+      if (enabled && active) metric(stats, "DNS-записи R2O", row.pinned || 0);
+      var records = el(doc, "ul", "meta-records");
+      list(row.sample).forEach(function (item) {
+        var address = item.address || {};
+        add(records, add(el(doc, "li"), el(doc, "strong", "", item.host),
+          " · " + [address.ip, address.asn && "AS" + address.asn, address.result].filter(Boolean).join(" · ")));
+      });
+      jobs.forEach(function (job) {
+        add(records, add(el(doc, "li"), el(doc, "strong", "", job.host),
+          " · " + ["Discovery", job.phase, job.plan, job.application, job.last_result].filter(Boolean).join(" · ")));
+      });
+      if (view.details.__foldMotion) view.details.__foldMotion.progress(1);
+      view.body.replaceChildren(stats, el(doc, "p", "", "Последняя проверка · " + checked(row.checked_at)));
+      if (row.local_dns) add(view.body, el(doc, "p", "", "Локальный DNS · " + row.local_dns.host + " · " + row.local_dns.status));
+      if (row.last_failure) add(view.body, el(doc, "p", "", "Последний сбой · " +
+        row.last_failure.host + " · " + row.last_failure.detail + " · " + checked(row.last_failure.at)));
+      if (records.childElementCount) add(view.body, records);
+    });
+    var sources = this.$("meta-protection-sources"), feed = list(status.sources);
+    var sourcesKey = JSON.stringify([feed, Math.floor(Date.now() / 3600000)]);
+    if (sourcesKey === this.metaSourcesKey) return;
+    this.metaSourcesKey = sourcesKey;
+    this.$("meta-protection-source-count").textContent = feed.length
+      ? count(feed.length, "источник", "источника", "источников") : "Списки ещё не загружены";
+    var sourceDetails = sources.parentElement;
+    if (sourceDetails.__foldMotion) sourceDetails.__foldMotion.progress(1);
+    sources.replaceChildren.apply(sources, feed.map(function (source) {
+      var stale = source.synced_at && Date.now() / 1000 - source.synced_at > 86400;
+      return add(el(doc, "li"), el(doc, "strong", "", source.id), el(doc, "div", "", [
+        source.synced_at ? checked(source.synced_at) : "Синхронизации ещё не было",
+        count(source.entries || 0, "запись", "записи", "записей"),
+        stale && "Данные устарели", source.error, source.sha256 && "SHA-256 " + source.sha256.slice(0, 12)
+      ].filter(Boolean).join(" · ")));
+    }));
+    if (!sources.childElementCount) sources.append(el(doc, "li", "", "Списки ещё не загружены."));
+  };
+
+  var ENDPOINTS = {
+    start: "start", stop: "stop", restart: "restart", "clear-found": "clear-found",
+    "telegram-enable": "telegram-enable", "telegram-disable": "telegram-disable",
+    "telegram-check": "telegram-check",
+    "telegram-check-extended": "telegram-check-extended",
+    "meta-protection-on": "meta-protection-on", "meta-protection-off": "meta-protection-off"
+  };
+
+  /* ОПЕРАЦИИ, КОТОРЫЕ СПРАШИВАЮТ ДИАЛОГОМ.
+     Второго нажатия кнопки (приём «Остановить движок?») здесь мало: то
+     нажатие защищает от промаха, а здесь надо сказать, ЧТО именно исчезнет и
+     что обратно это не вернуть. В подпись кнопки такой текст не влезает. */
+  var CONFIRM = {
+    "clear-found": {
+      title: "Очистить подобранное?",
+      text: "Будут удалены планы, привязки и история Discovery. "
+          + "Подбор начнётся заново. Пользовательские настройки сохранятся.",
+      yes: "Очистить"
+    }
+  };
+
+  /* Спрашивает и зовёт done() только на согласие. Нативный <dialog> даёт Esc,
+     ::backdrop и ловушку фокуса; где его нет — обычный confirm(), потому что
+     необратимая операция обязана спросить ХОТЬ ЧЕМ-ТО, а не пройти молча. */
+  App.prototype.ask = function (what, done) {
+    var doc = this.doc, dlg = this.$("ask");
+    if (!dlg || typeof dlg.showModal !== "function") {
+      if (this.win.confirm(what.title + "\n\n" + what.text)) done();
+      return;
+    }
+    var title = this.$("ask-title"), text = this.$("ask-text");
+    if (title) title.textContent = what.title;
+    if (text) text.textContent = what.text;
+    var yes = dlg.querySelector('[data-ask="yes"]');
+    var no = dlg.querySelector('[data-ask="no"]');
+    if (yes) yes.replaceChildren(doc.createTextNode(what.yes));
+    var agreed = false;
+    function close() { agreed = false; dlg.close(); }
+    function accept() { agreed = true; dlg.close(); }
+    /* Слушатели снимаются на закрытии: диалог один на все операции, и
+       оставленный слушатель применил бы прошлое согласие к новой. */
+    function onClose() {
+      if (yes) yes.removeEventListener("click", accept);
+      if (no) no.removeEventListener("click", close);
+      dlg.removeEventListener("close", onClose);
+      if (agreed) done();
+    }
+    if (yes) yes.addEventListener("click", accept);
+    if (no) no.addEventListener("click", close);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+    if (no && no.focus) no.focus();   /* фокус на отказе, не на необратимом */
+  };
+
+  function normalizeWorkerInput(value) {
+    var domain = str(value).trim().toLowerCase();
+    if (!domain || domain.length > 253) return null;
+    var labels = domain.split("."), tld = labels[labels.length - 1];
+    if (labels.length < 2 || tld.length < 2 || !/[a-z]/.test(tld)) return null;
+    for (var i = 0; i < labels.length; i++) {
+      if (labels[i].length < 1 || labels[i].length > 63 ||
+          !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(labels[i])) return null;
+    }
+    return domain;
+  }
+
+  App.prototype.renderWorkerDialog = function () {
+    var dialog = this.workerDialog;
+    if (!dialog) return;
+    var listNode = dialog.querySelector("[data-worker-list]");
+    var input = dialog.querySelector("[data-worker-input]");
+    var addButton = dialog.querySelector("[data-worker-add]");
+    var saveButton = dialog.querySelector("[data-worker-save]");
+    var note = dialog.querySelector("[data-worker-note]");
+    var editable = !!(this.m && this.m.snap.controls_enabled) && !this.pending;
+    input.disabled = !editable || this.workerDomains.length >= 8;
+    addButton.disabled = !editable || this.workerDomains.length >= 8;
+    saveButton.disabled = !editable;
+    listNode.replaceChildren();
+    if (!this.workerDomains.length) {
+      listNode.appendChild(el(this.doc, "li", "tg-worker-empty", "Пока нет добавленных доменов"));
+    }
+    var self = this;
+    this.workerDomains.forEach(function (domain, index) {
+      var row = el(self.doc, "li", "tg-worker-row");
+      var name = el(self.doc, "span", "", domain);
+      var remove = el(self.doc, "button", "tg-worker-remove", "Удалить");
+      remove.type = "button";
+      remove.disabled = !editable;
+      remove.setAttribute("aria-label", "Удалить " + domain);
+      remove.addEventListener("click", function () {
+        self.workerDomains.splice(index, 1);
+        self.renderWorkerDialog();
+      });
+      row.append(name, remove);
+      listNode.appendChild(row);
+    });
+    if (note) {
+      note.textContent = this.m && !this.m.snap.controls_enabled
+        ? "Управление отключено в конфигурации. Список доступен только для просмотра."
+        : this.workerDomains.length >= 8 ? "Добавлено 8 из 8 доменов." : "Добавьте hostname Worker без схемы и пути.";
+    }
+  };
+
+  App.prototype.openTelegramWorkers = function () {
+    var self = this, doc = this.doc;
+    if (this.pending) return;
+    if (!this.workerDialog) {
+      var dialog = this.workerDialog = el(doc, "dialog", "tg-worker-dialog");
+      dialog.setAttribute("aria-labelledby", "tg-worker-title");
+      var heading = el(doc, "h2", "", "Мои Workers");
+      heading.id = "tg-worker-title";
+      var intro = el(doc, "p", "tg-worker-intro", "Добавьте до 8 доменов Cloudflare Worker. Настройки сохранятся и перезапустят только C11.");
+      var listNode = el(doc, "ul", "tg-worker-list");
+      listNode.setAttribute("data-worker-list", "");
+      var field = el(doc, "label", "tg-worker-field", "Домен Worker");
+      var input = el(doc, "input", "");
+      input.type = "text";
+      input.autocomplete = "url";
+      input.spellcheck = false;
+      input.placeholder = "my-worker.example.com";
+      input.setAttribute("data-worker-input", "");
+      field.appendChild(input);
+      var addButton = el(doc, "button", "btn", "Добавить домен");
+      addButton.type = "button";
+      addButton.setAttribute("data-worker-add", "");
+      var note = el(doc, "p", "tg-worker-note", "");
+      note.setAttribute("data-worker-note", "");
+      var message = el(doc, "p", "tg-worker-message", "");
+      message.setAttribute("aria-live", "polite");
+      var cancel = el(doc, "button", "btn", "Отмена");
+      cancel.type = "button";
+      var save = el(doc, "button", "btn", "Сохранить");
+      save.type = "button";
+      save.setAttribute("data-variant", "primary");
+      save.setAttribute("data-worker-save", "");
+      var footer = el(doc, "div", "tg-worker-footer");
+      footer.append(cancel, save);
+      dialog.append(heading, intro, listNode, field, addButton, note, message, footer);
+      doc.body.appendChild(dialog);
+      function addDomain() {
+        var domain = normalizeWorkerInput(input.value);
+        if (!domain) { message.textContent = "Введите корректный домен, например my-worker.example.com."; return; }
+        if (self.workerDomains.indexOf(domain) >= 0) { message.textContent = "Этот домен уже добавлен."; return; }
+        if (self.workerDomains.length >= 8) { message.textContent = "Можно добавить не больше 8 доменов."; return; }
+        self.workerDomains.push(domain);
+        input.value = "";
+        message.textContent = "";
+        self.renderWorkerDialog();
+        input.focus();
+      }
+      addButton.addEventListener("click", addDomain);
+      input.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") { event.preventDefault(); addDomain(); }
+      });
+      cancel.addEventListener("click", function () { dialog.close(); });
+      save.addEventListener("click", function () { self.saveTelegramWorkers(message); });
+    }
+    var dialog = this.workerDialog;
+    var message = dialog.querySelector(".tg-worker-message");
+    message.textContent = "Загружаем список…";
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    this.win.fetch("/api/telegram/workers", { cache: "no-store" })
+      .then(function (reply) {
+        return reply.json().then(function (body) {
+          if (!reply.ok || !Array.isArray(body.domains)) throw new Error(body.message || "Не удалось загрузить домены");
+          self.workerDomains = body.domains.slice(0, 8);
+          message.textContent = "";
+          self.renderWorkerDialog();
+        });
+      })
+      .catch(function (error) { message.textContent = str(error && error.message) || "Не удалось загрузить список Workers."; });
+  };
+
+  App.prototype.saveTelegramWorkers = function (message) {
+    var self = this;
+    if (this.pending || !(this.m && this.m.snap.controls_enabled)) return;
+    this.pending = "telegram-workers";
+    this.renderTelegram(this.m, true);
+    this.renderWorkerDialog();
+    this.win.fetch("/api/telegram/workers", {
+      method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domains: this.workerDomains })
+    }).then(function (reply) {
+      return reply.json().catch(function () { return {}; }).then(function (body) {
+        if (!reply.ok) throw new Error(str(body.message) || "Не удалось сохранить Workers.");
+        self.workerDialog.close();
+        self.flash = { tone: "info", text: str(body.message) || "Настройки Workers сохранены.", at: Date.now() };
+      });
+    }).catch(function (error) {
+      message.textContent = str(error && error.message) || "Не удалось сохранить список Workers.";
+    }).then(function () {
+      self.pending = null;
+      self.renderTelegram(self.m, true);
+      self.renderWorkerDialog();
+      self.renderNotice();
+      self.poll();
+      self.win.setTimeout(function () { self.poll(); }, 800);
+    });
+  };
+
+  /* Неудавшаяся команда — короткое покачивание её кнопки рядом с текстом ошибки. */
+  App.prototype.shake = function (action) {
+    if (!Motion.on()) return;
+    var b = this.doc.querySelector('[data-control="' + action + '"]');
+    if (b) Motion.g.fromTo(b, { x: 0 }, { x: 7, duration: 0.6, ease: global.CustomWiggle ? "r2oShake" : "power1.inOut", clearProps: "transform" });
+  };
+
+  App.prototype.act = function (action, confirmed) {
+    var self = this;
+    if (action === "telegram-workers") { this.openTelegramWorkers(); return; }
+    if (action === "cancel") { this.armed = null; this.renderActions(); return; }
+    if (CONFIRM[action] && !confirmed) {
+      if (this.pending) return;
+      this.ask(CONFIRM[action], function () { self.act(action, true); });
+      return;
+    }
+    if (action === "stop" && this.armed !== "stop") {
+      this.armed = "stop";
+      this.renderActions();
+      this.win.setTimeout(function () { if (self.armed === "stop") { self.armed = null; self.renderActions(); } }, 6000);
+      return;
+    }
+    this.armed = null;
+    var endpoint = ENDPOINTS[action] || (/^meta-product\/(facebook|instagram|whatsapp|messenger|threads|quest|fbcdn)\/(on|off)$/.test(action) ? action : null);
+    if (!endpoint || this.pending) return;
+    this.pending = action;
+    this.renderActions();
+    this.renderMetaProtection(this.m);
+    this.renderTelegram(this.m, true);
+    this.win.fetch("/api/control/" + endpoint, { method: "POST", cache: "no-store" })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (body) {
+          if (body.action) self.lastAction = str(body.action);
+          if (r.ok && ENGINE_TRANSITIONS[action]) self.engineCommand = action;
+          if (!r.ok) self.shake(action);
+          self.flash = {
+            tone: r.ok ? "info" : "bad",
+            text: str(body.message) || (r.ok ? "Команда принята" : "Команда не выполнена (HTTP " + r.status + ")"),
+            what: str(body.action),
+            at: Date.now()
+          };
+        });
+      })
+      .catch(function () {
+        self.shake(action);
+        self.flash = { tone: "bad", text: "Панель не ответила на команду. Состояние ниже — последнее полученное.", at: Date.now() };
+      })
+      .then(function () {
+        self.pending = null;
+        self.renderActions();
+        self.renderMetaProtection(self.m);
+        self.renderNotice();
+        self.poll();
+        self.win.setTimeout(function () { self.poll(); }, 800);
+      });
+  };
+
+  /* ─── Уведомление ─── */
+
+  App.prototype.renderNotice = function () {
+    var doc = this.doc, n = this.$("notice");
+    var parts = null, tone = null;
+    var now = Date.now();
+    var stale = this.lastOk && now - this.lastOk > STALE_MS;
+    doc.body.setAttribute("data-stale", String(!!(this.failed && (stale || !this.lastOk))));
+    if (this.failed && !this.lastOk) {
+      tone = "bad"; parts = [el(doc, "b", "", "Панель не получает состояние."), " Повторяем запрос каждые две секунды."];
+    } else if (this.failed && stale) {
+      tone = "bad";
+      parts = [el(doc, "b", "", "Нет ответа от панели."), " Показан снимок, полученный " + ago(now - this.lastOk) + "."];
+    } else if (this.m && this.m.snap.control_state === "running" && !(this.flash && now - this.flash.at < 1500)) {
+      tone = "info"; parts = [el(doc, "b", "", "Выполняется команда службы."), " Управление станет доступно, когда она завершится."];
+    } else if (this.flash && now - this.flash.at < 8000) {
+      tone = this.flash.tone;
+      parts = [this.flash.what ? el(doc, "b", "", this.flash.what + ".") : null, " " + this.flash.text];
+    } else if (this.m && this.m.snap.preview) {
+      tone = "info"; parts = [el(doc, "b", "", "Демонстрационные данные."), " Это локальный стенд, а не роутер."];
+    } else if (this.m && this.m.engine && !this.m.fresh) {
+      tone = "warn"; parts = [el(doc, "span", "", "Цифры в обзоре показаны по последнему полученному снимку.")];
+    }
+    if (!parts) {
+      if (n.hidden || n.__closing) return;
+      if (Motion.on()) {
+        n.__closing = true;
+        Motion.g.to(n, { height: 0, paddingTop: 0, paddingBottom: 0, autoAlpha: 0, duration: 0.3, ease: "power2.in", onComplete: function () {
+          n.__closing = false; n.hidden = true; n.replaceChildren(); Motion.g.set(n, { clearProps: "all" });
+        } });
+      } else { n.hidden = true; n.replaceChildren(); }
+      return;
+    }
+    var key = tone + "|" + parts.map(function (x) { return x && x.textContent !== undefined ? x.textContent : String(x); }).join("");
+    if (key === n.__r2oKey && !n.hidden && !n.__closing) return;
+    n.__r2oKey = key;
+    var appearing = n.hidden || n.__closing;
+    if (n.__closing) { Motion.g.killTweensOf(n); n.__closing = false; Motion.g.set(n, { clearProps: "all" }); }
+    n.hidden = false;
+    n.setAttribute("data-tone", tone);
+    n.replaceChildren();
+    add.apply(null, [n].concat(parts));
+    if (appearing && Motion.on()) Motion.g.from(n, { height: 0, paddingTop: 0, paddingBottom: 0, autoAlpha: 0, duration: 0.28, clearProps: "all" });
+  };
+
+  /* ─── Сейчас ─── */
+
+  App.prototype.renderNow = function (m) {
+    var doc = this.doc;
+    var title = this.$("now-title");
+    var unavailable = this.failed || m.engine && !m.fresh;
+    var headline = unavailable ? ["Состояние ", "неизвестно"] : m.headline;
+    var tone = unavailable ? "idle" : m.tone;
+    var key = JSON.stringify(headline);
+    if (title.__r2oKey !== key) {
+      var previous = title.__r2oKey;
+      title.__r2oKey = key;
+      title.replaceChildren(doc.createTextNode(headline[0]), el(doc, "em", "", headline[1]));
+      if (previous && discoveryMotion(title)) {
+        title.animate([{ opacity: .5, transform: "translateY(3px)" }, { opacity: 1, transform: "none" }],
+          { duration: 170, easing: "ease-out" });
+      }
+    }
+    title.dataset.tone = tone;
+    var lede = unavailable ? "Свежий снимок движка пока недоступен." : m.lede;
+    if (this.$("now-lede").textContent !== lede) this.$("now-lede").textContent = lede;
+    this.$("status-panel").dataset.tone = tone;
+    var current = unavailable || !m.engine || !m.linked ? null : m;
+    this.renderDiscoveryMetrics(current);
+
+    this.renderSearches(m);
+  };
+
+  function discoveryMotion(node) {
+    return !node.ownerDocument.hidden && !node.closest("[hidden]") &&
+      typeof node.animate === "function" && !global.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+
+  function searchKey(search) {
+    return JSON.stringify([search.target, search.family, search.transport, search.ip, search.port]);
+  }
+
+  var DISCOVERY_SLOT_GROUP = 6;
+  var DISCOVERY_SLOT_MAX = 64;
+
+  function animateDiscoverySlots(cells, before) {
+    cells.forEach(function (cell) {
+      if (cell.__layout) {
+        cell.__layout.cancel();
+        cell.__layout = null;
+      }
+    });
+    var after = cells.map(function (cell) { return cell.getBoundingClientRect(); });
+    cells.forEach(function (cell, index) {
+      var start = before[index], end = after[index];
+      if (!end.width || !end.height) return;
+      if (!start) {
+        cell.__layout = cell.animate([
+          { transform: "translateY(4px) scale(.72)", opacity: 0 },
+          { transform: "none", opacity: cell.hasAttribute("data-preview") ? .62 : 1 }
+        ], { duration: 340, delay: 95 + (index - before.length) % DISCOVERY_SLOT_GROUP * 30, easing: "ease-out", fill: "backwards" });
+        return;
+      }
+      var dx = start.left - end.left, dy = start.top - end.top;
+      var sx = start.width / end.width, sy = start.height / end.height;
+      if (Math.abs(dx) < .5 && Math.abs(dy) < .5 && Math.abs(sx - 1) < .01 && Math.abs(sy - 1) < .01) return;
+      cell.__layout = cell.animate([
+        { transform: "translate(" + dx + "px, " + dy + "px) scale(" + sx + ", " + sy + ")" },
+        { transform: "none" }
+      ], { duration: 460, easing: "ease-in-out" });
+    });
+  }
+
+  App.prototype.renderDiscoverySlots = function (active, limit) {
+    var doc = this.doc, slots = this.$("discovery-slots");
+    if (slots.__active === active && slots.__limit === limit) return;
+    var hasPrevious = Number.isSafeInteger(slots.__active) && slots.__active >= 0
+      && Number.isSafeInteger(slots.__limit) && slots.__limit > 0;
+    var reachedLimit = hasPrevious && slots.__active < slots.__limit && active >= limit;
+    slots.__active = active;
+    slots.__limit = limit;
+
+    var usable = Number.isSafeInteger(active) && active >= 0 && Number.isSafeInteger(limit) && limit > 0;
+    slots.toggleAttribute("data-unavailable", !usable);
+    var status = this.$("discovery-capacity-status");
+    if (!usable) {
+      status.textContent = "Нет данных";
+      status.removeAttribute("data-full");
+      slots.setAttribute("aria-label", "Загрузка слотов неизвестна");
+      return;
+    }
+
+    var actual = Math.min(limit, DISCOVERY_SLOT_MAX);
+    var filled = Math.min(active, limit) * actual / limit;
+    var group = Math.floor(filled / DISCOVERY_SLOT_GROUP);
+    var count = Math.min(DISCOVERY_SLOT_MAX, Math.max(actual, group ? (group + 1) * DISCOVERY_SLOT_GROUP : actual));
+    var moving = hasPrevious && discoveryMotion(slots);
+    var before = moving && slots.__visible !== count
+      ? Array.from(slots.children).slice(0, slots.__visible).map(function (cell) { return cell.getBoundingClientRect(); })
+      : null;
+    slots.__visible = count;
+    var free = Math.max(0, limit - active);
+    status.textContent = active > limit ? "Активны " + active + " при лимите " + limit
+      : free ? "Свободно " + free : "Все " + limit + " заняты";
+    status.toggleAttribute("data-full", free === 0);
+    slots.title = count > actual ? "Пунктиром показаны ячейки вне текущего лимита" : "";
+    var occupancy = active > limit ? status.textContent : "Занято " + active + " из " + limit + " слотов замеров";
+    slots.setAttribute("aria-label", occupancy + (slots.title ? ". " + slots.title : ""));
+    slots.style.setProperty("--slot-columns", String(Math.min(count, 18)));
+    slots.toggleAttribute("data-compact", count > DISCOVERY_SLOT_GROUP);
+    slots.toggleAttribute("data-dense", count > DISCOVERY_SLOT_GROUP * 2);
+    while (slots.children.length < count) {
+      var cell = el(doc, "span", "discovery-slot");
+      add(cell, el(doc, "span", "discovery-slot-fill"), el(doc, "span", "discovery-slot-signal"));
+      slots.appendChild(cell);
+    }
+    var pulsesLeft = moving ? 16 : 0;
+    Array.from(slots.children).forEach(function (cell, index) {
+      cell.hidden = index >= count;
+      if (cell.hidden && cell.__layout) {
+        cell.__layout.cancel();
+        cell.__layout = null;
+      }
+      var fill = Math.max(0, Math.min(1, filled - index));
+      var style = cell.firstElementChild.style;
+      var previous = Number(style.getPropertyValue("--slot-fill"));
+      var signal = cell.lastElementChild;
+      if (previous !== fill) style.setProperty("--slot-fill", String(fill));
+      cell.toggleAttribute("data-occupied", fill > 0);
+      cell.toggleAttribute("data-preview", index >= actual && index < count);
+      if (cell.hidden || fill === 0) {
+        if (signal.__animation) signal.__animation.cancel();
+        signal.__animation = null;
+        return;
+      }
+      if (!pulsesLeft || (!reachedLimit && fill <= previous)) return;
+      pulsesLeft--;
+      if (signal.__animation) signal.__animation.cancel();
+      signal.__animation = signal.animate(reachedLimit ? [
+        { transform: "scale(.84)", opacity: 0 },
+        { transform: "scale(1)", opacity: .95, offset: .34 },
+        { transform: "scale(1)", opacity: 0 }
+      ] : [
+        { transform: "translateX(-70%)", opacity: 0 },
+        { opacity: 1, offset: .26 },
+        { transform: "translateX(68%)", opacity: 0 }
+      ], { duration: reachedLimit ? 440 : 500, delay: reachedLimit ? 180 + Math.min(index % 16, 9) * 43 : 0, easing: "ease-out" });
+    });
+    if (before) animateDiscoverySlots(Array.from(slots.children).slice(0, count), before);
+  };
+
+  function renderDiscoveryReading(value, next, limit, moving) {
+    var previous = value.__number, previousLimit = value.__limit;
+    if (previous === next && previousLimit === limit) return;
+    value.__number = next;
+    value.__limit = limit;
+
+    var reading = value.firstElementChild;
+    if (reading.__animation) {
+      reading.__animation.cancel();
+      reading.__animation = null;
+    }
+    if (value.__outgoing) {
+      value.__outgoing.__animation.cancel();
+      value.__outgoing.remove();
+      value.__outgoing = null;
+    }
+
+    var animate = moving && next !== null;
+    var direction = (previous === next ? limit - previousLimit : next - previous) < 0 ? -1 : 1;
+    var timing = { duration: 360, easing: "ease-out" };
+    if (animate && Number.isFinite(previous)) {
+      var outgoing = reading.cloneNode(true);
+      outgoing.classList.add("metric-reading-outgoing");
+      outgoing.firstElementChild.removeAttribute("class");
+      outgoing.setAttribute("aria-hidden", "true");
+      value.appendChild(outgoing);
+      value.__outgoing = outgoing;
+      outgoing.__animation = outgoing.animate([
+        { opacity: 1, transform: "translateY(0)" },
+        { opacity: 0, transform: "translateY(" + -direction * 85 + "%)" }
+      ], timing);
+      outgoing.__animation.onfinish = function () {
+        outgoing.remove();
+        if (value.__outgoing === outgoing) value.__outgoing = null;
+      };
+    }
+
+    reading.firstElementChild.textContent = next === null ? "—" : String(next);
+    if (reading.children[1]) reading.children[1].textContent = limit === null ? "" : " / " + limit;
+    if (animate) {
+      var animation = reading.animate([
+        { opacity: .25, transform: "translateY(" + direction * 85 + "%)" },
+        { opacity: 1, transform: "translateY(0)" }
+      ], timing);
+      reading.__animation = animation;
+      animation.onfinish = function () {
+        if (reading.__animation === animation) reading.__animation = null;
+      };
+    }
+  }
+
+  App.prototype.renderDiscoveryMetrics = function (m) {
+    var doc = this.doc, root = this.$("overview-metrics");
+    var meas = m && m.k.measurements || {};
+    var limit = num(meas.limit), active = num(meas.active);
+    function percent(value) {
+      return num(value) !== null && value >= 0 && value <= 100 ? Math.round(value) : null;
+    }
+    var used = percent(meas.cpu_usage_pct), busiest = percent(meas.busiest_core_usage_pct);
+    var reserve = percent(meas.scheduler_cpu_reserve_pct ?? meas.free_pct);
+    var queued = num(meas.discovery_queued) ?? (m ? m.queued.length : null);
+    var finishing = num(meas.worker_threads_finishing);
+    var reason = str(meas.limited_by);
+    var values = m ? [m.hunting, active, queued, num(m.k.confirms), num(m.k.probes_used), num(m.k.client_unfit)] : [];
+    var key = JSON.stringify([values, limit, used, busiest, reserve, finishing, reason]);
+    if (!root.children.length) {
+      [["Поиски"], ["Замеры"], ["Цели в очереди"], ["Подтверждения привязок", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
+        .forEach(function (item, index) {
+          var card = el(doc, item[1] ? "a" : "div", "metric-card");
+          if (item[1]) card.href = "#" + item[1];
+          if (index === 3) card.title = "Подтверждённые привязки за время работы контроллера";
+          if (index === 4) card.title = "Зонды за время работы контроллера";
+          var value = el(doc, "div", "metric-value");
+          var reading = el(doc, "span", "metric-reading");
+          reading.appendChild(el(doc, "span", "metric-number", "—"));
+          if (index === 1) reading.appendChild(el(doc, "span", "metric-limit"));
+          value.appendChild(reading);
+          add(card, el(doc, "span", "metric-label", item[0]), value);
+          if (index === 3) {
+            var flash = el(doc, "span", "discovery-confirmation");
+            flash.setAttribute("aria-hidden", "true");
+            card.appendChild(flash);
+          }
+          root.appendChild(card);
+        });
+    }
+    if (root.__r2oKey === key) return;
+    root.__r2oKey = key;
+
+    var moving = discoveryMotion(root);
+    Array.from(root.children).forEach(function (card, index) {
+      var value = card.querySelector(".metric-value");
+      var next = values[index] == null || index === 1 && !limit ? null : values[index];
+      var previous = value.__number;
+      value.dataset.tone = next > 0 ? ["live", "", "warn", "ok", "", "warn"][index] : "";
+      renderDiscoveryReading(value, next, index === 1 && next !== null ? limit : null, moving);
+      if (moving && index === 3 && Number.isFinite(previous) && next > previous) {
+        var flash = card.querySelector(".discovery-confirmation");
+        if (flash.__animation) flash.__animation.cancel();
+        flash.__animation = flash.animate([{ opacity: .13 }, { opacity: 0 }], { duration: 360, easing: "ease-out" });
+      }
+    });
+
+    this.renderDiscoverySlots(active, limit);
+    var note = this.$("discovery-limit-note");
+    var details = [];
+    if (reason) details.push("Ограничение допуска · " + reason);
+    if (finishing > 0) details.push("Потоки завершаются · " + finishing);
+    note.textContent = details.join(". ");
+    note.hidden = !details.length;
+    [["discovery-cpu-value", used], ["discovery-cpu-core", busiest], ["discovery-cpu-reserve", reserve]]
+      .forEach(function (reading) {
+        var node = doc.getElementById(reading[0]);
+        var valueText = reading[1] === null ? "—" : reading[1] + "%";
+        if (node.textContent !== valueText) node.textContent = valueText;
+      });
+    this.$("discovery-cpu-fill").style.transform = "scaleX(" + (used ?? 0) / 100 + ")";
+  };
+
+  function searchResultTime(search) {
+    /* Завершённый поиск уходит из «Живых поисков» независимо от исхода:
+       неудачный подбор тоже результат, а не вечно идущая задача. */
+    return parseTime(search.completed_at);
+  }
+
+  App.prototype.renderSearches = function (m) {
+    var doc = this.doc, self = this;
+    var listNode = this.$("searches");
+    if (!m.linked || !m.engine) {
+      section(listNode, "absent:" + m.engine + ":" + m.linked, function () {
+        var li = el(doc, "li", "quiet");
+        add(li, el(doc, "b", "", "Поиски не измеряются."), m.engine
+          ? " Контроллер не подключён к датапату, поэтому список поисков недоступен."
+          : " Список обновится после запуска.");
+        return [li];
+      });
+      return;
+    }
+    function resizeList(from) {
+      if (!from || !Motion.on() || !listNode.offsetHeight) return;
+      if (listNode.__heightMotion) listNode.__heightMotion.kill();
+      listNode.style.removeProperty("height");
+      var height = listNode.getBoundingClientRect().height;
+      if (Math.abs(from - height) < 1) return;
+      listNode.__heightMotion = Motion.track(Motion.g.fromTo(listNode, { height: from, overflow: "hidden" },
+        { height: height, duration: .34, ease: "power3.out", clearProps: "height,overflow" }));
+    }
+    function showEmpty(outgoing) {
+      section(listNode, "none", function () {
+        var li = el(doc, "li", "quiet");
+        li.textContent = "Результаты для сайтов сохраняются в каталоге, для DNS отображаются в карточке сервера.";
+        return [li];
+      });
+      resizeList(outgoing);
+    }
+    var now = this.serverNow();
+    var running = m.running.filter(function (s) {
+      var resultAt = searchResultTime(s);
+      return !resultAt || now - resultAt < SEARCH_RESULT_MS;
+    }).sort(function (a, b) { return (searchResultTime(b) || 0) - (searchResultTime(a) || 0); });
+    var empty = !running.length && !m.queued.length;
+    var outgoing = empty && listNode.__r2oKey === "live" ? listNode.getBoundingClientRect().height : 0;
+    if (empty) {
+      /* Если строк уже нет, а высота осталась от прошлого списка, пустое
+         состояние нужно показать сразу: иначе остаётся пустая область. */
+      if (!outgoing || !listNode.children.length) {
+        showEmpty(outgoing);
+        return;
+      }
+    }
+    var idleHeight = 0;
+    if (listNode.__r2oKey === "none" || (listNode.__r2oKey && listNode.__r2oKey.indexOf("absent:") === 0)) {
+      idleHeight = listNode.getBoundingClientRect().height;
+      listNode.replaceChildren();
+    }
+    listNode.__r2oKey = "live";
+    var animate = Motion.on() && Motion.Flip;
+    var stable = [];
+    for (var si = 0; si < listNode.children.length; si++) if (!listNode.children[si].__leaving) stable.push(listNode.children[si]);
+    var wantKeys = running.map(searchKey);
+    if (m.queued.length) wantKeys.push("queue");
+    var haveKeys = stable.map(function (r) { return r.__r2oKey; });
+    var flipState = animate && stable.length && wantKeys.join("\n") !== haveKeys.join("\n") ? Motion.Flip.getState(stable) : null;
+    if (flipState) stable.forEach(function (r) { r.__oldTop = r.getBoundingClientRect().top; });
+    var entered = [], moved = false;
+
+    var keep = new Set(wantKeys);
+    var anchor = listNode.firstChild;
+    function place(row) {
+      /* Уходящая карточка сохраняет позицию, пока гаснет. */
+      while (anchor && !keep.has(anchor.__r2oKey)) anchor = anchor.nextSibling;
+      if (row === anchor) anchor = anchor.nextSibling;
+      else { listNode.insertBefore(row, anchor); moved = true; }
+    }
+    running.forEach(function (s, index) {
+      var key = wantKeys[index];
+      var row = null;
+      for (var i = 0; i < listNode.children.length; i++) {
+        if (listNode.children[i].__r2oKey === key) { row = listNode.children[i]; break; }
+      }
+      if (!row) {
+        row = self.searchRow();
+        row.__r2oKey = key;
+        entered.push(row);
+      }
+      if (row.__leaving) {
+        row.__exitMotion.kill();
+        row.__leaving = false;
+        Motion.g.set(row, { clearProps: "transform,opacity,visibility" });
+      }
+      self.updateSearch(row, s);
+      place(row);
+    });
+    var queue = null;
+    for (var q = 0; q < listNode.children.length; q++) if (listNode.children[q].__r2oKey === "queue") queue = listNode.children[q];
+    if (m.queued.length) {
+      if (!queue) { queue = el(doc, "li", "queue"); queue.__r2oKey = "queue"; }
+      this.updateQueue(queue, m.queued);
+      place(queue);
+    }
+    var leaving = [];
+    for (var j = listNode.children.length - 1; j >= 0; j--) {
+      var gone = listNode.children[j];
+      if (keep.has(gone.__r2oKey) || gone.__leaving) continue;
+      if (animate) leaving.push(gone); else listNode.removeChild(gone);
+    }
+    if (!animate) {
+      if (!listNode.children.length) showEmpty(outgoing);
+      return;
+    }
+    if (!entered.length && !leaving.length && !moved) return;
+    /* Ушедшая строка уезжает и гаснет; остальные плавно занимают её место. */
+    leaving.forEach(function (row) {
+      row.__leaving = true;
+      row.__exitMotion = Motion.track(Motion.g.timeline({ onComplete: function () {
+        if (row.parentNode !== listNode) return;
+        var rest = [];
+        for (var k = 0; k < listNode.children.length; k++) if (listNode.children[k] !== row && !listNode.children[k].__leaving) rest.push(listNode.children[k]);
+        var st = rest.length ? Motion.Flip.getState(rest) : null;
+        var height = listNode.getBoundingClientRect().height;
+        listNode.removeChild(row);
+        if (!listNode.children.length) showEmpty(height);
+        if (st) Motion.track(Motion.Flip.from(st, { duration: 0.3, ease: "power3.inOut", scale: true, simple: true }));
+      } })
+        .to(row, { y: row.__resultAt ? -12 : -3, autoAlpha: 0, duration: .24, ease: "power2.in" }));
+    });
+    if (flipState) {
+      /* Переставляемые строки «приподнимаются» и проезжают поверх соседних, не сквозь них. */
+      var movers = stable.filter(function (r) { return !r.__leaving; });
+      movers.forEach(function (r) { r.__goesUp = r.getBoundingClientRect().top < r.__oldTop - 1; });
+      Motion.track(Motion.Flip.from(flipState, {
+        duration: 0.34, ease: "power3.inOut", scale: true, simple: true, targets: movers,
+        onStart: function () { movers.forEach(function (r) { r.classList.add("is-moving"); r.style.zIndex = r.__goesUp ? 3 : 2; }); },
+        onComplete: function () { movers.forEach(function (r) { r.classList.remove("is-moving"); r.style.zIndex = ""; }); }
+      }));
+    }
+    if (entered.length && listNode.offsetHeight) {
+      resizeList(idleHeight);
+      var arrival = Motion.g.timeline();
+      arrival.fromTo(entered, { y: 9, opacity: .08 }, {
+        y: 0, opacity: 1, duration: .36, ease: "power3.out", clearProps: "transform,opacity"
+      }).fromTo(entered.map(function (row) { return row.__parts.visual; }), { opacity: 0, scale: .92 }, {
+        opacity: 1, scale: 1, duration: .28, ease: "power2.out", clearProps: "transform,opacity"
+      }, .06);
+      Motion.track(arrival);
+    }
+  };
+
+  App.prototype.updateQueue = function (li, queued) {
+    var doc = this.doc;
+    var key = JSON.stringify(queued.map(function (s) { return [s.target, s.family, s.transport, s.ip, s.port, s.since]; }));
+    if (li.__r2oData !== key) {
+      li.__r2oData = key;
+      var head = el(doc, "p", "queue-head");
+      add(head, el(doc, "b", "", "Ждут свободного слота замера: " + queued.length),
+        " — замеры идут не больше, чем позволяет свободный процессор.");
+      var ul = el(doc, "ul", "queue-list");
+      queued.forEach(function (s) {
+        var row = el(doc, "li"), wait = el(doc, "span", "queue-wait");
+        wait.__since = parseTime(s.since);
+        add(row, el(doc, "span", "queue-target", targetLabel(s.target)),
+          tag(doc, shapeLabel(s.shape, s.transport)), tag(doc, familyLabel(s.family)), wait);
+        ul.appendChild(row);
+      });
+      li.replaceChildren(head, ul);
+    }
+    var waits = li.querySelectorAll(".queue-wait"), now = this.serverNow();
+    for (var i = 0; i < waits.length; i++) waits[i].textContent = waits[i].__since ? "ждёт " + clock(now - waits[i].__since) : "";
+  };
+
+  var SEARCH_MARKS = {
+    queued: "M12 6v6l3 2", running: "M4 12h3l2-4 3 8 3-7 2 3h3",
+    saved: "m6.5 12 3.5 3.5 7.5-8", partial: "M7 12h10", failed: "m8 8 8 8m0-8-8 8"
+  };
+  var SEARCH_RESULTS = new Map([
+    ["Установлено транспортное соединение", "Соединение установлено"],
+    ["Подтверждён ответ сервера", "Сервер ответил на проверку"],
+    ["Получен прикладной ответ", "Сервис ответил на проверку"],
+    ["Истекло время ожидания ответа", "Ответ не пришёл вовремя"]
+  ]);
+
+  /* Опыт Discovery: только фактически переданные контроллером строки.
+     Ни одна подпись здесь не означает гарантию работы на новом потоке. */
+  var RECIPE_STATES = {
+    confirmed: ["свежее подтверждение", "ok"],
+    stale: ["история истекла", "mute"],
+    vetoed: ["отклонён", "bad"],
+    rejected: ["свежий отказ", "bad"],
+    plan_missing: ["план не найден", "warn"],
+    plan_changed: ["текст плана изменён", "warn"],
+    disabled: ["план выключен", "mute"]
+  };
+  var RECIPE_RESULTS = {
+    application: "полный прикладной обмен",
+    handshake: "рукопожатие",
+    transport_ack: "TCP ACK",
+    protocol_response: "ответ протокола",
+    transport_rejected: "транспортный отказ",
+    rejected: "доказанный отказ",
+    unknown: "неопределённый исход",
+    local_error: "локальная ошибка",
+    cancelled: "отменено"
+  };
+  var RECIPE_FAMILIES = {
+    measured_split: "измеренный разрез",
+    tcp_order: "порядок TCP",
+    tls_record: "границы записей TLS",
+    pad64: "pad64",
+    fake: "fake",
+    seqovl: "seqovl",
+    composite: "composite",
+    raw: "RAW",
+    quic: "QUIC",
+    http: "HTTP",
+    dns: "DNS",
+    voice: "голос",
+    other: "другое",
+    unknown: "не определено"
+  };
+  var RECIPE_MODEL_FLAGS = [
+    [1, "разрез"], [2, "pad64"], [4, "fake"], [8, "seqovl"], [16, "порядок"],
+    [32, "QUIC split"], [64, "QUIC deny"], [128, "slice"], [256, "scope"],
+    [512, "guard"], [1024, "OOB"], [2048, "IP-фрагменты"], [4096, "UDP length"],
+    [8192, "составной"], [16384, "RAW"], [32768, "poison"]
+  ];
+  var RECIPE_SKIPS = {
+    unsupported_family: "семейство плана не поддерживает перенос параметров",
+    missing_client_hello: "нет ClientHello",
+    invalid_descriptor: "дескриптор не построен",
+    inapplicable_scope: "область не подходит",
+    unsupported_tls_mode: "режим TLS не поддерживает эти параметры плана",
+    insufficient_evidence: "есть только рукопожатие"
+  };
+  var RECIPE_REJECTIONS = {
+    empty: "нет сохранённых параметров планов",
+    unknown_route: "маршрут не измерен",
+    incompatible_scope: "несовместимая область",
+    no_fresh_success: "нет свежего успеха",
+    negative_evidence: "есть свежий отказ",
+    inapplicable: "не удалось применить"
+  };
+
+  function recipeAnchor(anchor) {
+    return { start: "начало SNI", middle: "середина SNI", end: "конец SNI" }[str(anchor)] || str(anchor) || "разрез";
+  }
+  function recipeOrder(order) {
+    return { forward: "прямой порядок", reverse: "обратный порядок", mixed: "смешанный порядок" }[str(order)] || str(order) || "порядок не указан";
+  }
+  function signedOffset(value) {
+    var n = num(value);
+    if (n === null) return "±?";
+    return n > 0 ? "+" + n : String(n);
+  }
+  function recipeDescription(row) {
+    var overlap = num(row.measured_overlap_bytes);
+    if (overlap !== null) return "Измеренное наложение TCP · " + overlap + " байт";
+    var variant = num(row.queue_variant);
+    if (num(row.descriptor_version) === 2 && variant !== null) return "Вариант перебора №" + (variant + 1);
+    var parts = [recipeAnchor(row.anchor) + " " + signedOffset(row.offset), recipeOrder(row.order)];
+    if (num(row.pace_us) !== null) parts.push(num(row.pace_us) ? num(row.pace_us) + " мкс" : "без паузы");
+    return parts.join(" · ");
+  }
+  function reasonTags(doc, values, labels) {
+    var out = [];
+    Object.keys(labels).forEach(function (key) {
+      var n = num(values && values[key]);
+      if (n) out.push(tag(doc, labels[key] + ": " + n, "mute"));
+    });
+    return out;
+  }
+  function recipeFamilyLabel(family) {
+    return RECIPE_FAMILIES[str(family)] || str(family) || "не определено";
+  }
+  function recipeModelTags(doc, model) {
+    var flags = num(model && model.flags) || 0;
+    var out = [];
+    RECIPE_MODEL_FLAGS.forEach(function (item) {
+      if (flags & item[0]) out.push(tag(doc, item[1], "mute"));
+    });
+    var split = num(model && model.split_count);
+    if (split > 1) out.push(tag(doc, "разрезов: " + split, "mute"));
+    return out;
+  }
+  function modelSummaryText(model) {
+    var flags = num(model && model.flags) || 0;
+    var bits = [];
+    RECIPE_MODEL_FLAGS.forEach(function (item) {
+      if (item[0] !== 8192 && flags & item[0]) bits.push(item[1]);
+    });
+    var split = num(model && model.split_count);
+    if (split > 1) bits.push("разрезов: " + split);
+    return bits.join(" · ");
+  }
+  function isEchBinding(binding) {
+    var shape = num(binding && binding.shape);
+    return !!str(binding && binding.ech_origin) || shape === 6 || shape === 10 || shape === 13;
+  }
+  var PROOF_ORIGINS = {
+    1: "Зонд Discovery", 2: "Клиентское соединение", 3: "STUN",
+    4: "Проверка голосового транспорта", 5: "Рукопожатие зонда", 6: "Рукопожатие при повторе"
+  };
+
+  /* Совместимость берётся из привязок, статистика проверок — из истории. */
+  function discoveryPlanSummary(m, history) {
+    var plans = [];
+    var planById = new Map();
+    var bindingCount = 0;
+    list(m && m.boxes).forEach(function (box) {
+      var bindings = new Map();
+      list(box && box.bindings).forEach(function (binding) {
+        if (!binding || binding.enabled === false) return;
+        var id = str(binding.plan_id);
+        if (!bindings.has(id)) bindings.set(id, []);
+        bindings.get(id).push(binding);
+      });
+      list(box && box.plans).forEach(function (plan) {
+        var model = plan && plan.model;
+        var name = str(model && model.family) || str(plan && plan.family) || "unknown";
+        var id = str(plan && plan.id);
+        var own = bindings.get(id) || [];
+        var ech = 0, lastConfirmedAt = 0;
+        var compatibility = new Set(), origins = new Set();
+        own.forEach(function (bd) {
+          if (isEchBinding(bd)) ech++;
+          var confirmed = parseTime(bd.confirmed);
+          if (confirmed && confirmed > lastConfirmedAt) lastConfirmedAt = confirmed;
+          var context = [familyLabel(bd.family), bd.transport === 17 ? "UDP" : "TCP", shapeLabel(bd.shape, bd.transport)];
+          if (bd.port) context.push("порт " + bd.port);
+          if (bd.tcp_profile === 1 || bd.tcp_profile === 2) {
+            context.push(bd.tcp_profile === 2 ? "с TS" : "без TS");
+          }
+          compatibility.add(context.filter(Boolean).join(" · "));
+          origins.add(PROOF_ORIGINS[bd.verified_by] || "Источник не записан");
+        });
+        bindingCount += own.length;
+        var entry = {
+          box: box, plan: plan, family: name, bindings: own.length, echBindings: ech,
+          lastConfirmedAt: lastConfirmedAt, history: 0, lastState: "", lastAt: 0,
+          compatibility: Array.from(compatibility), origins: Array.from(origins),
+          repeatedChecks: 0, parameterizedChecks: 0
+        };
+        plans.push(entry);
+        planById.set(id, planById.has(id) ? null : entry);
+      });
+    });
+    history.forEach(function (row) {
+      var saved = planById.get(str(row && row.plan_id));
+      if (saved && row.program_match !== false) {
+        saved.history++;
+        saved.repeatedChecks += Math.max(0, (num(row.successes) || 0) - 1);
+        if (row.recipe && !row.recipe_vetoed && row.state === "confirmed") saved.parameterizedChecks++;
+        var at = num(row.confirmed_at) || 0;
+        if (!saved.lastState || at >= saved.lastAt) {
+          saved.lastState = str(row.state);
+          saved.lastAt = at;
+        }
+      }
+    });
+    return { plans: plans, bindings: bindingCount };
+  }
+
+  function experienceUsageNode(doc, r) {
+    var d = (r && r.diagnostics) || {};
+    if (num(d.ranked_searches) === null && num(d.recipe_lookups) === null && num(d.recipe_selected) === null) {
+      return el(doc, "p", "experience-usage", "Контроллер не передаёт счётчики использования истории.");
+    }
+    var ranked = num(d.ranked_searches) || 0;
+    var changed = num(d.changed_first) || 0;
+    var lookups = num(d.recipe_lookups) || 0;
+    var selected = num(d.recipe_selected) || 0;
+    var history = num(r && r.history_records) || 0;
+    var bits = [];
+    if (ranked) {
+      bits.push("история участвовала в выборе плана: " + ranked + ", первый план изменён: " + changed);
+    } else if (history) {
+      bits.push("с начала работы контроллера история ещё не изменила порядок планов");
+    }
+    if (lookups) {
+      bits.push("подборов по параметрам плана: " + lookups + ", выбрано: " + selected);
+    } else if (selected) {
+      bits.push("параметры использованы для проверки: " + selected + " раз");
+    }
+    if (!bits.length) {
+      bits.push(history
+        ? "записи истории есть, но в текущем сеансе они ещё не участвовали в выборе"
+        : "история пока не накапливалась");
+    }
+    return el(doc, "p", "experience-usage", bits.join(" · ") + " (с начала работы контроллера).");
+  }
+
+  function experienceFamiliesNode(doc, families) {
+    var columns = ["c-family", "c-saved", "c-coverage", "c-outcomes"];
+    var table = experienceTable(doc, "experience-family-table", columns,
+      ["Семейство", "Каталог и история", "Поддержка опыта", "Текущий сеанс"]);
+    families.forEach(function (f) {
+      var saved = [count(f.plans, "план", "плана", "планов"),
+        count(f.bindings, "привязка", "привязки", "привязок"),
+        count(f.history, "запись истории", "записи истории", "записей истории")];
+      var coverage = {
+        scoped_tcp: f.history_ranking ? "История TCP влияет на порядок проб" : "История TCP с точной областью",
+        runtime_only: "Исходы текущего сеанса",
+        separate_protocol: "Отдельный учёт протокола"
+      }[f.history_source] || "Семейство не определено";
+      var observed = f.outcomes;
+      var result = [f.history_source === "separate_protocol" ? "См. учёт протокола" : "Проб пока нет"];
+      if (observed) {
+        result = [count(observed.events, "исход", "исхода", "исходов") + " · " +
+          count(observed.probes, "проба", "пробы", "проб")];
+        var labels = { applied: "применение", transport_established: "транспорт",
+          transport_ack: "TCP ACK", handshake: "рукопожатие",
+          protocol_response: f.family === "quic" ? "QUIC-ответ" : "ответ протокола",
+          application: "полный обмен", transport_rejected: "отказ транспорта", rejected: "отказ",
+          unknown: "неопределённо", local_error: "локальная ошибка", cancelled: "отменено" };
+        var details = Object.keys(labels).filter(function (key) { return labels[key] && observed[key]; })
+          .map(function (key) { return labels[key] + " " + observed[key]; });
+        if (details.length) result.push(details.join(" · "));
+      }
+      var row = el(doc, "tr");
+      var cells = [[recipeFamilyLabel(f.family)], [saved.join(" · "),
+        count(f.recipe_rows, "исход с параметрами", "исхода с параметрами", "исходов с параметрами")],
+        [coverage, f.recipe_supported === true ? "Поддерживает параметры для совместимого плана" : "Параметры для переноса не сохраняются"], result];
+      cells.forEach(function (parts, index) {
+        var cell = el(doc, "td", columns[index], parts[0]);
+        if (parts[1]) cell.appendChild(el(doc, "small", "", parts[1]));
+        row.appendChild(cell);
+      });
+      table.append(row);
+    });
+    return table.wrap;
+  }
+
+  function experienceReasonNode(doc, text) {
+    return el(doc, "p", "experience-reason", text);
+  }
+
+  function experienceTable(doc, className, columns, headers) {
+    var wrap = el(doc, "div", "recipe-table-wrap");
+    var table = el(doc, "table", "recipe-table experience-table " + className);
+    table.setAttribute("role", "table");
+    var cg = el(doc, "colgroup");
+    columns.forEach(function (column) { cg.appendChild(el(doc, "col", column)); });
+    table.appendChild(cg);
+    var thead = el(doc, "thead"), row = el(doc, "tr");
+    thead.setAttribute("role", "rowgroup");
+    row.setAttribute("role", "row");
+    headers.forEach(function (header) {
+      var cell = el(doc, "th", "", header);
+      cell.scope = "col";
+      row.appendChild(cell);
+    });
+    thead.appendChild(row);
+    var body = el(doc, "tbody");
+    body.setAttribute("role", "rowgroup");
+    add(table, thead, body);
+    wrap.appendChild(table);
+    return {
+      wrap: wrap,
+      append: function (entry) {
+        entry.setAttribute("role", "row");
+        Array.from(entry.cells).forEach(function (cell, index) {
+          cell.setAttribute("role", "cell");
+          if (index) {
+            var label = el(doc, "span", "experience-field-label", headers[index]);
+            label.setAttribute("aria-hidden", "true");
+            cell.prepend(label);
+          }
+        });
+        body.appendChild(entry);
+      }
+    };
+  }
+
+  function experiencePlanButton(doc, planId, box, app) {
+    var button = el(doc, "button", "experience-plan-link", planId || "План");
+    button.type = "button";
+    button.title = "Показать коробку с этим планом";
+    button.addEventListener("click", function () { app.showBox(box.id); });
+    return button;
+  }
+
+  function experiencePlansNode(doc, summary, app) {
+    var table = experienceTable(doc, "experience-plans",
+      ["c-plan", "c-model", "c-bindings", "c-history", "c-state"],
+      ["План", "Совместимость", "Привязки", "Подтверждения и опыт", "Статус"]);
+    summary.plans.forEach(function (entry) {
+      var plan = entry.plan || {};
+      var planId = str(plan.id);
+      var row = el(doc, "tr");
+      var cell = el(doc, "td", "c-plan");
+      if (entry.box && entry.box.id) {
+        cell.appendChild(experiencePlanButton(doc, planId, entry.box, app));
+      } else {
+        cell.appendChild(el(doc, "code", "experience-id", planId || "План"));
+      }
+      cell.appendChild(el(doc, "small", "", recipeFamilyLabel(entry.family)));
+      row.appendChild(cell);
+
+      var model = el(doc, "td", "c-model");
+      if (str(plan.proto)) model.appendChild(tag(doc, str(plan.proto).toUpperCase(), "mute"));
+      if (entry.compatibility.length) {
+        model.appendChild(el(doc, "small", "", entry.compatibility[0]));
+      } else {
+        model.appendChild(el(doc, "small", "", "Нет активных привязок"));
+      }
+      var details = el(doc, "details");
+      details.appendChild(el(doc, "summary", "", "Диагностика плана"));
+      entry.compatibility.slice(1).forEach(function (context) {
+        details.appendChild(el(doc, "small", "", context));
+      });
+      var modelDetails = modelSummaryText(plan.model);
+      if (modelDetails) details.appendChild(el(doc, "small", "", modelDetails));
+      model.appendChild(details);
+      row.appendChild(model);
+
+      var bindings = el(doc, "td", "c-bindings");
+      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
+      if (entry.echBindings) bindings.appendChild(el(doc, "small", "", "ECH: " + entry.echBindings));
+      if (!entry.bindings) bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
+      row.appendChild(bindings);
+
+      var history = el(doc, "td", "c-history");
+      if (num(plan.successes)) {
+        history.appendChild(el(doc, "b", "", count(plan.successes, "подтверждение", "подтверждения", "подтверждений")));
+      }
+      if (entry.origins.length) history.appendChild(el(doc, "small", "", entry.origins.join(" · ")));
+      if (entry.history) {
+        history.appendChild(el(doc, "small", "", "Повторных успехов в истории: " + entry.repeatedChecks));
+        if (entry.parameterizedChecks) {
+          history.appendChild(el(doc, "small", "", "Свежих записей с параметрами: " + entry.parameterizedChecks));
+        }
+        var info = RECIPE_STATES[entry.lastState] || [entry.lastState, ""];
+        if (entry.lastState) history.appendChild(tag(doc, info[0], info[1]));
+      } else {
+        history.appendChild(el(doc, "small", "", "Нет результатов"));
+      }
+      row.appendChild(history);
+
+      var state = el(doc, "td", "c-state");
+      state.appendChild(tag(doc, plan.enabled === false ? "выключен" : "включён", plan.enabled === false ? "mute" : "ok"));
+      row.appendChild(state);
+      table.append(row);
+    });
+    return table.wrap;
+  }
+
+  function experienceHistoryNode(doc, history, rows, app, m) {
+    var recipes = {};
+    rows.forEach(function (row) { if (str(row.id)) recipes[str(row.id)] = row; });
+    var owners = {};
+    var planModels = {};
+    list(m && m.boxes).forEach(function (box) {
+      list(box && box.plans).forEach(function (plan) {
+        var id = str(plan && plan.id);
+        if (!id) return;
+        owners[id] = box;
+        planModels[id] = plan.model;
+      });
+    });
+    var table = experienceTable(doc, "experience-history",
+      ["c-plan", "c-result", "c-scope", "c-when", "c-state"],
+      ["План", "Результат", "Область", "Когда", "Состояние"]);
+    history.forEach(function (row) {
+      var planId = str(row.plan_id);
+      var planCell = el(doc, "td", "c-plan");
+      if (planId && owners[planId]) {
+        planCell.appendChild(experiencePlanButton(doc, planId, owners[planId], app));
+        planCell.appendChild(el(doc, "small", "", recipeFamilyLabel(row.family)));
+      } else if (planId) {
+        planCell.appendChild(el(doc, "b", "", recipeFamilyLabel(row.family)));
+        planCell.appendChild(el(doc, "code", "experience-id", planId));
+      } else {
+        planCell.appendChild(el(doc, "b", "", "план отсутствует"));
+        planCell.appendChild(el(doc, "code", "experience-id", str(row.plan_hash) || "—"));
+      }
+      if (str(row.family_source) === "tag") planCell.appendChild(tag(doc, "по тегу", "warn"));
+      else if (!str(row.family_source) && !str(row.family)) planCell.appendChild(tag(doc, "нет тега", "mute"));
+      var model = row.model || planModels[planId];
+      var modelText = modelSummaryText(model);
+      if (modelText) planCell.appendChild(el(doc, "small", "", modelText));
+      rowNodePlanFacts(planCell, row, doc);
+      table.append(planCellRow(row, planCell, recipes, app, doc));
+    });
+    return table.wrap;
+  }
+
+  function rowNodePlanFacts(cell, row, doc) {
+    if (num(row.bindings)) cell.appendChild(el(doc, "small", "", count(row.bindings, "привязка", "привязки", "привязок")));
+    if (row.program_match === false) cell.appendChild(tag(doc, "текст изменён", "warn"));
+    if (row.plan_enabled === false) cell.appendChild(tag(doc, "выключен", "mute"));
+  }
+
+  function planCellRow(row, planCell, recipes, app, doc) {
+    var tr = el(doc, "tr");
+    tr.appendChild(planCell);
+
+    var result = el(doc, "td", "c-result");
+    var successes = num(row.successes) || 0;
+    result.appendChild(el(doc, "b", "", count(successes, "успех", "успеха", "успехов")));
+    if (num(row.average_ms) !== null) {
+      result.appendChild(el(doc, "small", "", (num(row.average_ms) || 0) + " мс · " + (num(row.average_probes) || 0) + " проб"));
+    }
+    var recipeId = str(row.recipe);
+    if (recipeId) {
+      result.appendChild(el(doc, "code", "experience-id", recipeId.length > 16 ? recipeId.slice(0, 16) + "…" : recipeId));
+      if (recipes[recipeId]) result.appendChild(el(doc, "small", "", recipeDescription(recipes[recipeId])));
+    }
+    tr.appendChild(result);
+
+    var scope = row.scope || {};
+    var area = el(doc, "td", "c-scope");
+    add(area, tag(doc, shapeLabel(scope.shape, 6)), tag(doc, familyLabel(scope.family)));
+    if (num(scope.port) !== null) area.appendChild(tag(doc, "порт " + scope.port));
+    if (scope.profile === 1 || scope.profile === 2) area.appendChild(tag(doc, scope.profile === 2 ? "TCP TS" : "TCP без TS"));
+    var route = el(doc, "small", "", "маршрут " + (str(scope.route).slice(0, 10) || "не указан") +
+      (str(scope.route).length > 10 ? "…" : ""));
+    route.title = str(scope.route) || "маршрут не передан";
+    area.appendChild(route);
+    tr.appendChild(area);
+
+    var at = num(row.confirmed_at);
+    var when = el(doc, "td", "c-when", at ? ago(app.serverNow() - at * 1000) : "—");
+    if (at) {
+      when.title = localTime(at * 1000);
+      when.appendChild(el(doc, "small", "", localTime(at * 1000)));
+    }
+    tr.appendChild(when);
+
+    var info = RECIPE_STATES[str(row.state)] || [str(row.state) || "состояние не указано", ""];
+    var state = el(doc, "td", "c-state");
+    state.appendChild(tag(doc, info[0], info[1]));
+    if (row.recipe_vetoed) state.appendChild(tag(doc, "параметры отклонены", "bad"));
+    var rejectAt = num(row.last_reject_at);
+    if (rejectAt && (!at || rejectAt > at)) {
+      var rejection = tag(doc, "есть отказ", "warn");
+      rejection.title = "Отказ " + localTime(rejectAt * 1000) + " для одной из целей; другие цели не блокируются.";
+      state.appendChild(rejection);
+    }
+    tr.appendChild(state);
+    return tr;
+  }
+
+  function experienceBindingsNode(doc, summary, app, withoutPlan) {
+    var plans = summary.plans.filter(function (entry) { return entry.bindings > 0; });
+    if (!plans.length) {
+      return experienceReasonNode(doc, withoutPlan
+        ? count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") + " не связаны с текущим планом каталога."
+        : "Сохранённые планы не имеют активных привязок.");
+    }
+    plans.sort(function (a, b) { return (b.lastConfirmedAt || 0) - (a.lastConfirmedAt || 0); });
+    var table = experienceTable(doc, "experience-bindings",
+      ["c-plan", "c-bindings", "c-ech", "c-confirmed"],
+      ["План", "Привязки", "ECH", "Последнее подтверждение"]);
+    plans.forEach(function (entry) {
+      var tr = el(doc, "tr");
+      var plan = el(doc, "td", "c-plan");
+      var planId = str(entry.plan && entry.plan.id);
+      if (entry.box && entry.box.id) plan.appendChild(experiencePlanButton(doc, planId, entry.box, app));
+      else plan.appendChild(el(doc, "code", "experience-id", planId || "План"));
+      plan.appendChild(el(doc, "small", "", recipeFamilyLabel(entry.family)));
+      tr.appendChild(plan);
+
+      var bindings = el(doc, "td", "c-bindings");
+      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
+      tr.appendChild(bindings);
+
+      var ech = el(doc, "td", "c-ech", entry.echBindings ? String(entry.echBindings) : "—");
+      tr.appendChild(ech);
+
+      var at = num(entry.lastConfirmedAt);
+      var when = el(doc, "td", "c-confirmed", at ? ago(app.serverNow() - at) : "время не передано");
+      if (at) when.title = localTime(at);
+      tr.appendChild(when);
+      table.append(tr);
+    });
+    var wrap = el(doc, "div");
+    wrap.appendChild(table.wrap);
+    wrap.appendChild(el(doc, "p", "experience-reason",
+      "Точный адрес, порт, протокол и профиль можно посмотреть в карточке коробки."));
+    if (withoutPlan) {
+      wrap.appendChild(el(doc, "p", "experience-reason",
+        count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") +
+        " не связаны с текущим планом каталога."));
+    }
+    return wrap;
+  }
+
+  function searchVisual(doc) {
+    var wrap = el(doc, "div", "search-visual");
+    wrap.setAttribute("aria-hidden", "true");
+    var svg = svgEl(doc, "svg", { viewBox: "0 0 48 48" }, "status-mark");
+    var ring = { cx: 24, cy: 24, r: 19, pathLength: 100 };
+    wrap.__glyph = svgEl(doc, "path", { pathLength: 1, transform: "translate(12 12)" }, "status-mark-glyph");
+    wrap.__code = el(doc, "span", "search-stage-code", "—");
+    svg.append(svgEl(doc, "circle", ring, "status-mark-rail"), svgEl(doc, "circle", ring, "status-mark-arc"), wrap.__glyph);
+    wrap.append(svg, wrap.__code);
+    return wrap;
+  }
+
+  App.prototype.searchRow = function () {
+    var doc = this.doc;
+    var li = el(doc, "li", "search");
+    li.__parts = {
+      visual: searchVisual(doc),
+      target: el(doc, "h2", "search-target"),
+      meta: el(doc, "div", "search-meta"),
+      clock: el(doc, "div", "search-clock"),
+      phase: el(doc, "p", "search-phase"),
+      question: el(doc, "p", "search-question"),
+      call: el(doc, "div", "search-call"),
+      callIcon: el(doc, "span", "search-call-icon"),
+      plan: el(doc, "details", "search-plan-details"),
+      planSummary: el(doc, "span", "search-plan-summary"),
+      planBody: el(doc, "div", "search-plan-body"),
+      track: el(doc, "div", "track"),
+      trackNote: el(doc, "p", "track-note")
+    };
+    var p = li.__parts;
+    p.plan.hidden = true;
+    p.phase.setAttribute("role", "status");
+    var planHead = el(doc, "summary");
+    planHead.appendChild(li.__parts.planSummary);
+    add(li.__parts.plan, planHead, li.__parts.planBody);
+    li.__parts.track.setAttribute("aria-hidden", "true");
+    li.__parts.fill = el(doc, "span", "track-fill");
+    li.__parts.puck = el(doc, "span", "track-puck");
+    li.__parts.sweep = el(doc, "span", "search-sweep");
+    li.__parts.sweepInner = el(doc, "span", "");
+    li.__parts.sweep.appendChild(li.__parts.sweepInner);
+    p.question.hidden = true;
+    p.callIcon.setAttribute("aria-hidden", "true");
+    var callFill = el(doc, "span", "search-call-fill");
+    callFill.setAttribute("aria-hidden", "true");
+    p.call.append(callFill, p.callIcon, p.phase, p.clock, p.question);
+    add(li, p.visual, p.target, p.meta, p.call, p.plan, p.sweep, p.track, p.trackNote);
+    return li;
+  };
+
+  function searchText(value) {
+    return str(value).replace(/запасной перебор(?: d2o\b)?/gi, function (text) {
+      return text.charAt(0) === "З" ? "Перебор вариантов" : "перебор вариантов";
+    }).replace(/\b(?:d2o|d2k)\b/gi, "R2O");
+  }
+
+  function searchSource(value) {
+    var text = searchText(value);
+    if (text === "рецепт перебора из истории" || text === "переносимый рецепт из истории исходов") return "Параметры плана из истории";
+    if (text === "свой план каталога" || text === "готовый план узнанной коробки") return "План каталога";
+    if (text === "выведен из замера") return "План по замеру";
+    if (text === "перебор вариантов") return "Перебор вариантов";
+    return text;
+  }
+
+  var SEARCH_PLAN_METHODS = {
+    split: "Разрез", "payload-pad64": "Заполнение", "payload-pad": "Заполнение", seqovl: "Наложение TCP",
+    fake: "Ложные пакеты", quicsplit: "Разрез QUIC", quicdeny: "Ограничение QUIC",
+    ipfrag: "Фрагментация IP", udplen: "Изменение длины UDP", oob: "Внеполосные данные TCP"
+  };
+
+  function searchPlanMethods(summary) {
+    var methods = new Set();
+    summary.split(" · ").forEach(function (directive) {
+      var op = directive.trim().split(/\s+/, 1)[0];
+      if (Object.hasOwn(SEARCH_PLAN_METHODS, op)) methods.add(SEARCH_PLAN_METHODS[op]);
+    });
+    return Array.from(methods).slice(0, 3).join(" · ");
+  }
+
+  function updateSearchMark(doc, row, parts, track, state) {
+    var key = state + ":" + (track ? track.at + ":" + track.voice : "");
+    if (parts.markKey === key) return;
+    var moved = parts.markKey !== undefined;
+    parts.markKey = key;
+    row.dataset.callState = state;
+    row.style.setProperty("--call-progress", state === "saved" ? 1 : track ? track.at / track.steps.length : 0);
+    parts.visual.__code.hidden = !track || !track.voice;
+    parts.visual.__code.textContent = track && track.voice ? "голос" : "";
+    var glyph = parts.visual.__glyph;
+    glyph.setAttribute("d", SEARCH_MARKS[state]);
+    var running = state === "queued" || state === "running";
+    var stageIcon = running && track && (track.voice ? VOICE_ICONS : TRACK_ICONS)[track.at];
+    var icon = svgEl(doc, "svg", { viewBox: stageIcon ? "0 0 16 16" : "0 0 24 24" });
+    icon.appendChild(svgEl(doc, "path", { d: stageIcon || SEARCH_MARKS[state] }));
+    parts.callIcon.replaceChildren(icon);
+    if (parts.markMotion) parts.markMotion.revert();
+    if (parts.sweepMotion) parts.sweepMotion.revert();
+    if (!Motion.on() || !moved) return;
+    var timeline = Motion.g.timeline().fromTo(parts.callIcon, { opacity: .2, y: 3 },
+      { opacity: 1, y: 0, duration: .22, ease: "power2.out", clearProps: "transform,opacity" });
+    if (!running) timeline.fromTo(glyph, { strokeDashoffset: 1 },
+      { strokeDashoffset: 0, duration: .24, ease: "power2.out", clearProps: "strokeDashoffset" }, 0);
+    if (state === "failed") timeline.to(parts.call, { keyframes: { x: [-2, 2, -1, 0] }, duration: .2, clearProps: "transform" }, 0);
+    parts.markMotion = Motion.track(timeline);
+    if (state === "saved") {
+      var width = row.clientWidth || 640;
+      parts.sweepMotion = Motion.track(Motion.g.timeline()
+        .fromTo(parts.sweepInner, { x: -width * .35, opacity: 0 }, { x: width * .1, opacity: .7, duration: .14, ease: "power2.out" })
+        .to(parts.sweepInner, { x: width * 1.1, opacity: 0, duration: .28, ease: "power2.in" }));
+    }
+  }
+
+  App.prototype.updateSearch = function (li, s) {
+    var doc = this.doc, p = li.__parts;
+    p.target.textContent = targetLabel(s.target);
+    var source = searchSource(s.source);
+    var metaKey = JSON.stringify([s.shape, s.transport, s.family, s.ip, s.port, source]);
+    if (p.meta.__r2oKey !== metaKey) {
+      p.meta.__r2oKey = metaKey;
+      var addr = s.ip ? (s.family === 6 ? "[" + s.ip + "]" : s.ip) + (s.port ? ":" + s.port : "") : "";
+      p.meta.replaceChildren();
+      add(p.meta,
+        tag(doc, shapeLabel(s.shape, s.transport)),
+        tag(doc, familyLabel(s.family)),
+        addr ? el(doc, "span", "mono", addr) : null,
+        source ? el(doc, "span", "", source) : null);
+    }
+    var phase = searchText(s.phase) || "этап не указан";
+    var since = parseTime(s.since);
+    if (li.dataset.outcome && !s.outcome) {
+      li.__since = since;
+      p.plan.open = false;
+    }
+    else if (since) li.__since = li.__since ? Math.min(li.__since, since) : since;
+    li.__finished = parseTime(s.completed_at);
+    li.__resultAt = searchResultTime(s);
+    var counters = [];
+    if (num(s.attempts)) counters.push(count(s.attempts, "кандидат", "кандидата", "кандидатов"));
+    if (num(s.probes)) counters.push(count(s.probes, "зонд", "зонда", "зондов"));
+    li.__counters = counters.join(" · ");
+    this.updateClock(li);
+
+    var savedResult = s.outcome === "saved", partialResult = s.outcome === "partial", failedResult = s.outcome === "closed";
+    var verifiedLevel = s.verified ? num(s.verify_level) : null;
+    var phaseText = savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
+      partialResult ? "Проверено частично" : failedResult ? "Обход не подтверждён" :
+      phase === "проверяем рецепт синтеза" ? "Проверяем план по сохранённым параметрам" :
+      phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
+    if (p.phase.textContent !== phaseText) {
+      if (p.phase.textContent && Motion.on()) {
+        if (p.phaseMotion) p.phaseMotion.kill();
+        p.phase.textContent = phaseText;
+        p.phaseMotion = Motion.track(Motion.g.fromTo(p.phase, { y: 2, opacity: .55 },
+          { y: 0, opacity: 1, duration: .16, ease: "power2.out", clearProps: "transform,opacity" }));
+      } else {
+        p.phase.textContent = phaseText;
+      }
+    }
+    var exactApplied = s.probe_applied === true;
+    var savedId = str(s.plan_id);
+    var appliedId = exactApplied ? str(s.applied_plan_id) : "";
+    var planId = savedId || appliedId;
+    var candidate = str(s.plan) || str(s.candidate) || planId;
+    li.dataset.outcome = str(s.outcome);
+    var application = searchText(s.application);
+    var lastResult = searchText(s.last_result);
+    var reportedResult = SEARCH_RESULTS.get(lastResult.replace(/\.$/, ""));
+    var checked = ["", "Соединение установлено", "Сервер ответил на проверку", "Сервис ответил на проверку"];
+    var findings = [
+      ["Применение", exactApplied ? "Применён для проверки" :
+        s.probe_applied === false && (s.completed_at || candidate || application) ? "Не подтверждено" : ""],
+      ["Результат проверки", reportedResult || checked[verifiedLevel]],
+      ["Состояние пробы", application === reportedResult ? "" : application],
+      ["Подробности зонда", reportedResult || lastResult === application ? "" : lastResult]
+    ].filter(function (fact) { return !!fact[1]; });
+    p.plan.hidden = !candidate && !findings.length;
+    if (!p.plan.hidden) {
+      var owner = planId && list(this.m && this.m.boxes).find(function (box) {
+        return list(box.plans).some(function (entry) { return entry.id === planId; });
+      });
+      var saved = owner && owner.plans.find(function (entry) { return entry.id === planId; });
+      var raw = saved ? str(saved.text) : candidate === planId ? "" : candidate;
+      var methods = raw.includes("\n") ? describePlan(raw) : [];
+      var gist = methods.length ? methods.slice(0, 2).join(" ") : saved && saved.human || searchPlanMethods(raw) ||
+        (candidate ? "Состав плана и параметры проверки" : "Подробности проверки");
+      var label = savedResult ? "Сохранено" : partialResult ? "Частичный обход" :
+        exactApplied ? "Исполнен на пробе" : !candidate ? "Проверка" : s.completed_at ? "Кандидат" : "Проверяем";
+      p.plan.dataset.label = label;
+      if (p.planSummary.textContent !== gist) p.planSummary.textContent = gist;
+      var planKey = JSON.stringify([candidate, planId, savedId, label, s.transport, saved, owner && owner.id, findings]);
+      if (p.planBody.__key !== planKey) {
+        p.planBody.__key = planKey;
+        p.planBody.replaceChildren();
+        if (findings.length) {
+          var evidence = el(doc, "dl", "search-findings");
+          findings.forEach(function (fact) { add(evidence, el(doc, "dt", "", fact[0]), el(doc, "dd", "", fact[1])); });
+          p.planBody.appendChild(evidence);
+        }
+        if (candidate) {
+          var facts = el(doc, "dl", "candidate-facts");
+          function fact(label, value) { add(facts, el(doc, "dt", "", label), el(doc, "dd", "", value)); }
+          if (savedId) fact("План каталога", savedId);
+          else if (appliedId) fact("План пробы", appliedId);
+          fact("Транспорт", saved && saved.proto ? str(saved.proto).toUpperCase() : shapeLabel(s.shape, s.transport));
+          if (owner) fact("Коробка", str(owner.id));
+          p.planBody.appendChild(facts);
+        }
+        if (methods.length > 2) add(p.planBody, planExplanation(doc, raw));
+        if (raw && raw !== gist) p.planBody.appendChild(el(doc, "pre", "candidate-source", raw));
+      }
+      var planHead = p.plan.querySelector("summary");
+      if (planHead) {
+        planHead.dataset.label = label;
+        planHead.dataset.mark = planId ? label + " · " + planId : label;
+        planHead.setAttribute("aria-label", planHead.dataset.mark + ". " + gist);
+      }
+    }
+    var classifying = s.phase === TRACK[2].phases[0] && !!str(s.question);
+    p.question.hidden = !classifying;
+    var qText = classifying ? "Что проверяем: " + str(s.question) : "";
+    if (p.question.textContent !== qText) p.question.textContent = qText;
+    var tr = trackFor(s.phase);
+    if (savedResult) tr = { steps: TRACK, at: TRACK.length - 1, voice: false };
+    if (partialResult) tr = { steps: TRACK, at: TRACK.length - 2, voice: false };
+    if (failedResult && (!tr || /^подбор заверш/i.test(phase) || (tr.steps === TRACK && tr.at === TRACK.length - 1))) {
+      tr = p.lastTrack || null;
+    }
+    p.lastTrack = tr;
+    var stageKey = tr ? (tr.voice ? "voice" : String(tr.at)) : "idle";
+    li.setAttribute("data-stage", stageKey);
+    li.setAttribute("data-voice", String(!!tr && tr.voice));
+    var done = savedResult || (!s.outcome && phase === TRACK[TRACK.length - 1].phases[0]);
+    var state = done ? "saved" : partialResult ? "partial" : failedResult ? "failed" : stageKey === "0" ? "queued" : "running";
+    updateSearchMark(doc, li, p, tr, state);
+    li.setAttribute("data-done", String(done));
+    if (p.trackNote) {
+      var noteText = tr ? tr.steps[tr.at].label : "этап не распознан";
+      if (p.trackNote.textContent !== noteText) p.trackNote.textContent = noteText;
+    }
+    if (!tr) { p.track.hidden = true; return; }
+    p.track.hidden = false;
+    var trackKey = (tr.voice ? "v" : "t");
+    if (p.track.__r2oKey !== trackKey) {
+      p.track.__r2oKey = trackKey;
+      p.track.replaceChildren(p.fill, p.puck);
+      var icons = tr.voice ? VOICE_ICONS : TRACK_ICONS;
+      tr.steps.forEach(function (step, index) {
+        var node = el(doc, "span", "track-step");
+        var iconNode = svgEl(doc, "svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }, "track-icon");
+        iconNode.appendChild(svgEl(doc, "path", { d: icons[index] || "M3 8h10" }));
+        node.appendChild(iconNode);
+        node.appendChild(el(doc, "span", "track-label", step.label));
+        p.track.appendChild(node);
+      });
+      p.track.style.setProperty("--steps", String(tr.steps.length));
+    }
+    var steps = p.track.querySelectorAll(".track-step");
+    var paint = function (cur, target) {
+      for (var i = 0; i < steps.length; i++) {
+        steps[i].setAttribute("data-state", i === target && cur >= target - 0.02 ? "now" : i < cur + 0.02 ? "past" : "next");
+      }
+    };
+    var oldAt = p.track.__r2oAt;
+    p.track.__r2oAt = tr.at;
+    if (p.track.__tween && (oldAt !== tr.at || !Motion.on())) p.track.__tween.kill();
+    if (oldAt !== undefined && oldAt !== tr.at && Motion.on()) {
+      /* Маркер переезжает к новому этапу; точки загораются, когда он их проходит. */
+      var displayed = parseFloat(p.track.style.getPropertyValue("--at"));
+      var pos = { at: Number.isFinite(displayed) ? displayed : oldAt };
+      p.track.__tween = Motion.track(Motion.g.to(pos, { at: tr.at, duration: .46, ease: "power2.inOut", onUpdate: function () {
+        p.track.style.setProperty("--at", String(pos.at));
+        paint(pos.at, tr.at);
+      } }));
+      if (p.arrival) p.arrival.kill();
+      p.arrival = Motion.track(Motion.g.fromTo(p.puck, { "--ring-scale": 1, "--ring-alpha": 0 },
+        { "--ring-scale": 1.72, "--ring-alpha": 0, duration: .38, delay: .39, ease: "sine.out",
+          keyframes: { "0%": { "--ring-alpha": .72 }, "100%": { "--ring-alpha": 0, "--ring-scale": 1.72 } },
+          clearProps: "--ring-scale,--ring-alpha" }));
+    } else if (!p.track.__tween || !p.track.__tween.isActive()) {
+      p.track.style.setProperty("--at", String(tr.at));
+      paint(tr.at, tr.at);
+    }
+  };
+
+  App.prototype.updateClock = function (li) {
+    var doc = this.doc, p = li.__parts;
+    var text = li.__since ? clock((li.__finished || this.serverNow()) - li.__since) : "—";
+    if (!p.clock.firstChild) add(p.clock, el(doc, "strong"), el(doc, "span"));
+    p.clock.firstChild.textContent = text;
+    p.clock.firstChild.title = li.__since ? "С " + localTime(li.__since) : "";
+    p.clock.lastChild.textContent = li.__counters || "идёт";
+  };
+
+  App.prototype.tick = function () {
+    var rows = this.$("searches").children;
+    var now = this.serverNow(), expired = false;
+    for (var i = 0; i < rows.length; i++) {
+      if (!rows[i].__leaving && rows[i].__resultAt && now - rows[i].__resultAt >= SEARCH_RESULT_MS) expired = true;
+      if (rows[i].__parts) this.updateClock(rows[i]);
+      else if (rows[i].__r2oKey === "queue") this.updateQueue(rows[i], this.m ? this.m.queued : []);
+    }
+    if (expired && this.m) this.renderSearches(this.m);
+    var staleBefore = bodyAttribute(this.doc, "data-stale");
+    this.renderNotice();
+    var staleAfter = bodyAttribute(this.doc, "data-stale");
+    if (this.m && staleBefore !== staleAfter) this.renderTelegram(this.m);
+  };
+
+  /* ─── Каталог: семейства и коробки ─── */
+
+  App.prototype.matches = function (text) {
+    return !this.filter || normName(text).indexOf(this.filter) >= 0;
+  };
+
+  App.prototype.boxMatches = function (box, index) {
+    return this.matches(box.id) || this.matches("Коробка " + (index + 1));
+  };
+
+  App.prototype.bindingMatches = function (binding) {
+    return this.matches(binding.target) || this.matches(targetLabel(binding.target));
+  };
+
+  App.prototype.renderCatalog = function (force) {
+    var m = this.m;
+    if (!m) return;
+    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
+    if (!force && key === this.catalogKey) return;
+    this.catalogKey = key;
+    var self = this;
+    var available = this.status.snapshot.catalog_available !== false || m.boxes.length > 0;
+    this.renderFamilies(m, available);
+    this.renderBoxes(m, available);
+
+    var suffixes = new Set();
+    var familyMatches = new Set();
+    var active = 0;
+    m.groups.forEach(function (group) {
+      var suffix = str(group.suffix) || "без суффикса";
+      suffixes.add(suffix);
+      if (self.familyMatches(group)) familyMatches.add(suffix);
+      if (m.linked && group.active) active++;
+    });
+    var boxes = 0, bindings = 0, bindingMatches = 0;
+    m.boxes.forEach(function (box, index) {
+      var all = list(box.bindings);
+      var match = self.boxMatches(box, index);
+      var hits = match ? all.length
+        : all.filter(function (binding) { return self.bindingMatches(binding); }).length;
+      if (hits || match) boxes++;
+      bindings += all.length;
+      bindingMatches += hits;
+    });
+    var catalogAt = parseTime(m.k.catalog_at);
+    var labels = {
+      "catalog-family-count": available ? suffixes.size : "—",
+      "catalog-box-count": available ? m.boxes.length : "—",
+      "catalog-binding-count": available ? bindings : "—",
+      "catalog-status": !available ? "Каталог недоступен" : catalogAt ? "Обновлён " + localTime(catalogAt) : "",
+      "families-meta": active ? (active === 1 ? "Применяется " : "Применяются ") +
+        count(active, "вариант", "варианта", "вариантов") : ""
+    };
+    Object.keys(labels).forEach(function (id) {
+      var node = self.$(id);
+      var value = String(labels[id]);
+      if (node && node.textContent !== value) node.textContent = value;
+    });
+    var c = this.$("filter-count");
+    c.textContent = this.filter
+      ? "Найдено: " + count(familyMatches.size, "семейство", "семейства", "семейств") +
+        " · " + count(boxes, "коробка", "коробки", "коробок") + " · " + count(bindingMatches, "привязка", "привязки", "привязок")
+      : "";
+    var clear = this.$("filter-clear");
+    if (clear) clear.hidden = !this.filter;
+  };
+
+  App.prototype.familyMatches = function (g) {
+    var self = this;
+    return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
+  };
+
+  App.prototype.renderFamilies = function (m, available) {
+    var doc = this.doc, self = this;
+    var body = this.$("families-body");
+    section(body, JSON.stringify([this.filter, m.linked, available, m.groups, m.boxes]), function () {
+      var groups = m.groups.filter(function (g) { return self.familyMatches(g); });
+      if (!m.groups.length) {
+        var e = el(doc, "p", "empty");
+        if (available) add(e, el(doc, "b", "", "Семейств пока нет. "),
+          "Семейство появится, когда Discovery подтвердит общий обход на нескольких доменах суффикса.");
+        else e.textContent = "Семейства недоступны вместе с каталогом.";
+        return [e];
+      }
+      if (!groups.length) return [el(doc, "p", "empty", "Ни одно семейство не подходит под запрос.")];
+
+      var bySuffix = {}, order = [];
+      groups.forEach(function (g) {
+        var suffix = str(g.suffix) || "без суффикса";
+        if (!bySuffix[suffix]) {
+          bySuffix[suffix] = [];
+          order.push(suffix);
+        }
+        bySuffix[suffix].push(g);
+      });
+      order.sort();
+
+      var cards = [];
+      order.forEach(function (suffix) {
+        var variants = bySuffix[suffix];
+        var activeCount = variants.filter(function (g) { return !!(m.linked && g.active); }).length;
+        var totalEvidence = variants.reduce(function (sum, g) {
+          return sum + (num(g.evidence_count) || list(g.evidence).length);
+        }, 0);
+        var shapes = {}, paths = {}, echCount = 0;
+        variants.forEach(function (g) {
+          shapes[shapeLabel(g.shape, g.transport)] = true;
+          if (g.probe_path && g.probe_path !== "/") paths[g.probe_path] = true;
+          if (g.ech_origin) echCount++;
+        });
+
+        var fid = "fam:" + suffix;
+        var card = el(doc, "details", "family-card");
+        card.setAttribute("data-key", fid);
+        card.setAttribute("data-flip-id", fid);
+        card.setAttribute("data-active", String(activeCount > 0));
+        if (self.filter && !self.matches(suffix)) card.open = true;
+
+        var summary = el(doc, "summary", "family-summary");
+        var glyph = catalogGlyph(doc, "family-glyph", "i-families");
+        var main = el(doc, "div", "family-main");
+        var name = el(doc, "div", "family-name");
+        add(name, el(doc, "span", "", "*."), suffix);
+        var ctx = el(doc, "div", "family-ctx");
+        if (variants.length > 1) {
+          ctx.appendChild(tag(doc, count(variants.length, "вариант", "варианта", "вариантов"), "mute"));
+        }
+        Object.keys(shapes).forEach(function (shape) { ctx.appendChild(tag(doc, shape)); });
+        if (echCount) ctx.appendChild(tag(doc, "ECH: " + echCount, "mute"));
+        if (Object.keys(paths).length) {
+          ctx.appendChild(tag(doc, count(Object.keys(paths).length, "путь", "пути", "путей"), "mute"));
+        }
+        add(main, name, ctx);
+
+        var stat = el(doc, "span", "family-stat");
+        add(stat, el(doc, "b", "", String(totalEvidence)),
+          " " + plural(totalEvidence, "домен", "домена", "доменов"));
+        var stampText = activeCount === 0 ? "Не подтверждено"
+          : activeCount === variants.length ? "Применяется"
+            : activeCount + " из " + variants.length;
+        var stamp = el(doc, "span", "family-status", stampText);
+        stamp.setAttribute("data-active", String(activeCount > 0));
+        if (!activeCount) stamp.title = "Решение сохранено, но применение к семейству сейчас не подтверждено";
+        var chevron = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "family-chevron");
+        chevron.appendChild(svgEl(doc, "path", { d: "m7 10 5 5 5-5" }));
+        add(summary, glyph, main, stat, stamp, chevron);
+
+        var wrap = el(doc, "div", "family-body");
+        var inner = el(doc, "div", "family-body-inner");
+        if (variants.length > 1) {
+          inner.appendChild(el(doc, "p", "family-variants-note",
+            "Один суффикс подтверждён в нескольких контекстах. Варианты разделены по форме, пути, ECH и плану; привязки не смешиваются."));
+        }
+        variants.forEach(function (g, index) {
+          var block = el(doc, "div", variants.length > 1 ? "family-variant" : "family-single");
+          if (variants.length > 1) {
+            var head = el(doc, "div", "family-variant-head");
+            head.appendChild(el(doc, "b", "family-variant-title", "Вариант " + (index + 1)));
+            head.appendChild(tag(doc, shapeLabel(g.shape, g.transport)));
+            head.appendChild(tag(doc, familyLabel(g.family)));
+            if (g.probe_path && g.probe_path !== "/") head.appendChild(tag(doc, "путь " + g.probe_path));
+            if (g.ech_origin) head.appendChild(tag(doc, "ECH: " + g.ech_origin));
+            if (g.plan_id) head.appendChild(tag(doc, "план " + str(g.plan_id).slice(0, 8), "mute"));
+            else head.appendChild(tag(doc, "план не записан", "mute"));
+            head.appendChild(el(doc, "span", "family-variant-state", m.linked && g.active ? "применяется" : "не подтверждено"));
+            block.appendChild(head);
+          }
+
+          var grid = el(doc, "div", "family-grid");
+          var ev = list(g.evidence);
+          var dead = [], seen = {};
+          list(g.exceptions).forEach(function (x) {
+            var nm = str(x && typeof x === "object" ? x.name : x);
+            if (!nm || seen[nm]) { if (nm) seen[nm].n++; return; }
+            seen[nm] = { name: nm, reason: str(x && x.reason) || "общий план не подошёл", n: 1 };
+            dead.push(seen[nm]);
+          });
+          var evidence = el(doc, "div", "family-block");
+          var evidenceTotal = num(g.evidence_count) || ev.length;
+          evidence.appendChild(el(doc, "h4", "", "Подтверждено на " +
+            count(evidenceTotal, "домене", "доменах", "доменах")));
+          var tree = el(doc, "ul", "family-tree");
+          ev.forEach(function (d) { tree.appendChild(el(doc, "li", "", d)); });
+          dead.forEach(function (x) {
+            var li = el(doc, "li", "ex");
+            add(li, x.name, el(doc, "small", "", " — " + x.reason.toLowerCase() + (x.n > 1 ? " (планов: " + x.n + ")" : "")));
+            tree.appendChild(li);
+          });
+          if (!ev.length && !dead.length) tree.appendChild(el(doc, "li", "", "Домены-доказательства не записаны."));
+          evidence.appendChild(tree);
+
+          var side = el(doc, "div", "family-block");
+          side.appendChild(el(doc, "h4", "", "План и коробки"));
+          var plan = el(doc, "div", "family-plan");
+          if (g.plan_id) {
+            plan.appendChild(el(doc, "code", "", str(g.plan_id)));
+            var owners = [];
+            m.boxes.forEach(function (b, bi) {
+              if (list(b.plans).some(function (p) { return p.id === g.plan_id; })) owners.push({ id: str(b.id), n: bi + 1 });
+            });
+            if (owners.length) {
+              var links = el(doc, "span", "family-boxes", owners.length > 1 ? "в коробках " : "в коробке ");
+              owners.forEach(function (o, oi) {
+                if (oi) links.appendChild(doc.createTextNode(" · "));
+                var b = el(doc, "button", "family-box", String(o.n));
+                b.type = "button";
+                b.setAttribute("aria-label", "Показать коробку " + o.n);
+                b.addEventListener("click", function () { self.showBox(o.id); });
+                links.appendChild(b);
+              });
+              plan.appendChild(links);
+            }
+          } else {
+            plan.appendChild(el(doc, "span", "box-dates", "План не записан."));
+          }
+          side.appendChild(plan);
+          add(grid, evidence, side);
+          block.appendChild(grid);
+          inner.appendChild(block);
+        });
+        wrap.appendChild(inner);
+        card.append(summary, wrap);
+        card.addEventListener("toggle", function () {
+          if (card.__restoring) { card.__restoring = false; return; }
+          if (!card.open || !Motion.on()) return;
+          var bits = card.querySelectorAll(".family-tree li, .family-plan > *, .family-variant-head > *");
+          if (bits.length) Motion.g.fromTo(bits, { y: 7, autoAlpha: 0 }, { y: 0, autoAlpha: 1, duration: 0.32, stagger: 0.025, ease: "power3.out", clearProps: "all" });
+        });
+        cards.push(card);
+      });
+      return cards;
+    });
+  };
+
+  /* Переход от семейства к коробке: переключаем раздел, находим запись,
+     раскрываем её и подсвечиваем. */
+  App.prototype.showBox = function (id) {
+    var self = this, doc = this.doc;
+    if (this.screen !== "boxes") {
+      this.showScreen("boxes", { instant: true });
+    }
+    var find = function () {
+      var cards = doc.querySelectorAll("#boxes-body .box-card");
+      for (var i = 0; i < cards.length; i++) if (cards[i].getAttribute("data-key") === "box:" + id) return cards[i];
+      return null;
+    };
+    var open = function () {
+      var card = find();
+      if (!card) {
+        if (!self.filter) return;
+        self.filter = "";
+        var input = self.$("filter");
+        if (input) input.value = "";
+        var clear = self.$("filter-clear");
+        if (clear) clear.hidden = true;
+        self.renderCatalog(true);
+        self.win.setTimeout(open, 30);
+        return;
+      }
+      card.open = true;
+      card.classList.add("is-target");
+      var summary = card.querySelector(".box-summary");
+      if (summary && summary.focus) summary.focus({ preventScroll: true });
+      card.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+      if (Motion.on()) {
+        Motion.g.fromTo(card, { boxShadow: "0 0 0 3px rgba(185,138,82,.32)" },
+          { boxShadow: "0 0 0 0 rgba(185,138,82,0)", duration: 1.2, ease: "power2.out", clearProps: "boxShadow" });
+      }
+      self.win.setTimeout(function () { card.classList.remove("is-target"); }, 1600);
+    };
+    if (find()) open();
+    else {
+      /* Фильтр мог скрыть нужную коробку: сначала показываем весь каталог. */
+      if (this.filter) {
+        this.filter = "";
+        var input = this.$("filter");
+        if (input) input.value = "";
+        this.renderCatalog(true);
+      }
+      this.win.setTimeout(open, 40);
+    }
+  };
+
+  App.prototype.renderBoxes = function (m, available) {
+    var doc = this.doc, self = this;
+    var body = this.$("boxes-body");
+    section(body, JSON.stringify([this.filter, m.linked, available, m.boxes, m.groups]), function () {
+      if (!available) {
+        var na = el(doc, "p", "empty");
+        add(na, el(doc, "b", "", "Каталог недоступен. "), "Сохранённые коробки и планы появятся после чтения каталога.");
+        return [na];
+      }
+      if (!m.boxes.length) {
+        var e = el(doc, "p", "empty");
+        add(e, el(doc, "b", "", "Каталог пуст. "),
+          "Коробка появится, когда R2O подтвердит блокировку, измерит её поведение и найдёт обход. Начальных списков нет — всё узнаётся по живому трафику.");
+        return [e];
+      }
+      var out = [];
+      m.boxes.forEach(function (b, bi) {
+        var binds = list(b.bindings);
+        var visible = [], covered = [];
+        var match = self.boxMatches(b, bi);
+        binds.forEach(function (bd) {
+          if (!match && !self.bindingMatches(bd)) return;
+          var g = m.linked ? coveredBy(bd, m.groups) : null;
+          (g ? covered : visible).push({ bd: bd, g: g });
+        });
+        if (!match && !visible.length && !covered.length) return;
+        out.push(self.boxNode(b, bi, visible, covered, binds.length));
+      });
+      if (!out.length) return [el(doc, "p", "empty", "Коробки и цели по запросу не найдены.")];
+      return out;
+    });
+  };
+
+  /* ─── Опыт Discovery ─── */
+
+  App.prototype.initExperienceTabs = function () {
+    var doc = this.doc, bar = this.$("experience-tabs");
+    if (!bar) return;
+    var tabs = Array.from(bar.querySelectorAll("[role=tab]"));
+    var content = this.$("experience-content");
+    var transition;
+    function select(tab) {
+      if (tab.getAttribute("aria-selected") === "true") return;
+      var start = content.getBoundingClientRect().height;
+      if (transition) transition.kill();
+      content.style.removeProperty("height");
+      content.style.removeProperty("overflow");
+      var pane;
+      tabs.forEach(function (item) {
+        var selected = item === tab;
+        var panel = doc.getElementById(item.getAttribute("aria-controls"));
+        panel.style.removeProperty("opacity");
+        panel.style.removeProperty("transform");
+        item.tabIndex = selected ? 0 : -1;
+        item.setAttribute("aria-selected", String(selected));
+        panel.hidden = !selected;
+        if (selected) pane = panel;
+      });
+      bar.style.setProperty("--experience-tab", tabs.indexOf(tab));
+      if (Motion.on()) {
+        var end = content.getBoundingClientRect().height;
+        transition = Motion.track(Motion.g.timeline({ defaults: { duration: .26, ease: "power2.out" } }));
+        if (Math.abs(end - start) > 1) transition.fromTo(content, { height: start, overflow: "clip" },
+          { height: end, clearProps: "height,overflow" }, 0);
+        transition.fromTo(pane, { opacity: .7, y: 5 },
+          { opacity: 1, y: 0, clearProps: "opacity,transform" }, 0);
+      }
+    }
+    bar.addEventListener("click", function (event) {
+      var tab = event.target.closest("[role=tab]");
+      if (tab) select(tab);
+    });
+    bar.addEventListener("keydown", function (event) {
+      var index = tabs.indexOf(event.target);
+      if (index < 0) return;
+      switch (event.key) {
+        case "ArrowRight": index = (index + 1) % tabs.length; break;
+        case "ArrowLeft": index = (index - 1 + tabs.length) % tabs.length; break;
+        case "Home": index = 0; break;
+        case "End": index = tabs.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      select(tabs[index]);
+      tabs[index].focus();
+    });
+  };
+
+  App.prototype.renderRecipes = function (m) {
+    var doc = this.doc, self = this;
+    var root = this.$("discovery-recipes");
+    if (!root || !root.open) return;
+    var r = m && m.k ? m.k.recipes : null;
+    var rows = list(r && r.rows);
+    var history = list(r && r.history);
+    var declared = str(r && r.state);
+    var families = list(r && r.families);
+    var summaryData = discoveryPlanSummary(m, history);
+    var state;
+    if (!m || !m.linked) state = "unavailable";
+    else if (!r || typeof r !== "object") state = "incompatible";
+    else if (num(r.schema) !== 2) state = "incompatible";
+    else if (declared === "disabled" || declared === "unavailable") state = declared;
+    else state = (rows.length || history.length || summaryData.plans.length) ? "ok" : "empty";
+
+    var historyTotal = num(r && r.history_records);
+    if (historyTotal === null) historyTotal = history.length;
+    var savedPlans = summaryData.plans.length;
+    var bindings = num(r && r.active_bindings);
+    if (bindings === null) bindings = summaryData.bindings;
+    var bindingsWithoutPlan = Math.max(0, bindings - summaryData.bindings);
+    var historyTruncated = historyTotal > history.length;
+
+    var message = {
+      unavailable: "Данные об опыте Discovery сейчас недоступны.",
+      incompatible: "Эта версия контроллера не передаёт данные об опыте Discovery.",
+      disabled: "Discovery выключен. Данные об опыте появятся после запуска."
+    }[state] || "";
+    var summary = this.$("recipes-summary");
+    var listNode = this.$("recipes-list");
+    summary.hidden = !message;
+    if (summary.textContent !== message) summary.textContent = message;
+    listNode.hidden = Boolean(message);
+    this.renderRecipeDiagnostics(m, r, state);
+    if (message) return;
+
+    var d = (r && r.diagnostics) || {};
+    var minute = Math.floor(this.serverNow() / 60000);
+    var planKey = summaryData.plans.map(function (entry) {
+      return [entry.box.id, entry.plan, entry.family, entry.bindings, entry.echBindings,
+        entry.lastConfirmedAt, entry.history, entry.lastState, entry.compatibility, entry.origins,
+        entry.repeatedChecks, entry.parameterizedChecks];
+    });
+    function pane(name, total, key, build) {
+      var value = self.$("experience-count-" + name);
+      if (value.textContent !== String(total)) value.textContent = String(total);
+      section(self.$("experience-panel-" + name), JSON.stringify(key), build);
+    }
+    function empty(text) { return el(doc, "p", "empty", text); }
+
+    pane("plans", savedPlans, [planKey, families], function () {
+      var plans = savedPlans ? experiencePlansNode(doc, summaryData, self) : empty("Сохранённых планов пока нет.");
+      return [plans, experienceFamiliesNode(doc, families)];
+    });
+    pane("history", historyTotal, [history, historyTotal, rows, planKey,
+      d.ranked_searches, d.changed_first, d.recipe_lookups, d.recipe_selected, minute], function () {
+      var content = [];
+      if (history.length) {
+        if (historyTruncated) content.push(experienceReasonNode(doc, "В панели показано " +
+          history.length + " из " + historyTotal + " записей истории."));
+        content.push(experienceHistoryNode(doc, history, rows, self, m));
+      } else if (historyTotal) {
+        content.push(empty("Подробности записей истории сейчас недоступны."));
+      } else {
+        content.push(empty("История результатов пока пуста."));
+      }
+      if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.push(experienceUsageNode(doc, r));
+      return content;
+    });
+    pane("bindings", bindings, [bindings, planKey, minute], function () {
+      return [bindings ? experienceBindingsNode(doc, summaryData, self, bindingsWithoutPlan)
+        : empty("Подтверждённых привязок пока нет.")];
+    });
+  };
+
+  App.prototype.renderRecipeDiagnostics = function (m, r, state) {
+    var doc = this.doc, self = this;
+    var node = this.$("recipes-diagnostics");
+    if (!node) return;
+    var d = r && r.diagnostics;
+    if (state === "unavailable" || state === "incompatible" || state === "disabled" || !d || typeof d !== "object") {
+      node.hidden = true;
+      node.__r2oKey = null;
+      node.replaceChildren();
+      return;
+    }
+    var events = list(m && m.searches).filter(function (s) {
+      return s && (s.completed_at || s.outcome);
+    }).sort(function (a, b) {
+      return (parseTime(b.completed_at) || 0) - (parseTime(a.completed_at) || 0);
+    }).slice(0, 4);
+    var eventsKey = events.map(function (s) {
+      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.last_result, s.application, s.probe_applied, s.verified];
+    });
+    var key = JSON.stringify([d, eventsKey, Math.floor(self.serverNow() / 60000)]);
+    node.hidden = false;
+    section(node, key, function () {
+      var details = el(doc, "details", "card meta-details experience-diagnostics");
+      details.setAttribute("data-key", "experience-diagnostics");
+      var total = num(d.events) || 0;
+      var summary = el(doc, "summary", "meta-family-head");
+      var copy = el(doc, "span", "meta-copy");
+      add(copy, el(doc, "strong", "", "Техническая диагностика"),
+        el(doc, "span", "meta-subtitle",
+          count(total, "проверка", "проверки", "проверок") + " с запуска контроллера"));
+      var chevron = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "meta-chevron");
+      chevron.appendChild(svgEl(doc, "use", { href: "#i-chevron" }));
+      add(summary, catalogGlyph(doc, "recipe-glyph", "i-diagnostics"), copy, chevron);
+      details.appendChild(summary);
+      var body = el(doc, "div", "experience-diagnostics-body");
+
+      var levels = el(doc, "dl", "catalog-overview-metrics recipe-levels");
+      [
+        ["План исполнен", num(d.applied) || 0, "Попытки, в которых план был применён."],
+        ["Транспорт подтверждён", num(d.transport_established) || 0, "Транспортное подтверждение, не ответ приложения."],
+        ["Полный прикладной обмен", num(d.application) || 0, "Подтверждённый ответ приложения."]
+      ].forEach(function (item) {
+        var cell = el(doc, "div");
+        cell.title = item[2];
+        add(cell, el(doc, "dt", "", item[0]), el(doc, "dd", "", String(item[1])));
+        levels.appendChild(cell);
+      });
+      body.appendChild(levels);
+
+      var resultTags = [];
+      [
+        ["application", "полный обмен"],
+        ["handshake", "рукопожатие"],
+        ["transport_ack", "TCP ACK"],
+        ["protocol_response", "ответ протокола"],
+        ["transport_rejected", "транспортный отказ"],
+        ["rejected", "доказанный отказ"],
+        ["unknown", "неопределённо"],
+        ["local_error", "локальная ошибка"],
+        ["cancelled", "отменено"]
+      ].forEach(function (item) {
+        var n = num(d[item[0]]);
+        if (n) resultTags.push(tag(doc, item[1] + ": " + n, item[0] === "application" ? "ok" : item[0] === "rejected" || item[0] === "local_error" || item[0] === "transport_rejected" ? "warn" : "mute"));
+      });
+      if (resultTags.length) {
+        var resultWrap = el(doc, "div", "recipe-reasons");
+        resultTags.forEach(function (item) { resultWrap.appendChild(item); });
+        body.appendChild(resultWrap);
+      }
+
+      if (str(d.last_result)) {
+        var last = el(doc, "p", "experience-reason");
+        add(last, el(doc, "b", "", "Последний результат: "),
+          RECIPE_RESULTS[str(d.last_result)] || str(d.last_result));
+        if (str(d.last_family)) last.appendChild(doc.createTextNode(" · " + (RECIPE_FAMILIES[str(d.last_family)] || str(d.last_family))));
+        body.appendChild(last);
+      }
+      if (str(d.recipe_last_rejection)) {
+        var rejected = el(doc, "p", "experience-reason");
+        add(rejected, el(doc, "b", "", "Последний отказ при подборе по параметрам: "),
+          RECIPE_REJECTIONS[str(d.recipe_last_rejection)] || str(d.recipe_last_rejection));
+        body.appendChild(rejected);
+      }
+      var skipTags = reasonTags(doc, d.recipe_skipped, RECIPE_SKIPS);
+      if (skipTags.length) {
+        body.appendChild(el(doc, "p", "experience-reason", "Почему параметры плана не сохранены"));
+        var skipWrap = el(doc, "div", "recipe-reasons");
+        skipTags.forEach(function (item) { skipWrap.appendChild(item); });
+        body.appendChild(skipWrap);
+      }
+      var rejectTags = reasonTags(doc, d.recipe_rejections, RECIPE_REJECTIONS);
+      if (rejectTags.length) {
+        body.appendChild(el(doc, "p", "experience-reason", "Почему параметры плана не выбраны"));
+        var rejectWrap = el(doc, "div", "recipe-reasons");
+        rejectTags.forEach(function (item) { rejectWrap.appendChild(item); });
+        body.appendChild(rejectWrap);
+      }
+
+      body.appendChild(el(doc, "h4", "recipe-table-title", "Последние завершения"));
+      if (!events.length) {
+        body.appendChild(el(doc, "p", "experience-reason", "В текущем окне панели завершённых проверок нет. Счётчики относятся ко всему сеансу контроллера."));
+      } else {
+        var ul = el(doc, "ul", "recipe-events");
+        events.forEach(function (s) {
+          var li = el(doc, "li");
+          li.appendChild(el(doc, "span", "r-target", targetLabel(s.target)));
+          li.appendChild(tag(doc, familyLabel(s.family)));
+          li.appendChild(tag(doc, shapeLabel(s.shape, s.transport)));
+          var result = searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
+          var outcome = str(s.outcome);
+          var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" : outcome === "closed" ? "без сохранения" : result;
+          li.appendChild(el(doc, "span", "", label));
+          var at = parseTime(s.completed_at);
+          var time = el(doc, "span", "r-time", at ? ago(self.serverNow() - at) : "");
+          if (at) time.title = localTime(at);
+          li.appendChild(time);
+          ul.appendChild(li);
+        });
+        body.appendChild(ul);
+      }
+      details.appendChild(body);
+      return [details];
+    });
+  };
+
+  function svgEl(doc, tag, attrs, cls) {
+    var n = doc.createElementNS(SVG, tag);
+    for (var k in attrs) n.setAttribute(k, attrs[k]);
+    if (cls) n.setAttribute("class", cls);
+    return n;
+  }
+
+  function boxFacts(binds) {
+    var protos = {}, v6 = false, recheck = 0, off = 0;
+    binds.forEach(function (bd) {
+      protos[shapeLabel(bd.shape, bd.transport)] = true;
+      if (bd.family === 6) v6 = true;
+      if (bd.recheck) recheck++;
+      if (bd.enabled === false) off++;
+    });
+    return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
+  }
+
+  function catalogGlyph(doc, className, symbol) {
+    var glyph = el(doc, "span", className);
+    glyph.setAttribute("aria-hidden", "true");
+    var svg = svgEl(doc, "svg", { viewBox: "0 0 24 24" });
+    svg.appendChild(svgEl(doc, "use", { href: "#" + symbol }));
+    glyph.appendChild(svg);
+    return glyph;
+  }
+
+  App.prototype.boxNode = function (b, bi, visible, covered, total) {
+    var doc = this.doc, self = this;
+    var card = el(doc, "details", "box-card");
+    card.setAttribute("data-key", "box:" + str(b.id));
+    card.setAttribute("data-flip-id", "box:" + str(b.id));
+    if (this.filter) card.open = true;
+    var sigs = list(b.signals);
+    var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
+    var facts = boxFacts(list(b.bindings));
+    var nPlans = list(b.plans).length;
+
+    var summary = el(doc, "summary", "box-summary");
+    var glyph = catalogGlyph(doc, "box-number", "i-boxes");
+    var main = el(doc, "div", "box-main");
+    var name = el(doc, "div", "box-name", "Коробка " + (bi + 1));
+    name.appendChild(el(doc, "code", "", str(b.id)));
+    add(main, name, el(doc, "p", "box-signal", first + (sigs.length > 1 ? " · ещё " + (sigs.length - 1) : "")));
+
+    var meta = el(doc, "div", "box-meta");
+    facts.protos.forEach(function (p) { meta.appendChild(tag(doc, p)); });
+    if (facts.v6) meta.appendChild(tag(doc, "IPv6"));
+    if (facts.recheck) meta.appendChild(tag(doc, "перепроверяется: " + facts.recheck, "live"));
+    if (facts.off) meta.appendChild(tag(doc, "выключено: " + facts.off, "mute"));
+    var updated = parseTime(b.updated);
+    if (updated) meta.appendChild(el(doc, "span", "box-when", "обновлена " + ago(this.serverNow() - updated)));
+
+    var countBox = el(doc, "div", "box-count");
+    add(countBox, el(doc, "strong", "", String(total)), el(doc, "span", "", plural(total, "цель", "цели", "целей") + " · " + count(nPlans, "план", "плана", "планов")));
+    var chevron = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "box-chevron");
+    chevron.appendChild(svgEl(doc, "path", { d: "m7 10 5 5 5-5" }));
+    add(summary, glyph, main, meta, countBox, chevron);
+
+    var wrap = el(doc, "div", "box-body");
+    var inner = el(doc, "div", "box-body-inner");
+    var columns = el(doc, "div", "box-columns");
+    var aside = el(doc, "div", "box-aside");
+    var mainCol = el(doc, "div", "box-main-col");
+
+    var dates = [];
+    var created = parseTime(b.created);
+    if (created) dates.push("найдена " + localTime(created));
+    if (updated && updated !== created) dates.push("обновлена " + localTime(updated));
+    if (dates.length) aside.appendChild(el(doc, "p", "box-dates", dates.join(" · ")));
+
+    var sigWrap = el(doc, "div");
+    sigWrap.appendChild(el(doc, "h4", "", "Поведение"));
+    if (sigs.length) {
+      var sl = el(doc, "ul", "signal-list");
+      sigs.forEach(function (s) {
+        var li = el(doc, "li", "", str(s.human) || str(s.kind));
+        if (num(s.seen)) li.appendChild(el(doc, "small", "", "×" + s.seen));
+        sl.appendChild(li);
+      });
+      sigWrap.appendChild(sl);
+    } else {
+      sigWrap.appendChild(el(doc, "p", "box-dates", "Приметы не записаны"));
+    }
+    aside.appendChild(sigWrap);
+
+    var plansWrap = el(doc, "div");
+    plansWrap.appendChild(el(doc, "h4", "", "Планы"));
+    var plans = el(doc, "div", "plans");
+    list(b.plans).forEach(function (p, pi) {
+      var d = el(doc, "details", "plan");
+      d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
+      d.setAttribute("data-enabled", String(p.enabled !== false));
+      var sum = el(doc, "summary");
+      var methods = describePlan(p.text);
+      var gist = methods.length
+        ? methods[0] + (methods.length > 1 ? " · ещё " + count(methods.length - 1, "шаг", "шага", "шагов") : "")
+        : str(p.human) || planGist(p.text) || str(p.id);
+      add(sum,
+        tag(doc, str(p.proto).toUpperCase() || "—"),
+        el(doc, "span", "plan-gist", gist),
+        el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
+      var planText = str(p.text).replace(/d2k-plan/g, "r2o-plan");
+      var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);
+      pre.tabIndex = 0;
+      pre.setAttribute("aria-label", "Текст плана " + (str(p.id) || String(pi + 1)));
+      var explanation = planExplanation(doc, p.text);
+      var confirmed = list(b.bindings).filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
+      if (explanation && confirmed.length) {
+        explanation.appendChild(el(doc, "p", "plan-proof", "Цели с подтверждением: " + confirmed.length));
+      }
+      add(d, sum, explanation, pre);
+      plans.appendChild(d);
+    });
+    if (!list(b.plans).length) plans.appendChild(el(doc, "p", "box-dates", "Планов нет"));
+    plansWrap.appendChild(plans);
+    aside.appendChild(plansWrap);
+
+    var shown = visible.length + covered.length;
+    mainCol.appendChild(el(doc, "h4", "", shown === total
+      ? count(total, "цель", "цели", "целей") : "Найдено " + shown + " из " + total));
+    if (visible.length) {
+      var tableWrap = el(doc, "div", "table-scroll");
+      var table = el(doc, "table", "bindings");
+      table.setAttribute("role", "table");
+      var cg = el(doc, "colgroup");
+      ["c-target", "c-proto", "c-level", "c-wins", "c-when"].forEach(function (c) { cg.appendChild(el(doc, "col", c)); });
+      table.appendChild(cg);
+      var thead = el(doc, "thead"), hr = el(doc, "tr");
+      thead.setAttribute("role", "rowgroup");
+      hr.setAttribute("role", "row");
+      ["Цель", "Протокол", "Доказательство", "Успехи", "Подтверждено"].forEach(function (h) { hr.appendChild(el(doc, "th", "", h)); });
+      thead.appendChild(hr);
+      var tb = el(doc, "tbody");
+      tb.setAttribute("role", "rowgroup");
+      var now = self.serverNow();
+      visible.sort(function (a, c) { return (parseTime(c.bd.confirmed) || 0) - (parseTime(a.bd.confirmed) || 0); });
+      visible.forEach(function (v) {
+        var bd = v.bd;
+        var tr = el(doc, "tr");
+        tr.setAttribute("role", "row");
+        tr.setAttribute("data-enabled", String(bd.enabled !== false));
+        var t = el(doc, "td", "t", targetLabel(bd.target));
+        if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
+        var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
+        var lv = el(doc, "td", "c-level");
+        add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
+        if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
+        if (bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
+        var nw = num(bd.successes) || 0;
+        var wins = el(doc, "td", "n c-wins", String(nw));
+        var c = parseTime(bd.confirmed);
+        var when = el(doc, "td", "n c-when", c ? ago(now - c) : "—");
+        if (c) when.title = localTime(c);
+        proto.setAttribute("data-tail", count(nw, "успех", "успеха", "успехов") + " · " + (c ? ago(now - c) : "время неизвестно"));
+        [t, proto, lv, wins, when].forEach(function (cell) { cell.setAttribute("role", "cell"); });
+        add(tr, t, proto, lv, wins, when);
+        tb.appendChild(tr);
+      });
+      add(table, thead, tb);
+      tableWrap.appendChild(table);
+      mainCol.appendChild(tableWrap);
+    } else if (!covered.length) {
+      mainCol.appendChild(el(doc, "p", "box-dates", "Привязанных целей нет"));
+    }
+    if (covered.length) {
+      var det = el(doc, "details", "covered");
+      det.setAttribute("data-key", "covered:" + str(b.id));
+      det.open = Boolean(this.filter);
+      det.appendChild(el(doc, "summary", "",
+        (visible.length ? "Ещё " : "") + count(covered.length, "цель покрыта", "цели покрыты", "целей покрыты") + " семействами"));
+      var ul = el(doc, "ul");
+      covered.forEach(function (v) { ul.appendChild(el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix)); });
+      det.appendChild(ul);
+      mainCol.appendChild(det);
+    }
+    add(columns, aside, mainCol);
+    inner.appendChild(columns);
+    wrap.appendChild(inner);
+    add(card, summary, wrap);
+    card.addEventListener("toggle", function () {
+      if (card.__restoring) { card.__restoring = false; return; }
+      if (!card.open || !Motion.on()) return;
+      var bits = card.querySelectorAll(".box-aside > *, .bindings tbody tr, .covered");
+      if (bits.length) Motion.g.fromTo(bits, { y: 8, autoAlpha: 0 }, { y: 0, autoAlpha: 1, duration: 0.32, stagger: 0.018, ease: "power3.out", clearProps: "all" });
+    });
+    return card;
+  };
+
+  /* ─── Telegram ─── */
+
+  var TG = {
+    connected: { word: "Подключён", lamp: "ok", on: true, note: "Прокси работает. Получен подтверждённый ответ Telegram." },
+    connecting: { word: "Подключается", lamp: "warn", on: true, note: "Прокси запускается и проверяет доступные маршруты." },
+    local: { word: "Локальный прокси", lamp: "warn", on: true, note: "Прокси работает. Подтверждённого ответа Telegram пока нет." },
+    firewall_error: { word: "Ошибка firewall", lamp: "bad", on: true, note: "Прокси запущен. Не удалось активировать перехват." },
+    unavailable: { word: "Маршрут недоступен", lamp: "bad", on: true, note: "Прокси работает, но активный маршрут Telegram недоступен." },
+    stopped: { word: "Остановлен", lamp: "idle", on: false, note: "Прокси выключен. Служба не запущена." },
+    not_configured: { word: "Не настроен", lamp: "idle", on: false, note: "Прокси не настроен. Для C11 укажите TG_MODE=local в конфигурации." }
+  };
+
+  function releaseLabel(version) {
+    var text = str(version);
+    return /^R2O(\s|$)/i.test(text) ? text : "R2O " + text;
+  }
+
+  function proxyScene(doc) {
+    var root = el(doc, "div", "tg-proxy");
+    var hero = el(doc, "section", "tg-hero");
+    var orb = el(doc, "div", "tg-orb");
+    orb.setAttribute("aria-hidden", "true");
+    orb.append(el(doc, "span", "tg-orb-ring"), el(doc, "span", "tg-orb-core"));
+    var copy = el(doc, "div", "tg-hero-copy");
+    var titleRow = el(doc, "div", "tg-title-row");
+    titleRow.append(el(doc, "h3", "tg-title", "Локальный прокси"));
+    var badge = el(doc, "span", "tg-status", "Остановлен");
+    badge.setAttribute("data-tg-state-badge", "");
+    badge.setAttribute("data-tone", "idle");
+    titleRow.appendChild(badge);
+    var note = el(doc, "p", "tg-note", "Прокси выключен. Служба не запущена.");
+    note.setAttribute("data-tg-state-note", "");
+    var meta = el(doc, "div", "tg-meta");
+    var portChip = el(doc, "span", "tg-chip");
+    portChip.append(el(doc, "span", "", "Порт"), el(doc, "b", "", "1443"));
+    portChip.lastChild.setAttribute("data-tg-port", "");
+    var modeChip = el(doc, "span", "tg-chip");
+    modeChip.append(el(doc, "span", "", "Режим"), el(doc, "b", "", "MTProto → WS / HTTP/2"));
+    var routeChip = el(doc, "span", "tg-chip");
+    routeChip.append(el(doc, "span", "", "Маршрут"), el(doc, "b", "", "—"));
+    routeChip.lastChild.setAttribute("data-tg-route", "");
+    meta.append(portChip, modeChip, routeChip);
+    copy.append(titleRow, note, meta);
+    var actions = el(doc, "div", "tg-actions");
+    actions.setAttribute("data-tg-actions", "");
+    hero.append(orb, copy, actions);
+
+    var stats = el(doc, "section", "tg-stats");
+    [
+      ["Сессии сейчас", "data-tg-active-count"],
+      ["Подключения", "data-tg-accepted-count"],
+      ["MTProto успешно", "data-tg-confirmed-count"],
+      ["Ошибки", "data-tg-failure-count"],
+      ["Трафик ↑ / ↓", "data-tg-traffic"],
+      ["Задержка p50 / p95", "data-tg-latency"]
+    ].forEach(function (item, index) {
+      var card = el(doc, "div", "tg-stat");
+      card.style.setProperty("--tg-delay", (index * 25) + "ms");
+      var value = el(doc, "b", "tg-stat-value", "—");
+      value.setAttribute(item[1], "");
+      card.append(el(doc, "span", "tg-stat-label", item[0]), value);
+      stats.appendChild(card);
+    });
+
+    var flowCard = el(doc, "section", "tg-flow-card");
+    var flowHead = el(doc, "div", "tg-flow-head");
+    flowHead.appendChild(el(doc, "h4", "", "Карта маршрутов"));
+    var flowStage = el(doc, "div", "tg-flow-stage");
+    var canvas = el(doc, "canvas", "tg-flow-canvas");
+    canvas.width = 960;
+    canvas.height = 310;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", "Поток соединений: клиент → R2O → Telegram DC");
+    flowStage.appendChild(canvas);
+    var flowCaption = el(doc, "p", "tg-flow-caption", "Маршруты обновляются по живому трафику.");
+    flowCaption.setAttribute("data-tg-flow-caption", "");
+    var flowDetails = el(doc, "details", "tg-flow-details");
+    flowDetails.hidden = true;
+    var flowSessions = el(doc, "ul", "tg-flow-sessions");
+    flowDetails.append(el(doc, "summary", "", "Подробности соединений"), flowSessions);
+    flowCard.append(flowHead, flowStage, flowCaption, flowDetails);
+
+    var routes = el(doc, "section", "tg-routes");
+    var routesHead = el(doc, "div", "tg-routes-head");
+    routesHead.append(el(doc, "h4", "", "Сводка маршрутов"));
+    routesHead.append(el(doc, "span", "", "Direct WSS · Worker · Cloudflare · TCP"));
+    routes.appendChild(routesHead);
+    var routeGrid = el(doc, "div", "tg-route-grid");
+    [
+      ["direct_wss", "Прямой WSS"],
+      ["cloudflare_worker", "Cloudflare Worker"],
+      ["cloudflare_proxy", "Прокси Cloudflare"],
+      ["tcp_passthrough", "Прямой TCP"]
+    ].forEach(function (item, index) {
+      var card = el(doc, "article", "tg-route");
+      card.setAttribute("data-tg-route-index", String(index));
+      card.setAttribute("data-state", "idle");
+      card.style.setProperty("--tg-delay", (110 + index * 30) + "ms");
+      var head = el(doc, "div", "tg-route-head");
+      head.append(el(doc, "span", "tg-route-dot"), el(doc, "strong", "", item[1]));
+      var status = el(doc, "span", "tg-route-status", "резерв");
+      status.setAttribute("data-tg-route-status", "");
+      head.appendChild(status);
+      var foot = el(doc, "div", "tg-route-foot");
+      var count = el(doc, "span", "", "сессий: 0");
+      count.setAttribute("data-tg-route-count", "");
+      var confirmed = el(doc, "span", "", "ответов: 0");
+      confirmed.setAttribute("data-tg-route-confirmed", "");
+      foot.append(count, confirmed);
+      card.append(head, foot, el(doc, "span", "tg-route-bar"));
+      routeGrid.appendChild(card);
+    });
+    routes.appendChild(routeGrid);
+
+    var diagnostics = el(doc, "details", "tg-check-details");
+    var diagnosticSummary = el(doc, "summary", "", "Проверка маршрутов DC1–DC5");
+    var diagnosticState = el(doc, "p", "tg-check-state", "Активная проверка ещё не запускалась.");
+    diagnosticState.setAttribute("data-tg-check-state", "");
+    diagnosticState.setAttribute("role", "status");
+    diagnosticState.setAttribute("aria-live", "polite");
+    var diagnosticTime = el(doc, "p", "tg-check-time", "");
+    diagnosticTime.setAttribute("data-tg-check-time", "");
+    var diagnosticCenters = el(doc, "div", "tg-check-centers");
+    diagnosticCenters.setAttribute("data-tg-check-centers", "");
+    diagnostics.append(diagnosticSummary, diagnosticState, diagnosticTime, diagnosticCenters);
+
+    var firewall = el(doc, "div", "tg-check-time");
+    firewall.setAttribute("data-tg-firewall", "");
+    firewall.hidden = true;
+    root.append(hero, firewall, stats, diagnostics, flowCard, routes);
+    if (global.R2oTelegramFlow && global.R2oTelegramFlow.mountTelegramFlow) {
+      root.__flow = global.R2oTelegramFlow.mountTelegramFlow(canvas);
+    }
+    return root;
+  }
+
+  function flashTelegramValue(node, value) {
+    if (!node || node.textContent === value) return;
+    node.textContent = value;
+    node.classList.remove("is-updated");
+    void node.offsetWidth;
+    node.classList.add("is-updated");
+    setTimeout(function () { node.classList.remove("is-updated"); }, 600);
+  }
+
+  function updateTelegramMetrics(ui, stats) {
+    var scene = ui.scene;
+    var rustStats = !!(stats && Number.isFinite(Number(stats.mtproto_success)));
+    var active = stats ? String(Math.max(0, Number(stats.active_connections) || 0)) : "—";
+    var total = stats ? String(Math.max(0, Number(stats.accepted_connections) || 0)) : "—";
+    var confirmed = stats ? String(Math.max(0, Number(rustStats ? stats.mtproto_success : stats.wss_responses) || 0)) : "—";
+    var failures = stats ? String(Math.max(0, Number(rustStats ? stats.mtproto_failure : stats.wss_failures) || 0)) : "—";
+    var latencySamples = Number(stats && stats.client_response_latency_samples) || 0;
+    var p50us = Number(stats && stats.client_response_latency_p50_us);
+    var p95us = Number(stats && stats.client_response_latency_p95_us);
+    var rustTtfb = stats && stats.ttfb && typeof stats.ttfb === "object"
+      ? Object.values(stats.ttfb).filter(function (sample) { return Number(sample && sample.count) > 0; }) : [];
+    var latency = latencySamples > 0 && Number.isFinite(p50us) && Number.isFinite(p95us)
+      ? telegramMilliseconds(p50us / 1000).replace(/ мс$/, "") + " / " +
+        telegramMilliseconds(p95us / 1000)
+      : rustTtfb.length === 1 && Number.isFinite(Number(rustTtfb[0].p50_ms)) && Number.isFinite(Number(rustTtfb[0].p95_ms))
+        ? telegramMilliseconds(rustTtfb[0].p50_ms).replace(/ мс$/, "") + " / " + telegramMilliseconds(rustTtfb[0].p95_ms)
+        : "—";
+    var hasTraffic = stats && Number.isFinite(Number(stats.bytes_from_clients)) && Number.isFinite(Number(stats.bytes_from_upstreams));
+    var traffic = hasTraffic ? telegramBytes(stats.bytes_from_clients) + " / " + telegramBytes(stats.bytes_from_upstreams) : "—";
+    flashTelegramValue(scene.querySelector("[data-tg-active-count]"), active);
+    flashTelegramValue(scene.querySelector("[data-tg-accepted-count]"), total);
+    flashTelegramValue(scene.querySelector("[data-tg-confirmed-count]"), confirmed);
+    flashTelegramValue(scene.querySelector("[data-tg-failure-count]"), failures);
+    flashTelegramValue(scene.querySelector("[data-tg-traffic]"), traffic);
+    flashTelegramValue(scene.querySelector("[data-tg-latency]"), latency);
+  }
+
+  function updateTelegramRoutes(ui, stats, stale) {
+    var flow = global.R2oTelegramFlow && global.R2oTelegramFlow.summarizeTelegramFlow
+      ? global.R2oTelegramFlow.summarizeTelegramFlow(stats, stale ? "stale" : undefined) : null;
+    var lanes = flow && Array.isArray(flow.lanes) ? flow.lanes : [];
+    var labels = {
+      idle: "резерв", selected: "активен", connecting: "подключение",
+      connected: "готов", race: "гонка", cooldown: "пауза",
+      failed: "отказ", cancelled: "отменён", skipped: "пропуск"
+    };
+    ui.routeCards.forEach(function (entry, index) {
+      var lane = lanes[index];
+      var status = lane ? lane.status : "idle";
+      var counts = lane && lane.counts ? lane.counts : {};
+      var selected = Number(counts.selected) || 0;
+      var connecting = (Number(counts.connecting) || 0) + (Number(counts.race) || 0);
+      var confirmed = lane && Number(lane.confirmed) || 0;
+      var history = flow && flow.routeResponses && index < 3 ? flow.routeResponses[index] : null;
+      entry.card.setAttribute("data-state", status);
+      entry.card.setAttribute("data-tone",
+        status === "selected" || status === "connected" ? "ok"
+          : status === "failed" ? "bad"
+            : status === "connecting" || status === "race" || status === "cooldown" ? "warn" : "idle");
+      if (entry.status.textContent !== (labels[status] || "резерв")) {
+        entry.status.textContent = labels[status] || "резерв";
+      }
+      flashTelegramValue(entry.count, !stats ? "сессий: —" : selected ? "сессий: " + selected
+        : connecting ? "попыток: " + connecting : "сессий: 0");
+      flashTelegramValue(entry.confirmed, !stats ? "ответов: —" : history === null
+        ? "ответов: " + confirmed : "ответов за запуск: " + history);
+    });
+    if (ui.route) {
+      var routeText = stats && flow ? flow.transportLabel : "—";
+      if (ui.route.textContent !== routeText) ui.route.textContent = routeText;
+    }
+    if (ui.flowCaption) {
+      var caption = flow ? flow.caption : "Маршруты обновляются по живому трафику.";
+      var sessions = Array.isArray(stats && stats.active_sessions) ? stats.active_sessions : [];
+      var lines = [false, true].flatMap(function (media) {
+        var session = sessions.slice().reverse().find(function (entry) {
+          return entry && entry.is_media === media && entry.wire;
+        });
+        if (!session) return [];
+        var dc = flow && global.R2oTelegramFlow.telegramDcNumber(session.dc);
+        var parts = [media ? "Медиа" : "Чат", dc ? "DC" + dc : "", session.wire,
+          session.upstream_host, session.edge_ip].filter(Boolean);
+        parts.push(session.telegram_response_seen ? "MTProto подтверждён" : "транспорт подключён");
+        if (Number.isFinite(session.first_response_ms)) {
+          parts.push("до первого ответа " + telegramMilliseconds(session.first_response_ms));
+        }
+        return [parts.join(" · ")];
+      });
+      if (ui.flowCaption.textContent !== caption) ui.flowCaption.textContent = caption;
+      if (ui.flowDetails) {
+        var list = ui.flowDetails.querySelector("ul");
+        var key = JSON.stringify(lines);
+        if (list.__r2oKey !== key) {
+          list.__r2oKey = key;
+          list.replaceChildren.apply(list, lines.map(function (line) {
+            return el(list.ownerDocument, "li", "", line);
+          }));
+        }
+        ui.flowDetails.hidden = !lines.length;
+      }
+    }
+  }
+
+  function renderTelegramDiagnostics(root, report) {
+    if (!root) return;
+    report = report && typeof report === "object" ? report : { state: "never" };
+    var firewall = root.parentNode.querySelector("[data-tg-firewall]");
+    if (firewall) {
+      var capabilities = report.firewall || {};
+      var lines = ["ipv4", "ipv6"].flatMap(function (family) {
+        var entry = capabilities[family];
+        if (!entry) return [];
+        var state = entry.state === "active" ? "перехват активен" : "перехват недоступен";
+        return [el(root.ownerDocument, "p", "", family === "ipv4" ? "IPv4 — " + state : "IPv6 — " + state),
+          el(root.ownerDocument, "p", "", str(entry.message))];
+      });
+      var firewallKey = JSON.stringify(capabilities);
+      if (firewall.__r2oKey !== firewallKey) {
+        firewall.__r2oKey = firewallKey;
+        firewall.replaceChildren.apply(firewall, lines);
+      }
+      firewall.hidden = !lines.length;
+    }
+    var key = JSON.stringify(report);
+    if (root.__r2oKey === key) return;
+    var running = report.running === true || report.state === "running";
+    if (running && !root.__r2oRunning) root.open = true;
+    root.__r2oRunning = running;
+    root.__r2oKey = key;
+    var status = root.querySelector("[data-tg-check-state]");
+    var checked = root.querySelector("[data-tg-check-time]");
+    var centers = root.querySelector("[data-tg-check-centers]");
+    var states = {
+      healthy: "Для чатов и медиа подтверждён обмен MTProto resPQ во всех пяти DC.",
+      partial: "resPQ подтверждён для части DC или типов трафика.",
+      unavailable: "Маршрут с подтверждённым resPQ не найден.",
+      unverified: "Ответ resPQ не подтверждён ни для одного дата-центра.",
+      running: "Проверяются маршруты; успех засчитывается только после resPQ.",
+      never: "Активная проверка ещё не запускалась.",
+      error: str(report.message) || "Не удалось запустить проверку маршрутов."
+    };
+    var phases = {
+      worker: "Cloudflare Worker", proxy: "настроенный прокси Cloudflare", direct: "прямой WSS",
+      fallback: "публичный резерв Cloudflare", tcp: "резервный TCP", extended: "расширенная проверка публичного пула"
+    };
+    if (status) {
+      var result = states[report.state] || "Результат проверки не распознан.";
+      var phase = phases[report.phase];
+      if (running && phase) result = "Идёт проверка: " + phase + ". " + result;
+      if (report.interrupted) result += " Проверка прервана, показаны полученные результаты.";
+      if (status.textContent !== result) status.textContent = result;
+    }
+    if (checked) {
+      checked.textContent = Number.isFinite(Number(report.checked_at)) && Number(report.checked_at) > 0
+        ? "Проверено: " + new Date(Number(report.checked_at) * 1000).toLocaleString("ru-RU") : "";
+    }
+    if (!centers) return;
+    var opened = Array.from(centers.querySelectorAll("details[open]"), function (detail) {
+      return detail.getAttribute("data-dc");
+    });
+    var active = root.ownerDocument.activeElement;
+    var focusDetail = active && active.closest("details[data-dc]");
+    var focused = centers.contains(focusDetail) ? focusDetail.getAttribute("data-dc") : null;
+    centers.replaceChildren();
+    if (!Array.isArray(report.data_centers)) return;
+    var dcStates = {
+      healthy: "resPQ подтверждён", partial: "resPQ подтверждён частично", blocked: "маршруты заблокированы",
+      unavailable: "нет подтверждённого маршрута", unverified: "не подтверждено"
+    };
+    var routeStates = {
+      healthy: "resPQ подтверждён", blocked: "заблокирован",
+      unavailable: "не прошёл", unverified: "не подтверждено"
+    };
+    var transports = {
+      "direct-wss": "Прямой WSS", "cloudflare-worker": "Cloudflare Worker",
+      "cloudflare-proxy": "Прокси Cloudflare", "cf-worker": "Cloudflare Worker",
+      "cf-proxy": "Прокси Cloudflare", "cf-h2": "Cloudflare /api", "tcp-fallback": "Резервный TCP"
+    };
+    var timings = [["dns_ms", "DNS"], ["tcp_ms", "TCP"], ["tls_ms", "TLS"],
+      ["websocket_ms", "WebSocket"], ["mtproto_ms", "resPQ"], ["first_response_ms", "всего до resPQ"]];
+    report.data_centers.forEach(function (dc) {
+      if (!dc || !Number.isInteger(Number(dc.dc)) || Number(dc.dc) < 1 || Number(dc.dc) > 5) return;
+      var details = el(root.ownerDocument, "details", "tg-check-dc");
+      details.setAttribute("data-dc", String(dc.dc));
+      details.open = opened.indexOf(String(dc.dc)) !== -1;
+      var label = "DC" + Number(dc.dc) + " · " + (dcStates[dc.state] || "статус неизвестен");
+      if (running && dc.pending > 0) label += " · проверка идёт";
+      details.appendChild(el(root.ownerDocument, "summary", "", label));
+      var list = el(root.ownerDocument, "ul", "tg-check-routes");
+      (Array.isArray(dc.routes) ? dc.routes : []).forEach(function (route) {
+        if (!route || typeof route !== "object") return;
+        var item = el(root.ownerDocument, "li", "tg-check-route");
+        var name = transports[route.transport] || str(route.transport) || "Маршрут";
+        var parts = [name, routeStates[route.state] || "статус неизвестен"];
+        if (route.extended) parts.push("расширенная проверка");
+        if (typeof route.is_media === "boolean") parts.push(route.is_media ? "медиа" : "чат");
+        if (route.wire) parts.push(str(route.wire));
+        if (route.domain) parts.push(str(route.domain));
+        if (route.sni && route.sni !== route.domain) parts.push("SNI " + str(route.sni));
+        if (route.selected_ip) parts.push(str(route.selected_ip));
+        if (route.failed_stage) parts.push("сбой: " + str(route.failed_stage));
+        if (route.http_status !== null && route.http_status !== undefined && Number.isFinite(Number(route.http_status))) {
+          parts.push("HTTP " + Number(route.http_status));
+        }
+        timings.forEach(function (timing) {
+          if (route[timing[0]] !== null && route[timing[0]] !== undefined && Number.isFinite(Number(route[timing[0]]))) {
+            parts.push(timing[1] + " " + telegramMilliseconds(route[timing[0]]));
+          }
+        });
+        item.appendChild(el(root.ownerDocument, "span", "", parts.join(" · ")));
+        if (route.reason) item.appendChild(el(root.ownerDocument, "small", "tg-check-reason", str(route.reason)));
+        list.appendChild(item);
+      });
+      if (!list.children.length) list.appendChild(el(root.ownerDocument, "li", "", "Маршруты не перечислены."));
+      details.appendChild(list);
+      centers.appendChild(details);
+      if (focused === String(dc.dc)) details.firstElementChild.focus({ preventScroll: true });
+    });
+  }
+
+  App.prototype.renderTelegram = function (m, force) {
+    if (!m) return;
+    var doc = this.doc, snap = m.snap;
+    var stats = snap.telegram_stats;
+    var st = this.telegramState(m);
+    var info = TG[st] || TG.stopped;
+    var busy = snap.control_state === "running" || !!this.pending;
+    var body = this.$("telegram-body");
+    var stale = doc.body.getAttribute("data-stale") === "true";
+    var key = JSON.stringify([st, snap.telegram_enabled, snap.telegram_configured, snap.telegram_port, stats, snap.telegram_diagnostics,
+      snap.controls_enabled, busy, this.pending, stale]);
+    if (!force && body.__r2oKey === key) return;
+    var focused = doc.activeElement && body.contains(doc.activeElement)
+      ? doc.activeElement.getAttribute("data-control") : null;
+    body.__r2oKey = key;
+    var ui = body.__tgUi;
+    if (!ui) {
+      var scene = proxyScene(doc);
+      ui = body.__tgUi = {
+        scene: scene,
+        badge: scene.querySelector("[data-tg-state-badge]"),
+        note: scene.querySelector("[data-tg-state-note]"),
+        port: scene.querySelector("[data-tg-port]"),
+        route: scene.querySelector("[data-tg-route]"),
+        flowCaption: scene.querySelector("[data-tg-flow-caption]"),
+        flowDetails: scene.querySelector(".tg-flow-details"),
+        actions: scene.querySelector("[data-tg-actions]"),
+        routeCards: Array.prototype.map.call(
+          scene.querySelectorAll("[data-tg-route-index]"),
+          function (card) {
+            return {
+              card: card,
+              status: card.querySelector("[data-tg-route-status]"),
+              count: card.querySelector("[data-tg-route-count]"),
+              confirmed: card.querySelector("[data-tg-route-confirmed]")
+            };
+          })
+      };
+      body.replaceChildren(scene);
+      if (ui.scene.__flow) ui.scene.__flow.attach();
+    }
+    if (ui.badge) {
+      var badgeText = st === "not_configured" ? "Не настроен"
+        : st === "unavailable" ? "Нет маршрута"
+          : st === "firewall_error" ? "Ошибка firewall"
+          : st === "connecting" ? "Подключение"
+            : info.on ? "Работает" : "Остановлен";
+      if (ui.badge.textContent !== badgeText) {
+        ui.badge.textContent = badgeText;
+        if (global.R2oPanelMotion) global.R2oPanelMotion.reveal(ui.badge);
+      }
+      var badgeTone = !info.on ? "idle" : info.lamp === "bad" ? "bad" : info.lamp === "warn" ? "warn" : "ok";
+      ui.badge.setAttribute("data-tone", badgeTone);
+    }
+    if (ui.note && ui.note.textContent !== info.note) ui.note.textContent = info.note;
+    if (ui.port) {
+      var portText = String(snap.telegram_port || 1443);
+      if (ui.port.textContent !== portText) ui.port.textContent = portText;
+    }
+    var buttons = [];
+    if (snap.controls_enabled) {
+      if (info.on) {
+        buttons.push(this.button("telegram-disable", "Остановить прокси", "stop", null, busy));
+      } else {
+        buttons.push(this.button("telegram-enable", "Запустить прокси", "send", "primary", busy || !snap.telegram_configured));
+      }
+      buttons.push(this.button("telegram-check", "Проверить DC1–DC5", "check", "primary", busy || !snap.telegram_configured));
+      buttons.push(this.button("telegram-check-extended", "Расширенная проверка", null, null, busy || !snap.telegram_configured));
+    }
+    buttons.push(this.button("telegram-workers", "Мои Workers", null, null, busy));
+    ui.actions.replaceChildren.apply(ui.actions, buttons);
+    body.setAttribute("data-state", st);
+    ui.scene.setAttribute("data-state", st);
+    if (ui.scene.__flow) ui.scene.__flow.update(stats, stale ? "stale" : undefined);
+    updateTelegramRoutes(ui, stats, stale);
+    updateTelegramMetrics(ui, stats);
+    renderTelegramDiagnostics(ui.scene.querySelector(".tg-check-details"), snap.telegram_diagnostics);
+    if (focused) {
+      var again = body.querySelector("button");
+      if (again) again.focus();
+    }
+  };
+
+  /* ─── Диагностика ─── */
+
+  App.prototype.drawStages = function () {
+    var body = this.$("diagnostics-body"), win = global;
+    if (!Motion.on()) return;
+    var run = function () {
+      var paths = body.querySelectorAll(".stages svg path");
+      if (paths.length) Motion.g.fromTo(paths, { drawSVG: "0%" }, { drawSVG: "100%", duration: 0.35, stagger: 0.05, ease: "power2.out", clearProps: "strokeDasharray,strokeDashoffset" });
+    };
+    if (body.__seen) { run(); return; }
+    if (typeof win.IntersectionObserver !== "function" || body.__io) return;
+    body.__io = new win.IntersectionObserver(function (entries) {
+      if (!entries[entries.length - 1].isIntersecting) return;
+      body.__seen = true; body.__io.disconnect(); run();
+    }, { threshold: 0.2 });
+    body.__io.observe(body);
+  };
+
+  App.prototype.renderDnsProtection = function (m) {
+    var root = this.$("dns-protection-list");
+    var summary = this.$("dns-protection-summary");
+    var more = this.$("dns-protection-more");
+    var extra = this.$("dns-protection-extra");
+    if (!root || !summary || !more || !extra) return;
+    var configured = list(m && m.k.dns_services);
+    var fresh = !this.failed && m && m.engine && m.linked && m.snap.live_fresh === true;
+    var source = m && m.k.dns_source_status;
+    var now = this.serverNow();
+    var rows = configured.filter(function (row) { return row.scope === "router"; });
+    var inventory = fresh && (source === "known" || source === "activity_unknown");
+    var views = rows.map(function (row) {
+      var active = inventory ? row.service_active : null;
+      var connections = list(row.connections).map(function (connection) {
+        var checked = parseTime(connection.checked_at);
+        var stale = !inventory || (checked !== null && (now - checked > 360000 || checked > now + 5000));
+        var phase = inventory && row.configured === true && active === true ? connection.availability : "unknown";
+        if (phase === "recovered" && (connection.dns_answer_confirmed !== true || connection.dns_answer_via_plan !== true ||
+            connection.plan_applied !== true || !connection.applied_plan_id || checked === null)) phase = "unknown";
+        if (phase === "available" && (connection.dns_answer_confirmed !== true || checked === null)) phase = "unknown";
+        if (phase !== "checking" && stale) phase = "unknown";
+        return { connection: connection, checked: checked, stale: stale, phase: phase };
+      });
+      var phase = ["available", "recovered", "checking"].find(function (state) {
+        return connections.some(function (entry) { return entry.phase === state; });
+      }) || (connections.length && connections.every(function (entry) { return entry.phase === "unavailable"; })
+        ? "unavailable" : "unknown");
+      return { active: active, connections: connections, phase: phase };
+    });
+    var key = JSON.stringify([rows, views, inventory, source]);
+    if (root.__r2oKey === key) return;
+    root.__r2oKey = key;
+    var message = !inventory ? "Текущее состояние системного DNS неизвестно."
+      : !rows.length ? "В доступных настройках роутера зашифрованный DNS не найден."
+        : source === "activity_unknown" ? "Журнал запросов недоступен. Доступность upstream проверяется отдельно."
+          : "";
+    if (summary.textContent !== message) summary.textContent = message;
+    summary.hidden = !message;
+    var doc = this.doc;
+    var protocols = { doh: "DoH", dot: "DoT", doq: "DoQ", doh3: "DoH3" };
+    var failures = {
+      configuration: "Настройки",
+      local: "Роутер",
+      network: "Сеть",
+      certificate: "Сертификат",
+      server: "Отказ сервера",
+      dns_response: "Некорректный ответ"
+    };
+    var states = {
+      unknown: ["Состояние неизвестно", "warn"],
+      checking: ["Проверяется", "warn"],
+      available: ["Доступен", "ok"],
+      unavailable: ["Недоступен", "bad"],
+      recovered: ["Восстановлен", "ok"]
+    };
+    function statusChip(phase) {
+      var state = states[phase] || states.unknown;
+      var badge = el(doc, "span", "meta-chip", state[0]);
+      badge.dataset.tone = state[1];
+      return badge;
+    }
+    function details(fields) {
+      var result = el(doc, "dl", "dns-service-details");
+      fields.forEach(function (field) {
+        var entry = el(doc, "div", "");
+        add(entry, el(doc, "dt", "", field[0]), el(doc, "dd", field[2] || "", field[1]));
+        result.appendChild(entry);
+      });
+      return result;
+    }
+    function endpoint(row, address) {
+      if (address.indexOf(":") >= 0 && address[0] !== "[") address = "[" + address + "]";
+      var value = address + (row.port ? ":" + row.port : "");
+      if ((row.protocol === "doh" || row.protocol === "doh3") && row.path && row.path !== "/") value += str(row.path);
+      return value;
+    }
+    var openProfiles = new Set();
+    var focusedProfile;
+    [root, extra].forEach(function (group) {
+      group.querySelectorAll(".dns-service-diagnostics").forEach(function (disclosure) {
+        if (disclosure.open) openProfiles.add(disclosure.dataset.profile);
+        if (doc.activeElement === disclosure.firstElementChild) focusedProfile = disclosure.dataset.profile;
+      });
+    });
+    var summaryToFocus;
+    var items = rows.map(function (row, index) {
+      var view = views[index];
+      var item = el(doc, "li", "card dns-service");
+      var disclosure = el(doc, "details", "dns-service-diagnostics");
+      var profile = str(row.profile_id || JSON.stringify([row.protocol, row.host, row.port, row.path]));
+      disclosure.dataset.profile = profile;
+      disclosure.open = openProfiles.has(profile);
+      var heading = el(doc, "summary", "dns-service-summary");
+      var protocol = protocols[row.protocol] || str(row.protocol);
+      var singleConnection = view.connections.length === 1 ? view.connections[0] : null;
+      if (singleConnection) protocol += " · IPv" + singleConnection.connection.family;
+      var state = el(doc, "span", "dns-service-state");
+      var latency = singleConnection && singleConnection.connection.answer_rtt_ms;
+      if (typeof latency === "number" && (view.phase === "available" || view.phase === "recovered")) {
+        state.appendChild(el(doc, "span", "dns-service-latency", latency + " мс"));
+      }
+      state.appendChild(statusChip(view.phase));
+      add(heading, el(doc, "span", "dns-service-protocol", protocol),
+        el(doc, "span", "dns-service-host", str(row.sni || row.host)), state, icon(doc, "chevron"));
+      disclosure.appendChild(heading);
+      if (profile === focusedProfile) summaryToFocus = heading;
+      var body = el(doc, "div", "dns-service-body");
+      var active = view.active;
+      body.appendChild(el(doc, "p", "dns-service-active",
+        active === true ? "Служба активна" : active === false ? "Служба выключена" : "Состояние службы неизвестно"));
+
+      var paths = el(doc, "div", "dns-service-connections");
+      if (!view.connections.length) {
+        paths.appendChild(el(doc, "p", "dns-service-address", endpoint(row, str(row.host))));
+        if (inventory && row.status_reason) paths.appendChild(el(doc, "p", "dns-service-reason", str(row.status_reason)));
+      }
+      view.connections.forEach(function (entry) {
+        var connection = entry.connection, phase = entry.phase, last = connection.last_result;
+        var path = el(doc, "div", "dns-service-connection");
+        path.dataset.family = connection.family;
+        if (view.connections.length > 1) {
+          var header = el(doc, "div", "dns-service-connection-header");
+          add(header, el(doc, "strong", "", "IPv" + connection.family), statusChip(phase));
+          path.appendChild(header);
+        }
+        path.appendChild(el(doc, "p", "dns-service-address", endpoint(row, str(connection.resolved_ip))));
+        var fields = [
+          ["Ответ DNS", typeof connection.answer_rtt_ms === "number" && (phase === "available" || phase === "recovered")
+            ? connection.answer_rtt_ms + " мс" : "—"],
+          ["Последняя проверка", entry.checked === null ? "—" : localTime(entry.checked)]
+        ];
+        if (last && states[last.state] && phase !== last.state) {
+          var lastTime = parseTime(last.checked_at);
+          var lastText = states[last.state][0] + (typeof last.answer_rtt_ms === "number" ? " · " + last.answer_rtt_ms + " мс" : "");
+          if (lastTime !== null) lastText += " · " + localTime(lastTime);
+          fields.push(["Последний результат", lastText]);
+        }
+        if (connection.plan_applied === true && connection.applied_plan_id) {
+          fields.push([phase === "recovered" ? "Применённый план" : "Последний план", str(connection.applied_plan_id), "dns-service-plan"]);
+        }
+        path.appendChild(details(fields));
+        var showError = inventory && active === true && !entry.stale &&
+          (phase === "unavailable" || phase === "unknown" && connection.failure);
+        var message = showError || phase === "checking" ? connection.status_reason : last && phase !== last.state ? last.reason : "";
+        if (message) {
+          var reason = el(doc, "p", "dns-service-reason");
+          if (showError && failures[connection.failure]) reason.appendChild(el(doc, "strong", "", failures[connection.failure]));
+          reason.appendChild(doc.createTextNode((reason.firstChild ? " " : "") + str(message)));
+          path.appendChild(reason);
+        }
+        paths.appendChild(path);
+      });
+      var usage = inventory ? row.usage_observed : null;
+      add(body, paths, details([
+        ["Настройка", inventory && row.configured === true ? "Настроен" : "Неизвестно"],
+        ["Запросы", usage === true ? "Подтверждены" : usage === false ? "Не замечены" : "Неизвестно"]
+      ]));
+      disclosure.appendChild(body);
+      item.appendChild(disclosure);
+      return item;
+    });
+    var visible = 3;
+    var extraCount = Math.max(0, items.length - visible);
+    more.hidden = extraCount === 0;
+    if (extraCount) {
+      var label = "Ещё " + count(extraCount, "профиль", "профиля", "профилей");
+      var failed = views.slice(visible).filter(function (view) {
+        return view.phase === "unavailable";
+      }).length;
+      if (failed) label += " · с ошибкой " + failed;
+      if (more.firstElementChild.textContent !== label) more.firstElementChild.textContent = label;
+    }
+    root.replaceChildren.apply(root, items.slice(0, visible));
+    extra.replaceChildren.apply(extra, items.slice(visible));
+    if (summaryToFocus) summaryToFocus.focus({ preventScroll: true });
+  };
+
+  App.prototype.renderDiagnostics = function (m) {
+    var doc = this.doc;
+    var snap = m.snap;
+    var body = this.$("diagnostics-body");
+    var col = this.$("colophon");
+    var meas = m.k.measurements || {};
+    var key = JSON.stringify([snap.stages, snap.absent, snap.config_path, snap.config_exists, snap.mode, snap.state_dir,
+      snap.state_dir_note, snap.queue_num, snap.unknown_keys, snap.engine_running, snap.controller_running,
+      snap.live_fresh, m.linked, m.k.catalog_at, m.k.client_unfit, meas.cores, snap.controls_enabled, snap.control_state]);
+    var redrawn = section(body, key, function () {
+      var wrap = el(doc, "div", "diag");
+
+      var left = el(doc, "div");
+      left.appendChild(el(doc, "h3", "", "Цепочка движка"));
+      var ul = el(doc, "ul", "stages");
+      list(snap.stages).forEach(function (s) {
+        var li = el(doc, "li");
+        li.setAttribute("data-ok", String(!!s.built));
+        add(li, icon(doc, s.built ? "check" : "cross"), el(doc, "b", "", str(s.title)), el(doc, "p", "", str(s.detail)));
+        ul.appendChild(li);
+      });
+      list(snap.absent).forEach(function (s) {
+        var li = el(doc, "li");
+        li.setAttribute("data-absent", "true");
+        add(li, icon(doc, "dash"), el(doc, "b", "", str(s.title) + " — не измеряется"), el(doc, "p", "", str(s.detail)));
+        ul.appendChild(li);
+      });
+      if (!list(snap.stages).length && !list(snap.absent).length) ul.appendChild(el(doc, "li", "", "Сведений о цепочке нет."));
+      left.appendChild(ul);
+
+      var right = el(doc, "div");
+      right.appendChild(el(doc, "h3", "", "Запуск и настройки"));
+      var dl = el(doc, "dl", "facts");
+      function fact(label, value, tone, mono) {
+        var dd = el(doc, "dd", mono ? "mono" : "", value);
+        if (tone) dd.setAttribute("data-tone", tone);
+        add(dl, el(doc, "dt", "", label), dd);
+      }
+      fact("Режим", (MODES[snap.mode] || str(snap.mode) || "не указан") + (snap.mode ? " (MODE=" + snap.mode + ")" : ""));
+      fact("Движок", snap.engine_running ? "процесс запущен" : "процесс не найден", snap.engine_running ? null : "bad");
+      fact("Контроллер", snap.controller_running ? "процесс запущен" : "процесс не найден", snap.controller_running ? null : "bad");
+      fact("Управление", snap.controls_enabled
+        ? "включено; команды принимаются только со страницы этой панели"
+        : "отключено в конфигурации", null);
+      var last = { idle: "", running: "выполняется", done: "выполнена", failed: "завершилась ошибкой", timeout: "не завершилась вовремя" }[str(snap.control_state)];
+      if (last) fact("Последняя команда", last, snap.control_state === "failed" || snap.control_state === "timeout" ? "warn" : null);
+      if (m.panelUptime) fact("Панель запущена", duration(m.panelUptime * 1000) + " назад");
+      fact("Связь с датапатом", m.linked ? "есть" : "нет", m.linked ? null : "bad");
+      fact("Снимок движка", snap.live_fresh ? "свежий" : "устарел или отсутствует", snap.live_fresh ? null : "warn");
+      fact("Конфигурация", str(snap.config_path) + (snap.config_exists ? "" : " — файла нет, действуют умолчания"),
+        snap.config_exists ? null : "warn", true);
+      fact("Каталог состояния", str(snap.state_dir) + " — " + str(snap.state_dir_note), null, true);
+      if (m.k.catalog_at) fact("Файл каталога", str(m.k.catalog_at), null, true);
+      if (num(snap.queue_num) !== null) fact("Очередь NFQUEUE", String(snap.queue_num), null, true);
+      if (num(m.k.client_unfit) !== null) fact("План не подошёл клиенту", String(m.k.client_unfit), m.k.client_unfit ? "warn" : null);
+      var unknown = list(snap.unknown_keys);
+      if (unknown.length) fact("Непонятные ключи", unknown.join(", ") + " — эта сборка их не читает", "warn", true);
+      right.appendChild(dl);
+
+      add(wrap, left, right);
+      return [wrap];
+    });
+    if (redrawn) this.drawStages();
+    col.replaceChildren();
+    add(col,
+      el(doc, "span", "", releaseLabel(snap.version) + (snap.dirty ? " (изменённая сборка)" : "")),
+      snap.commit ? el(doc, "span", "mono", str(snap.commit).slice(0, 12)) : null,
+      parseTime(snap.built) ? el(doc, "span", "", "собран " + localTime(parseTime(snap.built))) : null,
+      parseTime(snap.taken) ? el(doc, "span", "", "снимок " + localTime(parseTime(snap.taken))) : null);
+    var railVersion = this.$("rail-version");
+    if (railVersion) {
+      var version = releaseLabel(snap.version) + (snap.dirty ? " · изменённая сборка" : "");
+      if (railVersion.textContent !== version) railVersion.textContent = version;
+    }
+    var meta = this.$("diagnostics-meta");
+    if (meta) {
+      var metaKey = JSON.stringify([snap.version, snap.mode, m.linked, snap.live_fresh, list(snap.stages).filter(function (stage) { return !stage.built; }).length]);
+      if (meta.__r2oKey !== metaKey) {
+        meta.__r2oKey = metaKey;
+        meta.replaceChildren();
+        var versionChip = el(doc, "span", "meta-chip", "версия " + str(snap.version));
+        meta.appendChild(versionChip);
+        var modeChip = el(doc, "span", "meta-chip", "режим " + (MODES[snap.mode] || str(snap.mode) || "—"));
+        meta.appendChild(modeChip);
+        var bad = list(snap.stages).filter(function (stage) { return !stage.built; }).length;
+        var chainChip = el(doc, "span", "meta-chip", bad ? bad + " " + plural(bad, "звено", "звена", "звеньев") + " без подтверждения" : "цепочка собрана");
+        chainChip.setAttribute("data-tone", bad ? "warn" : "ok");
+        meta.appendChild(chainChip);
+        var linkChip = el(doc, "span", "meta-chip", m.linked ? "датапат на связи" : "нет связи с датапатом");
+        linkChip.setAttribute("data-tone", m.linked ? "live" : "bad");
+        meta.appendChild(linkChip);
+      }
+    }
+  };
+
+  /* ─── Навигация ─── */
+
+  App.prototype.renderNav = function (m) {
+    var self = this;
+    var set = function (id, text, tone) {
+      var n = self.$(id);
+      if (!n) return;
+      var changed = n.textContent !== text;
+      n.textContent = text;
+      if (tone) n.setAttribute("data-tone", tone); else n.removeAttribute("data-tone");
+      if (changed && text && Motion.on()) {
+        Motion.g.killTweensOf(n);
+        Motion.g.fromTo(n, { scale: 1.35, opacity: .5 }, { scale: 1, opacity: 1, duration: .35, ease: "back.out(2.6)", clearProps: "transform,opacity" });
+      }
+    };
+    var running = m.engine && m.linked && m.hunting;
+    set("nav-now", running ? String(m.hunting) : "", running ? "live" : null);
+    var suffixes = {};
+    m.groups.forEach(function (group) { suffixes[str(group.suffix)] = true; });
+    var learned = Object.keys(suffixes).length + m.boxes.length;
+    set("nav-boxes", learned ? String(learned) : "");
+    var tg = this.telegramState(m);
+    set("nav-telegram", tg === "connected" ? "вкл" : tg === "local" ? "лок." : tg === "connecting" ? "…" : "выкл",
+      tg === "connected" ? "live" : tg === "unavailable" ? "bad" : null);
+    var bad = list(m.snap.stages).filter(function (s) { return !s.built; }).length;
+    set("nav-diagnostics", bad ? "!" + bad : "", bad ? "warn" : null);
+  };
+
+  /* Знак R2O и навигация появляются один раз при загрузке. */
+  App.prototype.drawMark = function () {
+    if (!Motion.on()) return;
+    var d = this.doc;
+    var marks = d.querySelectorAll(".brand-mark, .mast-mark");
+    var links = d.querySelectorAll(".index a");
+    Motion.g.timeline({ delay: 0.05, defaults: { ease: "power3.out" } })
+      .from(marks, { scale: 0.78, autoAlpha: 0, duration: 0.4, stagger: 0.06, ease: "back.out(2)" })
+      .from(links, { x: -7, autoAlpha: 0, duration: 0.36, stagger: 0.035 }, "-=0.3")
+      .set([marks, links], { clearProps: "transform,opacity,visibility" });
+  };
+
+  var api = {
+    model: model, coveredBy: coveredBy, trackFor: trackFor, shapeLabel: shapeLabel,
+    planGist: planGist, plural: plural, duration: duration,
+    telegramRouteName: telegramRouteName,
+    telegramFailureStage: telegramFailureStage,
+    App: App
+  };
+  if (typeof module === "object" && module.exports) module.exports = api;
+
+  function styleSelect(select, doc) {
+    var trigger = el(doc, "button", "select-trigger");
+    var popup = el(doc, "div", "select-popup");
+    if (typeof popup.showPopover !== "function") return;
+    var label = select.getAttribute("aria-label") || select.labels[0]?.textContent.trim() || select.id;
+    var typed = "", typedAt = 0;
+    trigger.type = "button";
+    trigger.id = select.id + "-trigger";
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    popup.id = select.id + "-options";
+    popup.setAttribute("popover", "auto");
+    popup.setAttribute("role", "listbox");
+    popup.setAttribute("aria-label", label);
+    trigger.setAttribute("aria-controls", popup.id);
+    trigger.setAttribute("popovertarget", popup.id);
+    select.after(trigger, popup);
+    Array.from(select.labels).forEach(function (node) { node.htmlFor = trigger.id; });
+    select.hidden = true;
+
+    function sync() {
+      var labelText = select.selectedOptions[0]?.textContent || "";
+      trigger.textContent = labelText;
+      trigger.setAttribute("aria-label", labelText ? label + ": " + labelText : label);
+      trigger.disabled = select.disabled || !select.options.length;
+    }
+
+    function positionPopup() {
+      var rect = trigger.getBoundingClientRect();
+      if (!rect.width || rect.bottom <= 0 || rect.top >= global.innerHeight) return;
+      var width = Math.min(Math.max(rect.width, 200), doc.documentElement.clientWidth - 16);
+      popup.style.width = width + "px";
+      popup.style.left = Math.max(8, Math.min(rect.left, doc.documentElement.clientWidth - width - 8)) + "px";
+      var below = global.innerHeight - rect.bottom - 14;
+      var above = rect.top - 14;
+      var upward = below < Math.min(popup.scrollHeight, 320) && above > below;
+      popup.style.maxHeight = Math.max(0, Math.min(320, upward ? above : below)) + "px";
+      popup.style.top = (upward ? rect.top - 6 - popup.offsetHeight : rect.bottom + 6) + "px";
+      return true;
+    }
+
+    function open() {
+      if (trigger.disabled || popup.matches(":popover-open")) return;
+      typed = "";
+      popup.replaceChildren(...Array.from(select.options, function (option, index) {
+        var item = el(doc, "button", "select-option", option.textContent);
+        item.type = "button";
+        item.disabled = option.disabled;
+        item.tabIndex = -1;
+        item.dataset.index = index;
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", String(option.selected));
+        return item;
+      }));
+      popup.showPopover({ source: trigger });
+      if (!positionPopup()) { popup.hidePopover(); return; }
+      trigger.setAttribute("aria-expanded", "true");
+      (popup.querySelector('[aria-selected="true"]:enabled') || popup.querySelector(":enabled"))?.focus({ preventScroll: true });
+    }
+
+    trigger.addEventListener("pointerdown", function (event) {
+      if (popup.matches(":popover-open")) event.preventDefault();
+    });
+    trigger.addEventListener("click", function (event) {
+      event.preventDefault();
+      if (popup.matches(":popover-open")) {
+        popup.hidePopover();
+        trigger.focus();
+      } else open();
+    });
+    trigger.addEventListener("keydown", function (event) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        open();
+      }
+    });
+    popup.addEventListener("click", function (event) {
+      var item = event.target.closest(".select-option");
+      if (!item || item.disabled) return;
+      var previous = select.selectedIndex;
+      select.selectedIndex = Number(item.dataset.index);
+      popup.hidePopover();
+      sync();
+      trigger.focus();
+      if (select.selectedIndex !== previous) {
+        select.dispatchEvent(new Event("input", { bubbles: true }));
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    popup.addEventListener("keydown", function (event) {
+      var items = Array.from(popup.querySelectorAll(":enabled"));
+      var index = items.indexOf(doc.activeElement);
+      var next;
+      switch (event.key) {
+        case "ArrowDown": next = items[Math.min(index + 1, items.length - 1)]; break;
+        case "ArrowUp": next = items[Math.max(index - 1, 0)]; break;
+        case "Home": next = items[0]; break;
+        case "End": next = items[items.length - 1]; break;
+        case "Enter": case " ": items[index]?.click(); break;
+        case "Escape": popup.hidePopover(); trigger.focus(); break;
+        default:
+          if (event.key.length !== 1 || event.key === " " || event.ctrlKey || event.metaKey || event.altKey) return;
+          var now = Date.now();
+          typed = (now - typedAt > 500 ? "" : typed) + event.key.toLowerCase();
+          typedAt = now;
+          next = items.slice(index + 1).concat(items.slice(0, index + 1)).find(function (item) {
+            return item.textContent.trim().toLowerCase().startsWith(typed);
+          });
+      }
+      event.preventDefault();
+      next?.focus();
+    });
+    popup.addEventListener("focusout", function (event) {
+      if (event.relatedTarget && !popup.contains(event.relatedTarget)) popup.hidePopover();
+    });
+    function keepAnchored(event) {
+      if ((event.type === "resize" || !popup.contains(event.target)) && !positionPopup()) popup.hidePopover();
+    }
+    popup.addEventListener("toggle", function () {
+      var visible = popup.matches(":popover-open");
+      trigger.setAttribute("aria-expanded", String(visible));
+      if (visible) {
+        global.addEventListener("scroll", keepAnchored, true);
+        global.addEventListener("resize", keepAnchored);
+      } else {
+        global.removeEventListener("scroll", keepAnchored, true);
+        global.removeEventListener("resize", keepAnchored);
+      }
+    });
+    select.addEventListener("change", sync);
+    new MutationObserver(function () { popup.hidePopover(); sync(); })
+      .observe(select, { childList: true, subtree: true, attributes: true });
+    sync();
+  }
+
+  if (global && global.document && global.document.getElementById) {
+    var boot = function () {
+      var doc = global.document;
+      doc.querySelectorAll(".panel-select:not([data-native-select])").forEach(function (select) { styleSelect(select, doc); });
+      doc.querySelectorAll("button.brand, button.mast-brand").forEach(function (button) {
+        button.addEventListener("click", async function () {
+          if (button.hasAttribute("aria-busy")) return;
+          button.setAttribute("aria-busy", "true");
+          try {
+            var gallery = await import("/assets/supporter-gallery.js");
+            await gallery.openGallery(button);
+          } catch (error) {
+            console.error(error);
+            global.alert("Не удалось открыть страницу R2O. Попробуйте ещё раз.");
+          } finally {
+            button.removeAttribute("aria-busy");
+          }
+        });
+      });
+      new App(doc, global).start();
+    };
+    if (global.document.readyState === "loading") global.document.addEventListener("DOMContentLoaded", boot);
+    else boot();
+  }
+})(typeof window !== "undefined" ? window : this);

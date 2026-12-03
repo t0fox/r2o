@@ -1,0 +1,41 @@
+# Копировать только при первой установке; существующая конфигурация сохраняется при обновлении.
+SCHEMA=1
+MODE=apply
+# RAW TCP включён по умолчанию; R2O_RAW_DISCOVERY=0 отключает его.
+STATE_DIR=/opt/r2o/state
+QUEUE_NUM=2000
+QUEUE_NUM6=2001
+R2O_FLOW_CAPACITY=2048
+R2O_MEASUREMENT_LIMIT=64
+IPV6_ENABLED=1
+MARK=45
+PROBE_MARK=46
+MEASURE_MARK=47
+ONLY_MARK=
+AUTOUPDATE=1
+LOGMAX=65536
+LOGKEEP=32768
+LOG_EVERY=60
+FW_BACKEND=auto
+PORTS=0:65535
+CONNBYTES=0:8
+VOICE_PORTS=50000:50099,1400,3478:3481,5349,19294:19344
+VOICE_CONNBYTES=0:4
+HTTP_KEEPALIVE_PORTS=80
+DNS_PORTS=53,853
+# Числовые адреса DNS с портом через пробел. Для TCP — префикс tcp://. Пусто — отключено.
+DNS_DISCOVERY_ENDPOINTS=
+D2K_GATE=
+PANEL_LISTEN=127.0.0.1:8090
+TG_ENABLED=1
+TG_MODE=local
+TG_PORT=1443
+# В сетях, где доступен прямой WSS к Telegram, его можно включить через TG_DIRECT_WSS=1.
+R2O_PPE_DEOFFLOAD=1
+# При необходимости ограничьте селекторы PPE отдельно от NFQUEUE.
+# R2O_PPE_TCP_PORTS=80,443
+# R2O_PPE_UDP_PORTS=0:65535
+# R2O_PPE_HTTP_PORTS=80
+# Keenetic PPE: опционально удерживать точные endpoint в программном тракте.
+# Формат: 'tcp://192.0.2.10:443 udp://[2001:db8::10]:443'.
+R2O_SOFTWARE_PATH_ENDPOINTS=

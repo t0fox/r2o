@@ -1,0 +1,131 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+TEMP=$(mktemp -d)
+trap 'rm -rf "$TEMP"' EXIT HUP INT TERM
+mkdir -p "$TEMP/builds" "$TEMP/out"
+for component in r2o-datapath r2o-controller r2o-panel r2o-telegram r2o-manager r2o-fetch r2o-detect; do
+    printf '%s\n' "$component fixture" > "$TEMP/builds/$component-linux-mipsel"
+done
+RELEASE_ID=r2o-test VERSION=0.1.0 NOTES='fixture release' \
+    sh "$ROOT/scripts/package-release.sh" "$TEMP/builds" "$TEMP/out"
+tar -tzf "$TEMP/out/r2o-mipsel.tar.gz" | sort > "$TEMP/entries"
+printf '%s\n' \
+    builds/ \
+    builds/r2o-manager-linux-mipsel \
+    builds/r2o-controller-linux-mipsel \
+    builds/r2o-datapath-linux-mipsel \
+    builds/r2o-panel-linux-mipsel \
+    builds/r2o-telegram-linux-mipsel \
+    builds/r2o-fetch-linux-mipsel \
+    builds/r2o-detect-linux-mipsel \
+    router/ \
+    router/files/ \
+    router/files/meta-ranges.txt \
+    router/S99r2o \
+    router/S99r2o.shim \
+    router/config.default \
+    router/install.sh \
+    router/openwrt-init \
+    router/r2o-firewall.sh \
+    router/r2o-firewall-fw3-include.sh \
+    router/r2o-tg-firewall.sh \
+    router/r2o-remove-legacy-rt.sh \
+    router/r2o-update-scheduler.sh \
+    router/r2o-log-maintenance.sh \
+    router/r2o-telegram-watchdog.sh \
+    router/r2o-firewall-watchdog.sh \
+    router/r2o-ppe-deoffload.sh \
+    router/001-r2o.sh \
+    router/select-panel-ip.sh | sort > "$TEMP/expected"
+printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 \
+    router/controller-applets router/diagnostic-manifest.json >> "$TEMP/expected"
+printf '%s\n' router/licenses/ router/licenses/dfw.txt router/licenses/nlink.txt \
+    router/licenses/rust-iptables.txt router/licenses/tailscale.txt >> "$TEMP/expected"
+sort -o "$TEMP/expected" "$TEMP/expected"
+cmp "$TEMP/expected" "$TEMP/entries"
+[ "$(tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/controller-applets)" = R2O-CONTROLLER-APPLETS-5 ]
+tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/files/meta-ranges.txt |
+    cmp - "$ROOT/router/files/meta-ranges.txt"
+for donor in dfw nlink rust-iptables tailscale; do
+    tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" "router/licenses/$donor.txt" |
+        cmp - "$ROOT/docs/licenses/$donor.txt"
+done
+python3 - "$TEMP/out/latest.json" "$TEMP/out/r2o-mipsel.tar.gz" <<'PY'
+import hashlib
+import json
+import sys
+import tarfile
+import os
+
+with open(sys.argv[1], encoding="utf-8") as manifest_file:
+    manifest = json.load(manifest_file)
+with open(sys.argv[2], "rb") as archive_file:
+    digest = hashlib.sha256(archive_file.read()).hexdigest()
+assert manifest["release_id"] == "r2o-test"
+asset = manifest["assets"]["mipsel"]
+assert asset["sha256"] == digest
+assert asset["bytes"] == os.stat(sys.argv[2]).st_size
+with tarfile.open(sys.argv[2]) as package:
+    members = package.getmembers()
+    names = [item.name for item in members]
+    assert all(item.isfile() or item.isdir() for item in members)
+    assert all(item.uid == 0 and item.gid == 0 for item in members)
+    assert names.index("router/controller-applets") < names.index("builds/r2o-controller-linux-mipsel")
+    assert names.index("builds/r2o-controller-linux-mipsel") < names.index("builds/r2o-manager-linux-mipsel")
+    assert asset["expanded"] == sum(item.size for item in members if item.isfile())
+    diagnostic_path = "router/diagnostic-manifest.json"
+    diagnostic = json.load(package.extractfile(diagnostic_path))
+    assert diagnostic["schema"] == 1
+    assert diagnostic["release"] == manifest["release_id"]
+    assert diagnostic["version"] == manifest["version"]
+    assert diagnostic["git_sha"] == manifest["metadata"]["commit"]
+    assert diagnostic["architecture"] == "mipsel"
+    expected_hashes = {
+        item.name.removeprefix("builds/"): hashlib.sha256(package.extractfile(item).read()).hexdigest()
+        for item in members
+        if item.isfile() and item.name.count("/") == 1 and item.name != diagnostic_path
+    }
+    assert diagnostic["sha256"] == expected_hashes
+    for name in ("router/r2o-remove-legacy-rt.sh",):
+        item = package.getmember(name)
+        assert item.isfile() and item.mode == 0o755, name
+assert manifest["metadata"]["format"] == 2
+assert manifest["metadata"]["state_format"] == 1
+PY
+
+set -- mipsel mipsel-openwrt-musl aarch64-openwrt-musl armv5-musleabi armv7-openwrt-musl \
+    armv7-musleabi mips-openwrt-musl mips64el-musl x86_64-musl i686-musl powerpc64-musl riscv64-musl
+for architecture do
+    mkdir -p "$TEMP/multi-builds/$architecture"
+    for component in r2o-datapath r2o-controller r2o-panel r2o-telegram r2o-manager r2o-fetch r2o-detect; do
+        printf '%s %s\n' "$component" "$architecture" \
+            > "$TEMP/multi-builds/$architecture/$component-linux-$architecture"
+    done
+done
+RELEASE_ID=r2o-test-multi VERSION=0.1.0 NOTES='fixture release' \
+    sh "$ROOT/scripts/package-release.sh" "$TEMP/multi-builds" "$TEMP/multi-out" "$*"
+python3 - "$TEMP/multi-out/latest.json" "$TEMP/multi-out" "$@" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as manifest_file:
+    manifest = json.load(manifest_file)
+assert manifest["release_id"] == "r2o-test-multi"
+assert set(manifest["assets"]) == set(sys.argv[3:])
+for architecture in sys.argv[3:]:
+    archive = pathlib.Path(sys.argv[2]) / f"r2o-{architecture}.tar.gz"
+    with archive.open("rb") as archive_file:
+        digest = hashlib.sha256(archive_file.read()).hexdigest()
+    assert manifest["assets"][architecture]["sha256"] == digest
+PY
+rm "$TEMP/builds/r2o-datapath-linux-mipsel"
+ln -s r2o-controller-linux-mipsel "$TEMP/builds/r2o-datapath-linux-mipsel"
+if RELEASE_ID=r2o-test VERSION=0.1.0 NOTES='fixture release' \
+    sh "$ROOT/scripts/package-release.sh" "$TEMP/builds" "$TEMP/out" >/dev/null 2>&1; then
+    echo "сборщик выпуска принял символическую ссылку вместо бинарного файла" >&2
+    exit 1
+fi
