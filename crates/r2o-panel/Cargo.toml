@@ -13,6 +13,7 @@ time = { version = "0.3", features = ["formatting"] }
 
 [build-dependencies]
 flate2 = "1.1"
+zopfli = { version = "0.8.4", default-features = false, features = ["gzip"] }
 
 [dev-dependencies]
 flate2 = "1.1"

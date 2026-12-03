@@ -2,6 +2,7 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 fn etag(bytes: &[u8]) -> String {
@@ -9,6 +10,29 @@ fn etag(bytes: &[u8]) -> String {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     });
     format!("\"{:x}-{:x}\"", bytes.len(), hash)
+}
+
+fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut writer = GzEncoder::new(Vec::new(), Compression::best());
+    writer.write_all(bytes)?;
+    let standard = writer.finish()?;
+
+    // Дополнительные проходы выполняются при сборке, формат ответа остаётся gzip.
+    let options = zopfli::Options {
+        iteration_count: NonZeroU64::new(5).unwrap(),
+        iterations_without_improvement: NonZeroU64::new(2).unwrap(),
+        ..zopfli::Options::default()
+    };
+    let packing_error = |error| io::Error::other(format!("не удалось сжать ресурс: {error:?}"));
+    let mut writer = zopfli::GzipEncoder::new(options, zopfli::BlockType::Dynamic, Vec::new())
+        .map_err(packing_error)?;
+    zopfli::Write::write_all(&mut writer, bytes).map_err(packing_error)?;
+    let compact = writer.finish().map_err(packing_error)?;
+    Ok(if compact.len() < standard.len() {
+        compact
+    } else {
+        standard
+    })
 }
 
 fn main() -> io::Result<()> {
@@ -59,9 +83,7 @@ fn main() -> io::Result<()> {
             Some("html" | "css" | "js")
         ) {
             let packed_name = format!("{name}.gz");
-            let mut writer = GzEncoder::new(Vec::new(), Compression::best());
-            writer.write_all(&bytes)?;
-            let compressed = writer.finish()?;
+            let compressed = pack(&bytes)?;
             // Декодер панели получает только собственный DEFLATE из gzip с фиксированным заголовком.
             if !compressed.starts_with(&[0x1f, 0x8b, 8, 0]) || compressed.len() < 18 {
                 return Err(io::Error::other("неожиданный формат встроенного gzip"));
