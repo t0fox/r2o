@@ -231,7 +231,9 @@
         if (proc && number(proc.pid) > 0 && Object.hasOwn(PROCESS_LABELS, proc.name)) options[proc.name] = true;
       });
     });
-    var names = Object.keys(options), selected = options[select.value] ? select.value : PRIMARY;
+    var requested = select.dataset.requestedProcess;
+    var names = Object.keys(options), selected = options[requested] ? requested : options[select.value] ? select.value : PRIMARY;
+    if (requested) select.removeAttribute("data-requested-process");
     if (Array.from(select.options, function (option) { return option.value; }).join() !== names.join()) {
       select.replaceChildren(...names.map(function (name) {
         var option = doc.createElement("option");
@@ -401,11 +403,11 @@
   }
   function processRows(doc, samples, memoryRowsInRange, latestMemory) {
     var body = doc.getElementById("diagnostic-processes");
-    if (!body) return { mismatch: null };
+    if (!body) return;
     body.replaceChildren();
     var last = samples[samples.length - 1];
     if (!last || !list(last.processes).length) {
-      var empty = doc.createElement("tr"), cell = doc.createElement("td"); cell.colSpan = 4; cell.textContent = "Данные процессов недоступны."; empty.appendChild(cell); body.appendChild(empty); return { mismatch: null };
+      var empty = doc.createElement("tr"), cell = doc.createElement("td"); cell.colSpan = 4; cell.textContent = "Данные процессов недоступны."; empty.appendChild(cell); body.appendChild(empty); return;
     }
     var processMono = number(last.mono_ms), memoryAt = latestMemory && number(latestMemory.time);
     var compareMono = processMono !== null && latestMemory && latestMemory.time_domain === "mono";
@@ -413,13 +415,11 @@
     var memoryComparable = compareMono ? memoryAt : latestMemory && number(latestMemory.at);
     var timeDifference = processComparable !== null && memoryComparable !== null ? Math.abs(processComparable - memoryComparable) : null;
     var aligned = timeDifference !== null && timeDifference <= 1;
-    var mismatch = null;
     list(last.processes).forEach(function (proc) {
       var known = kibBytes(proc.rss_kib), anonymous = kibBytes(proc.anon_kib);
       var delta = known === null ? null : seriesEndpoints(processMemoryRows(samples, proc.name), "rss").delta;
       if (proc.name === PRIMARY && aligned && latestMemory && number(latestMemory.rss) !== null) {
         var historyRss = seriesEndpoints(memoryRowsInRange, "rss");
-        if (known !== null && Math.abs(known - latestMemory.rss) > 1024) mismatch = { process: known, memory: latestMemory.rss };
         known = latestMemory.rss;
         anonymous = firstDefined([latestMemory.rss_anon, anonymous]);
         delta = historyRss.delta;
@@ -439,7 +439,6 @@
           "Снимок процессов: " + timeLabel(processAt) + "; памяти: " + timeLabel(memoryWallAt) + " (разница " + formatAge(timeDifference * 1000) + ").";
       note.textContent = timeNote + " Изменение контроллера — за выбранный период графика; остальных процессов — за доступную историю того же PID.";
     }
-    return { mismatch: mismatch };
   }
   function renderProcessDetail(doc, report, selected) {
     var box = doc.getElementById("diagnostic-process-detail");
@@ -522,89 +521,6 @@
       row.append(strong, time);
       return row;
     }));
-  }
-  function renderWarnings(doc, report, rows, processMismatch, storageMismatch) {
-    var box = doc.getElementById("diagnostic-warnings");
-    if (!box) return;
-    box.replaceChildren();
-    var notices = [], anomalies = list(report.anomalies);
-    function add(kind, title, message, technical) {
-      notices.push({ kind: kind, title: title, message: message, technical: technical || "" });
-    }
-    var lost = [
-      ["events_overwritten", "записи завершений"], ["samples_overwritten", "минутные снимки"],
-      ["memory_history_overwritten", "снимки памяти"], ["limit_transitions_overwritten", "переходы AIMD"],
-      ["anomalies_overwritten", "аномалии"]
-    ].map(function (entry) { return { key: entry[0], label: entry[1], count: number(report[entry[0]]) }; })
-      .filter(function (entry) { return entry.count !== null && entry.count > 0; });
-    if (lost.length) add("warning", "Часть истории вытеснена",
-      "Кольцевые журналы перезаписали старые диагностические записи.",
-      lost.map(function (entry) { return entry.label + " — " + entry.count; }).join("; "));
-    if (processMismatch) add("warning", "Несогласованные снимки памяти",
-      "В снимках с одной меткой времени RSS контроллера различается; значения оставлены у своих источников.",
-      "Процессы: " + formatBytes(processMismatch.process) + "; история памяти: " + formatBytes(processMismatch.memory));
-    if (storageMismatch && storageMismatch.length) add("warning", "Несовпадение объёмов в отчёте",
-      "График и карточки показывают снимок истории памяти; общий отчёт содержит другие значения.", storageMismatch.join("; "));
-    var byProcess = new Map();
-    anomalies.forEach(function (item) {
-      if (item && item.kind === "process-rss-growth" && typeof item.process === "string") byProcess.set(item.process, item);
-    });
-    byProcess.forEach(function (item, name) {
-      var explanations = {
-        "live-allocations": "Одновременно вырос объём живых аллокаций Rust.",
-        "possible-allocator-retention": "Анонимная память выросла после пика аллокаций. Возможное удержание памяти аллокатором.",
-        unattributed: "Доступные счётчики не объясняют рост."
-      };
-      add("warning", (PROCESS_LABELS[name] || name) + " · устойчивый рост RSS",
-        "За " + pretty(number(item.window_samples)) + " снимков RSS вырос на " + formatKib(item.rss_delta_kib) + ". " +
-          (explanations[item.cause] || explanations.unattributed),
-        "PID " + pretty(number(item.pid)) + " · Δ RssAnon " + formatDeltaBytes(kibBytes(item.anon_delta_kib)) +
-          " · Δ живых аллокаций " + formatDeltaBytes(item.live_delta_bytes));
-    });
-    var growthAnomalies = anomalies.filter(function (item) { return item && item.kind === "unattributed-rss-growth"; });
-    var growth = growthAnomalies[growthAnomalies.length - 1];
-    if (growth) {
-      add("info", "Устойчивый рост RSS",
-        "За " + pretty(number(growth.window_samples)) + " снимков RSS вырос на " + formatKib(growth.rss_delta_kib) + ".",
-        "Изменение учтённой памяти " + formatKib(number(growth.accounted_delta_kib)) + ".");
-    }
-    var unavailableRows = rows.filter(function (row) { return row.status === 1 && row.anonymous === null && row.errno !== 2; });
-    var unavailable = unavailableRows.length;
-    var parseErrors = rows.filter(function (row) { return row.status === 3 && row.anonymous === null; }).length;
-    var detail = detailsFor(report), latest = detail && detail.latest;
-    if (!unavailable && latest && latest.smaps_rollup_status === "unavailable" && latest.smaps_rollup_errno !== 2 &&
-        latest.smaps_rollup_source !== "smaps-fallback" && !rows.some(function (row) { return row.anonymous !== null; })) unavailable = 1;
-    if (!parseErrors && latest && latest.smaps_rollup_status === "parse-error") parseErrors = 1;
-    var unavailableError = unavailableRows.find(function (row) { return row.errno !== null; });
-    unavailableError = unavailableError ? unavailableError.errno : number(latest && latest.smaps_rollup_errno);
-    if (unavailable) add("warning", "Не удалось прочитать подробную карту памяти",
-      "Проверьте доступ к procfs и наличие процесса во время снимка.",
-      unavailable + " " + sampleWord(unavailable) + (unavailableError !== null ? "; errno " + unavailableError : "; errno отсутствует"));
-    if (parseErrors) add("warning", "Не удалось разобрать подробную карту памяти",
-      "Повреждённый или неполный снимок исключён из графика.", parseErrors + " " + sampleWord(parseErrors));
-    var writeErrors = anomalies.filter(function (item) { return item && item.kind === "diagnostic-json-write-error"; });
-    var writeFailures = number(report.diagnostic_write_failures) || 0;
-    if (writeFailures || writeErrors.length) {
-      var writeError = writeErrors[writeErrors.length - 1];
-      add("warning", "Не удалось сохранить диагностический JSON",
-        "Часть отчёта могла не записаться; подробности остались в оперативном журнале.",
-        "Сбоев: " + (writeFailures || writeErrors.length) + (writeError ? "; этап: " + (writeError.stage || "неизвестен") +
-          (number(writeError.error_code) !== null ? "; errno " + writeError.error_code : "") : ""));
-    }
-    notices.forEach(function (notice) {
-      var item = doc.createElement("section"), title = doc.createElement("strong"), text = doc.createElement("p");
-      item.className = "diag-notice diag-notice--" + notice.kind;
-      title.className = "diag-notice-title"; title.textContent = notice.title;
-      text.className = "diag-notice-text"; text.textContent = notice.message;
-      item.appendChild(title); item.appendChild(text);
-      if (notice.technical) {
-        var details = doc.createElement("details"), summary = doc.createElement("summary"), detail = doc.createElement("p");
-        summary.textContent = "Технические подробности"; detail.textContent = notice.technical;
-        details.appendChild(summary); details.appendChild(detail); item.appendChild(details);
-      }
-      box.appendChild(item);
-    });
-    box.hidden = notices.length === 0;
   }
   function setText(doc, id, value) {
     var node = doc.getElementById(id);
@@ -824,8 +740,7 @@
     if (!change.hidden) change.textContent = formatDeltaBytes(chart.delta) + " за период";
     var latestMemory = allMemoryRows.length ? allMemoryRows[allMemoryRows.length - 1] : null;
     var controllerRows = process === PRIMARY ? chart.rows : rowsInRange(allMemoryRows, range, intervalMs);
-    var processState = processRows(doc, samples, controllerRows, latestMemory);
-    renderWarnings(doc, report, allMemoryRows, processState.mismatch, storageMismatch);
+    processRows(doc, samples, controllerRows, latestMemory);
     return chart;
   }
   function summary(report) {
@@ -843,12 +758,11 @@
     var rssAnon = lastMemory && lastMemory.rss_anon !== null ? lastMemory.rss_anon / 1024 :
       number(list(last && last.processes).filter(function (p) { return p.name === PRIMARY; })[0] && list(last && last.processes).filter(function (p) { return p.name === PRIMARY; })[0].anon_kib);
     var catalogBytes = firstDefined([last && last.catalog_bytes, lastMemory && lastMemory.catalog]);
-    var tracker = report.memory_tracking || {}, sites = measuredSites(tracker), madvise = report.madvise || {}, anomalies = list(report.anomalies);
+    var tracker = report.memory_tracking || {}, sites = measuredSites(tracker), madvise = report.madvise || {};
     var extras = (rssAnon === null ? "" : " RssAnon: " + formatKib(rssAnon) + ".") +
       (catalogBytes !== null ? " Память каталога: " + formatBytes(catalogBytes) + "." : "") +
       (sites.length ? " Инструментированные подсистемы: " + sites.map(function (site) { return (site.name || site.id) + " " + formatBytes(site.live_bytes); }).join(", ") + "." : "") +
-      (hasMeasurements(madvise, ["successes", "failures", "requested_bytes"]) ? " madvise успешно / ошибка: " + pretty(number(madvise.successes)) + " / " + pretty(number(madvise.failures)) + "." : "") +
-      (anomalies.some(function (item) { return item.kind === "unattributed-rss-growth"; }) ? " Зафиксирован устойчивый рост RSS без сопоставимого роста учтённых объектов; это не подтверждает утечку." : "");
+      (hasMeasurements(madvise, ["successes", "failures", "requested_bytes"]) ? " madvise успешно / ошибка: " + pretty(number(madvise.successes)) + " / " + pretty(number(madvise.failures)) + "." : "");
     var latestDetail = detail && detail.latest;
     if (latestDetail && latestDetail.smaps_rollup_source === "smaps-fallback") extras += " Anonymous и Private_Dirty получены из smaps.";
     return "Снимков: " + countWithCapacity(samples.length, report.sample_capacity) + "; завершений поиска: " + countWithCapacity(events.length, report.event_capacity) +
@@ -1098,6 +1012,14 @@
     }
     root.addEventListener("hashchange", function () { root.setTimeout(wake, 0); });
     doc.addEventListener("visibilitychange", wake);
+    doc.addEventListener("r2o:memory-process", function (event) {
+      var process = doc.getElementById("diagnostic-memory-process");
+      if (event.detail) {
+        process.dataset.requestedProcess = event.detail;
+        selectedAt = undefined;
+      } else process.removeAttribute("data-requested-process");
+      wake();
+    });
     var plot = doc.getElementById("diagnostic-plot");
     new root.ResizeObserver(function ([entry]) {
       var width = Math.floor(entry.contentRect.width), height = Math.floor(entry.contentRect.height);

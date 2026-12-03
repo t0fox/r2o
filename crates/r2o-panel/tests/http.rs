@@ -37,6 +37,35 @@ fn request(config: &Config, raw: &str) -> (u16, String, String) {
     )
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn current_process_memory_is_available_without_diagnostics_history() {
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.state_dir = temp.file("state");
+    config.config_path = temp.file("config");
+    config.live_path = temp.file("live4.json");
+    config.manager_root = temp.file("manager");
+    config.engine_pid_path = temp.file("r2o-datapath.pid");
+    config.controller_pid_path = temp.file("r2o-controller.pid");
+    config.telegram_pid_path = temp.file("r2o-telegram.pid");
+    let (status, _, body) = request(
+        &config,
+        "GET /api/status HTTP/1.1\r\nHost: router.local\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let memory = &response["snapshot"]["memory"];
+    let components = memory["components"].as_array().unwrap();
+    let panel = components.iter().find(|row| row["id"] == "panel").unwrap();
+    assert_eq!(panel["state"], "running");
+    assert_eq!(panel["instances"], 1);
+    assert!(panel["rss_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(memory["total_rss_bytes"], panel["rss_bytes"]);
+    assert_eq!(memory["complete"], true);
+    assert!(!config.state_dir.join("diagnostics").exists());
+}
+
 #[test]
 fn panel_default_bind_matches_d2o_config_and_server_fallback() {
     let d2o_default = include_str!("fixtures/d2o-panel-listen-default.txt")

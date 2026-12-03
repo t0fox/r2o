@@ -1,4 +1,5 @@
 use super::{Value, VecDeque, fs, json};
+pub(super) use r2k_core::process_diagnostics::ProcStat as ProcCpuStat;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -119,36 +120,6 @@ impl Growth {
             "live_delta_bytes": live_delta,
             "window_samples": WINDOW,
         }))
-    }
-}
-
-pub(super) struct ProcCpuStat {
-    pub(super) start_ticks: u64,
-    cpu_ticks: Option<u64>,
-}
-
-impl ProcCpuStat {
-    pub(super) fn read(base: &Path) -> Option<Self> {
-        let input = fs::read_to_string(base.join("stat")).ok()?;
-        Self::parse(&input).map(|(_, stat)| stat)
-    }
-
-    fn parse(stat: &str) -> Option<(&str, Self)> {
-        // comm между скобками может содержать пробелы и закрывающую скобку.
-        let (_, stat) = stat.split_once('(')?;
-        let (name, stat) = stat.rsplit_once(')')?;
-        let mut fields = stat.split_ascii_whitespace();
-        let user = fields.nth(11)?.parse::<u64>().ok();
-        let system = fields.next()?.parse::<u64>().ok();
-        Some((
-            name,
-            Self {
-                start_ticks: fields.nth(6)?.parse().ok()?,
-                cpu_ticks: user
-                    .zip(system)
-                    .and_then(|(user, system)| user.checked_add(system)),
-            },
-        ))
     }
 }
 

@@ -532,7 +532,15 @@ pub(crate) fn default_meta_ranges_path(r2o_dir: &Path) -> PathBuf {
     {
         return updated;
     }
-    r2o_dir.join("files/meta-ranges.txt")
+    bundled_meta_ranges_path(r2o_dir)
+}
+
+pub(crate) fn bundled_meta_ranges_path(r2o_dir: &Path) -> PathBuf {
+    std::env::var_os("R2O_META_BUNDLED_RANGES")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| r2o_dir.join("files/meta-ranges.txt"))
 }
 
 pub struct MetaDnsManager<N, D> {
@@ -1250,6 +1258,14 @@ pub async fn refresh_from_env() -> Result<(), String> {
     refresh_knowledge(true).await
 }
 
+struct CheckPid(PathBuf);
+
+impl Drop for CheckPid {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn refresh_knowledge(force: bool) -> Result<(), String> {
     let paths = MetaDnsPaths::from_env();
     let (state, runtime) = state_dirs(&paths);
@@ -1257,6 +1273,11 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
     if !protection_enabled(&state) {
         return Err("Meta Protection выключена".into());
     }
+    let check_pid = runtime.join(r2k_core::meta::CHECK_PID_FILE);
+    let _check = atomic_write(&check_pid, format!("{}\n", std::process::id()).as_bytes())
+        .map(|()| CheckPid(check_pid))
+        .map_err(|error| append_log(&paths.log, &format!("Состояние проверки Meta DNS: {error}")))
+        .ok();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -1302,7 +1323,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
         let fallback = if std::env::var_os("R2O_META_RANGES").is_some() {
             paths.meta_ranges.clone()
         } else {
-            paths.r2o_dir.join("files/meta-ranges.txt")
+            bundled_meta_ranges_path(&paths.r2o_dir)
         };
         if let Ok(body) = std::fs::read_to_string(fallback) {
             network.prefixes = parse_meta_ranges(&body)?;
@@ -1314,7 +1335,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
     manager.resolve_attempts = 1;
     manager.meta_ranges = ranges;
     if std::env::var_os("R2O_META_RANGES").is_none() {
-        manager.paths.meta_ranges = manager.paths.r2o_dir.join("files/meta-ranges.txt");
+        manager.paths.meta_ranges = bundled_meta_ranges_path(&manager.paths.r2o_dir);
     }
     let result = manager.refresh().await;
     let pending = manager
@@ -1587,21 +1608,35 @@ fn reconcile_pin_status(state: &Path, pins: &[(String, IpAddr)]) -> Result<(), S
 
 pub async fn run_scheduler() -> Result<(), String> {
     let paths = MetaDnsPaths::from_env();
-    let (state, _) = state_dirs(&paths);
+    let (state, runtime) = state_dirs(&paths);
     let openwrt = !command_exists("ndmc") && Path::new("/etc/init.d/dnsmasq").is_file();
     let dnsmasq = openwrt.then(DnsmasqHosts::default);
     let mut reconcile_pins = true;
     let mut scheduler = MetaDnsScheduler::from_env();
     let mut lists = crate::list_update::ListUpdater::from_env();
     let meta_disabled = std::env::var("R2O_META_DNS_DISABLED").as_deref() == Ok("1");
+    let refresh_requested = runtime.join("meta-list-refresh.request");
+    let list_status = runtime.join(r2k_core::meta::LIST_STATUS_FILE);
+    let recheck = tokio::sync::Notify::new();
     let mut sync = Box::pin(async {
+        let mut next = tokio::time::Instant::now();
         loop {
             if protection_enabled(&state) && !meta_disabled {
-                let _ = lists.update_meta().await;
+                let manual = std::fs::remove_file(&refresh_requested).is_ok();
+                if manual || tokio::time::Instant::now() >= next {
+                    if let Err(error) = lists.update_meta(&list_status, manual).await {
+                        append_log(&paths.log, &error);
+                    }
+                    next = tokio::time::Instant::now() + Duration::from_secs(3600);
+                    if manual {
+                        recheck.notify_one();
+                    }
+                }
             }
-            sleep(Duration::from_secs(3600)).await;
+            sleep(Duration::from_secs(2)).await;
         }
     });
+    let mut manual_recheck = false;
     loop {
         let cycle = async {
             if protection_enabled(&state) && !meta_disabled {
@@ -1621,16 +1656,19 @@ pub async fn run_scheduler() -> Result<(), String> {
                     dnsmasq.as_ref().is_some_and(DnsmasqHosts::needs_refresh),
                     &state,
                 );
-                if let Err(error) = scheduler.tick(restore).await {
+                if let Err(error) = scheduler.tick(restore, manual_recheck).await {
                     append_log(&scheduler.log, &error);
                 }
             }
-            sleep(scheduler.interval).await;
+            tokio::select! {
+                _ = sleep(scheduler.interval) => false,
+                _ = recheck.notified() => true,
+            }
         };
-        tokio::select! {
+        manual_recheck = tokio::select! {
             _ = &mut sync => unreachable!(),
-            _ = cycle => {},
-        }
+            requested = cycle => requested,
+        };
     }
 }
 
@@ -1685,9 +1723,14 @@ impl MetaDnsScheduler {
         }
     }
 
-    async fn tick(&mut self, restore: bool) -> Result<(), String> {
-        self.tick_with_refresh(local_clock()?, restore, || refresh_knowledge(true))
-            .await
+    async fn tick(&mut self, restore: bool, manual: bool) -> Result<(), String> {
+        if manual {
+            write_attempt(&self.attempt, &Attempt::default())?;
+        }
+        self.tick_with_refresh(local_clock()?, restore || manual, || {
+            refresh_knowledge(true)
+        })
+        .await
     }
 
     async fn tick_with_refresh<F, Fut>(

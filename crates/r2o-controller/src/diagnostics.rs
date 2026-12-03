@@ -7,6 +7,9 @@ mod report;
 
 use crate::portable_atomic::R2oAtomicU64;
 use process_memory::{Growth, Measurement, ProcCpuStat, ProcessCpu};
+#[cfg(all(test, target_os = "linux"))]
+use r2k_core::process_diagnostics::proc_field;
+use r2k_core::process_diagnostics::status_number;
 use report::{MemoryRow, Report};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{HashMap, VecDeque};
@@ -1741,15 +1744,6 @@ fn compact_count(count: u64) -> u8 {
     count.min(u64::from(u8::MAX)) as u8
 }
 
-/// C `value(line,key)`: число после ключа в /proc; отрицательное — None.
-fn proc_field(line: &str, key: &str) -> Option<i64> {
-    let rest = line.strip_prefix(key)?;
-    // C `value` принимает ключ с двоеточием; допускаем и форму без него.
-    let rest = rest.strip_prefix(':').unwrap_or(rest);
-    let value = rest.split_whitespace().next()?.parse::<i64>().ok()?;
-    (value >= 0).then_some(value)
-}
-
 fn limit_reason_values(counts: &Counts) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if !counts.resources_valid {
@@ -2029,13 +2023,6 @@ fn process_comm_matches(base: &Path, expected: &str) -> bool {
     // Ядро усекает имя процесса до 15 символов.
     fs::read_to_string(base.join("comm"))
         .is_ok_and(|comm| comm.trim_end_matches(['\r', '\n']).starts_with(expected))
-}
-
-fn status_number(status: &str, key: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|line| proc_field(line, key))
-        .and_then(|value| u64::try_from(value).ok())
 }
 
 fn process_status(name: &str, pid: u64, status: &str) -> Value {

@@ -28,6 +28,9 @@ const UPDATE_INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
+#[path = "process_memory.rs"]
+mod process_memory;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub live_path: PathBuf,
@@ -80,6 +83,7 @@ pub struct Config {
     telegram_check_running: Arc<AtomicBool>,
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
+    process_memory: Arc<Mutex<process_memory::Cache>>,
 }
 
 impl Default for Config {
@@ -135,6 +139,7 @@ impl Default for Config {
             telegram_check_running: Arc::new(AtomicBool::new(false)),
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
+            process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
         }
     }
 }
@@ -1081,6 +1086,11 @@ fn api_status(config: &Config, query: &str) -> Response {
         .take(20)
         .collect();
     snapshot["meta_protection"]["searches"] = json!(meta_searches);
+    snapshot["memory"] = config
+        .process_memory
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot(config);
     let mut result = json!({"snapshot": snapshot, "knowledge": knowledge});
     if let Some(revision) = revision {
         result["catalog_revision"] = Value::String(revision);
@@ -1894,6 +1904,18 @@ fn snapshot(
         .unwrap_or_else(|| json!({}));
     meta["enabled"] = json!(meta_enabled);
     meta["running"] = json!(meta_running);
+    if let Some(runtime) = config.live_path.parent() {
+        meta["checking"] = json!(
+            meta_enabled
+                && pid_path_running(&runtime.join(r2k_core::meta::CHECK_PID_FILE)).is_some()
+        );
+        meta["list_refresh_requested"] = json!(runtime.join("meta-list-refresh.request").is_file());
+        if let Some(lists) =
+            read_json_object(&runtime.join(r2k_core::meta::LIST_STATUS_FILE), 32 * 1024)
+        {
+            meta["list_sync"] = lists;
+        }
+    }
     meta["disabled_products"] = json!(r2k_core::meta::disabled_products(&config.state_dir));
     json!({
         "taken":taken,"version":config.version,"commit":config.commit,"built":config.built,"dirty":config.dirty,
@@ -1992,6 +2014,11 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
             "/api/control/meta-protection-off",
             "meta-protection-off",
             "Отключение Meta Protection",
+        ),
+        (
+            "/api/control/meta-lists-refresh",
+            "meta-lists-refresh",
+            "Обновление базы Meta",
         ),
         (
             "/api/control/update-check",

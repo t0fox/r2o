@@ -16,6 +16,7 @@
   var controls = "button, input, select, textarea, [role=slider], dialog, .table-scroll, canvas";
   var interactiveText = "#update-check, #diagnostic-refresh, [data-action=telegram-check], .service-card, .meta-family-head, .brand, .mast-brand";
   var decodeQueue = new Map(), decoding = new Map(), decoded = new WeakMap();
+  var counters = new WeakMap(), activeCounters = new Map();
   var alphabet = "АБВГДЕЖЗКЛМНОПРСТУФХ░▒0123456789";
   var measure = doc.createElement("canvas").getContext("2d");
   var hero = doc.getElementById("status-panel");
@@ -29,6 +30,32 @@
 
   function shown(element) {
     return element && element.isConnected && !element.closest("[hidden]") && element.getClientRects().length > 0;
+  }
+
+  function countTo(element, value, format, instant) {
+    var counter = counters.get(element);
+    if (counter && counter.target === value && !instant) return;
+    if (!counter) {
+      counter = { visible: null };
+      counters.set(element, counter);
+    }
+    var previous = activeCounters.get(element);
+    if (previous) { previous.kill(); activeCounters.delete(element); }
+    counter.target = value;
+    var text = element.firstChild;
+    function draw() {
+      var label = format(counter.visible);
+      if (text.data !== label) text.data = label;
+    }
+    if (instant || value === null || counter.visible === null || !win.gsap || !motionAllowed() || !shown(element)) {
+      counter.visible = value;
+      draw();
+      return;
+    }
+    activeCounters.set(element, win.gsap.to(counter, {
+      visible: value, duration: .42, onUpdate: draw,
+      onComplete: function () { activeCounters.delete(element); }
+    }));
   }
 
   function reveal(element, again) {
@@ -411,6 +438,7 @@
   }
   function scroll() { shadowDirty = true; clearPointer(true); schedule(); }
   function reset() {
+    activeCounters.forEach(function (tween) { tween.progress(1); });
     clearMark();
     clearPointer(true);
     decodeQueue.clear();
@@ -440,6 +468,6 @@
   doc.addEventListener("focusin", function (event) {
     if (event.target.matches(interactiveText)) reveal(event.target.querySelector("strong") || event.target.querySelector("span") || event.target, true);
   });
-  win.R2oPanelMotion = { enter: enter, reveal: reveal };
+  win.R2oPanelMotion = { enter: enter, reveal: reveal, countTo: countTo };
   schedule();
 })(window, document);

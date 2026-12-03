@@ -2,6 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+pub const LIST_STATUS_FILE: &str = "meta-list-status.json";
+pub const CHECK_PID_FILE: &str = "meta-dns-check.pid";
+
 pub const PRODUCTS: &[&str] = &[
     "facebook",
     "instagram",

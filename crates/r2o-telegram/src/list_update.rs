@@ -712,14 +712,80 @@ impl<F: ListFetch> ListUpdater<F> {
         Ok(())
     }
 
-    pub(crate) async fn update_meta(&mut self) -> Result<(), String> {
+    pub(crate) async fn update_meta(
+        &mut self,
+        status_path: &Path,
+        force: bool,
+    ) -> Result<(), String> {
         let now = now_epoch()?;
-        for source in SOURCES.iter().filter(|source| is_meta_source(source)) {
-            if let Err(error) = self.update_one(source, now, self.force).await {
+        let sources: Vec<_> = SOURCES
+            .iter()
+            .filter(|source| is_meta_source(source))
+            .collect();
+        let mut rows: Vec<_> = sources
+            .iter()
+            .map(|source| self.meta_source_status(source, now, None))
+            .collect();
+        for (index, source) in sources.iter().enumerate() {
+            self.write_meta_status(status_path, &rows, index, Some(source.name));
+            let error = self
+                .update_one(source, now, force || self.force)
+                .await
+                .err();
+            if let Some(error) = &error {
                 append_log(&self.paths.log, &format!("{}: {error}", source.name));
             }
+            rows[index] = self.meta_source_status(source, now, error);
         }
+        self.write_meta_status(status_path, &rows, rows.len(), None);
         Ok(())
+    }
+
+    fn meta_source_status(
+        &self,
+        source: &ListSource,
+        now: u64,
+        error: Option<String>,
+    ) -> serde_json::Value {
+        let (origin, synced_at, entries) = match verified_meta_source(&self.paths.dir, source) {
+            Some((time, _, body)) => ("downloaded", time, count_data_lines(&body)),
+            None => match self.shipped_fallback(source) {
+                Some(body) => ("bundled", 0, count_data_lines(&body)),
+                None => ("missing", 0, 0),
+            },
+        };
+        let error = error.or_else(|| {
+            read_cached_text(&self.paths.dir.join(format!("{}.error", source.name)), 512)
+        });
+        serde_json::json!({
+            "id": source.name,
+            "origin": origin,
+            "synced_at": synced_at,
+            "entries": entries,
+            "stale": synced_at != 0 && now.saturating_sub(synced_at) > self.ttl.as_secs(),
+            "error": error,
+        })
+    }
+
+    fn write_meta_status(
+        &self,
+        path: &Path,
+        sources: &[serde_json::Value],
+        processed: usize,
+        active_source: Option<&str>,
+    ) {
+        let snapshot = serde_json::json!({
+            "sources": sources,
+            "processed": processed,
+            "total": sources.len(),
+            "active_source": active_source,
+        });
+        if let Err(error) = atomic_write(path, snapshot.to_string().as_bytes()) {
+            append_log(
+                &self.paths.log,
+                &format!("Состояние загрузки списков Meta: {error}"),
+            );
+        }
     }
 
     pub async fn update_all(&mut self, force: bool) -> Result<ListSummary, String> {
@@ -901,11 +967,14 @@ impl<F: ListFetch> ListUpdater<F> {
     /// на чистой установке без интернета Meta-диапазоны уже есть в
     /// `files/meta-ranges.txt`, и первый ночной прогон не должен падать.
     fn shipped_fallback(&self, source: &ListSource) -> Option<String> {
-        let path = self
-            .paths
-            .r2o_dir
-            .join("files")
-            .join(format!("{}.txt", source.name));
+        let path = if source.name == "meta-ranges" {
+            crate::meta_dns::bundled_meta_ranges_path(&self.paths.r2o_dir)
+        } else {
+            self.paths
+                .r2o_dir
+                .join("files")
+                .join(format!("{}.txt", source.name))
+        };
         let body = read_cached_text(&path, MAX_RESPONSE_BYTES as u64)?;
         match source.kind {
             ListKind::Cidr => normalize_cidrs(&body, source).ok(),
@@ -1480,6 +1549,39 @@ mod tests {
         assert!(normalize_cidrs("31.13.24.0/21\n", source).is_err());
         let valid = normalize_cidrs(&cidr_body(12), source).unwrap();
         assert_eq!(count_data_lines(&valid), 12);
+    }
+
+    #[tokio::test]
+    async fn meta_progress_counts_verified_downloads_and_fallbacks_separately() {
+        let temp = TempDir::new("meta-progress");
+        let bundled = temp.0.join("files");
+        std::fs::create_dir_all(&bundled).unwrap();
+        let body = cidr_body(12);
+        std::fs::write(bundled.join("meta-ranges.txt"), &body).unwrap();
+        let source = &SOURCES[0];
+        let mock = MockFetch::with(&[(source.parts[0], Ok(&body))]);
+        let mut updater = ListUpdater::new(mock, paths(&temp.0)).with_retry_delay(Duration::ZERO);
+        let status = temp.0.join("run/meta-list-status.json");
+        assert_eq!(
+            updater.meta_source_status(source, 1, None)["origin"],
+            "bundled"
+        );
+
+        updater.update_meta(&status, true).await.unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
+        assert_eq!(snapshot["processed"], snapshot["total"]);
+        assert!(snapshot["active_source"].is_null());
+        assert_eq!(snapshot["sources"][0]["origin"], "downloaded");
+        assert_eq!(snapshot["sources"][0]["entries"], 12);
+        assert_eq!(snapshot["sources"][1]["origin"], "missing");
+        assert!(snapshot["sources"][1]["error"].is_string());
+
+        std::fs::write(updater.paths.dir.join("meta-ranges.txt"), cidr_body(14)).unwrap();
+        assert_eq!(
+            updater.meta_source_status(source, 1, None)["origin"],
+            "bundled"
+        );
     }
 
     #[test]

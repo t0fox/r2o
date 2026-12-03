@@ -20,5 +20,6 @@ pub mod wire;
 
 pub mod memory_diagnostics;
 pub mod meta;
+pub mod process_diagnostics;
 
 pub mod raw_flow;

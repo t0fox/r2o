@@ -504,7 +504,7 @@
     this.screens.forEach(function (screen) { valid[screen.id] = screen; });
     this.validScreens = valid;
     doc.addEventListener("click", function (event) {
-      var summary = event.target.closest(".family-card > summary, .box-card > summary, .meta-details > summary");
+      var summary = event.target.closest(".family-card > summary, .box-card > summary, .meta-details > summary, .panel-disclosure > summary");
       if (!summary || !Motion.on() || event.defaultPrevented || event.target.closest("a,button,input")) return;
       event.preventDefault();
       var card = summary.parentElement;
@@ -540,6 +540,10 @@
       if (!valid[id]) return;
       event.preventDefault();
       self.showScreen(id);
+      if (link.hasAttribute("data-memory-process")) {
+        self.$("diagnostics-title").focus({ preventScroll: true });
+        doc.dispatchEvent(new CustomEvent("r2o:memory-process", { detail: link.dataset.memoryProcess }));
+      }
     });
     win.addEventListener("hashchange", function () { self.showScreen(fromHash(), { fromHash: true }); });
     this.showScreen(fromHash(), { instant: true, fromHash: true });
@@ -886,9 +890,12 @@
   App.prototype.poll = function (scheduled) {
     var self = this;
     if (this.inflight) return;
+    var meta = this.m && this.m.snap.meta_protection;
+    var metaBusy = meta && meta.enabled && (meta.checking || meta.list_refresh_requested ||
+      (meta.running && meta.list_sync && meta.list_sync.active_source));
     var idle = this.m && !this.m.hunting &&
       (!this.m.snap.engine_running || this.m.linked) &&
-      this.m.snap.control_state !== "running" && !this.pending && !this.failed;
+      this.m.snap.control_state !== "running" && !this.pending && !this.failed && !metaBusy;
     if (scheduled && idle && Date.now() - this.lastPoll < IDLE_POLL_MS) return;
     this.lastPoll = Date.now();
     this.inflight = true;
@@ -921,6 +928,7 @@
         self.renderRecipes(self.m);
         self.renderDnsProtection(self.m);
         self.renderMetaProtection(self.m);
+        self.renderOverviewMemory(self.m);
         var staleBefore = bodyAttribute(self.doc, "data-stale");
         self.renderNotice();
         var staleAfter = bodyAttribute(self.doc, "data-stale");
@@ -1268,8 +1276,111 @@
     return routeFailure ? "unavailable" : st;
   };
 
+  var MEMORY_COMPONENT_NAMES = {
+    datapath: "Datapath", controller: "Controller", telegram: "Telegram", panel: "Panel", manager: "Manager",
+    "meta-dns": "Meta DNS", "telegram-watchdog": "Telegram Watchdog",
+    "firewall-watchdog": "Firewall Watchdog", "log-maintenance": "Журнал"
+  };
+  var MEMORY_NUMBER = new Intl.NumberFormat("ru", { maximumFractionDigits: 1, minimumFractionDigits: 1 });
+  function memoryBytes(value) {
+    return value >= 1073741824 ? MEMORY_NUMBER.format(value / 1073741824) + " ГиБ"
+      : value > 0 && value < 104857 ? Math.round(value / 1024) + " КиБ"
+      : MEMORY_NUMBER.format(value / 1048576) + " МиБ";
+  }
+  function memoryValue(element, value, empty, instant) {
+    var format = function (bytes) { return bytes === null ? empty : memoryBytes(bytes); };
+    if (global.R2oPanelMotion) global.R2oPanelMotion.countTo(element, value, format, instant);
+    else if (element.firstChild.data !== format(value)) element.firstChild.data = format(value);
+  }
+  function memoryComponent(doc, id) {
+    var item = el(doc, "li", "memory-component");
+    var link = el(doc, "a", "memory-component-link");
+    link.href = "#diagnostics";
+    link.dataset.memoryProcess = "r2o-" + id;
+    var iconWrap = el(doc, "span", "memory-component-icon");
+    var svg = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+    var known = Object.hasOwn(MEMORY_COMPONENT_NAMES, id);
+    svg.appendChild(svgEl(doc, "use", { href: "#i-" + (known ? id : "memory") }));
+    var label = known ? MEMORY_COMPONENT_NAMES[id] : id;
+    var name = el(doc, "span", "memory-component-name", label);
+    link.title = "Открыть диагностику памяти · " + label;
+    var instances = el(doc, "small", "memory-instances", "×1");
+    name.appendChild(instances);
+    var value = el(doc, "span", "memory-component-value", "—");
+    var track = el(doc, "span", "memory-track"), fill = el(doc, "span", "memory-fill");
+    track.setAttribute("aria-hidden", "true");
+    item.appendChild(add(link, add(iconWrap, svg), name, value, add(track, fill)));
+    var segment = el(doc, "span", "memory-segment");
+    item.dataset.memory = segment.dataset.memory = id;
+    return { item: item, label: label, value: value, instances: instances, fill: fill, segment: segment };
+  }
+  App.prototype.renderOverviewMemory = function (m) {
+    var doc = this.doc, target = this.$("memory-components"), stack = this.$("memory-stack");
+    if (!target || !stack) return;
+    var report = m && m.snap.memory, components = list(report && report.components);
+    var key = JSON.stringify([this.failed, report]);
+    if (this.memoryKey === key) return;
+    this.memoryKey = key;
+    var total = this.failed ? null : num(report && report.total_rss_bytes);
+    var noteText = this.failed ? "Связь с панелью прервана." : total === null ? "Данные о памяти процессов недоступны."
+      : (report.complete ? "" : "Показан доступный RSS. ") + "Общие страницы могут учитываться несколько раз.";
+    var note = this.$("memory-note");
+    if (note.textContent !== noteText) note.textContent = noteText;
+    memoryValue(this.$("memory-total-value"), total, "—", false);
+    if (!this.memoryComponents) this.memoryComponents = new Map();
+    var views = this.memoryComponents, current = new Set(), offset = 0, failed = this.failed;
+    components.forEach(function (component, index) {
+      var id = component.id;
+      current.add(id);
+      var view = views.get(id);
+      if (!view) {
+        view = memoryComponent(doc, id);
+        views.set(id, view);
+      }
+      if (target.children[index] !== view.item) target.insertBefore(view.item, target.children[index] || null);
+      if (stack.children[index] !== view.segment) stack.insertBefore(view.segment, stack.children[index] || null);
+      var value = !failed && component.state !== "stopped" ? num(component.rss_bytes) : null;
+      var partial = value !== null && component.state === "unavailable";
+      var state = failed ? "unavailable" : partial ? "partial" : component.state;
+      var instant = view.identity !== component.identity || view.item.dataset.state !== state;
+      if (view.item.dataset.state !== state) {
+        view.segment.dataset.state = view.item.dataset.state = state;
+        if (partial) view.value.title = "RSS доступен для части процессов";
+        else view.value.removeAttribute("title");
+      }
+      view.identity = component.identity;
+      view.instances.hidden = failed || !(component.instances > 1);
+      if (!view.instances.hidden && view.instances.firstChild.data !== "×" + component.instances)
+        view.instances.firstChild.data = "×" + component.instances;
+      memoryValue(view.value, value, state === "stopped" ? "Остановлен" : "Нет данных", instant);
+      if (view.rss !== value) {
+        if (value !== null) view.segment.title = view.label + " · " + memoryBytes(value);
+        else view.segment.removeAttribute("title");
+        view.rss = value;
+      }
+      var share = total > 0 && value > 0 ? Math.min(value / total, 1) : 0;
+      if (view.share !== share) {
+        view.fill.style.setProperty("--memory-share", share);
+        view.segment.style.setProperty("--memory-share", share);
+        view.share = share;
+      }
+      if (view.offset !== offset) {
+        view.segment.style.setProperty("--memory-offset", offset * 100 + "%");
+        view.offset = offset;
+      }
+      offset += share;
+    });
+    views.forEach(function (view, id) {
+      if (current.has(id)) return;
+      view.item.remove();
+      view.segment.remove();
+      views.delete(id);
+    });
+  };
+
   App.prototype.renderOverview = function (m) {
     var doc = this.doc;
+    this.renderOverviewMemory(m);
     var metrics = this.$("overview-metrics");
     if (!metrics) return;
     var st = this.telegramState(m);
@@ -1592,9 +1703,10 @@
     button.setAttribute("aria-disabled", String(busy));
     button.disabled = !available;
     button.dataset.control = action;
-    if (previous !== checked && Motion.on()) {
-      Motion.g.fromTo(button.querySelector(".meta-switch-thumb"), { scaleX: 1.23, scaleY: .82 }, {
-        scaleX: 1, scaleY: 1, duration: .34, ease: "back.out(2)", overwrite: true, clearProps: "transform"
+    if (previous !== null && previous !== checked && Motion.on()) {
+      Motion.g.fromTo(button.querySelector(".meta-switch-thumb"), { "--meta-pop-x": 1.23, "--meta-pop-y": .82 }, {
+        "--meta-pop-x": 1, "--meta-pop-y": 1, duration: .34, ease: "back.out(2)", overwrite: true,
+        clearProps: "--meta-pop-x,--meta-pop-y"
       });
     }
   }
@@ -1625,17 +1737,68 @@
     return { card: card, details: details, subtitle: subtitle, score: score, body: body, button: button };
   }
 
+  var META_SOURCE_NAMES = {
+    "meta-ranges": "IPv4 Meta · AS32934",
+    "geosite-meta": "Домены Meta · V2Fly",
+    "meta-tickcount": "Домены Meta · Tickcount",
+    "meta-itdog": "Домены Meta · ITDog",
+    "meta-whatsapp": "Домены WhatsApp · amartinawi",
+    "meta-tachyon": "Домены Meta · Tachyon",
+    "meta-tachyon-quest": "Домены Meta Quest · Tachyon",
+    "meta-tickcount-ip": "Подсети Meta · Tickcount",
+    "meta-tachyon-ip": "Подсети Meta · Tachyon",
+    "meta-rezmoss-ip": "Подсети Meta · Rezmoss",
+    "meta-itdog-ip": "Подсети Meta · ITDog"
+  };
+  function metaSourceName(id) {
+    var network = /^meta-as(\d+)-v([46])$/.exec(id);
+    return network ? "IPv" + network[2] + " Meta · AS" + network[1] : META_SOURCE_NAMES[id] || id;
+  }
+
+  function metaFailureLabel(detail) {
+    if (/certificate not valid for name|certificate is only valid for|not valid for name/i.test(detail)) {
+      return "Сертификат не соответствует имени";
+    }
+    if (/тайм-аут|timed? out/i.test(detail)) return "Истекло время ожидания";
+    if (/connection reset|сброс/i.test(detail)) return "Соединение сброшено";
+    if (/вне подтверждённых префиксов/i.test(detail)) return "Адрес вне подтверждённых сетей Meta";
+    if (/нет адресов|не вернули адреса/i.test(detail)) return "DNS не вернул адреса";
+    if (/ожидает проверки/i.test(detail)) return "Ожидает проверки";
+    return "Проверка не прошла";
+  }
+
+  function metaObservation(doc, tagName, host, facts, label, tone, details, key) {
+    var row = el(doc, tagName, "meta-observation");
+    var status = el(doc, "span", "meta-observation-result", label);
+    status.dataset.tone = tone;
+    add(row, el(doc, "strong", "meta-observation-host", host), status);
+    if (facts) add(row, el(doc, "span", "meta-observation-facts", facts));
+    if (details && details !== label) {
+      var disclosure = el(doc, "details", "meta-technical panel-disclosure");
+      disclosure.dataset.key = key;
+      var summary = el(doc, "summary", "", "Технические подробности");
+      if (host) summary.setAttribute("aria-label", "Технические подробности для " + host);
+      add(row, add(disclosure, summary,
+        el(doc, "p", "meta-technical-text", details)));
+    }
+    return row;
+  }
+
   App.prototype.renderMetaProtection = function (m) {
     var doc = this.doc, self = this, button = this.$("meta-protection-switch");
     if (!button) return;
     var snapshot = m ? m.snap : {}, status = snapshot.meta_protection || {}, enabled = status.enabled === true;
     var known = typeof status.enabled === "boolean", available = known && snapshot.controls_enabled && !this.failed;
     var busy = !!this.pending || snapshot.control_state === "running";
-    var saving = this.pending && /^meta[-/]/.test(this.pending);
+    var requesting = this.pending === "meta-lists-refresh" || status.list_refresh_requested === true;
+    var saving = this.pending && this.pending !== "meta-lists-refresh" && /^meta[-/]/.test(this.pending);
+    var sync = status.list_sync || {}, activeSource = status.running ? str(sync.active_source) : "";
+    var checking = status.checking === true;
     var disabled = list(status.disabled_products);
     if (!this.metaCards) {
       this.metaCards = {};
       bindMetaSwitch(button, this);
+      this.$("meta-lists-refresh").addEventListener("click", function () { self.act("meta-lists-refresh"); });
       Object.keys(META_PRODUCTS).forEach(function (key) {
         var view = metaFamilyCard(doc, self, key);
         self.metaCards[key] = view;
@@ -1645,15 +1808,27 @@
     showMetaSwitch(button, enabled, available, busy, enabled ? "meta-protection-off" : "meta-protection-on");
     var summary = this.failed ? "Нет связи с панелью" : !known ? "Нет данных контроллера"
       : saving ? "Сохраняем настройку…"
-      : !enabled ? "Защита выключена" : !status.running ? "Планировщик остановлен"
+      : !enabled ? "Защита выключена" : checking ? "Проверяем DNS и TLS…"
+      : !status.running ? "Планировщик остановлен"
       : status.error ? "Проверка завершилась с ошибкой"
-      : status.checked_at ? "Защита включена" : "Первая проверка…";
+      : status.checked_at ? "Защита включена" : "Ожидаем первую проверку";
     var state = this.$("meta-protection-state"), lamp = this.$("meta-protection-lamp");
     if (state.textContent !== summary) state.textContent = summary;
-    lamp.dataset.tone = saving ? "live" : !enabled ? "" : this.failed || !status.running || status.error ? "warn" : status.checked_at ? "ok" : "live";
+    lamp.dataset.tone = saving || checking ? "live" : !enabled ? "" : this.failed || !status.running || status.error ? "warn" : status.checked_at ? "ok" : "live";
     this.$("meta-protection-families").hidden = !enabled;
     this.$("meta-protection-infrastructure").hidden = !enabled;
     if (!enabled) return;
+    var refresh = this.$("meta-lists-refresh");
+    refresh.disabled = !available || busy || requesting || !!activeSource;
+    this.$("meta-protection-sync").hidden = !requesting && !activeSource && !checking;
+    var progress = this.$("meta-protection-progress");
+    var percent = sync.total > 0 ? Math.min(100, Math.max(0, Math.floor(100 * sync.processed / sync.total))) : 0;
+    progress.hidden = !activeSource;
+    if (activeSource) progress.value = percent;
+    var phase = activeSource ? "Загрузка базы · " + percent + "%"
+      : requesting ? "Ожидаем загрузку базы…" : checking ? "Проверяем и применяем DNS…" : "";
+    var phaseLine = this.$("meta-protection-sync-state");
+    if (phaseLine.textContent !== phase) phaseLine.textContent = phase;
     var rows = list(status.families), searches = list(status.searches);
     var checked = function (epoch) { return epoch ? new Date(epoch * 1000).toLocaleString() : "Ещё не проверено"; };
     var metric = function (stats, label, value) { stats.append(el(doc, "dt", "", label), el(doc, "dd", "", value)); };
@@ -1677,46 +1852,98 @@
         view.score.textContent = verified + "/" + total;
         view.subtitle.append(" ", view.score);
       }
-      var stats = el(doc, "dl");
-      metric(stats, "Домены / в трафике", (row.domains || 0) + " / " + (row.observed || 0));
-      metric(stats, "Защищённый DNS", (row.dns_ok || 0) + " / " + total);
-      metric(stats, "Подтверждены IPv4 / IPv6", (row.ipv4 || 0) + " / " + (row.ipv6 || 0));
-      metric(stats, "IP без подтверждения", row.unverified || 0);
-      if (enabled && active) metric(stats, "DNS-записи R2O", row.pinned || 0);
-      var records = el(doc, "ul", "meta-records");
-      list(row.sample).forEach(function (item) {
-        var address = item.address || {};
-        add(records, add(el(doc, "li"), el(doc, "strong", "", item.host),
-          " · " + [address.ip, address.asn && "AS" + address.asn, address.result].filter(Boolean).join(" · ")));
-      });
-      jobs.forEach(function (job) {
-        add(records, add(el(doc, "li"), el(doc, "strong", "", job.host),
-          " · " + ["Discovery", job.phase, job.plan, job.application, job.last_result].filter(Boolean).join(" · ")));
-      });
       if (view.details.__foldMotion) view.details.__foldMotion.progress(1);
-      view.body.replaceChildren(stats, el(doc, "p", "", "Последняя проверка · " + checked(row.checked_at)));
-      if (row.local_dns) add(view.body, el(doc, "p", "", "Локальный DNS · " + row.local_dns.host + " · " + row.local_dns.status));
-      if (row.last_failure) add(view.body, el(doc, "p", "", "Последний сбой · " +
-        row.last_failure.host + " · " + row.last_failure.detail + " · " + checked(row.last_failure.at)));
-      if (records.childElementCount) add(view.body, records);
+      var focused = doc.activeElement && doc.activeElement.parentElement;
+      var focusedKey = focused && view.body.contains(focused) && focused.classList.contains("meta-technical")
+        ? focused.dataset.key : "";
+      section(view.body, signature, function () {
+        var stats = el(doc, "dl", "meta-product-stats");
+        metric(stats, "Домены в базе / в трафике", (row.domains || 0) + " / " + (row.observed || 0));
+        metric(stats, "Домены с ответом DNS", (row.dns_ok || 0) + " / " + total);
+        metric(stats, "Подтверждены IPv4 / IPv6", (row.ipv4 || 0) + " / " + (row.ipv6 || 0));
+        metric(stats, "IP без подтверждения", row.unverified || 0);
+        if (enabled && active) metric(stats, "DNS-записи R2O", row.pinned || 0);
+        metric(stats, "Последняя проверка", checked(row.checked_at));
+        var content = [stats];
+        if (row.local_dns) {
+          var dns = el(doc, "div", "meta-product-section");
+          content.push(add(dns, el(doc, "h3", "", "Локальный DNS"),
+            metaObservation(doc, "div", row.local_dns.host, "", row.local_dns.status, "", "", "")));
+        }
+        if (row.last_failure) {
+          var issue = el(doc, "div", "meta-product-section"), failure = row.last_failure;
+          content.push(add(issue, el(doc, "h3", "", "Последний сбой"),
+            metaObservation(doc, "div", failure.host, checked(failure.at),
+              metaFailureLabel(str(failure.detail)), "warn", str(failure.detail), "last-failure")));
+        }
+        var samples = list(row.sample);
+        if (samples.length) {
+          var checks = el(doc, "div", "meta-product-section");
+          var records = el(doc, "ul", "meta-observations");
+          samples.forEach(function (item) {
+            var address = item.address || {}, result = str(address.result);
+            var confirmed = result.indexOf("TLS подтверждён") === 0 &&
+              (typeof address.verified_at !== "number" ||
+                (address.verified_at > 0 && address.verified_at === address.checked_at));
+            var http = /\bHTTP ([1-5]\d{2})\b/.exec(result);
+            var facts = [address.ip, address.asn && "AS" + address.asn, confirmed && http && "HTTP " + http[1]];
+            add(records, metaObservation(doc, "li", item.host, facts.filter(Boolean).join(" · "),
+              confirmed ? "TLS подтверждён" : metaFailureLabel(result), confirmed ? "ok" : "warn",
+              confirmed ? "" : result, "sample:" + item.host + ":" + address.ip));
+          });
+          content.push(add(checks, el(doc, "h3", "", "Примеры проверок"), records));
+        }
+        if (jobs.length) {
+          var discovery = el(doc, "div", "meta-product-section");
+          var searchesList = el(doc, "ul", "meta-observations");
+          jobs.forEach(function (job) {
+            add(searchesList, metaObservation(doc, "li", job.host, "",
+              job.phase || "Проверяем", "live", [job.plan, job.application, job.last_result].filter(Boolean).join("\n"),
+              "discovery:" + job.host));
+          });
+          content.push(add(discovery, el(doc, "h3", "", "Подбор Discovery"), searchesList));
+        }
+        return content;
+      });
+      if (focusedKey) {
+        var replacement = [].slice.call(view.body.querySelectorAll(".meta-technical")).find(function (node) {
+          return node.dataset.key === focusedKey;
+        });
+        if (replacement) replacement.querySelector("summary").focus({ preventScroll: true });
+      }
     });
-    var sources = this.$("meta-protection-sources"), feed = list(status.sources);
-    var sourcesKey = JSON.stringify([feed, Math.floor(Date.now() / 3600000)]);
+    var sources = this.$("meta-protection-sources"), feed = list(sync.sources || status.sources);
+    var sourcesKey = JSON.stringify([feed, activeSource]);
     if (sourcesKey === this.metaSourcesKey) return;
     this.metaSourcesKey = sourcesKey;
+    var downloaded = feed.filter(function (source) {
+      return source.origin === "downloaded" || (!source.origin && source.synced_at > 0);
+    }).length;
+    var bundled = feed.some(function (source) { return source.origin === "bundled"; });
     this.$("meta-protection-source-count").textContent = feed.length
-      ? count(feed.length, "источник", "источника", "источников") : "Списки ещё не загружены";
+      ? "Скачано " + downloaded + " из " + feed.length + (bundled ? " · Есть встроенная база" : "")
+      : "Данные об источниках ещё не получены";
     var sourceDetails = sources.parentElement;
     if (sourceDetails.__foldMotion) sourceDetails.__foldMotion.progress(1);
     sources.replaceChildren.apply(sources, feed.map(function (source) {
-      var stale = source.synced_at && Date.now() / 1000 - source.synced_at > 86400;
-      return add(el(doc, "li"), el(doc, "strong", "", source.id), el(doc, "div", "", [
-        source.synced_at ? checked(source.synced_at) : "Синхронизации ещё не было",
-        count(source.entries || 0, "запись", "записи", "записей"),
-        stale && "Данные устарели", source.error, source.sha256 && "SHA-256 " + source.sha256.slice(0, 12)
-      ].filter(Boolean).join(" · ")));
+      var origin = source.origin || (source.synced_at ? "downloaded" : "missing");
+      var label = source.id === activeSource ? "Скачивается"
+        : origin === "downloaded" ? source.error ? "Сохранённая копия" : "Скачан и проверен"
+        : origin === "bundled" ? "Встроенная база"
+        : source.error ? "Ошибка загрузки" : "Ещё не скачан";
+      var state = el(doc, "span", "meta-source-status", label);
+      state.dataset.tone = source.id === activeSource ? "live" : source.error || source.stale ? "warn"
+        : origin === "downloaded" ? "ok" : "";
+      var info = [
+        source.entries > 0 && count(source.entries, "запись", "записи", "записей"),
+        source.synced_at && checked(source.synced_at),
+        source.stale && "Нужно обновить",
+        source.error
+      ].filter(Boolean).join(" · ");
+      var row = add(el(doc, "li", "meta-source"), el(doc, "strong", "", metaSourceName(source.id)), state);
+      if (info) add(row, el(doc, "span", "meta-subtitle", info));
+      return row;
     }));
-    if (!sources.childElementCount) sources.append(el(doc, "li", "", "Списки ещё не загружены."));
   };
 
   var ENDPOINTS = {
@@ -1724,7 +1951,8 @@
     "telegram-enable": "telegram-enable", "telegram-disable": "telegram-disable",
     "telegram-check": "telegram-check",
     "telegram-check-extended": "telegram-check-extended",
-    "meta-protection-on": "meta-protection-on", "meta-protection-off": "meta-protection-off"
+    "meta-protection-on": "meta-protection-on", "meta-protection-off": "meta-protection-off",
+    "meta-lists-refresh": "meta-lists-refresh"
   };
 
   /* ОПЕРАЦИИ, КОТОРЫЕ СПРАШИВАЮТ ДИАЛОГОМ.
@@ -2792,14 +3020,16 @@
       } else {
         model.appendChild(el(doc, "small", "", "Нет активных привязок"));
       }
-      var details = el(doc, "details");
-      details.appendChild(el(doc, "summary", "", "Диагностика плана"));
-      entry.compatibility.slice(1).forEach(function (context) {
-        details.appendChild(el(doc, "small", "", context));
-      });
+      var contexts = entry.compatibility.slice(1);
       var modelDetails = modelSummaryText(plan.model);
-      if (modelDetails) details.appendChild(el(doc, "small", "", modelDetails));
-      model.appendChild(details);
+      if (modelDetails) contexts.push(modelDetails);
+      if (contexts.length) {
+        var details = el(doc, "details", "plan-diagnostic panel-disclosure");
+        details.dataset.key = "plan-diagnostic:" + entry.box.id + ":" + planId;
+        var body = el(doc, "div", "plan-diagnostic-body");
+        contexts.forEach(function (context) { body.appendChild(el(doc, "small", "", context)); });
+        model.appendChild(add(details, el(doc, "summary", "", "Диагностика плана"), body));
+      }
       row.appendChild(model);
 
       var bindings = el(doc, "td", "c-bindings");
@@ -3947,7 +4177,7 @@
     plansWrap.appendChild(el(doc, "h4", "", "Планы"));
     var plans = el(doc, "div", "plans");
     list(b.plans).forEach(function (p, pi) {
-      var d = el(doc, "details", "plan");
+      var d = el(doc, "details", "plan panel-disclosure");
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
       var sum = el(doc, "summary");
@@ -4023,7 +4253,7 @@
       mainCol.appendChild(el(doc, "p", "box-dates", "Привязанных целей нет"));
     }
     if (covered.length) {
-      var det = el(doc, "details", "covered");
+      var det = el(doc, "details", "covered panel-disclosure");
       det.setAttribute("data-key", "covered:" + str(b.id));
       det.open = Boolean(this.filter);
       det.appendChild(el(doc, "summary", "",
@@ -4122,7 +4352,7 @@
     flowStage.appendChild(canvas);
     var flowCaption = el(doc, "p", "tg-flow-caption", "Маршруты обновляются по живому трафику.");
     flowCaption.setAttribute("data-tg-flow-caption", "");
-    var flowDetails = el(doc, "details", "tg-flow-details");
+    var flowDetails = el(doc, "details", "tg-flow-details panel-disclosure");
     flowDetails.hidden = true;
     var flowSessions = el(doc, "ul", "tg-flow-sessions");
     flowDetails.append(el(doc, "summary", "", "Подробности соединений"), flowSessions);
@@ -4508,7 +4738,8 @@
     var summary = this.$("dns-protection-summary");
     var more = this.$("dns-protection-more");
     var extra = this.$("dns-protection-extra");
-    if (!root || !summary || !more || !extra) return;
+    var detail = this.$("dns-protection-detail");
+    if (!root || !summary || !more || !extra || !detail) return;
     var configured = list(m && m.k.dns_services);
     var fresh = !this.failed && m && m.engine && m.linked && m.snap.live_fresh === true;
     var source = m && m.k.dns_source_status;
@@ -4536,12 +4767,16 @@
     var key = JSON.stringify([rows, views, inventory, source]);
     if (root.__r2oKey === key) return;
     root.__r2oKey = key;
-    var message = !inventory ? "Текущее состояние системного DNS неизвестно."
+    var confirmed = views.filter(function (view) { return view.phase === "available" || view.phase === "recovered"; }).length;
+    var message = !inventory ? "Состояние неизвестно" : !rows.length ? "Профили не найдены"
+      : count(rows.length, "профиль", "профиля", "профилей") + " · подтверждено " + confirmed;
+    var note = !inventory ? "Текущее состояние системного DNS неизвестно."
       : !rows.length ? "В доступных настройках роутера зашифрованный DNS не найден."
         : source === "activity_unknown" ? "Журнал запросов недоступен. Доступность upstream проверяется отдельно."
           : "";
     if (summary.textContent !== message) summary.textContent = message;
-    summary.hidden = !message;
+    if (detail.textContent !== note) detail.textContent = note;
+    detail.hidden = !note;
     var doc = this.doc;
     var protocols = { doh: "DoH", dot: "DoT", doq: "DoQ", doh3: "DoH3" };
     var failures = {
@@ -4800,8 +5035,6 @@
     var tg = this.telegramState(m);
     set("nav-telegram", tg === "connected" ? "вкл" : tg === "local" ? "лок." : tg === "connecting" ? "…" : "выкл",
       tg === "connected" ? "live" : tg === "unavailable" ? "bad" : null);
-    var bad = list(m.snap.stages).filter(function (s) { return !s.built; }).length;
-    set("nav-diagnostics", bad ? "!" + bad : "", bad ? "warn" : null);
   };
 
   /* Знак R2O и навигация появляются один раз при загрузке. */

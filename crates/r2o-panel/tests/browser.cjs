@@ -147,6 +147,7 @@ async function main() {
   const serviceLog = path.join(work, "service.log");
   const servicePath = path.join(work, "service.sh");
   const livePath = path.join(work, "live.json");
+  const metaListStatus = path.join(work, "meta-list-status.json");
   fs.mkdirSync(path.join(work, "state"), { recursive: true });
   fs.writeFileSync(path.join(work, "telegram.status"), "error\n");
   fs.writeFileSync(path.join(work, "telegram-diagnostics.json"), JSON.stringify({
@@ -333,18 +334,27 @@ esac
   fs.mkdirSync(path.join(managerRoot, "run"), { recursive: true });
   fs.writeFileSync(path.join(managerRoot, "run/meta-dns-scheduler.pid"), String(process.pid));
   const metaTime = Math.floor(Date.now() / 1000);
-  fs.writeFileSync(path.join(work, "meta-status.json"), JSON.stringify({
+  const metaStatusPath = path.join(work, "meta-status.json");
+  const metaCertificateError = "TLS: certificate not valid for name; certificate is only valid for example.test";
+  const metaStatus = {
     checked_at: metaTime,
     families: [
       { product: "facebook", checked: 2, verified_domains: 2, dns_ok: 2, domains: 24, ipv4: 2 },
       { product: "instagram", checked: 6, verified_domains: 5, domains: 12, dns_ok: 5, ipv4: 3, ipv6: 2, pinned: 1,
-        checked_at: metaTime, sample: [{ host: "i.instagram.com", address: { ip: "2a03:2880::1", asn: 32934, result: "TLS подтверждён" } }] },
+        checked_at: metaTime,
+        local_dns: { host: "i.instagram.com", status: "получены адреса Meta" },
+        last_failure: { host: "failed.instagram.com", at: metaTime, detail: metaCertificateError },
+        sample: [
+          { host: "i.instagram.com", address: { ip: "2a03:2880::1", asn: 32934, result: "TLS подтверждён · HTTP 404", verified_at: metaTime, checked_at: metaTime } },
+          { host: "failed.instagram.com", address: { ip: "192.0.2.1", result: metaCertificateError, verified_at: metaTime - 1, checked_at: metaTime } },
+        ] },
       { product: "whatsapp", checked: 5, verified_domains: 5 },
       { product: "messenger", checked: 1, verified_domains: 0, last_failure: { host: "edge-chat.facebook.com", at: metaTime, detail: "Тайм-аут TCP" } },
       { product: "quest", checked: 3, verified_domains: 3 },
     ],
     sources: [{ id: "geosite-meta", synced_at: metaTime, entries: 43, sha256: "82fe2d56672eabc3" }],
-  }));
+  };
+  fs.writeFileSync(metaStatusPath, JSON.stringify(metaStatus));
   const updateFile = path.join(managerRoot, "state/update.json");
   const updateState = { current: "test-1", latest: { release_id: "test-2", version: "R2O 2",
     notes: "### Новый выпуск\n\n- **Обновлена** проверка `R2O_META=1`." }, check_ok: true };
@@ -463,6 +473,11 @@ esac
   await evaluate("document.fonts.ready.then(() => true)");
   await waitFor(() => evaluate("!!document.querySelector('#engine-state small')"), "состояние движка в верхней панели");
   await waitFor(() => evaluate("document.querySelectorAll('#status-panel .metric-card').length === 6"), "единая сводка Discovery");
+  await waitFor(() => evaluate(`(() => {
+    const panel = document.querySelector('#memory-components [data-memory=panel]');
+    return panel?.dataset.state === 'running' && /[КМГ]иБ/.test(panel.textContent)
+      && document.querySelector('#diagnostic-data').hidden;
+  })()`), "RSS панели доступен при выключенном сборе истории");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   await evaluate(`document.querySelector('a[href="#boxes"]').click()`);
   assert.equal(await evaluate("document.querySelector('#discovery-recipes').open"), false);
@@ -614,6 +629,10 @@ esac
   await evaluate("window.restoreStatusFetch()");
   await waitFor(() => evaluate("document.querySelector('#engine-state .mast-state-text').textContent.startsWith('Движок работает')"), "успешный запрос возвращает актуальный статус");
   await waitFor(() => evaluate("!document.querySelector('#now').hidden && document.querySelector('#now #dns-protection-list').children.length === 3"), "карточки зашифрованного DNS на обзоре");
+  assert.equal(await evaluate("document.querySelector('#dns-protection').open"), false);
+  assert.match(await evaluate("document.querySelector('#dns-protection-summary').textContent"), /4 профиля · подтверждено 1/);
+  await evaluate("document.querySelector('#dns-protection > summary').click()");
+  await waitFor(() => evaluate("document.querySelector('#dns-protection').open"), "список DNS раскрывается на обзоре");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#dns-protection-list .meta-chip')].map(node => node.textContent)"), ["Доступен", "Проверяется", "Состояние неизвестно"]);
   assert.equal(await evaluate("!!document.querySelector('[data-nav=dns-protection]')"), false);
   assert.equal(await evaluate("document.querySelector('[data-nav=now]').getAttribute('aria-current')"), "page");
@@ -713,9 +732,40 @@ esac
   await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
   await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
   await waitFor(() => evaluate("document.querySelector('[data-family=instagram] details').open"), "раскрытие Instagram с клавиатуры");
-  assert.match(await evaluate("document.querySelector('[data-family=instagram] .meta-detail-body').textContent"), /2a03:2880::1/);
-  await evaluate("document.querySelector('.meta-infrastructure > details summary').click()");
-  assert.match(await evaluate("document.querySelector('#meta-protection-sources').textContent"), /geosite-meta/);
+  const metaDetails = "[data-family=instagram] .meta-detail-body";
+  const metaLastFailure = metaDetails + " .meta-technical[data-key='last-failure']";
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll("${metaDetails} h3"), el => el.textContent)`),
+    ["Локальный DNS", "Последний сбой", "Примеры проверок"]);
+  assert.match(await evaluate(`document.querySelector("${metaDetails}").innerText`), /2a03:2880::1 · AS32934 · HTTP 404/);
+  assert.match(await evaluate(`document.querySelector("${metaDetails}").innerText`), /Сертификат не соответствует имени/);
+  assert.doesNotMatch(await evaluate(`document.querySelector("${metaDetails}").innerText`), /certificate not valid/);
+  await evaluate(`document.querySelector("${metaLastFailure} summary").focus()`);
+  await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
+  await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  await waitFor(() => evaluate(`document.querySelector("${metaLastFailure}").open`), "технические подробности раскрываются с клавиатуры");
+  assert.match(await evaluate(`document.querySelector("${metaLastFailure}").innerText`), /certificate not valid/);
+  metaStatus.families[1].observed = 4;
+  fs.writeFileSync(metaStatusPath, JSON.stringify(metaStatus));
+  await waitFor(() => evaluate(`document.querySelector("${metaDetails} dd").textContent === "12 / 4"`), "новые показатели Meta в раскрытой карточке");
+  assert.equal(await evaluate(`document.querySelector("${metaLastFailure}").open`), true);
+  assert.equal(await evaluate(`document.activeElement.matches("${metaLastFailure} summary")`), true);
+  await evaluate("document.querySelector('#meta-protection-source-details summary').click()");
+  assert.match(await evaluate("document.querySelector('#meta-protection-sources').textContent"), /Домены Meta · V2Fly/);
+  const sources = [
+    { id: "geosite-meta", origin: "downloaded", synced_at: metaTime, entries: 43 },
+    { id: "meta-ranges", origin: "bundled", entries: 24 },
+  ];
+  await evaluate("document.querySelector('#meta-lists-refresh').click()");
+  await waitFor(() => fs.readFileSync(serviceLog, "utf8").includes("meta-lists-refresh\n"), "кнопка запрашивает обновление базы");
+  fs.writeFileSync(metaListStatus, JSON.stringify({ sources, processed: 1, total: 2, active_source: "meta-ranges" }));
+  await waitFor(() => evaluate("document.querySelector('#meta-protection-sync-state').textContent.includes('50%')"), "загрузка показывает фактический процент");
+  assert.equal(await evaluate("document.querySelector('#meta-protection-progress').value"), 50);
+  assert.equal(await evaluate("document.querySelector('#meta-lists-refresh').disabled"), true);
+  assert.match(await evaluate("document.querySelector('#meta-protection-source-count').textContent"), /Скачано 1 из 2/);
+  fs.writeFileSync(metaListStatus, JSON.stringify({ sources, processed: 2, total: 2, active_source: null }));
+  await waitFor(() => evaluate("document.querySelector('#meta-protection-sync').hidden"), "индикатор скрывается после завершения");
+  assert.match(await evaluate("document.querySelector('#meta-protection-sources').textContent"), /Встроенная база/);
+  assert.equal(await evaluate("document.querySelector('#meta-lists-refresh').disabled"), false);
   await evaluate(`document.querySelector('${metaSwitch}').focus()`);
   await call("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", text: " ", windowsVirtualKeyCode: 32 });
   await call("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
@@ -810,7 +860,7 @@ esac
   await call("Emulation.clearDeviceMetricsOverride");
   await evaluate("location.hash = '#diagnostics'");
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state')?.dataset.phase === 'off'"), "загрузка управления диагностикой");
-  assert.equal(await evaluate("(() => { const help = document.querySelector('#diagnostic-history-help'); return !!help && help.querySelector('summary')?.textContent.includes('Что сохраняется') && help.textContent.includes('120') && help.textContent.includes('64') && help.textContent.includes('домены и IP-адреса') && help.textContent.includes('никуда не отправляется'); })()"), true, "диагностика сообщает пределы истории и состав локального отчёта как d2o");
+  assert.equal(await evaluate("(() => { const help = document.querySelector('#diagnostic-history-help'); return !!help && help.querySelector('summary')?.textContent.includes('Что сохраняется') && help.textContent.includes('120') && help.textContent.includes('64') && help.textContent.includes('домены и IP-адреса') && help.textContent.includes('никуда не отправляется'); })()"), true, "диагностика сообщает пределы истории и состав локального отчёта");
   await evaluate("document.querySelector('#diagnostic-toggle').click()");
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state').dataset.enabled === 'true'"), "включение локальной диагностики");
   assert.equal(await evaluate("document.querySelector('#diagnostic-download').hidden"), true, "скачивание ждёт первого снимка контроллера");
@@ -820,6 +870,8 @@ esac
   const common = { processes: [{ name: "r2o-controller", pid: 7, rss_kib: 2048, anon_kib: 1024 }], workers_running: 1 };
   const diag = {
     enabled: true, sample_interval_ms: 60000,
+    events_overwritten: 6, diagnostic_write_failures: 1,
+    anomalies: [{ kind: "diagnostic-json-write-error", stage: "rename", error_code: 5 }],
     samples: Array.from({ length: 18 }, (_, i) => ({
       ...common, at: now - (17 - i) * 60,
       processes: [{ ...common.processes[0], rss_kib: 4879 + [0, 35, 13, 126, 109, 153][i % 6] + i * 23,
@@ -893,7 +945,8 @@ esac
   await call("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 });
   assert.equal(await evaluate("document.querySelector('#diagnostic-cursor-input').value"), "1", "ползунок переключает снимок с клавиатуры");
   assert.equal(await evaluate("document.querySelector('#diagnostic-technical').hidden"), true, "нет технических карточек без измерений");
-  assert.equal(await evaluate("document.querySelector('#diagnostic-warnings').textContent.includes('smaps_rollup')"), false, "отсутствие smaps_rollup не показывает подсказку");
+  assert.equal(await evaluate("document.querySelector('#diagnostic-warnings, .diag-notice, #nav-diagnostics')"), null,
+    "диагностические предупреждения и значок в меню не выводятся");
   const fullSamples = diag.samples;
   diag.samples = fullSamples.slice(-2);
   fs.writeFileSync(path.join(diagDir, "report.json"), JSON.stringify(diag));

@@ -8,12 +8,14 @@ trap 'rm -rf "$TEMP"' EXIT HUP INT TERM
 
 ROOT=$TEMP/router
 STATE=$ROOT/state
+RUNTIME=$TEMP/run
+R2O_INSTAGRAM_SCHED_ATTEMPT=$RUNTIME/meta-attempt
 META_ENABLED=$STATE/meta-protection.enabled
 META_DISABLED=$STATE/meta-protection.disabled
 MANAGER=$TEMP/manager
 TRACE=$TEMP/trace
 export TRACE
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$RUNTIME"
 cat > "$MANAGER" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$TRACE"
@@ -24,12 +26,12 @@ esac
 EOF
 chmod 0755 "$MANAGER"
 
-prepare_dirs() { mkdir -p "$STATE"; }
+prepare_dirs() { mkdir -p "$STATE" "$RUNTIME"; }
 meta_dns_scheduler_start() { printf 'meta start\n' >> "$TRACE"; }
 meta_dns_scheduler_stop() { printf 'meta stop\n' >> "$TRACE"; }
 
 # Вызываем штатные обработчики команд, используя имитации запуска и backend.
-eval "$(awk '/^meta_protection_(enabled|enable|disable|product)\(\) \{/ { print_block=1 }
+eval "$(awk '/^meta_(protection_(enabled|enable|disable|product)|lists_refresh)\(\) \{/ { print_block=1 }
     print_block { print }
     /^\}/ { print_block=0 }' "$REPO/router/S99r2o")"
 
@@ -62,9 +64,17 @@ test -f "$META_DISABLED"
 # суточный ограничитель. Переопределённый путь совпадает с путём Rust scheduler.
 R2O_INSTAGRAM_SCHED_STATE=$STATE/custom-meta-success
 printf '2026-11-28\n' > "$R2O_INSTAGRAM_SCHED_STATE"
+printf '100 2026-11-28 1\n' > "$R2O_INSTAGRAM_SCHED_ATTEMPT"
 meta_protection_enable
 test ! -e "$R2O_INSTAGRAM_SCHED_STATE"
+test ! -e "$R2O_INSTAGRAM_SCHED_ATTEMPT"
 printf '2026-11-28\n' > "$R2O_INSTAGRAM_SCHED_STATE"
+printf '100 2026-11-28 1\n' > "$R2O_INSTAGRAM_SCHED_ATTEMPT"
 meta_protection_enable
 test "$(cat "$R2O_INSTAGRAM_SCHED_STATE")" = '2026-11-28'
+test "$(cat "$R2O_INSTAGRAM_SCHED_ATTEMPT")" = '100 2026-11-28 1'
+meta_lists_refresh
+test -f "$RUNTIME/meta-list-refresh.request"
+meta_protection_disable
+test ! -e "$RUNTIME/meta-list-refresh.request"
 printf '%s\n' 'Meta Protection ON/OFF, сохранение состояния и суточного расписания: OK'
