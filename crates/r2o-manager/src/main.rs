@@ -4,7 +4,7 @@ use r2o_manager::{
     install_archive, link_active_applets, mark_bad_previous_release, read_install_architecture,
     recover_router_update, rollback, run_router_update, set_auto_update, verify_release_archive,
 };
-use r2o_manager::{run_update_schedule, watch_router_update};
+use r2o_manager::{run_update_schedule_command, watch_router_update};
 use serde_json::json;
 use std::error::Error;
 use std::fs::File;
@@ -175,6 +175,7 @@ fn schedule_command(
     let mut root = None;
     let mut adapter = None;
     let mut enabled = None;
+    let mut prepared = false;
     while let Some(option) = args.next() {
         let value = args.next().ok_or_else(usage_error)?;
         match option.to_str() {
@@ -188,13 +189,15 @@ fn schedule_command(
                 };
                 set_once(&mut enabled, enabled_value, "--enabled")?;
             }
+            Some("--prepared") if !prepared && value == "1" => prepared = true,
             _ => return Err(usage_error()),
         }
     }
-    run_update_schedule(
+    run_update_schedule_command(
         &required(root, "--root")?,
         &required(adapter, "--service")?,
         enabled.unwrap_or(true),
+        prepared,
     )?;
     Ok(())
 }

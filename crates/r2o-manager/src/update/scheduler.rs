@@ -50,6 +50,40 @@ pub fn run_update_schedule(
     adapter: &Path,
     default_auto: bool,
 ) -> Result<(), UpdateError> {
+    prepare_update_schedule(root, adapter, default_auto)?;
+    run_update_schedule_loop(root, adapter, default_auto)
+}
+
+pub fn run_update_schedule_command(
+    root: &Path,
+    adapter: &Path,
+    default_auto: bool,
+    prepared: bool,
+) -> Result<(), UpdateError> {
+    if !prepared {
+        prepare_update_schedule(root, adapter, default_auto)?;
+        #[cfg(target_os = "linux")]
+        if let Ok(executable) = std::env::current_exe() {
+            use std::os::unix::process::CommandExt;
+
+            // Сохраняем PID планировщика и освобождаем страницы разового обслуживания.
+            let mut args = std::env::args_os();
+            let error = Command::new(executable)
+                .arg0(args.next().unwrap_or_default())
+                .args(args)
+                .args(["--prepared", "1"])
+                .exec();
+            eprintln!("r2o-manager: не удалось перезапустить планировщик: {error}");
+        }
+    }
+    run_update_schedule_loop(root, adapter, default_auto)
+}
+
+fn prepare_update_schedule(
+    root: &Path,
+    adapter: &Path,
+    default_auto: bool,
+) -> Result<(), UpdateError> {
     set_auto_update(root, default_auto)?;
     let log_path = root.join("log/update-scheduler.log");
     if let Err(error) = lifecycle::maintain_committed_release(root, adapter) {
@@ -59,6 +93,15 @@ pub fn run_update_schedule(
             eprintln!("r2o-manager: обслуживание активного выпуска: {error}");
         }
     }
+    Ok(())
+}
+
+fn run_update_schedule_loop(
+    root: &Path,
+    adapter: &Path,
+    default_auto: bool,
+) -> Result<(), UpdateError> {
+    let log_path = root.join("log/update-scheduler.log");
     let mut children: Vec<Child> = Vec::new();
     loop {
         children.retain_mut(|child| child.try_wait().is_ok_and(|status| status.is_none()));
