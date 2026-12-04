@@ -1,5 +1,6 @@
 use crate::catalog::{CatalogError, DomainGroup, DomainObservation, DomainState, GroupKey};
-use crate::domain::{normalize, registrable_domain};
+use crate::domain::{normalize, registrable_domain_len};
+use std::collections::HashMap;
 
 const BLOCKED: u8 = 1;
 const DIRECT_CLEAR: u8 = 2;
@@ -27,7 +28,7 @@ pub(crate) fn restore(state: &mut DomainState) -> Result<(), CatalogError> {
         let observation = &mut current_and_future[0];
         let name = normalize(&observation.name)
             .map_err(|_| CatalogError::new("invalid domain observation name"))?;
-        if registrable_domain(&name).is_none() {
+        if registrable_domain_len(&name).is_none() {
             return Err(CatalogError::new(
                 "domain observation has no known registrable domain",
             ));
@@ -105,7 +106,7 @@ pub(crate) fn learn(
     }
     let name = normalize(&observation.name)
         .map_err(|_| CatalogError::new("invalid domain observation name"))?;
-    if registrable_domain(&name).is_none() {
+    if registrable_domain_len(&name).is_none() {
         return Err(CatalogError::new(
             "domain observation has no known registrable domain",
         ));
@@ -308,16 +309,35 @@ pub(crate) fn forget_failures(
     dropped
 }
 
-pub(crate) fn expire_failures(state: &mut DomainState, now: i64, max_age: i64) -> usize {
+fn failure_cutoff(state: &DomainState, now: i64, max_age: i64) -> Option<i64> {
     if max_age <= 0 || now < max_age || state.observations.len() > MAX_OBSERVATIONS {
-        return 0;
+        return None;
     }
-    let cutoff = now - max_age;
+    Some(now - max_age)
+}
+
+fn expired_failure(observation: &DomainObservation, cutoff: i64) -> bool {
+    observation.evidence & PLAN_FAILED != 0 && observation.at < cutoff
+}
+
+pub(crate) fn has_expired_failures(state: &DomainState, now: i64, max_age: i64) -> bool {
+    failure_cutoff(state, now, max_age).is_some_and(|cutoff| {
+        state
+            .observations
+            .iter()
+            .any(|observation| expired_failure(observation, cutoff))
+    })
+}
+
+pub(crate) fn expire_failures(state: &mut DomainState, now: i64, max_age: i64) -> usize {
+    let Some(cutoff) = failure_cutoff(state, now, max_age) else {
+        return 0;
+    };
     let mut dropped = 0;
     let mut index = 0;
     while index < state.observations.len() {
         let observation = &state.observations[index];
-        if observation.evidence & PLAN_FAILED != 0 && observation.at < cutoff {
+        if expired_failure(observation, cutoff) {
             state.observations.swap_remove(index);
             dropped += 1;
         } else {
@@ -335,29 +355,43 @@ fn rebuild(state: &mut DomainState) {
     if state.disabled {
         return;
     }
-    let observations = state.observations.clone();
-    for observation in &observations {
+    let observations = &state.observations;
+    // Наблюдения неизменны на протяжении пересчёта. Повторный кандидат
+    // с тем же суффиксом, планом и областью получает уже подсчитанные голоса.
+    let mut tallies = HashMap::new();
+    for observation in observations {
         if observation.evidence & BLOCKED == 0 {
             continue;
         }
-        let Some(base) = registrable_domain(&observation.name) else {
+        let Some(base_len) = registrable_domain_len(&observation.name) else {
             continue;
         };
-        let mut best: Option<(String, u32, i64)> = None;
-        let labels: Vec<_> = observation.name.split('.').collect();
-        for start in 1..labels.len() {
-            let suffix = labels[start..].join(".");
-            if suffix.len() < base.len() {
-                continue;
+        // Начинаем с самого широкого допустимого суффикса: первый
+        // подходящий получает приоритет над его поддоменами.
+        let prefix_len = observation.name.len() - base_len;
+        for (dot, _) in observation.name[..prefix_len].rmatch_indices('.') {
+            let suffix = &observation.name[dot + 1..];
+            let key = (suffix, &observation.key, observation.plan_id.as_str());
+            let tally = if let Some(&cached) = tallies.get(&key) {
+                cached
+            } else {
+                let tally = votes(observations, suffix, observation);
+                if tallies.len() < MAX_GROUPS {
+                    tallies.insert(key, tally);
+                }
+                tally
+            };
+            if let Some(score) = tally {
+                add_group(
+                    &mut state.groups,
+                    &mut state.frozen,
+                    observations,
+                    suffix,
+                    observation,
+                    score,
+                );
+                break;
             }
-            let count = votes(state, &suffix, observation);
-            if count != 0 {
-                let latest = latest_vote(state, &suffix, observation);
-                best = Some((suffix, count, latest));
-            }
-        }
-        if let Some((suffix, count, at)) = best {
-            add_group(state, &suffix, observation, count, at);
         }
     }
 }
@@ -488,17 +522,22 @@ fn oldest_expired(
     oldest
 }
 
-fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
+fn votes(
+    observations: &[DomainObservation],
+    suffix: &str,
+    seed: &DomainObservation,
+) -> Option<(u32, i64)> {
     let mut live = 0_u32;
     let mut stale = 0_u32;
-    for observation in &state.observations {
+    let mut latest = i64::MIN;
+    for observation in observations {
         if observation.key != seed.key || !member(&observation.name, suffix) {
             continue;
         }
         if observation.evidence & DIRECT_CLEAR != 0
             && observation.evidence & ADMITTED_EXCEPTION == 0
         {
-            return 0;
+            return None;
         }
         if observation.evidence & BLOCKED != 0
             && observation.name != suffix
@@ -508,36 +547,20 @@ fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
                 stale += 1;
             } else {
                 live += 1;
+                latest = latest.max(observation.at);
             }
         }
     }
-    if live >= 2 && live > stale && live + stale >= 3 {
-        live
-    } else {
-        0
-    }
+    (live >= 2 && live > stale && live + stale >= 3).then_some((live, latest))
 }
 
-fn latest_vote(state: &DomainState, suffix: &str, seed: &DomainObservation) -> i64 {
-    state
-        .observations
-        .iter()
-        .filter(|observation| {
-            observation.key == seed.key
-                && observation.plan_id == seed.plan_id
-                && observation.evidence & BLOCKED != 0
-                && observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) == 0
-                && observation.name != suffix
-                && member(&observation.name, suffix)
-        })
-        .map(|observation| observation.at)
-        .max()
-        .unwrap_or(0)
-}
-
-fn failures(state: &DomainState, suffix: &str, key: &GroupKey, plan_id: &str) -> usize {
-    state
-        .observations
+fn failures(
+    observations: &[DomainObservation],
+    suffix: &str,
+    key: &GroupKey,
+    plan_id: &str,
+) -> usize {
+    observations
         .iter()
         .filter(|observation| {
             observation.evidence & PLAN_FAILED != 0
@@ -549,20 +572,25 @@ fn failures(state: &DomainState, suffix: &str, key: &GroupKey, plan_id: &str) ->
 }
 
 fn add_group(
-    state: &mut DomainState,
+    groups: &mut Vec<DomainGroup>,
+    frozen: &mut bool,
+    observations: &[DomainObservation],
     suffix: &str,
     seed: &DomainObservation,
-    evidence_count: u32,
-    at: i64,
+    (evidence_count, at): (u32, i64),
 ) {
-    if let Some(index) = state
-        .groups
-        .iter()
-        .position(|group| group.key == seed.key && group.suffix == suffix)
+    if let Some(existing) = groups
+        .iter_mut()
+        .find(|group| group.key == seed.key && group.suffix == suffix)
     {
-        let existing = &state.groups[index];
-        let candidate_failures = failures(state, suffix, &seed.key, &seed.plan_id);
-        let elected_failures = failures(state, suffix, &existing.key, &existing.plan_id);
+        let (candidate_failures, elected_failures) = if seed.plan_id == existing.plan_id {
+            (0, 0)
+        } else {
+            (
+                failures(observations, suffix, &seed.key, &seed.plan_id),
+                failures(observations, suffix, &existing.key, &existing.plan_id),
+            )
+        };
         let better = candidate_failures < elected_failures
             || (candidate_failures == elected_failures
                 && (evidence_count > existing.evidence_count
@@ -570,28 +598,26 @@ fn add_group(
                         && (at > existing.at
                             || (at == existing.at && seed.plan_id < existing.plan_id)))));
         if better {
-            let existing = &mut state.groups[index];
             existing.plan_id.clone_from(&seed.plan_id);
             existing.evidence_count = evidence_count;
-            existing.at = at;
             existing.at = at;
         }
         return;
     }
 
-    if state.groups.iter().any(|group| {
+    if groups.iter().any(|group| {
         group.key == seed.key && group.plan_id == seed.plan_id && member(suffix, &group.suffix)
     }) {
         return;
     }
-    state.groups.retain(|group| {
+    groups.retain(|group| {
         !(group.key == seed.key && group.plan_id == seed.plan_id && member(&group.suffix, suffix))
     });
-    if state.groups.len() == MAX_GROUPS {
-        state.frozen = true;
+    if groups.len() == MAX_GROUPS {
+        *frozen = true;
         return;
     }
-    state.groups.push(DomainGroup {
+    groups.push(DomainGroup {
         suffix: suffix.to_owned(),
         plan_id: seed.plan_id.clone(),
         key: seed.key.clone(),
@@ -942,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn votes_and_latest_vote_match_c_rule() {
+    fn tallies_count_and_timestamp_only_live_votes() {
         let k = key(1);
         let seed = observation("seed.example.org", "p1", BLOCKED, 10, &k);
         let live = state(vec![
@@ -950,8 +976,10 @@ mod tests {
             observation("a.example.org", "p1", BLOCKED, 20, &k),
             observation("b.example.org", "p1", BLOCKED, 30, &k),
         ]);
-        assert_eq!(votes(&live, "example.org", &seed), 3);
-        assert_eq!(latest_vote(&live, "example.org", &seed), 30);
+        assert_eq!(
+            votes(&live.observations, "example.org", &seed),
+            Some((3, 30))
+        );
 
         // live=2, stale=2: live > stale ложно → 0.
         let stale_equal = state(vec![
@@ -960,7 +988,7 @@ mod tests {
             observation("b.example.org", "p1", BLOCKED | PLAN_FAILED, 30, &k),
             observation("c.example.org", "p1", BLOCKED | DIRECT_CLEAR, 40, &k),
         ]);
-        assert_eq!(votes(&stale_equal, "example.org", &seed), 0);
+        assert_eq!(votes(&stale_equal.observations, "example.org", &seed), None);
 
         // live=3, stale=1: live > stale и сумма ≥3 → 3; latest только live.
         let stale_one = state(vec![
@@ -969,17 +997,22 @@ mod tests {
             observation("b.example.org", "p1", BLOCKED, 30, &k),
             observation("c.example.org", "p1", BLOCKED | PLAN_FAILED, 99, &k),
         ]);
-        assert_eq!(votes(&stale_one, "example.org", &seed), 3);
-        assert_eq!(latest_vote(&stale_one, "example.org", &seed), 30);
+        assert_eq!(
+            votes(&stale_one.observations, "example.org", &seed),
+            Some((3, 30))
+        );
 
         // DIRECT_CLEAR без ADMITTED_EXCEPTION обрывает голосование.
         let mut clear = live.clone();
         clear
             .observations
             .push(observation("c.example.org", "p1", DIRECT_CLEAR, 40, &k));
-        assert_eq!(votes(&clear, "example.org", &seed), 0);
+        assert_eq!(votes(&clear.observations, "example.org", &seed), None);
         clear.observations.last_mut().unwrap().evidence = DIRECT_CLEAR | ADMITTED_EXCEPTION;
-        assert_eq!(votes(&clear, "example.org", &seed), 3);
+        assert_eq!(
+            votes(&clear.observations, "example.org", &seed),
+            Some((3, 30))
+        );
     }
 
     #[test]
@@ -991,10 +1024,10 @@ mod tests {
             observation("c.example.org", "p2", PLAN_FAILED, 3, &k),
             observation("d.example.org", "p1", BLOCKED, 4, &k),
         ]);
-        assert_eq!(failures(&s, "example.org", &k, "p1"), 2);
-        assert_eq!(failures(&s, "example.org", &k, "p2"), 1);
-        assert_eq!(failures(&s, "sub.example.org", &k, "p1"), 1);
-        assert_eq!(failures(&s, "example.org", &key(2), "p1"), 0);
+        assert_eq!(failures(&s.observations, "example.org", &k, "p1"), 2);
+        assert_eq!(failures(&s.observations, "example.org", &k, "p2"), 1);
+        assert_eq!(failures(&s.observations, "sub.example.org", &k, "p1"), 1);
+        assert_eq!(failures(&s.observations, "example.org", &key(2), "p1"), 0);
     }
 
     #[test]
@@ -1042,27 +1075,37 @@ mod tests {
 
     #[test]
     fn add_group_prefers_failures_count_at_plan_and_covers_narrow_groups() {
+        let add = |state: &mut DomainState, suffix: &str, plan: &DomainObservation, score| {
+            add_group(
+                &mut state.groups,
+                &mut state.frozen,
+                &state.observations,
+                suffix,
+                plan,
+                score,
+            );
+        };
         let k = key(1);
         let mut s = state(vec![]);
         let p1 = observation("a.example.org", "p1", BLOCKED, 10, &k);
-        add_group(&mut s, "sub.example.org", &p1, 2, 100);
+        add(&mut s, "sub.example.org", &p1, (2, 100));
         assert_eq!(s.groups.len(), 1);
 
         // Широкая группа того же плана удаляет покрытую узкую.
-        add_group(&mut s, "example.org", &p1, 3, 200);
+        add(&mut s, "example.org", &p1, (3, 200));
         assert_eq!(s.groups.len(), 1);
         assert_eq!(s.groups[0].suffix, "example.org");
         assert_eq!(s.groups[0].evidence_count, 3);
 
         // Узкая группа под широкой того же плана отвергается.
-        add_group(&mut s, "sub.example.org", &p1, 4, 300);
+        add(&mut s, "sub.example.org", &p1, (4, 300));
         assert_eq!(s.groups.len(), 1);
 
         // Меньше PLAN_FAILED важнее count/at: p2 вытесняет p1.
         s.observations
             .push(observation("b.example.org", "p1", PLAN_FAILED, 5, &k));
         let p2 = observation("a.example.org", "p2", BLOCKED, 20, &k);
-        add_group(&mut s, "example.org", &p2, 2, 400);
+        add(&mut s, "example.org", &p2, (2, 400));
         assert_eq!(s.groups[0].plan_id, "p2");
 
         // Предел 64: новая группа не добавляется, state.frozen.
@@ -1076,7 +1119,7 @@ mod tests {
                 at: 1,
             });
         }
-        add_group(&mut full, "new.example", &p1, 1, 1);
+        add(&mut full, "new.example", &p1, (1, 1));
         assert_eq!(full.groups.len(), MAX_GROUPS);
         assert!(full.frozen);
     }

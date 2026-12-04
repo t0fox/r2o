@@ -68,7 +68,7 @@ fn current_process_memory_is_available_without_diagnostics_history() {
 
 #[test]
 fn panel_default_bind_config_and_server_fallback() {
-    let router_default = include_str!("fixtures/d2o-panel-listen-default.txt")
+    let router_default = include_str!("../../../router/config.default")
         .lines()
         .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
         .unwrap();
@@ -249,7 +249,7 @@ fn status_without_live_file_returns_the_panel_contract() {
         assert_eq!(
             value["knowledge"][counter],
             Value::from(0),
-            "{counter} uses D2O's unavailable-state sentinel"
+            "без снимка счётчик {counter} равен нулю"
         );
     }
     assert_eq!(value["snapshot"]["controls_enabled"], false);
@@ -368,8 +368,8 @@ fn telegram_start_failure_is_reported_as_stopped() {
     assert_eq!(status, 200);
     let value: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["snapshot"]["telegram_running"], false);
-    // D2O отдаёт `stopped` при отсутствующем PID, даже если status-файл
-    // содержит `error`; исходный файл не перезаписывается.
+    // При отсутствующем PID панель показывает `stopped`.
+    // Значение `error` сохраняется в файле состояния.
     assert_eq!(value["snapshot"]["telegram_status"], "stopped");
     assert_eq!(fs::read_to_string(telegram_status_path).unwrap(), "error\n");
 }
@@ -650,6 +650,325 @@ fn live_catalog_revision_reuses_only_catalog_arrays() {
     assert_eq!(slim["knowledge"]["boxes"], Value::Null);
     assert_eq!(slim["knowledge"]["groups"], Value::Null);
     assert_eq!(slim["knowledge"]["probes_used"], 7);
+
+    let unchanged_query =
+        format!("GET /api/status?catalog_revision={revision} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    fs::write(&config.live_path, source.replace("\"one\"", "\"two\"")).unwrap();
+    let (_, _, changed_body) = request(&config, &unchanged_query);
+    let changed: Value = serde_json::from_str(&changed_body).unwrap();
+    assert_eq!(changed["catalog_unchanged"], false);
+    assert_eq!(changed["knowledge"]["boxes"][0]["id"], "two");
+
+    fs::write(
+        &config.live_path,
+        source.replace("\"probes_used\":7", "\"probes_used\":[]x"),
+    )
+    .unwrap();
+    let (_, _, malformed_body) = request(&config, &unchanged_query);
+    let malformed: Value = serde_json::from_str(&malformed_body).unwrap();
+    assert!(malformed.get("catalog_revision").is_none());
+    assert_eq!(malformed["knowledge"]["linked"], false);
+}
+
+#[test]
+fn индекс_снимка_сохраняет_состояние_при_большом_каталоге() {
+    use r2o_core::live_index::{LEGACY_STATUS_MAX, LiveIndex};
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.live_path = temp.file("live.json");
+    config.engine_pid_path = temp.file("engine.pid");
+    config.controller_pid_path = temp.file("controller.pid");
+    let pid = format!("{}\n", std::process::id());
+    fs::write(&config.engine_pid_path, &pid).unwrap();
+    fs::write(&config.controller_pid_path, &pid).unwrap();
+    let store = |text_bytes, group, probes| {
+        let mut bytes = br#"{"linked":true,"catalog_at":"catalog.json""#.to_vec();
+        let head_end = bytes.len() as u64;
+        bytes.extend_from_slice(br#","boxes":[{"id":"route","bindings":[""#);
+        bytes.extend(std::iter::repeat_n(b'x', text_bytes));
+        bytes.extend_from_slice(br#""]}]"#);
+        let tail_start = bytes.len() as u64;
+        bytes.extend_from_slice(
+            format!(",\"groups\":[{{\"suffix\":\"{group}\"}}],\"probes_used\":{probes}").as_bytes(),
+        );
+        LiveIndex {
+            head_end,
+            tail_start,
+            boxes_revision: 71,
+        }
+        .write_end(&mut bytes)
+        .unwrap();
+        fs::write(&config.live_path, bytes).unwrap();
+    };
+    let status = |query| {
+        let (_, _, body) = request(
+            &config,
+            &format!("GET /api/status{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    store(16, "one.test", 7);
+    let first = status("");
+    let query = format!(
+        "?catalog_revision={}",
+        first["catalog_revision"].as_str().unwrap()
+    );
+    assert_eq!(first["knowledge"]["boxes"][0]["id"], "route");
+    assert!(first["knowledge"].get("_r2o_live_v1").is_none());
+    store(16, "one.test", 8);
+    let cached = status(&query);
+    assert_eq!(cached["catalog_unchanged"], true);
+    assert_eq!(cached["knowledge"]["boxes"], Value::Null);
+    assert_eq!(cached["knowledge"]["probes_used"], 8);
+    store(16, "two.test", 9);
+    let changed = status(&query);
+    assert_eq!(changed["catalog_unchanged"], false);
+    assert_eq!(changed["knowledge"]["groups"][0]["suffix"], "two.test");
+
+    store(LEGACY_STATUS_MAX * 2, "one.test", 10);
+    let large = status("");
+    assert_eq!(large["snapshot"]["catalog_available"], false);
+    assert_eq!(large["snapshot"]["live_fresh"], true);
+    #[cfg(unix)]
+    assert_eq!(large["knowledge"]["linked"], true);
+    assert_eq!(large["knowledge"]["probes_used"], 10);
+    assert!(large.get("catalog_revision").is_none());
+
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&config.live_path)
+        .unwrap();
+    file.set_len(file.metadata().unwrap().len() - 3).unwrap();
+    drop(file);
+    let truncated = status("");
+    assert_eq!(truncated["knowledge"]["linked"], false);
+    assert_eq!(truncated["snapshot"]["live_fresh"], false);
+}
+
+#[test]
+fn страницы_каталога_сохраняют_привязки_и_версию_снимка() {
+    use r2o_core::live_index::LiveIndex;
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.live_path = temp.file("live.json");
+    let mut bytes = br#"{"linked":true,"catalog_at":"catalog.json""#.to_vec();
+    let head_end = bytes.len() as u64;
+    bytes.extend_from_slice(br#","boxes":[{"id":"one","signals":[],"plans":["#);
+    serde_json::to_writer(&mut bytes, &json!({"text": "\"\\".repeat(48_000)})).unwrap();
+    bytes.extend_from_slice(br#"],"bindings":["#);
+    let long_value = "x".repeat(3000);
+    for i in 0..400 {
+        if i != 0 {
+            bytes.push(b',');
+        }
+        serde_json::to_writer(
+            &mut bytes,
+            &json!({
+                "target": format!("host-{i:04}.test"),
+                "plan_id": format!("plan-{i}"),
+                "family": if i % 2 == 0 { 4 } else { 6 },
+                "port": 443 + i,
+                "enabled": i % 2 == 0,
+                "payload": long_value,
+            }),
+        )
+        .unwrap();
+    }
+    bytes.extend_from_slice(
+        br#"]},{"id":"two","signals":[],"plans":[],"bindings":[{"target":"last.test"}]}]"#,
+    );
+    let tail_start = bytes.len() as u64;
+    bytes.extend_from_slice(br#","groups":["#);
+    let group_start = bytes.len();
+    serde_json::to_writer(
+        &mut bytes,
+        &json!({"suffix": "sample.test", "detail": "я\"\\".repeat(12_000)}),
+    )
+    .unwrap();
+    bytes.push(b']');
+    let group_end = bytes.len();
+    bytes.extend_from_slice(br#","targets":401"#);
+    let footer = bytes.len();
+    let mut index = LiveIndex {
+        head_end,
+        tail_start,
+        boxes_revision: 71,
+    };
+    index.write_end(&mut bytes).unwrap();
+    assert!(bytes.len() > 1024 * 1024);
+    fs::write(&config.live_path, &bytes).unwrap();
+    let (_, _, summary) = request(
+        &config,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let summary: Value = serde_json::from_str(&summary).unwrap();
+    assert_eq!(summary["snapshot"]["catalog_available"], false);
+    assert_eq!(summary["knowledge"]["targets"], 401);
+    let revision = summary["catalog_page_revision"].as_str().unwrap();
+    let fetch =
+        |query: &str| {
+            handle_request(&config, format!(
+            "GET /api/catalog?revision={revision}{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ).as_bytes())
+        };
+
+    let mut targets = Vec::new();
+    let mut first_cursor = None;
+    let mut first_raw = None;
+    let mut cursor = String::new();
+    for _ in 0..100 {
+        let response = fetch(&cursor);
+        assert_eq!(response.status, 200, "{cursor}: {:?}", response.body);
+        assert!(response.body.len() < 70 * 1024);
+        let page: Value = serde_json::from_slice(&response.body).unwrap();
+        for b in page["boxes"].as_array().unwrap() {
+            for binding in b["bindings"].as_array().unwrap() {
+                let i = targets.len();
+                if i < 400 {
+                    assert_eq!(binding["enabled"], i % 2 == 0);
+                    assert_eq!(binding["port"], (443 + i) as u64);
+                    assert_eq!(binding["plan_id"], format!("plan-{i}"));
+                }
+                targets.push(binding["target"].as_str().unwrap().to_owned());
+            }
+        }
+        if let Some(raw) = page["raw_cursor"].as_str() {
+            let fragment = fetch(&format!("&raw={raw}"));
+            assert_eq!(fragment.status, 200);
+            assert_eq!(fragment.body.len(), 64 * 1024);
+            let at = head_end as usize + usize::from_str_radix(raw, 16).unwrap();
+            assert_eq!(fragment.body.as_ref(), &bytes[at..at + 64 * 1024]);
+            first_raw.get_or_insert_with(|| format!("&raw={raw}"));
+        }
+        let Some(next) = page["next"].as_str() else {
+            break;
+        };
+        let next = format!("&cursor={next}");
+        assert_ne!(cursor, next);
+        first_cursor.get_or_insert_with(|| next.clone());
+        cursor = next;
+    }
+    let mut expected = (0..400)
+        .map(|i| format!("host-{i:04}.test"))
+        .collect::<Vec<_>>();
+    expected.push("last.test".to_owned());
+    assert_eq!(targets, expected);
+
+    let response = fetch("&section=groups");
+    assert_eq!(response.status, 200);
+    let groups: Value = serde_json::from_slice(&response.body).unwrap();
+    let groups_cursor = format!(
+        "&section=groups&cursor={}",
+        groups["next"].as_str().unwrap()
+    );
+    let groups_raw = format!(
+        "&section=groups&raw={}",
+        groups["raw_cursor"].as_str().unwrap()
+    );
+    let first_groups_fragment = fetch(&groups_raw);
+    assert_eq!(first_groups_fragment.status, 200);
+    assert_eq!(
+        first_groups_fragment.body.as_ref(),
+        &bytes[group_start..group_start + 64 * 1024]
+    );
+    let next = &first_groups_fragment
+        .headers
+        .iter()
+        .find(|(name, _)| name == "X-Catalog-Next")
+        .unwrap()
+        .1;
+    let groups_raw_last = format!("&section=groups&raw={next}");
+    let last_groups_fragment = fetch(&groups_raw_last);
+    assert_eq!(last_groups_fragment.status, 200);
+    assert_eq!(
+        last_groups_fragment.body.as_ref(),
+        &bytes[group_start + 64 * 1024..group_end]
+    );
+    assert!(
+        !last_groups_fragment
+            .headers
+            .iter()
+            .any(|(name, _)| name == "X-Catalog-Next")
+    );
+    let last_groups_page = fetch(&groups_cursor);
+    assert_eq!(last_groups_page.status, 200);
+    let groups: Value = serde_json::from_slice(&last_groups_page.body).unwrap();
+    assert!(groups["next"].is_null());
+    assert_eq!(fetch("&cursor=3.0.0").status, 400);
+    assert_eq!(fetch("&raw=0").status, 400);
+    assert_eq!(fetch("&cursor=0.1.0&raw=1").status, 400);
+
+    let cursor = first_cursor.unwrap();
+    let raw = first_raw.unwrap();
+    let first_page = fetch(&cursor);
+    let first_fragment = fetch(&raw);
+    let extra_header = br#","link_note":"updated""#;
+    bytes.truncate(footer);
+    bytes.splice(
+        head_end as usize..head_end as usize,
+        extra_header.iter().copied(),
+    );
+    index.head_end += extra_header.len() as u64;
+    index.tail_start += extra_header.len() as u64;
+    bytes.extend_from_slice(br#","measurements":{"detail":""#);
+    bytes.extend(std::iter::repeat_n(b'z', 256 * 1024));
+    bytes.extend_from_slice(br#""}"#);
+    let footer = bytes.len();
+    index.write_end(&mut bytes).unwrap();
+    fs::write(&config.live_path, &bytes).unwrap();
+    let same_page = fetch(&cursor);
+    let same_fragment = fetch(&raw);
+    assert_eq!(same_page.status, 200);
+    assert_eq!(same_page.body, first_page.body);
+    assert_eq!(same_fragment.status, 200);
+    assert_eq!(same_fragment.body, first_fragment.body);
+    for (query, expected) in [
+        (groups_cursor, last_groups_page),
+        (groups_raw, first_groups_fragment),
+        (groups_raw_last, last_groups_fragment),
+    ] {
+        let response = fetch(&query);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, expected.body);
+    }
+
+    let (digest, len) = revision
+        .strip_prefix("3-")
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let len = usize::from_str_radix(len, 16).unwrap();
+    for token in [
+        format!("2-{digest}"),
+        format!("3-{digest}-{:06x}", len - 1),
+        format!("3-{digest}-{:06x}", len + 1),
+        format!("3-{digest}-ffffff"),
+    ] {
+        let response = handle_request(
+            &config,
+            format!(
+                "GET /api/catalog?revision={token}{cursor} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    let group_key = group_start + extra_header.len() + 2;
+    let original = bytes[group_key];
+    bytes[group_key] = b'X';
+    fs::write(&config.live_path, &bytes).unwrap();
+    assert_eq!(fetch(&cursor).status, 409);
+    bytes[group_key] = original;
+
+    index.boxes_revision += 1;
+    bytes.truncate(footer);
+    index.write_end(&mut bytes).unwrap();
+    fs::write(&config.live_path, bytes).unwrap();
+    assert_eq!(fetch(&cursor).status, 409);
+    assert_eq!(fetch(&raw).status, 409);
 }
 
 #[test]
@@ -776,6 +1095,22 @@ fn status_merges_independent_controller_live_snapshots() {
     assert_eq!(cached["catalog_unchanged"], true);
     assert_eq!(cached["knowledge"]["boxes"], Value::Null);
     assert_eq!(cached["knowledge"]["searches"].as_array().unwrap().len(), 2);
+    assert_eq!(cached["knowledge"]["groups"], Value::Null);
+    assert_eq!(cached["knowledge"]["targets"], 1);
+    assert_eq!(cached["knowledge"]["dns_services"].as_array().unwrap(), dns);
+
+    let path = &config.live_extra_paths[0];
+    let mut extra: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    extra["boxes"][0]["id"] = json!("updated");
+    fs::write(path, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let (_, _, changed_body) = request(
+        &config,
+        &format!("GET /api/status?catalog_revision={revision} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    );
+    let changed: Value = serde_json::from_str(&changed_body).unwrap();
+    assert_eq!(changed["catalog_unchanged"], false);
+    assert_ne!(changed["catalog_revision"], revision);
+    assert_eq!(changed["knowledge"]["boxes"][0]["id"], "updated");
 
     for (path, reason, finishing, sequence) in [
         (&config.live_path, "память", 1, 21),
@@ -811,6 +1146,89 @@ fn status_merges_independent_controller_live_snapshots() {
     assert_eq!(measurements["nfqueue"].as_array().unwrap().len(), 1);
     assert_eq!(shared["knowledge"]["confirms"], 3);
     assert_eq!(shared["knowledge"]["searches"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn ревизия_учитывает_выбранные_части_снимков() {
+    use r2o_core::live_index::LiveIndex;
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.live_path = temp.file("live4.json");
+    config.live_extra_paths = vec![temp.file("live6.json")];
+    config.engine_pid_path = temp.file("engine.pid");
+    config.controller_pid_path = temp.file("controller.pid");
+    let pid = format!("{}\n", std::process::id());
+    fs::write(&config.engine_pid_path, &pid).unwrap();
+    fs::write(&config.controller_pid_path, &pid).unwrap();
+    let write_primary = |private_group| {
+        let mut bytes = br#"{"linked":true,"catalog_at":"catalog.json""#.to_vec();
+        let head_end = bytes.len() as u64;
+        bytes.extend_from_slice(br#","boxes":[{"id":"box4"}]"#);
+        let tail_start = bytes.len() as u64;
+        bytes.extend_from_slice(
+            format!(
+                ",\"groups\":[{{\"suffix\":\"{private_group}\"}}],\"targets\":1,\"probes_used\":1"
+            )
+            .as_bytes(),
+        );
+        LiveIndex {
+            head_end,
+            tail_start,
+            boxes_revision: 71,
+        }
+        .write_end(&mut bytes)
+        .unwrap();
+        fs::write(&config.live_path, bytes).unwrap();
+    };
+    let write_extra = |group, probes, linked| {
+        let value = json!({
+            "linked": linked,
+            "groups": [{"suffix": group}],
+            "targets": 2,
+            "probes_used": probes,
+        });
+        fs::write(
+            &config.live_extra_paths[0],
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+    };
+    let status = |revision: &str| {
+        let (_, _, body) = request(
+            &config,
+            &format!(
+                "GET /api/status?catalog_revision={revision} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        );
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    write_primary("old.test");
+    write_extra("main.test", 7, true);
+    let first = status("");
+    let revision = first["catalog_revision"].as_str().unwrap();
+    assert_eq!(first["knowledge"]["boxes"][0]["id"], "box4");
+    assert_eq!(first["knowledge"]["groups"][0]["suffix"], "main.test");
+
+    write_primary("changed.test");
+    write_extra("main.test", 8, true);
+    let cached = status(revision);
+    assert_eq!(cached["catalog_unchanged"], true);
+    assert_eq!(cached["knowledge"]["boxes"], Value::Null);
+    assert_eq!(cached["knowledge"]["groups"], Value::Null);
+    assert_eq!(cached["knowledge"]["probes_used"], 9);
+
+    write_extra("new.test", 8, true);
+    let updated = status(revision);
+    assert_eq!(updated["catalog_unchanged"], false);
+    assert_eq!(updated["knowledge"]["boxes"][0]["id"], "box4");
+    assert_eq!(updated["knowledge"]["groups"][0]["suffix"], "new.test");
+
+    write_extra("new.test", 8, false);
+    let switched = status(updated["catalog_revision"].as_str().unwrap());
+    assert_eq!(switched["catalog_unchanged"], false);
+    assert_eq!(switched["knowledge"]["groups"][0]["suffix"], "changed.test");
+    assert_eq!(switched["knowledge"]["targets"], 1);
 }
 
 #[test]

@@ -458,6 +458,7 @@
     this.win = win;
     this.status = null;
     this.catalogRevision = null;
+    this.pagedCatalog = null;
     this.lastPoll = 0;
     this.lastUpdatePoll = null;
     this.received = 0;
@@ -592,6 +593,7 @@
       }
       if (this.m) this.renderTelegram(this.m, true);
     }
+    if (id === "boxes" && this.m) this.renderCatalog(false);
     if (global.R2oPanelMotion && previous !== id) global.R2oPanelMotion.enter(screen);
     if (Motion.on() && !options.instant) {
       var g = Motion.g;
@@ -3547,7 +3549,7 @@
   };
 
   App.prototype.boxMatches = function (box, index) {
-    return this.matches(box.id) || this.matches("Коробка " + (index + 1));
+    return this.matches(box.id) || (index !== null && this.matches("Коробка " + (index + 1)));
   };
 
   App.prototype.bindingMatches = function (binding) {
@@ -3557,7 +3559,20 @@
   App.prototype.renderCatalog = function (force) {
     var m = this.m;
     if (!m) return;
-    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
+    var revision = str(this.status.catalog_page_revision);
+    if (revision) {
+      if (this.screen === "boxes") this.renderPagedCatalog(revision);
+      return;
+    }
+    if (this.pagedCatalog) {
+      this.pagedCatalog = null;
+      this.$("filter").placeholder = "Домен, IP-адрес или коробка";
+      this.$("filter").removeAttribute("aria-label");
+      this.$("families-pages").hidden = this.$("boxes-pages").hidden = true;
+      this.catalogKey = null;
+    }
+    var details = this.status.catalog_revision || [m.groups, m.boxes];
+    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, details, this.status.snapshot.catalog_available]);
     if (!force && key === this.catalogKey) return;
     this.catalogKey = key;
     var self = this;
@@ -3607,6 +3622,112 @@
     if (clear) clear.hidden = !this.filter;
   };
 
+  App.prototype.catalogPageUrl = function (revision, kind) {
+    return "/api/catalog?revision=" + encodeURIComponent(revision) +
+      (kind === "groups" ? "&section=groups" : "");
+  };
+
+  App.prototype.loadCatalogPage = function (catalog, kind, cursor, trail) {
+    var self = this, state = catalog[kind];
+    if (state.loading) return;
+    state.loading = true;
+    state.error = "";
+    state.request = { cursor: cursor, trail: trail };
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timeout = this.win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
+    var url = this.catalogPageUrl(catalog.revision, kind);
+    if (cursor) url += "&cursor=" + encodeURIComponent(cursor);
+    return this.win.fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (response) {
+        if (response.status === 409) {
+          state.error = "Каталог обновился. Получаем новый снимок.";
+          self.poll();
+          return null;
+        }
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(function (page) {
+        if (!page || self.pagedCatalog !== catalog) return;
+        state.page = page;
+        state.cursor = cursor;
+        state.trail = trail;
+      })
+      .catch(function () { state.error = "Не удалось получить страницу."; })
+      .then(function () {
+        self.win.clearTimeout(timeout);
+        state.loading = false;
+        if (self.pagedCatalog === catalog && self.screen === "boxes") self.renderPagedCatalog(catalog.revision);
+      });
+  };
+
+  App.prototype.renderPagedCatalog = function (revision) {
+    var self = this;
+    if (!this.pagedCatalog || this.pagedCatalog.revision !== revision) {
+      var state = function () { return { page: null, cursor: "", trail: [], loading: false, error: "" }; };
+      this.pagedCatalog = { revision: revision, boxes: state(), groups: state() };
+      this.catalogKey = null;
+      this.$("filter").placeholder = "Поиск на странице";
+      this.$("filter").setAttribute("aria-label", "Поиск на странице каталога");
+    }
+    var catalog = this.pagedCatalog;
+    var pageKey = JSON.stringify([revision, this.filter, this.m.linked,
+      catalog.boxes.page && catalog.boxes.cursor, catalog.groups.page && catalog.groups.cursor]);
+    var changed = pageKey !== this.catalogKey;
+    this.catalogKey = pageKey;
+    var m = Object.assign({}, this.m, {
+      boxes: catalog.boxes.page ? list(catalog.boxes.page.boxes) : [],
+      groups: catalog.groups.page ? list(catalog.groups.page.groups) : [],
+      paged: true,
+      groupsComplete: !!catalog.groups.page && !catalog.groups.cursor && !catalog.groups.page.next
+    });
+    this.$("catalog-status").textContent = "Постраничный просмотр";
+    this.$("catalog-box-count").textContent = "—";
+    this.$("catalog-family-count").textContent = "—";
+    this.$("catalog-binding-count").textContent = String(num(m.k.targets) || 0);
+    this.$("filter-count").textContent = this.filter ? "Поиск на открытых страницах" : "";
+    var familiesMeta = this.$("families-meta");
+    if (familiesMeta) familiesMeta.textContent = "";
+    [["groups", "families"], ["boxes", "boxes"]].forEach(function (entry) {
+      var kind = entry[0], state = catalog[kind];
+      if (!state.page && !state.loading && !state.error) self.loadCatalogPage(catalog, kind, "", []);
+      if (changed && state.page) {
+        if (kind === "groups") self.renderFamilies(m, true);
+        else self.renderBoxes(m, true);
+      } else if (changed && !state.page) {
+        var body = self.$(entry[1] + "-body");
+        section(body, "paged:" + revision, function () { return []; });
+      }
+      var nav = self.$(entry[1] + "-pages");
+      nav.hidden = false;
+      var previous = nav.querySelector("[data-page-back]");
+      var next = nav.querySelector("[data-page-next]");
+      var raw = nav.querySelector("[data-page-raw]");
+      var status = nav.querySelector("[data-page-status]");
+      previous.disabled = state.loading || !state.page || !state.cursor;
+      previous.textContent = state.trail.length ? "Назад" : "Сначала";
+      previous.onclick = function () {
+        var trail = state.trail.slice();
+        self.loadCatalogPage(catalog, kind, trail.pop() || "", trail);
+        self.renderPagedCatalog(revision);
+      };
+      next.disabled = state.loading || (!state.error && (!state.page || !state.page.next));
+      next.textContent = state.error ? "Повторить" : "Дальше";
+      next.onclick = function () {
+        var retry = state.error && state.request;
+        var cursor = retry ? retry.cursor : state.page.next;
+        var trail = retry ? retry.trail : state.trail.concat(state.cursor).slice(-32);
+        self.loadCatalogPage(catalog, kind, cursor, trail);
+        self.renderPagedCatalog(revision);
+      };
+      raw.hidden = !state.page || !state.page.raw_cursor;
+      if (!raw.hidden) raw.href = self.catalogPageUrl(revision, kind) + "&raw=" + encodeURIComponent(state.page.raw_cursor);
+      var message = state.loading ? "Загрузка…" : state.error ||
+        (!raw.hidden ? "Длинная запись доступна фрагментами JSON." : "");
+      if (status.textContent !== message) status.textContent = message;
+    });
+  };
+
   App.prototype.familyMatches = function (g) {
     var self = this;
     return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
@@ -3619,7 +3740,8 @@
       var groups = m.groups.filter(function (g) { return self.familyMatches(g); });
       if (!m.groups.length) {
         var e = el(doc, "p", "empty");
-        if (available) add(e, el(doc, "b", "", "Семейств пока нет. "),
+        if (m.paged) e.textContent = "На этой странице нет семейств.";
+        else if (available) add(e, el(doc, "b", "", "Семейств пока нет. "),
           "Семейство появится, когда Discovery подтвердит общий обход на нескольких доменах суффикса.");
         else e.textContent = "Семейства недоступны вместе с каталогом.";
         return [e];
@@ -3826,7 +3948,7 @@
   App.prototype.renderBoxes = function (m, available) {
     var doc = this.doc, self = this;
     var body = this.$("boxes-body");
-    section(body, JSON.stringify([this.filter, m.linked, available, m.boxes, m.groups]), function () {
+    section(body, JSON.stringify([this.filter, m.linked, available, m.paged, m.groupsComplete, m.boxes, m.groups]), function () {
       if (!available) {
         var na = el(doc, "p", "empty");
         add(na, el(doc, "b", "", "Каталог недоступен. "), "Сохранённые коробки и планы появятся после чтения каталога.");
@@ -3834,7 +3956,8 @@
       }
       if (!m.boxes.length) {
         var e = el(doc, "p", "empty");
-        add(e, el(doc, "b", "", "Каталог пуст. "),
+        if (m.paged) e.textContent = "На этой странице нет коробок.";
+        else add(e, el(doc, "b", "", "Каталог пуст. "),
           "Коробка появится, когда R2O подтвердит блокировку, измерит её поведение и найдёт обход. Начальных списков нет — всё узнаётся по живому трафику.");
         return [e];
       }
@@ -3842,14 +3965,15 @@
       m.boxes.forEach(function (b, bi) {
         var binds = list(b.bindings);
         var visible = [], covered = [];
-        var match = self.boxMatches(b, bi);
+        var ordinal = m.paged ? null : bi;
+        var match = self.boxMatches(b, ordinal);
         binds.forEach(function (bd) {
           if (!match && !self.bindingMatches(bd)) return;
-          var g = m.linked ? coveredBy(bd, m.groups) : null;
+          var g = m.linked && (!m.paged || m.groupsComplete) ? coveredBy(bd, m.groups) : null;
           (g ? covered : visible).push({ bd: bd, g: g });
         });
         if (!match && !visible.length && !covered.length) return;
-        out.push(self.boxNode(b, bi, visible, covered, binds.length));
+        out.push(self.boxNode(b, ordinal, visible, covered, binds.length));
       });
       if (!out.length) return [el(doc, "p", "empty", "Коробки и цели по запросу не найдены.")];
       return out;
@@ -4154,7 +4278,7 @@
     var summary = el(doc, "summary", "box-summary");
     var glyph = catalogGlyph(doc, "box-number", "i-boxes");
     var main = el(doc, "div", "box-main");
-    var name = el(doc, "div", "box-name", "Коробка " + (bi + 1));
+    var name = el(doc, "div", "box-name", bi === null ? "Коробка" : "Коробка " + (bi + 1));
     name.appendChild(el(doc, "code", "", str(b.id)));
     add(main, name, el(doc, "p", "box-signal", first + (sigs.length > 1 ? " · ещё " + (sigs.length - 1) : "")));
 

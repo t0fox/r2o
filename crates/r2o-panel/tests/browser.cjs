@@ -26,7 +26,7 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function verifyUpdatePollingMatchesD2oIdleCadence() {
+async function verifyUpdatePollingIdleCadence() {
   const realNow = Date.now;
   let clock = 100000;
   let calls = 0;
@@ -51,7 +51,7 @@ async function verifyUpdatePollingMatchesD2oIdleCadence() {
       clock += 2000;
       await app.pollUpdates(true);
     }
-    assert.equal(calls, 1, "idle scheduled polling waits one minute, as in d2o");
+    assert.equal(calls, 1, "плановый опрос в простое ждёт одну минуту");
     clock += 2000;
     await app.pollUpdates(true);
     assert.equal(calls, 2, "idle polling refreshes at one minute");
@@ -101,7 +101,26 @@ async function waitFor(read, description, attempts = 200) {
 }
 
 async function main() {
-  await verifyUpdatePollingMatchesD2oIdleCadence();
+  await verifyUpdatePollingIdleCadence();
+  {
+    const nodes = new Map();
+    const app = new panelUi.App({ getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, {});
+      return nodes.get(id);
+    } }, {});
+    let renders = 0;
+    app.renderFamilies = () => {};
+    app.renderBoxes = () => { renders += 1; };
+    app.status = { catalog_revision: "one", snapshot: { catalog_available: true } };
+    app.m = { linked: true, k: {}, groups: [],
+      boxes: [{ id: "box", toJSON() { throw new Error("повторное кодирование коробки"); } }] };
+    app.renderCatalog(false);
+    app.renderCatalog(false);
+    assert.equal(renders, 1, "опрос с прежней ревизией сохраняет отображение коробок");
+    app.status.catalog_revision = "two";
+    app.renderCatalog(false);
+    assert.equal(renders, 2, "новая ревизия обновляет отображение коробок");
+  }
   const voiceStages = [
     ["измеряем живой голосовой поток", 0],
     ["приём голоса стоит, ждём разговора", 1],
@@ -109,12 +128,12 @@ async function main() {
   ];
   for (const [phase, at] of voiceStages) {
     const track = panelUi.trackFor(phase);
-    assert.equal(track?.voice, true, `голосовой статус «${phase}» использует дорожку d2o`);
-    assert.equal(track?.at, at, `голосовой статус «${phase}» отмечает правильный этап d2o`);
+    assert.equal(track?.voice, true, `голосовой статус «${phase}» использует дорожку голоса`);
+    assert.equal(track?.at, at, `голосовой статус «${phase}» отмечает соответствующий этап`);
     assert.deepEqual(track?.steps.map((step) => step.label), ["Замер голоса", "Приём стоит", "Ждём ответа"]);
   }
   const ownPlanTrack = panelUi.trackFor("проверяем свои планы");
-  assert.equal(ownPlanTrack?.at, 5, "фаза проверки своего плана остаётся на дорожке d2o");
+  assert.equal(ownPlanTrack?.at, 5, "проверка своего плана отмечена на этапе проверки");
   assert.deepEqual(ownPlanTrack?.steps.map((step) => step.label), ["Очередь", "Форма", "Распознаём", "Свойства", "Планы", "Проверка", "Подтверждено"]);
   assert.equal(panelUi.trackFor("неизвестная фаза новой сборки"), null, "неизвестная фаза не выдумывает этап");
   assert.equal(diagnosticsUi.summary({ samples: [{ at: 1, processes: [], bindings: 0, plans: 0 }], events: [{ outcome: "failed" }, { outcome: "queue-expired" }, { outcome: "plan-found" }] }).includes("без подтверждённого результата: 2"), true, "диагностика считает отказ и истёкшую очередь неподтверждёнными исходами");
@@ -1010,7 +1029,7 @@ esac
   await evaluate("location.hash = '#now'");
   await waitFor(() => evaluate("!document.querySelector('#now').hidden"), "возврат к обзору");
   assert.equal(await evaluate("document.title.includes('R2O')"), true, "заголовок страницы панели");
-  assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "в панели нет отдельного раздела настроек, которого нет в d2o");
+  assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "навигация панели не содержит отдельного раздела настроек");
   assert.equal(await evaluate("document.querySelectorAll('#app > section').length"), 5, "карточки DNS остаются внутри обзора");
   assert.equal(await evaluate("[...document.querySelectorAll('#app > section')].filter((section) => !section.hidden).length"), 1, "одновременно открыт ровно один экран");
   assert.equal(await evaluate("document.querySelector('#now').hidden === false"), true, "панель открывается на обзоре");
@@ -1031,7 +1050,7 @@ esac
     document.querySelector("#discovery-cpu-reserve").textContent
   ]`), ["Общая нагрузка CPU", "48%", "scaleX(0.48)", "100%", "7%"], "общая загрузка, ядро и резерв отображаются раздельно");
   await waitFor(() => evaluate("document.querySelector('.bindings tr[data-enabled] .t')?.textContent === 'Голос Discord'"), "голосовая привязка в коробке");
-  assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка не добавляет заметку о RTP, которой нет в d2o");
+  assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка показывает только подтверждённые в снимке данные");
   assert.equal(await evaluate("[...document.querySelectorAll('.search-plan-details')].some(plan => !plan.hidden)"), true, "карточка Discovery раскрывает сведения о плане");
   await waitFor(() => evaluate("[...document.querySelectorAll('.search-call .search-question')].some((row) => !row.hidden && row.textContent.includes('Что проверяем: whole'))"), "текущий вопрос классификатора в карточке Discovery");
   assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 4, "активные стадии представлены карточками, очередь выделена отдельно");
@@ -1047,7 +1066,7 @@ esac
       && !!row.querySelector('.status-mark') && !details.open
       && details.querySelector('.search-findings').textContent.includes('Resource temporarily unavailable');
   })()`), true, "ошибка отдельной пробы остаётся в подробностях активного поиска");
-  assert.equal(await evaluate("[...document.querySelectorAll('.search .track')].every((track) => track.querySelectorAll('.track-step').length === 7 && track.querySelector('.track-step:last-child').textContent === 'Подтверждено')"), true, "карточка использует исходные семь этапов d2o");
+  assert.equal(await evaluate("[...document.querySelectorAll('.search .track')].every((track) => track.querySelectorAll('.track-step').length === 7 && track.querySelector('.track-step:last-child').textContent === 'Подтверждено')"), true, "карточка показывает семь этапов до подтверждения");
   const liveSearch = liveState.searches.find((search) => search.target === "classifying.example");
   liveSearch.probes = 2;
   liveSearch.question = "split";
@@ -1175,7 +1194,7 @@ esac
   await waitFor(() => evaluate("document.querySelector('#searches .quiet') !== null"), "после ухода последней карточки появляется пустой список");
   assert.equal(await evaluate("document.querySelector('#searches .quiet').textContent"), "Результаты для сайтов сохраняются в каталоге, для DNS отображаются в карточке сервера.", "пустой список показывает, где появятся результаты, независимо от счётчика замеров");
   await waitFor(() => evaluate("!!document.querySelector('#telegram-body')?.dataset.state"), "обновление статуса Telegram");
-  assert.equal(await evaluate("document.querySelector('#telegram-body').dataset.state"), "stopped", "неизвестный Telegram status использует fallback d2o");
+  assert.equal(await evaluate("document.querySelector('#telegram-body').dataset.state"), "stopped", "при неизвестном статусе Telegram панель показывает остановку");
 
   await evaluate(`document.querySelector('a[href="#telegram"]').click()`);
   assert.equal(await evaluate("location.hash"), "#telegram", "ссылка навигации открывает раздел Telegram");
@@ -1729,6 +1748,46 @@ esac
   await evaluate("document.querySelector('#supporter-gallery .supporter-back').click()");
   await waitFor(() => evaluate("!document.querySelector('#supporter-gallery')"), "мобильная кнопка возвращает в панель");
   assert.equal(await evaluate("document.activeElement.matches('.mast-brand')"), true, "фокус возвращается на мобильный логотип");
+
+  const pagedStamp = new Date().toISOString();
+  function writePagedSnapshot(prefix, revision, location = "catalog.json") {
+    const stamp = pagedStamp;
+    const bindings = Array.from({length: 5000}, (_, index) => ({
+      kind: "name", target: `${prefix}-${String(index).padStart(4, "0")}.sample.test`,
+      plan_id: "paged-plan", level: 4, confirmed: stamp, enabled: true, successes: 1,
+      transport: 6, family: 4, shape: 0, tcp_profile: 0, verified_by: 0,
+      level_name: "application", recheck: false,
+    }));
+    const snapshot = {
+      linked: true, catalog_at: location,
+      boxes: [{ id: "paged-box", created: stamp, updated: stamp, signals: [], plans: [], bindings }],
+      groups: [], searches: [], targets: bindings.length,
+    };
+    const raw = Buffer.from(JSON.stringify(snapshot));
+    assert.ok(raw.length > 1024 * 1024);
+    const hex = (n) => n.toString(16).padStart(16, "0");
+    const index = hex(raw.indexOf(',"boxes":[')) + hex(raw.indexOf(',"groups":[')) + hex(revision);
+    const staged = livePath + ".page";
+    fs.writeFileSync(staged, Buffer.concat([
+      raw.subarray(0, -1), Buffer.from(`,"_r2o_live_v1":"${index}"}`)
+    ]));
+    fs.renameSync(staged, livePath);
+  }
+  writePagedSnapshot("old", 41);
+  await call("Page.navigate", { url: `http://localhost:${port}/#boxes` });
+  const firstBinding = (prefix) => evaluate(`document.querySelector('#boxes-body')?.textContent.includes('${prefix}-0000.sample.test')`);
+  const nextPage = () => evaluate("document.querySelector('#boxes-pages [data-page-next]').click()");
+  await waitFor(() => firstBinding("old"), "первая страница большого каталога");
+  assert.equal(await evaluate("document.querySelector('#filter').placeholder"), "Поиск на странице");
+  assert.ok(await evaluate("document.querySelectorAll('#boxes-body .bindings tbody tr').length <= 64"));
+  writePagedSnapshot("old", 41, "catalog-backup.json");
+  await nextPage();
+  await waitFor(() => evaluate("!document.querySelector('#boxes-pages [data-page-next]').disabled && !document.querySelector('#boxes-body').textContent.includes('old-0000.sample.test')"), "следующая страница привязок");
+  await evaluate("document.querySelector('#boxes-pages [data-page-back]').click()");
+  await waitFor(() => firstBinding("old"), "возврат на предыдущую страницу");
+  writePagedSnapshot("new", 42);
+  await evaluate("if (document.querySelector('#boxes-body').textContent.includes('old-0000.sample.test')) document.querySelector('#boxes-pages [data-page-next]').click()");
+  await waitFor(() => firstBinding("new"), "переход на первую страницу новой ревизии");
   assert.deepEqual(runtimeErrors, [], `ошибки JavaScript в браузере: ${runtimeErrors.join("; ")}`);
   console.log("Проверка Chrome-панели R2O: ПРОЙДЕНА");
 }
