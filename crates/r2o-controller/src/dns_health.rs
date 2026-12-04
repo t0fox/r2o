@@ -1395,7 +1395,7 @@ impl DohHttp2 {
                     .handshake(self.stream)
                     .await
                     .map_err(h2_error)?;
-                tokio::spawn(connection);
+                tokio::spawn(r2o_http2::ClientConnection::from(connection));
 
                 let mut sender = sender.ready().await.map_err(h2_error)?;
                 let sent = Instant::now();

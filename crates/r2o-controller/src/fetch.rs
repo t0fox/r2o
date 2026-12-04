@@ -61,7 +61,7 @@ const R2O_VOLUME_TX_READ_MAX: Duration = Duration::from_secs(12);
 const R2O_VOLUME_TX_CHUNK_GAP: Duration = Duration::from_millis(50);
 pub const R2O_VOLUME_RX_TIMEOUT: Duration = Duration::from_secs(6);
 pub const R2O_VOLUME_RX_PROBE_GAP: Duration = Duration::from_millis(500);
-/// D2O diagnostic site `tcp.tls_rx_buffer`; учитывает реальный Vec ответа.
+/// Идентификатор учёта выделенного буфера TLS-ответа.
 const R2O_DIAG_TCP_TLS_RX_BUFFER: usize = 3;
 
 struct R2oRxBufferTracking {
@@ -241,8 +241,8 @@ impl FetchOptions {
             return Err("порт должен быть в диапазоне 1–65535".into());
         }
         let path_ok = if r2o_fetch_doh_query().is_some() {
-            // C `d2k_verify_doh_on` разрешает query в request target; запрещены
-            // только управляющие символы, кавычка и обратный слэш.
+            // DoH разрешает строку запроса. Исключаем управляющие символы,
+            // кавычку и обратную косую черту.
             let bytes = self.path.as_bytes();
             !bytes.is_empty()
                 && bytes[0] == b'/'
@@ -361,7 +361,7 @@ pub struct R2oHttpReadResponse {
     pub connection_close: bool,
 }
 
-/// Уровень C `d2k_ver_level`, который выставляет `request_page_budget`.
+/// Результат проверки страницы с ограниченным бюджетом запросов.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum R2oRequestPageLevel {
@@ -953,9 +953,7 @@ impl R2oFetchEncoding {
     }
 }
 
-/// Обычный verifier d2o использует gzip, deflate без выбранного пути.
-/// В discovery отсутствие пути представлено корнем; явный ресурсный путь
-/// проверяется identity, как в `d2k_verify_probe_path_on(..., encoding=0)`.
+/// Проверка корня принимает gzip и deflate. Проверка ресурса запрашивает identity.
 pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     if path == "/" {
         R2oFetchEncoding::GzipDeflate
@@ -964,8 +962,8 @@ pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     }
 }
 
-/// Candidate checks after the volume probe use d2o's RX verifier only when
-/// the incoming cut was proved. A TX-only cut keeps the ordinary verifier.
+/// Подтверждённый обрыв входящего потока включает проверку с identity.
+/// При обрыве исходящего потока применяется обычная проверка.
 pub fn r2o_volume_candidate_encoding(path: &str, rx_cut: bool) -> R2oFetchEncoding {
     if rx_cut {
         R2oFetchEncoding::Identity
@@ -1216,8 +1214,7 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_and_phase_timeout(
 }
 
 /// Выполнить HTTPS-проверку по соединённому потоку с указанным режимом
-/// кодирования. Нужен для специальных d2o RX-фаз, которые выбирают identity
-/// или gzip независимо от стандартного verifier.
+/// кодирования. Фазы проверки входящего потока могут явно выбрать identity или gzip.
 pub fn r2o_fetch_connected_stream_with_packet_budget_phase_timeout_and_encoding(
     options: &FetchOptions,
     stream: TcpStream,
@@ -1270,8 +1267,8 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
     )
 }
 
-/// Run the same HTTP verifier with a TLS connection that can reproduce the
-/// exact measured layout. A preparation error occurs before any TLS write.
+/// Проверяет HTTP по TLS-соединению, воспроизводящему измеренную раскладку.
+/// Ошибка подготовки возвращается до записи в сокет.
 pub fn fetch_tcp_order(
     options: &FetchOptions,
     stream: TcpStream,
@@ -1297,7 +1294,7 @@ pub fn fetch_tcp_order(
         None,
         None,
         Some(connection),
-        |socket| r2o_tcp_counters(socket).data_packets,
+        r2o_tcp_data_packets,
     )
 }
 
@@ -1376,8 +1373,7 @@ const R2O_ECH_PROBE_MARK_REASON: &str = "метка измерительного
 /// TLS/HTTP-фазы.
 const R2O_ECH_PROBE_CONTACT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// C `d2k_ver_result` в объёме ECH-пробы. Сокет остаётся открытым до
-/// `r2o_ech_probe_close`, как у C (комментарий `d2k_verify_close`).
+/// Результат ECH-пробы со владением открытым сокетом.
 #[derive(Debug)]
 pub struct R2oEchProbeOutcome {
     pub level: i32,
@@ -1406,7 +1402,7 @@ impl R2oEchProbeOutcome {
         self.stream.as_ref().map_or(-1, TcpStream::as_raw_fd)
     }
 
-    /// Закрыть сокет; C `d2k_verify_close`.
+    /// Закрыть сокет и сбросить сохранённый номер дескриптора.
     pub fn close(&mut self) {
         self.stream.take();
         self.reported_fd = -1;
@@ -1682,8 +1678,8 @@ pub fn r2o_verify_probe_ech_on(
     outcome
 }
 
-/// C `d2k_verify_probe_ech_origin_on` с уже разрешённой конфигурацией.
-/// `use_fd >= 0` не получает dns_mark (`use_fd < 0 ? dns_mark : 0`).
+/// Выполняет ECH-пробу с готовой конфигурацией. Метка DNS применяется при
+/// открытии нового сокета.
 #[allow(clippy::too_many_arguments)]
 pub fn r2o_verify_probe_ech_origin_on_with_config(
     use_fd: Option<TcpStream>,
@@ -1909,9 +1905,8 @@ fn r2o_verify_probe_with_encoding(
 /// Закрыть fd и обнулить его (−1), идемпотентно.
 pub fn r2o_verify_close(fd: &mut i32) {
     if *fd >= 0 {
-        // SAFETY: вызывающий передал владение этим fd и просит его закрыть,
-        // как C `d2k_verify_close`; после close значение становится -1,
-        // поэтому повторный вызов не закрывает чужой дескриптор.
+        // Безопасность: вызывающий передал владение дескриптором. После
+        // закрытия сбрасываем номер, чтобы следующий вызов был безопасен.
         unsafe {
             libc::close(*fd);
         }
@@ -2023,7 +2018,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
         packet_budget,
         phase_budget,
         None,
-        |socket| r2o_tcp_counters(socket).data_packets,
+        r2o_tcp_data_packets,
     )
 }
 
@@ -2200,8 +2195,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         set_deadline(&r2o_socket.socket, deadline)?;
         match connection.complete_io(&mut r2o_socket) {
             Ok(_) => {}
-            // EAGAIN/TimedOut от SO_RCVTIMEO — не отказ сервера. D2O ждёт
-            // полный фазовый таймаут, а не первый истёкший квант.
+            // После промежуточного таймаута сокета продолжаем рукопожатие
+            // до крайнего срока фазы.
             Err(error)
                 if matches!(
                     error.kind(),
@@ -2380,11 +2375,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         .transpose()?;
     let root_probe = options.path == "/";
     let mut redirects = 0;
-    // DoH-запрос того же потока. Обычный GET его не
-    // несёт; запрос ставится вызывающим до `fetch`.
-    // D2O различает корневой verifier-зонд (initial_path == NULL) и явный
-    // ресурсный путь. В R2O корневой зонд представлен как "/", поэтому
-    // Gateway-протокол проверяется для этого же пути.
+    // Gateway и голосовой WebSocket проверяем при запросе корня вне DNS-пробы.
     let voice_websocket = r2o_is_discord_voice_websocket(&options.name, options.port);
     if !dns_probe
         && root_probe
@@ -2606,6 +2597,10 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
                 {
+                    // Сокет может вернуть таймаут раньше абсолютного срока чтения.
+                    if Instant::now() < response_deadline {
+                        continue;
+                    }
                     reason = Some("срок ожидания HTTP-ответа истёк".into());
                     break;
                 }
@@ -3267,8 +3262,7 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
     r2o_fetch_rx_fallback_result(primary, fallback, path, short_bytes)
 }
 
-/// C `resource_retry_path`: путь не равен текущему, не повторяет уже
-/// выбранный retry и проходит `d2k_resource_path_ok`.
+/// Допускает корректный путь, отличный от текущего и первого пути повтора.
 fn r2o_fallback_path_allowed(current: &str, primary_retry: Option<&str>, candidate: &str) -> bool {
     candidate != current
         && primary_retry != Some(candidate)
@@ -3726,9 +3720,7 @@ pub fn r2o_fetch_measure_tx_volume(
     })
 }
 
-/// Запрос Gateway-проверки байт в байт как `request_gateway_websocket` из
-/// D2O: обычный GET корня для `gateway.discord.gg` отвечает 404 и ничего не
-/// говорит о том, что кандидат несёт протокол Gateway.
+/// Запрос WebSocket с версией Gateway и параметром кодирования ответа.
 const R2O_GATEWAY_REQUEST: &[u8] = b"GET /?v=10&encoding=json HTTP/1.1\r\n\
 Host: gateway.discord.gg\r\n\
 User-Agent: Mozilla/5.0\r\n\
@@ -4625,10 +4617,14 @@ fn r2o_tcp_counters(stream: &TcpStream) -> R2oTcpCounters {
 
 #[cfg(target_os = "linux")]
 pub fn r2o_verify_tcp_data_packets(stream: &TcpStream) -> i64 {
-    r2o_tcp_counters(stream).data_packets.map_or(-1, i64::from)
+    r2o_tcp_data_packets(stream).map_or(-1, i64::from)
 }
 
-/// C `fd_packets`/`d2k_verify_packets_hook`: пакеты с данными или -1.
+fn r2o_tcp_data_packets(stream: &TcpStream) -> Option<u32> {
+    r2o_tcp_counters(stream).data_packets
+}
+
+/// Число пакетов с данными из `TCP_INFO`, либо −1 при отсутствии счётчиков.
 #[cfg(target_os = "linux")]
 pub fn r2o_fd_packets(fd: std::os::fd::RawFd) -> i64 {
     r2o_tcp_info_data_packets(fd).map_or(-1, i64::from)
@@ -6355,7 +6351,7 @@ mod tests {
         );
 
         let encodings = (0..3)
-            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("d2o layered RX phase"))
+            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("известная фаза RX"))
             .map(|encoding| match encoding {
                 R2oFetchEncoding::Identity => "identity",
                 R2oFetchEncoding::Gzip => "gzip",

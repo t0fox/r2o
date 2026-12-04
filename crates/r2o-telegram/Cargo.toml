@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 r2o-core = { package = "r2o-core", path = "../r2o-core" }
+r2o-http2 = { path = "../r2o-http2" }
 # Асинхронная среда выполнения.
 # Включены только функции, используемые в src/ и tests/. `full` дополнительно
 # тянет fs; минимальный набор сокращает дерево зависимостей.

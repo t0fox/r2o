@@ -170,6 +170,7 @@ pub(crate) async fn https_post_h2_with_tls_config(
         .await
         .map_err(|_| "истёк тайм-аут HTTP/2 handshake".to_string())?
         .map_err(|e| format!("HTTP/2 handshake: {e}"))?;
+    let connection = r2o_http2::ClientConnection::from(connection);
     let connection_task = tokio::spawn(async move {
         let _ = connection.await;
     });

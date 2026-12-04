@@ -318,6 +318,7 @@ async fn open(
         .await
         .map_err(|_| MediaError::new("http", "тайм-аут установки HTTP/2"))?
         .map_err(|error| MediaError::new("http", error))?;
+    let connection = r2o_http2::ClientConnection::from(connection);
     let driver = tokio::spawn(async move {
         let _permit = permit;
         let _window = reservation;

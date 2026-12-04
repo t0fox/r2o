@@ -7,6 +7,7 @@ description = "Адаптивный контроллер и каталог ре�
 
 [dependencies]
 r2o-core = { package = "r2o-core", path = "../r2o-core" }
+r2o-http2 = { path = "../r2o-http2" }
 r2o-datapath = { package = "r2o-datapath", path = "../r2o-datapath" }
 r2o-manager = { path = "../r2o-manager" }
 r2o-panel = { path = "../r2o-panel" }

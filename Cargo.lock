@@ -2318,6 +2318,7 @@ dependencies = [
  "quinn",
  "r2o-core",
  "r2o-datapath",
+ "r2o-http2",
  "r2o-manager",
  "r2o-panel",
  "r2o-telegram",
@@ -2362,6 +2363,16 @@ dependencies = [
  "r2o-core",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "r2o-http2"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "h2",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2423,6 +2434,7 @@ dependencies = [
  "httparse",
  "libc",
  "r2o-core",
+ "r2o-http2",
  "rand 0.9.5",
  "rcgen",
  "ring",
