@@ -2240,7 +2240,7 @@ fn apply_catalog(socket_path: PathBuf, catalog_path: PathBuf) -> Result<(), Box<
     )?;
     let mut active_groups = HashSet::new();
     loop {
-        if !cursor.send_step(&mut client, &mut active_groups, &mut installed_areas)? {
+        if !cursor.send_step(&mut client, &mut installed_areas)? {
             break;
         }
         let Some(deadline) = cursor
@@ -6599,14 +6599,22 @@ const CATALOG_SYNC_CHUNK: usize = 8;
 struct PendingCatalogSyncCommand {
     host: String,
     command: Vec<u8>,
-    group: Option<r2o_controller::live::LiveGroupKey>,
-    area_action: Option<CatalogAreaAction>,
-    expected_ack: Option<u16>,
-    expected_area_id: Option<[u8; 16]>,
-    counts_toward_chunk: bool,
-    /// C `stall_sent`: список бюджетов, который эта команда несёт. Поле
-    /// обновляется только после успешной записи команды в control-сокет.
-    stall_budgets: Option<Vec<u16>>,
+    kind: CatalogSyncCommandKind,
+}
+
+#[cfg(unix)]
+enum CatalogSyncCommandKind {
+    Chunked,
+    Other,
+    Area(Box<CatalogSyncAreaCommand>),
+    StallBudgets(Vec<u16>),
+}
+
+#[cfg(unix)]
+struct CatalogSyncAreaCommand {
+    expected: u16,
+    id: [u8; 16],
+    action: CatalogAreaAction,
 }
 
 #[cfg(unix)]
@@ -6950,18 +6958,18 @@ fn catalog_area_queue_stale_deletes(
         let mut area_id = [0; 16];
         area_id[..8].copy_from_slice(&area_sequence.to_ne_bytes());
         let command = control_frame_with_area_id(&catalog_area_delete_command(&key)?, area_id)?;
+        let expected = match key.kind {
+            CatalogAreaKind::Suffix => control::COMMAND_DEL_SUFFIX,
+            CatalogAreaKind::Bypass => control::COMMAND_DEL_BYPASS,
+        };
         pending.push_back(PendingCatalogSyncCommand {
             host: key.name.clone(),
             command,
-            group: None,
-            area_action: Some(CatalogAreaAction::Delete(key.clone())),
-            expected_ack: Some(match key.kind {
-                CatalogAreaKind::Suffix => control::COMMAND_DEL_SUFFIX,
-                CatalogAreaKind::Bypass => control::COMMAND_DEL_BYPASS,
-            }),
-            expected_area_id: Some(area_id),
-            counts_toward_chunk: false,
-            stall_budgets: None,
+            kind: CatalogSyncCommandKind::Area(Box::new(CatalogSyncAreaCommand {
+                expected,
+                id: area_id,
+                action: CatalogAreaAction::Delete(key),
+            })),
         });
     }
     Ok(())
@@ -7007,7 +7015,7 @@ impl CatalogSyncCursor {
     }
 
     fn from_compiled_after(
-        compiled: CompiledCatalog,
+        mut compiled: CompiledCatalog,
         area_sequence: &mut u64,
         installed_areas: &mut [InstalledCatalogArea],
         stall_budgets_sent: &[u16],
@@ -7030,8 +7038,9 @@ impl CatalogSyncCursor {
                 CatalogInstallOp::Command(index) => {
                     let (host, command) = compiled
                         .commands
-                        .get(index)
-                        .ok_or("индекс команды каталога вне собранного списка")?;
+                        .get_mut(index)
+                        .filter(|(_, command)| !command.is_empty())
+                        .ok_or("команда каталога отсутствует или уже поставлена в очередь")?;
                     let kind = command
                         .get(4..6)
                         .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
@@ -7063,38 +7072,38 @@ impl CatalogSyncCursor {
                     {
                         continue;
                     }
-                    let (command, expected_area_id) = if area_command {
+                    // Список установки ссылается на каждый кадр один раз.
+                    // Очередь забирает буферы, а кадр области получает свой ID.
+                    let command = std::mem::take(command);
+                    let (command, kind) = if area_command {
                         *area_sequence = area_sequence.wrapping_add(1);
                         let mut area_id = [0; 16];
                         area_id[..8].copy_from_slice(&area_sequence.to_ne_bytes());
-                        (control_frame_with_area_id(command, area_id)?, Some(area_id))
+                        (
+                            control_frame_with_area_id(&command, area_id)?,
+                            CatalogSyncCommandKind::Area(Box::new(CatalogSyncAreaCommand {
+                                expected: kind.expect("тип команды области"),
+                                id: area_id,
+                                action: area_action
+                                    .ok_or("команда области каталога не имеет действия")?,
+                            })),
+                        )
+                    } else if matches!(kind, Some(COMMAND_SET_NAME | COMMAND_SET_ADDR)) {
+                        (command, CatalogSyncCommandKind::Chunked)
                     } else {
-                        (command.clone(), None)
+                        (command, CatalogSyncCommandKind::Other)
                     };
                     pending.push_back(PendingCatalogSyncCommand {
-                        host: host.clone(),
+                        host: std::mem::take(host),
                         command,
-                        group: groups.get(&index).cloned(),
-                        area_action,
-                        expected_ack: area_command.then_some(kind.expect("area command kind")),
-                        expected_area_id,
-                        counts_toward_chunk: matches!(
-                            kind,
-                            Some(COMMAND_SET_NAME | COMMAND_SET_ADDR)
-                        ),
-                        stall_budgets: None,
+                        kind,
                     });
                 }
                 CatalogInstallOp::CleanupName { host, command } => {
                     pending.push_back(PendingCatalogSyncCommand {
                         host,
                         command,
-                        group: None,
-                        area_action: None,
-                        expected_ack: None,
-                        expected_area_id: None,
-                        counts_toward_chunk: false,
-                        stall_budgets: None,
+                        kind: CatalogSyncCommandKind::Other,
                     });
                 }
             }
@@ -7112,12 +7121,7 @@ impl CatalogSyncCursor {
                 host: "бюджеты потока TCP".into(),
                 command: encode_set_tcp_stall_budgets(&compiled.tcp_stall_budgets)
                     .map_err(|error| format!("SET_TCP_STALL_BUDGETS: {error}"))?,
-                group: None,
-                area_action: None,
-                expected_ack: None,
-                expected_area_id: None,
-                counts_toward_chunk: false,
-                stall_budgets: Some(compiled.tcp_stall_budgets.clone()),
+                kind: CatalogSyncCommandKind::StallBudgets(compiled.tcp_stall_budgets),
             });
         }
         Ok(Self {
@@ -7232,7 +7236,6 @@ impl CatalogSyncCursor {
     fn send_step(
         &mut self,
         client: &mut ControlClient,
-        active_groups: &mut HashSet<r2o_controller::live::LiveGroupKey>,
         installed_areas: &mut Vec<InstalledCatalogArea>,
     ) -> Result<bool, Box<dyn Error>> {
         if self.waiting_for_ack() {
@@ -7254,28 +7257,28 @@ impl CatalogSyncCursor {
                 binding.sent_at = Some(std::time::Instant::now());
                 return Ok(true);
             }
-            if let Some(expected) = operation.expected_ack {
+            if let CatalogSyncCommandKind::Area(area) = operation.kind {
                 if self.areas_failed {
                     self.skipped += 1;
                     continue;
                 }
-                let area_id = operation
-                    .expected_area_id
-                    .ok_or("команда области каталога не имеет area ID")?;
+                let CatalogSyncAreaCommand {
+                    expected,
+                    id: area_id,
+                    action,
+                } = *area;
                 if let Err(error) = client.write_command(&operation.command) {
                     eprintln!(
                         "каталог: команда для {} не подтверждена: {error}",
                         operation.host
                     );
-                    if let Some(action) = operation.area_action {
-                        catalog_area_fail(
-                            installed_areas,
-                            action,
-                            AREA_REASON_SEND_ERROR,
-                            0,
-                            format!("запись команды: {error}"),
-                        );
-                    }
+                    catalog_area_fail(
+                        installed_areas,
+                        action,
+                        AREA_REASON_SEND_ERROR,
+                        0,
+                        format!("запись команды: {error}"),
+                    );
                     self.skipped += 1;
                     self.areas_failed = true;
                     continue;
@@ -7284,9 +7287,7 @@ impl CatalogSyncCursor {
                     host: operation.host,
                     expected,
                     area_id,
-                    action: operation
-                        .area_action
-                        .ok_or("команда области каталога не имеет действия")?,
+                    action,
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 });
                 return Ok(true);
@@ -7300,15 +7301,12 @@ impl CatalogSyncCursor {
                 continue;
             }
             self.sent += 1;
-            if let Some(stall_budgets) = operation.stall_budgets {
-                // C `stall_sent` обновляется только после успешной отправки.
-                self.stall_budgets_sent = stall_budgets;
-            }
-            if operation.counts_toward_chunk {
-                sent_now += 1;
-            }
-            if let Some(group) = operation.group {
-                active_groups.insert(group);
+            match operation.kind {
+                CatalogSyncCommandKind::Chunked => sent_now += 1,
+                CatalogSyncCommandKind::StallBudgets(budgets) => {
+                    self.stall_budgets_sent = budgets;
+                }
+                _ => {}
             }
         }
         Ok(!self.pending.is_empty() || self.pending_area_ack.is_some())
@@ -30803,7 +30801,7 @@ impl ControlClient {
                         }
                     }
                     if pending_catalog_sync.is_none()
-                        && !cursor.send_step(self, &mut active_groups, &mut installed_areas)?
+                        && !cursor.send_step(self, &mut installed_areas)?
                     {
                         println!(
                             "каталог синхронизирован: отправлено {}, пропущено {}, публикация={} мкс",
@@ -52209,9 +52207,7 @@ mod tests {
         )
         .unwrap();
         let mut active_groups = std::collections::HashSet::new();
-        let pending = cursor
-            .send_step(&mut client, &mut active_groups, &mut installed_areas)
-            .unwrap();
+        let pending = cursor.send_step(&mut client, &mut installed_areas).unwrap();
         assert!(super::wait_for_control_frame(&client.socket, Duration::from_secs(1)).unwrap());
         let stale_frame = super::read_optional_frame(&mut client.socket)
             .unwrap()
@@ -52226,11 +52222,7 @@ mod tests {
         let ack = super::decode_ack(&ack_frame).unwrap();
         assert!(cursor.observe_area_ack(ack, &mut active_groups, &mut installed_areas));
         assert_eq!(cursor.sent, 1);
-        assert!(
-            !cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
+        assert!(!cursor.send_step(&mut client, &mut installed_areas).unwrap());
         let command = server.join().unwrap();
         std::fs::remove_file(socket_path).unwrap();
         println!("D2O_AREA_PENDING={}", u8::from(pending));
@@ -52282,11 +52274,7 @@ mod tests {
         )
         .unwrap();
         let mut active_groups = std::collections::HashSet::new();
-        assert!(
-            cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
+        assert!(cursor.send_step(&mut client, &mut installed_areas).unwrap());
         let deadline = cursor.pending_area_ack.as_ref().unwrap().deadline;
         cursor.expire_area_ack(
             deadline - Duration::from_millis(1),
@@ -52297,9 +52285,7 @@ mod tests {
         let at_deadline_minus_one = cursor.pending_area_ack.is_some();
         cursor.expire_area_ack(deadline, &mut active_groups, &mut installed_areas);
         let at_deadline = cursor.pending_area_ack.is_some();
-        let complete = !cursor
-            .send_step(&mut client, &mut active_groups, &mut installed_areas)
-            .unwrap();
+        let complete = !cursor.send_step(&mut client, &mut installed_areas).unwrap();
         assert_eq!(
             server.join().unwrap(),
             r2o_core::control::COMMAND_SET_BYPASS
@@ -52371,9 +52357,7 @@ mod tests {
             &mut installed_areas,
         )
         .unwrap();
-        let install_pending = cursor
-            .send_step(&mut client, &mut active_groups, &mut installed_areas)
-            .unwrap();
+        let install_pending = cursor.send_step(&mut client, &mut installed_areas).unwrap();
         let deadline = cursor.pending_area_ack.as_ref().unwrap().deadline;
         cursor.expire_area_ack(deadline, &mut active_groups, &mut installed_areas);
         assert_eq!(installed_areas.len(), 1);
@@ -52389,9 +52373,7 @@ mod tests {
             &mut installed_areas,
         )
         .unwrap();
-        let delete_pending = cursor
-            .send_step(&mut client, &mut active_groups, &mut installed_areas)
-            .unwrap();
+        let delete_pending = cursor.send_step(&mut client, &mut installed_areas).unwrap();
         let command = server.join().unwrap();
         std::fs::remove_file(socket_path).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
@@ -52486,10 +52468,7 @@ mod tests {
         )
         .unwrap();
         loop {
-            if !cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-            {
+            if !cursor.send_step(&mut client, &mut installed_areas).unwrap() {
                 break;
             }
             assert!(super::wait_for_control_frame(&client.socket, Duration::from_secs(1)).unwrap());
@@ -52515,10 +52494,7 @@ mod tests {
         )
         .unwrap();
         loop {
-            if !cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-            {
+            if !cursor.send_step(&mut client, &mut installed_areas).unwrap() {
                 break;
             }
             assert!(super::wait_for_control_frame(&client.socket, Duration::from_secs(1)).unwrap());
@@ -52645,12 +52621,7 @@ mod tests {
             &mut installed_areas,
         )
         .unwrap();
-        let mut active_groups = std::collections::HashSet::new();
-        assert!(
-            !cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
+        assert!(!cursor.send_step(&mut client, &mut installed_areas).unwrap());
         assert_eq!(cursor.sent, 2);
         let operations = server.join().unwrap();
         assert_eq!(
@@ -52723,17 +52694,8 @@ mod tests {
             &mut installed_areas,
         )
         .unwrap();
-        let mut active_groups = std::collections::HashSet::new();
-        assert!(
-            cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
-        assert!(
-            !cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
+        assert!(cursor.send_step(&mut client, &mut installed_areas).unwrap());
+        assert!(!cursor.send_step(&mut client, &mut installed_areas).unwrap());
         assert_eq!(cursor.sent, 9);
         let first_batch = server.join().unwrap();
         std::fs::remove_file(socket_path).unwrap();
@@ -52908,6 +52870,20 @@ mod tests {
             );
         }
         assert_eq!(compiled.preparation.plan_compilations, 2);
+        let buffers: Vec<_> = compiled
+            .commands
+            .iter()
+            .map(|(host, command)| (host.as_ptr(), command.as_ptr()))
+            .collect();
+        let cursor = super::CatalogSyncCursor::from_compiled(compiled, &mut 0, &mut []).unwrap();
+        assert_eq!(
+            cursor
+                .pending
+                .iter()
+                .map(|entry| (entry.host.as_ptr(), entry.command.as_ptr()))
+                .collect::<Vec<_>>(),
+            buffers,
+        );
     }
 
     #[cfg(unix)]
@@ -53431,11 +53407,7 @@ mod tests {
         )
         .unwrap();
         let mut active_groups = std::collections::HashSet::new();
-        assert!(
-            cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
+        assert!(cursor.send_step(&mut client, &mut installed_areas).unwrap());
         assert!(
             super::wait_for_control_frame(&client.socket, std::time::Duration::from_secs(1))
                 .unwrap()
@@ -53458,11 +53430,7 @@ mod tests {
         )
         .unwrap();
         assert!(cursor.observe_area_ack(rejected, &mut active_groups, &mut installed_areas));
-        assert!(
-            !cursor
-                .send_step(&mut client, &mut active_groups, &mut installed_areas)
-                .unwrap()
-        );
+        assert!(!cursor.send_step(&mut client, &mut installed_areas).unwrap());
         assert_eq!(cursor.sent, 0);
         assert_eq!(cursor.skipped, 3);
         assert!(active_groups.is_empty());
@@ -67423,10 +67391,10 @@ group_block_proven: false,
         )
         .unwrap();
         assert!(
-            !same
-                .pending
-                .iter()
-                .any(|command| command.stall_budgets.is_some()),
+            !same.pending.iter().any(|command| matches!(
+                command.kind,
+                super::CatalogSyncCommandKind::StallBudgets(_)
+            )),
             "при совпадении с отправленным списком команда не ставится"
         );
         let changed = super::CatalogSyncCursor::from_compiled_after(
@@ -67440,7 +67408,7 @@ group_block_proven: false,
             changed
                 .pending
                 .iter()
-                .any(|command| command.stall_budgets.as_deref() == Some(&[25, 32])),
+                .any(|command| matches!(&command.kind, super::CatalogSyncCommandKind::StallBudgets(budgets) if budgets == &[25, 32])),
             "изменённый список обязан поехать в датапат"
         );
     }
@@ -74462,18 +74430,13 @@ group_block_proven: false,
 
             let mut sequence = 0;
             let mut areas = Vec::new();
-            let mut groups = std::collections::HashSet::new();
             let mut cursor =
                 super::CatalogSyncCursor::from_compiled(compiled, &mut sequence, &mut areas)
                     .unwrap();
             cursor
                 .attach_confirmation(confirmation, generation)
                 .unwrap();
-            assert!(
-                cursor
-                    .send_step(&mut client, &mut groups, &mut areas)
-                    .unwrap()
-            );
+            assert!(cursor.send_step(&mut client, &mut areas).unwrap());
             let sent = cursor.binding.as_ref().unwrap().sent_at.unwrap();
             let mut datapath = r2o_datapath::control::NamePlans::default();
             assert_eq!(datapath.r2o_plan_count(), 0);
