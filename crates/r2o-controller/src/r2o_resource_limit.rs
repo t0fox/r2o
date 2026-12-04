@@ -1,6 +1,7 @@
 use r2o_core::control::{NfqueueStats, nfqueue_kernel_stats};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -24,8 +25,7 @@ const R2O_PRESSURE_RECOVERY_MS: u64 = 2 * R2O_CPU_SAMPLE_INTERVAL_MS;
 const CPU_PPM: u64 = 1_000_000;
 const R2O_MEMORY_RESERVE_MIN_KB: u64 = 16 * 1024;
 const R2O_WORKER_STACK_KB: u64 = (R2O_DISCOVERY_WORKER_STACK_BYTES / 1024) as u64;
-// Оценка нового замера включает стек и временные выделения. В полевом
-// замере D2K один поток с сокетами занимал 1–2 МиБ (6178b33).
+// Резерв нового замера включает стек рабочего потока и память его соединений.
 const R2O_MEMORY_MEASUREMENT_ESTIMATE_KB: u64 = R2O_WORKER_STACK_KB + 1024;
 const R2O_CONNTRACK_LIMIT_PERCENT: u64 = 60;
 const R2O_LIMIT_LOG_STABLE_MS: u64 = 10_000;
@@ -196,10 +196,12 @@ struct R2oConntrackStats {
     max: u64,
 }
 
+type R2oCpuCores = Vec<(u32, R2oCpuCoreCounters)>;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct R2oResourceReading {
     cpu: Option<R2oCpuCounters>,
-    cpu_cores: Vec<(u32, R2oCpuCoreCounters)>,
+    cpu_cores: R2oCpuCores,
     memory: Option<R2oMemoryStats>,
     conntrack: Option<R2oConntrackStats>,
 }
@@ -214,6 +216,31 @@ fn r2o_parse_cpu_core(line: &str) -> Option<(u32, R2oCpuCoreCounters)> {
         core.parse().ok()?,
         r2o_parse_cpu_counters(counters.as_bytes())?,
     ))
+}
+
+fn r2o_read_cpu_stats(
+    mut reader: impl BufRead,
+) -> io::Result<(Option<R2oCpuCounters>, R2oCpuCores)> {
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let cpu = r2o_parse_cpu_stat(&line);
+    let mut cores = Vec::new();
+    // После строк CPU ядро публикует другие счётчики, включая длинную строку IRQ.
+    loop {
+        match reader.fill_buf() {
+            Ok([b'c', ..]) => (),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        line.clear();
+        reader.read_line(&mut line)?;
+        if !line.starts_with("cpu") {
+            break;
+        }
+        cores.extend(r2o_parse_cpu_core(&line));
+    }
+    Ok((cpu, cores))
 }
 
 fn r2o_parse_cpu_counters(bytes: &[u8]) -> Option<R2oCpuCoreCounters> {
@@ -326,6 +353,13 @@ fn r2o_parse_meminfo(text: &str) -> Option<R2oMemoryStats> {
     })
 }
 
+fn r2o_read_meminfo() -> io::Result<String> {
+    let mut file = fs::File::open("/proc/meminfo")?;
+    let mut contents = String::with_capacity(2048);
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
 fn r2o_read_counter(path: &str) -> Option<u64> {
     fs::read_to_string(path)
         .ok()?
@@ -337,16 +371,11 @@ fn r2o_read_counter(path: &str) -> Option<u64> {
 
 impl R2oResourceReading {
     fn r2o_read_proc() -> Self {
-        let (cpu, cpu_cores) = fs::read_to_string("/proc/stat")
-            .map(|text| {
-                let mut lines = text.lines();
-                let cpu = lines.next().and_then(r2o_parse_cpu_stat);
+        let (cpu, cpu_cores) = fs::File::open("/proc/stat")
+            .and_then(|file| r2o_read_cpu_stats(BufReader::with_capacity(1024, file)))
+            .map(|(cpu, cores)| {
                 #[cfg(target_os = "linux")]
                 let affinity = r2o_cpu_affinity();
-                let cores = lines
-                    .take_while(|line| line.starts_with("cpu"))
-                    .filter_map(r2o_parse_cpu_core)
-                    .collect::<Vec<_>>();
                 #[cfg(target_os = "linux")]
                 let cores = if let Some(mask) = &affinity {
                     let mut cores = cores;
@@ -361,7 +390,7 @@ impl R2oResourceReading {
                 (cpu, cores)
             })
             .unwrap_or_default();
-        let memory = fs::read_to_string("/proc/meminfo")
+        let memory = r2o_read_meminfo()
             .ok()
             .and_then(|text| r2o_parse_meminfo(&text));
         let conntrack = r2o_read_counter("/proc/sys/net/netfilter/nf_conntrack_count")
@@ -390,7 +419,7 @@ fn r2o_measurement_worker_cap(total_memory_kb: Option<u64>) -> usize {
 }
 
 pub fn r2o_system_measurement_worker_cap() -> usize {
-    let memory = fs::read_to_string("/proc/meminfo")
+    let memory = r2o_read_meminfo()
         .ok()
         .and_then(|text| r2o_meminfo_field(&text, "MemTotal").filter(|&total_kb| total_kb != 0));
     let max = r2o_measurement_worker_cap(memory);
@@ -2920,6 +2949,22 @@ mod tests {
         assert_eq!(
             r2o_parse_cpu_stat("cpu 1 2 3 4x\n"),
             Some(cpu_counts(6, 10)),
+        );
+    }
+
+    #[test]
+    fn чтение_cpu_сохраняет_строки_на_границе_буфера() {
+        let text = b"cpu 1 2 3 4\ncpu0 1 2 3 4\ncpu7 4 3 2 1\nintr 12 0 0\n";
+        let mut reader = std::io::BufReader::with_capacity(2, text.as_slice());
+        let (cpu, cores) = super::r2o_read_cpu_stats(&mut reader).unwrap();
+        assert_eq!(cpu, Some(cpu_counts(6, 10)));
+        assert_eq!(cores.len(), 2);
+        assert_eq!((cores[0].0, cores[0].1.usage), (0, cpu_counts(6, 10)));
+        assert_eq!((cores[1].0, cores[1].1.usage), (7, cpu_counts(9, 10)));
+        assert!(
+            std::io::BufRead::fill_buf(&mut reader)
+                .unwrap()
+                .starts_with(b"i")
         );
     }
 

@@ -94,8 +94,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 static R2O_CONTROLLER_STOP: AtomicBool = AtomicBool::new(false);
-/// Счётчики задач Discovery на весь процесс: в merged-режиме они
-/// агрегируют IPv4 и IPv6, как единый планировщик D2O.
+/// Общие счётчики задач Discovery для IPv4 и IPv6.
 #[cfg(unix)]
 static R2O_DISCOVERY_WORKERS_STARTED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(unix)]
@@ -2300,25 +2299,29 @@ fn r2o_new_measurement_gate() -> r2o_controller::r2o_resource_limit::R2oMeasurem
 }
 
 #[cfg(unix)]
-fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::catalog::CatalogError> {
-    let Ok(_lock) = CatalogLock::acquire(path) else {
-        return Catalog::load(path);
+fn load_catalog_for_service(path: &Path) -> Result<(CatalogLock, Catalog), Box<dyn Error>> {
+    let lock = CatalogLock::acquire(path)?;
+    let Some(mut catalog) = load_catalog_file(path)? else {
+        println!(
+            "r2o-controller: каталога {} нет — начинаю с пустого",
+            path.display()
+        );
+        return Ok((lock, Catalog::default()));
     };
-    let mut catalog = Catalog::load(path)?;
     let Some(now) = r2o_wall_now_unix() else {
-        return Ok(catalog);
+        return Ok((lock, catalog));
     };
     let removed = catalog.fold_equivalent_plans();
     if removed == 0 {
-        return Ok(catalog);
+        return Ok((lock, catalog));
     }
     if let Err(error) = catalog.save_atomic(path, now) {
         eprintln!("Не удалось сохранить объединённые планы Discovery: {error}");
         // После ошибки перечитываем последний доступный целостный снимок.
-        return Catalog::load(path);
+        return Ok((lock, Catalog::load(path)?));
     }
     println!("Discovery: удалено повторяющихся записей плана: {removed}");
-    Ok(catalog)
+    Ok((lock, Catalog::load(path)?))
 }
 
 #[cfg(unix)]
@@ -2362,33 +2365,20 @@ fn serve_catalog(
     } else {
         Vec::new()
     };
-    // Отсутствие каталога — первый запуск, а не отказ;
-    // битый существующий файл — отказ с причиной.
-    let catalog = match load_catalog_for_service(&catalog_path) {
-        Ok(catalog) => catalog,
-        Err(_error) if !catalog_path.exists() => {
-            println!(
-                "r2o-controller: каталога {} нет — начинаю с пустого",
-                catalog_path.display()
-            );
-            Catalog::default()
-        }
-        Err(error) => {
-            return Err(
-                format!("каталог {} не разобрался: {error}", catalog_path.display()).into(),
-            );
-        }
-    };
     // После подключения датапат уже может прислать событие первого SYN.
     let first_syn_candidate = (discover && r2o_control_wire() == control::WireProfile::V48)
         .then(|| r2o_syn_probe_candidate(0))
         .flatten();
     let mut client = ControlClient::connect_serve(socket_path.clone())?;
-    let (catalog, compiled) = catalog_commands_for_runtime(
+    let (catalog_lock, catalog) = load_catalog_for_service(&catalog_path)
+        .map_err(|error| format!("каталог {} не разобрался: {error}", catalog_path.display()))?;
+    let mut catalog = Arc::new(catalog);
+    let compiled = prepare_catalog_for_runtime(
         &catalog_path,
-        &catalog,
+        &mut catalog,
         client.send_cap.load(Ordering::Relaxed),
     )?;
+    drop(catalog_lock);
     println!(
         "каталог загружен: команд {}, пропущено неподдерживаемых {}; применение идёт порциями; {}",
         compiled.commands.len(),
@@ -2404,7 +2394,6 @@ fn serve_catalog(
     r2o_install_http_plans(&mut client, &catalog_path);
     let https_cache_path = catalog_path.with_file_name("https-cache.json");
     let active_groups = HashSet::new();
-    let live_catalog = Some((catalog.clone(), catalog_path.clone()));
     // Строка запуска печатается после загрузки каталога,
     // приветствия и установки сохранённых планов — перед циклом.
     println!(
@@ -2415,12 +2404,20 @@ fn serve_catalog(
         mark.unwrap_or(0x2d)
     );
     std::io::stdout().flush()?;
+    let (discovery, fallback) = if discover {
+        (Some((catalog, catalog_path.clone(), measure_mark)), None)
+    } else {
+        (None, Some(catalog))
+    };
     let result = client.watch_events(
-        discover.then_some((catalog, catalog_path.clone(), measure_mark)),
+        discovery,
         Some(https_cache_path),
         measure_mark,
         mark,
-        live_catalog,
+        Some(LiveCatalog {
+            path: catalog_path,
+            fallback,
+        }),
         live_path,
         active_groups,
         Some(compiled),
@@ -2517,6 +2514,12 @@ fn invalidate_catalog_live(path: &Path) {
 type CatalogSnapshot = Arc<std::sync::Mutex<Arc<Catalog>>>;
 
 #[cfg(unix)]
+struct LiveCatalog {
+    path: PathBuf,
+    fallback: Option<Arc<Catalog>>,
+}
+
+#[cfg(unix)]
 struct R2oCatalogPersistence {
     last_save: std::time::Instant,
     dirty: bool,
@@ -2548,7 +2551,7 @@ impl R2oCatalogPersistence {
 
     fn persist_due(
         &mut self,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         path: &Path,
         now: std::time::Instant,
         wall_now: i64,
@@ -2566,7 +2569,7 @@ impl R2oCatalogPersistence {
 
     fn persist_on_shutdown(
         &mut self,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         path: &Path,
         wall_now: i64,
     ) -> Result<bool, Box<dyn Error>> {
@@ -2579,32 +2582,58 @@ impl R2oCatalogPersistence {
 
     fn persist(
         &mut self,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         path: &Path,
         wall_now: i64,
     ) -> Result<(), Box<dyn Error>> {
-        let (_lock, latest) = locked_catalog(path, catalog)?;
-        let merged = Catalog::merge_concurrent_changes(&self.base_catalog, catalog, &latest)?;
+        let _lock = CatalogLock::acquire(path)?;
+        let latest = load_catalog_file(path)?;
+        let merged = Catalog::merge_for_save(
+            &self.base_catalog,
+            catalog,
+            latest.as_ref().unwrap_or(catalog),
+        )?;
+        drop(latest);
         merged.save_atomic(path, wall_now)?;
-        if merged != *catalog {
-            self.generation = self.generation.wrapping_add(1);
+        if let std::borrow::Cow::Owned(merged) = merged {
+            if merged != **catalog {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            *catalog = Arc::new(merged);
         }
-        *catalog = merged;
-        let snapshot = Arc::new(catalog.clone());
-        self.base_catalog = Arc::clone(&snapshot);
-        *self
-            .catalog_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        self.base_catalog = Arc::clone(catalog);
+        self.publish(catalog);
         self.dirty = false;
         Ok(())
+    }
+
+    fn publish(&self, catalog: &Arc<Catalog>) {
+        // Читатели прежнего снимка сохраняют свою версию до завершения работы.
+        let old = std::mem::replace(
+            &mut *self
+                .catalog_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Arc::clone(catalog),
+        );
+        drop(old);
     }
 }
 
 #[cfg(unix)]
 fn r2o_http_plan_records(catalog: &Catalog) -> Vec<R2oHttpPlanRecord> {
+    use std::collections::hash_map::Entry;
+    use std::hash::BuildHasher;
+
+    const INDEX_THRESHOLD: usize = 64;
+    const LINEAR_PLAN_LOOKUPS: usize = 16;
     let mut records: Vec<R2oHttpPlanRecord> = Vec::new();
+    let mut by_host: Option<HashMap<u64, usize>> = None;
     for box_record in &catalog.boxes {
+        let mut last_plan_id = None::<&str>;
+        let mut last_key = None;
+        let mut plan_order = Vec::new();
+        let mut linear_lookups = 0;
         for binding in &box_record.bindings {
             if binding.kind != "name"
                 || !binding.enabled
@@ -2614,47 +2643,101 @@ fn r2o_http_plan_records(catalog: &Catalog) -> Vec<R2oHttpPlanRecord> {
             {
                 continue;
             }
-            let Some(plan) = box_record
-                .plans
-                .iter()
-                .find(|plan| plan.id.eq_ignore_ascii_case(&binding.plan_id))
-            else {
-                continue;
-            };
-            let Some(key) = candidate_key_from_plan_text(&plan.text) else {
+            if last_plan_id.is_none_or(|id| !id.eq_ignore_ascii_case(&binding.plan_id)) {
+                last_plan_id = Some(&binding.plan_id);
+                if plan_order.is_empty() && box_record.plans.len() >= INDEX_THRESHOLD {
+                    linear_lookups += 1;
+                    if linear_lookups == LINEAR_PLAN_LOOKUPS {
+                        plan_order.extend(0..box_record.plans.len());
+                        plan_order.sort_unstable_by(|&left, &right| {
+                            r2o_http_plan_id_order(
+                                &box_record.plans[left].id,
+                                &box_record.plans[right].id,
+                            )
+                            .then(left.cmp(&right))
+                        });
+                    }
+                }
+                let plan = if plan_order.is_empty() {
+                    box_record
+                        .plans
+                        .iter()
+                        .find(|plan| plan.id.eq_ignore_ascii_case(&binding.plan_id))
+                } else {
+                    let position = plan_order.partition_point(|&index| {
+                        r2o_http_plan_id_order(&box_record.plans[index].id, &binding.plan_id)
+                            .is_lt()
+                    });
+                    plan_order
+                        .get(position)
+                        .map(|&index| &box_record.plans[index])
+                        .filter(|plan| plan.id.eq_ignore_ascii_case(&binding.plan_id))
+                };
+                last_key = plan.and_then(|plan| candidate_key_from_plan_text(&plan.text));
+            }
+            let Some(key) = last_key.as_ref() else {
                 continue;
             };
             let Ok(host) = normalize(&binding.target) else {
                 continue;
             };
-            // C `rec_get`: одно host+family, последняя запись побеждает.
-            if let Some(record) = records
-                .iter_mut()
-                .find(|record| record.family == binding.family && record.host == host)
-            {
-                record.key = key;
-                record.wall = binding.confirmed;
+            let matches =
+                |record: &R2oHttpPlanRecord| record.family == binding.family && record.host == host;
+            let position = if let Some(index) = &mut by_host {
+                let hash = index.hasher().hash_one((host.as_str(), binding.family));
+                match index.entry(hash) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(records.len());
+                        None
+                    }
+                    Entry::Occupied(slot) if matches(&records[*slot.get()]) => Some(*slot.get()),
+                    // При коллизии продолжаем сверять полные имя и семейство.
+                    Entry::Occupied(_) => records.iter().position(matches),
+                }
             } else {
-                records.push(R2oHttpPlanRecord {
-                    host,
-                    family: binding.family,
-                    key,
-                    wall: binding.confirmed,
-                    revoked: false,
-                });
+                records.iter().position(matches)
+            };
+            // Последняя подходящая привязка обновляет строку на её первой позиции.
+            if let Some(position) = position {
+                records[position].key.clone_from(key);
+                records[position].wall = binding.confirmed;
+                continue;
+            }
+            records.push(R2oHttpPlanRecord {
+                host,
+                family: binding.family,
+                key: key.clone(),
+                wall: binding.confirmed,
+                revoked: false,
+            });
+            if by_host.is_none() && records.len() == INDEX_THRESHOLD {
+                let mut index = HashMap::with_capacity(INDEX_THRESHOLD);
+                for (position, record) in records.iter().enumerate() {
+                    let hash = index
+                        .hasher()
+                        .hash_one((record.host.as_str(), record.family));
+                    index.entry(hash).or_insert(position);
+                }
+                by_host = Some(index);
             }
         }
     }
     records
 }
 
-/// C `hs_changed`: записать подтверждённые HTTP-планы в `http-plans.txt`.
+#[cfg(unix)]
+fn r2o_http_plan_id_order(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+/// Обновить зеркало подтверждённых HTTP-планов.
 #[cfg(unix)]
 fn r2o_write_http_plans(path: &Path, catalog: &Catalog, now: i64) {
     let plans_path = path.with_file_name("http-plans.txt");
     let mut records = r2o_http_plan_records(catalog);
-    // Как C: пустой файл не создаётся без HTTP-изменений, но существующий
-    // очищается, когда записей не осталось.
+    // Существующее зеркало очищается, когда подтверждённых записей больше нет.
     if records.is_empty() && !plans_path.exists() {
         return;
     }
@@ -2710,20 +2793,16 @@ fn r2o_install_http_plans(client: &mut ControlClient, catalog_path: &Path) {
 
 #[cfg(unix)]
 fn persist_catalog_update(
-    catalog: &Catalog,
+    catalog: &Arc<Catalog>,
     path: &Path,
     now: i64,
     persistence: Option<&mut R2oCatalogPersistence>,
 ) -> Result<(), Box<dyn Error>> {
-    // C `hs_changed`: подтверждённые HTTP-планы пишутся рядом с каталогом.
+    // Зеркало подтверждённых HTTP-планов хранится рядом с каталогом.
     r2o_write_http_plans(path, catalog, now);
     if let Some(persistence) = persistence {
         persistence.mark_dirty();
-        let snapshot = Arc::new(catalog.clone());
-        *persistence
-            .catalog_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        persistence.publish(catalog);
         Ok(())
     } else {
         catalog.save_atomic(path, now)?;
@@ -2734,20 +2813,22 @@ fn persist_catalog_update(
 #[cfg(unix)]
 fn locked_catalog_for_persistence(
     path: &Path,
-    fallback: &Catalog,
+    fallback: &Arc<Catalog>,
     persistence: Option<&R2oCatalogPersistence>,
-) -> Result<(CatalogLock, Catalog), Box<dyn Error>> {
-    if persistence.is_some_and(|persistence| persistence.dirty) {
-        Ok((CatalogLock::acquire(path)?, fallback.clone()))
-    } else {
-        locked_catalog(path, fallback)
+) -> Result<(CatalogLock, Arc<Catalog>), Box<dyn Error>> {
+    let lock = CatalogLock::acquire(path)?;
+    if !persistence.is_some_and(|persistence| persistence.dirty)
+        && let Some(stored) = load_catalog_file(path)?
+    {
+        return Ok((lock, Arc::new(stored)));
     }
+    Ok((lock, Arc::clone(fallback)))
 }
 
 #[cfg(unix)]
 fn persist_dns_route_change(
     lock: CatalogLock,
-    catalog: &mut Catalog,
+    catalog: &mut Arc<Catalog>,
     path: &Path,
     now: i64,
     persistence: Option<&mut R2oCatalogPersistence>,
@@ -2815,15 +2896,22 @@ fn locked_catalog(
     fallback: &Catalog,
 ) -> Result<(CatalogLock, Catalog), Box<dyn Error>> {
     let lock = CatalogLock::acquire(path)?;
-    let catalog = match std::fs::symlink_metadata(path) {
+    Ok((
+        lock,
+        load_catalog_file(path)?.unwrap_or_else(|| fallback.clone()),
+    ))
+}
+
+#[cfg(unix)]
+fn load_catalog_file(path: &Path) -> Result<Option<Catalog>, Box<dyn Error>> {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            Catalog::load(path)?
+            Ok(Some(Catalog::load(path)?))
         }
-        Ok(_) => return Err("путь каталога указывает не на обычный файл".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
-        Err(error) => return Err(error.into()),
-    };
-    Ok((lock, catalog))
+        Ok(_) => Err("путь каталога указывает не на обычный файл".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -2857,7 +2945,7 @@ fn r2o_discovery_record_network_whitelist(
 
 #[cfg(unix)]
 fn r2o_apply_network_whitelist_update(
-    catalog: &mut Catalog,
+    catalog: &mut Arc<Catalog>,
     path: &Path,
     update: &R2oNetworkWhitelistUpdate,
     now: i64,
@@ -2865,7 +2953,7 @@ fn r2o_apply_network_whitelist_update(
 ) -> Result<(), Box<dyn Error>> {
     let (_lock, previous) = locked_catalog_for_persistence(path, catalog, persistence.as_deref())?;
     let mut updated = previous;
-    let network = updated
+    let network = Arc::make_mut(&mut updated)
         .network_whitelist
         .get_or_insert_with(r2o_controller::catalog::NetworkWhitelist::default);
     r2o_update_network_whitelist(network, update, now.max(1));
@@ -4346,9 +4434,12 @@ fn r2o_catalog_budget_rank(budget: u8) -> u8 {
 
 #[cfg(unix)]
 fn r2o_catalog_binding_beats(left: &Binding, right: &Binding) -> bool {
-    let left_budget = r2o_catalog_budget_rank(left.budget);
-    let right_budget = r2o_catalog_budget_rank(right.budget);
-    left_budget > right_budget || left_budget == right_budget && left.confirmed > right.confirmed
+    r2o_catalog_binding_rank(left) > r2o_catalog_binding_rank(right)
+}
+
+#[cfg(unix)]
+fn r2o_catalog_binding_rank(binding: &Binding) -> (u8, i64) {
+    (r2o_catalog_budget_rank(binding.budget), binding.confirmed)
 }
 
 #[cfg(unix)]
@@ -4398,9 +4489,67 @@ fn r2o_catalog_addr_binding_shape(binding: &Binding) -> u8 {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct CatalogBindingScope<'a> {
+    target: &'a str,
+    port: u16,
+    transport: u8,
+    family: u8,
+    shape: u8,
+    tcp_profile: u8,
+    address: bool,
+}
+
+#[cfg(unix)]
+impl<'a> CatalogBindingScope<'a> {
+    fn new(binding: &'a Binding) -> Option<Self> {
+        let transport = r2o_catalog_binding_transport(binding);
+        let address = match binding.kind.as_str() {
+            "name" => false,
+            "addr"
+                if transport == 6
+                    && matches!(
+                        control::r2o_link_shape_tcp_base(binding.shape),
+                        SHAPE_MODERN | SHAPE_LEGACY
+                    ) =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        Some(Self {
+            target: &binding.target,
+            port: binding.port,
+            transport,
+            family: r2o_catalog_binding_family(binding),
+            shape: binding.shape,
+            tcp_profile: if transport == 6 {
+                binding.tcp_profile
+            } else {
+                0
+            },
+            address,
+        })
+    }
+}
+
+#[cfg(unix)]
 enum CatalogBindingPositions {
     Single((usize, usize)),
     Multiple(Vec<(usize, usize)>),
+}
+
+#[cfg(unix)]
+enum CatalogBindingTarget {
+    Single((usize, usize)),
+    Shared,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct CatalogBindingIndex<'a> {
+    by_target: HashMap<&'a str, CatalogBindingTarget>,
+    by_scope: HashMap<CatalogBindingScope<'a>, CatalogBindingPositions>,
 }
 
 #[cfg(unix)]
@@ -4412,17 +4561,31 @@ impl CatalogBindingPositions {
         }
     }
 
-    fn as_slice(&self) -> &[(usize, usize)] {
+    fn best_available(
+        &mut self,
+        unfit: &HashMap<(usize, usize), std::time::Instant>,
+    ) -> Option<(usize, usize)> {
         match self {
-            Self::Single(position) => std::slice::from_ref(position),
-            Self::Multiple(positions) => positions,
+            Self::Single(position) => (!unfit.contains_key(position)).then_some(*position),
+            Self::Multiple(positions) => {
+                // Превышение лимита команды исключает привязку до конца подготовки.
+                while let Some(&position) = positions.last() {
+                    if !unfit.contains_key(&position) {
+                        return Some(position);
+                    }
+                    positions.pop();
+                }
+                None
+            }
         }
     }
 }
 
 #[cfg(unix)]
-fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<&str, CatalogBindingPositions> {
-    let mut by_name = HashMap::<&str, CatalogBindingPositions>::new();
+fn r2o_catalog_binding_index(catalog: &Catalog) -> CatalogBindingIndex<'_> {
+    use std::collections::hash_map::Entry;
+
+    let mut index = CatalogBindingIndex::default();
     for (box_index, box_record) in catalog.boxes.iter().enumerate() {
         let mut first_plan_enabled = HashMap::new();
         for plan in &box_record.plans {
@@ -4435,60 +4598,73 @@ fn r2o_catalog_name_binding_index(catalog: &Catalog) -> HashMap<&str, CatalogBin
                 || !binding.enabled
                 || r2o_catalog_binding_is_weak(binding)
                 || (binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT)
+                || binding.recheck_since.is_some_and(|since| since != 0)
                 || first_plan_enabled.get(binding.plan_id.as_str()) != Some(&true)
             {
                 continue;
             }
             let position = (box_index, binding_index);
-            by_name
-                .entry(binding.target.as_str())
-                .and_modify(|bindings| bindings.push(position))
-                .or_insert(CatalogBindingPositions::Single(position));
+            match index.by_target.entry(&binding.target) {
+                Entry::Vacant(entry) => {
+                    entry.insert(CatalogBindingTarget::Single(position));
+                }
+                Entry::Occupied(mut entry) => {
+                    if let CatalogBindingTarget::Single(first) = *entry.get() {
+                        let first_binding = &catalog.boxes[first.0].bindings[first.1];
+                        if let Some(scope) = CatalogBindingScope::new(first_binding) {
+                            index
+                                .by_scope
+                                .insert(scope, CatalogBindingPositions::Single(first));
+                        }
+                        entry.insert(CatalogBindingTarget::Shared);
+                    }
+                    if let Some(scope) = CatalogBindingScope::new(binding) {
+                        index
+                            .by_scope
+                            .entry(scope)
+                            .and_modify(|bindings| bindings.push(position))
+                            .or_insert(CatalogBindingPositions::Single(position));
+                    }
+                }
+            }
         }
     }
-    by_name
+    for positions in index.by_scope.values_mut() {
+        if let CatalogBindingPositions::Multiple(positions) = positions {
+            positions.sort_unstable_by_key(|&(box_index, binding_index)| {
+                r2o_catalog_binding_rank(&catalog.boxes[box_index].bindings[binding_index])
+            });
+        }
+    }
+    index
 }
 
 #[cfg(unix)]
-fn r2o_newer_name_binding(
+fn r2o_newer_name_binding<'a>(
     catalog: &Catalog,
-    by_name: &HashMap<&str, CatalogBindingPositions>,
+    index: &mut CatalogBindingIndex<'a>,
     unfit: &HashMap<(usize, usize), std::time::Instant>,
-    binding: &Binding,
+    binding: &'a Binding,
 ) -> bool {
-    match binding.kind.as_str() {
-        "name" => {}
-        "addr"
-            if r2o_catalog_binding_transport(binding) == 6
-                && matches!(
-                    control::r2o_link_shape_tcp_base(binding.shape),
-                    SHAPE_MODERN | SHAPE_LEGACY
-                ) => {}
-        _ => return false,
+    match index.by_target.get(binding.target.as_str()) {
+        Some(&CatalogBindingTarget::Single(position)) => {
+            let other = &catalog.boxes[position.0].bindings[position.1];
+            r2o_catalog_binding_beats(other, binding)
+                && CatalogBindingScope::new(binding)
+                    .is_some_and(|scope| CatalogBindingScope::new(other) == Some(scope))
+                && !unfit.contains_key(&position)
+        }
+        Some(CatalogBindingTarget::Shared) => CatalogBindingScope::new(binding)
+            .and_then(|scope| index.by_scope.get_mut(&scope))
+            .and_then(|positions| positions.best_available(unfit))
+            .is_some_and(|(box_index, binding_index)| {
+                r2o_catalog_binding_beats(
+                    &catalog.boxes[box_index].bindings[binding_index],
+                    binding,
+                )
+            }),
+        None => false,
     }
-    by_name
-        .get(binding.target.as_str())
-        .is_some_and(|positions| {
-            positions
-                .as_slice()
-                .iter()
-                .any(|&(box_index, binding_index)| {
-                    let other = &catalog.boxes[box_index].bindings[binding_index];
-                    other
-                        .recheck_since
-                        .is_none_or(|recheck_since| recheck_since == 0)
-                        && other.kind == binding.kind
-                        && other.port == binding.port
-                        && r2o_catalog_binding_beats(other, binding)
-                        && r2o_catalog_binding_transport(other)
-                            == r2o_catalog_binding_transport(binding)
-                        && r2o_catalog_binding_family(other) == r2o_catalog_binding_family(binding)
-                        && other.shape == binding.shape
-                        && (r2o_catalog_binding_transport(other) != 6
-                            || other.tcp_profile == binding.tcp_profile)
-                        && !unfit.contains_key(&(box_index, binding_index))
-                })
-        })
 }
 
 #[cfg(unix)]
@@ -4505,7 +4681,7 @@ fn r2o_index_enabled_plans<'a>(
 #[cfg(unix)]
 #[cfg(test)]
 fn catalog_commands(catalog: &Catalog) -> Result<CompiledCatalog, Box<dyn Error>> {
-    let mut catalog = catalog.clone();
+    let mut catalog = Arc::new(catalog.clone());
     catalog_commands_with_send_cap(&mut catalog, 0, 0)
 }
 
@@ -4514,21 +4690,32 @@ fn catalog_commands_for_runtime(
     path: &std::path::Path,
     fallback: &Catalog,
     send_cap: usize,
-) -> Result<(Catalog, CompiledCatalog), Box<dyn Error>> {
-    let (_lock, mut catalog) = locked_catalog(path, fallback)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    let compiled = catalog_commands_with_send_cap(&mut catalog, send_cap, now)?;
-    if compiled.preparation.catalog_changed {
-        catalog.save_atomic(path, now.max(1))?;
-    }
+) -> Result<(Arc<Catalog>, CompiledCatalog), Box<dyn Error>> {
+    let (_lock, catalog) = locked_catalog(path, fallback)?;
+    let mut catalog = Arc::new(catalog);
+    let compiled = prepare_catalog_for_runtime(path, &mut catalog, send_cap)?;
     Ok((catalog, compiled))
 }
 
 #[cfg(unix)]
+fn prepare_catalog_for_runtime(
+    path: &Path,
+    catalog: &mut Arc<Catalog>,
+    send_cap: usize,
+) -> Result<CompiledCatalog, Box<dyn Error>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let compiled = catalog_commands_with_send_cap(catalog, send_cap, now)?;
+    if compiled.preparation.catalog_changed {
+        catalog.save_atomic(path, now.max(1))?;
+    }
+    Ok(compiled)
+}
+
+#[cfg(unix)]
 fn catalog_commands_with_send_cap(
-    catalog: &mut Catalog,
+    catalog: &mut Arc<Catalog>,
     send_cap: usize,
     now: i64,
 ) -> Result<CompiledCatalog, Box<dyn Error>> {
@@ -4538,7 +4725,7 @@ fn catalog_commands_with_send_cap(
     let mut install_order = Vec::new();
     let mut group_commands = Vec::new();
     let mut skipped = 0_usize;
-    let name_bindings = r2o_catalog_name_binding_index(catalog);
+    let mut binding_scopes = r2o_catalog_binding_index(catalog);
     let mut unfit = HashMap::new();
     for (box_index, box_record) in catalog.boxes.iter().enumerate() {
         // C `box_injects_rst(b)`: примета коробки, не привязки.
@@ -4553,7 +4740,7 @@ fn catalog_commands_with_send_cap(
             {
                 continue;
             }
-            if r2o_newer_name_binding(catalog, &name_bindings, &unfit, binding) {
+            if r2o_newer_name_binding(catalog, &mut binding_scopes, &unfit, binding) {
                 continue;
             }
             if r2o_catalog_binding_is_weak(binding)
@@ -4748,16 +4935,19 @@ fn catalog_commands_with_send_cap(
             install_order.push(CatalogInstallOp::Command(commands.len() - 1));
         }
     }
-    // Keep the same selection order while borrowing the catalog immutably.
-    // A previously visited unfit binding stops suppressing older bindings.
+    // Сохраняем порядок выбора. Уже проверенная негодная привязка
+    // перестаёт скрывать более старые привязки.
     let catalog_changed = !unfit.is_empty();
-    let marked_at = now.max(1);
-    for ((box_index, binding_index), marked_mono) in unfit {
-        let record = &mut catalog.boxes[box_index];
-        let binding = &mut record.bindings[binding_index];
-        binding.recheck_since = Some(marked_at);
-        binding.recheck_mono = Some(marked_mono);
-        record.updated = marked_at;
+    if catalog_changed {
+        let marked_at = now.max(1);
+        let catalog = Arc::make_mut(catalog);
+        for ((box_index, binding_index), marked_mono) in unfit {
+            let record = &mut catalog.boxes[box_index];
+            let binding = &mut record.bindings[binding_index];
+            binding.recheck_since = Some(marked_at);
+            binding.recheck_mono = Some(marked_mono);
+            record.updated = marked_at;
+        }
     }
     if let Some(domain_state) = &catalog.domain_state {
         let plans_by_id = r2o_index_enabled_plans(
@@ -4860,8 +5050,8 @@ fn catalog_commands_with_send_cap(
                     transport: 6,
                     family,
                     shape,
-                    probe_path: binding.probe_path.clone(),
-                    ech_origin: binding.ech_origin.clone(),
+                    probe_path: binding.probe_path.as_ref().to_owned(),
+                    ech_origin: binding.ech_origin.as_ref().to_owned(),
                 };
                 let Some(group) = domain_state.match_domain(&name, &key) else {
                     continue;
@@ -5044,7 +5234,7 @@ fn r2o_discovery_delete_commands(
 
 #[cfg(unix)]
 fn r2o_catalog_mark_flow_unfit(
-    catalog: &mut Catalog,
+    catalog: &mut Arc<Catalog>,
     target: &r2o_controller::discovery::DiscoveryTarget,
     plan_id: &[u8; 16],
     tcp_profile: u8,
@@ -5054,8 +5244,9 @@ fn r2o_catalog_mark_flow_unfit(
     let marked_at = now.max(1);
     let mut marked = 0;
     let mut waiting = 0;
-    for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
+    for box_index in 0..catalog.boxes.len() {
+        for binding_index in 0..catalog.boxes[box_index].bindings.len() {
+            let binding = &catalog.boxes[box_index].bindings[binding_index];
             if !binding.enabled
                 || binding.kind != "name"
                 || binding.target != target.host
@@ -5086,6 +5277,8 @@ fn r2o_catalog_mark_flow_unfit(
                 waiting += 1;
                 continue;
             }
+            let box_record = &mut Arc::make_mut(catalog).boxes[box_index];
+            let binding = &mut box_record.bindings[binding_index];
             binding.recheck_since = Some(marked_at);
             binding.recheck_mono = Some(std::time::Instant::now());
             box_record.updated = marked_at;
@@ -5184,7 +5377,7 @@ fn r2o_target_confirmed_probe_path(
                 best
             }
         })
-        .map(|binding| binding.probe_path.clone())
+        .map(|binding| binding.probe_path.as_ref().to_owned())
 }
 
 #[cfg(unix)]
@@ -5207,7 +5400,7 @@ fn r2o_store_confirmed_probe_path(
                 }) == target.family
                 && binding.shape == target.shape
             {
-                binding.probe_path = path.to_owned();
+                binding.probe_path = path.into();
             }
         }
     }
@@ -5238,7 +5431,7 @@ fn r2o_store_confirmed_ech_origin(
                 }) == target.family
                 && binding.shape == target.shape
             {
-                binding.ech_origin = origin.to_owned();
+                binding.ech_origin = origin.into();
             }
         }
     }
@@ -6123,7 +6316,7 @@ fn matching_domain_recovery_candidates(
                         && group_shape_fits(binding.shape, observation.key.shape)
                         && group_path(binding.transport, &binding.probe_path)
                             == group_path(observation.key.transport, &observation.key.probe_path)
-                        && binding.ech_origin == observation.key.ech_origin
+                        && binding.ech_origin.as_ref() == observation.key.ech_origin
                 });
                 if !confirmed
                     || candidates
@@ -20372,9 +20565,9 @@ impl DiscoveryWorker {
                                         || binding.family == 0 && target.family == 4)
                                     && !binding.ech_origin.is_empty()
                             })
-                            .map(|binding| binding.ech_origin.clone())
+                            .map(|binding| binding.ech_origin.as_ref())
                     })
-                    .filter(|witness| !challenged.contains(witness));
+                    .filter(|witness| !challenged.iter().any(|name| name == witness));
                 let resolve_for_target = |witness: &str| {
                     let context = dns?;
                     r2o_discovery_resolve_ech_witness_cached(
@@ -20388,20 +20581,14 @@ impl DiscoveryWorker {
                     .flatten()
                 };
                 let known_origin_config = known_ech_origin
-                    .as_deref()
                     .filter(|witness| *witness != target.host)
                     .and_then(resolve_for_target);
                 let direct_ech_config = known_origin_config
                     .is_none()
                     .then(|| resolve_for_target(&target.host))
                     .flatten()
-                    // D2O (core/sched.c, ветка «настоящий ECH без своего
-                    // свидетеля»): если HTTPS RR имени несёт ECH-конфигурацию
-                    // с public_name, равным самому имени, то имя снаружи —
-                    // это public_name, а не origin. Обычным приветствием
-                    // такого имени не меряем: повторяем байты клиента
-                    // (ech_replay), иначе зонды уходят на несуществующий
-                    // «сайт» внешнего имени (cloudflare-ech.com).
+                    // При совпадении public_name с именем из ClientHello зонд
+                    // повторяет байты клиента, чтобы проверить тот же ECH-обмен.
                     .filter(|config| r2o_ech_direct_config_usable(&target, config));
                 let ech_configuration_proven =
                     direct_ech_config.is_some() || known_origin_config.is_some();
@@ -28222,61 +28409,31 @@ fn read_optional_frame(stream: &mut impl std::io::Read) -> std::io::Result<Optio
     }))
 }
 
-/// Poll(0);
-/// `POLLNVAL` → EBADF/-1, `POLLHUP|POLLERR` → 1, иначе 0; EINTR повторяется.
-#[cfg(unix)]
-fn r2o_link_peer_closed(fd: libc::c_int) -> std::io::Result<bool> {
-    if fd < 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
-    }
-    let mut descriptor = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if result == 0 {
-            return Ok(false);
-        }
-        if descriptor.revents & libc::POLLNVAL != 0 {
-            return Err(std::io::Error::from_raw_os_error(libc::EBADF));
-        }
-        return Ok(descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0);
-    }
-}
-
 #[cfg(all(unix, test))]
 fn wait_for_control_frame(
     socket: &std::os::unix::net::UnixStream,
     timeout: std::time::Duration,
 ) -> std::io::Result<bool> {
-    wait_for_control_or_worker(socket, timeout, None)
+    use std::os::fd::AsRawFd;
+
+    wait_for_control_or_worker(socket.as_raw_fd(), timeout, None)
 }
 
 #[cfg(unix)]
 fn wait_for_control_or_worker(
-    socket: &std::os::unix::net::UnixStream,
+    fd: std::os::fd::RawFd,
     timeout: std::time::Duration,
     wake: Option<&std::os::unix::net::UnixDatagram>,
 ) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
 
-    // Закрытый/испорченный дескриптор виден до блокирующего poll.
-    if r2o_link_peer_closed(socket.as_raw_fd())? {
-        return Ok(true);
+    if fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
     }
     let started = std::time::Instant::now();
     let mut descriptors = [
         libc::pollfd {
-            fd: socket.as_raw_fd(),
+            fd,
             events: libc::POLLIN,
             revents: 0,
         },
@@ -28300,8 +28457,12 @@ fn wait_for_control_or_worker(
             )
         };
         if result > 0 {
-            if descriptors[0].revents & libc::POLLNVAL != 0 {
+            let control_events = descriptors[0].revents;
+            if control_events & libc::POLLNVAL != 0 {
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if control_events & (libc::POLLHUP | libc::POLLERR) != 0 {
+                return Ok(true);
             }
             if descriptors[1].revents & libc::POLLIN != 0
                 && let Some(wake) = wake
@@ -28309,9 +28470,7 @@ fn wait_for_control_or_worker(
                 let _ = wake.recv(&mut [0]);
                 return Ok(false);
             }
-            return Ok(
-                descriptors[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0,
-            );
+            return Ok(control_events & libc::POLLIN != 0);
         }
         if result == 0 {
             return Ok(false);
@@ -28354,6 +28513,7 @@ impl ControlInput {
         wake: Option<&std::os::unix::net::UnixDatagram>,
     ) -> std::io::Result<ControlRead> {
         use std::io::{Error, ErrorKind, Read};
+        use std::os::fd::AsRawFd;
         let started = std::time::Instant::now();
         loop {
             if self.0.len() >= 4 {
@@ -28375,7 +28535,7 @@ impl ControlInput {
 
             let remaining = timeout.saturating_sub(started.elapsed());
             if !timeout.is_zero() && remaining.is_zero()
-                || !wait_for_control_or_worker(socket, remaining, wake)?
+                || !wait_for_control_or_worker(socket.as_raw_fd(), remaining, wake)?
             {
                 return Ok(ControlRead::Pending);
             }
@@ -28916,8 +29076,8 @@ impl ControlClient {
         Self::handshake(socket)
     }
 
-    /// Подключение демона `--serve`: C `d2kc main` разделяет отказ канала и
-    /// отказ приветствия, поэтому и тексты разные.
+    /// При подключении `--serve` отдельно сообщаем об ошибке сокета
+    /// и об ошибке приветствия датапата.
     fn connect_serve(path: PathBuf) -> Result<Self, Box<dyn Error>> {
         let socket = r2o_core::control::r2o_link_open(&path)
             .map_err(|error| format!("связь с датапатом {}: {error}", path.display()))?;
@@ -29369,7 +29529,7 @@ impl ControlClient {
         &mut self,
         trial: R2oVoiceTrialContext,
         proof: &r2o_core::control::R2oVoiceProofEvent,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -29416,7 +29576,7 @@ impl ControlClient {
             .map_err(|error| format!("не удалось сохранить голосовую привязку: {error}"))?;
         let plan_id = if endpoint_scoped {
             r2o_controller::voice_discovery::r2o_save_confirmed_voice_endpoint_binding(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 trial.target.server,
                 &trial.plan_text,
                 now,
@@ -29424,7 +29584,7 @@ impl ControlClient {
             )
         } else if address_scoped {
             r2o_controller::voice_discovery::r2o_save_confirmed_voice_binding(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 *trial.target.server.ip(),
                 &trial.plan_text,
                 now,
@@ -29432,7 +29592,7 @@ impl ControlClient {
             )
         } else {
             r2o_controller::voice_discovery::r2o_save_confirmed_voice_name_binding(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 &trial.plan_text,
                 now,
                 verified_by,
@@ -29508,7 +29668,7 @@ impl ControlClient {
     fn confirm_stun_endpoint(
         &mut self,
         server: std::net::SocketAddr,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         path: &Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -29526,7 +29686,12 @@ impl ControlClient {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let mut updated = previous;
-        let id = add_confirmed_stun_endpoint_binding(&mut updated, server, STUN_ADDRESS_PLAN, now)?;
+        let id = add_confirmed_stun_endpoint_binding(
+            Arc::make_mut(&mut updated),
+            server,
+            STUN_ADDRESS_PLAN,
+            now,
+        )?;
         let text = &updated
             .boxes
             .iter()
@@ -29626,7 +29791,7 @@ impl ControlClient {
     fn confirm_plain_dns_route(
         &mut self,
         endpoint: PlainDnsEndpoint,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         path: &Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<PlainDnsRoute, Box<dyn Error>> {
@@ -29638,7 +29803,7 @@ impl ControlClient {
             .as_secs() as i64;
         let query_len = plain_dns_wire_length(endpoint.transport);
         let plan = plain_dns_address_plan(endpoint.transport, query_len);
-        add_confirmed_dns_endpoint(&mut updated, endpoint, &plan, query_len, now)?;
+        add_confirmed_dns_endpoint(Arc::make_mut(&mut updated), endpoint, &plan, query_len, now)?;
         let (binding, plan) = confirmed_dns_endpoint(&updated, endpoint)
             .filter(|(binding, _)| binding.dns_query_bytes == query_len)
             .ok_or("подтверждённая привязка DNS отсутствует")?;
@@ -29657,7 +29822,7 @@ impl ControlClient {
         &mut self,
         endpoint: PlainDnsEndpoint,
         route: PlainDnsRoute,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         path: &Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -29672,7 +29837,7 @@ impl ControlClient {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        for binding in updated
+        for binding in Arc::make_mut(&mut updated)
             .boxes
             .iter_mut()
             .flat_map(|record| &mut record.bindings)
@@ -29688,13 +29853,13 @@ impl ControlClient {
 
     fn watch_events(
         &mut self,
-        discovery: Option<(Catalog, PathBuf, Option<u32>)>,
+        discovery: Option<(Arc<Catalog>, PathBuf, Option<u32>)>,
         https_cache_path: Option<PathBuf>,
         https_probe_mark: Option<u32>,
         // CLI `--mark`: метка verifier-зондов (C `s->mark`). Не путать с
         // measurement-меткой из `discovery.2`.
         confirm_mark: Option<u32>,
-        mut live_catalog: Option<(Catalog, PathBuf)>,
+        mut live_catalog: Option<LiveCatalog>,
         explicit_live_path: Option<PathBuf>,
         mut active_groups: HashSet<r2o_controller::live::LiveGroupKey>,
         initial_catalog_sync: Option<CompiledCatalog>,
@@ -29773,7 +29938,7 @@ impl ControlClient {
         let network_whitelist_updates = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let catalog_snapshot = discovery
             .as_ref()
-            .map(|(catalog, _, _)| Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone()))));
+            .map(|(catalog, _, _)| Arc::new(std::sync::Mutex::new(Arc::clone(catalog))));
         let mut catalog_persistence =
             discovery
                 .as_ref()
@@ -29987,7 +30152,7 @@ impl ControlClient {
         let live_path = explicit_live_path.or_else(|| {
             live_catalog
                 .as_ref()
-                .map(|(_, path)| path.with_file_name("live.json"))
+                .map(|live| live.path.with_file_name("live.json"))
         });
         let secondary_diagnostics =
             (no_diagnostics && ipv6 == Some(true)) || (!no_diagnostics && dns_family == Some(6));
@@ -29996,7 +30161,7 @@ impl ControlClient {
         } else {
             live_catalog
                 .as_ref()
-                .and_then(|(_, path)| path.parent())
+                .and_then(|live| live.path.parent())
                 .or_else(|| live_path.as_deref().and_then(std::path::Path::parent))
                 .map(|state_dir| {
                     let install_root = state_dir.parent().unwrap_or(state_dir);
@@ -30157,11 +30322,16 @@ impl ControlClient {
                 });
                 if groups_expire_due {
                     groups_expired_at = Some(std::time::Instant::now());
-                    if let Some((_, catalog, _, _)) = &mut discovery {
-                        let dropped = catalog
+                    const MAX_FAILURE_AGE: i64 = 7 * 86400;
+                    if let Some((_, catalog, _, _)) = &mut discovery
+                        && catalog.domain_state.as_ref().is_some_and(|state| {
+                            state.has_expired_failures(dns_wall_now, MAX_FAILURE_AGE)
+                        })
+                    {
+                        let dropped = Arc::make_mut(catalog)
                             .domain_state
                             .as_mut()
-                            .map(|state| state.expire_failures(dns_wall_now, 7 * 86400))
+                            .map(|state| state.expire_failures(dns_wall_now, MAX_FAILURE_AGE))
                             .unwrap_or(0);
                         if dropped > 0 {
                             pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
@@ -30226,7 +30396,11 @@ impl ControlClient {
                         let catalog = discovery
                             .as_ref()
                             .map(|(_, catalog, _, _)| catalog)
-                            .or_else(|| live_catalog.as_ref().map(|(catalog, _)| catalog));
+                            .or_else(|| {
+                                live_catalog
+                                    .as_ref()
+                                    .and_then(|live| live.fallback.as_ref())
+                            });
                         let (workers_started, workers_joined, worker_start_failures) = discovery
                             .as_ref()
                             .map(|(worker, _, _, _)| worker.r2o_worker_counts())
@@ -30402,7 +30576,7 @@ impl ControlClient {
                             http_queue_alloc_failures: http_search
                                 .as_ref()
                                 .map_or(0, HttpSearchWorker::queue_alloc_failures),
-                            catalog_bytes: catalog.map_or(0, Catalog::memory_bytes),
+                            catalog_bytes: catalog.map_or(0, |catalog| catalog.memory_bytes()),
                             snapshot_bytes: snapshot_payload_bytes,
                             cpu_usage_pct: measurements.cpu_usage_pct,
                             busiest_core_usage_pct: measurements.busiest_core_usage_pct,
@@ -30482,7 +30656,11 @@ impl ControlClient {
                             )?;
                         }
                         Some(compiled)
-                    } else if let Some((catalog, path)) = live_catalog.as_mut() {
+                    } else if let Some(LiveCatalog {
+                        path,
+                        fallback: Some(catalog),
+                    }) = live_catalog.as_mut()
+                    {
                         let compiled = catalog_commands_with_send_cap(catalog, send_cap, wall_now)?;
                         if compiled.preparation.catalog_changed {
                             catalog.save_atomic(path, wall_now.max(1))?;
@@ -30630,7 +30808,11 @@ impl ControlClient {
                     let catalog_snapshot = discovery
                         .as_ref()
                         .map(|(_, catalog, _, _)| catalog)
-                        .or_else(|| live_catalog.as_ref().map(|(catalog, _)| catalog));
+                        .or_else(|| {
+                            live_catalog
+                                .as_ref()
+                                .and_then(|live| live.fallback.as_ref())
+                        });
                     if let (Some(catalog), Some(writer)) = (catalog_snapshot, live_writer.as_ref())
                     {
                         let searches = discovery
@@ -30677,7 +30859,10 @@ impl ControlClient {
                                 )
                             })
                             .unwrap_or_default();
-                        if let Some((_, catalog_path)) = &live_catalog {
+                        if let Some(LiveCatalog {
+                            path: catalog_path, ..
+                        }) = &live_catalog
+                        {
                             let live_areas = installed_areas
                                 .iter()
                                 .map(|area| r2o_controller::live::LiveAreaState {
@@ -30700,8 +30885,8 @@ impl ControlClient {
                                     detail: area.detail.clone(),
                                 })
                                 .collect::<Vec<_>>();
-                            let result = r2o_controller::live::snapshot_with_areas_and_dns(
-                                catalog,
+                            let snapshot = r2o_controller::live::prepare_snapshot(
+                                Arc::clone(catalog),
                                 catalog_path,
                                 &active_groups,
                                 searches,
@@ -30711,26 +30896,18 @@ impl ControlClient {
                                 &dns_services.services,
                                 &dns_services.live,
                                 &dns_services.tasks,
-                            )
-                            .and_then(|mut value| {
-                                value["recipes"] = match outcome_stats.as_ref() {
-                                    Some(outcomes) => {
-                                        let snapshot = {
-                                            let outcomes = outcomes
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                            r2o_controller::live::ExperienceSnapshot::capture(
-                                                &outcomes,
-                                                r2o_outcome_wall_time(),
-                                            )
-                                        };
-                                        snapshot.into_json(catalog)
-                                    }
-                                    None => r2o_controller::live::recipes_disabled(),
-                                };
-                                value["dns_source_status"] = serde_json::json!(dns_source_status);
-                                writer.publish(value)
+                            );
+                            let dns_status = serde_json::json!(dns_source_status);
+                            let experience = outcome_stats.as_ref().map(|outcomes| {
+                                let outcomes = outcomes
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                r2o_controller::live::ExperienceSnapshot::capture(
+                                    &outcomes,
+                                    r2o_outcome_wall_time(),
+                                )
                             });
+                            let result = writer.publish_live(snapshot, experience, dns_status);
                             if let Err(error) = result {
                                 eprintln!("живое состояние панели не записано: {error}");
                             }
@@ -33432,7 +33609,9 @@ impl ControlClient {
                                 if r2o_late_rx_is_covered_by_catalog(
                                     &input,
                                     event.planned,
-                                    discovery.as_ref().map(|(_, catalog, _, _)| catalog),
+                                    discovery
+                                        .as_ref()
+                                        .map(|(_, catalog, _, _)| catalog.as_ref()),
                                 ) =>
                             {
                                 println!(
@@ -33529,7 +33708,9 @@ impl ControlClient {
                                 if r2o_late_rx_is_covered_by_catalog(
                                     &input,
                                     event.planned,
-                                    discovery.as_ref().map(|(_, catalog, _, _)| catalog),
+                                    discovery
+                                        .as_ref()
+                                        .map(|(_, catalog, _, _)| catalog.as_ref()),
                                 ) =>
                             {
                                 println!(
@@ -33633,7 +33814,9 @@ impl ControlClient {
                                 if r2o_late_rx_is_covered_by_catalog(
                                     &input,
                                     event.planned,
-                                    discovery.as_ref().map(|(_, catalog, _, _)| catalog),
+                                    discovery
+                                        .as_ref()
+                                        .map(|(_, catalog, _, _)| catalog.as_ref()),
                                 ) =>
                             {
                                 println!(
@@ -33800,8 +33983,8 @@ impl ControlClient {
                                 if revoked {
                                     if let Some(worker) = http_search.as_ref() {
                                         worker.record_repeat_path(&target, &response.path);
-                                        // C `d2k_httpsearch_bound_failure`:
-                                        // живой отказ запоминается до отзыва.
+                                        // Сохраняем отказ отозванной HTTP-привязки,
+                                        // чтобы учесть его при следующем поиске.
                                         if let Some(key) = live_failure_key {
                                             let _ = worker.remember_live_failure(
                                                 &target.host,
@@ -34171,7 +34354,7 @@ impl ControlClient {
                                 .as_secs() as i64;
                             let mut updated = previous;
                             r2o_controller::raw_discovery::save_confirmed(
-                                &mut updated,
+                                Arc::make_mut(&mut updated),
                                 confirmed,
                                 wall,
                             )?;
@@ -34630,8 +34813,8 @@ impl ControlClient {
                             group.suffix, group.plan_id, target.host
                         );
                     } else {
-                        // As in d2o, HELLO is only remembered. A search starts
-                        // when a separate SUSPECT event confirms a failure.
+                        // Событие HELLO сохраняет снимок ClientHello.
+                        // Поиск запускается при подтверждённом подозрении.
                         println!(
                             "ClientHello для {} сохранён; Discovery ждёт подтверждённого подозрения",
                             target.host
@@ -34713,9 +34896,9 @@ impl ControlClient {
         // текущий замер до конца.
         r2o_controller::classify::r2o_detect_stop_all();
         if let Some((worker, mut catalog, path, _)) = discovery.take() {
-            // C `d2k_sched_free` отчитывается о shutdown синхронно. В Rust
-            // отчёты копятся в `pending_reports`, а главный цикл после Drop
-            // уже не крутится: вычитываем их здесь, иначе события теряются.
+            // После остановки работника главный цикл уже не читает очередь.
+            // Сохраняем очередь и выгружаем отчёты из `pending_reports`
+            // после завершения фоновых задач.
             let shutdown_searches = std::sync::Arc::clone(&worker.searches);
             drop(worker);
             if let (Some(persistence), Some(outcomes)) =
@@ -34783,7 +34966,7 @@ impl ControlClient {
         worker: &mut R2oFamilyRecoveryWorker,
         http_worker: Option<&HttpSearchWorker>,
         quic_worker: Option<&R2oQuicDiscoveryWorker>,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -34818,7 +35001,7 @@ impl ControlClient {
     fn r2o_stop_quic_discovery(
         &mut self,
         worker: &mut R2oQuicDiscoveryWorker,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -35206,7 +35389,7 @@ impl ControlClient {
     fn r2o_install_syn_probe(
         &mut self,
         event: &r2o_core::control::R2oTcpSynEvent,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
         pending: &mut Vec<R2oSynProbe>,
@@ -35301,7 +35484,7 @@ impl ControlClient {
     fn service_http_search_command(
         &mut self,
         command: HttpSearchCommand,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -35816,7 +35999,7 @@ impl ControlClient {
     fn r2o_handle_legacy_suspect(
         &mut self,
         event: &r2o_core::control::LegacySuspectEvent,
-        discovery: &mut Option<(DiscoveryWorker, Catalog, PathBuf, Option<u32>)>,
+        discovery: &mut Option<(DiscoveryWorker, Arc<Catalog>, PathBuf, Option<u32>)>,
         tcp_hello_names: &R2oTcpHelloCache,
         clean_handshakes: &R2oCleanHandshakeCache,
     ) {
@@ -36044,7 +36227,7 @@ impl ControlClient {
         &self,
         event: &r2o_core::control::LegacyExchangeEvent,
         recent_tcp_names: &R2oRecentTcpNameCache,
-        discovery: &mut Option<(DiscoveryWorker, Catalog, PathBuf, Option<u32>)>,
+        discovery: &mut Option<(DiscoveryWorker, Arc<Catalog>, PathBuf, Option<u32>)>,
         clean_handshakes: &mut R2oCleanHandshakeCache,
     ) {
         let now = std::time::Instant::now();
@@ -36358,8 +36541,8 @@ impl ControlClient {
             .and_then(|value| value.trim().parse::<u32>().ok())
             .unwrap_or(0);
         let plan_text = if let Some(text) = candidate.plan_text.as_deref() {
-            // Полный текст собран production `r2o_quic_compose_plan`
-            // (C `d2k_quic_compose_plan`/`arm_plan/split_plan_text`).
+            // Для уже собранного кандидата сохраняем программу
+            // и подставляем идентификатор этой пробы.
             r2o_controller::discovery::plan_text_for_trial(text, plan_id)?
         } else {
             let plan_id_text = plan_id
@@ -36621,8 +36804,8 @@ impl ControlClient {
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, Box<dyn Error>> {
         use r2o_controller::quic_replay::{QuicReplayProbe, r2o_quic_address_is_local};
 
-        // d2o's test harness explicitly enables local targets for loopback
-        // fixtures; production keeps its default `allow_local = false`.
+        // Локальные адреса разрешены для тестов и измерений
+        // подтверждённой области DNS.
         if !cfg!(test) && scoped_dns.is_none() && r2o_quic_address_is_local(server) {
             eprintln!(
                 "вердикт: {} — QUIC HTTP/3-проба пропущена: адрес {} локальный или не является публичной целью",
@@ -37840,7 +38023,7 @@ impl ControlClient {
         family: u8,
         server: std::net::SocketAddr,
         snapshot: &[u8],
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         cache: &mut R2oQuicDenyCache,
         mut persistence: Option<&mut R2oCatalogPersistence>,
@@ -37854,9 +38037,9 @@ impl ControlClient {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        let mut updated = previous.clone();
+        let mut updated = previous;
         let mut marked = 0;
-        for record in &mut updated.boxes {
+        for record in &mut Arc::make_mut(&mut updated).boxes {
             for binding in &mut record.bindings {
                 let transport = if binding.transport == 0 {
                     6
@@ -37956,7 +38139,7 @@ impl ControlClient {
         plan_text: &str,
         candidate_name: &str,
         proof: R2oQuicConfirmProof,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -38037,21 +38220,21 @@ impl ControlClient {
         let saved_probe_path = if probe_path == "/" { "" } else { probe_path };
         let saved_plan_id = if endpoint_binding {
             r2o_controller::discovery::add_confirmed_quic_endpoint_binding(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 server,
                 plan_text,
                 now,
             )
         } else if address_binding {
             r2o_controller::discovery::add_confirmed_quic_address_binding(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 server.ip(),
                 plan_text,
                 now,
             )
         } else {
             r2o_controller::discovery::add_confirmed_quic_name_binding(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 host,
                 family,
                 saved_probe_path,
@@ -38150,13 +38333,13 @@ impl ControlClient {
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
         owner: HttpSearchOwnedBinding,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<bool, Box<dyn Error>> {
         let (_lock, previous) =
             locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
-        let mut updated = previous.clone();
+        let mut updated = previous;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
@@ -38165,7 +38348,7 @@ impl ControlClient {
             | HttpSearchOwnedBinding::Pending { plan_id, .. } => plan_id,
         };
         if !r2o_controller::discovery::revoke_http_search_binding(
-            &mut updated,
+            Arc::make_mut(&mut updated),
             target,
             plan_id,
             now,
@@ -38254,18 +38437,18 @@ impl ControlClient {
         &mut self,
         response: &r2o_core::control::HttpResponseEvent,
         target: &r2o_controller::discovery::DiscoveryTarget,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<bool, Box<dyn Error>> {
         let (_lock, previous) =
             locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
-        let mut updated = previous.clone();
+        let mut updated = previous;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         if !r2o_controller::discovery::revoke_http_response_binding(
-            &mut updated,
+            Arc::make_mut(&mut updated),
             response,
             target,
             now,
@@ -38309,7 +38492,7 @@ impl ControlClient {
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
         key: &str,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -38322,9 +38505,13 @@ impl ControlClient {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let mut updated = previous.clone();
-        let plan_id =
-            r2o_controller::discovery::add_measured_binding(&mut updated, target, &text, now)
-                .map_err(|error| format!("не удалось подготовить HTTP-план: {error}"))?;
+        let plan_id = r2o_controller::discovery::add_measured_binding(
+            Arc::make_mut(&mut updated),
+            target,
+            &text,
+            now,
+        )
+        .map_err(|error| format!("не удалось подготовить HTTP-план: {error}"))?;
         let saved = updated
             .boxes
             .iter()
@@ -38399,22 +38586,25 @@ impl ControlClient {
         catalog_path: &std::path::Path,
         input: u8,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
-        self.apply_discovery_outcome_with_input_and_persistence(
+        let mut shared = Arc::new(std::mem::take(catalog));
+        let result = self.apply_discovery_outcome_with_input_and_persistence(
             outcome,
-            catalog,
+            &mut shared,
             catalog_path,
             input,
             None,
             None,
             &mut false,
             None,
-        )
+        );
+        *catalog = Arc::unwrap_or_clone(shared);
+        result
     }
 
     fn apply_family_recovery_candidate(
         &mut self,
         outcome: &R2oFamilyRecoveryOutcome,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
@@ -38487,7 +38677,7 @@ impl ControlClient {
     fn apply_discovery_outcome_with_input_and_persistence(
         &mut self,
         mut outcome: DiscoveryOutcome,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         input: u8,
         has_timestamp: Option<bool>,
@@ -38518,8 +38708,13 @@ impl ControlClient {
             // C `budget_cut_reject` сравнивает `record_shape(t)` — форму
             // провода, а не базовую форму цели.
             let shape = r2o_plan_wire_shape(outcome.target.shape, has_timestamp);
-            let marked =
-                r2o_budget_cut_reject(&mut updated, &outcome.target, &plan_id, shape, transport);
+            let marked = r2o_budget_cut_reject(
+                Arc::make_mut(&mut updated),
+                &outcome.target,
+                &plan_id,
+                shape,
+                transport,
+            );
             let successes = updated
                 .boxes
                 .iter()
@@ -38584,7 +38779,7 @@ impl ControlClient {
     fn apply_confirmed_discovery_outcome(
         &mut self,
         outcome: DiscoveryOutcome,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &Path,
         input: u8,
         has_timestamp: Option<bool>,
@@ -38657,7 +38852,7 @@ impl ControlClient {
         let mut updated = previous;
         let plan_id =
             r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 &binding_target,
                 &source_text,
                 now,
@@ -38679,18 +38874,38 @@ impl ControlClient {
         {
             // C `verify_confirm` пишет измеренный путь в привязку после
             // `bind_confirmed`; подтверждённый путь переживает рестарт.
-            r2o_store_confirmed_probe_path(&mut updated, &binding_target, &plan_id, path);
+            r2o_store_confirmed_probe_path(
+                Arc::make_mut(&mut updated),
+                &binding_target,
+                &plan_id,
+                path,
+            );
         }
         if let Some(origin) = ech_origin.as_deref() {
-            r2o_store_confirmed_ech_origin(&mut updated, &binding_target, &plan_id, origin);
+            r2o_store_confirmed_ech_origin(
+                Arc::make_mut(&mut updated),
+                &binding_target,
+                &plan_id,
+                origin,
+            );
         }
-        r2o_store_confirmed_budget(&mut updated, &binding_target, &plan_id, budget_mark);
+        r2o_store_confirmed_budget(
+            Arc::make_mut(&mut updated),
+            &binding_target,
+            &plan_id,
+            budget_mark,
+        );
         if let Some(verified_by) = verified_by {
-            r2o_store_confirmed_verified_by(&mut updated, &binding_target, &plan_id, verified_by);
+            r2o_store_confirmed_verified_by(
+                Arc::make_mut(&mut updated),
+                &binding_target,
+                &plan_id,
+                verified_by,
+            );
         }
         if group_block_proven
             && let Err(error) = r2o_group_record_confirmed(
-                &mut updated,
+                Arc::make_mut(&mut updated),
                 &binding_target,
                 &plan_id,
                 binding_target.shape,
@@ -38837,7 +39052,7 @@ impl ControlClient {
 
     fn r2o_apply_quic_direct_clears(
         &mut self,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         mut persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<bool, Box<dyn Error>> {
@@ -38865,7 +39080,7 @@ impl ControlClient {
     fn apply_discovery_direct_clear(
         &mut self,
         target: &r2o_controller::discovery::DiscoveryTarget,
-        catalog: &mut Catalog,
+        catalog: &mut Arc<Catalog>,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
@@ -38876,7 +39091,7 @@ impl ControlClient {
             .as_secs() as i64;
         let mut updated = previous.clone();
         let result = r2o_controller::discovery::update_direct_clear_bindings(
-            &mut updated,
+            Arc::make_mut(&mut updated),
             target,
             now,
             std::time::Instant::now(),
@@ -38888,7 +39103,12 @@ impl ControlClient {
         let group_recorded = if meta.is_some_and(|meta| meta.rx_direct_complete) {
             let probe_path =
                 r2o_target_confirmed_probe_path(&updated, target).unwrap_or_else(|| "/".to_owned());
-            match r2o_group_record_direct_clear(&mut updated, target, &probe_path, now) {
+            match r2o_group_record_direct_clear(
+                Arc::make_mut(&mut updated),
+                target,
+                &probe_path,
+                now,
+            ) {
                 Ok(recorded) => recorded,
                 Err(error) => {
                     eprintln!(
@@ -39154,9 +39374,9 @@ fn r2o_sched_set_send_cap(send_cap: &AtomicUsize, send_maxlen: usize) {
     send_cap.store(send_maxlen, Ordering::Relaxed);
 }
 
-/// Вычитать накопленные диагностические отчёты после Drop воркера.
-/// C `d2k_sched_free` вызывает callback синхронно; в Rust отчёты `shutdown`
-/// лежат в `pending_reports`, и на выходе главный цикл их уже не вычитывает.
+/// Вычитать диагностические отчёты после остановки работника.
+/// Отчёты `shutdown` остаются в `pending_reports` после того,
+/// как главный цикл завершил обработку событий.
 #[cfg(unix)]
 fn r2o_write_pending_diagnostic_reports<F: FnMut(serde_json::Value)>(
     searches: &std::sync::Mutex<R2oDiscoverySearches>,
@@ -43346,7 +43566,7 @@ mod tests {
             http_search_started: Default::default(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let mut confirmed = false;
         client
             .apply_discovery_outcome_with_input_and_persistence(
@@ -43384,7 +43604,7 @@ mod tests {
             volume_box_id: None,
             retry_after: None,
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let mut confirmed = false;
         client
             .apply_discovery_outcome_with_input_and_persistence(
@@ -43710,23 +43930,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn link_peer_closed_matches_c() {
+    fn control_poll_reports_closed_peer_before_worker_wake() {
         use std::os::fd::AsRawFd;
+        use std::time::Duration;
 
-        assert!(super::r2o_link_peer_closed(-1).is_err());
+        let timeout = Duration::ZERO;
+        assert!(super::wait_for_control_or_worker(-1, timeout, None).is_err());
 
         let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let fd = stream.as_raw_fd();
-        assert_eq!(super::r2o_link_peer_closed(fd).unwrap(), false);
+        assert!(!super::wait_for_control_or_worker(fd, timeout, None).unwrap());
+        let (wake, worker) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        worker.send(b"x").unwrap();
+        assert!(!super::wait_for_control_or_worker(fd, timeout, Some(&wake)).unwrap());
+        assert_eq!(
+            wake.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        worker.send(b"x").unwrap();
         drop(peer);
-        assert_eq!(super::r2o_link_peer_closed(fd).unwrap(), true);
+        assert!(super::wait_for_control_or_worker(fd, timeout, Some(&wake)).unwrap());
+        assert_eq!(wake.recv(&mut [0]).unwrap(), 1);
 
         // Закрытый дескриптор: poll(0) даёт POLLNVAL → EBADF.
         let extra = std::os::unix::net::UnixStream::pair().unwrap().0;
         let extra_fd = extra.as_raw_fd();
         std::mem::forget(extra);
         assert_eq!(unsafe { libc::close(extra_fd) }, 0);
-        assert!(super::r2o_link_peer_closed(extra_fd).is_err());
+        assert_eq!(
+            super::wait_for_control_or_worker(extra_fd, timeout, None)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
     }
 
     #[cfg(unix)]
@@ -43966,8 +44203,14 @@ mod tests {
             ..Catalog::default()
         };
         super::r2o_store_confirmed_probe_path(&mut catalog, &target, &plan_id, "/public/site.css");
-        assert_eq!(catalog.boxes[0].bindings[0].probe_path, "/public/site.css");
-        assert_eq!(catalog.boxes[0].bindings[1].probe_path, "/legacy.css");
+        assert_eq!(
+            catalog.boxes[0].bindings[0].probe_path.as_ref(),
+            "/public/site.css"
+        );
+        assert_eq!(
+            catalog.boxes[0].bindings[1].probe_path.as_ref(),
+            "/legacy.css"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -46451,7 +46694,7 @@ mod tests {
             http_search_started: Default::default(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let mut confirmed = false;
         let rejected_path = work.join("x".repeat(240)).join("catalog.json");
         std::fs::create_dir(rejected_path.parent().unwrap()).unwrap();
@@ -46491,8 +46734,8 @@ mod tests {
             .find(|binding| binding.target == target.host)
             .unwrap();
         assert_eq!(binding.budget, super::R2O_CAT_BUDGET_PASSED);
-        assert_eq!(binding.probe_path, "/main.css");
-        assert_eq!(binding.ech_origin, "edge.example");
+        assert_eq!(binding.probe_path.as_ref(), "/main.css");
+        assert_eq!(binding.ech_origin.as_ref(), "edge.example");
         assert_eq!(binding.shape, SHAPE_MODERN);
         let state = catalog.domain_state.as_ref().unwrap();
         assert_eq!(state.observations.len(), 1);
@@ -46525,7 +46768,7 @@ mod tests {
             volume_box_id: None,
             retry_after: None,
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let mut confirmed = false;
         client
             .apply_discovery_outcome_with_input_and_persistence(
@@ -47211,7 +47454,7 @@ mod tests {
             http_search_started: Default::default(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let mut confirmed = false;
         client
             .apply_discovery_outcome_with_input_and_persistence(
@@ -48932,7 +49175,7 @@ mod tests {
             shape: SHAPE_MODERN,
             ..Binding::default()
         };
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             boxes: vec![BoxRecord {
                 id: "box".to_owned(),
                 updated: 50,
@@ -48945,7 +49188,7 @@ mod tests {
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
-        };
+        });
 
         assert_eq!(
             r2o_catalog_mark_flow_unfit(&mut catalog, &target, &plan_id, 0, 123),
@@ -49085,7 +49328,7 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         let catalog_path = work.join("catalog.json");
         Catalog::default().save_atomic(&catalog_path, 1).unwrap();
-        let mut catalog = Catalog::load(&catalog_path).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&catalog_path).unwrap());
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
             host: "example.com".into(),
@@ -49110,7 +49353,7 @@ mod tests {
             assert_eq!(frame.kind, COMMAND_SET_NAME_BOUND);
         });
         let started = Instant::now();
-        let snapshot = Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone())));
+        let snapshot = Arc::new(std::sync::Mutex::new(Arc::clone(&catalog)));
         let mut persistence = R2oCatalogPersistence::new(started, snapshot);
 
         client
@@ -49186,8 +49429,8 @@ mod tests {
             std::fs::create_dir(&work).unwrap();
             let catalog_path = work.join("catalog.json");
             Catalog::default().save_atomic(&catalog_path, 1).unwrap();
-            let mut catalog = Catalog::load(&catalog_path).unwrap();
-            let snapshot = Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone())));
+            let mut catalog = Arc::new(Catalog::load(&catalog_path).unwrap());
+            let snapshot = Arc::new(std::sync::Mutex::new(Arc::clone(&catalog)));
             let mut persistence = super::R2oCatalogPersistence::new(Instant::now(), snapshot);
             let target = DiscoveryTarget {
                 tcp_profile: 0,
@@ -49847,7 +50090,7 @@ mod tests {
             .insert(super::r2o_discovery_task_key(&target));
         let mut discovery = Some((
             worker,
-            catalog,
+            Arc::new(catalog),
             std::path::PathBuf::from("/tmp/catalog.json"),
             None,
         ));
@@ -49892,7 +50135,12 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::time::{Duration, Instant};
 
-        type DiscoveryState = Option<(DiscoveryWorker, Catalog, std::path::PathBuf, Option<u32>)>;
+        type DiscoveryState = Option<(
+            DiscoveryWorker,
+            Arc<Catalog>,
+            std::path::PathBuf,
+            Option<u32>,
+        )>;
 
         fn client_hello(host: &str) -> Vec<u8> {
             let host = host.as_bytes();
@@ -50078,7 +50326,7 @@ mod tests {
             };
             let mut discovery: DiscoveryState = Some((
                 worker,
-                initial_catalog,
+                Arc::new(initial_catalog),
                 std::path::PathBuf::from("/tmp/catalog.json"),
                 None,
             ));
@@ -50090,9 +50338,9 @@ mod tests {
                 let _ = dispatch(&first, &mut discovery, &hellos, &clean, false);
             }
             discovery.as_mut().unwrap().1 = if spec.catalog {
-                catalog()
+                Arc::new(catalog())
             } else {
-                Catalog::default()
+                Arc::new(Catalog::default())
             };
             {
                 let worker = &mut discovery.as_mut().unwrap().0;
@@ -50981,11 +51229,11 @@ mod tests {
             });
         }
         state.restore().unwrap();
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             domain_state: Some(state),
             ..Catalog::default()
-        };
-        catalog.boxes.push(r2o_controller::catalog::BoxRecord {
+        });
+        Arc::make_mut(&mut catalog).boxes.push(r2o_controller::catalog::BoxRecord {
             id: "auto-a0479".into(),
             plans: vec![r2o_controller::catalog::Plan {
                 id: plan_id.clone(),
@@ -51016,7 +51264,7 @@ mod tests {
             shape: SHAPE_ECH_TCP,
         };
 
-        let excluded = super::r2o_exclude_failed_group(&mut catalog, &target, 100)
+        let excluded = super::r2o_exclude_failed_group(Arc::make_mut(&mut catalog), &target, 100)
             .expect("группа должна быть исключена");
         assert_eq!(excluded.suffix, "discord.gg");
         let state = catalog.domain_state.as_ref().unwrap();
@@ -51753,7 +52001,7 @@ mod tests {
             ech_origin: String::new(),
         };
         let plan_id = "a0479da26d1df262779028a171882465".to_owned();
-        let mut catalog = Catalog {
+        let mut catalog = Arc::new(Catalog {
             boxes: vec![r2o_controller::catalog::BoxRecord {
                 id: "auto-a0479".into(),
                 plans: vec![r2o_controller::catalog::Plan {
@@ -51777,7 +52025,7 @@ mod tests {
                 ..Default::default()
             }],
             ..Catalog::default()
-        };
+        });
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
             host: "gateway.discord.gg".into(),
@@ -51785,10 +52033,10 @@ mod tests {
             family: 4,
             shape: SHAPE_ECH_TCP,
         };
-        let rejected = super::r2o_operator_reject_group(&mut catalog, &target, 10)
+        let rejected = super::r2o_operator_reject_group(Arc::make_mut(&mut catalog), &target, 10)
             .expect("exact-привязка должна дать операторский запрет без группы");
         assert_eq!(rejected.plan_id, plan_id);
-        let state = catalog.domain_state.as_mut().unwrap();
+        let state = Arc::make_mut(&mut catalog).domain_state.as_mut().unwrap();
         assert!(
             state
                 .observations
@@ -51907,10 +52155,12 @@ mod tests {
             super::encode_frame(command.kind, &command.body).unwrap()
         });
 
-        let mut catalog = Catalog::parse(include_bytes!(
-            "../tests/fixtures/catalog_sync_area_pending.json"
-        ))
-        .unwrap();
+        let mut catalog = Arc::new(
+            Catalog::parse(include_bytes!(
+                "../tests/fixtures/catalog_sync_area_pending.json"
+            ))
+            .unwrap(),
+        );
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
         let mut client = ControlClient::connect(socket_path.clone()).unwrap();
         let mut area_sequence = 0;
@@ -51978,10 +52228,12 @@ mod tests {
                 .unwrap();
             read_frame(&mut peer).unwrap().kind
         });
-        let mut catalog = Catalog::parse(include_bytes!(
-            "../tests/fixtures/catalog_sync_area_pending.json"
-        ))
-        .unwrap();
+        let mut catalog = Arc::new(
+            Catalog::parse(include_bytes!(
+                "../tests/fixtures/catalog_sync_area_pending.json"
+            ))
+            .unwrap(),
+        );
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
         let mut client = ControlClient::connect(socket_path.clone()).unwrap();
         let mut area_sequence = 0;
@@ -52069,7 +52321,7 @@ mod tests {
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 1).unwrap());
-        let mut catalog = Catalog::load(&migrated).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&migrated).unwrap());
         assert_eq!(catalog.domain_state.as_ref().unwrap().groups.len(), 1);
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 1).unwrap();
         let mut client = ControlClient::connect(socket_path.clone()).unwrap();
@@ -52090,7 +52342,7 @@ mod tests {
         assert_eq!(installed_areas.len(), 1);
         assert!(!installed_areas[0].confirmed);
 
-        let state = catalog.domain_state.as_mut().unwrap();
+        let state = Arc::make_mut(&mut catalog).domain_state.as_mut().unwrap();
         state.disabled = true;
         state.restore().unwrap();
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 2).unwrap();
@@ -52149,7 +52401,7 @@ mod tests {
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 1).unwrap());
-        let mut catalog = Catalog::load(&migrated).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&migrated).unwrap());
         assert_eq!(catalog.domain_state.as_ref().unwrap().groups.len(), 3);
 
         let socket_path = directory.join("control.sock");
@@ -52215,7 +52467,7 @@ mod tests {
         assert_eq!(installed_areas.len(), 3);
         assert_eq!(active_groups.len(), 3);
 
-        let state = catalog.domain_state.as_mut().unwrap();
+        let state = Arc::make_mut(&mut catalog).domain_state.as_mut().unwrap();
         state.disabled = true;
         state.restore().unwrap();
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 2).unwrap();
@@ -52280,7 +52532,7 @@ mod tests {
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 1).unwrap());
-        let mut catalog = Catalog::load(&migrated).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&migrated).unwrap());
         let compiled =
             super::catalog_commands_with_send_cap(&mut catalog, u16::MAX as usize, 1).unwrap();
 
@@ -52310,7 +52562,7 @@ mod tests {
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 100).unwrap());
-        let mut catalog = Catalog::load(&migrated).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&migrated).unwrap());
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100).unwrap();
         assert_eq!(compiled.commands.len(), 1);
         assert_eq!(
@@ -52398,7 +52650,7 @@ mod tests {
         )
         .unwrap();
         assert!(Catalog::import_donor_file(&donor, &migrated, 100).unwrap());
-        let mut catalog = Catalog::load(&migrated).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&migrated).unwrap());
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100).unwrap();
         assert_eq!(compiled.commands.len(), 9);
 
@@ -52660,7 +52912,7 @@ mod tests {
         };
 
         for (send_cap, should_fit) in [(1280, false), (1500, true), (0, true)] {
-            let mut catalog = fixture.clone();
+            let mut catalog = Arc::new(fixture.clone());
             let compiled =
                 super::catalog_commands_with_send_cap(&mut catalog, send_cap, 100).unwrap();
             let binding = &catalog.boxes[0].bindings[0];
@@ -56264,7 +56516,7 @@ mod tests {
         assert!(!gates.rx_direct_complete);
         super::r2o_discovery_meta_set(&target, gates.rx_direct_complete, SHAPE_QUIC);
         super::r2o_quic_direct_clear_enqueue(target.clone());
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         assert!(
             client
                 .r2o_apply_quic_direct_clears(&mut catalog, &catalog_path, None)
@@ -57802,9 +58054,102 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn r2o_http_plan_index_сохраняет_порядок_строк_и_точную_область() {
+        use r2o_controller::catalog::{BoxRecord, Plan};
+
+        let binding = |target: String, plan_id: &str, family: u8, confirmed: i64| Binding {
+            kind: "name".into(),
+            target,
+            plan_id: plan_id.into(),
+            family,
+            transport: 6,
+            shape: SHAPE_HTTP,
+            enabled: true,
+            confirmed,
+            ..Binding::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![
+                BoxRecord {
+                    plans: (0..70)
+                        .map(|index| Plan {
+                            id: format!("Plan-{index}"),
+                            text: candidate_text("split", None).unwrap(),
+                            ..Plan::default()
+                        })
+                        .chain([
+                            Plan {
+                                id: "invalid".into(),
+                                ..Plan::default()
+                            },
+                            Plan {
+                                id: "INVALID".into(),
+                                text: candidate_text("split", None).unwrap(),
+                                ..Plan::default()
+                            },
+                        ])
+                        .collect(),
+                    bindings: (0..70)
+                        .map(|index| {
+                            binding(
+                                format!("node-{index}.example"),
+                                &format!("PLAN-{index}"),
+                                4,
+                                10,
+                            )
+                        })
+                        .chain([binding("ignored-indexed.example".into(), "INVALID", 4, 40)])
+                        .collect(),
+                    ..BoxRecord::default()
+                },
+                BoxRecord {
+                    plans: vec![
+                        Plan {
+                            id: "shared".into(),
+                            text: candidate_text("disorder", None).unwrap(),
+                            ..Plan::default()
+                        },
+                        Plan {
+                            id: "invalid".into(),
+                            ..Plan::default()
+                        },
+                        Plan {
+                            id: "INVALID".into(),
+                            text: candidate_text("split", None).unwrap(),
+                            ..Plan::default()
+                        },
+                    ],
+                    bindings: vec![
+                        binding("NODE-0.EXAMPLE.".into(), "Shared", 4, 20),
+                        binding("node-0.example".into(), "shared", 6, 30),
+                        binding("ignored.example".into(), "invalid", 4, 40),
+                    ],
+                    ..BoxRecord::default()
+                },
+            ],
+            ..Catalog::default()
+        };
+        let records = super::r2o_http_plan_records(&catalog);
+        assert_eq!(records.len(), 71);
+        for (index, record) in records[..70].iter().enumerate() {
+            assert_eq!(record.host, format!("node-{index}.example"));
+            assert_eq!(record.family, 4);
+            assert_eq!(record.key, if index == 0 { "disorder" } else { "split" });
+            assert_eq!(record.wall, if index == 0 { 20 } else { 10 });
+        }
+        assert_eq!(records[70].host, "node-0.example");
+        assert_eq!(records[70].family, 6);
+        assert_eq!(records[70].key, "disorder");
+        assert_eq!(records[70].wall, 30);
+
+        catalog.boxes[1].bindings[0].enabled = false;
+        assert_eq!(super::r2o_http_plan_records(&catalog)[0].wall, 10);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn r2o_http_plans_round_trip_через_каталог() {
-        // C `hs_changed` → `d2k_httpsearch_save`: записи берутся из
-        // подтверждённых HTTP-привязок каталога, wall — `binding.confirmed`.
+        // Зеркало хранит подтверждённый ключ и время из привязки каталога.
         let id = [0x44_u8; 16];
         let text = r2o_controller::http_search::candidate_text("split", Some(&id)).unwrap();
         let plan_id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -59002,7 +59347,7 @@ mod tests {
             let _ = target;
             let path = work.join(format!("catalog-{applied_count}.json"));
             applied_count += 1;
-            let mut catalog = Catalog::default();
+            let mut catalog = Arc::new(Catalog::default());
             let mut confirmed = false;
             client
                 .apply_discovery_outcome_with_input_and_persistence(
@@ -59016,7 +59361,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            catalog
+            Arc::unwrap_or_clone(catalog)
         };
 
         let mut scenarios = Vec::new();
@@ -61027,7 +61372,12 @@ mod tests {
             )
             .unwrap();
             client
-                .service_http_search_command(cleanup, &mut Catalog::default(), Path::new(""), None)
+                .service_http_search_command(
+                    cleanup,
+                    &mut Arc::new(Catalog::default()),
+                    Path::new(""),
+                    None,
+                )
                 .unwrap();
             assert_eq!(read_frame(&mut peer).unwrap().kind, COMMAND_DEL_NAME_PROBE);
             assert_eq!(
@@ -61379,7 +61729,7 @@ mod tests {
             http_search_started: Default::default(),
             http_acknowledged_bindings: Default::default(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         assert!(
             client
                 .apply_family_recovery_candidate(&outcome, &mut catalog, &path, None)
@@ -61428,10 +61778,10 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let mut saved = Catalog::load(&path).unwrap();
+        let mut saved = Arc::new(Catalog::load(&path).unwrap());
         let binding = &saved.boxes[0].bindings[0];
         assert_eq!(binding.verified_by, super::R2O_VERBY_PROBE);
-        assert_eq!(binding.probe_path, "/main.css");
+        assert_eq!(binding.probe_path.as_ref(), "/main.css");
         let commands = super::catalog_commands_with_send_cap(&mut saved, 0, 0).unwrap();
         let mut plans = r2o_datapath::control::NamePlans::default();
         for (_, bytes) in commands.commands {
@@ -63620,7 +63970,7 @@ group_block_proven: false,
             http_search_started: Default::default(),
             http_acknowledged_bindings: Default::default(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         // ECH-снимок без повтора пачки клиента — ECH-гейт не пускает.
         client
             .r2o_install_quic_candidate(
@@ -65146,7 +65496,7 @@ group_block_proven: false,
             key: super::r2o_ask_flow_key(client, port, "198.51.100.80:443".parse().unwrap()),
             client_is_low: true,
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let mut pending = Vec::new();
         let choices = std::collections::HashMap::new();
         let mut candidates = [None];
@@ -65841,7 +66191,7 @@ group_block_proven: false,
             dns: None,
         }));
         let mut saw_tcp_while_quic_active = false;
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let outcome = loop {
             if let Some(frame) = client.pending_events.pop_front() {
                 if frame.kind == EVENT_R2O_TCP_SILENT {
@@ -66216,7 +66566,7 @@ group_block_proven: false,
             http_search_started: std::collections::HashMap::new(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let first = R2oQuicDiscoveryTask {
             server: "198.51.100.10:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
@@ -66677,7 +67027,7 @@ group_block_proven: false,
             http_search_started: std::collections::HashMap::new(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
 
         client
             .r2o_stop_quic_discovery(
@@ -66764,7 +67114,7 @@ group_block_proven: false,
             http_search_started: std::collections::HashMap::new(),
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         client
             .r2o_install_quic_candidate(
                 "198.51.100.90:443".parse().unwrap(),
@@ -67254,7 +67604,7 @@ group_block_proven: false,
             http_acknowledged_bindings: std::collections::HashMap::new(),
         };
         let (reply, response) = mpsc::sync_channel(1);
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let result = client.service_http_search_command(
             HttpSearchCommand::InstallProbe {
                 host: "example.test".to_owned(),
@@ -70533,9 +70883,9 @@ group_block_proven: false,
         };
         let outcome = super::r2o_confirm_discovery_outcome(outcome, Ok(fetch), applied);
         Catalog::default().save_atomic(&catalog_path, 1).unwrap();
-        let mut catalog = Catalog::load(&catalog_path).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&catalog_path).unwrap());
         let save_started = std::time::Instant::now();
-        let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone())));
+        let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::clone(&catalog)));
         let mut persistence = super::R2oCatalogPersistence::new(save_started, catalog_snapshot);
         client
             .apply_discovery_outcome_with_input_and_persistence(
@@ -70744,7 +71094,7 @@ group_block_proven: false,
                         http_search_started: Default::default(),
                         http_acknowledged_bindings: Default::default(),
                     };
-                    let mut catalog = Catalog::default();
+                    let mut catalog = Arc::new(Catalog::default());
                     let catalog_path = std::env::temp_dir().join(format!(
                         "r2o-tick-matrix-{}-{family}-{kind}-{proof}.json",
                         std::process::id()
@@ -70810,7 +71160,7 @@ group_block_proven: false,
                     let exact_applied = events.iter().any(|event| event.trial_id == trial_id);
                     let binding = if exact_applied && kind == 2 {
                         r2o_controller::discovery::add_confirmed_quic_address_binding(
-                            &mut catalog,
+                            Arc::make_mut(&mut catalog),
                             destination.ip(),
                             plan_text,
                             1_800_000_000,
@@ -70848,7 +71198,11 @@ group_block_proven: false,
                             retry_after: None,
                         };
                         client
-                            .apply_discovery_outcome(outcome, &mut catalog, &catalog_path)
+                            .apply_discovery_outcome(
+                                outcome,
+                                Arc::make_mut(&mut catalog),
+                                &catalog_path,
+                            )
                             .unwrap();
                         catalog
                             .boxes
@@ -70923,7 +71277,7 @@ group_block_proven: false,
                     deadline: std::time::Instant::now(),
                     reply,
                 },
-                &mut Catalog::default(),
+                &mut Arc::new(Catalog::default()),
                 std::path::Path::new("unused"),
                 None,
             )
@@ -71089,7 +71443,7 @@ group_block_proven: false,
             http_acknowledged_bindings: Default::default(),
         };
         let (reply, response) = std::sync::mpsc::sync_channel(1);
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         client
             .service_http_search_command(
                 HttpSearchCommand::InstallProbe {
@@ -73550,7 +73904,7 @@ group_block_proven: false,
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         client
             .watch_events(
-                Some((catalog, path.clone(), None)),
+                Some((Arc::new(catalog), path.clone(), None)),
                 None,
                 None,
                 None,
@@ -73923,7 +74277,7 @@ group_block_proven: false,
             };
             let plan_text =
                 r2o_controller::classify::plan_text_for_poison(&poison, &trigger, None, 0).unwrap();
-            let mut catalog = Catalog {
+            let mut catalog = Arc::new(Catalog {
                 boxes: vec![BoxRecord {
                     fingerprint: Fingerprint {
                         signals: vec![Signal {
@@ -73936,7 +74290,7 @@ group_block_proven: false,
                     ..BoxRecord::default()
                 }],
                 ..Catalog::default()
-            };
+            });
             catalog.save_atomic(&catalog_path, 1).unwrap();
             let outcome = DiscoveryOutcome {
                 target: target.clone(),
@@ -73960,7 +74314,7 @@ group_block_proven: false,
             let outcome =
                 super::r2o_confirm_discovery_outcome(outcome, Ok(r2o_test_fetch_result()), true);
             let save_started = std::time::Instant::now();
-            let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone())));
+            let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::clone(&catalog)));
             let mut persistence =
                 super::R2oCatalogPersistence::new(save_started, Arc::clone(&catalog_snapshot));
             let compiled = client
@@ -74191,8 +74545,8 @@ group_block_proven: false,
         let path = work.join("catalog.json");
         Catalog::default().save_atomic(&path, 1).unwrap();
         let initial_catalog = Catalog::default();
-        let mut catalog = initial_catalog.clone();
-        catalog.boxes.push(BoxRecord {
+        let mut catalog = Arc::new(initial_catalog.clone());
+        Arc::make_mut(&mut catalog).boxes.push(BoxRecord {
             id: "shutdown-persisted".into(),
             ..BoxRecord::default()
         });
@@ -74232,9 +74586,10 @@ group_block_proven: false,
         std::fs::create_dir(&work).unwrap();
         let path = work.join("catalog.json");
         Catalog::default().save_atomic(&path, 1).unwrap();
-        let mut catalog = Catalog::default();
+        let mut catalog = Arc::new(Catalog::default());
         let started = std::time::Instant::now();
-        let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::new(catalog.clone())));
+        let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::clone(&catalog)));
+        let old_reader = Arc::clone(&catalog);
         let mut persistence =
             super::R2oCatalogPersistence::new(started, Arc::clone(&catalog_snapshot));
 
@@ -74250,6 +74605,9 @@ group_block_proven: false,
         )
         .unwrap();
 
+        assert!(Arc::ptr_eq(&catalog_snapshot.lock().unwrap(), &catalog));
+        assert!(Arc::ptr_eq(&persistence.base_catalog, &old_reader));
+        assert!(old_reader.network_whitelist.is_none());
         assert_eq!(
             catalog
                 .network_whitelist
@@ -74277,6 +74635,8 @@ group_block_proven: false,
                 )
                 .unwrap()
         );
+        assert!(Arc::ptr_eq(&persistence.base_catalog, &catalog));
+        assert!(Arc::ptr_eq(&catalog_snapshot.lock().unwrap(), &catalog));
         assert_eq!(
             Catalog::load(&path)
                 .unwrap()
@@ -74338,6 +74698,36 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
+    fn catalog_save_borrows_local_snapshot_with_the_same_merge_order() {
+        let make_catalog = |ids: &[&str]| Catalog {
+            boxes: ids
+                .iter()
+                .map(|&id| BoxRecord {
+                    id: id.into(),
+                    ..BoxRecord::default()
+                })
+                .collect(),
+            ..Catalog::default()
+        };
+        let base = make_catalog(&["a", "b", "c"]);
+        for (ids, borrow) in [
+            (&["a", "c", "d"][..], true),
+            (&["c", "a", "d"][..], false),
+            (&["a", "c", "c"][..], false),
+            (&["d", "a", "c"][..], false),
+        ] {
+            let local = make_catalog(ids);
+            let saved = Catalog::merge_for_save(&base, &local, &base).unwrap();
+            assert_eq!(matches!(saved, std::borrow::Cow::Borrowed(_)), borrow);
+            assert_eq!(
+                saved.as_ref(),
+                &Catalog::merge_concurrent_changes(&base, &local, &base).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn delayed_catalog_persist_keeps_runtime_timestamp_and_merges_external_update() {
         let work = std::env::temp_dir().join(format!(
             "r2o-catalog-runtime-merge-{}-{}",
@@ -74357,8 +74747,8 @@ group_block_proven: false,
                 kind: "name".into(),
                 target: "example.com".into(),
                 plan_id: "plan".into(),
-                // C-каталог всегда пишет семейство 4/6; Derived Default даёт 0,
-                // который валидатор законно отвергает.
+                // Записываем семейство явно. В тесте сравниваем данные
+                // из памяти с загруженным файлом.
                 family: 4,
                 transport: 6,
                 recheck_since: Some(1),
@@ -74369,8 +74759,8 @@ group_block_proven: false,
         base.save_atomic(&path, 1).unwrap();
         let base = Catalog::load(&path).unwrap();
         let started = std::time::Instant::now();
-        let mut local = base.clone();
-        local.boxes[0].bindings[0].recheck_mono = Some(started);
+        let mut local = Arc::new(base.clone());
+        Arc::make_mut(&mut local).boxes[0].bindings[0].recheck_mono = Some(started);
         let snapshot = Arc::new(std::sync::Mutex::new(Arc::new(base.clone())));
         let mut persistence = super::R2oCatalogPersistence::new(started, snapshot);
         super::persist_catalog_update(&local, &path, 2, Some(&mut persistence)).unwrap();
@@ -74379,6 +74769,27 @@ group_block_proven: false,
         external.boxes[0].updated = 3;
         external.save_atomic(&path, 3).unwrap();
         drop(lock);
+
+        let nested = work.join("long".repeat(60));
+        std::fs::create_dir(&nested).unwrap();
+        let unwritable = nested.join("catalog.json");
+        std::fs::copy(&path, &unwritable).unwrap();
+        let pending = Arc::clone(&local);
+        let previous_base = Arc::clone(&persistence.base_catalog);
+        let generation = persistence.generation;
+        let error = persistence
+            .persist(&mut local, &unwritable, 62)
+            .unwrap_err();
+        assert!(error.to_string().contains("catalog path exceeds"));
+        assert!(Arc::ptr_eq(&local, &pending));
+        assert!(Arc::ptr_eq(
+            &persistence.catalog_snapshot.lock().unwrap(),
+            &pending
+        ));
+        assert!(Arc::ptr_eq(&persistence.base_catalog, &previous_base));
+        assert_eq!(persistence.generation, generation);
+        assert!(persistence.dirty);
+        assert_eq!(Catalog::load(&unwritable).unwrap().boxes[0].updated, 3);
 
         assert!(
             persistence
@@ -74392,6 +74803,12 @@ group_block_proven: false,
         );
         assert_eq!(Catalog::load(&path).unwrap().boxes[0].updated, 3);
         assert_eq!(local.boxes[0].bindings[0].recheck_mono, Some(started));
+        assert!(Arc::ptr_eq(&local, &persistence.base_catalog));
+        assert!(Arc::ptr_eq(
+            &local,
+            &persistence.catalog_snapshot.lock().unwrap()
+        ));
+        assert_eq!(pending.boxes[0].updated, 1);
         assert_eq!(
             persistence.catalog_snapshot.lock().unwrap().boxes[0].bindings[0].recheck_mono,
             Some(started)
@@ -74501,8 +74918,8 @@ group_block_proven: false,
         });
         base.save_atomic(&path, 1).unwrap();
         let started = std::time::Instant::now();
-        let mut ipv4 = base.clone();
-        let mut ipv6 = base.clone();
+        let mut ipv4 = Arc::new(base.clone());
+        let mut ipv6 = Arc::new(base.clone());
         let mut ipv4_persistence = super::R2oCatalogPersistence::new(
             started,
             Arc::new(std::sync::Mutex::new(Arc::new(base.clone()))),
@@ -74516,17 +74933,17 @@ group_block_proven: false,
             let (_lock, mut current) =
                 super::locked_catalog_for_persistence(&path, &ipv4, Some(&ipv4_persistence))
                     .unwrap();
-            current.boxes.push(BoxRecord {
+            Arc::make_mut(&mut current).boxes.push(BoxRecord {
                 id: "ipv4-discovery".into(),
                 ..BoxRecord::default()
             });
-            current.boxes[0]
+            Arc::make_mut(&mut current).boxes[0]
                 .plans
                 .retain(|plan| plan.id != "retired-plan");
-            current.boxes[0]
+            Arc::make_mut(&mut current).boxes[0]
                 .bindings
                 .retain(|binding| binding.plan_id != "retired-plan");
-            let shared = current
+            let shared = Arc::make_mut(&mut current)
                 .boxes
                 .iter_mut()
                 .find(|record| record.id == "shared-device")
@@ -74556,11 +74973,11 @@ group_block_proven: false,
             let (_lock, mut current) =
                 super::locked_catalog_for_persistence(&path, &ipv6, Some(&ipv6_persistence))
                     .unwrap();
-            current.boxes.push(BoxRecord {
+            Arc::make_mut(&mut current).boxes.push(BoxRecord {
                 id: "ipv6-discovery".into(),
                 ..BoxRecord::default()
             });
-            let shared = current
+            let shared = Arc::make_mut(&mut current)
                 .boxes
                 .iter_mut()
                 .find(|record| record.id == "shared-device")
@@ -76194,7 +76611,7 @@ group_block_proven: false,
             },
         };
         let mut client = ControlClient::connect(socket_path).unwrap();
-        let mut catalog = Catalog::load(&catalog_path).unwrap();
+        let mut catalog = Arc::new(Catalog::load(&catalog_path).unwrap());
         let mut unconfirmed_trial = trial.clone();
         unconfirmed_trial.response_confirmed = false;
         assert!(
@@ -76797,7 +77214,7 @@ group_block_proven: false,
             (permanent.kind, remove.map(|frame| frame.kind))
         });
         let mut nak_client = ControlClient::connect(nak_socket_path).unwrap();
-        let mut nak_catalog = Catalog::load(&nak_catalog_path).unwrap();
+        let mut nak_catalog = Arc::new(Catalog::load(&nak_catalog_path).unwrap());
         let confirm_result = nak_client.confirm_r2o_voice_trial(
             trial_c.clone(),
             &proof,
@@ -76949,7 +77366,7 @@ group_block_proven: false,
             },
         };
         let mut fallback_client = ControlClient::connect(fallback_socket_path).unwrap();
-        let mut fallback_catalog = Catalog::load(&fallback_catalog_path).unwrap();
+        let mut fallback_catalog = Arc::new(Catalog::load(&fallback_catalog_path).unwrap());
         fallback_client
             .confirm_r2o_voice_trial(
                 fallback_trial.clone(),
@@ -77483,7 +77900,7 @@ mod tcp_profile_tests {
             shape: SHAPE_MODERN,
         };
         let plan_id = [0; 16];
-        let mut catalog = Catalog {
+        let mut catalog = std::sync::Arc::new(Catalog {
             boxes: vec![BoxRecord {
                 bindings: vec![
                     Binding {
@@ -77514,7 +77931,7 @@ mod tcp_profile_tests {
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
-        };
+        });
         let (marked, waiting) =
             r2o_catalog_mark_flow_unfit(&mut catalog, &target, &plan_id, 1, 100);
         assert_eq!((marked, waiting), (1, 0));
@@ -77607,7 +78024,7 @@ mod tcp_profile_tests {
         };
         assert!(!r2o_newer_name_binding(
             &catalog,
-            &super::r2o_catalog_name_binding_index(&catalog),
+            &mut super::r2o_catalog_binding_index(&catalog),
             &Default::default(),
             &catalog.boxes[0].bindings[0]
         ));
@@ -77615,9 +78032,65 @@ mod tcp_profile_tests {
         same_profile.boxes[0].bindings[1].tcp_profile = 1;
         assert!(r2o_newer_name_binding(
             &same_profile,
-            &super::r2o_catalog_name_binding_index(&same_profile),
+            &mut super::r2o_catalog_binding_index(&same_profile),
             &Default::default(),
             &same_profile.boxes[0].bindings[0]
+        ));
+    }
+
+    #[test]
+    fn newer_catalog_binding_falls_back_when_higher_ranks_exceed_send_cap() {
+        let binding = Binding {
+            kind: "name".into(),
+            target: "cap.example".into(),
+            plan_id: "plan".into(),
+            level: 3,
+            enabled: true,
+            transport: 6,
+            family: 4,
+            shape: 8,
+            ..Binding::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![Plan {
+                    id: "plan".into(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                bindings: [10, 20, 30]
+                    .into_iter()
+                    .map(|confirmed| Binding {
+                        confirmed,
+                        ..binding.clone()
+                    })
+                    .collect(),
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let bindings = &catalog.boxes[0].bindings;
+        let mut index = super::r2o_catalog_binding_index(&catalog);
+        let now = std::time::Instant::now();
+        let mut unfit = std::collections::HashMap::from([((0, 2), now)]);
+        assert!(r2o_newer_name_binding(
+            &catalog,
+            &mut index,
+            &unfit,
+            &bindings[0]
+        ));
+        assert!(!r2o_newer_name_binding(
+            &catalog,
+            &mut index,
+            &unfit,
+            &bindings[1]
+        ));
+        unfit.insert((0, 1), now);
+        assert!(!r2o_newer_name_binding(
+            &catalog,
+            &mut index,
+            &unfit,
+            &bindings[0]
         ));
     }
 }

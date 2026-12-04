@@ -8,13 +8,21 @@ script_root=$1
 script_name=$2
 shift 2
 
-if [ "$#" -ne 3 ]; then
-    echo "Usage: sudo sh $script_name MAIN_BIN_DIR FIRST_STAGE_BIN_DIR CANDIDATE_BIN_DIR" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "Usage: sudo sh $script_name MAIN_BIN_DIR [FIRST_STAGE_BIN_DIR] CANDIDATE_BIN_DIR" >&2
     exit 2
 fi
 
-bin_dirs=("$(realpath "$1")" "$(realpath "$2")" "$(realpath "$3")")
-labels=(main first-stage candidate)
+bin_dirs=()
+for directory do
+    bin_dirs+=("$(realpath "$directory")")
+done
+variant_count=${#bin_dirs[@]}
+if [ "$variant_count" -eq 2 ]; then
+    labels=(main candidate)
+else
+    labels=(main first-stage candidate)
+fi
 for directory in "${bin_dirs[@]}"; do
     test -x "$directory/r2o-controller" && test -x "$directory/r2o-datapath" || {
         echo "Missing controller or datapath in $directory" >&2
@@ -62,8 +70,8 @@ for profile in "${profiles[@]}"; do
     esac
     for count in "${targets[@]}"; do
         for ((rep = 0; rep < repeats; rep++)); do
-            for ((slot = 0; slot < 3; slot++)); do
-                variant=$(((slot + rep) % 3))
+            for ((slot = 0; slot < variant_count; slot++)); do
+                variant=$(((slot + rep) % variant_count))
                 directory=${bin_dirs[variant]}
                 log="$results/vcpu$allowed-$count-$profile-$rep-${labels[variant]}.log"
                 if env R2O_DISCOVERY_MEASURE="$script_root/qemu-platform/measure-discovery.sh" \

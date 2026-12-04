@@ -1,13 +1,137 @@
 //! Сериализация снимка без копирования колец и полного буфера JSON.
 
 use super::{
-    MEMORY_HISTORY_CAPACITY, MEMORY_HISTORY_FIELDS, REPORT_MAX, Recorder, SAMPLE_INTERVAL,
+    Counts, Event, MEMORY_HISTORY_CAPACITY, MEMORY_HISTORY_FIELDS, REPORT_MAX, Recorder,
+    SAMPLE_INTERVAL, limit_reason_values, task_states_json,
 };
 use serde::Serialize;
-use serde::ser::{SerializeSeq, SerializeTuple};
-use serde_json::Value;
+use serde::ser::{Error as _, SerializeMap, SerializeSeq, SerializeTuple};
+use serde_json::{Value, value::RawValue};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
+
+pub(super) struct Sample<'a> {
+    pub(super) at: u64,
+    pub(super) mono_ms: u64,
+    pub(super) meminfo: [Option<u64>; 2],
+    pub(super) conntrack: Option<u64>,
+    pub(super) datapath_flows: Option<u64>,
+    pub(super) datapath_packets: [Option<u64>; 2],
+    pub(super) counts: &'a Counts,
+    pub(super) limit_age_ms: Option<u64>,
+    pub(super) processes: &'a [Value],
+}
+
+impl Serialize for Sample<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let counts = self.counts;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("active", &counts.active)?;
+        map.serialize_entry("at", &self.at)?;
+        map.serialize_entry("bindings", &counts.bindings)?;
+        map.serialize_entry("boxes", &counts.boxes)?;
+        map.serialize_entry("busiest_core_usage_pct", &counts.busiest_core_usage_pct)?;
+        map.serialize_entry("catalog_bytes", &counts.catalog_bytes)?;
+        map.serialize_entry("charged_probes", &counts.charged_probes)?;
+        map.serialize_entry(
+            "conntrack_count",
+            &counts.conntrack_valid.then_some(counts.conntrack_count),
+        )?;
+        map.serialize_entry(
+            "conntrack_max",
+            &counts.conntrack_valid.then_some(counts.conntrack_max),
+        )?;
+        map.serialize_entry("conntrack_valid", &counts.conntrack_valid)?;
+        map.serialize_entry("cpu_free_pct", &counts.cpu_free_pct)?;
+        map.serialize_entry("cpu_usage_pct", &counts.cpu_usage_pct)?;
+        map.serialize_entry("cpu_valid", &counts.cpu_valid)?;
+        map.serialize_entry("datapath_flows", &self.datapath_flows)?;
+        map.serialize_entry("datapath_packets_v4_v6", &self.datapath_packets)?;
+        map.serialize_entry("discovery_queued", &counts.discovery_queued)?;
+        map.serialize_entry("grow_pending", &counts.grow_pending)?;
+        map.serialize_entry("http_bytes", &counts.http_bytes)?;
+        map.serialize_entry(
+            "http_failure_alloc_failures",
+            &counts.http_failure_alloc_failures,
+        )?;
+        map.serialize_entry("http_failure_bytes", &counts.http_failure_bytes)?;
+        map.serialize_entry("http_failure_limit_hits", &counts.http_failure_limit_hits)?;
+        map.serialize_entry(
+            "http_failure_record_limit_hits",
+            &counts.http_failure_record_limit_hits,
+        )?;
+        map.serialize_entry("http_failures", &counts.http_failures)?;
+        map.serialize_entry(
+            "http_queue_alloc_failures",
+            &counts.http_queue_alloc_failures,
+        )?;
+        map.serialize_entry("http_queue_bytes", &counts.http_queue_bytes)?;
+        map.serialize_entry("http_queue_limit_hits", &counts.http_queue_limit_hits)?;
+        map.serialize_entry("http_queued", &counts.http_queued)?;
+        map.serialize_entry(
+            "http_record_alloc_failures",
+            &counts.http_record_alloc_failures,
+        )?;
+        map.serialize_entry("http_record_limit_hits", &counts.http_record_limit_hits)?;
+        map.serialize_entry("http_records", &counts.http_records)?;
+        map.serialize_entry("http_records_bytes", &counts.http_records_bytes)?;
+        map.serialize_entry("last_measurement_age_ms", &counts.last_measurement_age_ms)?;
+        map.serialize_entry("limit_age_ms", &self.limit_age_ms)?;
+        map.serialize_entry("limit_reason", &limit_reason_values(counts))?;
+        map.serialize_entry("limit_sequence", &counts.limit_sequence)?;
+        map.serialize_entry("limiter_mask", &counts.limiter_mask)?;
+        map.serialize_entry("measurement_limit", &counts.measurement_limit)?;
+        map.serialize_entry("measurement_slots", &counts.measurement_slots)?;
+        map.serialize_entry("mem_available_kib", &self.meminfo[1])?;
+        map.serialize_entry("mem_total_kib", &self.meminfo[0])?;
+        map.serialize_entry("mem_valid", &counts.mem_valid)?;
+        map.serialize_entry("mono_ms", &self.mono_ms)?;
+        map.serialize_entry("observations", &counts.observations)?;
+        map.serialize_entry("plans", &counts.plans)?;
+        map.serialize_entry(
+            "primary_controller_discovery_signals_received",
+            &counts.discovery_signals_received,
+        )?;
+        map.serialize_entry("processes", self.processes)?;
+        map.serialize_entry("queued", &counts.queued)?;
+        map.serialize_entry("resource_sequence", &counts.resource_sequence)?;
+        map.serialize_entry("resources_valid", &counts.resources_valid)?;
+        map.serialize_entry(
+            "scheduler_cpu_available_millicores",
+            &counts.scheduler_cpu_available_millicores,
+        )?;
+        map.serialize_entry("scheduler_cpu_reserve_pct", &counts.cpu_free_pct)?;
+        map.serialize_entry(
+            "scheduler_mem_avail_kib",
+            &counts.mem_valid.then_some(counts.mem_avail_kb),
+        )?;
+        map.serialize_entry(
+            "scheduler_mem_reserve_kib",
+            &counts.mem_valid.then_some(counts.mem_reserve_kb),
+        )?;
+        map.serialize_entry(
+            "scheduler_mem_total_kib",
+            &counts.mem_valid.then_some(counts.mem_total_kb),
+        )?;
+        map.serialize_entry("snapshot_bytes", &counts.snapshot_bytes)?;
+        map.serialize_entry("snapshots", &counts.snapshots)?;
+        map.serialize_entry("system_conntrack", &self.conntrack)?;
+        map.serialize_entry("task_states", &task_states_json(counts))?;
+        map.serialize_entry("tasks", &counts.tasks)?;
+        map.serialize_entry("worker_join_failures", &counts.worker_join_failures)?;
+        map.serialize_entry("worker_oldest_age_ms", &counts.worker_oldest_age_ms)?;
+        map.serialize_entry("worker_oldest_type", &counts.worker_oldest_type)?;
+        map.serialize_entry("worker_start_failures", &counts.worker_start_failures)?;
+        map.serialize_entry("workers_join_pending", &counts.workers_join_pending)?;
+        map.serialize_entry("workers_joined", &counts.workers_joined)?;
+        map.serialize_entry("workers_live", &counts.workers_live)?;
+        map.serialize_entry("workers_result_pending", &counts.workers_result_pending)?;
+        map.serialize_entry("workers_running", &counts.workers_running)?;
+        map.serialize_entry("workers_started", &counts.workers_started)?;
+        map.end()
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct MemoryRow {
@@ -83,11 +207,23 @@ struct ReportView<'a> {
     #[serde(flatten)]
     current: &'a Value,
     anomalies: &'a std::collections::VecDeque<Value>,
-    events: &'a std::collections::VecDeque<Value>,
+    events: &'a VecDeque<Event>,
     limit_transitions: &'a std::collections::VecDeque<Value>,
-    samples: &'a std::collections::VecDeque<Box<serde_json::value::RawValue>>,
+    samples: &'a std::collections::VecDeque<Box<RawValue>>,
     memory_history: History<'a>,
     memory_history_overwritten: u64,
+}
+
+impl Serialize for Event {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Json(json) => {
+                let raw: &RawValue = serde_json::from_slice(json).map_err(S::Error::custom)?;
+                raw.serialize(serializer)
+            }
+            Self::Structured { value, .. } => value.serialize(serializer),
+        }
+    }
 }
 
 pub(super) struct Report<'a> {
