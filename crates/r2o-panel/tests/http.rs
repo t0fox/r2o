@@ -829,6 +829,7 @@ fn страницы_каталога_сохраняют_привязки_и_ве
     let mut targets = Vec::new();
     let mut first_cursor = None;
     let mut first_raw = None;
+    let mut last_binding_page = None;
     let mut cursor = String::new();
     for _ in 0..100 {
         let response = fetch(&cursor);
@@ -843,7 +844,11 @@ fn страницы_каталога_сохраняют_привязки_и_ве
                     assert_eq!(binding["port"], (443 + i) as u64);
                     assert_eq!(binding["plan_id"], format!("plan-{i}"));
                 }
-                targets.push(binding["target"].as_str().unwrap().to_owned());
+                let target = binding["target"].as_str().unwrap();
+                if target == "last.test" {
+                    last_binding_page = Some(cursor.clone());
+                }
+                targets.push(target.to_owned());
             }
         }
         if let Some(raw) = page["raw_cursor"].as_str() {
@@ -867,6 +872,13 @@ fn страницы_каталога_сохраняют_привязки_и_ве
         .collect::<Vec<_>>();
     expected.push("last.test".to_owned());
     assert_eq!(targets, expected);
+
+    let last_target = memchr::memmem::find(&bytes, b"last.test").unwrap();
+    bytes[last_target] = 0xff;
+    fs::write(&config.live_path, &bytes).unwrap();
+    assert_eq!(fetch(&last_binding_page.unwrap()).status, 503);
+    bytes[last_target] = b'l';
+    fs::write(&config.live_path, &bytes).unwrap();
 
     let response = fetch("&section=groups");
     assert_eq!(response.status, 200);

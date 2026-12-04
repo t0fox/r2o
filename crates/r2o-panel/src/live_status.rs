@@ -14,6 +14,11 @@ pub(crate) fn parse(raw: &[u8], omit_catalog: bool) -> Option<Value> {
     value.is_object().then_some(value)
 }
 
+pub(crate) fn check_json_value(raw: &[u8]) -> Option<()> {
+    serde_json::from_slice::<DiscardJson>(raw).ok()?;
+    Some(())
+}
+
 pub(crate) fn encode_large_status(value: &Value, capacity: usize) -> io::Result<Vec<u8>> {
     let mut body = Vec::with_capacity(capacity);
     write_value(&mut body, value, &mut CompactFormatter)?;
@@ -28,7 +33,7 @@ impl IndexedBoxes {
         if bytes.first() != Some(&b'[') {
             return None;
         }
-        serde_json::from_slice::<DiscardJson>(&bytes).ok()?;
+        check_json_value(&bytes)?;
         Some(Self(bytes))
     }
 }
@@ -62,7 +67,7 @@ pub(crate) fn encode_status_with_boxes(
     Ok(body)
 }
 
-fn write_object(
+pub(crate) fn write_object(
     body: &mut Vec<u8>,
     fields: &Map<String, Value>,
     formatter: &mut CompactFormatter,

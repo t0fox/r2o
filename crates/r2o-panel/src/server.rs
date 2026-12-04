@@ -1189,7 +1189,7 @@ fn api_catalog(config: &Config, query: &str) -> Response {
         };
     }
     match catalog_pages::read(&mut file, index, cursor, groups_len) {
-        Ok(page) => json_response(200, &page),
+        Ok(page) => Response::new(200, "application/json; charset=utf-8", page),
         Err(error) => catalog_page_error(error),
     }
 }

@@ -1,6 +1,8 @@
+use crate::live_status::{check_json_value, write_object};
 use crate::server::{BOXES_PREFIX, GROUPS_KEY, scan_json_value};
 use r2o_core::live_index::LiveIndex;
-use serde_json::{Value, json};
+use serde_json::ser::CompactFormatter;
+use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -20,16 +22,6 @@ enum Section {
 }
 
 impl Section {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Header => "boxes",
-            Self::Signals => "signals",
-            Self::Plans => "plans",
-            Self::Bindings => "bindings",
-            Self::Groups => "groups",
-        }
-    }
-
     fn code(self) -> u8 {
         match self {
             Self::Header => 0,
@@ -98,12 +90,19 @@ pub(crate) enum PageError {
     Snapshot,
 }
 
+struct BoxPage<'a> {
+    header: Map<String, Value>,
+    signals: Vec<&'a [u8]>,
+    plans: Vec<&'a [u8]>,
+    bindings: Vec<&'a [u8]>,
+}
+
 pub(crate) fn read(
     file: &mut File,
     index: LiveIndex,
     cursor: Option<Cursor>,
     groups_len: Option<usize>,
-) -> Result<Value, PageError> {
+) -> Result<Vec<u8>, PageError> {
     let groups = groups_len.is_some();
     let (origin, range) = offsets(index, groups_len);
     let begin = range.start;
@@ -144,6 +143,7 @@ pub(crate) fn read(
     }
     let raw = window(file, origin + current.at, origin + end, PAGE_BYTES)?;
     let mut rows = 0;
+    let mut payload_bytes = 0;
     let mut finished = false;
     let mut scan = current.scan;
     let mut raw_cursor = None;
@@ -206,16 +206,20 @@ pub(crate) fn read(
                     }
                     break;
                 };
-                let row = serde_json::from_slice::<Value>(&raw[offset..end])
-                    .map_err(|_| PageError::Snapshot)?;
+                let row = &raw[offset..end];
+                // Проверяем только полную запись. Её байты идут в ответ напрямую.
+                check_json_value(row).ok_or(PageError::Snapshot)?;
+                payload_bytes += row.len();
                 if groups {
                     families.push(row);
                 } else {
                     let header = boxes.last_mut().ok_or(PageError::Cursor)?;
-                    let items = header[section.key()]
-                        .as_array_mut()
-                        .ok_or(PageError::Snapshot)?;
-                    items.push(row);
+                    match section {
+                        Section::Signals => header.signals.push(row),
+                        Section::Plans => header.plans.push(row),
+                        Section::Bindings => header.bindings.push(row),
+                        _ => return Err(PageError::Snapshot),
+                    }
                 }
                 offset = end;
                 rows += 1;
@@ -236,7 +240,58 @@ pub(crate) fn read(
         }
         .encode()
     });
-    Ok(json!({ "boxes": boxes, "groups": families, "next": next, "raw_cursor": raw_cursor }))
+    encode_page(&boxes, &families, next, raw_cursor, payload_bytes)
+}
+
+fn encode_page(
+    boxes: &[BoxPage<'_>],
+    families: &[&[u8]],
+    next: Option<String>,
+    raw_cursor: Option<String>,
+    payload_bytes: usize,
+) -> Result<Vec<u8>, PageError> {
+    let mut body = Vec::with_capacity(payload_bytes + HEADER_BYTES as usize + 64);
+    body.extend_from_slice(b"{\"boxes\":[");
+    for (index, record) in boxes.iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        write_object(
+            &mut body,
+            &record.header,
+            &mut CompactFormatter,
+            |body, key, value, _| {
+                let rows = match key {
+                    "signals" => &record.signals,
+                    "plans" => &record.plans,
+                    "bindings" => &record.bindings,
+                    _ => return serde_json::to_writer(body, value).map_err(Into::into),
+                };
+                write_rows(body, rows);
+                Ok(())
+            },
+        )
+        .map_err(|_| PageError::Snapshot)?;
+    }
+    body.extend_from_slice(b"],\"groups\":");
+    write_rows(&mut body, families);
+    body.extend_from_slice(b",\"next\":");
+    serde_json::to_writer(&mut body, &next).map_err(|_| PageError::Snapshot)?;
+    body.extend_from_slice(b",\"raw_cursor\":");
+    serde_json::to_writer(&mut body, &raw_cursor).map_err(|_| PageError::Snapshot)?;
+    body.push(b'}');
+    Ok(body)
+}
+
+fn write_rows(body: &mut Vec<u8>, rows: &[&[u8]]) {
+    body.push(b'[');
+    for (index, row) in rows.iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(row);
+    }
+    body.push(b']');
 }
 
 pub(crate) fn read_raw(
@@ -310,7 +365,7 @@ fn window(file: &mut File, start: u64, end: u64, cap: u64) -> Result<Vec<u8>, Pa
     Ok(bytes)
 }
 
-fn box_header(raw: &[u8]) -> Option<(Value, usize)> {
+fn box_header<'a>(raw: &[u8]) -> Option<(BoxPage<'a>, usize)> {
     if raw.first() != Some(&b'{') {
         return None;
     }
@@ -318,10 +373,18 @@ fn box_header(raw: &[u8]) -> Option<(Value, usize)> {
     let end = memchr::memmem::find(prefix, SIGNALS_PREFIX)?;
     let mut json = prefix[..end].to_vec();
     json.push(b'}');
-    let mut header: Value = serde_json::from_slice(&json).ok()?;
+    let mut header: Map<String, Value> = serde_json::from_slice(&json).ok()?;
     header.get("id")?.as_str()?;
     for key in ["signals", "plans", "bindings"] {
-        header[key] = Value::Array(Vec::new());
+        header.insert(key.to_owned(), Value::Null);
     }
-    Some((header, end + SIGNALS_PREFIX.len()))
+    Some((
+        BoxPage {
+            header,
+            signals: Vec::new(),
+            plans: Vec::new(),
+            bindings: Vec::new(),
+        },
+        end + SIGNALS_PREFIX.len(),
+    ))
 }
