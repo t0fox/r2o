@@ -1,7 +1,7 @@
 const R2O_TLS13_CLIENT_HELLO_MAX: usize = 4096;
 
-/// d2o records the peer name separately and does not gate the TLS result on
-/// certificate trust or handshake-signature verification.
+/// Измерительный верификатор TLS. Результат сверки имени сертификата
+/// учитывается отдельно от результата рукопожатия.
 #[derive(Debug)]
 struct R2oServerCertVerifier {
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
@@ -56,9 +56,8 @@ pub fn r2o_tls_client_connection(
     wire_len: Option<usize>,
     _roots: rustls::RootCertStore,
 ) -> Result<rustls::ClientConnection, String> {
-    // C `ch12_build` (`tls12.c`) не добавляет ALPN вовсе: TLS 1.2-сессия
-    // донора — только ECDHE+AES128-GCM и SNI. TLS 1.3-путь по-прежнему
-    // предлагает `http/1.1` (`d2k_tls_connect`).
+    // Для TLS 1.2 используется профиль ECDHE с AES-128-GCM и SNI без ALPN.
+    // Современный профиль предлагает `http/1.1`.
     let alpn = if tls12 {
         Vec::new()
     } else {
@@ -589,10 +588,8 @@ fn r2o_tls_skip_vector(bytes: &[u8], offset: usize, end: usize, prefix: usize) -
 
 /// Создать TLS 1.3 измерительное соединение с ECH.
 ///
-/// Origin и конфигурация обязательны, `client_alpn=0`
-/// (то есть `http/1.1`), TLS 1.2 не предлагается. C `d2k_t13_ech_build`
-/// оставляет в ECH-приветствии одну группу X25519 и один шифр 0x1301 —
-/// ровно их ждёт `d2k_t13_sh_parse`, поэтому rustls получает тот же набор.
+/// Для внутреннего имени нужны origin и ECH-конфигурация. Проба предлагает
+/// TLS 1.3 с группой X25519, шифром TLS_AES_128_GCM_SHA256 и ALPN `http/1.1`.
 pub fn r2o_tls_ech_client_connection(
     name: &str,
     _roots: rustls::RootCertStore,
@@ -606,7 +603,7 @@ pub(crate) fn r2o_tls_ech_connection(
     name: &str,
     ech: rustls::client::EchConfig,
     wire_len: Option<usize>,
-    roots: Option<rustls::RootCertStore>,
+    roots: Option<std::sync::Arc<rustls::RootCertStore>>,
     pin: Option<[u8; 32]>,
 ) -> Result<rustls::ClientConnection, String> {
     r2o_tls_ech_mode_connection(name, ech.into(), wire_len, roots, pin)
@@ -616,7 +613,7 @@ pub(crate) fn r2o_tls_ech_mode_connection(
     name: &str,
     ech: rustls::client::EchMode,
     wire_len: Option<usize>,
-    roots: Option<rustls::RootCertStore>,
+    roots: Option<std::sync::Arc<rustls::RootCertStore>>,
     pin: Option<[u8; 32]>,
 ) -> Result<rustls::ClientConnection, String> {
     if name.is_empty() {
@@ -655,12 +652,8 @@ pub(crate) fn r2o_tls_ech_mode_connection(
         .map_err(|error| format!("не удалось начать ECH-рукопожатие: {error}"))
 }
 
-/// Флаг `t->ech_accepted`.
-///
-/// В C сессия без ECH даёт 0, ECH-сессия с подтверждённым accept_confirmation —
-/// 1, а отвергнутый ECH не создаёт сессию вовсе (`d2k_tls_connect_ech`
-/// возвращает ошибку). Тип `Option` передаёт отсутствие сессии, `Accepted` —
-/// единственный статус rustls, означающий проверенный accept_confirmation.
+/// Принятие ECH подтверждено, если rustls проверил `accept_confirmation`.
+/// Отсутствие сессии передаётся через `None`.
 pub fn r2o_tls_ech_accepted(status: Option<rustls::client::EchStatus>) -> bool {
     status == Some(rustls::client::EchStatus::Accepted)
 }
@@ -670,9 +663,7 @@ pub fn r2o_tls_ech_client_hello(
     name: &str,
     ech: rustls::client::EchConfig,
 ) -> Result<Vec<u8>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut connection = r2o_tls_ech_client_connection(name, roots, ech, None)?;
+    let mut connection = r2o_tls_ech_connection(name, ech, None, None, None)?;
     let mut hello = Vec::with_capacity(2048);
     connection
         .write_tls(&mut hello)
@@ -945,9 +936,8 @@ pub fn r2o_tls12_client_hello(
     Ok(out)
 }
 
-/// C `tls12_finish` + сессия `d2k_tls12`: продолжение после сохранённого
-/// ServerHello/флайта. В production TLS1.2 ведёт rustls; этот API повторяет
-/// донорский контракт для downgrade-проверок и C/Rust differential.
+/// Сессия TLS 1.2 для проверок downgrade после сохранённого серверного
+/// сообщения рукопожатия.
 pub struct R2oTls12Session {
     app: crate::tls12::Tls12AppReader,
     writer: crate::tls12::Tls12RecordWriter,
@@ -1622,7 +1612,7 @@ mod alpn_tests {
 
     #[test]
     fn non_http_alpn_decision_matches_c_scheduler() {
-        // C `d2k_hello_alpn` rc 0 → не-HTTP клиент без ALPN.
+        // Для не-HTTP клиента без ALPN результатом служит пустой список.
         assert_eq!(
             r2o_tls_client_hello_non_http_alpn(&client_hello(None)),
             Some(Vec::new())
@@ -1692,7 +1682,7 @@ mod tls13_schedule_tests {
     #[test]
     fn tls13_schedule_matches_c_vectors() {
         let (secret, shared, transcript) = inputs();
-        // Векторы сняты с C `d2k_t13_*` (D2O a378e230, tls13core.c/crypto.c).
+        // Контрольные векторы из `tls13core.c` и `crypto.c` ревизии `a378e230`.
         assert_eq!(
             hex(&r2o_t13_derive_secret(&secret, "test label", &transcript).unwrap()),
             "2865f62df6d615f6423154285aa323e4263d7a6f3855789ba9d00a2a04d24ef0"
@@ -1839,9 +1829,8 @@ mod server_hello_tests {
 
     #[test]
     fn replay_accepts_any_server_hello_record_like_c() {
-        // C `d2k_verify_replay_on` смотрит только на шесть байт записи
-        // (`22 03 03 00 01 02`), cipher/key_share не разбирает — ключей
-        // клиента для продолжения рукопожатия всё равно нет.
+        // Replay распознаёт ServerHello по заголовку TLS-записи и типу
+        // рукопожатия. Для продолжения обмена нужны ключи клиента.
         assert!(replay_response(server_hello(
             [0x13, 0x01],
             Some([0x11; 32]),

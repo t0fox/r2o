@@ -278,7 +278,7 @@ async fn r2o_http3_udp_reply_drop_is_a_stall() {
 }
 
 #[tokio::test]
-async fn r2o_http3_не_проверяет_content_length_вне_правила_d2o() {
+async fn r2o_http3_считает_полноту_по_fin_при_расхождении_content_length() {
     let certificate_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]);
     let certificate = rcgen::Certificate::from_params(certificate_params).unwrap();
     let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());

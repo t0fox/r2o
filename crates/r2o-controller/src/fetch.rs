@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::http_search::repeatable_path;
@@ -195,6 +196,33 @@ pub struct FetchOptions {
     pub mark: Option<u32>,
 }
 
+/// Источник корней разрешается только на пути с проверкой доверия.
+#[derive(Clone)]
+enum ProbeRoots {
+    Mozilla,
+    Empty,
+    #[cfg(test)]
+    Custom(Arc<RootCertStore>),
+}
+
+impl ProbeRoots {
+    fn for_verification(self) -> Arc<RootCertStore> {
+        match self {
+            Self::Mozilla => crate::dns_health::dns_roots(),
+            Self::Empty => Arc::new(RootCertStore::empty()),
+            #[cfg(test)]
+            Self::Custom(roots) => roots,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<RootCertStore> for ProbeRoots {
+    fn from(roots: RootCertStore) -> Self {
+        Self::Custom(Arc::new(roots))
+    }
+}
+
 fn effective_mark(mark: Option<u32>) -> Option<u32> {
     mark.filter(|mark| *mark != 0)
 }
@@ -205,7 +233,7 @@ impl FetchOptions {
             || self.name.bytes().any(|byte| {
                 byte.is_ascii_control() || matches!(byte, b' ' | b'/' | b'\\' | b'@' | b'[' | b']')
             })
-            || ServerName::try_from(self.name.clone()).is_err()
+            || ServerName::try_from(self.name.as_str()).is_err()
         {
             return Err("имя цели недопустимо для SNI и заголовка Host".into());
         }
@@ -698,17 +726,13 @@ fn r2o_verify_tls_connected_stream_with_alpn_inner(
             options.wire_len,
             alpn_protocols,
         ),
-        None => {
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            crate::r2o_tls::r2o_tls_client_connection_with_alpn(
-                &options.name,
-                options.tls12,
-                options.wire_len,
-                roots,
-                alpn_protocols,
-            )
-        }
+        None => crate::r2o_tls::r2o_tls_client_connection_with_alpn(
+            &options.name,
+            options.tls12,
+            options.wire_len,
+            RootCertStore::empty(),
+            alpn_protocols,
+        ),
     }?;
     while connection.is_handshaking() {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1014,12 +1038,10 @@ pub struct R2oQuicFetchResult {
 
 /// Выполнить один GET через QUIC и HTTP/3.
 pub fn r2o_fetch_quic(options: &FetchOptions) -> Result<R2oQuicFetchResult, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_quic_with_roots(options, roots)
+    r2o_fetch_quic_with_roots(options, RootCertStore::empty())
 }
 
-/// Выполнить QUIC GET с явно заданными корнями доверия.
+/// Совместимая точка входа для QUIC-пробы с записью имени сертификата.
 pub fn r2o_fetch_quic_with_roots(
     options: &FetchOptions,
     roots: RootCertStore,
@@ -1027,17 +1049,15 @@ pub fn r2o_fetch_quic_with_roots(
     r2o_fetch_quic_with_roots_and_budget(options, roots, 0)
 }
 
-/// Выполнить HTTP/3-замер с системными корнями и бюджетом датаграмм.
+/// Выполнить HTTP/3-замер с бюджетом датаграмм.
 pub fn r2o_fetch_quic_with_budget(
     options: &FetchOptions,
     budget_packets: u32,
 ) -> Result<R2oQuicFetchResult, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_quic_with_roots_and_budget(options, roots, budget_packets)
+    r2o_fetch_quic_with_roots_and_budget(options, RootCertStore::empty(), budget_packets)
 }
 
-/// Выполнить HTTP/3-замер с заданными корнями и бюджетом датаграмм.
+/// Выполнить HTTP/3-замер с записью имени сертификата и бюджетом датаграмм.
 pub fn r2o_fetch_quic_with_roots_and_budget(
     options: &FetchOptions,
     roots: RootCertStore,
@@ -1237,15 +1257,13 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
             "TCP-сокет подключён к {peer}, ожидался HTTPS-адрес {address}"
         ));
     }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_connected_stream_with_roots_and_encoding(
         options,
         stream,
         address,
         Instant::now(),
         encoding,
-        roots,
+        ProbeRoots::Mozilla,
         None,
         packet_budget,
         phase_budget,
@@ -1274,7 +1292,7 @@ pub fn fetch_tcp_order(
         address,
         Instant::now(),
         encoding,
-        RootCertStore::empty(),
+        ProbeRoots::Empty,
         None,
         None,
         None,
@@ -1336,15 +1354,13 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
             "TCP-сокет подключён к {peer}, ожидался HTTPS-адрес {address}"
         ));
     }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_connected_stream_with_roots_and_encoding(
         options,
         stream,
         address,
         Instant::now(),
         encoding,
-        roots,
+        ProbeRoots::Mozilla,
         Some(ech),
         None,
         phase_budget,
@@ -1758,9 +1774,7 @@ pub fn r2o_fetch_with_encoding(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_with_roots_and_encoding(options, r2o_encoding, roots)
+    r2o_fetch_with_roots_and_encoding(options, r2o_encoding, ProbeRoots::Mozilla)
 }
 
 /// Проверить двусторонний обмен WebSocket после Hello, сохранив общий срок зонда.
@@ -1771,12 +1785,10 @@ pub fn r2o_fetch_rtc_transport(
     let deadline = Instant::now()
         .checked_add(options.deadline)
         .ok_or_else(|| "срок проверки WebSocket слишком велик".to_owned())?;
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
         R2oFetchEncoding::Identity,
-        roots,
+        ProbeRoots::Mozilla,
         None,
         Some(R2oFetchPhaseBudget {
             timeout: options.deadline,
@@ -1789,15 +1801,17 @@ pub fn r2o_fetch_rtc_transport(
 
 /// Выполнить HTTPS GET и сохранить признак локального отказа SO_MARK для CLI.
 pub fn r2o_fetch_detailed(options: &FetchOptions) -> Result<FetchResult, R2oFetchError> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_with_roots_and_encoding_detailed(options, R2oFetchEncoding::Identity, roots)
+    r2o_fetch_with_roots_and_encoding_detailed(
+        options,
+        R2oFetchEncoding::Identity,
+        ProbeRoots::Mozilla,
+    )
 }
 
 fn r2o_fetch_with_roots_and_encoding(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
 ) -> Result<FetchResult, String> {
     r2o_fetch_with_roots_and_encoding_detailed(options, r2o_encoding, roots)
         .map_err(|error| error.message)
@@ -1806,7 +1820,7 @@ fn r2o_fetch_with_roots_and_encoding(
 fn r2o_fetch_with_roots_and_encoding_detailed(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
 ) -> Result<FetchResult, R2oFetchError> {
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
@@ -1882,12 +1896,10 @@ fn r2o_verify_probe_with_encoding(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
         encoding,
-        roots,
+        ProbeRoots::Mozilla,
         Some(R2O_VERIFY_STEP_TIMEOUT),
         Some(R2O_VERIFY_STEP_TIMEOUT.into()),
     )
@@ -1941,12 +1953,10 @@ pub fn r2o_fetch_with_phase_timeout(
     if phase_timeout.is_zero() {
         return Err("срок шага должен быть больше нуля".into());
     }
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
         r2o_verification_encoding(&options.path),
-        roots,
+        ProbeRoots::Mozilla,
         Some(phase_timeout),
         Some(phase_timeout.into()),
     )
@@ -1956,7 +1966,7 @@ pub fn r2o_fetch_with_phase_timeout(
 fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     connect_timeout: Option<Duration>,
     phase_budget: Option<R2oFetchPhaseBudget>,
 ) -> Result<FetchResult, R2oFetchError> {
@@ -1997,7 +2007,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
     address: SocketAddr,
     started: Instant,
     r2o_encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     ech: Option<&rustls::client::EchConfig>,
     packet_budget: Option<u32>,
     phase_budget: Option<R2oFetchPhaseBudget>,
@@ -2023,7 +2033,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
     address: SocketAddr,
     started: Instant,
     r2o_encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     ech: Option<&rustls::client::EchConfig>,
     packet_budget: Option<u32>,
     phase_budget: Option<R2oFetchPhaseBudget>,
@@ -2067,7 +2077,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             options.tls12,
             options.wire_len,
             deadline,
-            std::sync::Arc::new(roots),
+            pin.is_none().then(|| roots.for_verification()),
             pin,
         )
         .map_err(|(_, reason)| reason)?;
@@ -2154,7 +2164,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &options.name,
                 ech.clone(),
                 options.wire_len,
-                dns_probe.then_some(roots),
+                (dns_probe && pin.is_none()).then(|| roots.for_verification()),
                 pin,
             )?
         } else if dot_query.is_some() {
@@ -2163,7 +2173,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 options.tls12,
                 options.wire_len,
                 &[b"dot".to_vec()],
-                std::sync::Arc::new(roots),
+                pin.is_none().then(|| roots.for_verification()),
                 pin,
             )?
         } else if phase_budget.is_some_and(|budget| budget.rtc_transport == R2oRtcProbe::EchGrease)
@@ -2172,7 +2182,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &options.name,
                 crate::ech::r2o_ech_grease_mode()?,
                 options.wire_len,
-                Some(roots),
+                Some(roots.for_verification()),
                 None,
             )?
         } else {
@@ -2180,7 +2190,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &options.name,
                 options.tls12,
                 options.wire_len,
-                roots,
+                RootCertStore::empty(),
             )?
         };
         (connection, socket)
@@ -3097,18 +3107,18 @@ fn r2o_fetch_chunked(headers: &[u8]) -> bool {
 
 /// Выполнить отдельную RX-проверку identity/gzip с донорскими повторами.
 pub fn r2o_fetch_measure_rx_volume(options: &FetchOptions) -> R2oFetchVolumeRxResult {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_measure_rx_volume_with_roots(options, roots)
+    r2o_fetch_measure_rx_volume_with_roots(options, ProbeRoots::Mozilla)
 }
 
 pub fn r2o_fetch_measure_rx_volume_with_fallback_path(
     options: &FetchOptions,
     fallback_path: Option<&str>,
 ) -> R2oFetchVolumeRxResult {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(options, fallback_path, roots)
+    r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
+        options,
+        fallback_path,
+        ProbeRoots::Mozilla,
+    )
 }
 
 /// Выполнить RX-проверку с донорским сроком на TCP, TLS и HTTP шаги.
@@ -3117,12 +3127,10 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_phase_timeout(
     fallback_path: Option<&str>,
     phase_timeout: Duration,
 ) -> R2oFetchVolumeRxResult {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         options,
         fallback_path,
-        roots,
+        ProbeRoots::Mozilla,
         Some(phase_timeout),
         Some(phase_timeout),
     )
@@ -3135,12 +3143,10 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_timeouts(
     connect_timeout: Duration,
     phase_timeout: Duration,
 ) -> R2oFetchVolumeRxResult {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         options,
         fallback_path,
-        roots,
+        ProbeRoots::Mozilla,
         Some(connect_timeout),
         Some(phase_timeout),
     )
@@ -3149,7 +3155,7 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_timeouts(
 fn r2o_fetch_rx_probe(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> Result<FetchResult, String> {
@@ -3178,7 +3184,7 @@ fn r2o_fetch_rx_probe(
 fn r2o_fetch_with_roots_and_encoding_with_timeouts(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> Result<FetchResult, String> {
@@ -3216,7 +3222,7 @@ fn r2o_fetch_rx_probe_is_unmeasured(result: &FetchResult) -> bool {
 fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
     options: &FetchOptions,
     fallback_path: Option<&str>,
-    roots: RootCertStore,
+    roots: ProbeRoots,
 ) -> R2oFetchVolumeRxResult {
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         options,
@@ -3230,7 +3236,7 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
 fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
     options: &FetchOptions,
     fallback_path: Option<&str>,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> R2oFetchVolumeRxResult {
@@ -3297,7 +3303,7 @@ fn r2o_fetch_rx_fallback_result(
 
 fn r2o_fetch_measure_rx_volume_with_roots(
     options: &FetchOptions,
-    roots: RootCertStore,
+    roots: ProbeRoots,
 ) -> R2oFetchVolumeRxResult {
     r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(options, roots, None, None)
 }
@@ -3313,7 +3319,7 @@ fn r2o_volume_retry_keeps_short(retry: &R2oFetchVolumeRxResult) -> bool {
 
 fn r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
     options: &FetchOptions,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> R2oFetchVolumeRxResult {
@@ -3397,7 +3403,7 @@ fn r2o_volume_error_is_tls_unavailable(error: &str) -> bool {
 
 fn r2o_fetch_measure_rx_volume_once(
     options: &FetchOptions,
-    roots: RootCertStore,
+    roots: ProbeRoots,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> R2oFetchVolumeRxResult {
@@ -3550,15 +3556,6 @@ fn r2o_fetch_measure_rx_volume_once(
 pub fn r2o_fetch_measure_tx_volume(
     options: &FetchOptions,
 ) -> Result<R2oFetchVolumeTxResult, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_measure_tx_volume_with_roots(options, roots)
-}
-
-fn r2o_fetch_measure_tx_volume_with_roots(
-    options: &FetchOptions,
-    roots: RootCertStore,
-) -> Result<R2oFetchVolumeTxResult, String> {
     options.validate()?;
     let r2o_started = Instant::now();
     let r2o_address = resolve_target(options)?;
@@ -3593,7 +3590,7 @@ fn r2o_fetch_measure_tx_volume_with_roots(
             &options.name,
             options.tls12,
             options.wire_len,
-            roots,
+            RootCertStore::empty(),
         ) {
             Ok(connection) => connection,
             Err(error) => {
@@ -5906,7 +5903,8 @@ mod tests {
             Some(crate::dns_health::DohQuery::Message(query.clone())),
             None,
         );
-        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots);
+        let result =
+            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into());
         r2o_fetch_doh_query_set(None, None);
         let request = request_receiver.recv().expect("получить DoH-запрос");
         server.join().unwrap();
@@ -5956,8 +5954,11 @@ mod tests {
             mark: None,
         };
         r2o_fetch_doh_query_set(Some(crate::dns_health::DohQuery::Message(query)), None);
-        let result =
-            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots_invalid);
+        let result = r2o_fetch_with_roots_and_encoding(
+            &options,
+            R2oFetchEncoding::Identity,
+            roots_invalid.into(),
+        );
         r2o_fetch_doh_query_set(None, None);
         server.join().unwrap();
         let result = result.expect("DoH fetch с невалидным телом завершается");
@@ -6170,7 +6171,7 @@ mod tests {
                 address,
                 Instant::now(),
                 R2oFetchEncoding::Identity,
-                RootCertStore::empty(),
+                RootCertStore::empty().into(),
                 None,
                 None,
                 None,
@@ -6193,7 +6194,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots,
+            roots.into(),
             None,
             None,
             None,
@@ -6270,7 +6271,8 @@ mod tests {
             frame
         };
         r2o_fetch_dot_query_set(Some(frame.clone()), None);
-        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots);
+        let result =
+            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into());
         r2o_fetch_dot_query_set(None, None);
         let received = frame_receiver.recv().expect("получить DoT-кадр");
         server.join().unwrap();
@@ -6772,8 +6774,9 @@ mod tests {
         };
         for (range, _, status, verified, mismatch) in cases {
             let encoding = R2oFetchEncoding::Identity.with_range(range);
-            let result = r2o_fetch_with_roots_and_encoding(&options, encoding, roots.clone())
-                .expect("прочитать ответ локального HTTPS-сервера");
+            let result =
+                r2o_fetch_with_roots_and_encoding(&options, encoding, roots.clone().into())
+                    .expect("прочитать ответ локального HTTPS-сервера");
             assert_eq!(result.status, status);
             assert_eq!(result.application_verified, verified, "{result:?}");
             assert_eq!(result.r2o_volume_observation.resource_mismatch, mismatch);
@@ -6842,8 +6845,9 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots)
-            .expect("завершить HTTPS-замер с redirect");
+        let result =
+            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into())
+                .expect("завершить HTTPS-замер с redirect");
         let requests = request_receiver.recv().expect("получить оба HTTP-запроса");
         server.join().unwrap();
 
@@ -6945,7 +6949,7 @@ mod tests {
                 address,
                 started,
                 R2oFetchEncoding::Identity,
-                roots.clone(),
+                roots.clone().into(),
                 None,
                 repeat.then_some(5),
                 Some(R2oFetchPhaseBudget {
@@ -7057,7 +7061,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots,
+            roots.into(),
             None,
             Some(50),
             None,
@@ -7151,7 +7155,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots,
+            roots.into(),
             None,
             Some(5),
             None,
@@ -7304,7 +7308,7 @@ mod tests {
                 address,
                 Instant::now(),
                 R2oFetchEncoding::Identity,
-                roots,
+                roots.into(),
                 None,
                 Some(5),
                 None,
@@ -7408,8 +7412,9 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Gzip, roots)
-            .expect("завершить HTTPS-замер");
+        let result =
+            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Gzip, roots.into())
+                .expect("завершить HTTPS-замер");
         let request = request_receiver.recv().expect("получить HTTP-запрос");
         server.join().unwrap();
 
@@ -7500,8 +7505,9 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots)
-            .expect("завершить HTTPS-замер");
+        let result =
+            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into())
+                .expect("завершить HTTPS-замер");
         server.join().unwrap();
 
         assert_eq!(result.status, 0);
@@ -7576,7 +7582,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots,
+            roots.into(),
             None,
             None,
             None,
@@ -7671,8 +7677,14 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_rx_probe(&options, R2oFetchEncoding::Identity, roots, None, None)
-            .expect("завершить повторный RX-запрос");
+        let result = r2o_fetch_rx_probe(
+            &options,
+            R2oFetchEncoding::Identity,
+            roots.into(),
+            None,
+            None,
+        )
+        .expect("завершить повторный RX-запрос");
         let requests = request_receiver.try_iter().collect::<Vec<_>>();
         server.join().unwrap();
 
@@ -7755,7 +7767,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
         let requests = request_receiver
             .try_iter()
             .map(|request| String::from_utf8_lossy(&request).to_ascii_lowercase())
@@ -7881,7 +7893,7 @@ mod tests {
                 mark: None,
             };
             let started = Instant::now();
-            let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+            let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
             let elapsed = started.elapsed();
             finished.send(()).unwrap();
             (server.join().unwrap(), result, elapsed)
@@ -8005,7 +8017,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
         let requests = request_receiver.try_iter().collect::<Vec<_>>();
         server.join().unwrap();
 
@@ -8129,7 +8141,7 @@ mod tests {
         let result = r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
             &options,
             Some("/css/known.css"),
-            roots,
+            roots.into(),
         );
         let requests = request_receiver
             .try_iter()
@@ -8217,7 +8229,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
         server.join().unwrap();
 
         assert_eq!(result.retry_path.as_deref(), Some("/css/site.css"));
@@ -8255,8 +8267,6 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(certificate_der).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("открыть HTTPS-приёмник");
         let address = listener.local_addr().unwrap();
@@ -8289,7 +8299,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_tx_volume_with_roots(&options, roots).unwrap();
+        let result = r2o_fetch_measure_tx_volume(&options).unwrap();
         let requests = request_receiver
             .try_iter()
             .map(|request| String::from_utf8_lossy(&request).into_owned())
@@ -8337,8 +8347,6 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(certificate_der).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("открыть HTTPS-приёмник");
         let address = listener.local_addr().unwrap();
@@ -8383,7 +8391,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_tx_volume_with_roots(&options, roots).unwrap();
+        let result = r2o_fetch_measure_tx_volume(&options).unwrap();
         server.join().unwrap();
         (result, request_receiver.try_iter().collect())
     }
@@ -9018,7 +9026,7 @@ mod tests {
                 address,
                 Instant::now(),
                 R2oFetchEncoding::Identity,
-                roots.clone(),
+                roots.clone().into(),
                 None,
                 None,
                 (measurement != NotMeasured).then_some(R2oFetchPhaseBudget {

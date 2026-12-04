@@ -1,18 +1,32 @@
 //! Проверка доменных имён и группировка с учётом публичных суффиксов.
 
-use std::sync::LazyLock;
+use std::borrow::Cow;
 
-/// Отсортированный снимок PSL из D2O `core/profiles/psl_index.h`.
-/// Файл сгенерирован из того же блоба, что использует C `rule_exists`.
-static PSL_RULES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    include_str!("../data/psl_rules.txt")
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect()
-});
+const PSL_EXACT: u8 = 1;
+const PSL_EXCEPTION: u8 = 2;
+const PSL_WILDCARD: u8 = 4;
 
-fn rule_exists(rule: &str) -> bool {
-    PSL_RULES.binary_search(&rule).is_ok()
+struct SuffixState {
+    first: u16,
+    len: u16,
+    flags: u8,
+}
+
+include!(concat!(env!("OUT_DIR"), "/psl_index.rs"));
+
+impl SuffixState {
+    fn child(&self, label: &str) -> Option<&'static Self> {
+        let first = usize::from(self.first);
+        let edges = &PSL_EDGES[first..first + usize::from(self.len)];
+        let slot = edges
+            .binary_search_by_key(&label.as_bytes(), |&edge| {
+                let offset = usize::from(edge as u16);
+                let len = (edge >> 16 & 0x3f) as usize;
+                &PSL_LABELS.as_bytes()[offset..offset + len]
+            })
+            .ok()?;
+        Some(&PSL_STATES[(edges[slot] >> 22) as usize])
+    }
 }
 
 /// Нормализовать имя DNS в ASCII по тем же строгим правилам, что и r2o.
@@ -21,6 +35,10 @@ fn rule_exists(rule: &str) -> bool {
 /// части и неверное положение дефисов отклоняются: их нельзя безопасно
 /// использовать для группировки регистрируемых доменов.
 pub fn normalize(name: &str) -> Result<String, &'static str> {
+    normalize_ascii(name).map(Cow::into_owned)
+}
+
+fn normalize_ascii(name: &str) -> Result<Cow<'_, str>, &'static str> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > 253 {
         return Err("domain name length is invalid");
@@ -29,10 +47,9 @@ pub fn normalize(name: &str) -> Result<String, &'static str> {
     let mut label_len = 0;
     let mut has_non_digit = false;
     let mut previous = None;
-    let mut normalized = String::with_capacity(name.len());
+    let mut needs_fold = false;
 
     for byte in name.bytes() {
-        let byte = byte.to_ascii_lowercase();
         match byte {
             b'.' => {
                 if label_len == 0 || previous == Some(b'-') {
@@ -40,9 +57,8 @@ pub fn normalize(name: &str) -> Result<String, &'static str> {
                 }
                 label_len = 0;
                 previous = Some(byte);
-                normalized.push('.');
             }
-            b'a'..=b'z' | b'0'..=b'9' | b'-' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => {
                 if label_len == 0 && byte == b'-' {
                     return Err("domain label starts with a hyphen");
                 }
@@ -51,8 +67,8 @@ pub fn normalize(name: &str) -> Result<String, &'static str> {
                     return Err("domain label exceeds 63 bytes");
                 }
                 has_non_digit |= !byte.is_ascii_digit();
+                needs_fold |= byte.is_ascii_uppercase();
                 previous = Some(byte);
-                normalized.push(char::from(byte));
             }
             _ => return Err("domain name must contain only ASCII DNS characters"),
         }
@@ -67,54 +83,64 @@ pub fn normalize(name: &str) -> Result<String, &'static str> {
     if !has_non_digit {
         return Err("numeric IP literals are not domain names");
     }
-    Ok(normalized)
+    if needs_fold {
+        Ok(Cow::Owned(name.to_ascii_lowercase()))
+    } else {
+        Ok(Cow::Borrowed(name))
+    }
 }
 
-/// Вернуть регистрируемый домен по точному алгоритму C `d2k_domain_base`:
-/// самое длинное правило побеждает, exception снимает один уровень,
-/// wildcard `*.suffix` добавляет метку, неизвестный TLD — отказ.
+/// Вернуть регистрируемый домен по самому длинному правилу снимка PSL.
+/// Исключение отменяет последний уровень правила, а wildcard занимает одну метку.
 pub fn registrable_domain(name: &str) -> Option<String> {
-    let normalized = normalize(name).ok()?;
-    let mut starts = Vec::with_capacity(16);
-    starts.push(0);
-    for (index, byte) in normalized.bytes().enumerate() {
-        if byte == b'.' {
-            starts.push(index + 1);
-        }
+    let name = normalize_ascii(name).ok()?;
+    let start = registrable_start(&name)?;
+    if start == 0 {
+        Some(name.into_owned())
+    } else {
+        Some(name[start..].to_owned())
     }
-    let count = starts.len();
-    let mut suffix_count = 0;
-    let mut exception_count = 0;
-    let mut pattern = String::with_capacity(normalized.len() + 2);
-    for (index, &start) in starts.iter().enumerate() {
-        let suffix = &normalized[start..];
-        let labels = count - index;
-        pattern.clear();
-        pattern.push('!');
-        pattern.push_str(suffix);
-        if rule_exists(&pattern) && labels > exception_count {
-            exception_count = labels;
+}
+
+pub(crate) fn registrable_domain_len(name: &str) -> Option<usize> {
+    let name = normalize_ascii(name).ok()?;
+    Some(name.len() - registrable_start(&name)?)
+}
+
+fn registrable_start(name: &str) -> Option<usize> {
+    let suffix = public_suffix_start(name)?;
+    let prefix = name.get(..suffix.checked_sub(1)?)?;
+    Some(prefix.rfind('.').map_or(0, |dot| dot + 1))
+}
+
+fn public_suffix_start(name: &str) -> Option<usize> {
+    let mut state = &PSL_STATES[usize::from(PSL_ROOT)];
+    let mut end = name.len();
+    let mut parent = end;
+    let mut suffix = None;
+    let mut exception = None;
+    for label in name.rsplit('.') {
+        let start = end - label.len();
+        if state.flags & PSL_WILDCARD != 0 {
+            suffix = Some(start);
         }
-        if rule_exists(suffix) && labels > suffix_count {
-            suffix_count = labels;
+        let Some(child) = state.child(label) else {
+            break;
+        };
+        if child.flags & PSL_EXACT != 0 {
+            suffix = Some(start);
         }
-        if index > 0 {
-            pattern.clear();
-            pattern.push_str("*.");
-            pattern.push_str(suffix);
-            if rule_exists(&pattern) && labels + 1 > suffix_count {
-                suffix_count = labels + 1;
-            }
+        if child.flags & PSL_EXCEPTION != 0 {
+            exception = Some(parent);
         }
+        if start == 0 {
+            break;
+        }
+        state = child;
+        parent = start;
+        end = start - 1;
     }
-    if exception_count != 0 {
-        suffix_count = exception_count - 1;
-    }
-    if suffix_count == 0 || count <= suffix_count {
-        return None;
-    }
-    let start = starts[count - suffix_count - 1];
-    Some(normalized[start..].to_string())
+    exception.or(suffix).filter(|&start| start < name.len())
 }
 
 /// Проверить, совпадает ли `name` с суффиксом или является его поддоменом.
@@ -141,15 +167,15 @@ pub fn is_sched_decoy(name: &str) -> bool {
 }
 
 pub fn is_member(name: &str, suffix: &str) -> bool {
-    let (Ok(name), Ok(suffix)) = (normalize(name), normalize(suffix)) else {
+    let (Ok(name), Ok(suffix)) = (normalize_ascii(name), normalize_ascii(suffix)) else {
         return false;
     };
-    if registrable_domain(&suffix).is_none() {
+    if !public_suffix_start(&suffix).is_some_and(|start| start > 0) {
         return false;
     }
     name == suffix
         || name
-            .strip_suffix(&suffix)
+            .strip_suffix(suffix.as_ref())
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 

@@ -991,6 +991,8 @@ pub fn candidate_keys() -> &'static [&'static str] {
 }
 
 pub fn candidate_key_from_plan_text(text: &str) -> Option<String> {
+    use std::borrow::Cow;
+
     let mut lines = text.lines();
     if lines.next()? != "r2o-plan 1 11" {
         return None;
@@ -1004,35 +1006,30 @@ pub fn candidate_key_from_plan_text(text: &str) -> Option<String> {
         *byte = (hex_value(id_text.as_bytes()[index * 2])? << 4)
             | hex_value(id_text.as_bytes()[index * 2 + 1])?;
     }
-    for key in candidate_keys() {
-        if candidate_text(key, Some(&id)).as_deref() == Some(text) {
-            return Some((*key).to_owned());
-        }
-    }
-
     let has_split = text.lines().any(|line| line == "split sni_middle +0");
     let key = if let Some(spec) = text.lines().find_map(|line| line.strip_prefix("poison 1 ")) {
-        if spec == "badsum" && !has_split {
-            "fake-badsum-whole".to_owned()
-        } else if has_split {
-            format!(
+        match (has_split, spec) {
+            (false, "badsum") => Cow::Borrowed("fake-badsum-whole"),
+            (true, "badsum") => Cow::Borrowed("fake-badsum"),
+            (true, "seqshift=-66000") => Cow::Borrowed("fake-seqshift"),
+            (true, spec) => Cow::Owned(format!(
                 "fake:{}",
                 spec.split_ascii_whitespace().collect::<Vec<_>>().join("+")
-            )
-        } else {
-            return None;
+            )),
+            _ => return None,
         }
     } else if has_split
         && text.lines().any(|line| line == "order reverse")
         && text.lines().any(|line| line == "pace 12000")
     {
-        "disorder".to_owned()
+        Cow::Borrowed("disorder")
     } else if has_split {
-        "split".to_owned()
+        Cow::Borrowed("split")
     } else {
         return None;
     };
-    (candidate_text(&key, Some(&id)).as_deref() == Some(text)).then_some(key)
+    // Угаданный ключ принимается только при точном совпадении программы.
+    (candidate_text(&key, Some(&id)).as_deref() == Some(text)).then(|| key.into_owned())
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -1551,10 +1548,10 @@ mod response_judgment_tests {
 
 /// Предел памяти под записи HTTP-планов.
 pub const HTTP_PLANS_RECORD_MAX_BYTES: usize = 256 * 1024;
-/// Заголовок файла планов: C сравнивает строку целиком, включая `\n`.
+/// Заголовок формата зеркала вместе с завершающим переводом строки.
 pub const HTTP_PLANS_HEADER: &str = "d2k-http-plans 1\n";
 
-/// Запись подтверждённого HTTP-кандидата (C `rec`): host/family/key/wall.
+/// Подтверждённый HTTP-кандидат для имени и семейства адресов.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct R2oHttpPlanRecord {
     pub host: String,
@@ -1573,7 +1570,9 @@ pub fn save_http_plans(
     records: &mut [R2oHttpPlanRecord],
     wall_s: i64,
 ) -> Result<(), String> {
-    // Сохраняем предел длины пути формата D2K с исходным суффиксом.
+    use std::fmt::Write as _;
+
+    // Сохраняем предел длины пути с запасом на суффикс временного файла.
     if path.to_string_lossy().len() + ".tmp".len() >= 1100 {
         return Err("путь длиннее 1100".into());
     }
@@ -1587,10 +1586,12 @@ pub fn save_http_plans(
         if record.wall == 0 {
             record.wall = wall_s;
         }
-        text.push_str(&format!(
-            "{} {} {} {}\n",
+        writeln!(
+            &mut text,
+            "{} {} {} {}",
             record.host, record.family, record.key, record.wall
-        ));
+        )
+        .expect("запись в String");
     }
     let bytes = text.as_bytes();
     if http_plans_unchanged(path, bytes) {
