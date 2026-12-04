@@ -14,6 +14,9 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     let second = "22222222222222222222222222222222";
     let different = "33333333333333333333333333333333";
     let conflicting = "44444444444444444444444444444444";
+    let competing = "55555555555555555555555555555555";
+    let duplicate = "66666666666666666666666666666666";
+    let reclaiming = "77777777777777777777777777777777";
     let plan = |id: &str, pace, successes| Plan {
         id: id.into(),
         proto: "tls".into(),
@@ -41,12 +44,19 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
                 plan(second, 20, 3),
                 plan(different, 21, 1),
                 plan(conflicting, 20, 1),
+                plan(competing, 20, 1),
+                plan(duplicate, 20, 1),
+                plan(reclaiming, 20, 1),
             ],
             bindings: vec![
                 binding(first, "one.test", 443, 1),
                 binding(second, "two.test", 8443, 2),
                 binding(different, "three.test", 443, 1),
                 binding(conflicting, "one.test", 443, 2),
+                binding(competing, "two.test", 8443, 1),
+                binding(duplicate, "duplicate.test", 443, 1),
+                binding(duplicate, "duplicate.test", 443, 2),
+                binding(reclaiming, "duplicate.test", 443, 2),
             ],
             ..BoxRecord::default()
         }],
@@ -65,14 +75,15 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     base.save_atomic(&path, 100).unwrap();
     let original = fs::read(&path).unwrap();
     let mut migrated = Catalog::load(&path).unwrap();
-    assert_eq!(migrated.fold_equivalent_plans(), 1);
+    assert_eq!(migrated.fold_equivalent_plans(), 2);
     assert_eq!(migrated.fold_equivalent_plans(), 0);
     let record = &migrated.boxes[0];
-    assert_eq!(record.plans.len(), 3);
-    assert_eq!(record.plans[0], plan(first, 20, 5));
-    assert_eq!(record.plans[1..], base.boxes[0].plans[2..]);
+    assert_eq!(record.plans.len(), 5);
+    assert_eq!(record.plans[0], plan(first, 20, 6));
+    assert_eq!(record.plans[1..], base.boxes[0].plans[2..6]);
     let mut expected = base.boxes[0].bindings.clone();
     expected[1].plan_id = first.into();
+    expected.last_mut().unwrap().plan_id = first.into();
     assert_eq!(record.bindings, expected);
 
     assert!(migrated.save_atomic(&path, i64::MAX).is_err());
@@ -81,7 +92,7 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     migrated.save_atomic(&path, 101).unwrap();
     assert_eq!(Catalog::load(&path).unwrap(), migrated);
     let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(written["boxes"][0]["plans"].as_array().unwrap().len(), 3);
+    assert_eq!(written["boxes"][0]["plans"].as_array().unwrap().len(), 5);
     fs::remove_dir_all(directory).unwrap();
 }
 

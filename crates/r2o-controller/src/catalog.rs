@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -242,40 +242,63 @@ impl BoxRecord {
         if aliases.is_empty() {
             return;
         }
-        // При последующем слиянии каталога ключ привязки включает ID плана и
-        // контекст. Сохраняем обе программы, если их привязки иначе совпадут.
-        let mut occupied = HashSet::new();
+        enum BindingScopes<'a> {
+            Alias(Vec<BindingScopeKey<'a>>),
+            Representative(HashSet<BindingScopeKey<'a>>),
+        }
+
+        let mut by_plan = HashMap::new();
+        for &(alias, representative) in &aliases {
+            by_plan.insert(
+                self.plans[alias].id.as_str(),
+                BindingScopes::Alias(Vec::new()),
+            );
+            by_plan
+                .entry(self.plans[representative].id.as_str())
+                .or_insert_with(|| BindingScopes::Representative(HashSet::new()));
+        }
+        for binding in &self.bindings {
+            let key = BindingScopeKey(binding);
+            match by_plan.get_mut(binding.plan_id.as_str()) {
+                Some(BindingScopes::Alias(keys)) => keys.push(key),
+                Some(BindingScopes::Representative(keys)) => {
+                    keys.insert(key);
+                }
+                None => {}
+            }
+        }
+
+        // Перенос в занятую область создал бы дубль ключа при слиянии каталога.
+        // Порядок псевдонимов определяет, какая из конкурирующих привязок переносится первой.
         let mut remaps = HashMap::new();
         let mut removed = HashSet::new();
         let mut confirmations = Vec::new();
-        for binding in &self.bindings {
-            occupied.insert(binding_merge_key(binding));
-        }
         for (alias, representative) in aliases {
             let old = &self.plans[alias];
             let new = &self.plans[representative];
-            let mut keys = HashSet::new();
-            if self
-                .bindings
-                .iter()
-                .filter(|binding| binding.plan_id == old.id)
-                .any(|binding| {
-                    let mut key = binding_merge_key(binding);
-                    key.2 = &new.id;
-                    occupied.contains(&key) || !keys.insert(key)
-                })
-            {
+            let Some(BindingScopes::Alias(source)) = by_plan.remove(old.id.as_str()) else {
+                unreachable!("нет областей псевдонима");
+            };
+            let Some(BindingScopes::Representative(target)) = by_plan.get_mut(new.id.as_str())
+            else {
+                unreachable!("нет областей исходного плана");
+            };
+            if let Some(conflict) = source.iter().position(|&key| !target.insert(key)) {
+                // До совпадения добавлялись только области текущего псевдонима.
+                for key in &source[..conflict] {
+                    target.remove(key);
+                }
                 continue;
             }
-            occupied.extend(keys);
             remaps.insert(old.id.as_str(), new.id.as_str());
             removed.insert(alias);
             confirmations.push((representative, old.added, old.successes));
         }
-        drop(occupied);
+        drop(by_plan);
         for binding in &mut self.bindings {
             if let Some(&id) = remaps.get(binding.plan_id.as_str()) {
-                binding.plan_id = id.to_owned();
+                binding.plan_id.clear();
+                binding.plan_id.push_str(id);
             }
         }
         drop(remaps);
@@ -1253,18 +1276,41 @@ fn merge_plan(base: Option<&Plan>, local: &Plan, latest: &Plan) -> Plan {
     }
 }
 
-fn binding_merge_key(binding: &Binding) -> (&str, &str, &str, u8, u8, u8, u16, &str, &str) {
-    (
-        binding.kind.as_str(),
-        binding.target.as_str(),
-        binding.plan_id.as_str(),
-        binding.transport,
-        binding.family,
-        binding.shape,
-        binding.port,
-        binding.probe_path.as_ref(),
-        binding.ech_origin.as_ref(),
-    )
+#[derive(Clone, Copy)]
+struct BindingScopeKey<'a>(&'a Binding);
+
+impl BindingScopeKey<'_> {
+    fn fields(&self) -> (&str, &str, u8, u8, u8, u16, &str, &str) {
+        let binding = self.0;
+        (
+            binding.kind.as_str(),
+            binding.target.as_str(),
+            binding.transport,
+            binding.family,
+            binding.shape,
+            binding.port,
+            binding.probe_path.as_ref(),
+            binding.ech_origin.as_ref(),
+        )
+    }
+}
+
+impl PartialEq for BindingScopeKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields() == other.fields()
+    }
+}
+
+impl Eq for BindingScopeKey<'_> {}
+
+impl Hash for BindingScopeKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.fields().hash(state);
+    }
+}
+
+fn binding_merge_key(binding: &Binding) -> (&str, BindingScopeKey<'_>) {
+    (binding.plan_id.as_str(), BindingScopeKey(binding))
 }
 
 fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> Binding {
