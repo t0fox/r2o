@@ -2,6 +2,7 @@
 
 use crate::conntrack::{R2oConntrackNatSource, R2oConntrackTuple, tuple_from_packet};
 use crate::engine::{PacketDecision, WirePacket};
+use crate::flow_capacity::{release_sparse_flow_table, try_grow_flow_table};
 use crate::proc_nat::{PROC_CONNTRACK_PATH, R2oProcNatLookup};
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
@@ -85,6 +86,8 @@ pub struct R2oConntrackGate {
     entries: HashMap<R2oFlowKey, CachedEntry>,
     capacity: usize,
     idle_timeout: Duration,
+    // Активный поток может продлить срок. До этой отметки обход не нужен.
+    next_expiry: Option<Instant>,
     /// C `g_nat_ok/miss/none/retried` (`session.c:648-656`).
     nat_ok: u64,
     nat_miss: u64,
@@ -116,9 +119,10 @@ impl R2oConntrackGate {
 
     pub fn with_idle_timeout(capacity: usize, idle_timeout: Duration) -> Self {
         Self {
-            entries: HashMap::with_capacity(capacity),
+            entries: HashMap::new(),
             capacity,
             idle_timeout,
+            next_expiry: None,
             nat_ok: 0,
             nat_miss: 0,
             nat_none: 0,
@@ -151,8 +155,7 @@ impl R2oConntrackGate {
             }
             entry.remove();
         }
-        // C `session_packet` всегда передаёт first_packet=0 для TCP; API
-        // остаётся безопасным, даже если вызывающий передаст 1.
+        // Исключение для первого пакета действует только для UDP.
         let first_packet = first_packet && tuple.protocol == 17;
         if first_packet {
             return Confirmation::FirstPacket;
@@ -166,9 +169,7 @@ impl R2oConntrackGate {
         for attempt in 0..R2O_CONNTRACK_LOOKUP_ATTEMPTS {
             match query(&tuple) {
                 R2oProcNatLookup::TableMissing => {
-                    // C `flow_tracked`: `rc >= 0` завершает цикл, и при
-                    // attempt > 0 счётчик перепроверки увеличивается ещё до
-                    // разбора rc (в том числе для «таблицы нет»).
+                    // Ответ об отсутствии таблицы тоже завершает повторную проверку.
                     if attempt > 0 {
                         self.nat_retried = self.nat_retried.saturating_add(1);
                     }
@@ -198,8 +199,7 @@ impl R2oConntrackGate {
             return;
         }
         if self.entries.len() >= self.capacity {
-            // Reclaim all stale entries in one pass before evicting a live
-            // entry. Remember the oldest live entry during that same pass.
+            // Сначала удаляем истёкшие записи и попутно находим старейшую активную.
             let mut oldest = None;
             self.entries.retain(|key, cached| {
                 if cached.expired(now, self.idle_timeout) {
@@ -216,7 +216,38 @@ impl R2oConntrackGate {
                 self.entries.remove(&oldest);
             }
         }
-        self.entries.insert(key, CachedEntry { status, seen: now });
+        if try_grow_flow_table(&mut self.entries, self.capacity) {
+            if status == CachedStatus::Tracked {
+                Self::note_expiry(&mut self.next_expiry, now, self.idle_timeout);
+            }
+            self.entries.insert(key, CachedEntry { status, seen: now });
+        }
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        if self.next_expiry.is_none_or(|expires| now < expires) {
+            return;
+        }
+        let mut next = None;
+        self.entries.retain(|_, cached| {
+            if cached.expired(now, self.idle_timeout) {
+                return false;
+            }
+            if cached.status == CachedStatus::Tracked {
+                Self::note_expiry(&mut next, cached.seen, self.idle_timeout);
+            }
+            true
+        });
+        self.next_expiry = next;
+        release_sparse_flow_table(&mut self.entries);
+    }
+
+    fn note_expiry(next: &mut Option<Instant>, seen: Instant, timeout: Duration) {
+        if let Some(expires) = seen.checked_add(timeout)
+            && next.is_none_or(|deadline| expires < deadline)
+        {
+            *next = Some(expires);
+        }
     }
 
     /// C `flow_tracked` ДО `plan_apply`: `false` — план нельзя применять
@@ -702,6 +733,66 @@ mod tests {
     }
 
     #[test]
+    fn после_всплеска_кеш_освобождает_резерв_и_сохраняет_действующие_записи() {
+        let mut gate = R2oConntrackGate::with_idle_timeout(1536, Duration::from_secs(10));
+        assert_eq!(gate.diagnostic_capacity(), (0, 0));
+        let start = Instant::now();
+        let persistent = tuple(17);
+        let first_source_port = persistent.source_port + 1;
+        let refreshed = R2oConntrackTuple {
+            source_port: first_source_port,
+            ..persistent
+        };
+        let mut tracked = |_: &R2oConntrackTuple| R2oProcNatLookup::Found(mapped_source());
+        assert_eq!(
+            gate.confirm(persistent, false, false, start, &mut |_| {
+                R2oProcNatLookup::TableMissing
+            }),
+            Confirmation::NoConntrackTable
+        );
+        for source_port in first_source_port..first_source_port + 768 {
+            let flow = R2oConntrackTuple {
+                source_port,
+                ..persistent
+            };
+            assert_eq!(
+                gate.confirm(flow, false, false, start, &mut tracked),
+                Confirmation::Tracked
+            );
+        }
+        let (_, full) = gate.diagnostic_capacity();
+        let active = start + Duration::from_secs(8);
+        assert_eq!(
+            gate.confirm(refreshed, false, false, active, &mut |_| panic!(
+                "действующая запись должна быть в кеше"
+            )),
+            Confirmation::Tracked
+        );
+        gate.expire(active);
+        assert_eq!(gate.diagnostic_capacity(), (769, full));
+        gate.expire(start + Duration::from_secs(10));
+        let (live, shrunk) = gate.diagnostic_capacity();
+        assert_eq!(live, 2);
+        assert!(shrunk < full);
+
+        let expired = start + Duration::from_secs(18);
+        gate.expire(expired);
+        assert_eq!(gate.diagnostic_capacity().0, 1);
+        assert_eq!(
+            gate.confirm(persistent, false, false, expired, &mut |_| panic!(
+                "ответ об отсутствии таблицы должен остаться в кеше"
+            )),
+            Confirmation::NoConntrackTable
+        );
+        assert_eq!(
+            gate.confirm(refreshed, false, false, expired, &mut |_| {
+                R2oProcNatLookup::Unavailable
+            }),
+            Confirmation::Missing
+        );
+    }
+
+    #[test]
     fn отсутствие_таблицы_не_истекает_как_nat_state_3_c() {
         let mut gate = R2oConntrackGate::with_idle_timeout(4, std::time::Duration::from_secs(120));
         let now = Instant::now();
@@ -1001,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn отсутствие_таблицы_conntrack_кэшируется_как_в_d2o() {
+    fn отсутствие_таблицы_conntrack_кэшируется() {
         let mut gate = R2oConntrackGate::with_capacity(4);
         assert_eq!(
             gate.confirm(tuple(17), false, false, Instant::now(), &mut |_| {
@@ -1011,7 +1102,7 @@ mod tests {
         );
         assert_eq!(
             gate.confirm(tuple(17), false, false, Instant::now(), &mut |_| {
-                panic!("кэшированное состояние d2o не перечитывается")
+                panic!("ответ должен сохраниться в кеше")
             }),
             Confirmation::NoConntrackTable
         );

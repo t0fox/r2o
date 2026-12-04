@@ -118,10 +118,9 @@ mod app {
         counter.fetch_add(by, Ordering::Relaxed);
     }
 
-    /// C `log_send_fail` (`datapath/d2kd.c:253-261`): busy-ошибка сырой
-    /// посылки (сокет полон) логируется не более 16 раз за процесс, на
-    /// 16-й строке — предупреждение «дальше только счётчик». Не-busy ошибка
-    /// логируется всегда.
+    /// Переполнение сокета записывается в журнал не более 16 раз за процесс.
+    /// После предупреждения в последней строке обновляется только счётчик.
+    /// Остальные ошибки сырой посылки записываются всегда.
     fn r2o_send_fail_line(what: &str, error: &io::Error, busy_lines: &mut u32) -> Option<String> {
         if r2o_udp_send_busy(error) {
             *busy_lines = busy_lines.saturating_add(1);
@@ -203,7 +202,7 @@ mod app {
 
     static R2O_UDP_MARKED_KEPT: R2oAtomicU64 = R2oAtomicU64::new(0);
 
-    /// C `out_marked` (`datapath/d2kd.c:615-635`): датаграмма с чужой меткой
+    /// Датаграмма с чужой маршрутной меткой
     /// остаётся на пути ядра; первые 16 строк — с портами и меткой, на 16-й
     /// предупреждение «дальше только счётчик».
     fn r2o_udp_marked_line(kept: u64, mark: u32, sport: u16, dport: u16) -> Option<String> {
@@ -297,8 +296,8 @@ mod app {
 
     static R2O_UDP_REFUSED_LOGGED: R2oAtomicU64 = R2oAtomicU64::new(0);
 
-    /// C `out_resend_failed` (`datapath/d2kd.c:651-671`): одна строка на
-    /// поток при постоянном отказе raw-переиздания, первые 16 потоков.
+    /// Одна строка на поток при постоянном отказе сырой переотправки,
+    /// всего до 16 потоков.
     fn r2o_udp_resend_refused_line(
         packet: &[u8],
         error: &io::Error,
@@ -421,8 +420,7 @@ mod app {
         }
     }
 
-    /// C `d2k_udp_release_flush` + `d2k_udp_hold_flush`: выдать созревшие
-    /// отложенные вердикты и повторно отправить созревшие UDP-хвосты.
+    /// Выдаёт вердикты и переотправляет UDP-пакеты, для которых наступил срок.
     fn r2o_flush_deferred_udp(
         socket: &mut QueueSocket,
         raw: Option<&RawSocket>,
@@ -674,8 +672,7 @@ mod app {
         );
     }
 
-    /// C `delayed_verdict_done` (`d2kd.c:433-446`): token 0 — не исполнение
-    /// плана; complete → `session_sent`; иначе `exec_failed(REFUSE_SEND)`.
+    /// Фиксирует итог отложенной отправки для исполнения с ненулевым идентификатором.
     fn r2o_delayed_verdict_done(
         tcp_sessions: &mut TcpSessions,
         udp_sessions: &mut R2oUdpSessions,
@@ -706,9 +703,8 @@ mod app {
                 }
             }
         } else if !complete && let Some(packet) = packet {
-            // C UDP-ветка `d2k_session_exec_failed`: payload_on_wire=0,
-            // orig_spent = sent != 0; Rust plan_applied сбрасывается →
-            // повторный Initial снова получает план.
+            // При отказе отложенной UDP-отправки повторный Initial может
+            // снова получить план, если состояние пакетов это допускает.
             udp_sessions.r2o_note_execution_failure(
                 packet,
                 sent != 0,
@@ -765,8 +761,7 @@ mod app {
             }
             false
         } else {
-            // C `d2k_session_exec_failed` решает по сохранённому на потоке
-            // `fl->orig_taken`, а не по аргументу вызывающего.
+            // Учитываем состояние оригинала, сохранённое в TCP-потоке.
             let original_taken = sessions
                 .r2o_orig_taken(&execution.key)
                 .unwrap_or(original_taken);
@@ -1344,10 +1339,9 @@ mod app {
         );
     }
 
-    /// C `routes_refresh` (`d2kd.c:300-368`): печать переходов и quiet-строки
-    /// смен не чаще раза в 600 с.
-    /// C `cap_refresh`: после adopt egress MTU — grow sched → send_maxlen →
-    /// greet. Ошибка роста оставляет контроллеру прежний предел.
+    /// Согласует предельный размер посылки с MTU выходного маршрута.
+    /// Сначала расширяет очередь, затем обновляет предел планов и сообщает
+    /// его контроллеру. Ошибка роста сохраняет прежний предел.
     fn r2o_apply_route_maxlen(
         maxlen: usize,
         grow: impl FnOnce(usize) -> i32,
@@ -1467,8 +1461,7 @@ mod app {
             tcp_sessions.r2o_tcp_hellos_all(),
             tcp_sessions.r2o_tcp_hellos_with_sni()
         );
-        // C `print_stats` печатает `d2k_session_hellos/with_sni`: TCP+QUIC,
-        // включая зонды контроллера.
+        // Суммируем распознанные приветствия TCP и QUIC вместе с зондами контроллера.
         eprintln!(
             "r2o-datapath: узнано приветствий {}, из них с именем {}",
             r2o_datapath::engine::r2o_session_hellos(tcp_sessions, udp_sessions),
@@ -1603,8 +1596,7 @@ mod app {
         }
     }
 
-    /// C `offline_self_check` (`d2kd.c:1118-1123`): wire-версия и
-    /// SHA-256("abc") должны совпасть с эталоном.
+    /// Проверяет версию управляющего протокола и контрольный вектор SHA-256.
     fn offline_self_check() -> Result<(), String> {
         const R2O_RUNTIME_WIRE: u16 = 48;
         const WANT: [u8; 32] = [
@@ -2200,6 +2192,7 @@ mod app {
                             "UDP": udp_sessions.diagnostic_capacity(),
                             "QUIC": quic_sessions.diagnostic_capacity(),
                             "conntrack": conntrack_gate.diagnostic_capacity(),
+                            "routed": [routed_flows.len(), routed_flows.capacity()],
                             "RPDB": [effective_routes.len(), effective_routes.capacity()],
                             "pending-applied": [pending_applied.len(), pending_applied.capacity()],
                             "pending-udp": [pending_udp_releases.len(), pending_udp_releases.capacity()],
@@ -2209,6 +2202,7 @@ mod app {
                             "UDP": udp_sessions.diagnostic_slot_bytes(),
                             "QUIC": quic_sessions.diagnostic_slot_bytes(),
                             "conntrack": conntrack_gate.diagnostic_slot_bytes(),
+                            "routed": routed_flows.diagnostic_slot_bytes(),
                             "RPDB": r2o_datapath::diagnostic_map_slot_bytes(&effective_routes),
                             "pending-applied": r2o_datapath::diagnostic_map_slot_bytes(&pending_applied),
                             "pending-udp": r2o_datapath::diagnostic_map_slot_bytes(&pending_udp_releases),
@@ -2371,6 +2365,8 @@ mod app {
             }
             let session_sweep_due = now >= next_session_sweep;
             if session_sweep_due {
+                conntrack_gate.expire(now);
+                routed_flows.r2o_expire(now);
                 if let Some(opaque) = opaque_flows.as_mut() {
                     opaque.expire(now);
                 }
@@ -3030,7 +3026,7 @@ mod app {
                                 | r2o_datapath::netlink::R2O_NF_INET_POST_ROUTING
                         )
                     );
-                    // Сначала границы D2K: чужие потоки не занимают очередь RPDB.
+                    // Сначала исключаем потоки, которые должна маршрутизировать система.
                     if let Some(reason) = r2o_packet_route_skip(
                         &route_gate,
                         &mut routed_flows,
@@ -3717,8 +3713,7 @@ mod app {
                             first_named_hello =
                                 udp_sessions.r2o_mark_hello_seen(bytes, named) && named;
                         }
-                        // C `out->quic_shape_miss`: только рост
-                        // `d2k_plantab_shape_misses`, а не любой no-plan.
+                        // Для распознанного имени учитываем промах выбора формы плана.
                         if quic_hello
                             .as_ref()
                             .is_some_and(|hello| !hello.host.is_empty())
@@ -5263,9 +5258,7 @@ mod app {
         Ok(())
     }
 
-    /// C `--log` (`d2kd.c:1236-1245`): `freopen(path, "a", stdout/stderr)`
-    /// до первой печати. В Rust перенаправляем fd 1/2 на один append-файл;
-    /// stderr в Rust небуферизован, stdout — построчный, как `_IOLBF`.
+    /// Перед первой записью перенаправляет stdout и stderr в один файл с дозаписью.
     fn r2o_install_log(path: &std::path::Path) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -5315,8 +5308,8 @@ mod app {
         }
     }
 
-    /// `D2KH1 pid start_ticks mono_ms boot_id
-    /// release_id wire peer connected ready external`.
+    /// Поля сигнала готовности после версии.
+    /// `pid start_ticks mono_ms boot_id release_id wire peer connected ready external`.
     fn r2o_heartbeat_body(
         pid: u32,
         start_ticks: u64,
@@ -5548,7 +5541,7 @@ mod app {
         if *up {
             return;
         }
-        // C при `fd < 0` пробует `d2k_ct_open` на каждом обновлении правил.
+        // Повторяем открытие сокета conntrack при обновлении правил.
         if client.is_none() {
             *client = R2oConntrackClient::open_unprobed();
         }
@@ -5566,7 +5559,7 @@ mod app {
             plan_path: PathBuf::from("/etc/r2o/plans/current.r2op"),
             queue: None,
             protocol_family: libc::AF_INET as u16,
-            mode: RuntimeMode::Observe, // D2O keeps traffic unchanged unless apply is requested.
+            mode: RuntimeMode::Observe,
             mark: 0,
             interface: None,
             probe_mark: 0,
@@ -5717,7 +5710,6 @@ mod app {
                 }
             }
         }
-        // C `d2kd.c:1211` и `MAX_PKT`: копия не длиннее 1600 байт.
         if !(64..=1600).contains(&options.copy_range) {
             return Err(invalid("--copy-range должен быть от 64 до 1600"));
         }
@@ -5780,10 +5772,9 @@ mod app {
             .map_err(|error| invalid(format!("неверное значение {option}: {error}")))
     }
 
-    /// C `arg_u32` (`d2kd.c:863-871`): `strtoul(v, &end, 0)`, затем
-    /// `*end == '\0'` и `n <= 0xffffffff`. База 0 — десятичное, `0x` hex,
-    /// ведущий `0` — восьмеричное; ведущие пробелы и знак допускаются.
-    /// Пустая строка даёт 0 (`end == v`, `*end == '\0'`).
+    /// Разбирает `u32` с допускаемым знаком и пробелами в начале. Префикс
+    /// `0x` включает шестнадцатеричное чтение, ведущий `0` — восьмеричное.
+    /// Пустая строка даёт 0. Хвост после числа и переполнение считаются ошибкой.
     fn parse_c_u32(value: &str) -> Option<u32> {
         let bytes = value.as_bytes();
         if bytes.is_empty() {
@@ -5877,9 +5868,7 @@ mod app {
 
     fn print_help() {
         // Общие с C флаги и их умолчания печатаются дословно как в
-        // `usage()` (`datapath/d2kd.c:834-861`): C/Rust differential
-        // `test-datapath-usage-differential.sh` сверяет этот блок.
-        // Дополнительные флаги R2O идут отдельной секцией.
+        // Общие параметры запуска и дополнительные параметры R2O идут отдельными блоками.
         println!(
             r#"r2o-datapath — служба датапата d2k
 
@@ -5925,7 +5914,7 @@ mod app {
         );
     }
 
-    /// C `proto_name` (`datapath/d2kd.c:1039-1045`): имя транспорта ключа.
+    /// Имя транспорта для журнала потоков.
     fn proto_name(proto: u8) -> &'static str {
         match proto {
             6 => "tcp",
@@ -5934,8 +5923,8 @@ mod app {
         }
     }
 
-    /// C `refuse_of_errno` (`datapath/d2kd.c:1114-1116`): EMSGSIZE — «длиннее
-    /// того, что унесёт способ отправки», иначе общий отказ посылки.
+    /// `EMSGSIZE` означает превышение предела отправки. Для остальных ошибок
+    /// используется общий отказ посылки.
     fn refuse_of_errno(error: &std::io::Error) -> u8 {
         if error.raw_os_error() == Some(libc::EMSGSIZE) {
             r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_TOO_LONG
@@ -5944,16 +5933,12 @@ mod app {
         }
     }
 
-    /// C `print_journal` (`d2kd.c:1070-1104`): ключ печатается канонической
-    /// парой low-high. Для IPv6 донор печатает первые четыре байта адреса
-    /// тем же `%u.%u.%u.%u`, поэтому формат совпадает байт в байт.
+    /// Строка ключа в порядке от меньшей конечной точки к большей.
     fn format_journal_key_c(key: &[u8; r2o_core::control::KEY_LEN]) -> String {
         let low_port = u16::from_be_bytes([key[33], key[34]]);
         let high_port = u16::from_be_bytes([key[35], key[36]]);
-        // C `print_journal` (`d2kd.c:1088-1093`) печатает `key.low_ip` и
-        // `key.high_ip` — первые четыре байта IPv4-полей. У IPv6-ключа эти
-        // поля нулевые: адреса лежат в `low_ip6/high_ip6` (`track.c:55-72`).
-        // Порты общие для обоих семейств и печатаются как есть.
+        // В совместимом формате журнала для IPv6 печатаются нулевые IPv4-поля.
+        // Порты печатаются для обоих семейств.
         let (low_ip, high_ip) = if key[0] == 6 {
             ([0_u8; 4], [0_u8; 4])
         } else {
@@ -6056,9 +6041,7 @@ mod app {
         }
     }
 
-    /// C `now_ns` (`datapath/d2kd.c:112-116`): CLOCK_MONOTONIC в целых
-    /// наносекундах. Тем же временем помечаются записи журнала, поэтому база
-    /// совпадает с C, а не отсчитывается от старта процесса.
+    /// Время `CLOCK_MONOTONIC` в наносекундах для записей журнала.
     fn r2o_now_ns() -> u64 {
         let mut time = libc::timespec {
             tv_sec: 0,
@@ -6244,8 +6227,7 @@ mod app {
         }
     }
 
-    /// C `http80_log` (`d2kd.c:717-728`): строка на каждую узнанную вставку
-    /// провайдера. Печатается рядом с событием портала.
+    /// Строка журнала для распознанного ответа портала.
     fn r2o_http80_portal_line(log: &r2o_datapath::hold::Http80PortalLog, outcome: &str) -> String {
         let server = match log.family {
             6 => std::net::IpAddr::V6(std::net::Ipv6Addr::from(log.server)).to_string(),
@@ -6731,8 +6713,7 @@ mod app {
         mode == RuntimeMode::Observe || admitted
     }
 
-    /// C `handle_udp`: `seen_shape = voice ? D2K_PLAN_SHAPE_VOICE :
-    /// D2K_PLAN_SHAPE_QUIC`. Журнальный отказ несёт эту форму потока.
+    /// Отказ в журнале сохраняет форму UDP-потока — голосовую или QUIC.
     fn r2o_udp_client_shape(packet: &[u8]) -> u8 {
         let Some(view) = r2o_core::packet::PacketView::parse(packet) else {
             return r2o_core::control::SHAPE_QUIC;
@@ -7318,8 +7299,7 @@ mod app {
         }
     }
 
-    /// C `resend_originals` (`d2kd.c:510-516`): попытаться вернуть каждый
-    /// оригинал, вернуть число ошибок. Вызывающий решает по `!= 0`, как C.
+    /// Пытается вернуть каждый оригинал и считает ошибки отправки.
     fn r2o_resend_originals_with(
         originals: &[Vec<u8>],
         mut send: impl FnMut(&[u8]) -> io::Result<()>,
@@ -7722,9 +7702,8 @@ mod app {
                             }
                             r2o_note_counter(&R2O_STALE_DEFERRED, 1);
                         }
-                        // C `d2k_udp_out_owned_emit(..., ECANCELED)`:
-                        // ненулевая ошибка → NF_ACCEPT, чтобы ID не остался
-                        // без вердикта. Raw — только stale.
+                        // При отмене выдаём NF_ACCEPT для удержанного идентификатора.
+                        // Для отклонённой сырой посылки обновляем счётчик.
                         ScheduledOwner::Owned(owner_id) => {
                             r2o_shutdown_owned_verdict(owner_id, |id, verdict| {
                                 queue.send_verdict(id, verdict)
@@ -8426,8 +8405,7 @@ mod app {
 
             let mut sessions = TcpSessions::default();
             decide_with_session(&mut sessions, &Plan::default(), &packet);
-            // C `d2k_session_exec_failed` решает по сохранённому на потоке
-            // `fl->orig_taken`; сценарий — оригинал снят DROP-вердиктом.
+            // Состояние потока хранит факт удаления оригинала вердиктом DROP.
             let key = sessions.r2o_begin_execution(&packet, 77, 0, true).unwrap();
             let event = r2o_core::control::AppliedEvent {
                 key,
@@ -10127,7 +10105,7 @@ mod app {
 
         #[test]
         fn session_new_plan_capacity_comes_from_flow_slots_like_c() {
-            // Plans capacity = d2k_track_capacity(flows).
+            // Лимит планов берётся из числа слотов таблицы потоков.
             let options = parse_options(&["--r2o-flow-capacity".into(), "64".into()]).unwrap();
             let plans =
                 r2o_datapath::control::NamePlans::with_capacity(options.flow_capacity.slots());
