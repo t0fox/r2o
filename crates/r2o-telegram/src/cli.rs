@@ -12,16 +12,16 @@
 //! Обработка соединений находится в [`r2o_telegram::transparent_proxy`],
 //! а обфускация MTProto — в [`r2o_telegram::crypto`].
 
-use std::io::IsTerminal as _;
+use std::io::{self, IsTerminal as _};
 use std::net::Ipv4Addr;
 use std::path::Path;
+use tracing_subscriber::fmt::writer::{EitherWriter, MakeWriter};
 
 use crate as r2o_telegram;
 use r2o_telegram::config::Config;
 use r2o_telegram::server;
 
-#[tokio::main]
-pub async fn run() {
+pub fn run() {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("не удалось установить CryptoProvider rustls ring");
@@ -39,7 +39,9 @@ pub async fn run() {
                 std::process::exit(2);
             }
         };
-        if let Err(error) = r2o_telegram::transparent::check_socket_capabilities(ipv6).await {
+        if let Err(error) = diagnostic_runtime()
+            .block_on(r2o_telegram::transparent::check_socket_capabilities(ipv6))
+        {
             eprintln!("IPv{family}: {error}");
             std::process::exit(1);
         }
@@ -55,9 +57,12 @@ pub async fn run() {
                 std::process::exit(2);
             }
         };
-        return match r2o_telegram::meta_edge::check_meta_edge(host, address, Path::new(ca_bundle))
-            .await
-        {
+        let result = diagnostic_runtime().block_on(r2o_telegram::meta_edge::check_meta_edge(
+            host,
+            address,
+            Path::new(ca_bundle),
+        ));
+        return match result {
             Ok(()) => {
                 println!(
                     "Meta edge доступен, сертификат проверен; обход блокировки не подтверждён"
@@ -88,6 +93,18 @@ pub async fn run() {
         return;
     }
 
+    run_async(config);
+}
+
+fn diagnostic_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("не удалось запустить среду выполнения диагностики Telegram")
+}
+
+#[tokio::main]
+async fn run_async(config: Config) {
     if config.resolve_meta {
         match r2o_telegram::meta_dns::resolve_meta_direct().await {
             Ok(results) => println!("{}", serde_json::to_string(&results).unwrap()),
@@ -232,6 +249,24 @@ async fn shutdown_signal() {
     }
 }
 
+enum LogOutput {
+    File(std::fs::File),
+    Stderr,
+    Stdout,
+}
+
+impl<'a> MakeWriter<'a> for LogOutput {
+    type Writer = EitherWriter<&'a std::fs::File, EitherWriter<io::Stderr, io::Stdout>>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self {
+            Self::File(file) => EitherWriter::A(file),
+            Self::Stderr => EitherWriter::B(EitherWriter::A(io::stderr())),
+            Self::Stdout => EitherWriter::B(EitherWriter::B(io::stdout())),
+        }
+    }
+}
+
 fn init_logging(config: &Config) {
     let log_level = if config.quiet {
         "off"
@@ -244,32 +279,24 @@ fn init_logging(config: &Config) {
     let env_filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| log_level.into());
 
-    if let Some(ref path) = config.log_file {
-        // Для файла отключить ANSI-цвета в журнале.
+    let output = if let Some(ref path) = config.log_file {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .unwrap_or_else(|e| panic!("не удалось открыть файл журнала '{}': {}", path, e));
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_ansi(false)
-            .with_writer(file)
-            .init();
+        LogOutput::File(file)
+    } else if config.check {
+        LogOutput::Stderr
     } else {
-        // В консоли отключить ANSI-цвета, если Windows не поддерживает режим
-        // виртуального терминала. Отключать их также при перенаправлении stderr,
-        // например в канал или файл.
-        let use_ansi = std::io::stderr().is_terminal() && !cfg!(windows);
-        let writer = if config.check {
-            tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
-        } else {
-            tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
-        };
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_ansi(use_ansi)
-            .with_writer(writer)
-            .init();
-    }
+        LogOutput::Stdout
+    };
+    // Цвет нужен только в терминале с поддержкой ANSI.
+    let use_ansi =
+        !matches!(output, LogOutput::File(_)) && io::stderr().is_terminal() && !cfg!(windows);
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_ansi(use_ansi)
+        .with_writer(output)
+        .init();
 }
