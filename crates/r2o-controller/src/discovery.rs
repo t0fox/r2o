@@ -1557,32 +1557,41 @@ pub fn binding_matches_tcp_profile(binding: &Binding, tcp_profile: u8) -> bool {
     }
 }
 
-/// C `own_exact_confirmed` (`sched.c:6278-6293`): точное имя, транспорт и
-/// семейство; для TCP — `!shape || tcp_context(shape, tcp_profile)==key.shape`.
+/// Проверяет подтверждение точного имени в транспортной области наблюдения.
 pub fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObservation) -> bool {
-    catalog.boxes.iter().any(|box_record| {
-        box_record.bindings.iter().any(|binding| {
-            let transport = normalized_transport(binding.transport);
-            let family = normalized_family(binding.family);
-            let shape_matches = if transport == 6 {
-                binding.shape == 0
-                    || r2o_core::control::r2o_link_shape_tcp_context(
-                        binding.shape,
-                        binding.tcp_profile,
-                    ) == observation.key.shape
-            } else {
-                binding.shape == observation.key.shape
-            };
-            binding.enabled
-                && binding.level >= 3
-                && binding.recheck_since.is_none()
-                && binding.kind == "name"
-                && binding.target == observation.name
-                && transport == observation.key.transport
-                && family == observation.key.family
-                && shape_matches
-        })
-    })
+    catalog
+        .boxes
+        .iter()
+        .flat_map(|record| &record.bindings)
+        .any(|binding| matches_confirmed_exact_binding(binding, observation))
+}
+
+pub(crate) fn matches_confirmed_exact_binding(
+    binding: &Binding,
+    observation: &DomainObservation,
+) -> bool {
+    if binding.target != observation.name
+        || !binding.enabled
+        || binding.level < 3
+        || binding.recheck_since.is_some()
+        || binding.kind != "name"
+    {
+        return false;
+    }
+    let transport = normalized_transport(binding.transport);
+    if transport != observation.key.transport
+        || normalized_family(binding.family) != observation.key.family
+    {
+        return false;
+    }
+    if transport == 6 {
+        // Форма 0 подходит любому TCP-контексту сохранённой привязки.
+        binding.shape == 0
+            || r2o_core::control::r2o_link_shape_tcp_context(binding.shape, binding.tcp_profile)
+                == observation.key.shape
+    } else {
+        binding.shape == observation.key.shape
+    }
 }
 
 fn has_usable_binding_with_input(
@@ -2571,7 +2580,7 @@ fn add_confirmed_quic_binding(
                 && binding.port == port
                 && binding.shape == SHAPE_QUIC
             {
-                binding.probe_path = probe_path.to_owned();
+                binding.probe_path = probe_path.into();
             }
         }
     }
@@ -4652,8 +4661,8 @@ mod tests {
         assert_eq!(binding.verified_by, 1);
         // Вход не откатывается с клиентского на профильный.
         assert_eq!(binding.input, 1);
-        assert_eq!(binding.probe_path, "/main.css");
-        assert_eq!(binding.ech_origin, "edge.example");
+        assert_eq!(binding.probe_path.as_ref(), "/main.css");
+        assert_eq!(binding.ech_origin.as_ref(), "edge.example");
         assert_eq!(binding.recheck_since, None);
         assert_eq!(binding.budget, 3);
 
@@ -5105,7 +5114,7 @@ mod tests {
         assert_eq!(binding.target, "media.example.net");
         assert_eq!(binding.transport, 17);
         assert_eq!(binding.shape, r2o_core::control::SHAPE_QUIC);
-        assert_eq!(binding.probe_path, "/static/app.css");
+        assert_eq!(binding.probe_path.as_ref(), "/static/app.css");
         assert_eq!(binding.plan_id, plan_id);
     }
 

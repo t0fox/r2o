@@ -38,6 +38,13 @@ export R2O_BUILD_TOOLCHAIN R2O_BUILD_ALLOCATOR
 export "CC_$target_env=$cc"
 export "CARGO_TARGET_${cargo_target_env}_LINKER=$cc"
 rustflags="-Ctarget-feature=+crt-static -Clink-self-contained=no -Crelocation-model=static"
+case "$ABI" in
+    mipsel|mips-openwrt-musl|mips64el-musl)
+        if [ "${CARGO_PROFILE_RELEASE_STRIP:-symbols}" = symbols ] &&
+            [ -z "${R2O_MIPSEL_VERIFY_ALLOCATOR:-}" ]; then
+            rustflags="$rustflags -Clink-arg=-Wl,-T,scripts/mips-release.ld"
+        fi ;;
+esac
 if [ -n "${R2O_MIPSEL_VERIFY_ALLOCATOR:-}" ]; then
     test "$ABI" = mipsel
     rustflags="$rustflags -Cstrip=none -Clink-arg=-Wl,-u,__libc_malloc_impl"

@@ -76,6 +76,9 @@ cd "$ROOT"
 export CARGO_TARGET_DIR="$TARGET_DIR" STAGING_DIR="$SDK" CARGO_PROFILE_RELEASE_PANIC=abort
 export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$LINKER"
 export CC_mipsel_unknown_linux_musl="$LINKER" AR_mipsel_unknown_linux_musl="$ARCHIVER"
+if [ "${CARGO_PROFILE_RELEASE_STRIP:-symbols}" = symbols ]; then
+    export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS:+$CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS }-Clink-arg=-Wl,-T,scripts/mips-release.ld"
+fi
 cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
     --workspace --exclude r2o-panel --release --locked --target "$TARGET"
 # OpenWrt MIPSEL использует страницы по 4 КиБ и тот же предел при сборке пакетов.

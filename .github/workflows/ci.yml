@@ -487,11 +487,11 @@ jobs:
             sudo apt-get install -y -qq binutils-mipsel-linux-gnu
             mkdir -p "target/$TARGET/release"
             for binary in r2o-{controller,datapath,telegram,manager,fetch,detect}; do
-              mipsel-linux-gnu-strip --strip-all -o "target/$TARGET/release/$binary" "$build_dir/$TARGET/release/$binary"
+              mipsel-linux-gnu-strip --strip-all --remove-section=.pdr -o "target/$TARGET/release/$binary" "$build_dir/$TARGET/release/$binary"
             done
             # GNU strip дополняет файл панели неиспользуемыми байтами между секциями.
             objcopy="$(rustc +nightly-2026-10-17 --print target-libdir)/../bin/rust-objcopy"
-            "$objcopy" --strip-all "$build_dir/$TARGET/release/r2o-panel" "target/$TARGET/release/r2o-panel"
+            "$objcopy" --strip-all --remove-section=.pdr "$build_dir/$TARGET/release/r2o-panel" "target/$TARGET/release/r2o-panel"
           else
             sh "$BUILD_SCRIPT"
           fi
