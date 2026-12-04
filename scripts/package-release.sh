@@ -35,6 +35,41 @@ trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 ASSETS="$WORK/assets.tsv"
 : > "$ASSETS"
 
+if [ -f "$OUT/cargo-licenses.txt" ]; then
+    gzip -n9c "$OUT/cargo-licenses.txt" > "$WORK/cargo-licenses.txt.gz"
+fi
+
+pack_archive() {
+    asset=$1
+    stage=$2
+    archive="$OUT/r2o-$asset.tar.gz"
+    expanded=$(find "$stage" -type f -printf '%s\n' | awk '{ n += $1 } END { printf "%.0f", n }')
+    [ "$expanded" -le 268435456 ] || {
+        echo "распакованный выпуск превышает ограничение в 256 МиБ: $asset" >&2
+        exit 1
+    }
+    # Маркер applets предшествует бинарникам. Оба варианта содержат
+    # только обычные файлы и каталоги.
+    set -- --sort=name --owner=0 --group=0 --numeric-owner -C "$stage"
+    if command -v libdeflate-gzip >/dev/null 2>&1; then
+        # libdeflate сжимает целый tar на машине сборки.
+        tar "$@" -cf "$WORK/payload.tar" router builds LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt
+        libdeflate-gzip -10 -c "$WORK/payload.tar" > "$archive"
+        rm -- "$WORK/payload.tar"
+    else
+        tar "$@" --use-compress-program='gzip -n9' -cf "$archive" \
+            router builds LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt
+    fi
+    digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
+    archive_size=$(wc -c < "$archive" | tr -d ' ')
+    [ "$archive_size" -le 268435456 ] || {
+        echo "архив выпуска превышает ограничение менеджера в 256 МиБ: $asset" >&2
+        exit 1
+    }
+    printf '%s\t%s\t%s\t%s\n' "$asset" "$digest" "$archive_size" "$expanded" >> "$ASSETS"
+    printf 'собран выпуск %s (%s)\n' "$RELEASE_ID" "$asset"
+}
+
 for ARCH do
     case "$ARCH" in
         mipsel|mipsel-openwrt-musl|aarch64-openwrt-musl|armv5-musleabi|armv7-openwrt-musl|armv7-musleabi|mips-openwrt-musl|mips64el-musl|x86_64-musl|i686-musl|powerpc64-musl|riscv64-musl) ;;
@@ -83,9 +118,8 @@ for ARCH do
         install -m 0644 "$license" "$STAGE/router/licenses/"
     done
     install -m 0644 "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/"
-    if [ -f "$OUT/cargo-licenses.txt" ]; then
-        gzip -n9c "$OUT/cargo-licenses.txt" > "$STAGE/router/licenses/cargo-licenses.txt.gz"
-        chmod 0644 "$STAGE/router/licenses/cargo-licenses.txt.gz"
+    if [ -f "$WORK/cargo-licenses.txt.gz" ]; then
+        install -m 0644 "$WORK/cargo-licenses.txt.gz" "$STAGE/router/licenses/"
     fi
     cat > "$STAGE/SOURCE.txt" <<EOF
 R2O — AGPL-3.0-only
@@ -128,24 +162,28 @@ for path in sorted((stage / "builds").iterdir()) + sorted((stage / "router").ite
 }, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-    archive="$OUT/r2o-$ARCH.tar.gz"
-    # Маркер applets должен быть прочитан до бинарников. Старые менеджеры
-    # по-прежнему получают обычные tar-записи без ссылок и новый SHA-256.
-    tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$STAGE" \
-        router builds LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt
-    digest=$(sha256sum "$archive" | cut -d ' ' -f 1)
-    archive_size=$(wc -c < "$archive" | tr -d ' ')
-    [ "$archive_size" -le 268435456 ] || {
-        echo "архив выпуска превышает ограничение менеджера в 256 МиБ: $ARCH" >&2
-        exit 1
-    }
-    expanded=$(find "$STAGE" -type f -printf '%s\n' | awk '{ n += $1 } END { printf "%.0f", n }')
-    [ "$expanded" -le 268435456 ] || {
-        echo "распакованный выпуск превышает ограничение в 256 МиБ: $ARCH" >&2
-        exit 1
-    }
-    printf '%s\t%s\t%s\t%s\n' "$ARCH" "$digest" "$archive_size" "$expanded" >> "$ASSETS"
-    printf 'собран выпуск %s (%s)\n' "$RELEASE_ID" "$ARCH"
+    pack_archive "$ARCH" "$STAGE"
+
+    # Обычный архив нужен старым менеджерам и ФС без жёстких ссылок.
+    # В компактном архиве эти пути создаются из ELF контроллера при установке.
+    set -- r2o-panel r2o-telegram r2o-fetch r2o-detect r2o-manager
+    for applet do
+        rm -- "$STAGE/builds/$applet-linux-$ARCH"
+    done
+    python3 - "$STAGE/router/diagnostic-manifest.json" "$ARCH" "$@" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+arch = sys.argv[2]
+manifest = json.loads(path.read_text(encoding="utf-8"))
+hashes = manifest["sha256"]
+for applet in sys.argv[3:]:
+    hashes[f"{applet}-linux-{arch}"] = hashes[f"r2o-controller-linux-{arch}"]
+path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+PY
+    pack_archive "$ARCH-compact-v2" "$STAGE"
 done
 
 python3 - "$RELEASE_ID" "$VERSION" "$NOTES" "$ASSETS" "$OUT/latest.json" <<'PY'

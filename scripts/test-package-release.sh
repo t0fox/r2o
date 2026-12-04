@@ -69,7 +69,7 @@ for file in LICENSE THIRD_PARTY_NOTICES.md; do
 done
 tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/licenses/telegram-mit.txt |
     cmp - "$ROOT/crates/r2o-telegram/LICENSE"
-python3 - "$TEMP/out/latest.json" "$TEMP/out/r2o-mipsel.tar.gz" <<'PY'
+python3 - "$TEMP/out/latest.json" "$TEMP/out/r2o-mipsel.tar.gz" "$TEMP/out/r2o-mipsel-compact-v2.tar.gz" <<'PY'
 import hashlib
 import gzip
 import json
@@ -113,6 +113,22 @@ with tarfile.open(sys.argv[2]) as package:
     for name in ("router/r2o-remove-legacy-rt.sh",):
         item = package.getmember(name)
         assert item.isfile() and item.mode == 0o755, name
+with open(sys.argv[3], "rb") as archive_file:
+    digest = hashlib.file_digest(archive_file, "sha256").hexdigest()
+compact_asset = manifest["assets"]["mipsel-compact-v2"]
+assert compact_asset["sha256"] == digest
+assert compact_asset["bytes"] == os.stat(sys.argv[3]).st_size
+applets = {f"r2o-{part}-linux-mipsel" for part in ("panel", "telegram", "fetch", "detect", "manager")}
+with tarfile.open(sys.argv[3]) as package:
+    members = package.getmembers()
+    assert {item.name for item in members} == set(names) - {f"builds/{part}" for part in applets}
+    assert all(item.isfile() or item.isdir() for item in members)
+    assert compact_asset["expanded"] == sum(item.size for item in members if item.isfile())
+    assert compact_asset["expanded"] < asset["expanded"]
+    compact = json.load(package.extractfile(diagnostic_path))
+    for applet in applets:
+        expected_hashes[applet] = expected_hashes["r2o-controller-linux-mipsel"]
+    assert compact["sha256"] == expected_hashes
 assert manifest["metadata"]["format"] == 2
 assert manifest["metadata"]["state_format"] == 1
 PY
@@ -137,8 +153,9 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as manifest_file:
     manifest = json.load(manifest_file)
 assert manifest["release_id"] == "r2o-test-multi"
-assert set(manifest["assets"]) == set(sys.argv[3:])
-for architecture in sys.argv[3:]:
+keys = set(sys.argv[3:]) | {f"{abi}-compact-v2" for abi in sys.argv[3:]}
+assert set(manifest["assets"]) == keys
+for architecture in keys:
     archive = pathlib.Path(sys.argv[2]) / f"r2o-{architecture}.tar.gz"
     with archive.open("rb") as archive_file:
         digest = hashlib.sha256(archive_file.read()).hexdigest()

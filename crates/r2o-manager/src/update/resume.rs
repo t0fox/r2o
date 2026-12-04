@@ -17,18 +17,21 @@ pub(super) struct VerifiedDownload {
     pub(super) manifest_bytes: Vec<u8>,
     pub(super) signature: Vec<u8>,
     pub(super) archive_path: PathBuf,
+    pub(super) asset_key: String,
 }
 
 pub(super) fn save(
     root: &Path,
-    architecture: &str,
+    asset_key: &str,
     manifest: &[u8],
     signature: &[u8],
 ) -> Result<(), UpdateError> {
     // Записываем только после сверки с подписанным каталогом. На диске
     // лежит точный текст подписи, а не восстановленный serde-манифест.
     let record = Record {
-        architecture: architecture.to_owned(),
+        // Старый менеджер сопоставляет полный архив по имени ABI. Запись
+        // компактного архива он пропустит и заново выберет полный.
+        architecture: asset_key.to_owned(),
         manifest: std::str::from_utf8(manifest)
             .map_err(io::Error::other)?
             .to_owned(),
@@ -58,10 +61,12 @@ pub(super) fn complete(
     requested: Option<&str>,
 ) -> Option<VerifiedDownload> {
     let (record, manifest) = read(root)?;
-    if record.architecture != architecture || !matches_selection(root, &manifest, requested) {
+    if crate::install::ReleaseAssetKind::from_key(architecture, &record.architecture).is_none()
+        || !matches_selection(root, &manifest, requested)
+    {
         return None;
     }
-    let asset = manifest.assets.get(architecture)?;
+    let asset = manifest.assets.get(&record.architecture)?;
     let archive_path = mirrors::cached_complete(root, asset)?;
     // Длина нужна только для выбора пути. prepare_download проверит
     // целиком SHA-256 до использования данных из архива.
@@ -70,6 +75,7 @@ pub(super) fn complete(
         manifest_bytes: record.manifest.into_bytes(),
         signature: record.signature,
         archive_path,
+        asset_key: record.architecture,
     })
 }
 
