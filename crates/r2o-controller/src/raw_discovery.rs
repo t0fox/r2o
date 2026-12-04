@@ -162,9 +162,9 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
         return Err("RAW endpoint box conflicts with an existing catalog entry".into());
     }
     let profile_text = hex(&sample.profile.encode());
-    record
-        .bindings
-        .retain(|binding| binding.raw_profile == profile_text && binding.plan_id == plan_id);
+    record.bindings.retain(|binding| {
+        binding.raw_profile.as_ref() == profile_text && binding.plan_id == plan_id
+    });
     record.plans.retain(|plan| plan.id == plan_id);
 
     crate::discovery::bind_confirmed(
@@ -185,7 +185,7 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
         endpoint.port(),
         None,
     )?;
-    catalog.boxes[index].bindings[0].raw_profile = profile_text;
+    catalog.boxes[index].bindings[0].raw_profile = profile_text.into_boxed_str();
     Ok(())
 }
 

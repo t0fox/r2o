@@ -4,6 +4,7 @@ use crate::netlink::{
 };
 use crate::r2o_udp_sessions::{R2oUdpFlowKey, flow_key_from_packet};
 use r2o_core::packet::PacketView;
+use std::collections::TryReserveError;
 use std::time::{Duration, Instant};
 
 const R2O_UDP_HOLD_SLOTS: usize = 16;
@@ -16,6 +17,51 @@ const R2O_UDP_DEFERRED_RESEND_SLOTS: usize = 128;
 const R2O_UDP_RELEASE_PACKETS: usize = 8;
 const R2O_UDP_FOLLOW_SLOTS: usize = 256;
 const R2O_UDP_FOLLOW_WAIT: Duration = Duration::from_millis(5);
+
+// Занятые индексы сохраняются. Новая запись занимает первую свободную ячейку,
+// чтобы обход и выдача записей в порядке индексов оставались прежними.
+fn reserve_slot<T>(
+    slots: &mut Vec<Option<T>>,
+    limit: usize,
+) -> Result<Option<usize>, TryReserveError> {
+    if let Some(index) = slots.iter().position(Option::is_none) {
+        return Ok(Some(index));
+    }
+    if slots.len() == limit {
+        return Ok(None);
+    }
+    slots.try_reserve(1)?;
+    Ok(Some(slots.len()))
+}
+
+fn store_slot<T>(slots: &mut Vec<Option<T>>, index: usize, entry: T) {
+    if index == slots.len() {
+        slots.push(Some(entry));
+    } else {
+        slots[index] = Some(entry);
+    }
+}
+
+fn trim_slots<T>(slots: &mut Vec<Option<T>>) {
+    while slots.last().is_some_and(Option::is_none) {
+        slots.pop();
+    }
+}
+
+fn note_deadline(next: &mut Option<Instant>, deadline: Instant) {
+    *next = Some(next.map_or(deadline, |at| at.min(deadline)));
+}
+
+fn timeout_ms(next: Option<Instant>, now: Instant, max_ms: i32) -> i32 {
+    let Some(next) = next else {
+        return max_ms.max(0);
+    };
+    if next <= now || max_ms <= 0 {
+        return 0;
+    }
+    let milliseconds = next.duration_since(now).as_nanos().div_ceil(1_000_000);
+    milliseconds.min(max_ms as u128) as i32
+}
 
 /// Проверить безопасное направление и тип клиентской QUIC Initial-датаграммы.
 pub fn r2o_udp_hold_candidate(packet: &[u8], hook: Option<u8>) -> bool {
@@ -160,13 +206,15 @@ struct R2oUdpHoldSlot {
 
 /// Ограниченное владение NFQUEUE ID для собираемого QUIC ClientHello.
 pub struct R2oUdpHoldTable {
-    slots: [Option<R2oUdpHoldSlot>; R2O_UDP_HOLD_SLOTS],
+    slots: Vec<Option<R2oUdpHoldSlot>>,
+    next_deadline: Option<Instant>,
 }
 
 impl R2oUdpHoldTable {
     pub fn new() -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
+            slots: Vec::new(),
+            next_deadline: None,
         }
     }
 
@@ -193,12 +241,10 @@ impl R2oUdpHoldTable {
             .slots
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|slot| slot.key == key));
-        let Some(index) = index.or_else(|| self.slots.iter().position(Option::is_none)) else {
-            return R2oUdpHoldFeed::Refused;
-        };
-        if let Some(slot) = self.slots[index].as_mut() {
+        if let Some(index) = index {
+            let slot = self.slots[index].as_mut().expect("занятая ячейка найдена");
             if slot.packets.len() == R2O_UDP_HOLD_PACKETS {
-                let slot = self.slots[index].take().expect("занятая ячейка найдена");
+                let slot = self.remove(index).expect("занятая ячейка найдена");
                 return R2oUdpHoldFeed::Overflow(R2oUdpHoldBatch {
                     key: slot.key,
                     socket_uid: slot.socket_uid,
@@ -214,18 +260,27 @@ impl R2oUdpHoldTable {
                 packet: packet.to_vec(),
             });
         } else {
+            let Ok(Some(index)) = reserve_slot(&mut self.slots, R2O_UDP_HOLD_SLOTS) else {
+                return R2oUdpHoldFeed::Refused;
+            };
             let mut packets = Vec::with_capacity(R2O_UDP_HOLD_PACKETS);
             packets.push(R2oUdpHeldPacket {
                 id,
                 mark,
                 packet: packet.to_vec(),
             });
-            self.slots[index] = Some(R2oUdpHoldSlot {
-                key,
-                socket_uid,
-                deadline: now + R2O_UDP_HOLD_WAIT,
-                packets,
-            });
+            let deadline = now + R2O_UDP_HOLD_WAIT;
+            store_slot(
+                &mut self.slots,
+                index,
+                R2oUdpHoldSlot {
+                    key,
+                    socket_uid,
+                    deadline,
+                    packets,
+                },
+            );
+            note_deadline(&mut self.next_deadline, deadline);
         }
         R2oUdpHoldFeed::Held
     }
@@ -237,7 +292,7 @@ impl R2oUdpHoldTable {
             .slots
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|slot| slot.key == key))?;
-        let slot = self.slots[index].take()?;
+        let slot = self.remove(index)?;
         Some(R2oUdpHoldBatch {
             key: slot.key,
             socket_uid: slot.socket_uid,
@@ -248,6 +303,9 @@ impl R2oUdpHoldTable {
     /// Забрать все пачки, чей срок удержания истёк.
     pub fn r2o_flush(&mut self, now: Instant) -> Vec<R2oUdpHoldBatch> {
         let mut expired = Vec::new();
+        if self.next_deadline.is_none_or(|deadline| deadline > now) {
+            return expired;
+        }
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|slot| now >= slot.deadline)
                 && let Some(slot) = slot.take()
@@ -259,14 +317,16 @@ impl R2oUdpHoldTable {
                 });
             }
         }
+        self.refresh_deadline();
         expired
     }
 
     /// Забрать все удержанные пачки для fail-open или завершения runtime.
     pub fn r2o_drain(&mut self) -> Vec<R2oUdpHoldBatch> {
+        self.next_deadline = None;
         self.slots
-            .iter_mut()
-            .filter_map(Option::take)
+            .drain(..)
+            .flatten()
             .map(|slot| R2oUdpHoldBatch {
                 key: slot.key,
                 socket_uid: slot.socket_uid,
@@ -279,21 +339,26 @@ impl R2oUdpHoldTable {
     /// Абсолютный ближайший срок; `None` — пусто
     /// (C отдаёт 0).
     pub fn r2o_next_deadline(&self) -> Option<Instant> {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|entry| entry.deadline))
-            .min()
+        self.next_deadline
     }
 
     pub fn timeout_ms(&self, now: Instant, max_ms: i32) -> i32 {
-        let Some(next) = self.r2o_next_deadline() else {
-            return max_ms.max(0);
-        };
-        if next <= now || max_ms <= 0 {
-            return 0;
+        timeout_ms(self.next_deadline, now, max_ms)
+    }
+
+    fn remove(&mut self, index: usize) -> Option<R2oUdpHoldSlot> {
+        let slot = self.slots[index].take()?;
+        if self.next_deadline == Some(slot.deadline) {
+            self.refresh_deadline();
+        } else {
+            trim_slots(&mut self.slots);
         }
-        let milliseconds = next.duration_since(now).as_nanos().div_ceil(1_000_000);
-        milliseconds.min(i32::MAX as u128).min(max_ms as u128) as i32
+        Some(slot)
+    }
+
+    fn refresh_deadline(&mut self) {
+        trim_slots(&mut self.slots);
+        self.next_deadline = self.slots.iter().flatten().map(|slot| slot.deadline).min();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -318,14 +383,16 @@ struct R2oUdpDeferredBatch {
 
 /// Ограниченная очередь вердиктов, ожидающих отложенные UDP-отправки.
 pub struct R2oUdpDeferredVerdicts {
-    slots: [Option<R2oUdpDeferredBatch>; R2O_UDP_RELEASE_SLOTS],
+    slots: Vec<Option<R2oUdpDeferredBatch>>,
+    next_due: Option<Instant>,
     next_order: u64,
 }
 
 impl R2oUdpDeferredVerdicts {
     pub fn new() -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
+            slots: Vec::new(),
+            next_due: None,
             next_order: 0,
         }
     }
@@ -348,7 +415,7 @@ impl R2oUdpDeferredVerdicts {
         if flow_packet.is_some() && flow_key.is_none() {
             return false;
         }
-        let Some(index) = self.slots.iter().position(Option::is_none) else {
+        let Ok(Some(index)) = reserve_slot(&mut self.slots, R2O_UDP_RELEASE_SLOTS) else {
             return false;
         };
         let mut entry = R2oUdpDeferredBatch {
@@ -362,7 +429,8 @@ impl R2oUdpDeferredVerdicts {
         entry.ids[..ids.len()].copy_from_slice(ids);
         entry.verdicts[..verdicts.len()].copy_from_slice(verdicts);
         self.next_order = self.next_order.wrapping_add(1);
-        self.slots[index] = Some(entry);
+        store_slot(&mut self.slots, index, entry);
+        note_deadline(&mut self.next_due, due);
         true
     }
 
@@ -381,6 +449,9 @@ impl R2oUdpDeferredVerdicts {
                 ids.extend_from_slice(&entry.ids[..entry.count]);
             }
         }
+        if !ids.is_empty() {
+            self.refresh_due();
+        }
         ids
     }
 
@@ -390,6 +461,9 @@ impl R2oUdpDeferredVerdicts {
         now: Instant,
         mut send: impl FnMut(u32, u32) -> std::io::Result<()>,
     ) -> std::io::Result<usize> {
+        if self.next_due.is_none_or(|due| due > now) {
+            return Ok(0);
+        }
         let mut released = 0;
         let mut first_error = None;
         loop {
@@ -417,12 +491,16 @@ impl R2oUdpDeferredVerdicts {
             }
             released += 1;
         }
+        self.refresh_due();
         first_error.map_or(Ok(released), Err)
     }
 
     /// Забрать только созревшие ID — C `d2k_udp_path_expire(..., 0)`.
     pub fn r2o_take_due_accept(&mut self, now: Instant) -> Vec<u32> {
         let mut ids = Vec::new();
+        if self.next_due.is_none_or(|due| due > now) {
+            return ids;
+        }
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|entry| entry.due <= now)
                 && let Some(entry) = slot.take()
@@ -430,16 +508,16 @@ impl R2oUdpDeferredVerdicts {
                 ids.extend_from_slice(&entry.ids[..entry.count]);
             }
         }
+        self.refresh_due();
         ids
     }
 
     /// Принять все ещё удержанные ID, например при штатном завершении.
     pub fn r2o_drain_accept(&mut self) -> Vec<u32> {
+        self.next_due = None;
         let mut ids = Vec::new();
-        for slot in &mut self.slots {
-            if let Some(entry) = slot.take() {
-                ids.extend_from_slice(&entry.ids[..entry.count]);
-            }
+        for entry in self.slots.drain(..).flatten() {
+            ids.extend_from_slice(&entry.ids[..entry.count]);
         }
         ids
     }
@@ -447,26 +525,21 @@ impl R2oUdpDeferredVerdicts {
     /// Абсолютный ближайший `due`; `None` —
     /// очередь пуста (C отдаёт 0).
     pub fn r2o_next_due(&self) -> Option<Instant> {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|entry| entry.due))
-            .min()
+        self.next_due
     }
 
     /// Вернуть срок до следующей выдачи, ограниченный заданным интервалом.
     pub fn timeout_ms(&self, now: Instant, max_ms: i32) -> i32 {
-        let Some(next) = self.r2o_next_due() else {
-            return max_ms.max(0);
-        };
-        if next <= now || max_ms <= 0 {
-            return 0;
-        }
-        let milliseconds = next.duration_since(now).as_nanos().div_ceil(1_000_000);
-        milliseconds.min(i32::MAX as u128).min(max_ms as u128) as i32
+        timeout_ms(self.next_due, now, max_ms)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.next_due.is_none()
+    }
+
+    fn refresh_due(&mut self) {
+        trim_slots(&mut self.slots);
+        self.next_due = self.slots.iter().flatten().map(|slot| slot.due).min();
     }
 }
 
@@ -508,8 +581,8 @@ impl R2oUdpFollowKey {
 struct R2oUdpFollowEntry {
     key: R2oUdpFollowKey,
     until: Instant,
-    deferred_at: Option<Instant>,
     receive_seq: u64,
+    deferred: bool,
     failed: bool,
 }
 
@@ -529,7 +602,10 @@ pub struct R2oUdpFollowStats {
 
 /// Ограниченное окно сопоставления поздних копий уже выпущенной UDP-головы.
 pub struct R2oUdpFollowTable {
-    slots: [Option<R2oUdpFollowEntry>; R2O_UDP_FOLLOW_SLOTS],
+    slots: Vec<Option<R2oUdpFollowEntry>>,
+    // При замене записи может остаться более ранний срок. Следующий
+    // проход очистки пересчитает его; новые записи только уменьшают минимум.
+    earliest_expiry: Option<Instant>,
     live: usize,
     busy: u64,
     queue_full: u64,
@@ -539,7 +615,8 @@ pub struct R2oUdpFollowTable {
 impl R2oUdpFollowTable {
     pub fn new() -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
+            slots: Vec::new(),
+            earliest_expiry: None,
             live: 0,
             busy: 0,
             queue_full: 0,
@@ -577,32 +654,42 @@ impl R2oUdpFollowTable {
         };
         let deferred_at = at.filter(|due| *due > now);
         let anchor = deferred_at.unwrap_or(now);
-        let Some(index) = self
+        let existing = self
             .slots
             .iter()
-            .position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
-            .or_else(|| self.slots.iter().position(Option::is_none))
-            .or_else(|| {
-                self.slots
+            .position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key));
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            match reserve_slot(&mut self.slots, R2O_UDP_FOLLOW_SLOTS) {
+                Ok(Some(index)) => {
+                    self.live += 1;
+                    index
+                }
+                Ok(None) => self
+                    .slots
                     .iter()
                     .enumerate()
                     .filter_map(|(index, entry)| entry.as_ref().map(|entry| (index, entry.until)))
                     .min_by_key(|(_, until)| *until)
                     .map(|(index, _)| index)
-            })
-        else {
-            return false;
+                    .expect("в полной таблице есть записи"),
+                Err(_) => return false,
+            }
         };
-        if self.slots[index].is_none() {
-            self.live += 1;
-        }
-        self.slots[index] = Some(R2oUdpFollowEntry {
-            key,
-            until: anchor + R2O_UDP_FOLLOW_WAIT,
-            deferred_at,
-            receive_seq,
-            failed: false,
-        });
+        let until = anchor + R2O_UDP_FOLLOW_WAIT;
+        store_slot(
+            &mut self.slots,
+            index,
+            R2oUdpFollowEntry {
+                key,
+                until,
+                receive_seq,
+                deferred: deferred_at.is_some(),
+                failed: false,
+            },
+        );
+        note_deadline(&mut self.earliest_expiry, until);
         true
     }
 
@@ -613,7 +700,11 @@ impl R2oUdpFollowTable {
         now: Instant,
         receive_seq: u64,
     ) -> Option<R2oUdpFollowMatch> {
+        if self.is_empty() {
+            return None;
+        }
         let key = R2oUdpFollowKey::from_packet(packet)?;
+        let mut matched = None;
         for index in 0..self.slots.len() {
             let Some(entry) = self.slots[index].as_ref() else {
                 continue;
@@ -629,13 +720,18 @@ impl R2oUdpFollowTable {
             if entry.key == key
                 && ((receive_seq != 0 && entry.receive_seq == receive_seq) || now < entry.until)
             {
-                return Some(R2oUdpFollowMatch {
-                    at: entry.deferred_at,
+                matched = Some(R2oUdpFollowMatch {
+                    at: entry.deferred.then(|| entry.until - R2O_UDP_FOLLOW_WAIT),
                     failed: entry.failed,
                 });
+                break;
             }
         }
-        None
+        trim_slots(&mut self.slots);
+        if self.is_empty() {
+            self.earliest_expiry = None;
+        }
+        matched
     }
 
     /// Прекратить raw-повторы после постоянного отказа отправки потока.
@@ -660,18 +756,24 @@ impl R2oUdpFollowTable {
 
     /// Удалить окна, которые не подходят ни по времени, ни по номеру приёма.
     pub fn r2o_age(&mut self, now: Instant, receive_seq: u64) {
+        if self.earliest_expiry.is_none_or(|expiry| expiry > now) {
+            return;
+        }
+        self.earliest_expiry = None;
         for slot in &mut self.slots {
-            let stale = slot.as_ref().is_some_and(|entry| {
-                now >= entry.until
-                    && !(receive_seq != 0 && entry.receive_seq == receive_seq)
+            if let Some(entry) = slot {
+                if now >= entry.until
                     && (entry.receive_seq == 0
                         || receive_seq != 0 && entry.receive_seq < receive_seq)
-            });
-            if stale {
-                *slot = None;
-                self.live = self.live.saturating_sub(1);
+                {
+                    *slot = None;
+                    self.live = self.live.saturating_sub(1);
+                } else {
+                    note_deadline(&mut self.earliest_expiry, entry.until);
+                }
             }
         }
+        trim_slots(&mut self.slots);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -711,14 +813,16 @@ pub enum R2oUdpDeferredEnqueueError {
 
 /// Ограниченное хранение позднего хвоста до завершения отложенной головы.
 pub struct R2oUdpDeferredResends {
-    slots: [Option<R2oUdpDeferredResend>; R2O_UDP_DEFERRED_RESEND_SLOTS],
+    slots: Vec<Option<R2oUdpDeferredResend>>,
+    next_due: Option<Instant>,
     next_order: u64,
 }
 
 impl R2oUdpDeferredResends {
     pub fn new() -> Self {
         Self {
-            slots: std::array::from_fn(|_| None),
+            slots: Vec::new(),
+            next_due: None,
             next_order: 0,
         }
     }
@@ -736,23 +840,26 @@ impl R2oUdpDeferredResends {
     ) -> Result<(), R2oUdpDeferredEnqueueError> {
         let flow_key = R2oUdpFollowKey::from_packet(packet)
             .ok_or(R2oUdpDeferredEnqueueError::InvalidPacket)?;
-        let index = self
-            .slots
-            .iter()
-            .position(Option::is_none)
+        let index = reserve_slot(&mut self.slots, R2O_UDP_DEFERRED_RESEND_SLOTS)
+            .map_err(|_| R2oUdpDeferredEnqueueError::NoMemory)?
             .ok_or(R2oUdpDeferredEnqueueError::Full)?;
         let mut stored = Vec::new();
         stored
             .try_reserve_exact(packet.len())
             .map_err(|_| R2oUdpDeferredEnqueueError::NoMemory)?;
         stored.extend_from_slice(packet);
-        self.slots[index] = Some(R2oUdpDeferredResend {
-            due,
-            order: self.next_order,
-            id,
-            flow_key,
-            packet: stored,
-        });
+        store_slot(
+            &mut self.slots,
+            index,
+            R2oUdpDeferredResend {
+                due,
+                order: self.next_order,
+                id,
+                flow_key,
+                packet: stored,
+            },
+        );
+        note_deadline(&mut self.next_due, due);
         self.next_order = self.next_order.wrapping_add(1);
         Ok(())
     }
@@ -762,7 +869,8 @@ impl R2oUdpDeferredResends {
         let Some(key) = R2oUdpFollowKey::from_packet(packet) else {
             return Vec::new();
         };
-        self.slots
+        let ids: Vec<_> = self
+            .slots
             .iter_mut()
             .filter_map(|slot| {
                 let matches = slot.as_ref().is_some_and(|entry| entry.flow_key == key);
@@ -772,7 +880,11 @@ impl R2oUdpDeferredResends {
                     None
                 }
             })
-            .collect()
+            .collect();
+        if !ids.is_empty() {
+            self.refresh_due();
+        }
+        ids
     }
 
     /// Отправить созревшие хвосты и выдать DROP либо fail-open ACCEPT.
@@ -783,6 +895,9 @@ impl R2oUdpDeferredResends {
         mut send_verdict: impl FnMut(u32, u32) -> std::io::Result<()>,
     ) -> R2oUdpDeferredResendStats {
         let mut stats = R2oUdpDeferredResendStats::default();
+        if self.next_due.is_none_or(|due| due > now) {
+            return stats;
+        }
         loop {
             let next = self
                 .slots
@@ -818,12 +933,17 @@ impl R2oUdpDeferredResends {
             }
             stats.flushed += 1;
         }
+        self.refresh_due();
         stats
     }
 
     /// Забрать только созревшие ID — C `d2k_udp_path_expire(..., 0)`.
     pub fn r2o_take_due_accept(&mut self, now: Instant) -> Vec<u32> {
-        self.slots
+        if self.next_due.is_none_or(|due| due > now) {
+            return Vec::new();
+        }
+        let ids = self
+            .slots
             .iter_mut()
             .filter_map(|slot| {
                 let due = slot.as_ref().is_some_and(|entry| entry.due <= now);
@@ -833,37 +953,33 @@ impl R2oUdpDeferredResends {
                     None
                 }
             })
-            .collect()
+            .collect();
+        self.refresh_due();
+        ids
     }
 
     /// Принять ID всех ещё ожидающих поздних хвостов.
     pub fn r2o_drain_accept(&mut self) -> Vec<u32> {
+        self.next_due = None;
         self.slots
-            .iter_mut()
-            .filter_map(Option::take)
+            .drain(..)
+            .flatten()
             .map(|entry| entry.id)
             .collect()
     }
 
     /// Вернуть срок до ближайшего позднего хвоста.
     pub fn timeout_ms(&self, now: Instant, max_ms: i32) -> i32 {
-        let Some(next) = self
-            .slots
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|entry| entry.due))
-            .min()
-        else {
-            return max_ms.max(0);
-        };
-        if next <= now || max_ms <= 0 {
-            return 0;
-        }
-        let milliseconds = next.duration_since(now).as_nanos().div_ceil(1_000_000);
-        milliseconds.min(i32::MAX as u128).min(max_ms as u128) as i32
+        timeout_ms(self.next_due, now, max_ms)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.next_due.is_none()
+    }
+
+    fn refresh_due(&mut self) {
+        trim_slots(&mut self.slots);
+        self.next_due = self.slots.iter().flatten().map(|slot| slot.due).min();
     }
 }
 
@@ -939,6 +1055,89 @@ mod tests {
         assert_eq!(follow.r2o_stats().live, 1);
         follow.r2o_age(now + R2O_UDP_FOLLOW_WAIT + Duration::from_millis(1), 11);
         assert_eq!(follow.r2o_stats().live, 0);
+    }
+
+    #[test]
+    fn udp_timers_follow_removals_and_reused_slots() {
+        use super::{R2O_UDP_HOLD_WAIT, R2oUdpHoldFeed, R2oUdpHoldTable};
+        let first = udp_packet();
+        let mut second = first.clone();
+        second[21] ^= 1;
+        let now = Instant::now();
+        let early = now + Duration::from_millis(10);
+        let late = now + Duration::from_millis(20);
+
+        let mut holds = R2oUdpHoldTable::new();
+        assert_eq!(holds.r2o_feed(1, 0, &first, now), R2oUdpHoldFeed::Held);
+        assert_eq!(holds.r2o_feed(2, 0, &second, early), R2oUdpHoldFeed::Held);
+        assert_eq!(holds.r2o_take(&first).unwrap().packets[0].id, 1);
+        assert_eq!(holds.r2o_next_deadline(), Some(early + R2O_UDP_HOLD_WAIT));
+        assert!(holds.r2o_flush(now + R2O_UDP_HOLD_WAIT).is_empty());
+        assert_eq!(holds.r2o_feed(3, 0, &first, now), R2oUdpHoldFeed::Held);
+        assert_eq!(holds.r2o_flush(now + R2O_UDP_HOLD_WAIT)[0].packets[0].id, 3);
+        assert_eq!(holds.r2o_drain()[0].packets[0].id, 2);
+        assert_eq!(holds.r2o_next_deadline(), None);
+
+        let mut verdicts = R2oUdpDeferredVerdicts::new();
+        let mut resends = R2oUdpDeferredResends::new();
+        assert!(verdicts.r2o_enqueue(early, &[1], &[1], Some(&first)));
+        assert!(verdicts.r2o_enqueue(late, &[2], &[1], Some(&second)));
+        assert!(resends.r2o_enqueue(early, 1, &first));
+        assert!(resends.r2o_enqueue(late, 2, &second));
+        assert_eq!(verdicts.r2o_cancel_flow(&first), [1]);
+        assert_eq!(resends.r2o_cancel_flow(&first), [1]);
+        assert_eq!(verdicts.timeout_ms(early, 100), 10);
+        assert_eq!(resends.timeout_ms(early, 100), 10);
+        assert!(verdicts.r2o_take_due_accept(early).is_empty());
+        assert!(resends.r2o_take_due_accept(early).is_empty());
+        assert!(verdicts.r2o_enqueue(late, &[3], &[1], Some(&first)));
+        assert!(resends.r2o_enqueue(late, 3, &first));
+        let mut verdict_ids = Vec::new();
+        let mut resend_ids = Vec::new();
+        assert_eq!(
+            verdicts
+                .r2o_flush(late, |id, _| {
+                    verdict_ids.push(id);
+                    Ok(())
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            resends
+                .r2o_flush(
+                    late,
+                    |id, _| {
+                        resend_ids.push(id);
+                        Ok(())
+                    },
+                    |_, _| Ok(())
+                )
+                .flushed,
+            2
+        );
+        assert_eq!(verdict_ids, [2, 3]);
+        assert_eq!(resend_ids, [2, 3]);
+        assert!(verdicts.is_empty());
+        assert!(resends.is_empty());
+    }
+
+    #[test]
+    fn replacing_follow_window_keeps_exact_deferred_send_time() {
+        use super::R2O_UDP_FOLLOW_WAIT;
+        let packet = udp_packet();
+        let now = Instant::now();
+        let due = now + Duration::from_millis(20);
+        let mut follow = R2oUdpFollowTable::new();
+        assert!(follow.r2o_mark(&packet, now, None, 1));
+        assert!(follow.r2o_mark(&packet, now, Some(due), 1));
+        follow.r2o_age(now + R2O_UDP_FOLLOW_WAIT, 2);
+        assert_eq!(follow.r2o_stats().live, 1);
+        assert_eq!(follow.r2o_match(&packet, now, 2).unwrap().at, Some(due));
+        follow.r2o_age(due + R2O_UDP_FOLLOW_WAIT, 1);
+        assert_eq!(follow.r2o_stats().live, 1);
+        follow.r2o_age(due + R2O_UDP_FOLLOW_WAIT, 2);
+        assert!(follow.is_empty());
     }
 
     #[test]

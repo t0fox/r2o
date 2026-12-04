@@ -159,7 +159,7 @@ fn tcp_order_nfq_lifecycle() {
         let catalog_path = &path;
         let service = scope.spawn(move || {
             let mut client = ControlClient::connect(socket).unwrap();
-            let mut catalog = Catalog::default();
+            let mut catalog = Arc::new(Catalog::default());
             let mut last_trial = None;
             while let Ok(command) = receiver.recv() {
                 if ready_events != 0
@@ -393,11 +393,11 @@ fn tcp_order_nfq_lifecycle() {
         assert_eq!(probes, 3);
     }
     assert!(text.contains("order 1,3,2"));
-    let mut catalog = if new_target {
+    let mut catalog = Arc::new(if new_target {
         Catalog::load(&path).unwrap()
     } else {
         Catalog::default()
-    };
+    });
     let outcome = DiscoveryOutcome {
         target: target.clone(),
         plan_text: Some(text),
@@ -444,7 +444,7 @@ fn tcp_order_nfq_lifecycle() {
         )
         .unwrap();
     assert!(confirmed);
-    assert_eq!(Catalog::load(&path).unwrap(), catalog);
+    assert_eq!(&Catalog::load(&path).unwrap(), catalog.as_ref());
     assert!(catalog.boxes.iter().any(|record| {
         record.bindings.iter().any(|binding| {
             binding.kind == "tcpord"
@@ -516,7 +516,7 @@ fn generated_tcp_queue_nfq() {
         let catalog_path = &catalog;
         let service = scope.spawn(move || {
             let mut client = ControlClient::connect(socket).unwrap();
-            let mut local = Catalog::default();
+            let mut local = Arc::new(Catalog::default());
             while let Ok(command) = receiver.recv() {
                 client
                     .service_http_search_command(command, &mut local, catalog_path, None)

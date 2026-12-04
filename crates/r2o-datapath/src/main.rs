@@ -18,31 +18,35 @@ mod app {
         decode_set_tcp_stall_budgets,
     };
     use r2o_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
-    use r2o_datapath::capture::{tcp_hello_from_packet, tcp_http_hello_from_packet};
+    use r2o_datapath::capture::{
+        tcp_hello_from_packet, tcp_hello_host_from_bytes, tcp_http_hello_from_packet,
+    };
     use r2o_datapath::conntrack::{
         R2oConntrackClient, R2oConntrackObservation, R2oConntrackOrigin, R2oConntrackTuple,
         R2oConntrackWatchResult,
     };
-    use r2o_datapath::control::{ControlServer, NamePlans};
+    use r2o_datapath::control::{ControlServer, NamePlans, SelectedPlan};
     use r2o_datapath::engine::{
-        PacketDecision, R2oTcpExchangeEvent, R2oTcpRstCutEvent, R2oTcpRstEvent, TcpSessions,
-        WirePacket, decide_with_session, decide_with_session_mtu, decide_with_session_probe,
-        decide_with_session_probe_mtu, validate_runtime_plan,
+        PacketDecision, R2oTcpExchangeEvent, R2oTcpRstCutEvent, R2oTcpRstEvent, R2oTcpStallProbe,
+        TcpSessions, WirePacket, decide_with_session, decide_with_session_mtu,
+        decide_with_session_probe, decide_with_session_probe_mtu, validate_runtime_plan,
     };
     use r2o_datapath::flow_capacity::R2oFlowCapacity;
     use r2o_datapath::flow_journal::{R2oFlowJournal, R2oFlowJournalEntry, R2oFlowJournalSummary};
-    use r2o_datapath::hold::{HoldOptions, HoldOutcome, HoldTable};
+    use r2o_datapath::hold::{HoldOptions, HoldOutcome, HoldSource, HoldTable};
     use r2o_datapath::http_replace::build_http_redirect_packets;
     use r2o_datapath::netlink::{
         MessageIter, NF_ACCEPT, NF_DROP, NFNL_SUBSYS_QUEUE, NFQNL_MSG_PACKET, QueuePacket,
     };
-    use r2o_datapath::nfqueue::{QueueSocket, RECEIVE_CAPACITY, ReceiveError};
+    use r2o_datapath::nfqueue::{
+        QueueSocket, R2O_NFQ_MAX_EXTRA_FDS, RECEIVE_CAPACITY, ReceiveError,
+    };
     use r2o_datapath::proc_nat::{PROC_CONNTRACK_PATH, R2oProcMatch, R2oProcSnapshot};
     use r2o_datapath::r2o_conntrack_gate::{
         R2oConntrackGate, R2oConntrackPacket, guard_packet_decision,
     };
     use r2o_datapath::r2o_icmp_guard::R2oIcmpGuard;
-    use r2o_datapath::r2o_quic::R2oQuicSessions;
+    use r2o_datapath::r2o_quic::{R2oQuicSessions, R2oQuicStallProbe};
     use r2o_datapath::r2o_route::{
         R2O_ROUTE_OTHER_DEV, R2O_ROUTE_OUTSIDE, R2O_ROUTE_REFRESH_INTERVAL,
         R2O_ROUTE_SETTLE_INTERVAL, R2oEffectiveRoute, R2oPolicyCheck, R2oRouteCheck,
@@ -67,11 +71,15 @@ mod app {
     use std::collections::HashMap;
     use std::error::Error;
     use std::io;
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     static STOP: AtomicBool = AtomicBool::new(false);
+    static STOP_EVENT: OnceLock<Option<OwnedFd>> = OnceLock::new();
+    static STOP_EVENT_FD: AtomicI32 = AtomicI32::new(-1);
     static R2O_SEND_FAIL_BUSY_LINES: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
     /// C `st.hold_owned/hold_resent/hold_resend_fail`.
@@ -421,8 +429,12 @@ mod app {
         follow: &mut R2oUdpFollowTable,
         deferred_verdicts: &mut R2oUdpDeferredVerdicts,
         deferred_resends: &mut R2oUdpDeferredResends,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
     ) {
+        if deferred_verdicts.is_empty() && deferred_resends.is_empty() {
+            return;
+        }
+        let now = now();
         let stats = deferred_resends.r2o_flush(
             now,
             |_id, packet| {
@@ -545,17 +557,19 @@ mod app {
         }
     }
 
-    fn r2o_release_delayed_udp_batch(
+    fn r2o_release_incomplete_udp_batch(
         queue: &mut QueueSocket,
-        batch: PendingUdpRelease,
-        completed: bool,
+        packets: &[R2oUdpHeldPacket],
+        fate: OriginalFate,
+        payload_on_wire: bool,
+        head_already_released: bool,
     ) {
         r2o_release_delayed_udp_batch_with(
-            &batch.packets,
-            batch.fate,
-            batch.payload_on_wire,
-            completed,
-            batch.head_already_released,
+            packets,
+            fate,
+            payload_on_wire,
+            false,
+            head_already_released,
             false,
             |_| false,
             |_| {
@@ -632,7 +646,6 @@ mod app {
         udp_sessions: &mut R2oUdpSessions,
         batch: PendingUdpRelease,
     ) {
-        let packet = batch.packets.first().map(|head| head.packet.clone());
         let execution = batch.r2o_execution;
         let fate = batch.fate;
         let (complete, sent) = r2o_release_delayed_udp_batch_with(
@@ -654,7 +667,7 @@ mod app {
             tcp_sessions,
             udp_sessions,
             execution,
-            packet.as_deref(),
+            batch.packets.first().map(|head| head.packet.as_slice()),
             complete,
             sent,
             fate,
@@ -720,7 +733,13 @@ mod app {
         let mut late_ids = deferred_verdicts.r2o_cancel_flow(head_packet);
         late_ids.extend(deferred_resends.r2o_cancel_flow(head_packet));
         release_accepting(queue, &late_ids);
-        r2o_release_delayed_udp_batch(queue, batch, false);
+        r2o_release_incomplete_udp_batch(
+            queue,
+            &batch.packets,
+            batch.fate,
+            batch.payload_on_wire,
+            batch.head_already_released,
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -787,13 +806,18 @@ mod app {
         event: Option<AppliedEvent>,
         tcp_execution: Option<R2oTcpExecution>,
         sequence: Option<u32>,
-        voice_request: Option<Vec<u8>>,
-        r2o_udp_packet: Option<Vec<u8>>,
-        r2o_tcp_packet: Option<Vec<u8>>,
+        original_packet: Vec<u8>,
+        is_udp: bool,
         r2o_sends_done: bool,
         payload_on_wire: bool,
         original_spent: bool,
         original_taken: bool,
+    }
+
+    #[derive(Default)]
+    struct PendingCancellations {
+        applied: u64,
+        udp: u64,
     }
 
     fn r2o_fail_pending_applied(
@@ -831,6 +855,37 @@ mod app {
             );
         }
         damaged
+    }
+
+    fn r2o_fail_pending_transmission(
+        queue: &mut QueueSocket,
+        raw: Option<&RawSocket>,
+        holding: &mut HoldTable,
+        tcp_sessions: &mut TcpSessions,
+        udp_sessions: &mut R2oUdpSessions,
+        flow_journal: &mut R2oFlowJournal,
+        at_ns: u64,
+        pending: &PendingApplied,
+        code: u8,
+    ) {
+        if r2o_fail_pending_applied(tcp_sessions, flow_journal, at_ns, pending, code) {
+            r2o_release_damaged_tcp_hold(
+                queue,
+                raw,
+                holding,
+                tcp_sessions,
+                Some(&pending.original_packet),
+            );
+        }
+        if pending.is_udp {
+            udp_sessions.r2o_note_execution_failure(
+                &pending.original_packet,
+                pending.r2o_sends_done,
+                pending.payload_on_wire,
+                pending.original_spent,
+                pending.original_taken,
+            );
+        }
     }
 
     struct PendingUdpRelease {
@@ -1864,8 +1919,8 @@ mod app {
 
         let packet_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_PACKET as u16;
         let mut batch = vec![0; RECEIVE_CAPACITY];
-        let mut borrowed = Vec::with_capacity(5);
-        let mut extra_revents = [0; 6];
+        let mut borrowed = Vec::with_capacity(R2O_NFQ_MAX_EXTRA_FDS);
+        let mut extra_revents = [0; R2O_NFQ_MAX_EXTRA_FDS];
         let observe_plan = Plan::default();
         // C `s->plan == NULL`: в observe без явного --plan и в controller-only
         // общего плана нет.
@@ -1877,6 +1932,7 @@ mod app {
         let _ = scheduled.grow_slot_size(initial_slot_size);
         let mut pending_applied = HashMap::<FlowTicket, PendingApplied>::new();
         let mut pending_udp_releases = HashMap::<FlowTicket, PendingUdpRelease>::new();
+        let mut pending_cancellations = PendingCancellations::default();
         let mut holding = HoldTable::default();
         let mut syn_events = HashMap::new();
         let mut tcp_sessions = TcpSessions::try_with_capacity(options.flow_capacity)?;
@@ -1931,6 +1987,7 @@ mod app {
             raw_reason.unwrap_or("ready"),
         );
         let mut next_session_sweep = Instant::now();
+        let mut conntrack_sweep: Option<R2oConntrackSweep> = None;
         let mut next_stats = options
             .stats_interval
             .map(|interval| Instant::now() + interval);
@@ -1984,7 +2041,10 @@ mod app {
         let mut next_route_refresh = last_route_refresh + R2O_ROUTE_REFRESH_INTERVAL;
         let mut route_refresh_pending = false;
         let mut route_generation = 0u64;
-        install_signal_handlers()?;
+        let stop_event = install_signal_handlers()?;
+        let stop_deadline = options
+            .duration
+            .and_then(|limit| journal_origin.checked_add(limit));
         loop {
             if let Some(path) = options.health_path.as_deref() {
                 r2o_write_heartbeat(
@@ -2042,31 +2102,17 @@ mod app {
                 let shutdown_at_ns = journal_timestamp(&journal_origin);
                 for (ticket, pending) in pending_applied.drain() {
                     scheduled.cancel(ticket);
-                    let damaged = r2o_fail_pending_applied(
+                    r2o_fail_pending_transmission(
+                        &mut socket,
+                        raw.as_ref(),
+                        &mut holding,
                         &mut tcp_sessions,
+                        &mut udp_sessions,
                         &mut flow_journal,
                         shutdown_at_ns,
                         &pending,
                         r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_QUEUE,
                     );
-                    if damaged {
-                        r2o_release_damaged_tcp_hold(
-                            &mut socket,
-                            raw.as_ref(),
-                            &mut holding,
-                            &mut tcp_sessions,
-                            pending.r2o_tcp_packet.as_deref(),
-                        );
-                    }
-                    if let Some(packet) = pending.r2o_udp_packet.as_deref() {
-                        udp_sessions.r2o_note_execution_failure(
-                            packet,
-                            pending.r2o_sends_done,
-                            pending.payload_on_wire,
-                            pending.original_spent,
-                            pending.original_taken,
-                        );
-                    }
                 }
                 r2o_release_udp_batches(
                     &mut socket,
@@ -2328,6 +2374,7 @@ mod app {
                 if let Some(opaque) = opaque_flows.as_mut() {
                     opaque.expire(now);
                 }
+                holding.expire_syn_anchors(now);
                 holding.expire_http_requests(now);
                 let reverse_queue_visible = options.reverse_queue_visible
                     && control.as_ref().is_some_and(ControlServer::is_connected);
@@ -2352,80 +2399,17 @@ mod app {
                         tcp_sessions.r2o_note_suspect(&event.key);
                     }
                 }
-                let mut tcp_probes = Vec::new();
-                if control.as_ref().is_some_and(ControlServer::is_connected) {
-                    tcp_probes = tcp_sessions.tcp_stall_candidates();
-                    tcp_probes.retain(|probe| !routed_flows.r2o_is_routed_key(&probe.wire_key()));
-                }
-                let quic_probes = if reverse_queue_visible {
-                    quic_sessions.r2o_quic_stall_candidates()
-                } else {
-                    Vec::new()
-                };
-                let observations = r2o_conntrack_observations(
-                    tcp_probes
-                        .iter()
-                        .map(|probe| probe.tuple)
-                        .chain(quic_probes.iter().map(|probe| probe.tuple)),
-                    |tuple| match conntrack.as_mut().filter(|_| ct_up) {
-                        Some(client) => client.query_observation(tuple),
-                        None => Err(io::ErrorKind::Unsupported.into()),
-                    },
-                    |unresolved| {
-                        let snapshot = R2oProcSnapshot::read(
-                            Path::new(PROC_CONNTRACK_PATH),
-                            unresolved.iter().copied(),
-                        );
-                        unresolved.into_iter().map(move |tuple| {
-                            let result = snapshot.get(&tuple);
-                            (tuple, result)
-                        })
-                    },
-                );
-                for probe in tcp_probes {
-                    let Some(event) = tcp_sessions.update_tcp_stall_observed(
-                        now,
-                        &probe,
-                        observations.get(&probe.tuple).copied(),
-                    ) else {
-                        continue;
+                if conntrack_sweep.is_none()
+                    && control.as_ref().is_some_and(ControlServer::is_connected)
+                {
+                    let mut tcp = tcp_sessions.tcp_stall_candidates();
+                    tcp.retain(|probe| !routed_flows.r2o_is_routed_key(&probe.wire_key()));
+                    let quic = if reverse_queue_visible {
+                        quic_sessions.r2o_quic_stall_candidates()
+                    } else {
+                        Vec::new()
                     };
-                    if send_tcp_stall_event(
-                        &mut control,
-                        &mut flow_journal,
-                        &journal_origin,
-                        &event,
-                    ) {
-                        tcp_sessions.mark_tcp_stall(&event.key);
-                        tcp_sessions.r2o_note_suspect(&event.key);
-                    }
-                }
-                for probe in quic_probes {
-                    let Some(event) = quic_sessions.update_r2o_quic_stall_observed(
-                        now,
-                        &probe,
-                        observations.get(&probe.tuple).copied(),
-                    ) else {
-                        continue;
-                    };
-                    if send_quic_stall_event(
-                        &mut control,
-                        &mut flow_journal,
-                        &journal_origin,
-                        &event,
-                    ) {
-                        quic_sessions.mark_suspected(&event.key);
-                    }
-                }
-                for event in quic_sessions.sweep(now, reverse_queue_visible) {
-                    if send_quic_suspect_event(
-                        &mut control,
-                        &mut flow_journal,
-                        &journal_origin,
-                        &event,
-                    ) {
-                        quic_sessions.mark_suspected(&event.key);
-                    }
+                    conntrack_sweep = R2oConntrackSweep::new(tcp, quic);
                 }
                 if reverse_queue_visible && let Some(control) = control.as_mut() {
                     udp_sessions.sweep_stun_suspects(now, |event| {
@@ -2442,6 +2426,64 @@ mod app {
                 }
                 udp_sessions.expire(now);
                 next_session_sweep = now + Duration::from_secs(1);
+            }
+            let mut quic_sweep_due = session_sweep_due && conntrack_sweep.is_none();
+            if let Some(sweep) = conntrack_sweep.as_mut() {
+                let connected = control.as_ref().is_some_and(ControlServer::is_connected);
+                if !connected
+                    || sweep.progress.ready()
+                        && sweep.advance(conntrack.as_mut().filter(|_| ct_up), |probe, sample| {
+                            match probe {
+                                R2oStallProbe::Tcp(probe) => {
+                                    if routed_flows.r2o_is_routed_key(&probe.wire_key()) {
+                                        return;
+                                    }
+                                    if let Some(event) =
+                                        tcp_sessions.update_tcp_stall_observed(now, probe, sample)
+                                        && send_tcp_stall_event(
+                                            &mut control,
+                                            &mut flow_journal,
+                                            &journal_origin,
+                                            &event,
+                                        )
+                                    {
+                                        tcp_sessions.mark_tcp_stall(&event.key);
+                                        tcp_sessions.r2o_note_suspect(&event.key);
+                                    }
+                                }
+                                R2oStallProbe::Quic(probe) => {
+                                    if let Some(event) = quic_sessions
+                                        .update_r2o_quic_stall_observed(now, probe, sample)
+                                        && send_quic_stall_event(
+                                            &mut control,
+                                            &mut flow_journal,
+                                            &journal_origin,
+                                            &event,
+                                        )
+                                    {
+                                        quic_sessions.mark_suspected(&event.key);
+                                    }
+                                }
+                            }
+                        })
+                {
+                    conntrack_sweep = None;
+                    quic_sweep_due = true;
+                }
+            }
+            if quic_sweep_due {
+                let reverse_queue_visible = options.reverse_queue_visible
+                    && control.as_ref().is_some_and(ControlServer::is_connected);
+                for event in quic_sessions.sweep(now, reverse_queue_visible) {
+                    if send_quic_suspect_event(
+                        &mut control,
+                        &mut flow_journal,
+                        &journal_origin,
+                        &event,
+                    ) {
+                        quic_sessions.mark_suspected(&event.key);
+                    }
+                }
             }
             if session_sweep_due
                 || voice_sessions
@@ -2462,36 +2504,59 @@ mod app {
                     }
                 }
             }
-            let stats_timeout = next_stats.map_or(200, |deadline| {
-                deadline.saturating_duration_since(now).as_millis().min(200) as i32
-            });
+            let tls_record_fd = tls_records.fd();
+            // Каналы ответов о маршрутах и повторные отправки не будят poll.
+            // Пока они активны, сохраняем прежний интервал проверки.
+            let needs_periodic_poll = stop_event.is_none()
+                || options.health_path.is_some()
+                || route_refresh_pending
+                || route_checks_in_flight != 0
+                || client_path_pending
+                || tls_record_fd.is_some()
+                || holding.has_pending_http_response()
+                || !udp_follow.is_empty()
+                || tcp_sessions.has_pending_event_retries()
+                || !voice_trial_proofs.is_empty()
+                || r2o_snapshot_control
+                    .as_ref()
+                    .is_some_and(ControlServer::r2o_has_pending_output);
+            let mut deadline = next_session_sweep.min(next_proof_cleanup);
+            if conntrack_sweep.is_some() {
+                deadline = now;
+            }
+            if control.is_some() {
+                deadline = deadline.min(next_ctl_stats);
+            }
+            if diagnostics.is_some() {
+                deadline = deadline.min(next_diagnostics);
+            }
+            if !route_refresh_pending {
+                deadline = deadline.min(next_route_refresh);
+            }
+            if let Some(stats) = next_stats {
+                deadline = deadline.min(stats);
+            }
+            if let Some(stop) = stop_deadline {
+                deadline = deadline.min(stop);
+            }
+            if let Some(voice) = voice_sessions.next_discovery_check() {
+                deadline = deadline.min(voice.max(now + Duration::from_millis(1)));
+            }
+            let max_wait_ms = if needs_periodic_poll { 200 } else { 1_000 };
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(max_wait_ms) as i32;
             let timeout = scheduled
-                .timeout_ms(now, 200)
-                .min(holding.timeout_ms(now, 200))
-                .min(udp_holds.timeout_ms(now, 200))
-                .min(udp_deferred_verdicts.timeout_ms(now, 200))
-                .min(udp_deferred_resends.timeout_ms(now, 200))
-                .min(if route_refresh_pending {
-                    200
-                } else {
-                    next_route_refresh
-                        .saturating_duration_since(now)
-                        .as_millis()
-                        .min(200) as i32
-                })
-                .min(stats_timeout)
-                .min(
-                    voice_sessions
-                        .next_discovery_check()
-                        .map_or(200, |deadline| {
-                            deadline
-                                .saturating_duration_since(now)
-                                .as_millis()
-                                .clamp(1, 200) as i32
-                        }),
-                );
-            // Один poll на NFQUEUE, route-watch и оба управляющих сокета.
+                .timeout_ms(now, wait_ms)
+                .min(holding.timeout_ms(now, wait_ms))
+                .min(udp_holds.timeout_ms(now, wait_ms))
+                .min(udp_deferred_verdicts.timeout_ms(now, wait_ms))
+                .min(udp_deferred_resends.timeout_ms(now, wait_ms));
+            // Один poll ждёт пакеты, уведомления о маршрутах, IPC и завершение.
             borrowed.clear();
+            borrowed.extend(stop_event.map(AsFd::as_fd));
             let mut register = |fd| {
                 let index = borrowed.len();
                 borrowed.push(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) });
@@ -2514,7 +2579,7 @@ mod app {
                 .map(ControlServer::peer_fd)
                 .filter(|fd| *fd >= 0)
                 .map(&mut register);
-            let tls_record_index = tls_records.fd().map(register);
+            let tls_record_index = tls_record_fd.map(register);
             let received = match socket.receive_timeout_with_fds(
                 &mut batch,
                 timeout,
@@ -2540,9 +2605,8 @@ mod app {
                         }
                         ReceiveError::Wait(_) => unreachable!("poll errors do not flush packets"),
                     }
-                    // На ошибке NFQUEUE TCP-удержания
-                    // сбрасываются все, а UDP — только истёкшие
-                    // (`d2k_udp_path_expire(..., 0)`).
+                    // При ошибке NFQUEUE освобождаем все удержанные TCP-пакеты
+                    // и UDP-пакеты с истёкшим сроком удержания.
                     let failure_now = Instant::now();
                     let released = holding.flush(failure_now, name_plans.revision(), true);
                     r2o_report_incomplete_captures(
@@ -2575,6 +2639,9 @@ mod app {
                     None
                 }
             };
+            if let Some(sweep) = conntrack_sweep.as_mut() {
+                sweep.progress.after_receive(received.is_some());
+            }
             let raw_received = (opaque_flows.is_some() && received.is_some()).then(Instant::now);
             // NFQA_TIMESTAMP относится к skb, поэтому возраст включает участок до NFQUEUE.
             let received_wall = if received.is_some()
@@ -2865,7 +2932,7 @@ mod app {
                     &mut udp_follow,
                     &mut udp_deferred_verdicts,
                     &mut udp_deferred_resends,
-                    release_now,
+                    || release_now,
                 );
             }
             r2o_release_udp_batches(
@@ -2937,11 +3004,8 @@ mod app {
                         continue;
                     }
                     if let Some(bytes) = packet.payload
-                        && let Some(drop) = icmp_guard.r2o_handle_at_hook(
-                            bytes,
-                            queue_hook,
-                            journal_timestamp(&journal_origin),
-                        )
+                        && let Some(drop) =
+                            icmp_guard.r2o_handle_at_hook_with_clock(bytes, queue_hook, r2o_now_ns)
                     {
                         if drop && icmp_guard.r2o_dropped() == 1 {
                             eprintln!(
@@ -3083,9 +3147,7 @@ mod app {
                                 && let Some(bytes) = original_from_queue
                                 && tcp_hello_from_packet(bytes).is_some()
                                 && let Some(probe_plan) = name_plans
-                                    .select_with_quic_host_at_hook_probe(
-                                        bytes, None, queue_hook, true,
-                                    )
+                                    .select_bound_plan_at_hook_probe(bytes, None, queue_hook, true)
                                 && let Some(trial) = name_plans.applied_event_for_plan(
                                     bytes,
                                     next_execution_id,
@@ -3194,7 +3256,6 @@ mod app {
                             )
                         })
                         .unwrap_or(true);
-                    let mut replay_packet = None;
                     let mut udp_replay = None;
                     let mut prefetched_quic_hello = None;
                     if packet_mode == RuntimeMode::Apply
@@ -3226,9 +3287,9 @@ mod app {
                                 now,
                             ) {
                                 r2o_datapath::r2o_udp_hold::R2oUdpHoldFeed::Held => {
-                                    // Только имя для решения «удерживать или
-                                    // replay»: C до replay головы снимок не
-                                    // снимает и кольцо не чистит.
+                                    // Предварительно читаем приветствие, чтобы решить,
+                                    // готова ли пачка. Пакеты остаются в удержании,
+                                    // пока не соберётся нужный снимок.
                                     prefetched_quic_hello = quic_sessions
                                         .r2o_capture_hello_prefetch_at_hook(bytes, queue_hook);
                                     // Для адресного QUIC достаточно полного ClientHello без SNI.
@@ -3245,15 +3306,14 @@ mod app {
                                     let Some(head) = batch.packets.first() else {
                                         continue;
                                     };
-                                    // C replay головы проходит обычный
-                                    // `handle_udp`: именно здесь ставится
-                                    // `qsnap_done`, собирается пачка всего
-                                    // полёта и очищается кольцо.
+                                    // Получаем снимок по первому пакету.
+                                    // Обычная обработка UDP отметит начало
+                                    // повторной обработки и использует
+                                    // собранное приветствие для выбора плана.
                                     prefetched_quic_hello = quic_sessions
                                         .capture_hello_at_hook(&head.packet, queue_hook)
                                         .or(prefetched_quic_hello);
                                     packet_id = head.id;
-                                    replay_packet = Some(head.packet.clone());
                                     udp_replay = Some(batch);
                                 }
                                 R2oUdpHoldFeed::Overflow(batch) => {
@@ -3274,10 +3334,14 @@ mod app {
                             }
                         }
                     }
-                    if let Some(replay) = replay_packet.as_deref() {
+                    let replay_packet = udp_replay
+                        .as_ref()
+                        .and_then(|batch| batch.packets.first())
+                        .map(|head| head.packet.as_slice());
+                    if let Some(replay) = replay_packet {
                         udp_sessions.r2o_mark_hold_replay_first(replay);
                     }
-                    let original = replay_packet.as_deref().or(original_from_queue);
+                    let original = replay_packet.or(original_from_queue);
                     let udp_admitted = original
                         .map(|bytes| {
                             if replay_packet.is_some() {
@@ -3339,7 +3403,9 @@ mod app {
                             if !controller_probe {
                                 scheduled.observe(bytes, now);
                             }
-                            pending_applied.retain(|ticket, _| scheduled.has_pending(*ticket));
+                            if scheduled.cancellations_changed(&mut pending_cancellations.applied) {
+                                pending_applied.retain(|ticket, _| scheduled.has_pending(*ticket));
+                            }
                             if !controller_probe {
                                 voice_discovery_packet =
                                     voice_sessions.observe_packet_for_discovery(bytes, now);
@@ -3389,17 +3455,23 @@ mod app {
                             );
                         }
                         let family = packet_view.as_ref().map(|view| view.family);
-                        let (tls_source_port, tls_destination_port) = packet_view
+                        let tcp_segment = packet_view
                             .as_ref()
-                            .and_then(|view| view.tcp_segment(bytes))
+                            .and_then(|view| view.tcp_segment(bytes));
+                        let tcp_headers = packet_view.as_ref().zip(tcp_segment.as_ref());
+                        let is_udp = packet_view.as_ref().is_some_and(|view| view.protocol == 17);
+                        let (tls_source_port, tls_destination_port) = tcp_segment
+                            .as_ref()
                             .map(|tcp| (tcp.source_port, tcp.destination_port))
                             .unwrap_or((0, 0));
+                        let has_tcp_payload = tcp_segment
+                            .as_ref()
+                            .is_some_and(|tcp| !tcp.payload.is_empty());
                         if !controller_probe
                             && packet_mode == RuntimeMode::Apply
                             && r2o_core::tls::is_discord_rtc_websocket_port(tls_destination_port)
                             && options.control_wire == r2o_core::control::WireProfile::V48
-                            && let Some(view) = packet_view.as_ref()
-                            && let Some(tcp) = view.tcp_segment(bytes)
+                            && let Some(tcp) = tcp_segment.as_ref()
                             && tcp.flags & 0x02 != 0
                             && tcp.flags & 0x10 == 0
                             && let Some(control) =
@@ -3426,7 +3498,10 @@ mod app {
                                 },
                             );
                         }
-                        let tls_host = tcp_hello_from_packet(bytes).and_then(|hello| hello.host);
+                        let tls_host = tcp_headers
+                            .filter(|(view, _)| has_tcp_payload && view.fragment & 0x3fff == 0)
+                            .and_then(|(_, tcp)| bytes.get(tcp.payload.clone()))
+                            .and_then(tcp_hello_host_from_bytes);
                         let tls_address = packet_view.as_ref().map(|view| view.dst);
                         let tls_record_candidate = tls_destination_port != 0
                             && tls_records.available()
@@ -3440,15 +3515,16 @@ mod app {
                                     controller_probe,
                                 )
                             });
-                        let scoped_dns = queue_hook
-                            == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT)
+                        let scoped_dns = has_tcp_payload
+                            && queue_hook == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT)
                             && tls_destination_port != 0
                             && tls_address.is_some_and(|address| {
                                 name_plans.has_dns_tcp_candidate(address, tls_destination_port)
                             });
                         // Собираем ClientHello зонда только для уже принятой
                         // временной привязки этого порта, даже до появления SNI.
-                        let installed_tls_probe = controller_probe
+                        let installed_tls_probe = has_tcp_payload
+                            && controller_probe
                             && family.zip(tls_address).is_some_and(|(family, address)| {
                                 name_plans.has_tls_probe_at_endpoint(
                                     family,
@@ -3459,10 +3535,11 @@ mod app {
                             });
                         // По неполному ClientHello ранний план ещё нельзя
                         // выбрать. Точная проба по SYN разрешает штатную сборку.
-                        let rtc_syn_probe = !controller_probe
+                        let rtc_syn_probe = has_tcp_payload
+                            && !controller_probe
                             && tls_destination_port != 443
                             && r2o_core::tls::is_discord_rtc_websocket_port(tls_destination_port)
-                            && tls_host.as_deref().is_none_or(|host| {
+                            && tls_host.is_none_or(|host| {
                                 r2o_core::tls::is_discord_rtc_websocket(host, tls_destination_port)
                             })
                             && tls_address.is_some_and(|address| {
@@ -3474,39 +3551,32 @@ mod app {
                                     tls_source_port,
                                 )
                             });
-                        let allow_tls = r2o_inline_hold_allowed(
-                            packet_mode,
-                            controller_probe,
-                            installed_tls_probe || tls_record_candidate,
-                        ) && (controller_probe
-                            || rtc_syn_probe
-                            || tls_record_candidate
-                            || scoped_dns
-                            || is_tls_plan(&plan)
-                            || family.is_some_and(|family| match tls_host.as_deref() {
-                                Some(host) => name_plans.has_tls_candidate_target_endpoint(
-                                    Some(host),
-                                    tls_address,
-                                    family,
-                                    tls_source_port,
-                                    tls_destination_port,
-                                ),
-                                None => name_plans.has_tls_candidate(family),
-                            }));
-                        let http_source_port = if controller_probe {
-                            packet_view
-                                .as_ref()
-                                .and_then(|view| view.tcp_segment(bytes))
-                                .map(|tcp| tcp.source_port)
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let allow_http =
-                            r2o_inline_hold_allowed(packet_mode, controller_probe, false)
-                                && family.is_some_and(|family| {
-                                    name_plans.has_http_candidate(family, http_source_port)
-                                });
+                        let allow_tls = has_tcp_payload
+                            && r2o_inline_hold_allowed(
+                                packet_mode,
+                                controller_probe,
+                                installed_tls_probe || tls_record_candidate,
+                            )
+                            && (controller_probe
+                                || rtc_syn_probe
+                                || tls_record_candidate
+                                || scoped_dns
+                                || is_tls_plan(&plan)
+                                || family.is_some_and(|family| match tls_host {
+                                    Some(host) => name_plans.has_tls_candidate_target_endpoint(
+                                        Some(host),
+                                        tls_address,
+                                        family,
+                                        tls_source_port,
+                                        tls_destination_port,
+                                    ),
+                                    None => name_plans.has_tls_candidate(family),
+                                }));
+                        let allow_http = has_tcp_payload
+                            && tls_destination_port == 80
+                            && r2o_inline_hold_allowed(packet_mode, controller_probe, false)
+                            && family
+                                .is_some_and(|family| name_plans.has_http_candidate(family, 0));
                         let observe_tls = !controller_probe
                             && (control.as_ref().is_some_and(ControlServer::is_connected)
                                 || r2o_snapshot_control
@@ -3514,7 +3584,9 @@ mod app {
                                     .is_some_and(ControlServer::is_connected));
                         let observe_http = !controller_probe
                             && control.as_ref().is_some_and(ControlServer::is_connected);
-                        let tcp_flow_damaged = tcp_sessions.r2o_is_damaged_packet(bytes);
+                        let tcp_flow_damaged = tcp_headers.is_some_and(|(view, tcp)| {
+                            tcp_sessions.r2o_is_damaged_segment(view, tcp)
+                        });
                         if tcp_flow_damaged || rpdb_observe_only {
                             let released = holding.r2o_release_damaged_flow(bytes);
                             r2o_flush_owned_hold_releases(
@@ -3527,17 +3599,23 @@ mod app {
                         // C `handle_udp`: при `saw_hello && plan_done` поток
                         // выходит ДО разбора содержимого, поэтому ни кольцо,
                         // ни снимок этой датаграммой не трогаются.
-                        let quic_second_hello_skip = udp_sessions.r2o_second_hello_skip_note(bytes);
+                        let quic_second_hello_skip = is_udp
+                            .then(|| udp_sessions.r2o_second_hello_skip_note(bytes))
+                            .flatten();
                         // C `fl->quic_deny` проверяется ДО кольца, сборки
                         // имени и выбора плана: повторный Initial снятого
                         // потока не должен попадать в снимок.
-                        let quic_deny_skip =
-                            !controller_probe && udp_sessions.r2o_quic_deny_for_packet(bytes);
+                        let quic_deny_skip = is_udp
+                            && !controller_probe
+                            && udp_sessions.r2o_quic_deny_for_packet(bytes);
                         quic_sessions.r2o_clear_quic_audit();
                         let quic_hello = if quic_second_hello_skip.is_some() || quic_deny_skip {
                             None
                         } else {
                             prefetched_quic_hello.take().or_else(|| {
+                                if !is_udp {
+                                    return None;
+                                }
                                 // C пишет кольцо и собирает имя на любом
                                 // клиентском Initial, а не только когда уже
                                 // есть кандидат/канал контроллера. Проба
@@ -3598,10 +3676,10 @@ mod app {
                                     ),
                                 ),
                         };
-                        if packet_view.as_ref().is_some_and(|view| view.protocol == 17) {
+                        if is_udp {
                             udp_selected_plan = Some(selected);
                         }
-                        let selected_plan = selected.unwrap_or(
+                        let selected_plan = selected.map(SelectedPlan::plan).unwrap_or(
                             if rpdb_observe_only
                                 || matches!(dns_probe, DnsProbeSelection::DifferentQuestion)
                             {
@@ -3610,7 +3688,8 @@ mod app {
                                 &plan
                             },
                         );
-                        address_stun_replan = selected_plan.transport == 17
+                        address_stun_replan = is_udp
+                            && selected_plan.transport == 17
                             && selected_plan.proto == r2o_core::plan::PROTO_VOICE
                             && selected_plan.ipfrag == 1
                             && udp_sessions.address_stun_can_fragment(bytes);
@@ -3618,17 +3697,20 @@ mod app {
                         // отметки текущего приветствия: именованный Initial,
                         // впервые названный этим пакетом, в C ещё не взвёл
                         // `saw_hello` в момент проверки.
-                        let quic_plan_skip_note =
-                            if quic_deny_skip || address_stun_replan || owned_dns_probe {
-                                None
-                            } else {
-                                quic_second_hello_skip.or_else(|| {
-                                    udp_sessions.r2o_plan_applied_skip_note(
-                                        bytes,
-                                        selected.is_some() || global_plan_present,
-                                    )
-                                })
-                            };
+                        let quic_plan_skip_note = if !is_udp
+                            || quic_deny_skip
+                            || address_stun_replan
+                            || owned_dns_probe
+                        {
+                            None
+                        } else {
+                            quic_second_hello_skip.or_else(|| {
+                                udp_sessions.r2o_plan_applied_skip_note(
+                                    bytes,
+                                    selected.is_some() || global_plan_present,
+                                )
+                            })
+                        };
                         let mut first_named_hello = false;
                         if let Some(hello) = quic_hello.as_ref() {
                             let named = !hello.host.is_empty();
@@ -3650,7 +3732,7 @@ mod app {
                             && !quic_deny_skip
                             && !controller_probe
                             && let Some(note) = r2o_datapath::engine::r2o_udp_no_plan_note(
-                                selected,
+                                selected.map(SelectedPlan::plan),
                                 global_plan_present,
                                 first_named_hello,
                             )
@@ -3736,11 +3818,19 @@ mod app {
                                 && !tls_record_candidate,
                         };
                         holding.keep_tls_record_originals(tls_record_candidate);
-                        let fed = if controller_probe {
-                            holding.feed_controller_probe(packet_id, bytes, now, hold_options)
+                        let source_kind = if controller_probe {
+                            HoldSource::ControllerProbe
                         } else {
-                            holding.feed_observing(packet_id, bytes, now, hold_options)
+                            HoldSource::Traffic
                         };
+                        let fed = holding.feed_with_headers(
+                            packet_id,
+                            bytes,
+                            tcp_headers,
+                            now,
+                            hold_options,
+                            source_kind,
+                        );
                         r2o_report_incomplete_captures(
                             &mut holding,
                             &tcp_sessions,
@@ -3764,6 +3854,7 @@ mod app {
                                         bytes,
                                         std::iter::once(bytes),
                                         selected_plan,
+                                        selected,
                                         &name_plans,
                                         &mut tcp_sessions,
                                         raw.as_ref(),
@@ -3895,13 +3986,13 @@ mod app {
                                 let decision = if packet_mode == RuntimeMode::Observe {
                                     PacketDecision::Accept
                                 } else {
-                                    let selected = name_plans.select_with_quic_host_at_hook_probe(
+                                    let selected = name_plans.select_bound_plan_at_hook_probe(
                                         &packet,
                                         None,
                                         queue_hook,
                                         controller_probe,
                                     );
-                                    let selected_plan = selected.unwrap_or(&plan);
+                                    let selected_plan = selected.map_or(&plan, SelectedPlan::plan);
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
                                     let mut conntrack_packet = R2oConntrackPacket::new(&packet);
@@ -3912,6 +4003,7 @@ mod app {
                                                 &packet,
                                                 record_originals.iter().map(Vec::as_slice),
                                                 selected_plan,
+                                                selected,
                                                 &name_plans,
                                                 &mut tcp_sessions,
                                                 raw.as_ref(),
@@ -4118,6 +4210,7 @@ mod app {
                                         bytes,
                                         std::iter::once(bytes),
                                         selected_plan,
+                                        selected,
                                         &name_plans,
                                         &mut tcp_sessions,
                                         raw.as_ref(),
@@ -4470,7 +4563,7 @@ mod app {
                     let mut response_delivered = false;
                     let mut http80_swap_outcome: Option<bool> = None;
                     let mut udp_batch_handled = false;
-                    let mut udp_batch_deferred = false;
+                    let mut deferred_udp_release = None;
                     let mut udp_head_verdict = NF_ACCEPT;
                     if let Some((replacement, reset)) = redirect_packets {
                         if ids.len() == 1 {
@@ -4800,58 +4893,42 @@ mod app {
                                                     },
                                                 )?;
                                             }
-                                            let head_packet = batch
-                                                .packets
-                                                .first()
-                                                .map(|head| head.packet.clone())
-                                                .unwrap_or_default();
                                             if batch.packets.len() > 1 {
-                                                pending_udp_releases.insert(
+                                                let execution = tcp_execution.or_else(|| {
+                                                    applied_candidate.as_ref().map(|event| {
+                                                        R2oTcpExecution {
+                                                            key: event.key,
+                                                            id: event.execution_id,
+                                                        }
+                                                    })
+                                                });
+                                                deferred_udp_release = Some((
                                                     ticket,
-                                                    PendingUdpRelease {
-                                                        packets: batch.packets.clone(),
-                                                        fate,
-                                                        payload_on_wire,
-                                                        head_already_released,
-                                                        r2o_execution: tcp_execution.or_else(
-                                                            || {
-                                                                applied_candidate.as_ref().map(
-                                                                    |event| R2oTcpExecution {
-                                                                        key: event.key,
-                                                                        id: event.execution_id,
-                                                                    },
-                                                                )
-                                                            },
-                                                        ),
-                                                    },
-                                                );
+                                                    fate,
+                                                    payload_on_wire,
+                                                    head_already_released,
+                                                    execution,
+                                                ));
                                             }
-                                            udp_batch_deferred = true;
-                                            if (fate == OriginalFate::Drop
-                                                || batch.packets.len() == 1)
-                                                && !head_packet.is_empty()
+                                            if head_already_released
                                                 && raw.is_some()
-                                                && batch.packets.first().is_some_and(|head| {
-                                                    r2o_udp_packet_is_neutral(
-                                                        &route_gate,
-                                                        options.probe_mark,
-                                                        head.mark,
-                                                        &head.packet,
-                                                    )
-                                                })
+                                                && let Some(head) = batch.packets.first()
+                                                && !head.packet.is_empty()
+                                                && r2o_udp_packet_is_neutral(
+                                                    &route_gate,
+                                                    options.probe_mark,
+                                                    head.mark,
+                                                    &head.packet,
+                                                )
                                             {
                                                 udp_follow.r2o_mark(
-                                                    &head_packet,
+                                                    &head.packet,
                                                     now,
                                                     Some(due),
                                                     udp_receive_seq,
                                                 );
                                             }
-                                        }
-                                        if udp_replay.is_none()
-                                            && fate == OriginalFate::Drop
-                                            && raw.is_some()
-                                        {
+                                        } else if fate == OriginalFate::Drop && raw.is_some() {
                                             r2o_udp_mark_planned(
                                                 &mut udp_follow,
                                                 &route_gate,
@@ -4864,42 +4941,38 @@ mod app {
                                                 true,
                                             );
                                         }
-                                        if !udp_batch_handled {
-                                            let event = applied_candidate.take();
-                                            let r2o_is_udp =
-                                                r2o_core::packet::PacketView::parse(tx_original)
-                                                    .is_some_and(|view| view.protocol == 17);
-                                            if event.is_some()
-                                                || r2o_is_udp
+                                        let event = applied_candidate.take();
+                                        let r2o_is_udp =
+                                            r2o_core::packet::PacketView::parse(tx_original)
+                                                .is_some_and(|view| view.protocol == 17);
+                                        if event.is_some() || r2o_is_udp || tcp_execution.is_some()
+                                        {
+                                            let keep_packet = r2o_is_udp
                                                 || tcp_execution.is_some()
-                                            {
-                                                let voice_request = event
-                                                    .as_ref()
-                                                    .is_some_and(|event| {
-                                                        event.binding.kind == 2
-                                                            && event.binding.temporary
-                                                    })
-                                                    .then(|| tx_original.to_vec());
-                                                let r2o_udp_packet =
-                                                    r2o_is_udp.then(|| tx_original.to_vec());
-                                                pending_applied.insert(
-                                                    ticket,
-                                                    PendingApplied {
-                                                        event,
-                                                        tcp_execution,
-                                                        sequence: tx_sequence,
-                                                        voice_request,
-                                                        r2o_udp_packet,
-                                                        r2o_tcp_packet: tcp_execution
-                                                            .map(|_| tx_original.to_vec()),
-                                                        r2o_sends_done,
-                                                        payload_on_wire,
-                                                        original_spent: !udp_batch_deferred,
-                                                        original_taken: fate == OriginalFate::Drop,
+                                                || event.as_ref().is_some_and(|event| {
+                                                    event.binding.kind == 2
+                                                        && event.binding.temporary
+                                                });
+                                            pending_applied.insert(
+                                                ticket,
+                                                PendingApplied {
+                                                    event,
+                                                    tcp_execution,
+                                                    sequence: tx_sequence,
+                                                    original_packet: if keep_packet {
+                                                        tx_original.to_vec()
+                                                    } else {
+                                                        Vec::new()
                                                     },
-                                                );
-                                            }
+                                                    is_udp: r2o_is_udp,
+                                                    r2o_sends_done,
+                                                    payload_on_wire,
+                                                    original_spent: udp_replay.is_none(),
+                                                    original_taken: fate == OriginalFate::Drop,
+                                                },
+                                            );
                                         }
+                                        udp_batch_handled = udp_replay.is_some();
                                     }
                                     TransmissionOutcome::Failed {
                                         code,
@@ -4914,29 +4987,11 @@ mod app {
                                             r2o_resend_owned_originals(raw.as_ref(), originals);
                                         }
                                         if let Some(batch) = udp_replay.as_ref() {
-                                            let pending = PendingUdpRelease {
-                                                packets: batch.packets.clone(),
+                                            r2o_release_incomplete_udp_batch(
+                                                &mut socket,
+                                                &batch.packets,
                                                 fate,
                                                 payload_on_wire,
-                                                head_already_released: false,
-                                                r2o_execution: tcp_execution.or_else(|| {
-                                                    applied_candidate.as_ref().map(|event| {
-                                                        R2oTcpExecution {
-                                                            key: event.key,
-                                                            id: event.execution_id,
-                                                        }
-                                                    })
-                                                }),
-                                            };
-                                            udp_head_verdict =
-                                                if fate == OriginalFate::Drop && payload_on_wire {
-                                                    NF_DROP
-                                                } else {
-                                                    NF_ACCEPT
-                                                };
-                                            r2o_release_delayed_udp_batch(
-                                                &mut socket,
-                                                pending,
                                                 false,
                                             );
                                             udp_batch_handled = true;
@@ -4984,7 +5039,6 @@ mod app {
                         }
                     }
                     if let Some(batch) = udp_replay.as_ref()
-                        && !udp_batch_deferred
                         && !udp_batch_handled
                     {
                         r2o_release_udp_batch(
@@ -5064,6 +5118,23 @@ mod app {
                             &event,
                         );
                     }
+                    // Ссылки на первый пакет больше не нужны. Очередь
+                    // получает буферы в том же порядке и с теми же ID.
+                    if let Some((ticket, fate, payload_on_wire, head_already_released, execution)) =
+                        deferred_udp_release
+                        && let Some(batch) = udp_replay
+                    {
+                        pending_udp_releases.insert(
+                            ticket,
+                            PendingUdpRelease {
+                                packets: batch.packets,
+                                fate,
+                                payload_on_wire,
+                                head_already_released,
+                                r2o_execution: execution,
+                            },
+                        );
+                    }
                 }
             }
             flush_scheduled(
@@ -5074,6 +5145,7 @@ mod app {
                 &mut scheduled,
                 &mut pending_applied,
                 &mut pending_udp_releases,
+                &mut pending_cancellations,
                 &mut udp_follow,
                 &mut udp_deferred_verdicts,
                 &mut udp_deferred_resends,
@@ -5091,7 +5163,7 @@ mod app {
                 &mut udp_follow,
                 &mut udp_deferred_verdicts,
                 &mut udp_deferred_resends,
-                Instant::now(),
+                Instant::now,
             );
             use r2o_core::control::{
                 ClientTlsEvent, ClientTlsLevel, ClientTlsPath, EVENT_R2O_CLIENT_TLS,
@@ -5309,45 +5381,137 @@ mod app {
         R2O_HEALTH_LAST_MS.store(now_ms, Ordering::Relaxed);
     }
 
-    fn r2o_conntrack_observations<I>(
-        tuples: impl IntoIterator<Item = R2oConntrackTuple>,
-        mut netlink: impl FnMut(&R2oConntrackTuple) -> io::Result<R2oConntrackWatchResult>,
-        proc: impl FnOnce(Vec<R2oConntrackTuple>) -> I,
-    ) -> HashMap<R2oConntrackTuple, R2oConntrackObservation>
-    where
-        I: IntoIterator<Item = (R2oConntrackTuple, R2oProcMatch)>,
-    {
-        let mut observations = HashMap::new();
-        let mut unresolved = Vec::new();
-        for tuple in tuples {
-            match netlink(&tuple) {
-                Ok(R2oConntrackWatchResult::Observed(observation)) => {
-                    observations.insert(tuple, observation);
+    const R2O_CONNTRACK_BATCH: usize = 32;
+    const R2O_CONNTRACK_RECEIVE_TURNS: u8 = 4;
+
+    #[derive(Default)]
+    struct R2oConntrackProgress {
+        next: usize,
+        unresolved: Vec<usize>,
+        receive_turns: u8,
+    }
+
+    impl R2oConntrackProgress {
+        fn ready(&self) -> bool {
+            self.receive_turns == 0
+        }
+
+        fn after_receive(&mut self, received: bool) {
+            self.receive_turns = if received {
+                self.receive_turns.saturating_sub(1)
+            } else {
+                0
+            };
+        }
+
+        fn query_batch(
+            &mut self,
+            total: usize,
+            mut query: impl FnMut(usize) -> io::Result<R2oConntrackWatchResult>,
+            mut observe: impl FnMut(usize, Option<R2oConntrackObservation>),
+        ) -> bool {
+            let end = (self.next + R2O_CONNTRACK_BATCH).min(total);
+            for index in self.next..end {
+                match query(index) {
+                    Ok(R2oConntrackWatchResult::Observed(sample)) => observe(index, Some(sample)),
+                    // Ядро подтвердило отсутствие записи или счётчиков для этого запроса.
+                    Ok(R2oConntrackWatchResult::Missing | R2oConntrackWatchResult::NoCounters) => {
+                        observe(index, None);
+                    }
+                    Err(_) => self.unresolved.push(index),
                 }
-                // Точный ответ ядра об отсутствии записи или учёта окончателен для этого GET.
-                Ok(R2oConntrackWatchResult::Missing | R2oConntrackWatchResult::NoCounters) => {}
-                Err(_) => unresolved.push(tuple),
+            }
+            self.next = end;
+            let done = end == total && self.unresolved.is_empty();
+            if !done {
+                self.receive_turns = R2O_CONNTRACK_RECEIVE_TURNS;
+            }
+            done
+        }
+
+        fn fallback_indices(&self, total: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+            self.unresolved.iter().copied().chain(self.next..total)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum R2oStallProbe<'a> {
+        Tcp(&'a R2oTcpStallProbe),
+        Quic(&'a R2oQuicStallProbe),
+    }
+
+    impl R2oStallProbe<'_> {
+        fn tuple(&self) -> &R2oConntrackTuple {
+            match self {
+                Self::Tcp(probe) => &probe.tuple,
+                Self::Quic(probe) => &probe.tuple,
             }
         }
-        if !unresolved.is_empty() {
-            for (tuple, result) in proc(unresolved) {
-                if let R2oProcMatch::Found(entry) = result
-                    && let Some(info) = entry.info
-                {
-                    observations.insert(
-                        tuple,
-                        R2oConntrackObservation {
-                            info,
-                            origin: R2oConntrackOrigin::Proc {
-                                reply: entry.reply,
-                                zones: entry.zones,
-                            },
-                        },
-                    );
-                }
+    }
+
+    struct R2oConntrackSweep {
+        tcp: Vec<R2oTcpStallProbe>,
+        quic: Vec<R2oQuicStallProbe>,
+        progress: R2oConntrackProgress,
+    }
+
+    impl R2oConntrackSweep {
+        fn new(tcp: Vec<R2oTcpStallProbe>, quic: Vec<R2oQuicStallProbe>) -> Option<Self> {
+            if tcp.is_empty() && quic.is_empty() {
+                return None;
             }
+            Some(Self {
+                tcp,
+                quic,
+                progress: R2oConntrackProgress::default(),
+            })
         }
-        observations
+
+        fn advance(
+            &mut self,
+            netlink: Option<&mut R2oConntrackClient>,
+            mut observe: impl FnMut(R2oStallProbe<'_>, Option<R2oConntrackObservation>),
+        ) -> bool {
+            let total = self.tcp.len() + self.quic.len();
+            let probe_at = |index: usize| match self.tcp.get(index) {
+                Some(probe) => R2oStallProbe::Tcp(probe),
+                None => R2oStallProbe::Quic(&self.quic[index - self.tcp.len()]),
+            };
+            if let Some(client) = netlink
+                && self.progress.next < total
+            {
+                return self.progress.query_batch(
+                    total,
+                    |index| client.query_observation(probe_at(index).tuple()),
+                    |index, sample| observe(probe_at(index), sample),
+                );
+            }
+
+            // Снимок общий для ошибок всех порций и для ещё не запрошенных кортежей.
+            let unresolved = self.progress.fallback_indices(total);
+            let snapshot = R2oProcSnapshot::read(
+                Path::new(PROC_CONNTRACK_PATH),
+                unresolved.clone().map(|index| *probe_at(index).tuple()),
+            );
+            for index in unresolved {
+                let probe = probe_at(index);
+                observe(probe, r2o_proc_observation(snapshot.get(probe.tuple())));
+            }
+            true
+        }
+    }
+
+    fn r2o_proc_observation(result: R2oProcMatch) -> Option<R2oConntrackObservation> {
+        let R2oProcMatch::Found(entry) = result else {
+            return None;
+        };
+        Some(R2oConntrackObservation {
+            info: entry.info?,
+            origin: R2oConntrackOrigin::Proc {
+                reply: entry.reply,
+                zones: entry.zones,
+            },
+        })
     }
 
     // Проверка доступности ctnetlink и журналирование изменений состояния.
@@ -6371,7 +6535,7 @@ mod app {
             decide_with_session_mtu(sessions, plan, packet, tcp_segment_cap)
         };
         let at_ns = journal_timestamp(journal_origin);
-        for event in sessions.take_tcp_exchange_events() {
+        for event in sessions.drain_tcp_exchange_events() {
             if !controller_probe {
                 flow_journal.record_tcp_exchange(at_ns, &event);
                 if let Some(body) = (R2oTcpExchangeControlEvent {
@@ -6403,7 +6567,7 @@ mod app {
                 );
             }
         }
-        for event in sessions.take_tcp_rst_events() {
+        for event in sessions.drain_tcp_rst_events() {
             if !controller_probe {
                 flow_journal.record_tcp_rst(at_ns, &event);
             }
@@ -6421,7 +6585,7 @@ mod app {
                 );
             }
         }
-        for event in sessions.take_tcp_repeat_events() {
+        for event in sessions.drain_tcp_repeat_events() {
             if !controller_probe
                 && let Some(body) = (R2oTcpRepeatEvent {
                     key: event.key,
@@ -6440,7 +6604,7 @@ mod app {
                 );
             }
         }
-        for event in sessions.take_tcp_rst_cut_events() {
+        for event in sessions.drain_tcp_rst_cut_events() {
             if !controller_probe {
                 flow_journal.record_tcp_rst_cut(at_ns, &event);
             }
@@ -6456,7 +6620,7 @@ mod app {
                 );
             }
         }
-        for event in sessions.take_tcp_silence_events() {
+        while let Some(event) = sessions.pop_tcp_silence_event() {
             if !controller_probe
                 && send_tcp_silent_event(control, flow_journal, journal_origin, &event)
             {
@@ -6508,8 +6672,8 @@ mod app {
         journal_origin: &Instant,
     ) {
         sessions.observe_packet_at_hook(packet, now, hook);
-        let events = sessions.take_udp_exchange_events();
-        if events.is_empty() {
+        let events = sessions.drain_udp_exchange_events();
+        if events.len() == 0 {
             return;
         }
         let at_ns = journal_timestamp(journal_origin);
@@ -6527,8 +6691,8 @@ mod app {
         journal_origin: &Instant,
     ) {
         sessions.r2o_observe_stun_packet_at_hook(packet, now, hook);
-        let events = sessions.r2o_take_udp_exchange_events();
-        if events.is_empty() {
+        let events = sessions.drain_udp_exchange_events();
+        if events.len() == 0 {
             return;
         }
         let at_ns = journal_timestamp(journal_origin);
@@ -6549,12 +6713,9 @@ mod app {
         hook: Option<u8>,
         controller_probe: bool,
     ) -> bool {
-        !r2o_core::packet::PacketView::parse(packet).is_some_and(|view| view.protocol == 17)
-            || if controller_probe {
-                sessions.r2o_observe_probe_packet_at_hook(packet, now, hook)
-            } else {
-                sessions.r2o_observe_packet_at_hook(packet, now, hook)
-            }
+        sessions
+            .r2o_observe_udp_at_hook(packet, now, hook, controller_probe)
+            .unwrap_or(true)
     }
 
     fn r2o_udp_packet_admitted_for_mode(
@@ -6868,6 +7029,7 @@ mod app {
         packet: &[u8],
         originals: impl IntoIterator<Item = &'a [u8]>,
         plan: &Plan,
+        selected: Option<SelectedPlan<'_>>,
         plans: &NamePlans,
         sessions: &mut TcpSessions,
         raw: Option<&RawSocket>,
@@ -6884,7 +7046,9 @@ mod app {
             return;
         };
         let execution = *next_execution_id;
-        let Some(event) = plans.applied_event_for_plan(packet, execution, plan) else {
+        let Some(event) =
+            selected.and_then(|selected| plans.applied_event_for_plan(packet, execution, selected))
+        else {
             r2o_datapath::reason_stats::record_reason(
                 "записи TLS: отсутствует точная привязка плана",
             );
@@ -7093,17 +7257,24 @@ mod app {
         }
     }
 
-    fn install_signal_handlers() -> io::Result<()> {
-        STOP.store(false, Ordering::Relaxed);
+    fn install_signal_handlers() -> io::Result<Option<&'static OwnedFd>> {
+        let stop_event = STOP_EVENT.get_or_init(|| {
+            // Не читаем уведомление, чтобы оно разбудило обе очереди при --both.
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+            if fd < 0 {
+                return None;
+            }
+            STOP_EVENT_FD.store(fd, Ordering::Release);
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        });
         for signal in [libc::SIGINT, libc::SIGTERM] {
-            // Обработчик меняет только атомарный флаг; пакеты освобождает главный цикл.
             let previous =
                 unsafe { libc::signal(signal, request_stop as *const () as libc::sighandler_t) };
             if previous == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(())
+        Ok(stop_event.as_ref())
     }
 
     fn load_plan(options: &Options) -> Result<Plan, Box<dyn Error>> {
@@ -7134,6 +7305,17 @@ mod app {
 
     extern "C" fn request_stop(_signal: libc::c_int) {
         STOP.store(true, Ordering::Relaxed);
+        let fd = STOP_EVENT_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let value = 1u64;
+            // Сохраняем errno прерванного потока. Неблокирующая запись будит poll.
+            unsafe {
+                let errno = libc::__errno_location();
+                let saved = *errno;
+                libc::write(fd, (&raw const value).cast(), size_of::<u64>());
+                *errno = saved;
+            }
+        }
     }
 
     /// C `resend_originals` (`d2kd.c:510-516`): попытаться вернуть каждый
@@ -7518,31 +7700,17 @@ mod app {
                     match owner {
                         ScheduledOwner::Flow(ticket) => {
                             if let Some(pending) = pending_applied.remove(&ticket) {
-                                let damaged = r2o_fail_pending_applied(
+                                r2o_fail_pending_transmission(
+                                    queue,
+                                    raw,
+                                    holding,
                                     tcp_sessions,
+                                    udp_sessions,
                                     flow_journal,
                                     journal_timestamp(journal_origin),
                                     &pending,
                                     r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_QUEUE,
                                 );
-                                if damaged {
-                                    r2o_release_damaged_tcp_hold(
-                                        queue,
-                                        raw,
-                                        holding,
-                                        tcp_sessions,
-                                        pending.r2o_tcp_packet.as_deref(),
-                                    );
-                                }
-                                if let Some(packet) = pending.r2o_udp_packet.as_deref() {
-                                    udp_sessions.r2o_note_execution_failure(
-                                        packet,
-                                        pending.r2o_sends_done,
-                                        pending.payload_on_wire,
-                                        pending.original_spent,
-                                        pending.original_taken,
-                                    );
-                                }
                             } else if let Some(pending) = pending_udp_releases.remove(&ticket) {
                                 r2o_cancel_delayed_udp_batch(
                                     queue,
@@ -7589,6 +7757,7 @@ mod app {
         scheduled: &mut ScheduledQueue,
         pending_applied: &mut HashMap<FlowTicket, PendingApplied>,
         pending_udp_releases: &mut HashMap<FlowTicket, PendingUdpRelease>,
+        pending_cancellations: &mut PendingCancellations,
         udp_follow: &mut R2oUdpFollowTable,
         udp_deferred_verdicts: &mut R2oUdpDeferredVerdicts,
         udp_deferred_resends: &mut R2oUdpDeferredResends,
@@ -7600,6 +7769,7 @@ mod app {
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
     ) {
+        let mut check_udp_after_discard = false;
         while let Some((emitted, ticket)) = scheduled.pop_due(Instant::now()) {
             if pending_applied
                 .get(&ticket)
@@ -7611,6 +7781,7 @@ mod app {
                 r2o_note_counter(&R2O_STALE_DEFERRED, 1);
                 scheduled.cancel(ticket);
                 pending_applied.remove(&ticket);
+                check_udp_after_discard |= pending_udp_releases.contains_key(&ticket);
                 continue;
             }
             let Some(raw) = raw else {
@@ -7626,31 +7797,17 @@ mod app {
                     );
                 }
                 if let Some(pending) = pending_applied.remove(&ticket) {
-                    let damaged = r2o_fail_pending_applied(
+                    r2o_fail_pending_transmission(
+                        queue,
+                        raw,
+                        holding,
                         tcp_sessions,
+                        udp_sessions,
                         flow_journal,
                         journal_timestamp(journal_origin),
                         &pending,
                         r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_SEND,
                     );
-                    if damaged {
-                        r2o_release_damaged_tcp_hold(
-                            queue,
-                            raw,
-                            holding,
-                            tcp_sessions,
-                            pending.r2o_tcp_packet.as_deref(),
-                        );
-                    }
-                    if let Some(packet) = pending.r2o_udp_packet.as_deref() {
-                        udp_sessions.r2o_note_execution_failure(
-                            packet,
-                            pending.r2o_sends_done,
-                            pending.payload_on_wire,
-                            pending.original_spent,
-                            pending.original_taken,
-                        );
-                    }
                 }
                 continue;
             };
@@ -7667,31 +7824,17 @@ mod app {
                     );
                 }
                 if let Some(pending) = pending_applied.remove(&ticket) {
-                    let damaged = r2o_fail_pending_applied(
+                    r2o_fail_pending_transmission(
+                        queue,
+                        Some(raw),
+                        holding,
                         tcp_sessions,
+                        udp_sessions,
                         flow_journal,
                         journal_timestamp(journal_origin),
                         &pending,
                         refuse_of_errno(&error),
                     );
-                    if damaged {
-                        r2o_release_damaged_tcp_hold(
-                            queue,
-                            Some(raw),
-                            holding,
-                            tcp_sessions,
-                            pending.r2o_tcp_packet.as_deref(),
-                        );
-                    }
-                    if let Some(packet) = pending.r2o_udp_packet.as_deref() {
-                        udp_sessions.r2o_note_execution_failure(
-                            packet,
-                            pending.r2o_sends_done,
-                            pending.payload_on_wire,
-                            pending.original_spent,
-                            pending.original_taken,
-                        );
-                    }
                 }
             } else {
                 r2o_note_counter(&R2O_EMITTED_LATE, 1);
@@ -7704,9 +7847,8 @@ mod app {
                 {
                     pending.payload_on_wire = true;
                 }
-                if !scheduled.has_pending(ticket)
-                    && let Some(pending) = pending_udp_releases.remove(&ticket)
-                {
+                let finished = !scheduled.has_pending(ticket);
+                if finished && let Some(pending) = pending_udp_releases.remove(&ticket) {
                     r2o_complete_delayed_udp_batch(
                         queue,
                         Some(raw),
@@ -7717,9 +7859,7 @@ mod app {
                         pending,
                     );
                 }
-                if !scheduled.has_pending(ticket)
-                    && let Some(pending) = pending_applied.remove(&ticket)
-                {
+                if finished && let Some(pending) = pending_applied.remove(&ticket) {
                     r2o_finish_tcp_execution(
                         tcp_sessions,
                         pending.tcp_execution,
@@ -7732,8 +7872,12 @@ mod app {
                         if let Some(sequence) = pending.sequence {
                             holding.note_http_execution(sequence, &event);
                         }
-                        if let Some(packet) = pending.voice_request {
-                            voice_trial_proofs.note_applied(&packet, &event, Instant::now());
+                        if event.binding.kind == 2 && event.binding.temporary {
+                            voice_trial_proofs.note_applied(
+                                &pending.original_packet,
+                                &event,
+                                Instant::now(),
+                            );
                         }
                         send_applied_event(
                             tcp_sessions,
@@ -7746,13 +7890,12 @@ mod app {
                 }
             }
         }
-        let stale_tickets = pending_udp_releases
-            .keys()
-            .copied()
-            .filter(|ticket| !scheduled.has_pending(*ticket))
-            .collect::<Vec<_>>();
-        for ticket in stale_tickets {
-            if let Some(pending) = pending_udp_releases.remove(&ticket) {
+        if scheduled.cancellations_changed(&mut pending_cancellations.udp)
+            || check_udp_after_discard
+        {
+            for (_, pending) in
+                pending_udp_releases.extract_if(|ticket, _| !scheduled.has_pending(*ticket))
+            {
                 r2o_cancel_delayed_udp_batch(
                     queue,
                     udp_follow,
@@ -7762,36 +7905,25 @@ mod app {
                 );
             }
         }
+        if !scheduled.cancellations_changed(&mut pending_cancellations.applied) {
+            return;
+        }
         let at_ns = journal_timestamp(journal_origin);
         pending_applied.retain(|ticket, pending| {
             if scheduled.has_pending(*ticket) {
                 true
             } else {
-                let damaged = r2o_fail_pending_applied(
+                r2o_fail_pending_transmission(
+                    queue,
+                    raw,
+                    holding,
                     tcp_sessions,
+                    udp_sessions,
                     flow_journal,
                     at_ns,
                     pending,
                     r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_QUEUE,
                 );
-                if damaged {
-                    r2o_release_damaged_tcp_hold(
-                        queue,
-                        raw,
-                        holding,
-                        tcp_sessions,
-                        pending.r2o_tcp_packet.as_deref(),
-                    );
-                }
-                if let Some(packet) = pending.r2o_udp_packet.as_deref() {
-                    udp_sessions.r2o_note_execution_failure(
-                        packet,
-                        pending.r2o_sends_done,
-                        pending.payload_on_wire,
-                        pending.original_spent,
-                        pending.original_taken,
-                    );
-                }
                 false
             }
         });
@@ -8315,9 +8447,8 @@ mod app {
                 event: Some(event),
                 tcp_execution: Some(R2oTcpExecution { key, id: 77 }),
                 sequence: None,
-                voice_request: None,
-                r2o_udp_packet: None,
-                r2o_tcp_packet: Some(packet),
+                original_packet: packet,
+                is_udp: false,
                 r2o_sends_done: false,
                 payload_on_wire: false,
                 original_spent: true,
@@ -9463,6 +9594,94 @@ mod app {
         }
 
         #[test]
+        fn отложенный_udp_план_возвращает_хвосты_при_отмене() {
+            let packets = [71, 72, 73].map(|id| R2oUdpHeldPacket {
+                id,
+                mark: 11,
+                packet: vec![id as u8; 1200],
+            });
+            for (head_already_released, payload_on_wire, expected) in [
+                (
+                    false,
+                    false,
+                    &[(71, NF_ACCEPT), (72, NF_ACCEPT), (73, NF_ACCEPT)][..],
+                ),
+                (
+                    false,
+                    true,
+                    &[(71, NF_DROP), (72, NF_ACCEPT), (73, NF_ACCEPT)][..],
+                ),
+                (true, false, &[(72, NF_ACCEPT), (73, NF_ACCEPT)][..]),
+            ] {
+                let mut verdicts = Vec::new();
+                let result = r2o_release_delayed_udp_batch_with(
+                    &packets,
+                    OriginalFate::Drop,
+                    payload_on_wire,
+                    false,
+                    head_already_released,
+                    true,
+                    |_| true,
+                    |_| panic!("отмена не должна переотправлять хвосты"),
+                    |id, verdict| {
+                        verdicts.push((id, verdict));
+                        Ok(())
+                    },
+                );
+                assert_eq!(result, (true, expected.len()));
+                assert_eq!(verdicts, expected);
+            }
+        }
+
+        #[test]
+        fn отложенный_udp_план_сохраняет_порядок_при_частичном_сбое() {
+            let packets = [71, 72, 73, 74].map(|id| R2oUdpHeldPacket {
+                id,
+                mark: 11,
+                packet: vec![id as u8; 1200],
+            });
+            let events = std::cell::RefCell::new(Vec::new());
+            let result = r2o_release_delayed_udp_batch_with(
+                &packets,
+                OriginalFate::Drop,
+                false,
+                true,
+                true,
+                true,
+                |_| true,
+                |packet| {
+                    assert_eq!(packet.mark, 11);
+                    assert!(packet.packet.iter().all(|&byte| byte == packet.id as u8));
+                    events.borrow_mut().push((packet.id, None));
+                    if packet.id == 72 {
+                        return Err(io::Error::other("ошибка отправки"));
+                    }
+                    Ok(())
+                },
+                |id, verdict| {
+                    events.borrow_mut().push((id, Some(verdict)));
+                    if (id, verdict) == (73, NF_DROP) {
+                        return Err(io::Error::other("ошибка вердикта"));
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result, (false, 2));
+            assert_eq!(
+                *events.borrow(),
+                [
+                    (72, None),
+                    (72, Some(NF_ACCEPT)),
+                    (73, None),
+                    (73, Some(NF_DROP)),
+                    (73, Some(NF_ACCEPT)),
+                    (74, None),
+                    (74, Some(NF_DROP)),
+                ]
+            );
+        }
+
+        #[test]
         fn r2o_udp_план_исполняется_один_раз_на_поток_и_снова_после_истечения() {
             let now = Instant::now();
             let mut sessions = R2oUdpSessions::new().unwrap();
@@ -10045,13 +10264,12 @@ mod app {
         }
 
         #[test]
-        fn наблюдение_потока_берёт_proc_только_при_отказе_netlink() {
+        fn порции_оставляют_для_proc_только_ошибки_и_неотправленные_запросы() {
             use r2o_datapath::conntrack::{
-                R2oConntrackInfo, R2oConntrackObservation, R2oConntrackOrigin, R2oConntrackTuple,
+                R2oConntrackInfo, R2oConntrackObservation, R2oConntrackOrigin,
                 R2oConntrackWatchResult, tuple_from_socket_addrs,
             };
             use r2o_datapath::proc_nat::{R2oProcEntry, R2oProcMatch};
-            use std::cell::Cell;
 
             let tuple = tuple_from_socket_addrs(
                 "192.0.2.1:53000".parse().unwrap(),
@@ -10069,38 +10287,19 @@ mod app {
                 tcp_state: Some(3),
             };
             let zones = [None, None, Some(5)];
-            let reads = Cell::new(0);
-            let proc = |candidate_tuples: Vec<R2oConntrackTuple>| {
-                assert_eq!(candidate_tuples, [tuple]);
-                reads.set(reads.get() + 1);
-                [(
-                    tuple,
-                    R2oProcMatch::Found(R2oProcEntry {
-                        reply,
-                        zones,
-                        info: Some(info),
-                    }),
-                )]
-            };
-            let disconnected = |_: &R2oConntrackTuple| Err(std::io::ErrorKind::Unsupported.into());
-            let observations = super::r2o_conntrack_observations([tuple], disconnected, proc);
             assert_eq!(
-                observations[&tuple],
-                R2oConntrackObservation {
+                super::r2o_proc_observation(R2oProcMatch::Found(R2oProcEntry {
+                    reply,
+                    zones,
+                    info: Some(info),
+                })),
+                Some(R2oConntrackObservation {
                     info,
                     origin: R2oConntrackOrigin::Proc { reply, zones },
-                }
+                })
             );
-            assert_eq!(reads.get(), 1);
-
-            for authoritative in [
-                R2oConntrackWatchResult::Missing,
-                R2oConntrackWatchResult::NoCounters,
-            ] {
-                assert!(
-                    super::r2o_conntrack_observations([tuple], |_| Ok(authoritative), proc)
-                        .is_empty()
-                );
+            for unavailable in [R2oProcMatch::Ambiguous, R2oProcMatch::Incomplete] {
+                assert!(super::r2o_proc_observation(unavailable).is_none());
             }
             let direct = R2oConntrackObservation {
                 origin: R2oConntrackOrigin::Netlink {
@@ -10112,24 +10311,45 @@ mod app {
                     ..info
                 },
             };
+            let batch = super::R2O_CONNTRACK_BATCH;
+            let total = batch + 2;
+            let mut progress = super::R2oConntrackProgress::default();
+            let mut samples = Vec::new();
+            let query = |index| match index {
+                0 => Ok(R2oConntrackWatchResult::Observed(direct)),
+                1 => Ok(R2oConntrackWatchResult::NoCounters),
+                2 => Err(std::io::ErrorKind::WouldBlock.into()),
+                index if index == batch => Err(std::io::ErrorKind::WouldBlock.into()),
+                _ => Ok(R2oConntrackWatchResult::Missing),
+            };
+            assert!(progress.ready());
+            assert!(!progress.query_batch(total, query, |index, sample| {
+                samples.push((index, sample));
+            }));
+            assert_eq!(samples[0], (0, Some(direct)));
+            assert_eq!(samples[1], (1, None));
+            assert_eq!(samples[2], (3, None));
+            assert_eq!(samples.len(), batch - 1);
             assert_eq!(
-                super::r2o_conntrack_observations(
-                    [tuple],
-                    |_| Ok(R2oConntrackWatchResult::Observed(direct)),
-                    proc,
-                )[&tuple],
-                direct
+                progress.fallback_indices(total).collect::<Vec<_>>(),
+                [2, batch, batch + 1]
             );
-            assert_eq!(reads.get(), 1);
-            for unresolved in [R2oProcMatch::Ambiguous, R2oProcMatch::Incomplete] {
-                assert!(
-                    super::r2o_conntrack_observations([tuple], disconnected, |candidates| {
-                        assert_eq!(candidates, [tuple]);
-                        [(tuple, unresolved)]
-                    })
-                    .is_empty()
-                );
+            for _ in 0..super::R2O_CONNTRACK_RECEIVE_TURNS {
+                assert!(!progress.ready());
+                progress.after_receive(true);
             }
+            assert!(progress.ready());
+            assert!(!progress.query_batch(total, query, |index, sample| {
+                samples.push((index, sample));
+            }));
+            assert_eq!(samples.last(), Some(&(batch + 1, None)));
+            assert_eq!(
+                progress.fallback_indices(total).collect::<Vec<_>>(),
+                [2, batch]
+            );
+            assert!(!progress.ready());
+            progress.after_receive(false);
+            assert!(progress.ready());
         }
 
         #[test]
@@ -11922,13 +12142,12 @@ mod app {
         }
 
         #[test]
-        fn on_signal_ставит_stop_как_c() {
+        fn on_signal_устанавливает_флаг_завершения() {
             use std::sync::atomic::Ordering;
 
             super::STOP.store(false, Ordering::Relaxed);
             super::request_stop(libc::SIGTERM);
             assert!(super::STOP.load(Ordering::Relaxed));
-            // Повторный сигнал оставляет флаг взведённым (C `stop_flag=1`).
             super::request_stop(libc::SIGINT);
             assert!(super::STOP.load(Ordering::Relaxed));
             super::STOP.store(false, Ordering::Relaxed);

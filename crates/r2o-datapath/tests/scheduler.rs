@@ -1,6 +1,6 @@
 use r2o_core::plan::EmitKind;
 use r2o_datapath::engine::WirePacket;
-use r2o_datapath::scheduler::{FlowTicket, ScheduledQueue};
+use r2o_datapath::scheduler::{FlowTicket, ScheduledOwner, ScheduledPop, ScheduledQueue};
 use std::time::{Duration, Instant};
 
 fn tcp_packet(reverse: bool, flags: u8) -> Vec<u8> {
@@ -220,4 +220,115 @@ fn idle_flow_emissions_expire_at_the_runtime_session_limit() {
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.pop_due(now + Duration::from_secs(121)), None);
     assert_eq!(queue.len(), 0);
+}
+
+#[test]
+fn expiring_one_flow_preserves_refreshed_tickets_and_unbound_packets() {
+    let start = Instant::now();
+    let due = start + Duration::from_secs(200);
+    let mut queue = ScheduledQueue::with_capacity(6).unwrap();
+    let idle = tcp_packet(false, 0x18);
+    let mut active = idle.clone();
+    active[20..22].copy_from_slice(&41_001_u16.to_be_bytes());
+    let idle_ticket = queue.reserve(&idle, 2).unwrap();
+    let active_ticket = queue.reserve(&active, 2).unwrap();
+    schedule(&mut queue, idle_ticket, due, 1);
+    queue.push_raw(due, emission(2)).unwrap();
+    schedule(&mut queue, active_ticket, due, 3);
+    queue.push_owned(due, emission(4), 42).unwrap();
+    queue.observe(&active, start + Duration::from_secs(90));
+
+    assert!(matches!(
+        queue.pop_due_ex(start + Duration::from_secs(121), 64),
+        ScheduledPop::Empty
+    ));
+    assert!(!queue.has_pending(idle_ticket));
+    assert!(queue.has_pending(active_ticket));
+    for (byte, expected_owner) in [
+        (2, ScheduledOwner::Raw),
+        (3, ScheduledOwner::Flow(active_ticket)),
+        (4, ScheduledOwner::Owned(42)),
+    ] {
+        let ScheduledPop::Emitted { packet, owner } = queue.pop_due_ex(due, 64) else {
+            panic!("пакет с действующим сроком должен быть извлечён");
+        };
+        assert_eq!(packet.packet, [byte]);
+        assert_eq!(owner, expected_owner);
+    }
+    assert!(queue.has_pending(active_ticket));
+    assert!(matches!(
+        queue.pop_due_ex(start + Duration::from_secs(210), 64),
+        ScheduledPop::Empty
+    ));
+    assert!(!queue.has_pending(active_ticket));
+}
+
+#[test]
+fn each_consumer_observes_cancellations_without_scanning_after_normal_sends() {
+    let start = Instant::now();
+    let flow = tcp_packet(false, 0x18);
+    let mut queue = ScheduledQueue::with_capacity(2).unwrap();
+    let mut applied = 0;
+    let mut udp = 0;
+
+    let sent = queue.reserve(&flow, 1).unwrap();
+    schedule(&mut queue, sent, start, 1);
+    assert_eq!(queue.pop_due(start).unwrap().1, sent);
+    queue.cancel(sent);
+    assert!(!queue.cancellations_changed(&mut applied));
+
+    let reserved = queue.reserve(&flow, 1).unwrap();
+    queue.cancel(reserved);
+    assert!(queue.cancellations_changed(&mut applied));
+    assert!(!queue.cancellations_changed(&mut applied));
+    assert!(queue.cancellations_changed(&mut udp));
+
+    let queued = queue.reserve(&flow, 1).unwrap();
+    schedule(&mut queue, queued, start + Duration::from_secs(2), 2);
+    queue.observe(&tcp_packet(true, 0x14), start);
+    assert!(queue.cancellations_changed(&mut udp));
+    assert!(queue.cancellations_changed(&mut applied));
+    assert!(!queue.has_pending(queued));
+
+    let expiring = queue.reserve(&flow, 1).unwrap();
+    schedule(&mut queue, expiring, start + Duration::from_secs(150), 3);
+    assert!(queue.pop_due(start + Duration::from_secs(121)).is_none());
+    assert!(!queue.has_pending(expiring));
+    assert!(queue.cancellations_changed(&mut applied));
+    assert!(queue.cancellations_changed(&mut udp));
+}
+
+#[test]
+fn a_reused_slot_rejects_stale_tickets_and_tickets_from_another_queue() {
+    let now = Instant::now();
+    let flow = tcp_packet(false, 0x18);
+    let mut queue = ScheduledQueue::with_capacity(1).unwrap();
+    let mut other = ScheduledQueue::with_capacity(1).unwrap();
+    let stale = queue.reserve(&flow, 1).unwrap();
+    let foreign = other.reserve(&flow, 1).unwrap();
+    assert!(!queue.has_pending(foreign));
+    assert!(queue.push_reserved(foreign, now, emission(0)).is_err());
+    queue.cancel(foreign);
+    assert!(queue.has_pending(stale));
+
+    schedule(&mut queue, stale, now, 1);
+    assert!(matches!(queue.pop_due_ex(now, 0), ScheduledPop::Dropped));
+    let next = queue.reserve(&flow, 1).unwrap();
+    assert!(!queue.has_pending(stale));
+    assert!(queue.push_reserved(stale, now, emission(2)).is_err());
+    queue.cancel(stale);
+    assert!(queue.has_pending(next));
+    schedule(&mut queue, next, now, 3);
+    assert_eq!(queue.pop_due(now).unwrap().0.packet, [3]);
+}
+
+#[test]
+fn raw_and_owned_packets_leave_space_for_outstanding_reservations() {
+    let now = Instant::now();
+    let mut queue = ScheduledQueue::with_capacity(2).unwrap();
+    let ticket = queue.reserve(&tcp_packet(false, 0x18), 1).unwrap();
+    queue.push_raw(now, emission(1)).unwrap();
+    assert!(queue.push_owned(now, emission(2), 42).is_err());
+    schedule(&mut queue, ticket, now, 3);
+    assert_eq!(queue.len(), 2);
 }

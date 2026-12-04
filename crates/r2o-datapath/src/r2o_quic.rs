@@ -5,7 +5,7 @@ use crate::conntrack::{
     R2oConntrackBaseline, R2oConntrackObservation, R2oConntrackTuple,
     r2o_conntrack_tuple_from_socket_addrs,
 };
-use crate::flow_capacity::R2oFlowCapacity;
+use crate::flow_capacity::{R2oFlowCapacity, push_flow_event};
 use crate::netlink::{
     R2O_NF_INET_LOCAL_IN, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING, R2O_NF_INET_PRE_ROUTING,
 };
@@ -13,6 +13,7 @@ use r2o_core::addr::Address;
 use r2o_core::control::{KEY_LEN, R2oQuicSuspectEvent};
 use r2o_core::packet::PacketView;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 const MAX_INITIAL_RING: usize = 32;
@@ -33,6 +34,18 @@ pub(crate) fn r2o_quic_client_direction(
         Some(R2O_NF_INET_PRE_ROUTING | R2O_NF_INET_LOCAL_IN) => false,
         _ => destination_port == 443 && source_port != 443,
     }
+}
+
+fn hook_has_direction(hook: Option<u8>) -> bool {
+    matches!(
+        hook,
+        Some(
+            R2O_NF_INET_LOCAL_OUT
+                | R2O_NF_INET_POST_ROUTING
+                | R2O_NF_INET_PRE_ROUTING
+                | R2O_NF_INET_LOCAL_IN
+        )
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -84,11 +97,17 @@ impl FlowKey {
         key[37] = 17;
         key
     }
+
+    fn endpoints(&self, client_is_low: bool) -> (Endpoint, Endpoint) {
+        if client_is_low {
+            (self.low, self.high)
+        } else {
+            (self.high, self.low)
+        }
+    }
 }
 
 struct FlowState {
-    client: Endpoint,
-    server: Endpoint,
     client_is_low: bool,
     first_initial: Instant,
     last_forward: Instant,
@@ -125,27 +144,65 @@ pub struct R2oQuicStallProbe {
     pub key: [u8; KEY_LEN],
     pub tuple: R2oConntrackTuple,
     flow_key: FlowKey,
+    first_initial: Instant,
 }
 
 struct InitialDatagram {
     key: FlowKey,
-    dcid: Vec<u8>,
+    dcid: Range<usize>,
     bytes: Vec<u8>,
+}
+
+impl InitialDatagram {
+    fn dcid(&self) -> &[u8] {
+        &self.bytes[self.dcid.clone()]
+    }
+}
+
+fn collect_initial_datagrams<'a>(
+    entries: impl Iterator<Item = &'a InitialDatagram>,
+) -> ([&'a [u8]; MAX_INITIAL_DATAGRAMS], usize) {
+    let mut datagrams = [&[][..]; MAX_INITIAL_DATAGRAMS];
+    let mut count = 0;
+    for (slot, entry) in datagrams.iter_mut().zip(entries) {
+        *slot = &entry.bytes;
+        count += 1;
+    }
+    (datagrams, count)
+}
+
+fn evict_full<V>(table: &mut HashMap<FlowKey, V>, limit: usize) {
+    if table.len() == limit
+        && let Some(victim) = table.keys().next().copied()
+    {
+        table.remove(&victim);
+    }
+}
+
+fn release_empty<V>(table: &mut HashMap<FlowKey, V>) {
+    if table.is_empty() && table.capacity() != 0 {
+        *table = HashMap::new();
+    }
 }
 
 /// Ограниченное состояние для наблюдения за повторами QUIC Initial без ответа.
 pub struct R2oQuicSessions {
     flows: HashMap<FlowKey, FlowState>,
+
     initial_ring: VecDeque<InitialDatagram>,
     hello_reported: HashMap<FlowKey, Instant>,
     /// Имя уже отдано событием HELLO (C `fl->saw_hello`). Отдельно от
     /// `hello_reported`: неполный ClientHello даёт имя и событие, но снимок
     /// ещё не снят и кольцо не очищено.
     named_reported: HashMap<FlowKey, Instant>,
+    /// Нижняя граница времени записей в обеих таблицах. Обновление записи
+    /// может оставить более раннюю границу, которая уточняется при очистке.
+    reported_since: Option<Instant>,
     /// Кольцо Initial только проб контроллера. C не пишет пробу в
     /// `init_ring` и не снимает по ней `qsnap_done`, но имя из Initial
     /// собирает; отдельное кольцо не даёт пробе загрязнять снимок клиента.
     probe_ring: HashMap<FlowKey, (Instant, VecDeque<InitialDatagram>)>,
+    probe_since: Option<Instant>,
     /// Пустой host уже отдан один раз; кольцо при этом НЕ очищается, иначе
     /// последующий Initial с именем не соберётся (C `qsnap_done` ставится
     /// только для named).
@@ -182,33 +239,11 @@ impl R2oQuicSessions {
     ) -> Result<Self, std::collections::TryReserveError> {
         let flow_limit = flow_capacity.limit();
         let mut flows = HashMap::new();
-        flows.try_reserve(flow_limit)?;
-        let mut hello_reported = HashMap::new();
-        hello_reported.try_reserve(flow_limit)?;
-        let mut named_reported = HashMap::new();
-        named_reported.try_reserve(flow_limit)?;
-        let mut probe_ring = HashMap::new();
-        probe_ring.try_reserve(flow_limit)?;
-        let mut empty_reported = HashMap::new();
-        empty_reported.try_reserve(flow_limit)?;
-        let mut udp_exchange_events = VecDeque::new();
-        udp_exchange_events.try_reserve(flow_limit)?;
+        flows.try_reserve(crate::flow_capacity::initial_flow_reservation(flow_limit))?;
         Ok(Self {
             flows,
-            initial_ring: VecDeque::new(),
-            hello_reported,
-            named_reported,
-            probe_ring,
-            empty_reported,
-            udp_exchange_events,
             flow_limit,
-            r2o_idle_timeout: QUIC_IDLE,
-            init_ring_done: 0,
-            qsnap_done: 0,
-            quic_name: 0,
-            quic_shape_miss: 0,
-            last_quic_name: Vec::new(),
-            last_quic_shape_miss: false,
+            ..Self::default()
         })
     }
 
@@ -264,13 +299,16 @@ impl R2oQuicSessions {
     /// C `init_ring_pack` (`session.c:253-283`): датаграммы потока с тем же
     /// DCID от самой старой к новой, не больше `MAX_INITIAL_DATAGRAMS`.
     /// Версия не входит в ключ: C хранит только DCID.
-    fn r2o_initial_flight(&self, key: &FlowKey, dcid: &[u8]) -> Vec<&[u8]> {
-        self.initial_ring
-            .iter()
-            .filter(|entry| entry.key == *key && entry.dcid == dcid)
-            .take(MAX_INITIAL_DATAGRAMS)
-            .map(|entry| entry.bytes.as_slice())
-            .collect()
+    fn r2o_initial_flight(
+        &self,
+        key: &FlowKey,
+        dcid: &[u8],
+    ) -> ([&[u8]; MAX_INITIAL_DATAGRAMS], usize) {
+        collect_initial_datagrams(
+            self.initial_ring
+                .iter()
+                .filter(|entry| entry.key == *key && entry.dcid() == dcid),
+        )
     }
 
     /// Собрать имя из проверенных Initial одного UDP-потока.
@@ -313,7 +351,7 @@ impl R2oQuicSessions {
         &self,
         packet: &'a [u8],
         hook: Option<u8>,
-    ) -> Option<(FlowKey, &'a [u8], Vec<u8>)> {
+    ) -> Option<(FlowKey, &'a [u8], Range<usize>)> {
         let view = PacketView::parse(packet)
             .filter(|view| view.protocol == 17 && view.fragment & 0x3fff == 0)?;
         let udp = packet.get(view.l4_offset..view.total_len)?;
@@ -328,7 +366,8 @@ impl R2oQuicSessions {
             address: view.dst,
             port: u16::from_be_bytes([udp[2], udp[3]]),
         };
-        let hook = self.quic_direction_hook(source, destination, hook);
+        let (key, source_is_low) = FlowKey::new(source, destination);
+        let hook = self.quic_direction_hook(&key, source_is_low, hook);
         if !r2o_quic_client_direction(source.port, destination.port, hook) {
             return None;
         }
@@ -336,8 +375,8 @@ impl R2oQuicSessions {
         if payload.len() > MAX_INITIAL_DGRAM {
             return None;
         }
-        let (_, dcid) = r2o_core::quic::r2o_quic_initial_flight_id_structural(payload)?;
-        Some((FlowKey::new(source, destination).0, payload, dcid))
+        let (_, dcid) = r2o_core::quic::r2o_quic_initial_dcid_range(payload)?;
+        Some((key, payload, dcid))
     }
 
     /// Имя из Initial пробы контроллера. C `handle_udp` с `controller_probe`
@@ -358,24 +397,19 @@ impl R2oQuicSessions {
         now: Instant,
     ) -> Option<super::capture::QuicHello> {
         let (key, payload, dcid) = self.r2o_initial_packet_parts(packet, hook)?;
-        let idle_timeout = self.r2o_idle_timeout;
-        self.probe_ring
-            .retain(|_, (last_seen, _)| now.saturating_duration_since(*last_seen) < idle_timeout);
-        if !self.probe_ring.contains_key(&key) && self.probe_ring.len() == self.flow_limit {
-            if let Some(oldest) = self.probe_ring.keys().next().copied() {
-                self.probe_ring.remove(&oldest);
-            }
+        self.expire_probe_ring(now);
+        if !self.probe_ring.contains_key(&key) {
+            self.probe_ring.try_reserve(1).ok()?;
+            evict_full(&mut self.probe_ring, self.flow_limit);
         }
+        self.probe_since = Some(self.probe_since.map_or(now, |oldest| oldest.min(now)));
         let host = {
             let (last_seen, ring) = self
                 .probe_ring
                 .entry(key)
                 .or_insert_with(|| (now, VecDeque::new()));
             *last_seen = now;
-            if !ring
-                .iter()
-                .any(|entry| entry.dcid == dcid && entry.bytes == payload)
-            {
+            if !ring.iter().any(|entry| entry.bytes == payload) {
                 if ring.len() == MAX_INITIAL_DATAGRAMS {
                     ring.pop_front();
                 }
@@ -385,8 +419,8 @@ impl R2oQuicSessions {
                     bytes: payload.to_vec(),
                 });
             }
-            let datagrams: Vec<&[u8]> = ring.iter().map(|entry| entry.bytes.as_slice()).collect();
-            r2o_core::quic::r2o_quic_initial_sni_prefix_result_from_datagrams(&datagrams)
+            let (datagrams, count) = collect_initial_datagrams(ring.iter());
+            r2o_core::quic::r2o_quic_initial_sni_prefix_result_from_datagrams(&datagrams[..count])
                 .ok()?
                 .unwrap_or_default()
         };
@@ -414,12 +448,8 @@ impl R2oQuicSessions {
 
         let idle_timeout = self.r2o_idle_timeout;
         if commit_snapshot {
-            self.hello_reported
-                .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < idle_timeout);
-            self.named_reported
-                .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < idle_timeout);
-            if let Some(last_seen) = self.hello_reported.get_mut(&key) {
-                *last_seen = now;
+            self.expire_reported(now);
+            if self.refresh_reported_hello(&key, now) {
                 self.initial_ring.retain(|entry| entry.key != key);
                 return None;
             }
@@ -446,17 +476,14 @@ impl R2oQuicSessions {
         }
 
         let (host, complete, snapshot) = {
-            let datagrams = self.r2o_initial_flight(&key, &dcid);
-            let complete =
-                r2o_core::quic::r2o_quic_initial_client_hello_from_datagrams(&datagrams).is_some();
-            let host =
-                r2o_core::quic::r2o_quic_initial_sni_prefix_result_from_datagrams(&datagrams)
-                    .ok()?
-                    .unwrap_or_default();
-            let snapshot = complete
-                .then(|| r2o_core::quic_snapshot::r2o_quic_snapshot_pack(&datagrams))
+            let (datagrams, count) = self.r2o_initial_flight(&key, &payload[dcid]);
+            let datagrams = &datagrams[..count];
+            let hello = r2o_core::quic::r2o_quic_initial_hello(datagrams).ok()?;
+            let snapshot = hello
+                .complete
+                .then(|| r2o_core::quic_snapshot::r2o_quic_snapshot_pack(datagrams))
                 .flatten();
-            (host, complete, snapshot)
+            (hello.sni.unwrap_or_default(), hello.complete, snapshot)
         };
 
         if host.is_empty() {
@@ -480,11 +507,8 @@ impl R2oQuicSessions {
             }
             self.empty_reported
                 .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < idle_timeout);
-            if self.empty_reported.len() == self.flow_limit
-                && let Some(oldest) = self.empty_reported.keys().next().copied()
-            {
-                self.empty_reported.remove(&oldest);
-            }
+            self.empty_reported.try_reserve(1).ok()?;
+            evict_full(&mut self.empty_reported, self.flow_limit);
             self.empty_reported.insert(key, now);
             return Some(super::capture::QuicHello {
                 key: key.wire_key(),
@@ -506,12 +530,15 @@ impl R2oQuicSessions {
         }
 
         let first_hello = !self.named_reported.contains_key(&key);
-        if self.named_reported.len() == self.flow_limit
-            && let Some(oldest) = self.named_reported.keys().next().copied()
-        {
-            self.named_reported.remove(&oldest);
+        if first_hello {
+            self.named_reported.try_reserve(1).ok()?;
         }
+        if complete {
+            self.hello_reported.try_reserve(1).ok()?;
+        }
+        evict_full(&mut self.named_reported, self.flow_limit);
         self.named_reported.insert(key, now);
+        self.note_reported_time(now);
         self.last_quic_name.clear();
         self.last_quic_name.extend_from_slice(&host);
 
@@ -528,11 +555,7 @@ impl R2oQuicSessions {
 
         self.empty_reported.remove(&key);
         self.initial_ring.retain(|entry| entry.key != key);
-        if self.hello_reported.len() == self.flow_limit {
-            if let Some(oldest) = self.hello_reported.keys().next().copied() {
-                self.hello_reported.remove(&oldest);
-            }
-        }
+        evict_full(&mut self.hello_reported, self.flow_limit);
         self.hello_reported.insert(key, now);
         self.qsnap_done = self.qsnap_done.saturating_add(1);
         self.quic_name = self.quic_name.saturating_add(1);
@@ -550,7 +573,13 @@ impl R2oQuicSessions {
     }
 
     pub fn take_udp_exchange_events(&mut self) -> Vec<R2oUdpExchangeEvent> {
-        self.udp_exchange_events.drain(..).collect()
+        self.drain_udp_exchange_events().collect()
+    }
+
+    pub fn drain_udp_exchange_events(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = R2oUdpExchangeEvent> + '_ {
+        self.udp_exchange_events.drain(..)
     }
 
     /// Отметить, что к этому QUIC-потоку был применён план.
@@ -602,7 +631,6 @@ impl R2oQuicSessions {
             address: view.dst,
             port: u16::from_be_bytes([udp[2], udp[3]]),
         };
-        let hook = self.quic_direction_hook(source, destination, hook);
         let Some(payload_range) = view.udp_payload_range(packet) else {
             return;
         };
@@ -610,21 +638,24 @@ impl R2oQuicSessions {
             return;
         };
 
-        if r2o_quic_client_direction(source.port, destination.port, hook)
-            && r2o_core::quic::r2o_quic_is_initial(payload)
+        let (key, source_is_low) = FlowKey::new(source, destination);
+        if r2o_core::quic::r2o_quic_is_initial(payload)
+            && r2o_quic_client_direction(
+                source.port,
+                destination.port,
+                self.quic_direction_hook(&key, source_is_low, hook),
+            )
         {
-            let (key, client_is_low) = FlowKey::new(source, destination);
-            if let Some(last_seen) = self.hello_reported.get_mut(&key) {
-                *last_seen = now;
-            }
+            self.refresh_reported_hello(&key, now);
             let first_initial = !self.flows.contains_key(&key);
-            if first_initial && self.flows.len() >= self.flow_limit {
+            if first_initial
+                && (self.flows.len() >= self.flow_limit
+                    || !crate::flow_capacity::try_grow_flow_table(&mut self.flows, self.flow_limit))
+            {
                 return;
             }
             let flow = self.flows.entry(key).or_insert_with(|| FlowState {
-                client: source,
-                server: destination,
-                client_is_low,
+                client_is_low: source_is_low,
                 first_initial: now,
                 last_forward: now,
                 last_reverse: None,
@@ -650,14 +681,11 @@ impl R2oQuicSessions {
             return;
         }
 
-        let (key, _) = FlowKey::new(source, destination);
-        if let Some(last_seen) = self.hello_reported.get_mut(&key) {
-            *last_seen = now;
-        }
+        self.refresh_reported_hello(&key, now);
         let Some(flow) = self.flows.get_mut(&key) else {
             return;
         };
-        if source == flow.client && destination == flow.server {
+        if source_is_low == flow.client_is_low {
             #[cfg(target_os = "linux")]
             if r2o_core::stun::is_binding_request(payload)
                 || r2o_core::stun::is_discord_ip_discovery_request(payload)
@@ -666,16 +694,18 @@ impl R2oQuicSessions {
             }
             flow.forward_after_initial = flow.forward_after_initial.saturating_add(1);
             flow.last_forward = now;
-        } else if source == flow.server && destination == flow.client {
+        } else {
             if flow.last_reverse.is_none() && !flow.exchange_told {
                 flow.exchange_told = true;
-                if self.udp_exchange_events.len() < self.flow_limit {
-                    self.udp_exchange_events.push_back(R2oUdpExchangeEvent {
+                push_flow_event(
+                    &mut self.udp_exchange_events,
+                    R2oUdpExchangeEvent {
                         key: key.wire_key(),
                         code: 0,
                         num: payload.len().min(u32::MAX as usize) as u32,
-                    });
-                }
+                    },
+                    self.flow_limit,
+                );
             }
             #[cfg(target_os = "linux")]
             {
@@ -686,13 +716,14 @@ impl R2oQuicSessions {
                 flow.reverse_packets = flow.reverse_packets.saturating_add(1);
             }
             flow.last_reverse = Some(now);
-        } else {
-            return;
         }
         flow.last_seen = now;
     }
 
     pub fn quic_direction_hook_for_packet(&self, packet: &[u8], hook: Option<u8>) -> Option<u8> {
+        if hook_has_direction(hook) {
+            return hook;
+        }
         let Some(view) = PacketView::parse(packet).filter(|view| view.protocol == 17) else {
             return hook;
         };
@@ -710,29 +741,21 @@ impl R2oQuicSessions {
             address: view.dst,
             port: u16::from_be_bytes([udp[2], udp[3]]),
         };
-        self.quic_direction_hook(source, destination, hook)
+        let (key, source_is_low) = FlowKey::new(source, destination);
+        self.quic_direction_hook(&key, source_is_low, hook)
     }
 
     fn quic_direction_hook(
         &self,
-        source: Endpoint,
-        destination: Endpoint,
+        key: &FlowKey,
+        source_is_low: bool,
         hook: Option<u8>,
     ) -> Option<u8> {
-        if matches!(
-            hook,
-            Some(
-                R2O_NF_INET_LOCAL_OUT
-                    | R2O_NF_INET_POST_ROUTING
-                    | R2O_NF_INET_PRE_ROUTING
-                    | R2O_NF_INET_LOCAL_IN
-            )
-        ) {
+        if hook_has_direction(hook) {
             return hook;
         }
-        let (key, source_is_low) = FlowKey::new(source, destination);
         self.flows
-            .get(&key)
+            .get(key)
             .map(|flow| {
                 if source_is_low == flow.client_is_low {
                     R2O_NF_INET_LOCAL_OUT
@@ -781,14 +804,14 @@ impl R2oQuicSessions {
                 {
                     return None;
                 }
-                let client =
-                    std::net::SocketAddr::new(flow.client.address.as_ip_addr(), flow.client.port);
-                let server =
-                    std::net::SocketAddr::new(flow.server.address.as_ip_addr(), flow.server.port);
+                let (client, server) = key.endpoints(flow.client_is_low);
+                let client = std::net::SocketAddr::new(client.address.as_ip_addr(), client.port);
+                let server = std::net::SocketAddr::new(server.address.as_ip_addr(), server.port);
                 Some(R2oQuicStallProbe {
                     key: key.wire_key(),
                     tuple: r2o_conntrack_tuple_from_socket_addrs(client, server, 17)?,
                     flow_key: *key,
+                    first_initial: flow.first_initial,
                 })
             })
             .collect()
@@ -807,11 +830,8 @@ impl R2oQuicSessions {
             .find(|(flow_key, _)| flow_key.wire_key() == *key)?;
         let endpoint =
             |side: Endpoint| std::net::SocketAddr::new(side.address.as_ip_addr(), side.port);
-        let reply = r2o_conntrack_tuple_from_socket_addrs(
-            endpoint(flow.server),
-            endpoint(flow.client),
-            17,
-        )?;
+        let (client, server) = flow_key.endpoints(flow.client_is_low);
+        let reply = r2o_conntrack_tuple_from_socket_addrs(endpoint(server), endpoint(client), 17)?;
         Self::observe_conntrack(
             *flow_key,
             flow,
@@ -831,6 +851,9 @@ impl R2oQuicSessions {
         observation: Option<R2oConntrackObservation>,
     ) -> Option<R2oQuicSuspectEvent> {
         let flow = self.flows.get_mut(&probe.flow_key)?;
+        if flow.first_initial != probe.first_initial {
+            return None;
+        }
         Self::observe_conntrack(probe.flow_key, flow, now, observation)
     }
 
@@ -913,14 +936,67 @@ impl R2oQuicSessions {
         let idle_timeout = self.r2o_idle_timeout;
         self.flows
             .retain(|_, flow| now.saturating_duration_since(flow.last_seen) < idle_timeout);
-        self.hello_reported
-            .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < idle_timeout);
-        self.named_reported
-            .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < idle_timeout);
-        self.probe_ring
-            .retain(|_, (last_seen, _)| now.saturating_duration_since(*last_seen) < idle_timeout);
+        crate::flow_capacity::release_sparse_flow_table(&mut self.flows);
+        self.expire_reported(now);
+        self.expire_probe_ring(now);
         self.empty_reported
             .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < idle_timeout);
+        release_empty(&mut self.empty_reported);
+    }
+
+    fn expire_probe_ring(&mut self, now: Instant) {
+        let idle_timeout = self.r2o_idle_timeout;
+        if self
+            .probe_since
+            .is_none_or(|oldest| now.saturating_duration_since(oldest) < idle_timeout)
+        {
+            return;
+        }
+        let mut oldest: Option<Instant> = None;
+        self.probe_ring.retain(|_, (last_seen, _)| {
+            if now.saturating_duration_since(*last_seen) >= idle_timeout {
+                return false;
+            }
+            oldest = Some(oldest.map_or(*last_seen, |time| time.min(*last_seen)));
+            true
+        });
+        release_empty(&mut self.probe_ring);
+        self.probe_since = oldest;
+    }
+
+    fn refresh_reported_hello(&mut self, key: &FlowKey, now: Instant) -> bool {
+        let Some(last_seen) = self.hello_reported.get_mut(key) else {
+            return false;
+        };
+        *last_seen = now;
+        self.note_reported_time(now);
+        true
+    }
+
+    fn note_reported_time(&mut self, now: Instant) {
+        self.reported_since = Some(self.reported_since.map_or(now, |oldest| oldest.min(now)));
+    }
+
+    fn expire_reported(&mut self, now: Instant) {
+        let timeout = self.r2o_idle_timeout;
+        if self
+            .reported_since
+            .is_none_or(|oldest| now.saturating_duration_since(oldest) < timeout)
+        {
+            return;
+        }
+        let mut oldest: Option<Instant> = None;
+        for table in [&mut self.hello_reported, &mut self.named_reported] {
+            table.retain(|_, last_seen| {
+                if now.saturating_duration_since(*last_seen) >= timeout {
+                    return false;
+                }
+                oldest = Some(oldest.map_or(*last_seen, |time| time.min(*last_seen)));
+                true
+            });
+            release_empty(table);
+        }
+        self.reported_since = oldest;
     }
 }
 
@@ -928,10 +1004,13 @@ impl Default for R2oQuicSessions {
     fn default() -> Self {
         Self {
             flows: HashMap::new(),
+
             initial_ring: VecDeque::new(),
             hello_reported: HashMap::new(),
             named_reported: HashMap::new(),
+            reported_since: None,
             probe_ring: HashMap::new(),
+            probe_since: None,
             empty_reported: HashMap::new(),
             udp_exchange_events: VecDeque::new(),
             flow_limit: R2oFlowCapacity::default().limit(),
@@ -1004,6 +1083,72 @@ mod tests {
             );
         }
         assert_eq!(sessions.flows.len(), 2049);
+    }
+
+    #[test]
+    fn quic_таблицы_захвата_растут_до_лимита_и_освобождаются_после_простоя() {
+        let start = Instant::now();
+        let capacity = R2oFlowCapacity::from_requested(16).unwrap();
+        let mut sessions = R2oQuicSessions::try_with_capacity(capacity).unwrap();
+        let auxiliary_capacities = |sessions: &R2oQuicSessions| {
+            [
+                sessions.hello_reported.capacity(),
+                sessions.named_reported.capacity(),
+                sessions.empty_reported.capacity(),
+                sessions.probe_ring.capacity(),
+            ]
+        };
+        assert_eq!(auxiliary_capacities(&sessions), [0; 4]);
+
+        let packet =
+            |port, payload| ipv4_packet([192, 0, 2, 10], [198, 51, 100, 20], port, 443, payload);
+        for offset in 0..=capacity.limit() as u16 {
+            let client = packet(40_000 + offset, INITIAL);
+            assert!(
+                sessions
+                    .capture_hello_at_hook_at(&client, None, start)
+                    .is_some()
+            );
+            let unnamed = packet(41_000 + offset, INITIAL_NO_SNI);
+            assert!(
+                sessions
+                    .capture_hello_at_hook_at(&unnamed, None, start)
+                    .is_some()
+            );
+            let probe = packet(42_000 + offset, INITIAL);
+            assert!(
+                sessions
+                    .r2o_capture_hello_probe_at_hook_at(&probe, None, start)
+                    .is_some()
+            );
+        }
+        assert_eq!(sessions.hello_reported.len(), capacity.limit());
+        assert_eq!(sessions.named_reported.len(), capacity.limit());
+        assert_eq!(sessions.empty_reported.len(), capacity.limit());
+        assert_eq!(sessions.probe_ring.len(), capacity.limit());
+
+        let end = start + QUIC_IDLE;
+        let refresh_at = end - Duration::from_secs(1);
+        let probe = packet(42_000 + capacity.limit() as u16, INITIAL);
+        assert!(
+            sessions
+                .r2o_capture_hello_probe_at_hook_at(&probe, None, refresh_at)
+                .is_some()
+        );
+        sessions.sweep(refresh_at, false);
+        assert_eq!(sessions.probe_ring.len(), capacity.limit());
+        sessions.sweep(end, false);
+        assert_eq!(sessions.probe_ring.len(), 1);
+        assert_eq!(&auxiliary_capacities(&sessions)[..3], &[0; 3]);
+        let end = refresh_at + QUIC_IDLE;
+        sessions.sweep(end, false);
+        assert_eq!(auxiliary_capacities(&sessions), [0; 4]);
+        let client = packet(40_000, INITIAL);
+        let hello = sessions
+            .capture_hello_at_hook_at(&client, None, end)
+            .unwrap();
+        assert!(hello.r2o_first_hello);
+        assert_eq!(hello.host, b"example.com");
     }
 
     #[test]
@@ -1141,10 +1286,10 @@ mod tests {
         }
         assert_eq!(sessions.initial_ring.len(), 5);
         let entry = sessions.initial_ring.front().expect("ring entry");
-        let flight = sessions.r2o_initial_flight(&entry.key, &entry.dcid);
-        assert_eq!(flight.len(), 4);
+        let (flight, count) = sessions.r2o_initial_flight(&entry.key, entry.dcid());
+        assert_eq!(count, 4);
         assert_eq!(
-            flight,
+            flight[..count],
             variants[..4].iter().map(Vec::as_slice).collect::<Vec<_>>(),
             "C init_ring_pack идёт от самой старой записи"
         );
@@ -1450,6 +1595,32 @@ mod tests {
     }
 
     #[test]
+    fn reported_hello_can_expire_before_its_name_after_an_older_packet() {
+        let start = Instant::now();
+        let packet = ipv4_packet([192, 0, 2, 10], [198, 51, 100, 20], 53_123, 443, INITIAL);
+        let mut sessions = R2oQuicSessions::default();
+        sessions.r2o_set_idle_timeout(Duration::from_secs(5));
+        let hello = sessions
+            .capture_hello_at_hook_at(&packet, None, start)
+            .unwrap();
+        assert!(hello.r2o_first_hello);
+        assert!(hello.snapshot.is_some());
+
+        sessions.observe_packet(&packet, start - Duration::from_secs(1));
+        let hello = sessions
+            .capture_hello_at_hook_at(&packet, None, start + Duration::from_secs(4))
+            .unwrap();
+        assert!(!hello.r2o_first_hello);
+        assert!(hello.snapshot.is_some());
+
+        sessions.r2o_set_idle_timeout(Duration::from_secs(1));
+        let hello = sessions
+            .capture_hello_at_hook_at(&packet, None, start + Duration::from_secs(5))
+            .unwrap();
+        assert!(hello.r2o_first_hello);
+    }
+
+    #[test]
     fn ответ_после_последнего_повтора_снимает_подозрение() {
         let start = Instant::now();
         let client = [192, 0, 2, 10];
@@ -1535,6 +1706,53 @@ mod tests {
             .unwrap();
         assert_eq!(event.key, probe.key);
         assert!(event.client_is_low);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quic_отложенная_сверка_пропускает_повторно_занятый_кортеж() {
+        let mut sessions = R2oQuicSessions::default();
+        sessions.r2o_set_idle_timeout(Duration::from_secs(1));
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let open = |sessions: &mut R2oQuicSessions, at| {
+            sessions.observe_packet(&ipv4_packet(client, server, 53_123, 443, INITIAL), at);
+            sessions.observe_packet(
+                &ipv4_packet(server, client, 443, 53_123, b"reply"),
+                at + Duration::from_millis(100),
+            );
+            sessions.r2o_quic_stall_candidates().pop().unwrap()
+        };
+        let now = Instant::now();
+        let first = open(&mut sessions, now);
+        let next = now + Duration::from_secs(2);
+        sessions.expire(next);
+        let second = open(&mut sessions, next);
+        assert_eq!(first.tuple, second.tuple);
+        let sample = super::R2oConntrackObservation {
+            info: R2oConntrackInfo {
+                original_packets: 10,
+                reply_packets: 2,
+                tcp_state: None,
+            },
+            origin: crate::conntrack::R2oConntrackOrigin::Netlink {
+                id: Some(5),
+                reply: second.tuple,
+            },
+        };
+        let at = next + Duration::from_millis(200);
+        assert!(
+            sessions
+                .update_r2o_quic_stall_observed(at, &first, Some(sample))
+                .is_none()
+        );
+        assert!(sessions.flows[&second.flow_key].conntrack_mark.is_none());
+        assert!(
+            sessions
+                .update_r2o_quic_stall_observed(at, &second, Some(sample))
+                .is_none()
+        );
+        assert!(sessions.flows[&second.flow_key].conntrack_mark.is_some());
     }
 
     #[cfg(target_os = "linux")]

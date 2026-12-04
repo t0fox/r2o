@@ -69,9 +69,49 @@ impl FlowKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+// Две упорядоченные пары «IPv4, порт» в сетевом порядке байтов.
+struct VoiceFlowKey([u8; 12]);
+
+impl VoiceFlowKey {
+    fn new(source: [u8; 6], destination: [u8; 6]) -> (Self, bool) {
+        let source_is_low = source <= destination;
+        let (low, high) = if source_is_low {
+            (source, destination)
+        } else {
+            (destination, source)
+        };
+        let mut bytes = [0; 12];
+        bytes[..6].copy_from_slice(&low);
+        bytes[6..].copy_from_slice(&high);
+        (Self(bytes), source_is_low)
+    }
+
+    fn wire_key(self) -> [u8; KEY_LEN] {
+        let mut key = [0; KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&self.0[..4]);
+        key[17..21].copy_from_slice(&self.0[6..10]);
+        key[33..35].copy_from_slice(&self.0[4..6]);
+        key[35..37].copy_from_slice(&self.0[10..]);
+        key[37] = 17;
+        key
+    }
+
+    fn from_wire_key(key: &[u8; KEY_LEN]) -> Option<Self> {
+        if key[0] != 4 || key[37] != 17 || key[5..17] != [0; 12] || key[21..33] != [0; 12] {
+            return None;
+        }
+        let mut bytes = [0; 12];
+        bytes[..4].copy_from_slice(&key[1..5]);
+        bytes[4..6].copy_from_slice(&key[33..35]);
+        bytes[6..10].copy_from_slice(&key[17..21]);
+        bytes[10..].copy_from_slice(&key[35..37]);
+        Some(Self(bytes))
+    }
+}
+
 struct FlowState {
-    client: Endpoint,
-    server: Endpoint,
     client_is_low: bool,
     voice_ssrc: Option<[u8; 4]>,
     discovery_observation: DiscordDiscoveryObservation,
@@ -91,14 +131,14 @@ enum DiscordDiscoveryObservation {
 
 #[derive(Clone, Copy)]
 pub struct DiscordDiscoveryPacket {
-    key: FlowKey,
+    key: VoiceFlowKey,
     ssrc: [u8; 4],
     answer_generation: Option<u64>,
 }
 
 /// Ограниченное состояние для наблюдения за голосовыми UDP-потоками.
 pub struct R2oVoiceSessions {
-    flows: HashMap<FlowKey, FlowState>,
+    flows: HashMap<VoiceFlowKey, FlowState>,
     flow_limit: usize,
     r2o_idle_timeout: Duration,
     next_observation_generation: u64,
@@ -218,6 +258,10 @@ pub struct R2oVoiceTrialProofs {
 }
 
 impl R2oVoiceTrialProofs {
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub fn note_applied(&mut self, packet: &[u8], event: &AppliedEvent, now: Instant) -> bool {
         if event.binding.kind != 2
             || event.binding.shape != r2o_core::control::SHAPE_VOICE
@@ -545,7 +589,7 @@ impl R2oVoiceSessions {
     ) -> Result<Self, std::collections::TryReserveError> {
         let flow_limit = flow_capacity.limit();
         let mut flows = HashMap::new();
-        flows.try_reserve(flow_limit)?;
+        flows.try_reserve(1)?;
         Ok(Self {
             flows,
             flow_limit,
@@ -577,32 +621,38 @@ impl R2oVoiceSessions {
         if udp.len() < 8 {
             return None;
         }
-        let source = Endpoint {
-            address: view.src,
-            port: u16::from_be_bytes([udp[0], udp[1]]),
-        };
-        let destination = Endpoint {
-            address: view.dst,
-            port: u16::from_be_bytes([udp[2], udp[3]]),
-        };
+        let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
         let payload = packet.get(view.udp_payload_range(packet)?)?;
-        let (key, client_is_low) = FlowKey::new(source, destination);
-        let voice_ssrc = r2o_core::stun::is_discord_ip_discovery_request(payload).then(|| {
-            payload[4..8]
-                .try_into()
-                .expect("Discord Discovery SSRC состоит из четырёх байтов")
-        });
-        let is_voice_request = r2o_core::stun::is_discord_voice_request(payload, destination.port);
+        let is_voice_request = r2o_core::stun::is_discord_voice_request(payload, destination_port);
+        if !is_voice_request && self.flows.is_empty() {
+            return None;
+        }
+        let source = [
+            packet[12], packet[13], packet[14], packet[15], udp[0], udp[1],
+        ];
+        let destination = [
+            packet[16], packet[17], packet[18], packet[19], udp[2], udp[3],
+        ];
+        let (key, source_is_low) = VoiceFlowKey::new(source, destination);
 
         let idle_timeout = self.r2o_idle_timeout;
         let expired =
             |flow: &FlowState| now.saturating_duration_since(flow.last_seen) >= idle_timeout;
         if is_voice_request {
             let at_capacity = self.flows.len() >= self.flow_limit;
+            if !at_capacity
+                && self.flows.len() == self.flows.capacity()
+                && !self.flows.contains_key(&key)
+            {
+                self.flows.try_reserve(1).ok()?;
+            }
+            let voice_ssrc = r2o_core::stun::is_discord_ip_discovery_request(payload).then(|| {
+                payload[4..8]
+                    .try_into()
+                    .expect("Discord Discovery SSRC состоит из четырёх байтов")
+            });
             let new_flow = || FlowState {
-                client: source,
-                server: destination,
-                client_is_low,
+                client_is_low: source_is_low,
                 voice_ssrc,
                 discovery_observation: if voice_ssrc.is_some() {
                     DiscordDiscoveryObservation::RequestSeen
@@ -629,7 +679,7 @@ impl R2oVoiceSessions {
                                 DiscordDiscoveryObservation::Unavailable;
                         }
                         *flow = replacement;
-                    } else if source == flow.client && destination == flow.server {
+                    } else if source_is_low == flow.client_is_low {
                         if flow.voice_ssrc != voice_ssrc {
                             flow.discovery_observation = DiscordDiscoveryObservation::Unavailable;
                         }
@@ -665,10 +715,10 @@ impl R2oVoiceSessions {
 
         let flow = self.flows.get_mut(&key).filter(|flow| !expired(flow))?;
         let mut answer = None;
-        if source == flow.client && destination == flow.server {
+        if source_is_low == flow.client_is_low {
             flow.has_followup = true;
             flow.unanswered_since.get_or_insert(now);
-        } else if source == flow.server && destination == flow.client {
+        } else {
             flow.unanswered_since = None;
             if let DiscordDiscoveryObservation::RequestAccepted(deadline) =
                 &mut flow.discovery_observation
@@ -687,8 +737,6 @@ impl R2oVoiceSessions {
                     answer_generation: Some(generation),
                 });
             }
-        } else {
-            return None;
         }
         flow.last_seen = now;
         answer
@@ -701,9 +749,10 @@ impl R2oVoiceSessions {
         connection: u64,
         publish: impl FnOnce(&R2oVoiceDiscoveryObservation) -> bool,
     ) -> bool {
-        let Some((_, flow)) = self.flows.iter_mut().find(|(key, flow)| {
-            key.wire_key() == suspect.key && flow.client_is_low == suspect.client_is_low
-        }) else {
+        let Some(flow) = VoiceFlowKey::from_wire_key(&suspect.key)
+            .and_then(|key| self.flows.get_mut(&key))
+            .filter(|flow| flow.client_is_low == suspect.client_is_low)
+        else {
             return false;
         };
         if flow.suspected
@@ -826,10 +875,8 @@ impl R2oVoiceSessions {
 
     /// Отметить событие отправленным только после успешной передачи контроллеру.
     pub fn mark_suspected(&mut self, key: &[u8; KEY_LEN]) {
-        if let Some((_, flow)) = self
-            .flows
-            .iter_mut()
-            .find(|(flow_key, _)| flow_key.wire_key() == *key)
+        if let Some(flow) =
+            VoiceFlowKey::from_wire_key(key).and_then(|key| self.flows.get_mut(&key))
             && !flow.suspected
         {
             flow.suspected = true;
@@ -855,6 +902,9 @@ impl R2oVoiceSessions {
         let idle_timeout = self.r2o_idle_timeout;
         self.flows
             .retain(|_, flow| now.saturating_duration_since(flow.last_seen) < idle_timeout);
+        if before != 0 && self.flows.is_empty() {
+            self.flows = HashMap::new();
+        }
         before - self.flows.len()
     }
 
@@ -1129,6 +1179,42 @@ mod tests {
             );
         }
         assert_eq!(sessions.len(), 2049);
+    }
+
+    #[test]
+    fn discord_таблица_освобождает_память_после_истечения_всех_потоков() {
+        let now = Instant::now();
+        let capacity = R2oFlowCapacity::from_requested(16).unwrap();
+        let mut sessions = R2oVoiceSessions::try_with_capacity(capacity).unwrap();
+        assert!(sessions.flows.capacity() < capacity.limit());
+        let address = [192, 0, 2, 10];
+        let request = discovery_request([1, 2, 3, 4]);
+        for offset in 0..=capacity.limit() as u16 {
+            let port = 50_004 + offset;
+            sessions.observe_packet(&packet(address, address, port, port, &request), now);
+        }
+        assert_eq!(sessions.len(), capacity.limit());
+        let later = now + Duration::from_secs(120);
+        assert_eq!(sessions.expire(later), capacity.limit());
+        assert_eq!(sessions.flows.capacity(), 0);
+
+        let loopback = packet(address, address, 50_004, 50_004, &request);
+        sessions.observe_packet(&loopback, later);
+        sessions.observe_packet(
+            &packet(address, address, 50_004, 50_004, b"followup"),
+            later,
+        );
+        let events = sessions.sweep(later + VOICE_SILENCE, true);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].client_is_low);
+        assert_eq!(&events[0].key[1..5], &address);
+        assert_eq!(&events[0].key[33..35], &50_004_u16.to_be_bytes());
+        let mut malformed = events[0].key;
+        malformed[5] = 1;
+        sessions.mark_suspected(&malformed);
+        assert_eq!(sessions.sweep(later + VOICE_SILENCE, true), events);
+        sessions.mark_suspected(&events[0].key);
+        assert!(sessions.sweep(later + VOICE_SILENCE, true).is_empty());
     }
 
     #[test]

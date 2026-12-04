@@ -88,6 +88,10 @@ impl R2oIcmpGuard {
     }
 
     pub fn r2o_check(&mut self, packet: &[u8], now_ns: u64) -> bool {
+        self.check_with_clock(packet, || now_ns)
+    }
+
+    fn check_with_clock(&mut self, packet: &[u8], now_ns: impl FnOnce() -> u64) -> bool {
         let Some((family, quote_start)) = r2o_icmp_quote_start(packet) else {
             return false;
         };
@@ -98,6 +102,7 @@ impl R2oIcmpGuard {
         else {
             return false;
         };
+        let now_ns = now_ns();
         let address_len = if family == 6 { 16 } else { 4 };
 
         for slot in &self.slots {
@@ -130,12 +135,22 @@ impl R2oIcmpGuard {
         hook: Option<u8>,
         now_ns: u64,
     ) -> Option<bool> {
+        self.r2o_handle_at_hook_with_clock(packet, hook, || now_ns)
+    }
+
+    /// Читать часы только для входящего ICMP с разбираемой цитатой пакета.
+    pub fn r2o_handle_at_hook_with_clock(
+        &mut self,
+        packet: &[u8],
+        hook: Option<u8>,
+        now_ns: impl FnOnce() -> u64,
+    ) -> Option<bool> {
         if !r2o_is_icmp_packet(packet) {
             return None;
         }
         self.seen = self.seen.wrapping_add(1);
         let inbound = matches!(hook, Some(R2O_NF_INET_LOCAL_IN) | Some(R2O_NF_INET_FORWARD));
-        Some(inbound && self.r2o_check(packet, now_ns))
+        Some(inbound && self.check_with_clock(packet, now_ns))
     }
 
     pub fn r2o_seen(&self) -> u64 {
@@ -363,6 +378,39 @@ mod tests {
         packet[2..4].copy_from_slice(&1228_u16.to_be_bytes());
         packet[24..26].copy_from_slice(&1208_u16.to_be_bytes());
         packet
+    }
+
+    #[test]
+    fn reads_clock_for_inbound_time_exceeded_with_valid_quote() {
+        use super::{R2O_NF_INET_LOCAL_IN, R2oIcmpGuard};
+        use crate::netlink::R2O_NF_INET_LOCAL_OUT;
+
+        let mut guard = R2oIcmpGuard::default();
+        let now = 1_000_000_000;
+        assert!(guard.r2o_note(&fake4(), 64, now));
+        let unused = || panic!("пакет не требует проверки возраста");
+        assert_eq!(
+            guard.r2o_handle_at_hook_with_clock(&FAKE4_PACKET, Some(R2O_NF_INET_LOCAL_IN), unused),
+            None
+        );
+        assert_eq!(
+            guard.r2o_handle_at_hook_with_clock(&FIELD_ICMP, Some(R2O_NF_INET_LOCAL_OUT), unused),
+            Some(false)
+        );
+        assert_eq!(
+            guard.r2o_handle_at_hook_with_clock(
+                &FIELD_ICMP[..28],
+                Some(R2O_NF_INET_LOCAL_IN),
+                unused
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            guard.r2o_handle_at_hook_with_clock(&FIELD_ICMP, Some(R2O_NF_INET_LOCAL_IN), || now),
+            Some(true)
+        );
+        assert_eq!(guard.r2o_seen(), 3);
+        assert_eq!(guard.r2o_dropped(), 1);
     }
 
     fn run_icmp_step(name: &str, payload: Option<&[u8]>, hook: Option<u8>, with_fake: bool) {

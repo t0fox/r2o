@@ -12,7 +12,7 @@ const ACK_ATTEMPTS: usize = 8;
 pub const RECEIVE_CAPACITY: usize = 1 << 17;
 /// C-цикл daemon'а держит NFQUEUE + route-watch + control listen/peer.
 /// Больше 8 fd в одном `poll` датапату не нужно; API остаётся без аллокаций.
-const R2O_NFQ_MAX_EXTRA_FDS: usize = 7;
+pub const R2O_NFQ_MAX_EXTRA_FDS: usize = 7;
 
 /// EAGAIN/EWOULDBLOCK/EINTR —
 /// пустое ожидание (0), ENOBUFS — потеря пакета (-2), иное — ошибка (-1).
@@ -303,12 +303,9 @@ impl QueueSocket {
         ))
     }
 
-    /// C `poll(pfd, nfd, timeout)` главного цикла daemon'а: NFQUEUE плюс
-    /// произвольные route-watch/control-fd.
-    ///
-    /// Возвращает длину прочитанной дейтаграммы NFQUEUE. `extra_revents`
-    /// заполняется `poll(2)`-маской каждого extra fd (POLLIN/POLLHUP/POLLERR),
-    /// чтобы вызывающий мог обработать control/route без второго poll.
+    /// Ждёт пакет NFQUEUE или готовность дополнительного дескриптора.
+    /// Возвращает длину прочитанной дейтаграммы NFQUEUE. В `extra_revents`
+    /// записывает маски готовности дескрипторов из `extra_fds`.
     /// Таймаут и EINTR — `Ok(None)` с нулевыми масками; ошибки poll — `Wait`.
     pub fn receive_timeout_with_fds(
         &self,
@@ -356,8 +353,7 @@ impl QueueSocket {
         }
         if ready < 0 {
             let error = io::Error::last_os_error();
-            // C main: `if (pr < 0 && errno != EINTR) st.recv_err++`; EINTR —
-            // пустое ожидание, без сброса удержаний.
+            // Сигнал прерывает ожидание без сброса удержанных пакетов.
             if error.raw_os_error() == Some(libc::EINTR) {
                 return Ok(None);
             }
@@ -366,7 +362,7 @@ impl QueueSocket {
         for (index, revents) in extra_revents.iter_mut().enumerate() {
             *revents = descriptors[index + 1].revents;
         }
-        // Как в D2O, recv снимает pending ENOBUFS даже без POLLIN.
+        // recv забирает ошибку ENOBUFS, даже если пакет недоступен.
         if descriptors[0].revents & (libc::POLLIN | libc::POLLERR) == 0 {
             if descriptors[0].revents & (libc::POLLHUP | libc::POLLNVAL) == 0 {
                 return Ok(None);

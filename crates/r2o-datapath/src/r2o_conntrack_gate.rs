@@ -243,7 +243,7 @@ impl R2oConntrackGate {
         first_packet: bool,
         tcp_syn_ack_seen: bool,
     ) -> bool {
-        // D2O проверяет conntrack только для пакета с выбранным планом.
+        // Проверяем conntrack только для пакета с выбранным планом.
         if !has_plan {
             return true;
         }

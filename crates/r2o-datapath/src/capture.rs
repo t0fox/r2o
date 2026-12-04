@@ -2,7 +2,7 @@
 
 use r2o_core::addr::Address;
 use r2o_core::control::MAX_DNS_NAME_LEN;
-use r2o_core::packet::PacketView;
+use r2o_core::packet::{PacketView, TcpSegmentView};
 use std::time::{Duration, Instant};
 
 pub const CAPTURE_BYTES: usize = 4096;
@@ -24,10 +24,12 @@ impl TcpFlowKey {
     /// Создаёт канонический ключ конечных точек, используемый таблицей потоков r2o.
     pub fn from_packet(packet: &[u8]) -> Option<Self> {
         let view = PacketView::parse(packet)?;
-        if view.protocol != 6 {
-            return None;
-        }
         let tcp = view.tcp_segment(packet)?;
+        Some(Self::from_segment(&view, &tcp))
+    }
+
+    /// Использует уже разобранные заголовки IP и TCP.
+    pub fn from_segment(view: &PacketView, tcp: &TcpSegmentView) -> Self {
         let source = (view.src, tcp.source_port);
         let destination = (view.dst, tcp.destination_port);
         let address_bytes = |address: Address| address.bytes();
@@ -42,12 +44,12 @@ impl TcpFlowKey {
         } else {
             (destination, source)
         };
-        Some(Self {
+        Self {
             low_address: low.0,
             high_address: high.0,
             low_port: low.1,
             high_port: high.1,
-        })
+        }
     }
 
     pub fn wire_key(self) -> [u8; r2o_core::control::KEY_LEN] {
@@ -148,8 +150,23 @@ pub fn tcp_http_hello_from_packet(packet: &[u8]) -> Option<TcpHello> {
     if tcp.destination_port != 80 {
         return None;
     }
-    let key = TcpFlowKey::from_packet(packet)?;
+    let key = TcpFlowKey::from_segment(&view, &tcp);
     tcp_http_hello_from_bytes(key, packet.get(tcp.payload)?)
+}
+
+/// Имя для предварительного выбора без копирования TLS-записи.
+pub fn tcp_hello_host_from_bytes(bytes: &[u8]) -> Option<&[u8]> {
+    let tls = r2o_core::tls::parse(bytes);
+    if !tls.is_client_hello {
+        return None;
+    }
+    client_hello_host(&tls, bytes)
+}
+
+fn client_hello_host<'a>(tls: &r2o_core::tls::TlsInfo, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    bytes
+        .get(tls.sni_range.clone()?)
+        .filter(|name| !name.is_empty() && name.len() <= MAX_DNS_NAME_LEN)
 }
 
 pub fn tcp_hello_from_bytes(key: TcpFlowKey, bytes: &[u8]) -> Option<TcpHello> {
@@ -157,11 +174,7 @@ pub fn tcp_hello_from_bytes(key: TcpFlowKey, bytes: &[u8]) -> Option<TcpHello> {
     if !tls.is_client_hello {
         return None;
     }
-    let host = tls
-        .sni_range
-        .and_then(|range| bytes.get(range))
-        .filter(|name| !name.is_empty() && name.len() <= MAX_DNS_NAME_LEN)
-        .map(<[u8]>::to_vec);
+    let host = client_hello_host(&tls, bytes).map(<[u8]>::to_vec);
     let record = tls.record_end.and_then(|end| bytes.get(..end));
     // Полный, но повреждённый/слишком длинный SNI не превращает доменную
     // цель в адресную. Неполные сегменты остаются доступны сборщику.
@@ -198,7 +211,7 @@ pub fn tcp_hello_from_packet(packet: &[u8]) -> Option<TcpHello> {
         return None;
     }
     let tcp = view.tcp_segment(packet)?;
-    let key = TcpFlowKey::from_packet(packet)?;
+    let key = TcpFlowKey::from_segment(&view, &tcp);
     let mut hello = tcp_hello_from_bytes(key, packet.get(tcp.payload)?)?;
     hello.note_client_side(view.src, tcp.source_port);
     let options = packet.get(tcp.options)?;
@@ -517,7 +530,7 @@ impl Default for CaptureTable {
     fn default() -> Self {
         let now = Instant::now();
         Self {
-            slots: (0..CAPTURE_SLOTS).map(|_| CaptureSlot::new(now)).collect(),
+            slots: Vec::new(),
             occupied: 0,
             buckets: [0; CAPTURE_BUCKETS],
             oldest_start: now,
@@ -550,6 +563,15 @@ impl CaptureTable {
         let bit = !(1_u64 << index);
         self.buckets[Self::bucket(&self.slots[index].key)] &= bit;
         self.occupied &= bit;
+    }
+
+    pub(crate) fn release_idle_storage(&mut self, now: Instant) {
+        if self.occupied == 0
+            && !self.slots.is_empty()
+            && now.saturating_duration_since(self.newest_start) >= CAPTURE_TTL
+        {
+            self.slots = Vec::new();
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -720,7 +742,12 @@ impl CaptureTable {
                 return CaptureResult::Ignored;
             }
             let index = (!self.occupied).trailing_zeros() as usize;
-            if index == CAPTURE_SLOTS {
+            let needs_slot = index == self.slots.len();
+            if index == CAPTURE_SLOTS
+                || (needs_slot
+                    && index == self.slots.capacity()
+                    && self.slots.try_reserve_exact(index.max(1)).is_err())
+            {
                 if visible {
                     self.stats.full = self.stats.full.saturating_add(1);
                     if mode == CaptureMode::Tls {
@@ -728,6 +755,9 @@ impl CaptureTable {
                     }
                 }
                 return CaptureResult::Full;
+            }
+            if needs_slot {
+                self.slots.push(CaptureSlot::new(now));
             }
             let start_sequence = anchor.unwrap_or(sequence);
             self.slots[index].start(key, generation, now, start_sequence, mode, visible);
@@ -897,6 +927,33 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn buffers_are_allocated_on_demand_and_released_after_the_last_capture() {
+        let now = Instant::now();
+        let mut table = CaptureTable::default();
+        let bytes = hello(1280);
+        assert_eq!(table.slots.capacity(), 0);
+        for port in 40_000..40_000 + CAPTURE_SLOTS as u16 {
+            assert!(matches!(
+                table.feed(key(port), 1, now, 0, Some(0), &bytes[..4]),
+                CaptureResult::Incomplete
+            ));
+        }
+        assert_eq!(table.slots.len(), CAPTURE_SLOTS);
+        assert_eq!(table.slots.capacity(), CAPTURE_SLOTS);
+        table.release_idle_storage(now + CAPTURE_TTL);
+        assert_eq!(table.slots.len(), CAPTURE_SLOTS);
+        for port in 40_000..40_000 + CAPTURE_SLOTS as u16 {
+            table.forget(&key(port));
+        }
+        table.release_idle_storage(now + CAPTURE_TTL);
+        assert_eq!(table.slots.capacity(), 0);
+        assert!(matches!(
+            table.feed(key(40_000), 2, now + CAPTURE_TTL, 0, Some(0), &bytes),
+            CaptureResult::Complete { bytes: captured, .. } if captured == bytes
+        ));
+    }
+
     fn push_extension(extensions: &mut Vec<u8>, kind: u16, bytes: &[u8]) {
         extensions.extend_from_slice(&kind.to_be_bytes());
         extensions.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
@@ -1038,6 +1095,30 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_hello_host_matches_capture_for_each_segment_prefix() {
+        let named = hello_with_late_ech();
+        let no_sni = client_hello_with_extensions(&[0, 43, 0, 3, 2, 3, 4]);
+        let application = [23, 3, 3, 0, 4, 1, 0, 0, 0];
+        assert_eq!(
+            super::tcp_hello_host_from_bytes(&named),
+            Some(b"late-ech.example".as_slice())
+        );
+        for record in [named.as_slice(), no_sni.as_slice(), &application] {
+            for end in 0..=record.len() {
+                let payload = &record[..end];
+                let captured =
+                    super::tcp_hello_from_bytes(key(40_000), payload).and_then(|hello| hello.host);
+                assert_eq!(
+                    super::tcp_hello_host_from_bytes(payload),
+                    captured.as_deref(),
+                    "prefix {end} of {} bytes",
+                    record.len()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn malformed_or_oversized_sni_is_not_captured_as_an_address_target() {
         let length = r2o_core::control::MAX_DNS_NAME_LEN + 1;
         let mut oversized = Vec::new();
@@ -1050,6 +1131,7 @@ mod tests {
             push_extension(&mut extensions, 0, &names);
             push_extension(&mut extensions, 43, &[2, 3, 4]);
             let record = client_hello_with_extensions(&extensions);
+            assert!(super::tcp_hello_host_from_bytes(&record).is_none());
             assert!(super::tcp_hello_from_bytes(key(40_000), &record).is_none());
             assert!(
                 super::tcp_hello_from_bytes(key(40_000), &record[..record.len() - 2]).is_some()

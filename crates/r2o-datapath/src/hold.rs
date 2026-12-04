@@ -4,10 +4,14 @@ use crate::capture::{
     CaptureResult, CaptureStats, CaptureTable, TcpFlowKey, TcpHello, tcp_hello_from_bytes,
     tcp_http_hello_from_bytes,
 };
+use crate::flow_capacity::initial_flow_reservation;
 use r2o_core::addr::Address;
 use r2o_core::control::{AppliedEvent, BindingContext, HttpPortalEvent, HttpResponseEvent};
+use r2o_core::httpup::R2oHttpRequestSequence;
 use r2o_core::packet::{PacketView, TcpSegmentView};
-use std::collections::VecDeque;
+use std::collections::{VecDeque, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 pub const HOLD_SLOTS: usize = 16;
@@ -16,6 +20,7 @@ pub const HOLD_PACKET_BYTES: usize = 1600;
 pub const HOLD_WAIT: Duration = Duration::from_millis(100);
 const HOLD_EARLY_WINDOW: u32 = 16_384;
 const SYN_TRACK_CAPACITY: usize = 1024;
+const SYN_INDEX_THRESHOLD: usize = 256;
 const SYN_TRACK_TTL: Duration = Duration::from_secs(120);
 const HTTP_FLOW_IDLE: Duration = Duration::from_secs(60);
 pub const HTTP_FLOW_CAPACITY: usize = 128;
@@ -44,14 +49,12 @@ pub enum HoldOutcome {
         event: Box<HttpResponseEvent>,
         portal: Option<HttpPortalEvent>,
         redirect: Option<Vec<u8>>,
-        /// C `http80_log` (`d2kd.c:717-728`): данные строки «вставка
-        /// провайдера — 30x». Заполняется только для распознанной вставки.
+        /// Данные журнала распознанной перенаправляющей вставки провайдера.
         log: Option<Http80PortalLog>,
     },
 }
 
-/// Поля C `d2k_http80_res`, которые нужны только текстовой строке
-/// `http80_log`: адрес сервера, портал, задержка ответа и RTT потока.
+/// Адрес сервера, портал, задержка ответа и RTT для текстового журнала HTTP.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Http80PortalLog {
     pub host: Vec<u8>,
@@ -91,11 +94,17 @@ pub struct HoldOptions {
     pub allow_http: bool,
     pub observe_tls: bool,
     pub observe_http: bool,
-    /// Own eligible held non-HTTP originals through the raw socket, matching D2O.
+    /// Передавать подходящие удержанные пакеты через raw-сокет.
     pub own_packets: bool,
 }
 
-/// Счётчики владения TCP-пакетами, соответствующие d2k_hold_stats в D2O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoldSource {
+    Traffic,
+    ControllerProbe,
+}
+
+/// Счётчики удержания и выпуска TCP-пакетов.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct R2oHoldStats {
     pub started: u64,
@@ -112,8 +121,7 @@ pub struct R2oHoldStats {
     pub pending: usize,
 }
 
-/// Снимок счётчиков
-/// HTTP/80, который C печатает в сводке (`d2kd.c:894-905`).
+/// Снимок счётчиков обработки TCP-порта 80 для сводки.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct R2oHttp80Stats {
     pub requests: u64,
@@ -136,18 +144,125 @@ struct Endpoint {
 #[derive(Clone, Copy)]
 struct SynAnchor {
     key: TcpFlowKey,
-    client: Endpoint,
+    client_is_low: bool,
     sequence: u32,
     generation: u64,
     seen: Instant,
-    syn_seen: Instant,
-    rtt: Option<Duration>,
-    server_sequence: Option<u32>,
+    syn_ack: SynAck,
     attempted: bool,
     saw_hello: bool,
     unassembled_reported: bool,
     controller_probe: bool,
-    r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence,
+}
+
+impl SynAnchor {
+    fn is_client(&self, endpoint: Endpoint) -> bool {
+        let (address, port) = if self.client_is_low {
+            (self.key.low_address, self.key.low_port)
+        } else {
+            (self.key.high_address, self.key.high_port)
+        };
+        endpoint.address == address && endpoint.port == port
+    }
+
+    fn server_sequence(&self) -> Option<u32> {
+        match self.syn_ack {
+            SynAck::Waiting { .. } => None,
+            SynAck::Received { sequence, .. } => Some(sequence),
+        }
+    }
+
+    fn rtt(&self) -> Duration {
+        match self.syn_ack {
+            SynAck::Waiting { .. } => Duration::ZERO,
+            SynAck::Received { rtt, .. } => rtt,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SynAck {
+    Waiting { since: Instant },
+    Received { sequence: u32, rtt: Duration },
+}
+
+struct SynEntry {
+    anchor: SynAnchor,
+    http_requests: Option<Box<R2oHttpRequestSequence>>,
+}
+
+impl SynEntry {
+    fn http_candidate(&mut self, sequence: u32, payload_len: usize) -> bool {
+        match self.http_requests.as_mut() {
+            Some(requests) => requests.candidate(sequence, payload_len),
+            None => sequence == self.anchor.sequence.wrapping_add(1),
+        }
+    }
+
+    fn observe_http_request(&mut self, sequence: u32, bytes: &[u8]) {
+        let first = self.anchor.sequence.wrapping_add(1);
+        if self.http_requests.is_some() || sequence == first {
+            self.http_requests
+                .get_or_insert_with(|| Box::new(R2oHttpRequestSequence::new(first)))
+                .observe(sequence, bytes);
+        }
+    }
+}
+
+struct SynIndex {
+    slots: Vec<Option<NonZeroU16>>,
+    hasher: RandomState,
+}
+
+impl SynIndex {
+    fn new(entries: &[SynEntry]) -> Self {
+        let mut index = Self {
+            slots: Vec::new(),
+            hasher: RandomState::new(),
+        };
+        index.rebuild(entries);
+        index
+    }
+
+    fn bucket(&self, key: &TcpFlowKey) -> usize {
+        self.hasher.hash_one(key) as usize & (self.slots.len() - 1)
+    }
+
+    fn find(&self, key: &TcpFlowKey, entries: &[SynEntry]) -> Option<usize> {
+        let mask = self.slots.len() - 1;
+        let mut bucket = self.bucket(key);
+        while let Some(slot) = self.slots[bucket] {
+            let position = usize::from(slot.get()) - 1;
+            if entries[position].anchor.key == *key {
+                return Some(position);
+            }
+            bucket = (bucket + 1) & mask;
+        }
+        None
+    }
+
+    fn insert(&mut self, position: usize, key: &TcpFlowKey) {
+        const { assert!(SYN_TRACK_CAPACITY <= u16::MAX as usize) };
+        let mask = self.slots.len() - 1;
+        let mut bucket = self.bucket(key);
+        while self.slots[bucket].is_some() {
+            bucket = (bucket + 1) & mask;
+        }
+        self.slots[bucket] = NonZeroU16::new((position + 1) as u16);
+    }
+
+    fn rebuild(&mut self, entries: &[SynEntry]) {
+        // Индекс заполнен максимум наполовину. Полный ключ хранится только в записи.
+        let count = entries.len().next_power_of_two() * 2;
+        if self.slots.len() != count {
+            self.slots = vec![None; count];
+        } else {
+            self.slots.fill(None);
+        }
+        for (position, entry) in entries.iter().enumerate() {
+            self.insert(position, &entry.anchor.key);
+        }
+    }
 }
 
 struct HttpRequestFlow {
@@ -225,7 +340,8 @@ enum HoldKind {
 
 #[derive(Default)]
 pub struct HoldTable {
-    syns: Vec<SynAnchor>,
+    syns: Vec<SynEntry>,
+    syn_lookup: Option<Box<SynIndex>>,
     next_syn_expiry: Option<Instant>,
     http_requests: Vec<HttpRequestFlow>,
     next_http_expiry: Option<Instant>,
@@ -237,8 +353,7 @@ pub struct HoldTable {
     stats: R2oHoldStats,
     http80: R2oHttp80Stats,
     owned_releases: Vec<Vec<u8>>,
-    /// C `release_original`: отпущенные сегменты сначала наблюдаются
-    /// (`d2k_session_observe_tcp`), затем возвращаются на провод.
+    /// Отпущенные сегменты наблюдаются перед отправкой на провод.
     observe_releases: Vec<Vec<u8>>,
     keep_record_originals: bool,
     record_originals: Vec<Vec<u8>>,
@@ -272,8 +387,7 @@ impl HoldTable {
         std::mem::take(&mut self.owned_releases)
     }
 
-    /// C `release_original`: забрать отпущенные TCP-сегменты для
-    /// наблюдения без применения плана (`d2k_session_observe_tcp`).
+    /// Забрать отпущенные TCP-сегменты для наблюдения без применения плана.
     pub fn r2o_take_observe_releases(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.observe_releases)
     }
@@ -303,8 +417,7 @@ impl HoldTable {
         }
     }
 
-    /// C `d2k_http80_delivered` с `accepted=0` (`http80.c:267-276`): замена
-    /// не дошла, ответ помечается неизвестным (код 2), поток — DONE.
+    /// После отказа замены пометить исход как неизвестный и завершить запрос.
     pub fn r2o_http_delivery_rejected(&mut self, event: &mut HttpResponseEvent) -> bool {
         let Some(flow) = self
             .http_requests
@@ -374,6 +487,10 @@ impl HoldTable {
     /// Вердикт с заменой не принят — вставка ушла как есть.
     pub fn note_http_swap_failed(&mut self) {
         self.http80.swap_failed = self.http80.swap_failed.saturating_add(1);
+    }
+
+    pub fn has_pending_http_response(&self) -> bool {
+        self.next_http_cut.is_some()
     }
 
     pub fn sweep_http_responses(&mut self, now: Instant) -> Vec<HttpResponseEvent> {
@@ -456,7 +573,7 @@ impl HoldTable {
         now: Instant,
         options: HoldOptions,
     ) -> FeedResult {
-        self.feed_observing_mode(id, packet, now, options, false)
+        self.feed_packet(id, packet, now, options, HoldSource::Traffic)
     }
 
     /// Обработать пакет зонда, сохранив удержание и применение плана без диагностики потока.
@@ -467,7 +584,26 @@ impl HoldTable {
         now: Instant,
         options: HoldOptions,
     ) -> FeedResult {
-        self.feed_observing_mode(id, packet, now, options, true)
+        self.feed_packet(id, packet, now, options, HoldSource::ControllerProbe)
+    }
+
+    fn feed_packet(
+        &mut self,
+        id: u32,
+        packet: &[u8],
+        now: Instant,
+        options: HoldOptions,
+        source_kind: HoldSource,
+    ) -> FeedResult {
+        let headers = parse_tcp_headers(packet);
+        self.feed_with_headers(
+            id,
+            packet,
+            headers.as_ref().map(|(view, tcp)| (view, tcp)),
+            now,
+            options,
+            source_kind,
+        )
     }
 
     /// Отпустить ранее удержанные пакеты потока после отказа исполнения.
@@ -483,13 +619,15 @@ impl HoldTable {
         released
     }
 
-    fn feed_observing_mode(
+    /// Использовать IP- и TCP-заголовки, разобранные из переданного пакета.
+    pub fn feed_with_headers(
         &mut self,
         id: u32,
         packet: &[u8],
+        headers: Option<(&PacketView, &TcpSegmentView)>,
         now: Instant,
         options: HoldOptions,
-        controller_probe: bool,
+        source_kind: HoldSource,
     ) -> FeedResult {
         let HoldOptions {
             revision,
@@ -499,14 +637,19 @@ impl HoldTable {
             observe_http,
             own_packets,
         } = options;
+        let controller_probe = source_kind == HoldSource::ControllerProbe;
         let mut released = self.flush(now, revision, false);
         self.expire_syn_anchors(now);
-        let Some((view, tcp, key, source, destination)) = parse_tcp(packet) else {
+        let Some((view, tcp, payload)) = headers
+            .filter(|(view, _)| holdable_tcp(view) && view.total_len <= packet.len())
+            .and_then(|(view, tcp)| Some((view, tcp, packet.get(tcp.payload.clone())?)))
+        else {
             return FeedResult {
                 released,
                 outcome: HoldOutcome::Pass,
             };
         };
+        let (key, source, destination) = tcp_endpoints(view, tcp);
         let http_port = source.port == 80 || destination.port == 80;
         if http_port {
             self.expire_http_requests(now);
@@ -514,11 +657,11 @@ impl HoldTable {
         let mut anchor_index = self.syn_index(&key);
 
         if tcp.flags & 0x17 == 0x02 {
-            if let Some(index) = anchor_index
-                && self.syns[index].client == source
-                && self.syns[index].sequence == tcp.sequence
+            if let Some(anchor) = anchor_index.map(|index| &mut self.syns[index].anchor)
+                && anchor.is_client(source)
+                && anchor.sequence == tcp.sequence
             {
-                self.syns[index].seen = now;
+                anchor.seen = now;
                 return FeedResult {
                     released,
                     outcome: HoldOutcome::Pass,
@@ -546,19 +689,21 @@ impl HoldTable {
         }
 
         if let Some(anchor_index) = anchor_index {
-            if now < self.syns[anchor_index].seen {
+            if now < self.syns[anchor_index].anchor.seen {
                 self.note_syn_expiry(now);
             }
-            self.syns[anchor_index].seen = now;
-            self.syns[anchor_index].controller_probe |= controller_probe;
-            if source != self.syns[anchor_index].client
-                && tcp.flags & 0x17 == 0x12
-                && self.syns[anchor_index].server_sequence.is_none()
-                && tcp.acknowledgment == self.syns[anchor_index].sequence.wrapping_add(1)
+            let anchor = &mut self.syns[anchor_index].anchor;
+            anchor.seen = now;
+            anchor.controller_probe |= controller_probe;
+            if tcp.flags & 0x17 == 0x12
+                && let SynAck::Waiting { since } = anchor.syn_ack
+                && !anchor.is_client(source)
+                && tcp.acknowledgment == anchor.sequence.wrapping_add(1)
             {
-                self.syns[anchor_index].server_sequence = Some(tcp.sequence);
-                self.syns[anchor_index].rtt =
-                    now.checked_duration_since(self.syns[anchor_index].syn_seen);
+                anchor.syn_ack = SynAck::Received {
+                    sequence: tcp.sequence,
+                    rtt: now.saturating_duration_since(since),
+                };
             }
         }
         let slot_index = self.slot_index(&key);
@@ -576,17 +721,16 @@ impl HoldTable {
                 };
             }
         }
-        let payload = &packet[tcp.payload.clone()];
         if observe_http
             && source.port != 80
             && destination.port == 80
             && tcp.flags & 0x10 != 0
             && let Some(anchor_index) = anchor_index
-            && self.syns[anchor_index].client == source
+            && self.syns[anchor_index].anchor.is_client(source)
         {
             self.observe_http_ack(
                 key,
-                self.syns[anchor_index].generation,
+                self.syns[anchor_index].anchor.generation,
                 tcp.acknowledgment,
                 now,
             );
@@ -625,7 +769,7 @@ impl HoldTable {
                 controller_probe,
             );
             if let Some(index) = anchor_index {
-                self.syns[index].attempted = true;
+                self.syns[index].anchor.attempted = true;
             }
         }
         let Some(anchor_index) = anchor_index else {
@@ -642,8 +786,8 @@ impl HoldTable {
                 outcome: HoldOutcome::Pass,
             };
         };
-        let anchor = self.syns[anchor_index];
-        if source != anchor.client {
+        let anchor = self.syns[anchor_index].anchor;
+        if !anchor.is_client(source) {
             if source.port == 80
                 && self.http_requests.iter().any(|flow| {
                     flow.key == key
@@ -660,9 +804,9 @@ impl HoldTable {
             }
             if observe_http
                 && source.port == 80
-                && destination == anchor.client
+                && anchor.is_client(destination)
                 && let Some((event, portal, redirect, log)) =
-                    self.observe_http_response(key, anchor, destination, &tcp, payload, now)
+                    self.observe_http_response(key, anchor, destination, tcp, payload, now)
             {
                 return FeedResult {
                     released,
@@ -686,7 +830,7 @@ impl HoldTable {
         if observe_http
             && destination.port == 80
             && tcp.flags & 0x05 != 0
-            && let Some(event) = self.observe_http_client_close(key, anchor, source, &tcp, now)
+            && let Some(event) = self.observe_http_client_close(key, anchor, source, tcp, now)
         {
             return FeedResult {
                 released,
@@ -705,7 +849,6 @@ impl HoldTable {
             };
         }
         if destination.port == 80
-            && source == anchor.client
             && let Some(flow) = self.http_requests.iter_mut().find(|flow| {
                 flow.key == key && flow.client == source && flow.generation == anchor.generation
             })
@@ -713,7 +856,7 @@ impl HoldTable {
             if flow.request_stream.header_done || tcp.sequence != flow.request_sequence {
                 self.http80.later = self.http80.later.saturating_add(1);
             }
-            // D2K d615bf6: повтор перед первым байтом фиксируется один раз.
+            // Повтор перед первым байтом ответа фиксируется один раз.
             // Подтверждённый ответ по этому же запросу всё равно учитывается.
             if !flow.response_reported
                 && !flow.retry_reported
@@ -745,26 +888,21 @@ impl HoldTable {
             flow.feed_request(tcp.sequence, payload);
         }
         let offset = tcp.sequence.wrapping_sub(anchor.sequence.wrapping_add(1));
-        let r2o_http_followup = anchor.r2o_http_requests.is_checked();
+        let r2o_http_followup = destination.port == 80
+            && self.syns[anchor_index]
+                .http_requests
+                .as_deref()
+                .is_some_and(|requests| requests.is_checked());
         let r2o_http_capture_active =
             destination.port == 80 && self.capture.r2o_http_capture_active(key, anchor.generation);
-        let r2o_http_request_candidate = if destination.port == 80
-            && source == anchor.client
+        let r2o_http_request_candidate = destination.port == 80
             && slot_index.is_none()
             && !r2o_http_capture_active
-        {
-            self.syns[anchor_index]
-                .r2o_http_requests
-                .candidate(tcp.sequence, payload.len())
-        } else {
-            false
-        };
+            && self.syns[anchor_index].http_candidate(tcp.sequence, payload.len());
         if r2o_http_request_candidate {
             let complete = r2o_core::httpup::r2o_http_plan_request(payload).is_some();
             if complete || !(allow_http || observe_http) || !incomplete_http_head(payload) {
-                self.syns[anchor_index]
-                    .r2o_http_requests
-                    .observe(tcp.sequence, payload);
+                self.syns[anchor_index].observe_http_request(tcp.sequence, payload);
             }
             if !complete && !incomplete_http_head(payload) {
                 // Request_prefix не разобрал запрос.
@@ -796,9 +934,9 @@ impl HoldTable {
             && offset == 0
             && tls_record_head(payload)
         {
-            self.syns[anchor_index].attempted = true;
+            self.syns[anchor_index].anchor.attempted = true;
         }
-        let anchor = self.syns[anchor_index];
+        let anchor = self.syns[anchor_index].anchor;
         let tls_head = offset == 0 && incomplete_tls_head(payload);
         let http_head = r2o_http_request_candidate && allow_http && incomplete_http_head(payload);
         let start_allowed = slot_index.is_some()
@@ -823,7 +961,7 @@ impl HoldTable {
                             true,
                         )
                 {
-                    self.syns[anchor_index].saw_hello = true;
+                    self.syns[anchor_index].anchor.saw_hello = true;
                     self.capture.forget(&key);
                     if let Some(mut hello) = tcp_hello_from_bytes(key, &bytes) {
                         hello.note_client_side(view.src, tcp.source_port);
@@ -851,9 +989,7 @@ impl HoldTable {
                             !anchor.controller_probe,
                         )
                 {
-                    self.syns[anchor_index]
-                        .r2o_http_requests
-                        .observe(sequence, &bytes);
+                    self.syns[anchor_index].observe_http_request(sequence, &bytes);
                     if let Some((host, path)) = r2o_core::httpup::request_target(&bytes) {
                         self.remember_http_request(
                             key,
@@ -865,9 +1001,9 @@ impl HoldTable {
                                 host,
                                 target: path,
                                 response_anchor: anchor
-                                    .server_sequence
+                                    .server_sequence()
                                     .map(|value| value.wrapping_add(1)),
-                                rtt: anchor.rtt.unwrap_or_default(),
+                                rtt: anchor.rtt(),
                                 now,
                             },
                         );
@@ -876,7 +1012,7 @@ impl HoldTable {
                         // request-line — `unparsed++`, поток не ведётся.
                         self.http80.unparsed = self.http80.unparsed.saturating_add(1);
                     }
-                    self.syns[anchor_index].saw_hello = true;
+                    self.syns[anchor_index].anchor.saw_hello = true;
                     self.capture.forget(&key);
                     if let Some(hello) = tcp_http_hello_from_bytes(key, &bytes) {
                         return FeedResult {
@@ -891,7 +1027,7 @@ impl HoldTable {
                 };
             }
             if offset == 0 {
-                self.syns[anchor_index].attempted = true;
+                self.syns[anchor_index].anchor.attempted = true;
             }
             if self.slots.len() == HOLD_SLOTS {
                 self.stats.full = self.stats.full.saturating_add(1);
@@ -1035,14 +1171,14 @@ impl HoldTable {
                             host,
                             target: path,
                             response_anchor: anchor
-                                .server_sequence
+                                .server_sequence()
                                 .map(|value| value.wrapping_add(1)),
-                            rtt: anchor.rtt.unwrap_or_default(),
+                            rtt: anchor.rtt(),
                             now,
                         },
                     );
                 }
-                self.syns[anchor_index].saw_hello = true;
+                self.syns[anchor_index].anchor.saw_hello = true;
                 let held = self.slots.remove(index);
                 self.stats.pending = self.stats.pending.saturating_sub(held.packets.len());
                 self.capture.forget(&key);
@@ -1067,9 +1203,7 @@ impl HoldTable {
                     };
                 };
                 if held.kind == HoldKind::Http {
-                    self.syns[anchor_index]
-                        .r2o_http_requests
-                        .observe(sequence, &bytes);
+                    self.syns[anchor_index].observe_http_request(sequence, &bytes);
                 }
                 self.stats.ready = self.stats.ready.saturating_add(1);
                 let ids = held
@@ -1163,9 +1297,9 @@ impl HoldTable {
                 let timed_out = !all && now >= deadline;
                 if timed_out && self.incomplete_diagnostics.len() < HOLD_SLOTS {
                     let should_report = self
-                        .syns
-                        .iter_mut()
-                        .find(|anchor| anchor.key == key && anchor.generation == generation)
+                        .syn_index(&key)
+                        .map(|index| &mut self.syns[index].anchor)
+                        .filter(|anchor| anchor.generation == generation)
                         .is_some_and(|anchor| {
                             if anchor.controller_probe {
                                 return false;
@@ -1227,14 +1361,16 @@ impl HoldTable {
         );
     }
 
-    fn expire_syn_anchors(&mut self, now: Instant) {
+    /// Удалить просроченные SYN-якоря, в том числе во время простоя.
+    pub fn expire_syn_anchors(&mut self, now: Instant) {
         if self.next_syn_expiry.is_none_or(|deadline| now < deadline) {
             return;
         }
         // Продление срока якоря может оставить прежний срок в качестве нижней границы.
+        let previous_count = self.syns.len();
         let mut next_expiry: Option<Instant> = None;
-        self.syns.retain(|anchor| {
-            let deadline = anchor.seen + SYN_TRACK_TTL;
+        self.syns.retain(|entry| {
+            let deadline = entry.anchor.seen + SYN_TRACK_TTL;
             if now >= deadline {
                 return false;
             }
@@ -1242,10 +1378,25 @@ impl HoldTable {
             true
         });
         self.next_syn_expiry = next_expiry;
+        if self.syns.len() == previous_count {
+            return;
+        }
+        let reserve = initial_flow_reservation(SYN_TRACK_CAPACITY);
+        if self.syns.is_empty() {
+            self.syns = Vec::new();
+        } else if self.syns.capacity() > reserve && self.syns.len() <= self.syns.capacity() / 4 {
+            self.syns.shrink_to(self.syns.len().max(reserve));
+        }
+        if self.syns.len() < SYN_INDEX_THRESHOLD / 2 {
+            self.syn_lookup = None;
+        } else if let Some(index) = self.syn_lookup.as_mut() {
+            index.rebuild(&self.syns);
+        }
     }
 
     /// Удалить просроченные HTTP-запросы по таймеру сессий.
     pub fn expire_http_requests(&mut self, now: Instant) {
+        self.capture.release_idle_storage(now);
         if self.next_http_expiry.is_none_or(|deadline| now <= deadline) {
             return;
         }
@@ -1273,30 +1424,38 @@ impl HoldTable {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         let anchor = SynAnchor {
             key,
-            client,
+            client_is_low: client.address == key.low_address && client.port == key.low_port,
             sequence,
             generation: self.next_generation,
             seen: now,
-            syn_seen: now,
-            rtt: None,
-            server_sequence: None,
+            syn_ack: SynAck::Waiting { since: now },
             attempted: false,
             saw_hello: false,
             unassembled_reported: false,
             controller_probe,
-            r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence::new(
-                sequence.wrapping_add(1),
-            ),
+        };
+        let entry = SynEntry {
+            anchor,
+            http_requests: None,
         };
         if let Some(existing) = existing {
-            self.syns[existing] = anchor;
+            self.syns[existing] = entry;
             self.note_syn_expiry(now);
             Some(existing)
         } else if self.syns.len() < SYN_TRACK_CAPACITY {
-            let index = self.syns.len();
-            self.syns.push(anchor);
+            let position = self.syns.len();
+            self.syns.push(entry);
+            if let Some(index) = self.syn_lookup.as_mut() {
+                if self.syns.len() > index.slots.len() / 2 {
+                    index.rebuild(&self.syns);
+                } else {
+                    index.insert(position, &key);
+                }
+            } else if self.syns.len() == SYN_INDEX_THRESHOLD {
+                self.syn_lookup = Some(Box::new(SynIndex::new(&self.syns)));
+            }
             self.note_syn_expiry(now);
-            Some(index)
+            Some(position)
         } else {
             None
         }
@@ -1437,7 +1596,7 @@ impl HoldTable {
         {
             return None;
         }
-        let server_sequence = anchor.server_sequence?;
+        let server_sequence = anchor.server_sequence()?;
         let expected = flow
             .response_next
             .get_or_insert_with(|| server_sequence.wrapping_add(1));
@@ -1612,7 +1771,10 @@ impl HoldTable {
     }
 
     fn syn_index(&self, key: &TcpFlowKey) -> Option<usize> {
-        self.syns.iter().position(|anchor| anchor.key == *key)
+        match self.syn_lookup.as_deref() {
+            Some(index) => index.find(key, &self.syns),
+            None => self.syns.iter().position(|entry| entry.anchor.key == *key),
+        }
     }
 
     fn slot_index(&self, key: &TcpFlowKey) -> Option<usize> {
@@ -1663,12 +1825,26 @@ impl HoldTable {
 fn parse_tcp(
     packet: &[u8],
 ) -> Option<(PacketView, TcpSegmentView, TcpFlowKey, Endpoint, Endpoint)> {
+    let (view, tcp) = parse_tcp_headers(packet)?;
+    let (key, source, destination) = tcp_endpoints(&view, &tcp);
+    Some((view, tcp, key, source, destination))
+}
+
+fn parse_tcp_headers(packet: &[u8]) -> Option<(PacketView, TcpSegmentView)> {
     let view = PacketView::parse(packet)?;
-    if view.protocol != 6 || view.fragment & 0x3fff != 0 {
+    if !holdable_tcp(&view) {
         return None;
     }
     let tcp = view.tcp_segment(packet)?;
-    let key = TcpFlowKey::from_packet(packet)?;
+    Some((view, tcp))
+}
+
+fn holdable_tcp(view: &PacketView) -> bool {
+    view.protocol == 6 && view.fragment & 0x3fff == 0
+}
+
+fn tcp_endpoints(view: &PacketView, tcp: &TcpSegmentView) -> (TcpFlowKey, Endpoint, Endpoint) {
+    let key = TcpFlowKey::from_segment(view, tcp);
     let source = Endpoint {
         address: view.src,
         port: tcp.source_port,
@@ -1677,7 +1853,7 @@ fn parse_tcp(
         address: view.dst,
         port: tcp.destination_port,
     };
-    Some((view, tcp, key, source, destination))
+    (key, source, destination)
 }
 
 fn finish_http_response(
@@ -2098,6 +2274,49 @@ mod tests {
         hold.feed(6, &[], second_seen + SYN_TRACK_TTL, 0, true, false);
         assert!(hold.syns.is_empty());
         assert!(hold.next_syn_expiry.is_none());
+    }
+
+    #[test]
+    fn индекс_syn_якорей_сохраняет_потоки_после_удаления_просроченных() {
+        use super::{SYN_TRACK_TTL, parse_tcp};
+
+        let now = Instant::now();
+        let refreshed = now + Duration::from_secs(1);
+        let mut table = HoldTable::default();
+        let mut keys = Vec::new();
+        for id in 0..256 {
+            let syn = if id % 2 == 0 {
+                let mut packet = tcp_packet(1000 + id, 0x02, &[]);
+                packet[15] = id as u8;
+                packet
+            } else {
+                let mut packet = http_packet6(1000 + id, 0x02, &[]);
+                packet[23] = id as u8;
+                packet
+            };
+            let (_, _, key, source, destination) = parse_tcp(&syn).unwrap();
+            table.feed(id, &syn, now, 0, true, true);
+            if id >= 112 {
+                table.feed(id, &syn, refreshed, 0, true, true);
+            }
+            keys.push((key, source, destination));
+        }
+        assert!(table.syn_lookup.is_some());
+        table.expire_syn_anchors(now + SYN_TRACK_TTL);
+        for (id, (key, client, server)) in keys.iter().enumerate() {
+            let position = table.syn_index(key);
+            assert_eq!(position.is_some(), id >= 112);
+            if let Some(position) = position {
+                let entry = &table.syns[position];
+                assert!(entry.anchor.is_client(*client));
+                assert!(!entry.anchor.is_client(*server));
+                assert_eq!(entry.anchor.sequence, 1000 + id as u32);
+                assert!(entry.http_requests.is_none());
+            }
+        }
+        table.expire_syn_anchors(refreshed + SYN_TRACK_TTL);
+        assert_eq!(table.syns.capacity(), 0);
+        assert!(table.syn_lookup.is_none());
     }
 
     #[test]

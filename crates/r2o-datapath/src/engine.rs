@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::conntrack::{
     R2oConntrackBaseline, R2oConntrackObservation, R2oConntrackTuple, tuple_from_socket_addrs,
 };
-use crate::flow_capacity::R2oFlowCapacity;
+use crate::flow_capacity::{R2oFlowCapacity, push_flow_event};
 use crate::tcp_state::TcpWindows;
 
 const TCP_STALL_PACKET_BUDGET: u64 = 25;
@@ -56,10 +56,11 @@ struct TcpFlowKey {
 impl TcpFlowKey {
     fn from_packet(packet: &[u8]) -> Option<Self> {
         let view = PacketView::parse(packet)?;
-        if view.protocol != 6 {
-            return None;
-        }
         let tcp = view.tcp_segment(packet)?;
+        Some(Self::from_segment(&view, &tcp).0)
+    }
+
+    fn from_segment(view: &PacketView, tcp: &TcpSegmentView) -> (Self, bool) {
         let source = TcpEndpoint {
             address: view.src,
             port: tcp.source_port,
@@ -68,20 +69,22 @@ impl TcpFlowKey {
             address: view.dst,
             port: tcp.destination_port,
         };
-        Some(Self::from_endpoints(source, destination))
-    }
-
-    fn from_endpoints(source: TcpEndpoint, destination: TcpEndpoint) -> Self {
         if source.order_key() <= destination.order_key() {
-            Self {
-                low: source,
-                high: destination,
-            }
+            (
+                Self {
+                    low: source,
+                    high: destination,
+                },
+                true,
+            )
         } else {
-            Self {
-                low: destination,
-                high: source,
-            }
+            (
+                Self {
+                    low: destination,
+                    high: source,
+                },
+                false,
+            )
         }
     }
 
@@ -138,7 +141,7 @@ struct TcpSession {
     raw_server_seq: Option<u32>,
     receive_windows: Option<TcpWindows>,
     client_syn_window: u16,
-    initiator: TcpEndpoint,
+    client_is_low: bool,
     direction_known: bool,
     controller_probe: bool,
     r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence,
@@ -214,7 +217,7 @@ struct TcpSession {
 
 impl TcpSession {
     fn new(
-        initiator: TcpEndpoint,
+        client_is_low: bool,
         direction_known: bool,
         first_syn: Option<Instant>,
         now: Instant,
@@ -224,7 +227,7 @@ impl TcpSession {
             raw_server_seq: None,
             receive_windows: None,
             client_syn_window: 0,
-            initiator,
+            client_is_low,
             direction_known,
             controller_probe: false,
             r2o_http_requests: r2o_core::httpup::R2oHttpRequestSequence::default(),
@@ -290,9 +293,7 @@ impl TcpSession {
         }
     }
 
-    /// C `tcp_watch` (`session.c:3257-3261`): поток — кандидат на TCP-stall.
-    /// `proto == 6` неявен (таблица только TCP), `routed` проверяет
-    /// вызывающий по таблице маршрутов.
+    /// Кандидат на сверку счётчиков TCP после приветствия с SNI и ответа.
     fn r2o_tcp_watch(&self) -> bool {
         self.hello_has_sni
             && self.response_payload
@@ -300,6 +301,15 @@ impl TcpSession {
             && !self.controller_probe
             && self.pending_fin_at.is_none()
             && !self.stall_watch_off
+    }
+
+    #[cfg(target_os = "linux")]
+    fn r2o_stall_generation(&self) -> R2oTcpStallGeneration {
+        if self.raw_generation == 0 {
+            R2oTcpStallGeneration::Hello(self.hello_at)
+        } else {
+            R2oTcpStallGeneration::Syn(self.raw_generation)
+        }
     }
 }
 
@@ -328,7 +338,7 @@ fn tcp_silence_event(
     }
     Some(R2oTcpSilenceEvent {
         key: key.wire_key(),
-        client_is_low: session.initiator == key.low,
+        client_is_low: session.client_is_low,
         planned: session.plan_done,
         elapsed_ms: elapsed.as_millis().min(u128::from(u32::MAX)) as u32,
     })
@@ -465,6 +475,7 @@ struct TrackedTcpPacket {
 /// Ограниченное состояние потока для runtime-защит и очистки соединений.
 pub struct TcpSessions {
     flows: HashMap<TcpFlowKey, TcpSession>,
+
     raw_generation: u64,
     flow_capacity: R2oFlowCapacity,
     tcp_flow_refusals: u64,
@@ -519,19 +530,12 @@ impl TcpSessions {
     /// Создать таблицу TCP-потоков заданного размера с проверкой выделения памяти.
     pub fn try_with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
         let mut flows = HashMap::new();
-        flows.try_reserve(flow_capacity.slots())?;
-        let mut tcp_exchange_events = VecDeque::new();
-        tcp_exchange_events.try_reserve(flow_capacity.slots().saturating_mul(2))?;
-        let mut tcp_rst_events = VecDeque::new();
-        tcp_rst_events.try_reserve(flow_capacity.slots())?;
-        let mut tcp_repeat_events = VecDeque::new();
-        tcp_repeat_events.try_reserve(flow_capacity.slots())?;
-        let mut tcp_rst_cut_events = VecDeque::new();
-        tcp_rst_cut_events.try_reserve(flow_capacity.slots())?;
-        let mut tcp_silence_events = VecDeque::new();
-        tcp_silence_events.try_reserve(flow_capacity.slots())?;
+        flows.try_reserve(crate::flow_capacity::initial_flow_reservation(
+            flow_capacity.limit(),
+        ))?;
         Ok(Self {
             flows,
+
             raw_generation: 0,
             flow_capacity,
             tcp_flow_refusals: 0,
@@ -549,15 +553,15 @@ impl TcpSessions {
             tcp_hello_capture: CaptureTable::default(),
             r2o_reply_hidden: 0,
             r2o_tcp_rst_dropped: 0,
-            tcp_exchange_events,
+            tcp_exchange_events: VecDeque::new(),
             #[cfg(target_os = "linux")]
             client_tls: Default::default(),
-            tcp_rst_events,
-            tcp_repeat_events,
-            tcp_rst_cut_events,
+            tcp_rst_events: VecDeque::new(),
+            tcp_repeat_events: VecDeque::new(),
+            tcp_rst_cut_events: VecDeque::new(),
             fin_retry_events: VecDeque::new(),
             rst_after_app_events: VecDeque::new(),
-            tcp_silence_events,
+            tcp_silence_events: VecDeque::new(),
         })
     }
 
@@ -750,30 +754,8 @@ impl TcpSessions {
 
     /// Проверить, наблюдалось ли обратное TCP-рукопожатие для пакета.
     pub fn r2o_syn_ack_seen_for_packet(&self, packet: &[u8]) -> bool {
-        let Some(view) = PacketView::parse(packet).filter(|view| view.protocol == 6) else {
+        let Some(key) = TcpFlowKey::from_packet(packet) else {
             return false;
-        };
-        let Some(tcp) = view.tcp_segment(packet) else {
-            return false;
-        };
-        let source = TcpEndpoint {
-            address: view.src,
-            port: tcp.source_port,
-        };
-        let destination = TcpEndpoint {
-            address: view.dst,
-            port: tcp.destination_port,
-        };
-        let key = if source.order_key() <= destination.order_key() {
-            TcpFlowKey {
-                low: source,
-                high: destination,
-            }
-        } else {
-            TcpFlowKey {
-                low: destination,
-                high: source,
-            }
         };
         self.flows
             .get(&key)
@@ -781,16 +763,15 @@ impl TcpSessions {
     }
 
     pub fn record_first_sequence(&self, packet: &[u8]) -> Option<u32> {
-        let key = TcpFlowKey::from_packet(packet)?;
-        let session = self.flows.get(&key)?;
         let view = PacketView::parse(packet)?;
         let tcp = view.tcp_segment(packet)?;
+        let (key, source_is_low) = TcpFlowKey::from_segment(&view, &tcp);
+        let session = self.flows.get(&key)?;
         if session.damaged
             || session.plan_done
             || session.r2o_execution_pending
             || session.forward_data_packets != 0
-            || session.initiator.address != view.src
-            || session.initiator.port != tcp.source_port
+            || session.client_is_low != source_is_low
             || !session.reverse_syn_ack_seen
             || session.raw_server_seq != Some(tcp.acknowledgment)
         {
@@ -950,23 +931,49 @@ impl TcpSessions {
     }
 
     pub fn take_tcp_exchange_events(&mut self) -> Vec<R2oTcpExchangeEvent> {
-        self.tcp_exchange_events.drain(..).collect()
+        self.drain_tcp_exchange_events().collect()
+    }
+
+    pub fn drain_tcp_exchange_events(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = R2oTcpExchangeEvent> + '_ {
+        self.tcp_exchange_events.drain(..)
     }
 
     pub fn take_tcp_rst_events(&mut self) -> Vec<R2oTcpRstEvent> {
-        self.tcp_rst_events.drain(..).collect()
+        self.drain_tcp_rst_events().collect()
+    }
+
+    pub fn drain_tcp_rst_events(&mut self) -> impl ExactSizeIterator<Item = R2oTcpRstEvent> + '_ {
+        self.tcp_rst_events.drain(..)
     }
 
     pub fn take_tcp_repeat_events(&mut self) -> Vec<R2oTcpRepeatEvent> {
-        self.tcp_repeat_events.drain(..).collect()
+        self.drain_tcp_repeat_events().collect()
+    }
+
+    pub fn drain_tcp_repeat_events(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = R2oTcpRepeatEvent> + '_ {
+        self.tcp_repeat_events.drain(..)
     }
 
     pub fn take_tcp_rst_cut_events(&mut self) -> Vec<R2oTcpRstCutEvent> {
-        self.tcp_rst_cut_events.drain(..).collect()
+        self.drain_tcp_rst_cut_events().collect()
+    }
+
+    pub fn drain_tcp_rst_cut_events(
+        &mut self,
+    ) -> impl ExactSizeIterator<Item = R2oTcpRstCutEvent> + '_ {
+        self.tcp_rst_cut_events.drain(..)
     }
 
     pub fn take_tcp_silence_events(&mut self) -> Vec<R2oTcpSilenceEvent> {
         self.tcp_silence_events.drain(..).collect()
+    }
+
+    pub fn pop_tcp_silence_event(&mut self) -> Option<R2oTcpSilenceEvent> {
+        self.tcp_silence_events.pop_front()
     }
 
     pub fn mark_plan_done(&mut self, key: &[u8; KEY_LEN]) {
@@ -1013,9 +1020,17 @@ impl TcpSessions {
 
     /// Проверить, испорчено ли текущее поколение TCP-потока.
     pub fn r2o_is_damaged_packet(&self, packet: &[u8]) -> bool {
-        TcpFlowKey::from_packet(packet)
-            .and_then(|key| self.flows.get(&key))
-            .is_some_and(|session| session.damaged)
+        TcpFlowKey::from_packet(packet).is_some_and(|key| self.r2o_is_damaged_flow(&key))
+    }
+
+    /// Использует уже разобранный TCP-сегмент при проверке поколения потока.
+    pub fn r2o_is_damaged_segment(&self, view: &PacketView, tcp: &TcpSegmentView) -> bool {
+        let (key, _) = TcpFlowKey::from_segment(view, tcp);
+        self.r2o_is_damaged_flow(&key)
+    }
+
+    fn r2o_is_damaged_flow(&self, key: &TcpFlowKey) -> bool {
+        self.flows.get(key).is_some_and(|session| session.damaged)
     }
 
     /// Проверить, что отложенная посылка относится к активному исполнению.
@@ -1190,6 +1205,8 @@ impl TcpSessions {
             }
             keep
         });
+        self.tcp_hello_capture.release_idle_storage(now);
+        crate::flow_capacity::release_sparse_flow_table(&mut self.flows);
         before - self.flows.len()
     }
 
@@ -1203,6 +1220,10 @@ impl TcpSessions {
             session.fin_retry_queued = false;
             session.fin_retry_reported = true;
         }
+    }
+
+    pub fn has_pending_event_retries(&self) -> bool {
+        !self.fin_retry_events.is_empty() || !self.rst_after_app_events.is_empty()
     }
 
     pub fn rst_after_app_candidates(&self) -> Vec<R2oTcpRstAfterAppEvent> {
@@ -1245,19 +1266,17 @@ impl TcpSessions {
                 if !session.r2o_tcp_watch() {
                     return None;
                 }
-                let server = if session.initiator == key.low {
-                    key.high
+                let (client, server) = if session.client_is_low {
+                    (key.low, key.high)
                 } else {
-                    key.low
+                    (key.high, key.low)
                 };
-                let client_addr = SocketAddr::new(
-                    session.initiator.address.as_ip_addr(),
-                    session.initiator.port,
-                );
+                let client_addr = SocketAddr::new(client.address.as_ip_addr(), client.port);
                 let server_addr = SocketAddr::new(server.address.as_ip_addr(), server.port);
                 Some(R2oTcpStallProbe {
                     key: *key,
                     tuple: tuple_from_socket_addrs(client_addr, server_addr)?,
+                    generation: session.r2o_stall_generation(),
                 })
             })
             .collect()
@@ -1292,7 +1311,7 @@ impl TcpSessions {
     ) -> Option<R2oTcpStallEvent> {
         let flow_key = probe.key;
         let session = self.flows.get_mut(&flow_key)?;
-        if !session.r2o_tcp_watch() {
+        if session.r2o_stall_generation() != probe.generation || !session.r2o_tcp_watch() {
             return None;
         }
         let Some(sample) = observation else {
@@ -1351,7 +1370,7 @@ impl TcpSessions {
         }
         Some(R2oTcpStallEvent {
             key: flow_key.wire_key(),
-            client_is_low: session.initiator == flow_key.low,
+            client_is_low: session.client_is_low,
             elapsed_ms: elapsed.as_millis().min(u128::from(u32::MAX)) as u32,
             // C `suspect_num`: num капается до UINT16_MAX.
             estimated_packets: estimate.min(u64::from(u16::MAX)) as u32,
@@ -1391,15 +1410,8 @@ impl TcpSessions {
         now: Instant,
         controller_probe: bool,
     ) -> Option<TrackedTcpPacket> {
-        let source = TcpEndpoint {
-            address: view.src,
-            port: tcp.source_port,
-        };
-        let destination = TcpEndpoint {
-            address: view.dst,
-            port: tcp.destination_port,
-        };
-        let key = TcpFlowKey::from_endpoints(source, destination);
+        let (key, source_is_low) = TcpFlowKey::from_segment(view, tcp);
+        let destination_is_low = || !source_is_low || key.low == key.high;
         let syn = tcp.flags & 0x02 != 0;
         let ack = tcp.flags & 0x10 != 0;
         let rst = tcp.flags & 0x04 != 0;
@@ -1409,17 +1421,27 @@ impl TcpSessions {
         }
         let new_connection = syn && !ack;
         let payload = packet.get(tcp.payload.clone()).unwrap_or_default();
+        let len = self.flows.len();
+        let limit = self.flow_capacity.limit();
+        if len < limit
+            && len == self.flows.capacity()
+            && !self.flows.contains_key(&key)
+            && !crate::flow_capacity::try_grow_flow_table(&mut self.flows, limit)
+        {
+            self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
+            return None;
+        }
 
-        if new_connection {
+        let session = if new_connection {
             if self.flows.get(&key).is_some_and(|session| {
-                session.initiator == source
+                session.client_is_low == source_is_low
                     && session.first_syn.is_some()
                     && session.capture_anchor == Some(tcp.sequence.wrapping_add(1))
             }) {
                 return None;
             }
-            let capture_key = crate::capture::TcpFlowKey::from_packet(packet)?;
-            if !self.flows.contains_key(&key) && self.flows.len() >= self.flow_capacity.limit() {
+            let capture_key = crate::capture::TcpFlowKey::from_segment(view, tcp);
+            if len >= limit && !self.flows.contains_key(&key) {
                 self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
                 return None;
             }
@@ -1437,7 +1459,7 @@ impl TcpSessions {
                 self.client_tls
                     .retire(previous.client_tls_slot, previous.raw_generation);
             }
-            let mut session = TcpSession::new(source, true, Some(now), now);
+            let mut session = TcpSession::new(source_is_low, true, Some(now), now);
             self.raw_generation = self.raw_generation.wrapping_add(1).max(1);
             session.raw_generation = self.raw_generation;
             session.capture_anchor = Some(tcp.sequence.wrapping_add(1));
@@ -1447,20 +1469,27 @@ impl TcpSessions {
             session.client_offered_tcp_timestamps =
                 Some(crate::capture::tcp_timestamp_option_present(syn_options));
             session.client_tcp_options = Some(syn_options[..syn_options.len().min(40)].to_vec());
-            if destination.port == 80 {
+            if tcp.destination_port == 80 {
                 session.r2o_http_requests =
                     r2o_core::httpup::R2oHttpRequestSequence::new(tcp.sequence.wrapping_add(1));
             }
-            self.flows.insert(key, session);
-        } else if !self.flows.contains_key(&key) {
-            if self.flows.len() >= self.flow_capacity.limit() {
+            self.flows.entry(key).insert_entry(session).into_mut()
+        } else if len >= limit {
+            let Some(session) = self.flows.get_mut(&key) else {
                 self.tcp_flow_refusals = self.tcp_flow_refusals.wrapping_add(1);
                 return None;
-            }
-            let initiator = if syn && ack { destination } else { source };
-            self.flows
-                .insert(key, TcpSession::new(initiator, syn && ack, None, now));
-        }
+            };
+            session
+        } else {
+            self.flows.entry(key).or_insert_with(|| {
+                let client_is_low = if syn && ack {
+                    destination_is_low()
+                } else {
+                    source_is_low
+                };
+                TcpSession::new(client_is_low, syn && ack, None, now)
+            })
+        };
 
         let r2o_tcp_hello_flows = &mut self.r2o_tcp_hello_flows;
         let r2o_tcp_hellos_with_sni = &mut self.r2o_tcp_hellos_with_sni;
@@ -1468,10 +1497,9 @@ impl TcpSessions {
         let tcp_hello_capture = &mut self.tcp_hello_capture;
         let r2o_reply_hidden = &mut self.r2o_reply_hidden;
         let r2o_tcp_rst_dropped = &mut self.r2o_tcp_rst_dropped;
-        let session = self.flows.get_mut(&key)?;
         let mut received = payload;
         let mut close = rst || fin;
-        let reverse = source != session.initiator;
+        let reverse = source_is_low != session.client_is_low;
         if let Some(windows) = &mut session.receive_windows {
             if syn {
                 return None;
@@ -1511,10 +1539,10 @@ impl TcpSessions {
         let reverse_packets_after_hello_before_packet = session.reverse_packets_after_hello;
         let reverse_ttl_before_packet = session.reverse_ttl;
         if syn && ack && !session.direction_known {
-            session.initiator = destination;
+            session.client_is_low = destination_is_low();
             session.direction_known = true;
         }
-        let reverse_before_hello = source != session.initiator;
+        let reverse_before_hello = source_is_low != session.client_is_low;
         let forward_packet_count_before_hello = if session.direction_known {
             session
                 .metrics
@@ -1545,7 +1573,7 @@ impl TcpSessions {
         let tls_is_client_hello = hello.is_some();
         if let Some(hello) = hello {
             if !session.direction_known {
-                if source != session.initiator {
+                if reverse_before_hello {
                     std::mem::swap(
                         &mut session.metrics.forward_packets,
                         &mut session.metrics.reverse_packets,
@@ -1562,7 +1590,7 @@ impl TcpSessions {
                     session.reverse_ttl = None;
                     session.reverse_rst = false;
                 }
-                session.initiator = source;
+                session.client_is_low = source_is_low;
                 session.direction_known = true;
             }
             session.hello_at = Some(now);
@@ -1599,9 +1627,9 @@ impl TcpSessions {
                 0
             };
         }
-        let reverse = source != session.initiator;
+        let reverse = source_is_low != session.client_is_low;
         if fin || rst {
-            let capture_key = crate::capture::TcpFlowKey::from_packet(packet)?;
+            let capture_key = crate::capture::TcpFlowKey::from_segment(view, tcp);
             tcp_hello_capture.forget(&capture_key);
             session.hello_capture_done = true;
         } else if !reverse
@@ -1610,7 +1638,7 @@ impl TcpSessions {
             && view.fragment & 0x3fff == 0
             && !payload.is_empty()
         {
-            let capture_key = crate::capture::TcpFlowKey::from_packet(packet)?;
+            let capture_key = crate::capture::TcpFlowKey::from_segment(view, tcp);
             let generation = u64::from(session.capture_anchor.unwrap_or_default());
             let capture_result = tcp_hello_capture.feed_with_visibility(
                 capture_key,
@@ -1743,11 +1771,11 @@ impl TcpSessions {
                     };
                     if !controller_probe {
                         self.session_exchanges = self.session_exchanges.saturating_add(1);
-                        if self.tcp_exchange_events.len()
-                            < self.flow_capacity.slots().saturating_mul(2)
-                        {
-                            self.tcp_exchange_events.push_back(event);
-                        }
+                        push_flow_event(
+                            &mut self.tcp_exchange_events,
+                            event,
+                            self.flow_capacity.slots().saturating_mul(2),
+                        );
                     }
                 }
             }
@@ -1777,7 +1805,7 @@ impl TcpSessions {
             if session.hello_repeats >= 2 {
                 repeat_event = Some(R2oTcpRepeatEvent {
                     key: key.wire_key(),
-                    client_is_low: session.initiator == key.low,
+                    client_is_low: session.client_is_low,
                     planned: session.plan_done,
                 });
             }
@@ -1830,7 +1858,7 @@ impl TcpSessions {
                 server_hello: session.reverse_server_hello,
                 planned: if session.plan_done { 1 } else { 2 },
                 client_shape: session.client_shape,
-                client_is_low: session.initiator == key.low,
+                client_is_low: session.client_is_low,
             });
         }
         if !controller_probe
@@ -1852,7 +1880,7 @@ impl TcpSessions {
                 server_hello: session.reverse_server_hello,
                 planned: if session.plan_done { 1 } else { 2 },
                 client_shape: session.client_shape,
-                client_is_low: session.initiator == key.low,
+                client_is_low: session.client_is_low,
             });
         }
         if !controller_probe
@@ -1868,7 +1896,7 @@ impl TcpSessions {
         {
             rst_after_app_event = Some(R2oTcpRstAfterAppEvent {
                 key: key.wire_key(),
-                client_is_low: session.initiator == key.low,
+                client_is_low: session.client_is_low,
                 planned: session.plan_done,
             });
         }
@@ -1896,7 +1924,7 @@ impl TcpSessions {
                     if !session.fin_retry_reported && !session.fin_retry_queued {
                         fin_retry_event = Some(R2oTcpFinRetryEvent {
                             key: key.wire_key(),
-                            client_is_low: session.initiator == key.low,
+                            client_is_low: session.client_is_low,
                             planned: session.plan_done,
                         });
                     }
@@ -1946,24 +1974,27 @@ impl TcpSessions {
                 session.rst_after_app_reported = true;
             }
         }
-        if !controller_probe
-            && let Some(event) = rst_event
-            && self.tcp_rst_events.len() < self.flow_capacity.slots()
-        {
-            self.tcp_rst_events.push_back(event);
+        if !controller_probe && let Some(event) = rst_event {
+            push_flow_event(&mut self.tcp_rst_events, event, self.flow_capacity.slots());
         }
         if !controller_probe
             && let Some(event) = repeat_event
-            && self.tcp_repeat_events.len() < self.flow_capacity.slots()
+            && push_flow_event(
+                &mut self.tcp_repeat_events,
+                event,
+                self.flow_capacity.slots(),
+            )
         {
-            self.tcp_repeat_events.push_back(event);
             session.repeat_reported = true;
         }
         if !controller_probe
             && let Some(event) = rst_cut_event
-            && self.tcp_rst_cut_events.len() < self.flow_capacity.slots()
+            && push_flow_event(
+                &mut self.tcp_rst_cut_events,
+                event,
+                self.flow_capacity.slots(),
+            )
         {
-            self.tcp_rst_cut_events.push_back(event);
             session.rst_cut_reported = true;
         }
         if ((rst && close) || fin)
@@ -1971,9 +2002,11 @@ impl TcpSessions {
             && let Some(event) = tcp_silence_event(&key, session, now)
         {
             session.silence_reported = true;
-            if self.tcp_silence_events.len() < self.flow_capacity.slots() {
-                self.tcp_silence_events.push_back(event);
-            }
+            push_flow_event(
+                &mut self.tcp_silence_events,
+                event,
+                self.flow_capacity.slots(),
+            );
         }
         Some(TrackedTcpPacket {
             key,
@@ -2008,9 +2041,9 @@ pub struct RawTcpContext {
 
 impl TcpSessions {
     pub fn raw_context(&self, packet: &[u8]) -> Option<RawTcpContext> {
-        let key = TcpFlowKey::from_packet(packet)?;
         let view = PacketView::parse(packet)?;
         let tcp = view.tcp_segment(packet)?;
+        let (key, source_is_low) = TcpFlowKey::from_segment(&view, &tcp);
         let session = self.flows.get(&key)?;
         if session.raw_generation == 0
             || !session.reverse_syn_ack_seen
@@ -2022,9 +2055,8 @@ impl TcpSessions {
         Some(RawTcpContext {
             key: key.wire_key(),
             generation: session.raw_generation,
-            client_is_low: session.initiator == key.low,
-            reverse: session.initiator.address != view.src
-                || session.initiator.port != tcp.source_port,
+            client_is_low: session.client_is_low,
+            reverse: session.client_is_low != source_is_low,
             first_seq: session.capture_anchor?,
             server_seq: session.raw_server_seq?,
             forward_seen: session.forward_data_packets,
@@ -2045,9 +2077,17 @@ fn fin_retry_window(rtt: Option<Duration>) -> Duration {
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum R2oTcpStallGeneration {
+    Syn(u64),
+    Hello(Option<Instant>),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oTcpStallProbe {
     key: TcpFlowKey,
     pub tuple: R2oConntrackTuple,
+    generation: R2oTcpStallGeneration,
 }
 
 #[cfg(target_os = "linux")]
@@ -3335,8 +3375,8 @@ pub fn r2o_session_with_sni(
 #[cfg(test)]
 mod tests {
     use super::{
-        KEY_LEN, PacketDecision, R2O_QUIC_MAX_DGRAM, R2oTcpFlowMetrics, TcpEndpoint, TcpFlowKey,
-        TcpSession, TcpSessions, decide, decide_with_session, decide_with_session_mtu,
+        KEY_LEN, PacketDecision, R2O_QUIC_MAX_DGRAM, R2oTcpFlowMetrics, TcpFlowKey, TcpSession,
+        TcpSessions, decide, decide_with_session, decide_with_session_mtu,
         decide_with_session_probe, tcp_plan_input, validate_runtime_plan,
     };
     #[cfg(target_os = "linux")]
@@ -3449,6 +3489,16 @@ mod tests {
         session.saw_reverse_rst = false;
         session.controller_probe = true;
         assert!(super::tcp_silence_event(&key, session, deadline).is_none());
+    }
+
+    #[test]
+    fn tcp_uses_forward_direction_for_equal_endpoints_even_when_syn_ack_arrives_first() {
+        let endpoint = ([192, 0, 2, 1], 40_000);
+        let packet = ipv4_tcp_packet(endpoint, endpoint, 0x12, 64, 1, &[]);
+        let mut sessions = TcpSessions::default();
+        let tracked = sessions.track_packet(&packet, Instant::now()).unwrap();
+        assert!(!tracked.reverse);
+        assert!(sessions.flows[&tracked.key].client_is_low);
     }
 
     #[test]
@@ -5012,15 +5062,7 @@ mod tests {
         // 0 — нет SNI, 1 — нет payload, 2 — suspected, 3 — probe,
         // 4 — pending_fin, 5 — tcp_watch_off.
         for mask in 0_u32..64 {
-            let mut session = TcpSession::new(
-                TcpEndpoint {
-                    address: r2o_core::addr::Address::parse("192.0.2.1").unwrap(),
-                    port: 40_000,
-                },
-                true,
-                None,
-                Instant::now(),
-            );
+            let mut session = TcpSession::new(true, true, None, Instant::now());
             session.hello_has_sni = mask & 1 == 0;
             session.response_payload = mask & 2 == 0;
             session.suspect_counted = mask & 4 != 0;
@@ -5486,6 +5528,52 @@ mod tests {
         sessions.flows.get_mut(&key).unwrap().controller_probe = false;
         sessions.flows.get_mut(&key).unwrap().stall_watch_off = true;
         assert!(sessions.tcp_stall_candidates().is_empty(), "tcp_watch_off");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_отложенная_сверка_пропускает_повторно_занятый_кортеж() {
+        let client = ([192, 0, 2, 10], 53_123);
+        let server = ([198, 51, 100, 20], 443);
+        let now = Instant::now();
+        let open = |sessions: &mut TcpSessions, sequence, at| {
+            sessions.track_packet(&ipv4_tcp_packet(client, server, 2, 64, sequence, &[]), at);
+            sessions.track_packet(
+                &ipv4_tcp_packet(server, client, 0x12, 64, 900, &[]),
+                at + Duration::from_millis(10),
+            );
+            sessions.track_packet(
+                &ipv4_tcp_packet(
+                    client,
+                    server,
+                    0x18,
+                    64,
+                    sequence + 1,
+                    &client_hello_with_sni(),
+                ),
+                at + Duration::from_millis(20),
+            );
+            sessions.track_packet(
+                &ipv4_tcp_packet(server, client, 0x18, 64, 901, b"reply"),
+                at + Duration::from_millis(30),
+            );
+            sessions.tcp_stall_candidates().pop().unwrap()
+        };
+        let mut sessions = TcpSessions::default();
+        let first = open(&mut sessions, 700, now);
+        let next = now + Duration::from_secs(1);
+        let second = open(&mut sessions, 1700, next);
+        assert_eq!(first.tuple, second.tuple);
+        let info = R2oConntrackInfo {
+            original_packets: 10,
+            reply_packets: 2,
+            tcp_state: Some(3),
+        };
+        let at = next + Duration::from_millis(100);
+        assert!(sessions.update_tcp_stall(at, &first, info).is_none());
+        assert!(sessions.flows[&second.key].conntrack_baseline.is_none());
+        assert!(sessions.update_tcp_stall(at, &second, info).is_none());
+        assert!(sessions.flows[&second.key].conntrack_baseline.is_some());
     }
 
     #[test]
