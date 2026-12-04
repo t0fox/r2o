@@ -4,12 +4,12 @@ use crate::catalog::{
 };
 use crate::discovery::generated_recipe::GeneratedRecipe;
 use crate::discovery::outcomes::{
-    Diagnostics, FamilyHistory, GREASE_HISTORY_SHAPE, HistorySnapshot, Outcomes, PlanFamily,
-    ProbeScope, plan_key, program_key,
+    Diagnostics, FamilyHistory, FamilyOutcomes, GREASE_HISTORY_SHAPE, HistorySnapshot, Outcomes,
+    PlanFamily, ProbeScope, plan_key, program_key,
 };
-use crate::discovery::plan_model::{PlanModel, decode_tag};
+use crate::discovery::plan_model::{DecodedModel, PlanModel, decode_tag};
 use r2o_core::live_index::{END_BYTES, LEGACY_STATUS_MAX, LiveIndex};
-use serde::{Serialize, Serializer};
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, hash_map::RandomState};
@@ -722,7 +722,7 @@ impl<C: Borrow<Catalog>> LiveSnapshot<C> {
         dns_source_status: Value,
     ) -> Result<Vec<u8>, CatalogError> {
         self.encode_rows(
-            prepare_recipes(catalog, experience, &mut RecipeCatalogCache::default()),
+            prepare_recipes(catalog, &experience, &mut RecipeCatalogCache::default()),
             dns_source_status,
         )
     }
@@ -1054,7 +1054,7 @@ impl ExperienceSnapshot {
     pub fn into_json(self, catalog: &Catalog) -> Value {
         serde_json::to_value(prepare_recipes(
             catalog,
-            self,
+            &self,
             &mut RecipeCatalogCache::default(),
         ))
         .expect("serializable panel experience")
@@ -1065,9 +1065,9 @@ impl ExperienceSnapshot {
 #[derive(Serialize)]
 struct PreparedRecipes<'a> {
     active_bindings: usize,
-    diagnostics: Value,
+    diagnostics: PanelDiagnostics<'a>,
     ech_bindings: usize,
-    families: Vec<RecipeFamilyRow>,
+    families: Vec<RecipeFamilyRow<'a>>,
     fresh_recipes: usize,
     history: Vec<HistoryRow<'a>>,
     history_records: usize,
@@ -1088,7 +1088,7 @@ struct PreparedRecipes<'a> {
 }
 
 #[derive(Serialize)]
-struct RecipeFamilyRow {
+struct RecipeFamilyRow<'a> {
     bindings: usize,
     ech_bindings: usize,
     family: &'static str,
@@ -1098,7 +1098,7 @@ struct RecipeFamilyRow {
     history_orphan: usize,
     history_ranking: Option<bool>,
     history_source: Option<FamilyHistory>,
-    outcomes: Option<Value>,
+    outcomes: Option<&'a FamilyOutcomes>,
     plans: usize,
     plans_without_history: usize,
     recipe_rows: usize,
@@ -1114,7 +1114,7 @@ struct HistoryRow<'a> {
     family: Option<&'static str>,
     family_source: Option<&'static str>,
     last_reject_at: Option<u64>,
-    model: Option<Value>,
+    model: Option<DecodedModel>,
     plan_enabled: Option<bool>,
     plan_family: Option<PlanFamily>,
     plan_hash: HexId,
@@ -1293,14 +1293,14 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
 
 fn prepare_recipes<'a>(
     catalog: &'a Catalog,
-    snapshot: ExperienceSnapshot,
+    snapshot: &'a ExperienceSnapshot,
     cache: &mut RecipeCatalogCache,
 ) -> PreparedRecipes<'a> {
     let ExperienceSnapshot {
         history: history_snapshots,
         diagnostics,
     } = snapshot;
-    let mut totals = cache.prepare(catalog, &history_snapshots);
+    let mut totals = cache.prepare(catalog, history_snapshots);
     let families = &mut totals.families;
 
     let mut plans_with_history = HashSet::new();
@@ -1375,7 +1375,7 @@ fn prepare_recipes<'a>(
                 None
             },
             last_reject_at,
-            model: decoded.and_then(|model| serde_json::to_value(model).ok()),
+            model: decoded,
             plan_enabled,
             plan_family: family,
             plan_hash,
@@ -1474,7 +1474,7 @@ fn prepare_recipes<'a>(
                 history_orphan: stats.history_orphan,
                 history_ranking: family.map(PlanFamily::history_ranks_plans),
                 history_source: family.map(PlanFamily::history),
-                outcomes: observed.and_then(|counts| serde_json::to_value(counts).ok()),
+                outcomes: observed,
                 plans: stats.plans,
                 plans_without_history: stats.plans_without_history,
                 recipe_rows: stats.recipe_rows,
@@ -1516,7 +1516,7 @@ fn prepare_recipes<'a>(
     };
     PreparedRecipes {
         active_bindings: totals.active_bindings,
-        diagnostics: panel_diagnostics(&diagnostics),
+        diagnostics: PanelDiagnostics(diagnostics),
         ech_bindings: totals.ech_bindings,
         families: family_rows,
         fresh_recipes: fresh.len(),
@@ -1574,70 +1574,64 @@ fn recipes_without_rows(state: &str) -> Value {
     })
 }
 
-fn panel_diagnostics(d: &Diagnostics) -> Value {
-    let events = [
-        d.application,
-        d.handshake,
-        d.transport_ack,
-        d.protocol_response,
-        d.transport_rejected,
-        d.rejected,
-        d.unknown,
-        d.local_error,
-        d.cancelled,
-    ]
-    .into_iter()
-    .fold(0_u64, |sum, value| sum.saturating_add(value));
-    json!({
-        "events": events,
-        "application": d.application,
-        "handshake": d.handshake,
-        "transport_ack": d.transport_ack,
-        "protocol_response": d.protocol_response,
-        "transport_rejected": d.transport_rejected,
-        "rejected": d.rejected,
-        "unknown": d.unknown,
-        "local_error": d.local_error,
-        "cancelled": d.cancelled,
-        "applied": d.applied,
-        "transport_established": d.transport_established,
-        "probes": d.charged_probes,
-        "ranked_searches": d.ranked_searches,
-        "changed_first": d.changed_first,
-        "last_result": d.last_result,
-        "last_family": d.last_family,
-        "last_found_family": d.last_found_family,
-        "recipe_lookups": d.recipe.lookups,
-        "recipe_selected": d.recipe.selected,
-        "recipe_load_errors": u64::from(d.recipe.invalid_snapshots)
+struct PanelDiagnostics<'a>(&'a Diagnostics);
+
+impl Serialize for PanelDiagnostics<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let d = self.0;
+        let events = [
+            d.application,
+            d.handshake,
+            d.transport_ack,
+            d.protocol_response,
+            d.transport_rejected,
+            d.rejected,
+            d.unknown,
+            d.local_error,
+            d.cancelled,
+        ]
+        .into_iter()
+        .fold(0_u64, u64::saturating_add);
+        let recipe_load_errors = u64::from(d.recipe.invalid_snapshots)
             + u64::from(d.recipe.invalid_descriptors)
             + u64::from(d.recipe.excess_snapshots)
-            + u64::from(d.recipe.duplicate_snapshots),
-        "history_saves": d.saves,
-        "history_save_errors": d.save_errors,
-        "recipe_last_rows": d.recipe.last_rows,
-        "recipe_last_candidates": d.recipe.last_candidates,
-        "recipe_last_applicable": d.recipe.last_applicable,
-        "recipe_last_rejection": d.recipe.last_rejection,
-        "recipe_rejections": {
-            "empty": d.recipe.rejections.empty,
-            "unknown_route": d.recipe.rejections.unknown_route,
-            "incompatible_scope": d.recipe.rejections.incompatible_scope,
-            "no_fresh_success": d.recipe.rejections.no_fresh_success,
-            "negative_evidence": d.recipe.rejections.negative_evidence,
-            "inapplicable": d.recipe.rejections.inapplicable,
-        },
-        "recipe_skipped": {
-            "unsupported_family": d.recipe_skipped.unsupported_family,
-            "missing_client_hello": d.recipe_skipped.missing_client_hello,
-            "invalid_descriptor": d.recipe_skipped.invalid_descriptor,
-            "inapplicable_scope": d.recipe_skipped.inapplicable_scope,
-            "unsupported_tls_mode": d.recipe_skipped.unsupported_tls_mode,
-            "insufficient_evidence": d.recipe_skipped.insufficient_evidence,
-        },
-        "tls_evidence": d.tls_evidence,
-        "last_recipe_skip": d.last_recipe_skip,
-    })
+            + u64::from(d.recipe.duplicate_snapshots);
+
+        // Порядок совпадает с прежним объектом serde_json::Value.
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("application", &d.application)?;
+        map.serialize_entry("applied", &d.applied)?;
+        map.serialize_entry("cancelled", &d.cancelled)?;
+        map.serialize_entry("changed_first", &d.changed_first)?;
+        map.serialize_entry("events", &events)?;
+        map.serialize_entry("handshake", &d.handshake)?;
+        map.serialize_entry("history_save_errors", &d.save_errors)?;
+        map.serialize_entry("history_saves", &d.saves)?;
+        map.serialize_entry("last_family", &d.last_family)?;
+        map.serialize_entry("last_found_family", &d.last_found_family)?;
+        map.serialize_entry("last_recipe_skip", &d.last_recipe_skip)?;
+        map.serialize_entry("last_result", &d.last_result)?;
+        map.serialize_entry("local_error", &d.local_error)?;
+        map.serialize_entry("probes", &d.charged_probes)?;
+        map.serialize_entry("protocol_response", &d.protocol_response)?;
+        map.serialize_entry("ranked_searches", &d.ranked_searches)?;
+        map.serialize_entry("recipe_last_applicable", &d.recipe.last_applicable)?;
+        map.serialize_entry("recipe_last_candidates", &d.recipe.last_candidates)?;
+        map.serialize_entry("recipe_last_rejection", &d.recipe.last_rejection)?;
+        map.serialize_entry("recipe_last_rows", &d.recipe.last_rows)?;
+        map.serialize_entry("recipe_load_errors", &recipe_load_errors)?;
+        map.serialize_entry("recipe_lookups", &d.recipe.lookups)?;
+        map.serialize_entry("recipe_rejections", &d.recipe.rejections)?;
+        map.serialize_entry("recipe_selected", &d.recipe.selected)?;
+        map.serialize_entry("recipe_skipped", &d.recipe_skipped)?;
+        map.serialize_entry("rejected", &d.rejected)?;
+        map.serialize_entry("tls_evidence", &d.tls_evidence)?;
+        map.serialize_entry("transport_ack", &d.transport_ack)?;
+        map.serialize_entry("transport_established", &d.transport_established)?;
+        map.serialize_entry("transport_rejected", &d.transport_rejected)?;
+        map.serialize_entry("unknown", &d.unknown)?;
+        map.end()
+    }
 }
 
 /// C `write_live_dns_services` (`core/sched.c:6652-6745`). Task-ячейка имеет
@@ -1972,7 +1966,7 @@ impl PendingLiveSnapshot {
             Some(experience) => write_live_document(
                 file,
                 &self.snapshot,
-                prepare_recipes(&self.snapshot.catalog, experience, recipe_catalog),
+                prepare_recipes(&self.snapshot.catalog, &experience, recipe_catalog),
                 self.dns_source_status,
                 boxes_revision,
                 source,
@@ -2093,16 +2087,26 @@ fn write_live_document(
         write_live_boxes(file, &mut buffer, &snapshot.catalog)?;
     }
     let tail_start = file.stream_position().map_err(snapshot_write_error)?;
-    append_live_json(
-        &mut buffer,
-        &LiveSnapshotTail {
-            status: &snapshot.status,
-            recipes,
-            dns_source_status,
-        },
-    )?;
-    buffer[0] = b',';
-    let legacy_bytes = tail_start + buffer.len() as u64;
+    drop(buffer);
+    {
+        let mut tail = io::BufWriter::with_capacity(LIVE_BUFFER_BYTES, &mut *file);
+        serde_json::to_writer(
+            &mut tail,
+            &LiveSnapshotTail {
+                status: &snapshot.status,
+                recipes,
+                dns_source_status,
+            },
+        )
+        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
+        tail.flush().map_err(snapshot_write_error)?;
+    }
+    let legacy_bytes = file.stream_position().map_err(snapshot_write_error)?;
+    // Перед публикацией заменяем начальную скобку хвоста на запятую,
+    // чтобы объединить его поля с заголовком и каталогом.
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(snapshot_write_error)?;
+    file.write_all(b",").map_err(snapshot_write_error)?;
     let limit = LEGACY_STATUS_MAX as u64;
     let index = LiveIndex {
         head_end,
@@ -2111,10 +2115,14 @@ fn write_live_document(
     };
     // Снимок на границе прежнего лимита остаётся доступен старой панели.
     if legacy_bytes > limit || legacy_bytes + END_BYTES as u64 - 1 <= limit {
-        buffer.pop();
-        index.write_end(&mut buffer).map_err(snapshot_write_error)?;
+        let mut footer = [0; END_BYTES];
+        index
+            .write_end(&mut footer.as_mut_slice())
+            .map_err(snapshot_write_error)?;
+        file.seek(SeekFrom::Start(legacy_bytes - 1))
+            .map_err(snapshot_write_error)?;
+        file.write_all(&footer).map_err(snapshot_write_error)?;
     }
-    file.write_all(&buffer).map_err(snapshot_write_error)?;
     Ok(index)
 }
 
@@ -2705,7 +2713,7 @@ mod tests {
             revision.for_catalog(catalog);
             serde_json::to_value(prepare_recipes(
                 catalog,
-                ExperienceSnapshot::capture(outcomes, now + 1),
+                &ExperienceSnapshot::capture(outcomes, now + 1),
                 &mut revision.recipe_catalog,
             ))
             .unwrap()
@@ -2731,7 +2739,7 @@ mod tests {
         aliased.history.push(legacy);
         let aliased = serde_json::to_value(prepare_recipes(
             &catalog,
-            aliased,
+            &aliased,
             &mut revision.recipe_catalog,
         ))
         .unwrap();

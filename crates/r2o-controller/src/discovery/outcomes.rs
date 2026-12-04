@@ -231,19 +231,19 @@ pub enum RecipeSkip {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct FamilyOutcomes {
-    pub events: u32,
-    pub applied: u32,
-    pub transport_established: u32,
     pub application: u32,
-    pub handshake: u32,
-    pub transport_ack: u32,
-    pub protocol_response: u32,
-    pub transport_rejected: u32,
-    pub rejected: u32,
-    pub unknown: u32,
-    pub local_error: u32,
+    pub applied: u32,
     pub cancelled: u32,
+    pub events: u32,
+    pub handshake: u32,
+    pub local_error: u32,
     pub probes: u32,
+    pub protocol_response: u32,
+    pub rejected: u32,
+    pub transport_ack: u32,
+    pub transport_established: u32,
+    pub transport_rejected: u32,
+    pub unknown: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -294,12 +294,12 @@ impl Serialize for PlanFamilyCounts {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct RecipeSkipCounts {
-    pub unsupported_family: u64,
-    pub missing_client_hello: u64,
-    pub invalid_descriptor: u64,
     pub inapplicable_scope: u64,
-    pub unsupported_tls_mode: u64,
     pub insufficient_evidence: u64,
+    pub invalid_descriptor: u64,
+    pub missing_client_hello: u64,
+    pub unsupported_family: u64,
+    pub unsupported_tls_mode: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,9 +317,9 @@ pub struct TlsProofCounts {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct TlsEvidenceCounts {
-    plain: TlsProofCounts,
-    grease: TlsProofCounts,
     ech: TlsProofCounts,
+    grease: TlsProofCounts,
+    plain: TlsProofCounts,
 }
 
 impl TlsEvidenceCounts {

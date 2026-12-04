@@ -137,11 +137,11 @@ pub struct RecipeDiagnostics {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct RejectionCounts {
     pub empty: u32,
-    pub unknown_route: u32,
-    pub incompatible_scope: u32,
-    pub no_fresh_success: u32,
-    pub negative_evidence: u32,
     pub inapplicable: u32,
+    pub incompatible_scope: u32,
+    pub negative_evidence: u32,
+    pub no_fresh_success: u32,
+    pub unknown_route: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
