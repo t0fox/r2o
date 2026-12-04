@@ -726,6 +726,18 @@ fn индекс_снимка_сохраняет_состояние_при_бол
     assert_eq!(changed["catalog_unchanged"], false);
     assert_eq!(changed["knowledge"]["groups"][0]["suffix"], "two.test");
 
+    let mut invalid = fs::read(&config.live_path).unwrap();
+    let box_id = invalid
+        .windows(7)
+        .position(|part| part == b"\"route\"")
+        .unwrap();
+    invalid[box_id + 1] = 0xff;
+    fs::write(&config.live_path, invalid).unwrap();
+    let unreadable = status("");
+    assert_eq!(unreadable["snapshot"]["catalog_available"], false);
+    assert_eq!(unreadable["knowledge"]["boxes"], Value::Null);
+    assert_eq!(unreadable["knowledge"]["probes_used"], 9);
+
     store(LEGACY_STATUS_MAX * 2, "one.test", 10);
     let large = status("");
     assert_eq!(large["snapshot"]["catalog_available"], false);
@@ -1454,7 +1466,7 @@ fn telegram_check_runs_as_an_authenticated_async_service_action() {
     fs::write(
         &service,
         format!(
-            "#!/bin/sh\n[ \"$1\" = telegram-check-extended ] || exit 8\nprintf started > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n",
+            "#!/bin/sh\n[ \"$1\" = telegram-check-extended ] || exit 8\nprintf started > '{}'\nwhile [ ! -e '{}' ]; do sleep 1; done\n",
             started.display(),
             release.display()
         ),

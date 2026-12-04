@@ -1,4 +1,5 @@
 use crate::catalog_pages::{self, Cursor, PageError};
+use crate::live_status::IndexedBoxes;
 use memchr::memchr2;
 use r2o_core::live_index::{END_BYTES, KEY as LIVE_INDEX_KEY, LEGACY_STATUS_MAX, LiveIndex};
 use serde_json::{Value, json};
@@ -1035,7 +1036,7 @@ fn api_status(config: &Config, query: &str) -> Response {
     let mut linked = false;
     let mut paged = None;
     let live = read_live_status(&config.live_path, LIVE_STATUS_MAX, |_| true);
-    let (knowledge, revision, unchanged) = match live {
+    let (knowledge, revision, unchanged, boxes) = match live {
         Some(mut live) => {
             normalize_dns_profiles(&mut live.value);
             for path in &config.live_extra_paths {
@@ -1054,7 +1055,7 @@ fn api_status(config: &Config, query: &str) -> Response {
             if let Some(linked_value) = live.value.get_mut("linked") {
                 *linked_value = Value::Bool(linked);
             }
-            let (revision, unchanged) = live.fill_catalog(requested);
+            let (revision, unchanged, boxes) = live.fill_catalog(requested);
             have_catalog = live.catalog_available
                 && live.value["catalog_at"]
                     .as_str()
@@ -1062,9 +1063,9 @@ fn api_status(config: &Config, query: &str) -> Response {
             if !have_catalog {
                 paged = live.paged;
             }
-            (live.value, revision, unchanged)
+            (live.value, revision, unchanged, boxes)
         }
-        None => unavailable_knowledge(),
+        None => (unavailable_knowledge(), None, false, None),
     };
     let mut snapshot = snapshot(
         config,
@@ -1105,12 +1106,19 @@ fn api_status(config: &Config, query: &str) -> Response {
     if let Some(paged) = paged {
         result["catalog_page_revision"] = Value::String(paged.revision);
         // Учитываем размер сводки без семейств и запас для состояния панели.
-        if paged.status_bytes >= 64 * 1024
+        if boxes.is_none()
+            && paged.status_bytes >= 64 * 1024
             && let Ok(body) =
                 crate::live_status::encode_large_status(&result, paged.status_bytes + 4096)
         {
             return Response::new(200, "application/json; charset=utf-8", body);
         }
+    }
+    if let Some(boxes) = boxes {
+        let fields = result.as_object().expect("ответ панели — объект JSON");
+        let body = crate::live_status::encode_status_with_boxes(fields, boxes)
+            .unwrap_or_else(|_| b"{}".to_vec());
+        return Response::new(200, "application/json; charset=utf-8", body);
     }
     json_response(200, &result)
 }
@@ -1908,12 +1916,8 @@ fn merge_live_max(primary: &mut serde_json::Map<String, Value>, extra: &Value, k
     }
 }
 
-fn unavailable_knowledge() -> (Value, Option<String>, bool) {
-    (
-        json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0}),
-        None,
-        false,
-    )
+fn unavailable_knowledge() -> Value {
+    json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0})
 }
 
 fn snapshot(
@@ -3176,6 +3180,11 @@ enum CatalogField {
     Boxes(File, LiveIndex),
 }
 
+enum CatalogData {
+    Parsed(Value),
+    Indexed(IndexedBoxes),
+}
+
 struct BufferedCatalog {
     raw: Vec<u8>,
     ranges: OnceCell<[Option<CatalogRange>; 2]>,
@@ -3214,11 +3223,13 @@ impl CatalogField {
         }
     }
 
-    fn read(self) -> Option<Value> {
+    fn read(self) -> Option<CatalogData> {
         match self {
             Self::Buffered(input, field) => {
                 let bytes = input.ranges()[field].as_ref()?.bytes.clone();
-                serde_json::from_slice(&input.raw[bytes]).ok()
+                serde_json::from_slice(&input.raw[bytes])
+                    .ok()
+                    .map(CatalogData::Parsed)
             }
             Self::Boxes(mut file, index) => {
                 let start = index.head_end + BOXES_PREFIX.len() as u64 - 1;
@@ -3226,8 +3237,7 @@ impl CatalogField {
                 file.seek(SeekFrom::Start(start)).ok()?;
                 let mut bytes = vec![0; length];
                 file.read_exact(&mut bytes).ok()?;
-                let value: Value = serde_json::from_slice(&bytes).ok()?;
-                value.is_array().then_some(value)
+                IndexedBoxes::validate(bytes).map(CatalogData::Indexed)
             }
         }
     }
@@ -3247,7 +3257,10 @@ struct PagedStatus {
 }
 
 impl LiveStatusRead {
-    fn fill_catalog(&mut self, requested: Option<&str>) -> (Option<String>, bool) {
+    fn fill_catalog(
+        &mut self,
+        requested: Option<&str>,
+    ) -> (Option<String>, bool, Option<IndexedBoxes>) {
         let fields = self.catalog.each_ref().map(|field| {
             field
                 .as_ref()
@@ -3256,12 +3269,12 @@ impl LiveStatusRead {
         });
         let [Ok(boxes), Ok(groups)] = fields else {
             self.catalog_available = false;
-            return (None, false);
+            return (None, false, None);
         };
         let revision = catalog_revision([boxes, groups]);
         let unchanged = revision.is_some() && requested == revision.as_deref();
         if unchanged {
-            return (revision, true);
+            return (revision, true, None);
         }
         let fields = std::mem::take(&mut self.catalog).map(|field| match field {
             Some(field) => field.read().map(Some),
@@ -3269,14 +3282,17 @@ impl LiveStatusRead {
         });
         let [Some(boxes), Some(groups)] = fields else {
             self.catalog_available = false;
-            return (None, false);
+            return (None, false, None);
         };
+        let mut indexed = None;
         for (key, data) in CATALOG_KEYS.into_iter().zip([boxes, groups]) {
-            if let Some(data) = data {
-                self.value[key] = data;
+            match data {
+                Some(CatalogData::Parsed(value)) => self.value[key] = value,
+                Some(CatalogData::Indexed(boxes)) => indexed = Some(boxes),
+                None => {}
             }
         }
-        (revision, false)
+        (revision, false, indexed)
     }
 }
 

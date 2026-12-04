@@ -20,6 +20,66 @@ pub(crate) fn encode_large_status(value: &Value, capacity: usize) -> io::Result<
     Ok(body)
 }
 
+pub(crate) struct IndexedBoxes(Vec<u8>);
+
+impl IndexedBoxes {
+    pub(crate) fn validate(bytes: Vec<u8>) -> Option<Self> {
+        // Проверяем массив с теми же ограничениями JSON, что и при разборе в Value.
+        if bytes.first() != Some(&b'[') {
+            return None;
+        }
+        serde_json::from_slice::<DiscardJson>(&bytes).ok()?;
+        Some(Self(bytes))
+    }
+}
+
+pub(crate) fn encode_status_with_boxes(
+    fields: &Map<String, Value>,
+    boxes: IndexedBoxes,
+) -> io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(boxes.0.len() + 16 * 1024);
+    write_object(
+        &mut body,
+        fields,
+        &mut CompactFormatter,
+        |body, key, value, formatter| {
+            if key == "knowledge"
+                && let Some(knowledge) = value.as_object()
+            {
+                write_object(body, knowledge, formatter, |body, key, value, formatter| {
+                    if key == "boxes" {
+                        body.extend_from_slice(&boxes.0);
+                        Ok(())
+                    } else {
+                        write_value(body, value, formatter)
+                    }
+                })
+            } else {
+                write_value(body, value, formatter)
+            }
+        },
+    )?;
+    Ok(body)
+}
+
+fn write_object(
+    body: &mut Vec<u8>,
+    fields: &Map<String, Value>,
+    formatter: &mut CompactFormatter,
+    mut write_field: impl FnMut(&mut Vec<u8>, &str, &Value, &mut CompactFormatter) -> io::Result<()>,
+) -> io::Result<()> {
+    formatter.begin_object(body)?;
+    for (index, (key, value)) in fields.iter().enumerate() {
+        formatter.begin_object_key(body, index == 0)?;
+        serde_json::to_writer(&mut *body, key)?;
+        formatter.end_object_key(body)?;
+        formatter.begin_object_value(body)?;
+        write_field(body, key, value, formatter)?;
+        formatter.end_object_value(body)?;
+    }
+    formatter.end_object(body)
+}
+
 fn write_value(
     body: &mut Vec<u8>,
     value: &Value,
@@ -36,16 +96,9 @@ fn write_value(
             formatter.end_array(body)
         }
         Value::Object(fields) => {
-            formatter.begin_object(body)?;
-            for (index, (key, value)) in fields.iter().enumerate() {
-                formatter.begin_object_key(body, index == 0)?;
-                serde_json::to_writer(&mut *body, key)?;
-                formatter.end_object_key(body)?;
-                formatter.begin_object_value(body)?;
-                write_value(body, value, formatter)?;
-                formatter.end_object_value(body)?;
-            }
-            formatter.end_object(body)
+            write_object(body, fields, formatter, |body, _, value, formatter| {
+                write_value(body, value, formatter)
+            })
         }
         Value::String(value) if value.len() >= 1024 => {
             write_long_string(body, value.as_bytes(), formatter)
