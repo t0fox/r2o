@@ -722,7 +722,7 @@ impl<C: Borrow<Catalog>> LiveSnapshot<C> {
         dns_source_status: Value,
     ) -> Result<Vec<u8>, CatalogError> {
         self.encode_rows(
-            prepare_recipes(catalog, experience, None),
+            prepare_recipes(catalog, experience, &mut RecipeCatalogCache::default()),
             dns_source_status,
         )
     }
@@ -904,19 +904,30 @@ pub fn prepare_snapshot<C: Borrow<Catalog>>(
     }
 }
 
-struct PanelPlan<'a> {
-    stored: &'a Plan,
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct RecipePlanPosition {
+    box_index: usize,
+    plan_index: usize,
+}
+
+impl RecipePlanPosition {
+    fn get(self, catalog: &Catalog) -> &Plan {
+        &catalog.boxes[self.box_index].plans[self.plan_index]
+    }
+}
+
+struct PanelPlan {
+    position: RecipePlanPosition,
     canonical_program: Option<u64>,
     family: PlanFamily,
     active_bindings: usize,
-    has_history: bool,
 }
 
-impl PanelPlan<'_> {
-    fn matches_program(&self, program: u64) -> bool {
-        self.canonical_program
-            .is_some_and(|key| key == program || plan_key(&self.stored.text) == program)
-    }
+struct RecipeHistoryPlan {
+    position: RecipePlanPosition,
+    family: PlanFamily,
+    active_bindings: usize,
+    program_match: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -942,10 +953,83 @@ struct RecipeCatalogTotals {
     ech_bindings: usize,
 }
 
-struct RecipeCatalog<'a> {
+struct RecipeCatalog {
     totals: RecipeCatalogTotals,
-    plans: HashMap<u64, PanelPlan<'a>>,
+    plans: HashMap<u64, PanelPlan>,
     by_program: HashMap<u64, Option<u64>>,
+}
+
+type HistoryPlanKey = (u64, u64);
+
+#[derive(Default)]
+struct RecipeCatalogCache {
+    totals: Option<RecipeCatalogTotals>,
+    history_plans: Vec<(HistoryPlanKey, Option<RecipeHistoryPlan>)>,
+}
+
+impl RecipeCatalogCache {
+    fn lookup(&self, key: HistoryPlanKey) -> Option<&Option<RecipeHistoryPlan>> {
+        let index = self
+            .history_plans
+            .binary_search_by_key(&key, |row| row.0)
+            .ok()?;
+        Some(&self.history_plans[index].1)
+    }
+
+    fn prepare(&mut self, catalog: &Catalog, history: &[HistorySnapshot]) -> RecipeCatalogTotals {
+        if history.is_empty() {
+            self.history_plans = Vec::new();
+        }
+        if let Some(totals) = self.totals
+            && history
+                .iter()
+                .all(|row| self.lookup((row.plan, row.program)).is_some())
+        {
+            return totals;
+        }
+
+        let prepared = prepare_recipe_catalog(catalog, !history.is_empty());
+        // Размер списка ограничен числом записей опыта. Полные индексы
+        // планов нужны только для разрешения новых записей.
+        self.history_plans = history
+            .iter()
+            .map(|row| {
+                let key = (row.plan, row.program);
+                (key, prepared.history_plan(catalog, key))
+            })
+            .collect();
+        self.history_plans.sort_unstable_by_key(|row| row.0);
+        self.history_plans.dedup_by_key(|row| row.0);
+        self.totals = Some(prepared.totals);
+        prepared.totals
+    }
+}
+
+impl RecipeCatalog {
+    fn history_plan(
+        &self,
+        catalog: &Catalog,
+        (key, program): HistoryPlanKey,
+    ) -> Option<RecipeHistoryPlan> {
+        // После объединения в истории может остаться прежний ID. По
+        // программе выбираем план только при однозначном совпадении.
+        let plan = self.plans.get(&key).or_else(|| {
+            self.by_program
+                .get(&program)
+                .copied()
+                .flatten()
+                .and_then(|owner| self.plans.get(&owner))
+        })?;
+        let program_match = plan.canonical_program.is_some_and(|canonical| {
+            canonical == program || plan_key(&plan.position.get(catalog).text) == program
+        });
+        Some(RecipeHistoryPlan {
+            position: plan.position,
+            family: plan.family,
+            active_bindings: plan.active_bindings,
+            program_match,
+        })
+    }
 }
 
 /// Компактная сводка существующих планов, семейств и ограниченной истории.
@@ -968,8 +1052,12 @@ impl ExperienceSnapshot {
     }
 
     pub fn into_json(self, catalog: &Catalog) -> Value {
-        serde_json::to_value(prepare_recipes(catalog, self, None))
-            .expect("serializable panel experience")
+        serde_json::to_value(prepare_recipes(
+            catalog,
+            self,
+            &mut RecipeCatalogCache::default(),
+        ))
+        .expect("serializable panel experience")
     }
 }
 
@@ -1128,7 +1216,7 @@ impl Serialize for RoutePath {
     }
 }
 
-fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalog<'_> {
+fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalog {
     let saved_plans = catalog.boxes.iter().map(|record| record.plans.len()).sum();
     let mut plans = HashMap::with_capacity(saved_plans);
     let mut totals = RecipeCatalogTotals {
@@ -1136,8 +1224,8 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
         ..RecipeCatalogTotals::default()
     };
     let mut by_program = HashMap::<u64, Option<u64>>::new();
-    for record in &catalog.boxes {
-        for plan in &record.plans {
+    for (box_index, record) in catalog.boxes.iter().enumerate() {
+        for (plan_index, plan) in record.plans.iter().enumerate() {
             let family = PlanModel::catalog_family(&plan.text, &plan.proto);
             let key = plan_key(&plan.id);
             let canonical_program = with_history.then(|| program_key(&plan.text));
@@ -1154,11 +1242,13 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
             plans.insert(
                 key,
                 PanelPlan {
-                    stored: plan,
+                    position: RecipePlanPosition {
+                        box_index,
+                        plan_index,
+                    },
                     canonical_program,
                     family,
                     active_bindings: 0,
-                    has_history: false,
                 },
             );
             let stats = &mut totals.families[family as usize];
@@ -1204,29 +1294,16 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
 fn prepare_recipes<'a>(
     catalog: &'a Catalog,
     snapshot: ExperienceSnapshot,
-    cached_totals: Option<&mut Option<RecipeCatalogTotals>>,
+    cache: &mut RecipeCatalogCache,
 ) -> PreparedRecipes<'a> {
     let ExperienceSnapshot {
         history: history_snapshots,
         diagnostics,
     } = snapshot;
-    let RecipeCatalog {
-        mut totals,
-        mut plans,
-        by_program,
-    } = match cached_totals {
-        Some(cache) if history_snapshots.is_empty() => RecipeCatalog {
-            totals: *cache.get_or_insert_with(|| prepare_recipe_catalog(catalog, false).totals),
-            plans: HashMap::new(),
-            by_program: HashMap::new(),
-        },
-        _ => prepare_recipe_catalog(catalog, !history_snapshots.is_empty()),
-    };
+    let mut totals = cache.prepare(catalog, &history_snapshots);
     let families = &mut totals.families;
 
-    // У старой строки после объединения может остаться прежний ID. Программу
-    // связываем с каталогом только при однозначном совпадении.
-    let owner_key = |plan, program| by_program.get(&program).copied().flatten().unwrap_or(plan);
+    let mut plans_with_history = HashSet::new();
     let mut unique = HashSet::new();
     let mut fresh = HashSet::new();
     let mut rows = Vec::new();
@@ -1235,23 +1312,18 @@ fn prepare_recipes<'a>(
     let mut known_plan_records = 0_usize;
     let mut modeled_records = 0_usize;
     for snapshot in history_snapshots {
-        let key = if plans.contains_key(&snapshot.plan) {
-            snapshot.plan
-        } else {
-            owner_key(snapshot.plan, snapshot.program)
-        };
-        let mut plan = plans.get_mut(&key);
-        let program_match = plan.as_deref_mut().is_some_and(|plan| {
-            let matches = plan.matches_program(snapshot.program);
-            if matches && !plan.has_history {
-                families[plan.family as usize].plans_without_history -= 1;
-                plan.has_history = true;
-            }
-            matches
-        });
-        let plan = plan.as_deref();
+        let plan = cache
+            .lookup((snapshot.plan, snapshot.program))
+            .and_then(Option::as_ref);
         let known = plan.is_some();
-        let matching_plan = plan.filter(|_| program_match);
+        let matching_plan = plan.filter(|plan| plan.program_match);
+        let program_match = matching_plan.is_some();
+        if let Some(plan) = matching_plan
+            && plans_with_history.insert(plan.position)
+        {
+            families[plan.family as usize].plans_without_history -= 1;
+        }
+        let stored = plan.map(|plan| plan.position.get(catalog));
         let decoded = decode_tag(snapshot.plan_model);
         let family = matching_plan
             .map(|plan| plan.family)
@@ -1270,10 +1342,10 @@ fn prepare_recipes<'a>(
             modeled_records = modeled_records.saturating_add(1);
             stats.history_modeled = stats.history_modeled.saturating_add(1);
         }
-        let state = match plan {
+        let state = match stored {
             None => "plan_missing",
             Some(_) if !program_match => "plan_changed",
-            Some(plan) if !plan.stored.enabled => "disabled",
+            Some(plan) if !plan.enabled => "disabled",
             Some(_) if snapshot.rejected_at > snapshot.success_at && snapshot.rejection_fresh => {
                 "rejected"
             }
@@ -1283,9 +1355,9 @@ fn prepare_recipes<'a>(
         let scope = PanelScope::from(snapshot.scope);
         let confirmed_at = (snapshot.success_at != 0).then_some(snapshot.success_at);
         let last_reject_at = (snapshot.rejected_at != 0).then_some(snapshot.rejected_at);
-        let plan_id = plan.map(|plan| plan.stored.id.as_str());
-        let plan_proto = plan.map(|plan| plan.stored.proto.as_str());
-        let plan_enabled = plan.map(|plan| plan.stored.enabled);
+        let plan_id = stored.map(|plan| plan.id.as_str());
+        let plan_proto = stored.map(|plan| plan.proto.as_str());
+        let plan_enabled = stored.map(|plan| plan.enabled);
         let plan_hash = HexId(snapshot.plan);
         let program_hash = HexId(snapshot.program);
         let recipe = snapshot.recipe.map(|parameters| HexId(parameters.id()));
@@ -1323,10 +1395,10 @@ fn prepare_recipes<'a>(
             continue;
         };
         stats.recipe_rows += 1;
-        let state = match plan {
+        let state = match stored {
             None => "plan_missing",
             Some(_) if !program_match => "plan_changed",
-            Some(plan) if !plan.stored.enabled => "disabled",
+            Some(plan) if !plan.enabled => "disabled",
             Some(_) if snapshot.vetoed => "vetoed",
             Some(_) if !snapshot.fresh => "stale",
             Some(_) => "confirmed",
@@ -1893,14 +1965,14 @@ impl PendingLiveSnapshot {
         path: &Path,
         boxes_revision: u64,
         published: Option<&PublishedBoxes>,
-        recipe_totals: &mut Option<RecipeCatalogTotals>,
+        recipe_catalog: &mut RecipeCatalogCache,
     ) -> Result<Option<PublishedBoxes>, CatalogError> {
         let source = published.and_then(|boxes| boxes.open(path).map(|file| (file, boxes)));
         let (index, file) = write_atomic_snapshot(path, |file| match self.experience {
             Some(experience) => write_live_document(
                 file,
                 &self.snapshot,
-                prepare_recipes(&self.snapshot.catalog, experience, Some(recipe_totals)),
+                prepare_recipes(&self.snapshot.catalog, experience, recipe_catalog),
                 self.dns_source_status,
                 boxes_revision,
                 source,
@@ -2122,7 +2194,7 @@ impl PendingSnapshot {
                     path,
                     value,
                     revision.published.as_ref(),
-                    &mut revision.recipe_totals,
+                    &mut revision.recipe_catalog,
                 )?
             }
         };
@@ -2134,8 +2206,7 @@ struct BoxesRevision {
     catalog: Weak<Catalog>,
     value: u64,
     published: Option<PublishedBoxes>,
-    // Сохраняем только счётчики каталога для публикаций без истории Discovery.
-    recipe_totals: Option<RecipeCatalogTotals>,
+    recipe_catalog: RecipeCatalogCache,
 }
 
 impl BoxesRevision {
@@ -2147,7 +2218,7 @@ impl BoxesRevision {
             self.catalog = catalog;
             self.value = self.value.wrapping_add(1);
             self.published = None;
-            self.recipe_totals = None;
+            self.recipe_catalog = RecipeCatalogCache::default();
         }
         self.value
     }
@@ -2171,7 +2242,7 @@ impl SnapshotWriter {
                     catalog: Weak::new(),
                     value: RandomState::new().hash_one(()),
                     published: None,
-                    recipe_totals: None,
+                    recipe_catalog: RecipeCatalogCache::default(),
                 };
                 while receiver.recv().is_ok() {
                     let snapshot = queue.lock().unwrap().take();
@@ -2628,20 +2699,20 @@ mod tests {
             catalog: Weak::new(),
             value: 0,
             published: None,
-            recipe_totals: None,
+            recipe_catalog: RecipeCatalogCache::default(),
         };
         let render = |revision: &mut BoxesRevision, catalog: &Arc<Catalog>, outcomes: &Outcomes| {
             revision.for_catalog(catalog);
             serde_json::to_value(prepare_recipes(
                 catalog,
                 ExperienceSnapshot::capture(outcomes, now + 1),
-                Some(&mut revision.recipe_totals),
+                &mut revision.recipe_catalog,
             ))
             .unwrap()
         };
         let mut empty = Outcomes::default();
         assert_eq!(render(&mut revision, &catalog, &empty), no_history);
-        assert!(revision.recipe_totals.is_some());
+        assert!(revision.recipe_catalog.totals.is_some());
         empty.record_session(
             PlanFamily::MeasuredSplit,
             Evidence::new(ResultKind::Cancelled, false, false),
@@ -2652,12 +2723,43 @@ mod tests {
             1
         );
         assert_eq!(render(&mut revision, &catalog, &outcomes), live);
+        assert_eq!(render(&mut revision, &catalog, &outcomes), live);
+
+        let mut aliased = ExperienceSnapshot::capture(&outcomes, now + 1);
+        let mut legacy = aliased.history[0];
+        legacy.plan = plan_key("previous-plan-id");
+        aliased.history.push(legacy);
+        let aliased = serde_json::to_value(prepare_recipes(
+            &catalog,
+            aliased,
+            &mut revision.recipe_catalog,
+        ))
+        .unwrap();
+        assert_eq!(aliased["history"][1]["plan_id"], "plan-1");
+        assert_eq!(aliased["known_plan_records"], 2);
+        assert_eq!(
+            aliased["families"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["family"] == "measured_split")
+                .unwrap()["plans_without_history"],
+            0
+        );
+        assert_eq!(render(&mut revision, &catalog, &outcomes), live);
+
+        Arc::make_mut(&mut catalog).boxes[0].bindings[1].enabled = false;
+        let updated = render(&mut revision, &catalog, &outcomes);
+        assert_eq!(updated["history"][0]["bindings"], 1);
+        assert_eq!(updated["ech_bindings"], 0);
+        assert_eq!(updated, recipes_snapshot(&catalog, &outcomes, now + 1));
+
+        let no_history = recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
         assert_eq!(
             render(&mut revision, &catalog, &Outcomes::default()),
             no_history
         );
-
-        Arc::make_mut(&mut catalog).boxes[0].bindings[1].enabled = false;
+        assert!(revision.recipe_catalog.history_plans.is_empty());
         let updated = render(&mut revision, &catalog, &empty);
         assert_eq!(updated["active_bindings"], 1);
         assert_eq!(updated["ech_bindings"], 0);
@@ -5299,7 +5401,7 @@ mod tests {
             catalog: Weak::new(),
             value: 0,
             published: None,
-            recipe_totals: None,
+            recipe_catalog: RecipeCatalogCache::default(),
         };
         assert_eq!(revision.for_catalog(&catalog), 1);
         assert_eq!(revision.for_catalog(&catalog), 1);
@@ -5376,7 +5478,7 @@ mod tests {
             catalog: Weak::new(),
             value: 0,
             published: None,
-            recipe_totals: None,
+            recipe_catalog: RecipeCatalogCache::default(),
         };
         write_pending(&catalog, "catalog.json", &mut state);
         assert_eq!(read(&path).0, expected(&catalog, "catalog.json"));
