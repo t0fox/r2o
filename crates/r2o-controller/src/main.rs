@@ -9157,6 +9157,73 @@ const R2O_QUIC_MULTI_SLOTS: usize = 16;
 const R2O_QUIC_NAMED_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 #[cfg(unix)]
+#[derive(Default)]
+struct R2oQuicSnapshotCache {
+    entries: HashMap<[u8; control::KEY_LEN], (Vec<u8>, std::time::Instant)>,
+    next_expiry: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl R2oQuicSnapshotCache {
+    const CAPACITY: usize = 128;
+    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn note(&mut self, key: [u8; control::KEY_LEN], payload: Vec<u8>, now: std::time::Instant) {
+        self.expire(now);
+        if self.entries.len() >= Self::CAPACITY
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, seen))| *seen)
+                .map(|(key, _)| *key)
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (payload, now));
+        let expiry = now + Self::TTL;
+        self.next_expiry = Some(self.next_expiry.map_or(expiry, |old| old.min(expiry)));
+    }
+
+    fn expire(&mut self, now: std::time::Instant) {
+        if self.next_expiry.is_none_or(|expiry| now <= expiry) {
+            return;
+        }
+        // Нижняя граница срока остаётся действительной после обновления снимка.
+        // Пересчитываем её только при наступлении срока очистки.
+        let mut oldest = None::<std::time::Instant>;
+        self.entries.retain(|_, (_, seen)| {
+            if now.saturating_duration_since(*seen) > Self::TTL {
+                return false;
+            }
+            oldest = Some(oldest.map_or(*seen, |first| first.min(*seen)));
+            true
+        });
+        self.next_expiry = oldest.map(|seen| seen + Self::TTL);
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+        }
+    }
+
+    fn take(
+        &mut self,
+        key: &[u8; control::KEY_LEN],
+        now: std::time::Instant,
+    ) -> Option<(Vec<u8>, std::time::Instant)> {
+        self.entries
+            .remove(key)
+            .filter(|(_, seen)| now.saturating_duration_since(*seen) <= Self::TTL)
+    }
+
+    fn payload_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|(payload, _)| payload.capacity() as u64)
+            .sum()
+    }
+}
+
+#[cfg(unix)]
 fn r2o_quic_named_cache() -> &'static std::sync::Mutex<R2oQuicNamedCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<R2oQuicNamedCache>> =
         std::sync::OnceLock::new();
@@ -9306,17 +9373,13 @@ fn r2o_quic_clear_cooldown_active(host: &str, family: u8, now: std::time::Instan
         .is_some_and(|(_, until)| now < *until)
 }
 
-/// Имя из целой пачки Initial; `None` — обрывок/Retry/вытесненная датаграмма.
+/// Имя и признак ECH из полностью собранного Initial.
 #[cfg(unix)]
-fn r2o_quic_snapshot_client_name(snapshot: &[u8]) -> Option<String> {
+fn r2o_quic_snapshot_identity(snapshot: &[u8]) -> Option<(String, bool)> {
     let parsed = r2o_core::quic_snapshot::r2o_quic_snapshot_parse(snapshot)?;
-    match r2o_core::quic::r2o_quic_initial_sni_result_from_datagrams(parsed.datagrams()).ok()? {
-        Some(host) => {
-            let host = String::from_utf8(host).ok()?;
-            r2o_controller::domain::normalize(&host).ok()
-        }
-        None => None,
-    }
+    let (host, ech) = r2o_core::quic::r2o_quic_initial_named_hello(parsed.datagrams())?;
+    let host = std::str::from_utf8(&host).ok()?;
+    Some((r2o_controller::domain::normalize(host).ok()?, ech))
 }
 
 #[cfg(unix)]
@@ -30059,8 +30122,7 @@ impl ControlClient {
         let mut voice_observation_tag = None;
         let mut stun_trials = HashMap::<[u8; 16], StunClientTrial>::new();
         let mut stun_pending = VecDeque::new();
-        let mut quic_snapshots =
-            HashMap::<[u8; r2o_core::control::KEY_LEN], (Vec<u8>, std::time::Instant)>::new();
+        let mut quic_snapshots = R2oQuicSnapshotCache::default();
         let mut quic_hello_names =
             HashMap::<[u8; r2o_core::control::KEY_LEN], (Option<String>, std::time::Instant)>::new(
             );
@@ -30192,6 +30254,7 @@ impl ControlClient {
                     break Ok(());
                 }
                 let now = std::time::Instant::now();
+                quic_snapshots.expire(now);
                 if let Some(trials) = opaque_trials.as_mut() {
                     trials.expire(now);
                 }
@@ -30498,10 +30561,7 @@ impl ControlClient {
                             components.tcp_order_confirmations =
                                 Some(searches.tcp_order_confirmations);
                         }
-                        let snapshot_payload_bytes = quic_snapshots
-                            .values()
-                            .map(|(payload, _)| payload.capacity() as u64)
-                            .sum();
+                        let snapshot_payload_bytes = quic_snapshots.payload_bytes();
                         components.snapshot_payload_bytes = Some(snapshot_payload_bytes);
                         r2o_controller::diagnostics::Counts {
                             components,
@@ -32947,14 +33007,9 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     }
-                    let (snapshot, captured) = match quic_snapshots.remove(&event.key) {
-                        Some((snapshot, captured))
-                            if now.saturating_duration_since(captured)
-                                <= std::time::Duration::from_secs(60) =>
-                        {
-                            (snapshot, captured)
-                        }
-                        _ => {
+                    let (snapshot, captured) = match quic_snapshots.take(&event.key, now) {
+                        Some(snapshot) => snapshot,
+                        None => {
                             let server_name = quic_hello_names
                                 .get(&event.key)
                                 .filter(|(_, seen)| {
@@ -34610,6 +34665,11 @@ impl ControlClient {
                         .map(str::to_owned);
                     quic_hello_names.insert(hello.key, (name, now));
                 }
+                let named_snapshot = hello
+                    .quic_snapshot
+                    .as_deref()
+                    .filter(|_| hello.shape == Some(SHAPE_QUIC) || discovery.is_some())
+                    .and_then(r2o_quic_snapshot_identity);
                 if hello.key[37] == 17
                     && hello.shape == Some(SHAPE_QUIC)
                     && let Some(snapshot) = hello.quic_snapshot.as_ref()
@@ -34618,40 +34678,17 @@ impl ControlClient {
                         recovery.observe_quic_initial(&hello.key, snapshot);
                     }
                     let now = std::time::Instant::now();
-                    quic_snapshots.retain(|_, (_, captured)| {
-                        now.duration_since(*captured) < std::time::Duration::from_secs(60)
-                    });
-                    if quic_snapshots.len() >= 128 && !quic_snapshots.contains_key(&hello.key) {
-                        if let Some(oldest) = quic_snapshots
-                            .iter()
-                            .min_by_key(|(_, (_, captured))| *captured)
-                            .map(|(key, _)| *key)
-                        {
-                            quic_snapshots.remove(&oldest);
-                        }
-                    }
-                    quic_snapshots.insert(hello.key, (snapshot.clone(), now));
-                    // C `on_shape`: целая пачка Initial — в quic_named
-                    // (reuse 10 мин); обрывок с известным именем — в
-                    // quic_multi, чтобы разрез CRYPTO не ставился клиенту.
+                    quic_snapshots.note(hello.key, snapshot.clone(), now);
+                    // Сохраняем последнюю форму по семейству и полные снимки по имени.
                     let family = hello.key[0];
-                    let client_name = r2o_quic_snapshot_client_name(snapshot);
-                    // C `on_shape`: последняя форма по семейству — вход для
-                    // цели без собственного снимка (quic_shape[family]).
                     r2o_quic_note_shape(
-                        client_name.as_deref().unwrap_or(""),
+                        named_snapshot.as_ref().map_or("", |(name, _)| name),
                         family,
                         snapshot,
                         now,
                     );
-                    match client_name {
-                        Some(name) => r2o_quic_named_note(
-                            &name,
-                            family,
-                            r2o_quic_snapshot_has_ech(snapshot),
-                            snapshot,
-                            now,
-                        ),
+                    match &named_snapshot {
+                        Some((name, ech)) => r2o_quic_named_note(name, family, *ech, snapshot, now),
                         None => {
                             if let Some(name) = hello
                                 .host
@@ -34669,14 +34706,14 @@ impl ControlClient {
                     && let Some((worker, _, _, mark)) = &mut discovery
                 {
                     let family = hello.key[0];
-                    let snapshot_name = r2o_quic_snapshot_client_name(snapshot);
+                    let snapshot_name = named_snapshot.as_ref().map(|(name, _)| name.as_str());
                     let hello_name = hello
                         .host
                         .as_deref()
                         .and_then(|host| std::str::from_utf8(host).ok())
                         .filter(|name| !name.is_empty());
                     let mut shape_wait = None;
-                    for name in [snapshot_name.as_deref(), hello_name].into_iter().flatten() {
+                    for name in [snapshot_name, hello_name].into_iter().flatten() {
                         if let Some(wait) = worker.r2o_take_shape_wait(name, 17, family) {
                             shape_wait = Some(wait);
                             break;
@@ -53564,6 +53601,59 @@ mod tests {
     fn r2o_quic_snapshot_recognizes_ech_in_raw_client_hello() {
         let snapshot = r2o_test_quic_ech_snapshot();
         assert!(super::r2o_quic_snapshot_has_ech(&snapshot));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_quic_разбор_снимка_сохраняет_имя_и_признак_ech() {
+        let server = "192.0.2.1:443".parse().unwrap();
+        for (snapshot, ech) in [
+            (r2o_test_quic_initial_snapshot(), false),
+            (r2o_test_quic_ech_snapshot(), true),
+        ] {
+            let name = super::r2o_quic_snapshot_server_name(&snapshot, server).unwrap();
+            assert_ne!(name, "192.0.2.1");
+            assert_eq!(
+                super::r2o_quic_snapshot_identity(&snapshot),
+                Some((name, ech))
+            );
+        }
+        assert_eq!(super::r2o_quic_snapshot_identity(&[0, 1]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_quic_истёкшие_снимки_освобождаются_без_нового_события() {
+        use super::R2oQuicSnapshotCache;
+        use std::time::{Duration, Instant};
+
+        let mut cache = R2oQuicSnapshotCache::default();
+        let start = Instant::now();
+        let mut key = [0; r2o_core::control::KEY_LEN];
+        for index in 0..R2oQuicSnapshotCache::CAPACITY as u8 {
+            key[0] = index;
+            cache.note(
+                key,
+                vec![index],
+                start + Duration::from_millis(u64::from(index)),
+            );
+        }
+        key[0] = 128;
+        let seen = start + Duration::from_secs(2);
+        cache.note(key, vec![128, 1], seen);
+        let mut evicted = key;
+        evicted[0] = 0;
+        assert_eq!(cache.take(&evicted, seen), None);
+
+        let expires = seen + R2oQuicSnapshotCache::TTL;
+        cache.expire(expires);
+        assert_eq!(cache.payload_bytes(), 2);
+        assert_eq!(cache.take(&key, expires), Some((vec![128, 1], seen)));
+
+        cache.note(key, vec![3], expires);
+        cache.expire(expires + R2oQuicSnapshotCache::TTL + Duration::from_millis(1));
+        assert_eq!(cache.payload_bytes(), 0);
+        assert_eq!(cache.entries.capacity(), 0);
     }
 
     #[cfg(unix)]

@@ -329,7 +329,7 @@ fn has_tls13(bytes: &[u8], mut offset: usize, end: usize, truncated: bool) -> bo
     truncated && key_share
 }
 
-fn has_ech_offer(bytes: &[u8], mut offset: usize, end: usize) -> bool {
+pub(crate) fn has_ech_offer(bytes: &[u8], mut offset: usize, end: usize) -> bool {
     while offset
         .checked_add(4)
         .is_some_and(|header_end| header_end <= end)

@@ -1605,6 +1605,23 @@ pub fn r2o_quic_initial_sni_result_from_datagrams(
     r2o_quic_initial_sni(datagrams, None)
 }
 
+/// Возвращает SNI и признак ECH из одного полностью собранного ClientHello.
+pub fn r2o_quic_initial_named_hello(datagrams: &[&[u8]]) -> Option<(Vec<u8>, bool)> {
+    let mut stream = [0; MAX_CLIENT_HELLO];
+    let handshake =
+        initial_crypto_prefix(datagrams, &mut stream).and_then(complete_client_hello)?;
+    let details = find_client_hello_sni_details(handshake, None)
+        .ok()
+        .flatten()?;
+    let name = handshake[details.name_offset..details.name_offset + details.name_len].to_vec();
+    let ech = crate::tls::has_ech_offer(
+        handshake,
+        details.extensions_len_offset + 2,
+        handshake.len(),
+    );
+    Some((name, ech))
+}
+
 /// Возвращает SNI для полного ClientHello с ALPN DoQ.
 pub fn r2o_quic_doq_sni(datagrams: &[&[u8]]) -> Result<Option<Vec<u8>>, &'static str> {
     // DNSProxy предлагает стандартный DoQ и три его черновых варианта.
