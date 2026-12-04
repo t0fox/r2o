@@ -1,5 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
@@ -9,7 +10,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, UtcOffset};
+use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
@@ -23,12 +24,12 @@ pub const FINGERPRINT_METHOD: i32 = 2;
 static NEXT_DONOR_IMPORT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ATOMIC_REPLACEMENT: AtomicUsize = AtomicUsize::new(0);
 
-struct CatalogFileWriter<W> {
-    inner: W,
+pub(crate) struct CatalogFileWriter {
+    inner: BufWriter<File>,
     remaining: u64,
 }
 
-impl<W: Write> Write for CatalogFileWriter<W> {
+impl Write for CatalogFileWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
             return Err(io::Error::new(
@@ -309,21 +310,20 @@ pub struct Binding {
     /// Измеренное число байтов запроса обычного DNS.
     #[serde(skip_serializing_if = "is_zero")]
     pub dns_query_bytes: u16,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub raw_profile: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub raw_profile: Box<str>,
     pub transport: u8,
     #[serde(default = "default_family", serialize_with = "serialize_family")]
     pub family: u8,
     pub shape: u8,
     /// Измеренный TCP-профиль (0 — неизвестен, 1 — без TS, 2 — с TS).
-    /// C читает и всегда пишет поле (`catalog.c:862-868,1307`).
     pub tcp_profile: u8,
     pub verified_by: u8,
     pub input: u8,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub probe_path: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ech_origin: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub probe_path: Box<str>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub ech_origin: Box<str>,
     #[serde(
         default,
         with = "optional_timestamp",
@@ -451,6 +451,11 @@ impl DomainState {
     pub fn expire_failures(&mut self, now: i64, max_age: i64) -> usize {
         crate::groups::expire_failures(self, now, max_age)
     }
+
+    /// Проверить, есть ли запись, которую удалит `expire_failures`.
+    pub fn has_expired_failures(&self, now: i64, max_age: i64) -> bool {
+        crate::groups::has_expired_failures(self, now, max_age)
+    }
 }
 
 impl Catalog {
@@ -504,6 +509,29 @@ impl Catalog {
         }
         merged.validate()?;
         Ok(merged)
+    }
+
+    /// Использовать рабочий снимок, когда слияние дало бы тот же каталог.
+    pub fn merge_for_save<'a>(
+        base: &Self,
+        local: &'a Self,
+        latest: &Self,
+    ) -> Result<Cow<'a, Self>, CatalogError> {
+        if latest == base && boxes_keep_merge_order(&base.boxes, &local.boxes) {
+            if let Some(state) = &local.domain_state {
+                let mut rebuilt = state.clone();
+                rebuilt.restore()?;
+                if rebuilt != *state {
+                    let mut merged = local.clone();
+                    merged.domain_state = Some(rebuilt);
+                    merged.validate()?;
+                    return Ok(Cow::Owned(merged));
+                }
+            }
+            local.validate()?;
+            return Ok(Cow::Borrowed(local));
+        }
+        Self::merge_concurrent_changes(base, local, latest).map(Cow::Owned)
     }
 
     pub fn parse(input: &[u8]) -> Result<Self, CatalogError> {
@@ -639,11 +667,8 @@ impl Catalog {
         write_new_catalog(destination, content.as_bytes(), sequence)
     }
 
-    /// In-memory размер записей/планов/привязок.
-    ///
-    /// Считаются массивы записей/планов/привязок и текст планов (`strlen+1`),
-    /// плюс `DomainState`, если группы загружены. Содержимое `Vec` внутри
-    /// групп C тоже не учитывает (`groups` — одна структура).
+    /// Оценка памяти для массивов коробок, планов и привязок, текста планов
+    /// с завершающим байтом и самой структуры `DomainState`.
     pub fn memory_bytes(&self) -> u64 {
         let mut bytes = (self.boxes.len() * std::mem::size_of::<BoxRecord>()) as u64;
         for box_record in &self.boxes {
@@ -677,7 +702,7 @@ impl Catalog {
         pretty: bool,
     ) -> Result<(), CatalogError> {
         self.validate()?;
-        timestamp_date(updated)?;
+        validate_timestamp(updated)?;
         let mut rebuilt_domain_state = self.domain_state.clone();
         if let Some(state) = &mut rebuilt_domain_state {
             state.restore()?;
@@ -738,7 +763,7 @@ pub(crate) fn write_atomic(
     buffer: usize,
     limit: u64,
     private: bool,
-    write: impl FnOnce(&mut dyn Write) -> Result<(), CatalogError>,
+    write: impl FnOnce(&mut CatalogFileWriter) -> Result<(), CatalogError>,
 ) -> Result<(), CatalogError> {
     let path_bytes = path.to_string_lossy().len();
     if path_bytes > MAX_CATALOG_PATH_BYTES {
@@ -851,8 +876,8 @@ impl Catalog {
                     "box {box_index}: fingerprint has more than {MAX_SIGNALS} signals"
                 )));
             }
-            timestamp_date(box_record.created)?;
-            timestamp_date(box_record.updated)?;
+            validate_timestamp(box_record.created)?;
+            validate_timestamp(box_record.updated)?;
             for signal in &box_record.fingerprint.signals {
                 validate_string(&signal.kind, 23, "signal.kind")?;
             }
@@ -860,7 +885,7 @@ impl Catalog {
                 validate_string(&plan.id, 39, "plan.id")?;
                 validate_string(&plan.proto, 7, "plan.proto")?;
                 validate_string(&plan.text, usize::MAX, "plan.text")?;
-                timestamp_date(plan.added)?;
+                validate_timestamp(plan.added)?;
             }
             for binding in &box_record.bindings {
                 validate_string(&binding.kind, 7, "binding.kind")?;
@@ -868,7 +893,7 @@ impl Catalog {
                 validate_string(&binding.plan_id, 39, "binding.plan_id")?;
                 validate_string(&binding.probe_path, 511, "binding.probe_path")?;
                 validate_string(&binding.ech_origin, 255, "binding.ech_origin")?;
-                timestamp_date(binding.confirmed)?;
+                validate_timestamp(binding.confirmed)?;
                 if !matches!(binding.family, 4 | 6) {
                     return Err(CatalogError::new(format!(
                         "box {box_index}: binding.family must be 4 or 6"
@@ -887,7 +912,7 @@ impl Catalog {
                     )));
                 }
                 if let Some(recheck_since) = binding.recheck_since {
-                    timestamp_date(recheck_since)?;
+                    validate_timestamp(recheck_since)?;
                 }
             }
         }
@@ -907,16 +932,16 @@ impl Catalog {
                 validate_string(&observation.name, 255, "domain_observation.name")?;
                 validate_string(&observation.plan_id, 39, "domain_observation.plan_id")?;
                 validate_group_key(&observation.key)?;
-                timestamp_date(observation.at)?;
+                validate_timestamp(observation.at)?;
             }
             if let Some(disabled_at) = groups.disabled_at {
-                timestamp_date(disabled_at)?;
+                validate_timestamp(disabled_at)?;
             }
         }
         if let Some(network) = &self.network_whitelist {
             validate_string(&network.name, 255, "network_whitelist.name")?;
             if let Some(confirmed_at) = network.confirmed_at {
-                timestamp_date(confirmed_at)?;
+                validate_timestamp(confirmed_at)?;
             }
         }
         Ok(())
@@ -1091,6 +1116,27 @@ where
     merged
 }
 
+fn boxes_keep_merge_order(base: &[BoxRecord], local: &[BoxRecord]) -> bool {
+    let mut positions = HashMap::with_capacity(base.len().max(local.len()));
+    for (position, record) in base.iter().enumerate() {
+        positions.entry(record.id.as_str()).or_insert(position);
+    }
+    let mut next_new = base.len();
+    let mut minimum = 0;
+    for record in local {
+        let position = *positions.entry(record.id.as_str()).or_insert_with(|| {
+            let position = next_new;
+            next_new += 1;
+            position
+        });
+        if position < minimum {
+            return false;
+        }
+        minimum = position + 1;
+    }
+    true
+}
+
 fn merge_field<T: Clone + PartialEq>(base: Option<&T>, local: &T, latest: &T) -> T {
     if base.is_some_and(|base| local == base) {
         latest.clone()
@@ -1216,8 +1262,8 @@ fn binding_merge_key(binding: &Binding) -> (&str, &str, &str, u8, u8, u8, u16, &
         binding.family,
         binding.shape,
         binding.port,
-        binding.probe_path.as_str(),
-        binding.ech_origin.as_str(),
+        binding.probe_path.as_ref(),
+        binding.ech_origin.as_ref(),
     )
 }
 
@@ -1508,6 +1554,10 @@ fn check_json_depth(mut input: &[u8]) -> Result<(), CatalogError> {
 }
 
 fn parse_timestamp(value: &str) -> Result<i64, String> {
+    // В файлах каталога даты записываются с точностью до секунды.
+    if let Some(seconds) = parse_whole_utc_timestamp(value.as_bytes()) {
+        return Ok(seconds);
+    }
     if !value.ends_with('Z') {
         return Err("timestamp must be UTC RFC3339 with a Z suffix".into());
     }
@@ -1516,6 +1566,54 @@ fn parse_timestamp(value: &str) -> Result<i64, String> {
         return Err("timestamp must use UTC".into());
     }
     Ok(parsed.unix_timestamp())
+}
+
+fn parse_whole_utc_timestamp(bytes: &[u8]) -> Option<i64> {
+    let &[
+        y0,
+        y1,
+        y2,
+        y3,
+        b'-',
+        m0,
+        m1,
+        b'-',
+        d0,
+        d1,
+        b'T',
+        h0,
+        h1,
+        b':',
+        n0,
+        n1,
+        b':',
+        s0,
+        s1,
+        b'Z',
+    ] = bytes
+    else {
+        return None;
+    };
+    let year =
+        i32::from(parse_decimal_pair(y0, y1)?) * 100 + i32::from(parse_decimal_pair(y2, y3)?);
+    let month = Month::try_from(parse_decimal_pair(m0, m1)?).ok()?;
+    let date = Date::from_calendar_date(year, month, parse_decimal_pair(d0, d1)?).ok()?;
+    let time = Time::from_hms(
+        parse_decimal_pair(h0, h1)?,
+        parse_decimal_pair(n0, n1)?,
+        parse_decimal_pair(s0, s1)?,
+    )
+    .ok()?;
+    Some(OffsetDateTime::new_utc(date, time).unix_timestamp())
+}
+
+fn parse_decimal_pair(first: u8, second: u8) -> Option<u8> {
+    let first = first.wrapping_sub(b'0');
+    let second = second.wrapping_sub(b'0');
+    if first > 9 || second > 9 {
+        return None;
+    }
+    Some(first * 10 + second)
 }
 
 fn timestamp_date(value: i64) -> Result<OffsetDateTime, CatalogError> {
@@ -1530,7 +1628,11 @@ fn timestamp_date(value: i64) -> Result<OffsetDateTime, CatalogError> {
     Ok(date)
 }
 
-fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
+#[cfg(not(all(
+    target_endian = "little",
+    any(target_arch = "aarch64", target_arch = "mips")
+)))]
+pub(crate) fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
     // Целые секунды UTC занимают ровно 20 байт, включая суффикс Z.
     let length = timestamp_date(value)?
         .format_into(&mut buffer.as_mut_slice(), &Rfc3339)
@@ -1659,4 +1761,96 @@ mod optional_timestamp_ref {
 
 fn option_is_zero(value: &Option<i64>) -> bool {
     value.is_none_or(|timestamp| timestamp == 0)
+}
+
+fn validate_timestamp(value: i64) -> Result<(), CatalogError> {
+    // Формат каталога задаёт четыре цифры для номера года, от 0000 до 9999.
+    const FIRST: i64 = -62_167_219_200;
+    const LAST: i64 = 253_402_300_799;
+    if (FIRST..=LAST).contains(&value) {
+        Ok(())
+    } else {
+        timestamp_date(value).map(drop)
+    }
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "aarch64", target_arch = "mips")
+))]
+pub(crate) fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
+    // Целые секунды UTC занимают ровно 20 байт, включая суффикс Z.
+    let date = timestamp_date(value)?;
+    let (year, month, day) = date.to_calendar_date();
+    let (hour, minute, second) = date.to_hms();
+    *buffer = *b"0000-00-00T00:00:00Z";
+    buffer[0..2].copy_from_slice(&decimal_pair((year / 100) as u8));
+    buffer[2..4].copy_from_slice(&decimal_pair((year % 100) as u8));
+    buffer[5..7].copy_from_slice(&decimal_pair(u8::from(month)));
+    buffer[8..10].copy_from_slice(&decimal_pair(day));
+    buffer[11..13].copy_from_slice(&decimal_pair(hour));
+    buffer[14..16].copy_from_slice(&decimal_pair(minute));
+    buffer[17..19].copy_from_slice(&decimal_pair(second));
+    std::str::from_utf8(buffer).map_err(|error| CatalogError::new(error.to_string()))
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "aarch64", target_arch = "mips")
+))]
+fn decimal_pair(value: u8) -> [u8; 2] {
+    [b'0' + value / 10, b'0' + value % 10]
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn whole_utc_timestamps_match_rfc3339_across_supported_years() {
+        let first = OffsetDateTime::parse("0000-01-01T00:00:00Z", &Rfc3339)
+            .unwrap()
+            .unix_timestamp();
+        let last = OffsetDateTime::parse("9999-12-31T23:59:59Z", &Rfc3339)
+            .unwrap()
+            .unix_timestamp();
+        let evenly_spaced = (0..4096).map(|index| first + (last - first) * index / 4095);
+        for seconds in evenly_spaced.chain([-86_401, -86_400, -1, 0, 1, 86_399, 86_400]) {
+            let date = timestamp_date(seconds).unwrap();
+            let reference = date.format(&Rfc3339).unwrap();
+            let mut buffer = [0; 20];
+            assert_eq!(format_timestamp(seconds, &mut buffer).unwrap(), reference);
+            assert_eq!(parse_timestamp(&reference).unwrap(), seconds);
+            assert!(validate_timestamp(seconds).is_ok());
+        }
+        for seconds in [i64::MIN, first - 1, last + 1, i64::MAX] {
+            assert!(validate_timestamp(seconds).is_err());
+            assert!(format_timestamp(seconds, &mut [0; 20]).is_err());
+        }
+    }
+
+    #[test]
+    fn utc_reader_retains_legacy_variants_and_rejects_invalid_components() {
+        for value in [
+            "2016-12-31T23:59:60Z",
+            "2024-02-29t23:59:59Z",
+            "2024-02-29 23:59:59Z",
+            "1969-12-31T23:59:59.125Z",
+            "0000-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-32T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:61Z",
+            "2026-01-01T00:00:0éZ",
+        ] {
+            let reference = OffsetDateTime::parse(value, &Rfc3339)
+                .map(OffsetDateTime::unix_timestamp)
+                .map_err(|error| error.to_string());
+            assert_eq!(parse_timestamp(value), reference, "{value}");
+        }
+        assert!(parse_timestamp("2026-01-01T00:00:00+00:00").is_err());
+        assert!(parse_timestamp("2026-01-01T00:00:00z").is_err());
+    }
 }
