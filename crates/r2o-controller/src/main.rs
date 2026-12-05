@@ -13545,10 +13545,18 @@ fn r2o_discovery_client_shape_trial(
         destination,
         remaining(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT),
     ) {
-        Ok((mut stream, _, connected_port, _)) if connected_port == local_port => {
+        Ok((mut stream, local_ip, connected_port, _)) if connected_port == local_port => {
             match stream.try_clone() {
                 Ok(held) => {
-                    socket_hold = Some(held);
+                    // Связанный REFUSED завершает чтение снимка, как и полной пробы.
+                    socket_hold = Some(R2oFamilyProbeSocket::hold(
+                        R2oFamilyRefusalKey {
+                            flow: r2o_ask_flow_key(local_ip, local_port, destination),
+                            plan_id: candidate.plan_id,
+                            trial_id,
+                        },
+                        held,
+                    ));
                     r2o_controller::r2o_tls::r2o_tls_replay_client_hello(
                         &mut stream,
                         client_hello,
@@ -13562,17 +13570,19 @@ fn r2o_discovery_client_shape_trial(
         Ok((_stream, _, _, _)) => Err("сокет снимка получил неожиданный локальный порт".into()),
         Err(error) => Err(format!("не удалось подключить снимок ClientHello: {error}")),
     };
-    let events = r2o_collect_controller_applied_events_until(
+    let take_refusal = || socket_hold.as_ref().and_then(R2oFamilyProbeSocket::refusal);
+    let (events, refusal) = r2o_collect_family_trial_events(
         commands,
+        target,
+        local_port,
+        candidate.plan_id,
         trial_id,
         if send_result.as_ref().is_ok_and(|proof| *proof) {
             remaining(std::time::Duration::from_secs(5))
         } else {
             std::time::Duration::ZERO
         },
-        |event| {
-            r2o_family_applied_flow_matches(event, target, local_port, candidate.plan_id, trial_id)
-        },
+        take_refusal,
     );
     let replay_finished_in_time =
         probe_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline);
@@ -13587,7 +13597,12 @@ fn r2o_discovery_client_shape_trial(
             deadline,
             reply,
         });
+    let refused = refusal.or_else(take_refusal).is_some();
     drop(socket_hold);
+    if refused {
+        delete_result?;
+        return Ok(false);
+    }
     let server_hello = send_result?;
     delete_result?;
     let events = events?;
@@ -62736,6 +62751,92 @@ mod tests {
         assert!(!applied);
         assert!(result.unwrap_err().contains("чужой trial ID"));
         controller.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_hello_replay_stops_on_exact_datapath_refusal() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let candidate = super::PreparedCandidate::new(
+            "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n",
+        )
+        .unwrap();
+        let plan_id = candidate.plan_id;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let target = DiscoveryTarget {
+            host: "localhost".into(),
+            endpoint: endpoint.to_string(),
+            family: 4,
+            shape: SHAPE_LEGACY,
+            tcp_profile: 0,
+        };
+        let hello = [22, 3, 1, 0, 1, 1];
+        let (seen, replayed) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut input = [0; 6];
+            stream.read_exact(&mut input).unwrap();
+            assert_eq!(input, hello);
+            seen.send(()).unwrap();
+            assert_eq!(stream.read(&mut input).unwrap(), 0);
+        });
+        let (commands, requests) = std::sync::mpsc::sync_channel(1);
+        let control = std::thread::spawn(move || {
+            let super::HttpSearchCommand::InstallProbe {
+                port,
+                trial_id,
+                reply,
+                ..
+            } = requests.recv_timeout(Duration::from_secs(3)).unwrap()
+            else {
+                panic!("ожидалась установка пробы снимка");
+            };
+            reply.send(Ok(None)).unwrap();
+            replayed.recv_timeout(Duration::from_secs(3)).unwrap();
+            let rejected = Instant::now();
+            super::r2o_note_early_refusal(&r2o_core::control::RefusedEvent {
+                key: super::r2o_ask_flow_key(endpoint.ip(), port, endpoint),
+                code: r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE,
+                plan_id,
+                trial_id,
+                client_shape: None,
+                execution_id: None,
+                binding: None,
+            });
+            let super::HttpSearchCommand::DeleteProbe {
+                trial_id: removed,
+                reply,
+                ..
+            } = requests.recv_timeout(Duration::from_secs(7)).unwrap()
+            else {
+                panic!("ожидалось снятие отклонённой пробы снимка");
+            };
+            let elapsed = rejected.elapsed();
+            assert_eq!(removed, trial_id);
+            reply.send(Ok(Vec::new())).unwrap();
+            elapsed
+        });
+        let verified = super::r2o_discovery_client_shape_trial(
+            &target,
+            SHAPE_LEGACY,
+            &candidate,
+            &hello,
+            Some(0),
+            &commands,
+            None,
+        );
+        let elapsed = control.join().unwrap();
+        peer.join().unwrap();
+        assert_eq!(verified, Ok(false));
+        println!("снятие пробы после REFUSED: {} мкс", elapsed.as_micros());
+        assert!(elapsed < Duration::from_secs(2), "истёк срок чтения снимка");
     }
 
     #[cfg(unix)]
