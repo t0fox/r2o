@@ -12056,7 +12056,14 @@ enum R2oTlsFallbackPass {
 struct R2oTlsFallbackSchedule {
     first_pass: bool,
     full_trial_probes: usize,
-    deferred: std::collections::VecDeque<(u8, String)>,
+    deferred: std::collections::VecDeque<DeferredTlsCandidate>,
+    fresh_since_retry: bool,
+}
+
+#[cfg(unix)]
+struct DeferredTlsCandidate {
+    candidate: (u8, String),
+    queued_at: std::time::Instant,
 }
 
 #[cfg(unix)]
@@ -12066,7 +12073,15 @@ impl R2oTlsFallbackSchedule {
             first_pass,
             full_trial_probes: 1 + usize::from(repeat_client_hello),
             deferred: std::collections::VecDeque::new(),
+            fresh_since_retry: false,
         }
+    }
+
+    fn defer(&mut self, candidate: (u8, String), queued_at: std::time::Instant) {
+        self.deferred.push_back(DeferredTlsCandidate {
+            candidate,
+            queued_at,
+        });
     }
 
     fn reserved_probes(&self) -> usize {
@@ -12076,6 +12091,8 @@ impl R2oTlsFallbackSchedule {
     fn next(
         &mut self,
         remaining: usize,
+        now: std::time::Instant,
+        tcp_connect_failed: bool,
         fresh: impl FnOnce() -> Option<(u8, String)>,
     ) -> Option<(R2oTlsFallbackPass, (u8, String))> {
         use R2oTlsFallbackPass::{Deferred, FirstResponse, Full};
@@ -12086,18 +12103,31 @@ impl R2oTlsFallbackSchedule {
         // отложенного кандидата. Допускаем один штатный повтор при отсутствии APPLIED,
         // если первая короткая попытка закончилась явной ошибкой сокета.
         if self.first_pass && remaining >= self.reserved_probes() + self.full_trial_probes + 2 {
+            // Если новые пробы начали терять TCP, возвращаемся к кандидату,
+            // у которого соединение было, прежде чем прервать перебор.
+            if tcp_connect_failed
+                && self.fresh_since_retry
+                && let Some(candidate) = self.deferred.front()
+                && now.saturating_duration_since(candidate.queued_at)
+                    >= r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT
+                && let Some(candidate) = self.deferred.pop_front()
+            {
+                self.fresh_since_retry = false;
+                return Some((Deferred, candidate.candidate));
+            }
             if let Some(candidate) = fresh() {
+                self.fresh_since_retry = true;
                 return Some((FirstResponse, candidate));
             }
             self.first_pass = false;
             return self
                 .deferred
                 .pop_front()
-                .map(|candidate| (Deferred, candidate));
+                .map(|row| (Deferred, row.candidate));
         }
         self.first_pass = false;
         if let Some(candidate) = self.deferred.pop_front() {
-            return Some((Deferred, candidate));
+            return Some((Deferred, candidate.candidate));
         }
         fresh().map(|candidate| (Full, candidate))
     }
@@ -24773,9 +24803,12 @@ group_block_proven: false,
                     let (preferred_recipe, pass, arm, candidate) =
                         if let Some((recipe, text)) = preferred {
                             (Some(recipe), R2oTlsFallbackPass::Full, None, text)
-                        } else if let Some((pass, (arm, text))) = schedule.next(remaining, || {
-                            fallback_queue.next_candidate(target.shape, send_cap)
-                        }) {
+                        } else if let Some((pass, (arm, text))) = schedule.next(
+                            remaining,
+                            std::time::Instant::now(),
+                            connect_timeouts != 0,
+                            || fallback_queue.next_candidate(target.shape, send_cap),
+                        ) {
                             (None, pass, Some(arm), text)
                         } else {
                             break;
@@ -24935,7 +24968,7 @@ group_block_proven: false,
                             error == r2o_controller::fetch::R2O_FIRST_TLS_RESPONSE_DEFERRED
                         })
                     {
-                        schedule.deferred.push_back((arm, candidate));
+                        schedule.defer((arm, candidate), std::time::Instant::now());
                         continue;
                     }
                     let stop = result.as_ref().is_ok_and(|fetch| {
@@ -64041,38 +64074,83 @@ mod tests {
         use super::{R2oTlsFallbackPass, R2oTlsFallbackSchedule};
         use R2oTlsFallbackPass::{Deferred, FirstResponse, Full};
 
+        let now = std::time::Instant::now();
         let mut schedule = R2oTlsFallbackSchedule::new(true, true);
         for (remaining, arm) in [(8, 1), (7, 2)] {
-            let Some((FirstResponse, candidate)) =
-                schedule.next(remaining, || Some((arm, format!("вариант {arm}"))))
-            else {
+            let Some((FirstResponse, candidate)) = schedule.next(remaining, now, false, || {
+                Some((arm, format!("вариант {arm}")))
+            }) else {
                 panic!("для кандидата есть место в коротком проходе");
             };
-            schedule.deferred.push_back(candidate);
+            schedule.defer(candidate, now);
         }
         assert_eq!(schedule.reserved_probes(), 4);
         assert!(matches!(
-            schedule.next(5, || panic!("резерв уже занят")),
+            schedule.next(5, now, false, || panic!("резерв уже занят")),
             Some((Deferred, (1, text))) if text == "вариант 1"
         ));
         // Первая полная проба потратила оба зонда, включая неудачный повтор ClientHello.
         assert!(matches!(
-            schedule.next(3, || panic!("в очереди ещё один отложенный вариант")),
+            schedule.next(3, now, false, || panic!("в очереди ещё один отложенный вариант")),
             Some((Deferred, (2, text))) if text == "вариант 2"
         ));
         assert_eq!(schedule.reserved_probes(), 0);
         assert!(matches!(
-            schedule.next(8, || Some((3, "вариант 3".into()))),
+            schedule.next(8, now, false, || Some((3, "вариант 3".into()))),
             Some((Full, (3, _)))
         ));
 
         let mut schedule = R2oTlsFallbackSchedule::new(true, false);
-        schedule.deferred.push_back((4, "вариант 4".into()));
+        schedule.defer((4, "вариант 4".into()), now);
         assert!(matches!(
-            schedule.next(12, || None),
+            schedule.next(12, now, false, || None),
             Some((Deferred, (4, _)))
         ));
-        assert!(schedule.next(11, || None).is_none());
+        assert!(schedule.next(11, now, false, || None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_tls_response_schedule_rechecks_aged_candidates_during_the_first_pass() {
+        use super::{R2oTlsFallbackPass, R2oTlsFallbackSchedule};
+        use R2oTlsFallbackPass::{Deferred, FirstResponse};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let due = start + r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
+        let mut schedule = R2oTlsFallbackSchedule::new(true, true);
+        for (now, arm) in [(start, 1), (due - Duration::from_millis(1), 2)] {
+            let Some((FirstResponse, candidate)) =
+                schedule.next(32, now, true, || Some((arm, format!("вариант {arm}"))))
+            else {
+                panic!("пока срок повтора не наступил, проверяем новый вариант");
+            };
+            schedule.defer(candidate, now);
+        }
+        assert!(matches!(
+            schedule.next(30, due, false, || Some((3, "вариант 3".into()))),
+            Some((FirstResponse, (3, _)))
+        ));
+        assert!(matches!(
+            schedule.next(29, due, true, || panic!(
+                "первый отложенный уже ждёт полного зонда"
+            )),
+            Some((Deferred, (1, _)))
+        ));
+        assert_eq!(schedule.reserved_probes(), 2);
+
+        let next_due = due + r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT;
+        assert!(matches!(
+            schedule.next(27, next_due, true, || Some((4, "вариант 4".into()))),
+            Some((FirstResponse, (4, _)))
+        ));
+        assert!(matches!(
+            schedule.next(26, next_due, true, || panic!(
+                "второй отложенный уже ждёт полного зонда"
+            )),
+            Some((Deferred, (2, _)))
+        ));
+        assert_eq!(schedule.reserved_probes(), 0);
     }
 
     #[cfg(unix)]
