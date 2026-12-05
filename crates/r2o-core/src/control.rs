@@ -71,6 +71,7 @@ pub const EVENT_META_DNS_NAME: u16 = 0x0021;
 /// Дополнительные исходы HTTP/80 для контроллеров R2O.
 pub const EVENT_HTTP_EARLY_END: u16 = 0x0022;
 pub const EVENT_R2O_VOICE_DISCOVERY_OBSERVATION: u16 = 0x0028;
+pub const EVENT_R2O_QUIC_DIRECT_REPLY: u16 = 0x0029;
 pub const EVENT_R2O_JOURNAL_ENTRY: u16 = 0x0014;
 pub const EVENT_R2O_JOURNAL_END: u16 = 0x0015;
 
@@ -91,6 +92,34 @@ pub fn is_discovery_signal(kind: u16) -> bool {
             | EVENT_R2O_STUN_SUSPECT
             | EVENT_LEGACY_SUSPECT
     )
+}
+
+/// Ответ на именованный QUIC Initial без применённого плана.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct R2oQuicDirectReply {
+    pub key: [u8; KEY_LEN],
+    pub client_is_low: bool,
+}
+
+impl R2oQuicDirectReply {
+    pub fn event_body(self) -> [u8; KEY_LEN + 1] {
+        let mut body = [0; KEY_LEN + 1];
+        body[..KEY_LEN].copy_from_slice(&self.key);
+        body[KEY_LEN] = u8::from(self.client_is_low);
+        body
+    }
+
+    pub fn decode(frame: &Frame) -> Option<Self> {
+        if frame.kind != EVENT_R2O_QUIC_DIRECT_REPLY || frame.body.len() != KEY_LEN + 1 {
+            return None;
+        }
+        let key = frame.body[..KEY_LEN].try_into().ok()?;
+        let side = frame.body[KEY_LEN];
+        (valid_flow_key(&key) && key[37] == 17 && side <= 1).then_some(Self {
+            key,
+            client_is_low: side == 1,
+        })
+    }
 }
 pub const COMMAND_SET_NAME: u16 = 0x0081;
 pub const COMMAND_SET_ADDR: u16 = 0x0082;

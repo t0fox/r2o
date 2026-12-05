@@ -1274,6 +1274,7 @@ pub async fn r2o_quic_http3_measure_with_max_duration(
         None,
         Some(max_duration),
         false,
+        false,
     )
     .await
 }
@@ -1301,6 +1302,29 @@ pub async fn r2o_quic_http3_get_with_max_duration(
     .await
 }
 
+/// Установить новый HTTP/3 сеанс с проверкой доверия к сертификату сервера.
+pub async fn verify_direct_http3(
+    socket: UdpSocket,
+    server: SocketAddr,
+    server_name: &str,
+    path: &str,
+    timeout: Duration,
+) -> R2oQuicHttp3Result {
+    r2o_quic_http3_measure_with_wire_len_and_max_duration(
+        socket,
+        server,
+        server_name,
+        path,
+        timeout,
+        0,
+        None,
+        Some(timeout),
+        false,
+        true,
+    )
+    .await
+}
+
 /// Выполнить короткий контрольный GET с бюджетом коробки, не повторяя запрос.
 pub async fn r2o_quic_http3_short_control_get_with_max_duration(
     socket: UdpSocket,
@@ -1322,6 +1346,7 @@ pub async fn r2o_quic_http3_short_control_get_with_max_duration(
         None,
         Some(max_duration),
         true,
+        false,
     )
     .await
 }
@@ -1348,6 +1373,7 @@ pub async fn r2o_quic_http3_measure_with_wire_len(
         wire_len,
         None,
         false,
+        false,
     )
     .await
 }
@@ -1362,6 +1388,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     wire_len: Option<usize>,
     max_duration: Option<Duration>,
     track_one_shot_budget: bool,
+    require_trusted_certificate: bool,
 ) -> R2oQuicHttp3Result {
     let deadline = max_duration.map(|duration| tokio::time::Instant::now() + duration);
     let repeated = budget_packets > 0;
@@ -1408,12 +1435,14 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             return result.lock().unwrap().clone();
         }
     };
-    let mut tls = builder
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    // Измерительный верификатор записывает совпадение имени сертификата
-    // и проверяет подпись рукопожатия по своим правилам.
+    let builder = if require_trusted_certificate {
+        builder.with_root_certificates(crate::dns_health::dns_roots())
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+    };
+    let mut tls = builder.with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     tls.r2o_client_hello_wire_len = wire_len;
     let crypto = match quinn::crypto::rustls::QuicClientConfig::try_from(tls) {
@@ -1474,7 +1503,13 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             return result.lock().unwrap().clone();
         }
     };
-    result.lock().unwrap().handshake_confirmed = true;
+    {
+        let mut state = result.lock().unwrap();
+        state.handshake_confirmed = true;
+        if require_trusted_certificate {
+            state.peer_name = 1;
+        }
+    }
 
     let app_bytes = Arc::new(Mutex::new(R2oQuicHttp3AppState::default()));
     let h3_connection = R2oQuicHttp3CountedConnection {

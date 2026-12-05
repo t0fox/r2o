@@ -136,6 +136,7 @@ pub struct R2oUdpExchangeEvent {
     pub code: u8,
     /// Длина полезной нагрузки ответной датаграммы.
     pub num: u32,
+    pub direct_quic_client_is_low: Option<bool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -703,6 +704,10 @@ impl R2oQuicSessions {
                         key: key.wire_key(),
                         code: 0,
                         num: payload.len().min(u32::MAX as usize) as u32,
+                        direct_quic_client_is_low: (!payload.is_empty()
+                            && !flow.plan_applied
+                            && self.named_reported.contains_key(&key))
+                        .then_some(flow.client_is_low),
                     },
                     self.flow_limit,
                 );

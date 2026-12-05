@@ -8,6 +8,53 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn проверенный_прямой_маршрут_сохраняет_точную_область_без_правила() {
+    let base = Catalog::default();
+    let mut left = base.clone();
+    let mut right = base.clone();
+    let first = "192.0.2.10:443".parse().unwrap();
+    let second = "192.0.2.11:443".parse().unwrap();
+    let binding = Binding {
+        target: "video.example".into(),
+        transport: 17,
+        family: 4,
+        shape: r2o_core::control::SHAPE_QUIC,
+        confirmed: 150,
+        ..Binding::default()
+    };
+    left.note_verified_direct(binding.clone(), first);
+    right.note_verified_direct(binding, second);
+
+    let saved = Catalog::merge_concurrent_changes(&base, &left, &right).unwrap();
+    let loaded = Catalog::parse(saved.to_json_at(150).unwrap().as_bytes()).unwrap();
+    assert_eq!(loaded.boxes[0].bindings.len(), 2);
+    assert!(loaded.boxes[0].plans.is_empty());
+    assert!(loaded.domain_state.is_none());
+    for endpoint in [first, second] {
+        assert!(loaded.has_recent_direct_binding(
+            "video.example",
+            endpoint,
+            17,
+            r2o_core::control::SHAPE_QUIC,
+            151,
+        ));
+        assert!(!loaded.has_recent_direct_binding(
+            "video.example",
+            endpoint,
+            6,
+            r2o_core::control::SHAPE_MODERN,
+            151,
+        ));
+    }
+    assert!(
+        loaded.boxes[0]
+            .bindings
+            .iter()
+            .all(|binding| !binding.enabled)
+    );
+}
+
+#[test]
 fn каталог_сохраняет_короткие_и_длинные_имена_целей() {
     let names = [
         "",

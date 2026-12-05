@@ -13772,16 +13772,175 @@ struct R2oQuicDiscoveryJob {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DirectHttpsTarget {
+    host: String,
+    server: std::net::SocketAddr,
+    transport: u8,
+    shape: u8,
+}
+
+#[cfg(unix)]
+impl DirectHttpsTarget {
+    fn new(host: &str, server: std::net::SocketAddr, transport: u8, shape: u8) -> Option<Self> {
+        if server.port() != 443 || !r2o_public_resource_ip(server.ip()) {
+            return None;
+        }
+        let shape = match (transport, control::r2o_link_shape_tcp_base(shape)) {
+            // Проверяем видимое имя как самостоятельную цель обычного TLS.
+            (6, SHAPE_MODERN | SHAPE_ECH_TCP) => SHAPE_MODERN,
+            (6, SHAPE_LEGACY) => SHAPE_LEGACY,
+            (17, SHAPE_QUIC) => SHAPE_QUIC,
+            _ => return None,
+        };
+        let host = r2o_controller::domain::normalize(host).ok()?;
+        r2o_controller::domain::registrable_domain(&host)?;
+        Some(Self {
+            host,
+            server,
+            transport,
+            shape,
+        })
+    }
+
+    fn recent(&self, catalog: &Catalog, wall: i64) -> bool {
+        catalog.has_recent_direct_binding(&self.host, self.server, self.transport, self.shape, wall)
+    }
+
+    fn verify(&self, mark: u32) -> bool {
+        let timeout = R2O_DISCOVERY_DIRECT_HTTP_TIME;
+        if self.transport == 6 {
+            let options = r2o_controller::fetch::FetchOptions {
+                name: self.host.clone(),
+                ip: Some(self.server.ip()),
+                port: self.server.port(),
+                path: "/".into(),
+                deadline: timeout,
+                tls12: self.shape == SHAPE_LEGACY,
+                wire_len: None,
+                mark: Some(mark),
+            };
+            r2o_controller::fetch::verify_direct_https(&options).is_ok_and(|fetch| {
+                fetch.address == self.server
+                    && fetch.peer_name_ok == Some(true)
+                    && fetch.tls == Some(if options.tls12 { "1.2" } else { "1.3" })
+                    && !fetch.cloudflare_challenge
+                    && fetch.body_bytes > 0
+                    && r2o_controller::fetch::r2o_fetch_result_is_direct_complete(&fetch)
+            })
+        } else {
+            let Ok((socket, true)) =
+                r2o_controller::r2o_quic_http3::r2o_quic_http3_udp_socket_fresh(
+                    self.server,
+                    Some(mark),
+                )
+            else {
+                return false;
+            };
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return false;
+            };
+            let result = runtime.block_on(r2o_controller::r2o_quic_http3::verify_direct_http3(
+                socket,
+                self.server,
+                &self.host,
+                "/",
+                timeout,
+            ));
+            result.peer_name_status() == 1
+                && result.body_bytes > 0
+                && result.verified_application_response()
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct DirectHttpsChecks {
+    pending: VecDeque<(DirectHttpsTarget, std::time::Instant)>,
+    attempted: VecDeque<(DirectHttpsTarget, std::time::Instant)>,
+}
+
+#[cfg(unix)]
+impl DirectHttpsChecks {
+    fn enqueue(&mut self, target: DirectHttpsTarget, catalog: &Catalog, wall: i64) {
+        let now = std::time::Instant::now();
+        self.expire(now);
+        if self.pending.len() < 24
+            && !target.recent(catalog, wall)
+            && !self
+                .pending
+                .iter()
+                .chain(&self.attempted)
+                .any(|(known, _)| *known == target)
+        {
+            self.pending.push_back((target, now));
+        }
+    }
+
+    fn expire(&mut self, now: std::time::Instant) {
+        self.pending
+            .retain(|(_, at)| now.saturating_duration_since(*at).as_secs() < 30);
+        self.attempted
+            .retain(|(_, at)| now.saturating_duration_since(*at).as_secs() < 120);
+    }
+
+    fn dispatch(
+        &mut self,
+        worker: &mut R2oQuicDiscoveryWorker,
+        gate: &r2o_controller::r2o_resource_limit::R2oMeasurementGate,
+        mark: Option<u32>,
+        now: std::time::Instant,
+    ) {
+        self.expire(now);
+        if worker.direct_active
+            || !worker.has_capacity()
+            || self
+                .attempted
+                .back()
+                .is_some_and(|(_, at)| now.saturating_duration_since(*at).as_secs() < 1)
+        {
+            return;
+        }
+        let Some((target, _)) = self.pending.front() else {
+            return;
+        };
+        let Some(mark) = mark.filter(|mark| *mark != 0) else {
+            return;
+        };
+        let Some(permit) = gate.r2o_try_acquire_queued() else {
+            return;
+        };
+        if worker.queue_direct(target.clone(), mark, permit) {
+            let (target, _) = self.pending.pop_front().expect("цель проверена");
+            if self.attempted.len() == 128 {
+                self.attempted.pop_front();
+            }
+            self.attempted.push_back((target, now));
+        }
+    }
+}
+
+#[cfg(unix)]
 enum R2oNetworkDiscoveryJob {
     Quic(R2oQuicDiscoveryJob),
     Stun(StunDiscoveryJob),
     PlainDns(PlainDnsDiscoveryJob),
+    Direct(
+        DirectHttpsTarget,
+        u32,
+        r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
+    ),
 }
 
 #[cfg(unix)]
 enum AddressDiscoveryOutcome {
     Stun(StunDiscoveryOutcome),
     PlainDns(std::net::SocketAddr, u8, Result<PlainDnsVerdict, String>),
+    Direct(DirectHttpsTarget, bool),
 }
 
 #[cfg(unix)]
@@ -13801,6 +13960,7 @@ struct R2oQuicDiscoveryWorker {
     active: HashMap<std::net::SocketAddr, R2oQuicActiveSnapshot>,
     stun_active: HashSet<std::net::SocketAddr>,
     plain_dns_active: bool,
+    direct_active: bool,
     stun_cooldowns: HashMap<std::net::SocketAddr, std::time::Instant>,
     trial_cooldowns: HashMap<R2oQuicCooldownKey, std::time::Instant>,
     pending_snapshots: Arc<std::sync::Mutex<HashMap<std::net::SocketAddr, (Vec<u8>, String)>>>,
@@ -13917,6 +14077,16 @@ impl R2oQuicDiscoveryWorker {
                             }
                             continue;
                         }
+                        R2oNetworkDiscoveryJob::Direct(target, mark, _permit) => {
+                            let verified = target.verify(mark);
+                            if address_sender
+                                .send(AddressDiscoveryOutcome::Direct(target, verified))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                     };
                     let server = job.task.server;
                     let deny_recheck = job.task.deny_recheck;
@@ -13983,6 +14153,7 @@ impl R2oQuicDiscoveryWorker {
             active: HashMap::new(),
             stun_active: HashSet::new(),
             plain_dns_active: false,
+            direct_active: false,
             stun_cooldowns: HashMap::new(),
             trial_cooldowns: HashMap::new(),
             pending_snapshots,
@@ -14107,8 +14278,24 @@ impl R2oQuicDiscoveryWorker {
     }
 
     fn has_capacity(&self) -> bool {
-        self.active.len() + self.stun_active.len() + usize::from(self.plain_dns_active)
+        self.active.len()
+            + self.stun_active.len()
+            + usize::from(self.plain_dns_active)
+            + usize::from(self.direct_active)
             < R2O_QUIC_DISCOVERY_WORKER_COUNT
+    }
+
+    fn queue_direct(
+        &mut self,
+        target: DirectHttpsTarget,
+        mark: u32,
+        permit: r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
+    ) -> bool {
+        self.direct_active = self.jobs.as_ref().is_some_and(|jobs| {
+            jobs.try_send(R2oNetworkDiscoveryJob::Direct(target, mark, permit))
+                .is_ok()
+        });
+        self.direct_active
     }
 
     fn queue_plain_dns(&mut self, job: PlainDnsDiscoveryJob) -> bool {
@@ -14153,6 +14340,7 @@ impl R2oQuicDiscoveryWorker {
                 self.stun_active.remove(&outcome.server);
             }
             AddressDiscoveryOutcome::PlainDns(..) => self.plain_dns_active = false,
+            AddressDiscoveryOutcome::Direct(..) => self.direct_active = false,
         }
         Some(outcome)
     }
@@ -20861,20 +21049,20 @@ impl DiscoveryWorker {
                 candidate_catalog.as_deref(),
                 &runner_resource_memory,
             );
-            // Синтетический контроль допустим для поиска без снимка или для
-            // перепроверки сохранённого плана с повтором ClientHello клиента.
-            let direct_http = (!cancel.load(Ordering::Relaxed)
-                && trigger_planned == client_hello.is_some())
-            .then(|| {
-                r2o_discovery_direct_http_probe(
-                    &target,
-                    &direct_path,
-                    mark,
-                    ech_config.as_ref(),
-                    runner_deadline,
-                )
-            })
-            .flatten();
+            // Снимок клиента нужен для досрочного завершения перепроверки.
+            // В холодном поиске собственный HTTP-ответ не заменяет классификацию.
+            let direct_http =
+                (!cancel.load(Ordering::Relaxed) && trigger_planned && client_hello.is_some())
+                    .then(|| {
+                        r2o_discovery_direct_http_probe(
+                            &target,
+                            &direct_path,
+                            mark,
+                            ech_config.as_ref(),
+                            runner_deadline,
+                        )
+                    })
+                    .flatten();
             let mut direct_probes = usize::from(direct_http.is_some());
             if let Some(Ok(fetch)) = direct_http
                 && r2o_discovery_direct_http_matches(&target, &fetch)
@@ -20916,18 +21104,14 @@ impl DiscoveryWorker {
                                 && seed.errors == 0
                         });
                 }
-                if client_hello.is_none() || client_clear {
+                if client_clear {
                     let mut outcome = r2o_own_first_exhausted_outcome(target.clone());
                     outcome.detail = format!(
-                        "прямой контроль получил HTTP {} с измеренного адреса; установка плана прекращена",
+                        "прямой контроль получил полный HTTP {} с измеренного адреса, два повтора ClientHello прошли",
                         fetch.status,
                     );
-                    outcome.direct_clear = client_clear;
-                    if client_clear {
-                        r2o_discovery_meta_set(&target, true, target.shape);
-                    } else {
-                        outcome.retry_after = Some(R2O_DISCOVERY_CLEAR_RETRY_FIRST);
-                    }
+                    outcome.direct_clear = true;
+                    r2o_discovery_meta_set(&target, true, target.shape);
                     return outcome;
                 }
             }
@@ -30402,6 +30586,7 @@ impl ControlClient {
         let mut voice_observation_tag = None;
         let mut stun_trials = HashMap::<[u8; 16], StunClientTrial>::new();
         let mut stun_pending = VecDeque::new();
+        let mut direct_https = DirectHttpsChecks::default();
         let mut quic_snapshots = R2oQuicSnapshotCache::default();
         let mut quic_hello_names =
             HashMap::<[u8; r2o_core::control::KEY_LEN], (Option<String>, std::time::Instant)>::new(
@@ -32091,6 +32276,30 @@ impl ControlClient {
                 {
                     let outcome = match outcome {
                         AddressDiscoveryOutcome::Stun(outcome) => outcome,
+                        AddressDiscoveryOutcome::Direct(target, verified) => {
+                            if verified
+                                && let Some((_, catalog, _, _)) = discovery.as_mut()
+                                && let Some(persistence) = catalog_persistence.as_mut()
+                                && !target.recent(catalog, dns_wall_now)
+                            {
+                                Arc::make_mut(catalog).note_verified_direct(
+                                    Binding {
+                                        target: target.host.into(),
+                                        confirmed: dns_wall_now,
+                                        transport: target.transport,
+                                        family: if target.server.is_ipv4() { 4 } else { 6 },
+                                        shape: target.shape,
+                                        verified_by: R2O_VERBY_PROBE,
+                                        probe_path: "/".into(),
+                                        ..Binding::default()
+                                    },
+                                    target.server,
+                                );
+                                persistence.mark_dirty();
+                                persistence.publish(catalog);
+                            }
+                            continue;
+                        }
                         AddressDiscoveryOutcome::PlainDns(server, transport, result) => {
                             if let (Some(outcomes), Ok(verdict)) = (outcome_stats.as_ref(), &result)
                             {
@@ -32513,6 +32722,17 @@ impl ControlClient {
                             probe_mark,
                             permit,
                         });
+                    }
+                    if r2o_pending_quic_discovery.is_empty()
+                        && stun_pending.is_empty()
+                        && let Some(worker) = quic_discovery.as_mut()
+                    {
+                        direct_https.dispatch(
+                            worker,
+                            &measurement_gate,
+                            discovery.as_ref().and_then(|(_, _, _, mark)| *mark),
+                            now,
+                        );
                     }
                     if let Some((worker, _, _, _)) = &mut discovery {
                         for target in worker.r2o_expire_shape_waits(now) {
@@ -34708,6 +34928,19 @@ impl ControlClient {
                     }
                     continue;
                 }
+                if frame.kind == control::EVENT_R2O_QUIC_DIRECT_REPLY {
+                    if let Some(event) = control::R2oQuicDirectReply::decode(&frame)
+                        && let Some((_, catalog, _, _)) = discovery.as_ref()
+                        && let Some((Some(host), seen)) = quic_hello_names.get(&event.key)
+                        && seen.elapsed() <= R2oQuicSnapshotCache::TTL
+                    {
+                        let (_, server) = flow_socket_addresses(&event.key, event.client_is_low);
+                        if let Some(target) = DirectHttpsTarget::new(host, server, 17, SHAPE_QUIC) {
+                            direct_https.enqueue(target, catalog, dns_wall_now);
+                        }
+                    }
+                    continue;
+                }
                 if frame.kind == EVENT_R2O_TCP_CLEAN_HANDSHAKE {
                     let event = decode_r2o_tcp_clean_handshake(&frame)
                         .map_err(|error| format!("чистое TCP-рукопожатие: {error}"))?;
@@ -34850,6 +35083,16 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
+                    if event.server_hello
+                        && let Some((_, catalog, _, _)) = discovery.as_ref()
+                        && let Some(target) = tcp_hello_names
+                            .target_for_tcp_flow(&event.key, std::time::Instant::now())
+                        && let Ok(server) = target.endpoint.parse()
+                        && let Some(target) =
+                            DirectHttpsTarget::new(&target.host, server, 6, target.shape)
+                    {
+                        direct_https.enqueue(target, catalog, dns_wall_now);
+                    }
                     if let Some((worker, _, _, _)) = &mut discovery {
                         worker
                             .searches

@@ -3770,6 +3770,7 @@ mod app {
                                     queue_hook,
                                     &mut flow_journal,
                                     &journal_origin,
+                                    (!rpdb_observe_only).then_some(&mut control),
                                 );
                             }
                         }
@@ -6652,6 +6653,7 @@ mod app {
         hook: Option<u8>,
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
+        mut control: Option<&mut Option<ControlServer>>,
     ) {
         sessions.observe_packet_at_hook(packet, now, hook);
         let events = sessions.drain_udp_exchange_events();
@@ -6661,6 +6663,17 @@ mod app {
         let at_ns = journal_timestamp(journal_origin);
         for event in events {
             flow_journal.record_udp_exchange(at_ns, &event);
+            if let Some(client_is_low) = event.direct_quic_client_is_low
+                && let Some(control) = control.as_deref_mut().and_then(Option::as_mut)
+            {
+                let body = r2o_core::control::R2oQuicDirectReply {
+                    key: event.key,
+                    client_is_low,
+                }
+                .event_body();
+                let _ =
+                    control.try_send_event(r2o_core::control::EVENT_R2O_QUIC_DIRECT_REPLY, &body);
+            }
         }
     }
 
@@ -11568,6 +11581,7 @@ mod app {
                 None,
                 &mut journal,
                 &start,
+                None,
             );
             assert_eq!(journal.count(), 0);
 
@@ -11579,6 +11593,7 @@ mod app {
                 None,
                 &mut journal,
                 &start,
+                None,
             );
             assert_eq!(journal.count(), 1);
             let first_reply = journal.get(0).unwrap();
@@ -11600,6 +11615,7 @@ mod app {
                 None,
                 &mut journal,
                 &start,
+                None,
             );
             assert_eq!(journal.count(), 1);
 
@@ -11612,6 +11628,7 @@ mod app {
                 None,
                 &mut journal,
                 &start,
+                None,
             );
             let empty_reply = пакет_udp(server, second_client, &[]);
             observe_quic_packet(
@@ -11621,6 +11638,7 @@ mod app {
                 None,
                 &mut journal,
                 &start,
+                None,
             );
             assert_eq!(journal.count(), 2);
             assert_eq!(journal.get(1).unwrap().num, 0);

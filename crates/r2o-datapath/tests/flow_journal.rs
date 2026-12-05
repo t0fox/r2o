@@ -153,6 +153,7 @@ fn запись_udp_обмена_сохраняет_первый_ответ_и_�
         key: ключ,
         code: 0,
         num: 0,
+        direct_quic_client_is_low: None,
     };
     let mut журнал = R2oFlowJournal::with_capacity(1).unwrap();
 

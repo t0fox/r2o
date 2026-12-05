@@ -10,6 +10,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Read, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -32,6 +33,9 @@ const MAX_PLAN_ID_BYTES: usize = 39;
 const MAX_SIGNALS: usize = 8;
 const MAX_DOMAIN_GROUPS: usize = 64;
 const MAX_DOMAIN_OBSERVATIONS: usize = 256;
+const DIRECT_BOX: &str = "direct";
+const DIRECT_BINDINGS_MAX: usize = 128;
+const DIRECT_BINDING_REFRESH: i64 = 3600;
 const TTL_SLACK: u8 = 2;
 pub(crate) const VOLUME_SLACK: i64 = 4;
 pub const FINGERPRINT_METHOD: i32 = 2;
@@ -360,6 +364,8 @@ pub struct Binding {
     pub shape: u8,
     /// Измеренный TCP-профиль (0 — неизвестен, 1 — без TS, 2 — с TS).
     pub tcp_profile: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_endpoint: Option<Box<SocketAddr>>,
     pub verified_by: u8,
     pub input: u8,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -441,6 +447,7 @@ impl BindingKind {
             "" => Some(""),
             "addr" => Some("addr"),
             "name" => Some("name"),
+            "direct" => Some("direct"),
             "raw" => Some("raw"),
             "tcpord" => Some("tcpord"),
             _ => None,
@@ -686,6 +693,52 @@ impl DomainState {
 }
 
 impl Catalog {
+    pub fn has_recent_direct_binding(
+        &self,
+        host: &str,
+        endpoint: SocketAddr,
+        transport: u8,
+        shape: u8,
+        now: i64,
+    ) -> bool {
+        self.boxes
+            .iter()
+            .find(|record| record.id == DIRECT_BOX)
+            .is_some_and(|record| {
+                record.bindings.iter().any(|binding| {
+                    binding.target == host
+                        && binding.direct_endpoint.as_deref() == Some(&endpoint)
+                        && binding.transport == transport
+                        && binding.shape == shape
+                        && now.saturating_sub(binding.confirmed) < DIRECT_BINDING_REFRESH
+                })
+            })
+    }
+
+    /// Запись штатной проверки прямого HTTPS доступна в каталоге коробок.
+    pub fn note_verified_direct(&mut self, mut binding: Binding, endpoint: SocketAddr) {
+        binding.kind = "direct".into();
+        binding.direct_endpoint = Some(Box::new(endpoint));
+        binding.port = endpoint.port();
+        let now = binding.confirmed;
+        let index = self.r2o_box_ensure(DIRECT_BOX);
+        let record = &mut self.boxes[index];
+        let existing = record
+            .bindings
+            .iter()
+            .position(|stored| binding_merge_key(stored) == binding_merge_key(&binding));
+        if let Some(position) = existing {
+            record.bindings[position].confirmed = record.bindings[position].confirmed.max(now);
+        } else {
+            record.bindings.push(binding);
+            trim_direct_box(&mut record.bindings);
+        }
+        if record.created == 0 {
+            record.created = now;
+        }
+        record.updated = record.updated.max(now);
+    }
+
     /// C `box_ensure` (`core/sched.c`): найти коробку по id или создать
     /// пустую запись с этим id. Новые поля — нули, как `memset` в C;
     /// вызывающий заполняет created/updated.
@@ -1135,6 +1188,23 @@ impl Catalog {
                         "box {box_index}: binding.tcp_profile must be 0, 1 or 2"
                     )));
                 }
+                if binding.kind == "direct"
+                    && (box_record.id != DIRECT_BOX
+                        || binding.enabled
+                        || binding.level != 0
+                        || binding.tcp_profile != 0
+                        || !binding.plan_id.is_empty()
+                        || !matches!(binding.transport, 6 | 17)
+                        || !binding.direct_endpoint.as_deref().is_some_and(|endpoint| {
+                            binding.port != 0
+                                && endpoint.port() == binding.port
+                                && endpoint.is_ipv4() == (binding.family == 4)
+                        }))
+                {
+                    return Err(CatalogError::new(format!(
+                        "box {box_index}: invalid direct binding"
+                    )));
+                }
                 if (binding.kind == "raw" || !binding.raw_profile.is_empty())
                     && !crate::raw_discovery::valid_binding(binding)
                 {
@@ -1390,6 +1460,19 @@ fn merge_counter(base: Option<i32>, local: i32, latest: i32) -> i32 {
     }
 }
 
+fn trim_direct_box(bindings: &mut CatalogBindings) {
+    while bindings.len() > DIRECT_BINDINGS_MAX {
+        let Some((oldest, _)) = bindings
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, binding)| binding.confirmed)
+        else {
+            break;
+        };
+        bindings.remove(oldest);
+    }
+}
+
 fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRecord) -> BoxRecord {
     let base_fingerprint = base.map(|base| &base.fingerprint);
     let base_fingerprint_default = Fingerprint::default();
@@ -1431,12 +1514,15 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
     );
     let empty = CatalogBindings::default();
     let base_bindings = base.map_or(&empty, |base| &base.bindings);
-    let bindings = merge_entries(
+    let mut bindings = merge_entries(
         [base_bindings, &local.bindings, &latest.bindings].map(|items| (items, items.len())),
         binding_merge_key,
         merge_binding,
         CatalogBindings::with_capacity,
     );
+    if local.id == DIRECT_BOX {
+        trim_direct_box(&mut bindings);
+    }
 
     BoxRecord {
         id: local.id.clone(),
@@ -1492,7 +1578,7 @@ fn merge_plan(base: Option<&Plan>, local: &Plan, latest: &Plan) -> Plan {
 struct BindingScopeKey<'a>(&'a Binding);
 
 impl BindingScopeKey<'_> {
-    fn fields(&self) -> (&str, &str, u8, u8, u8, u16, &str, &str) {
+    fn fields(&self) -> (&str, &str, u8, u8, u8, u16, &str, &str, Option<&SocketAddr>) {
         let binding = self.0;
         (
             binding.kind.as_str(),
@@ -1503,6 +1589,7 @@ impl BindingScopeKey<'_> {
             binding.port,
             binding.probe_path.as_ref(),
             binding.ech_origin.as_ref(),
+            binding.direct_endpoint.as_deref(),
         )
     }
 }
@@ -1561,6 +1648,7 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
             &local.tcp_profile,
             &latest.tcp_profile,
         ),
+        direct_endpoint: local.direct_endpoint.clone(),
         verified_by: merge_field(
             base.map(|base| &base.verified_by),
             &local.verified_by,

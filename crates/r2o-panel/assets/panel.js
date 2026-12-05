@@ -3553,7 +3553,8 @@
   };
 
   App.prototype.bindingMatches = function (binding) {
-    return this.matches(binding.target) || this.matches(targetLabel(binding.target));
+    return this.matches(binding.target) || this.matches(targetLabel(binding.target))
+      || (binding.direct_endpoint && this.matches(binding.direct_endpoint));
   };
 
   App.prototype.renderCatalog = function (force) {
@@ -4250,7 +4251,7 @@
       protos[shapeLabel(bd.shape, bd.transport)] = true;
       if (bd.family === 6) v6 = true;
       if (bd.recheck) recheck++;
-      if (bd.enabled === false) off++;
+      if (bd.kind !== "direct" && bd.enabled === false) off++;
     });
     return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
   }
@@ -4271,7 +4272,8 @@
     card.setAttribute("data-flip-id", "box:" + str(b.id));
     if (this.filter) card.open = true;
     var sigs = list(b.signals);
-    var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
+    var first = b.id === "direct" ? "Проверенные прямые подключения"
+      : sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
     var facts = boxFacts(list(b.bindings));
     var nPlans = list(b.plans).length;
 
@@ -4378,20 +4380,22 @@
         var bd = v.bd;
         var tr = el(doc, "tr");
         tr.setAttribute("role", "row");
-        tr.setAttribute("data-enabled", String(bd.enabled !== false));
+        var direct = bd.kind === "direct";
+        tr.setAttribute("data-enabled", String(direct || bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
+        if (bd.direct_endpoint) t.appendChild(el(doc, "small", "", str(bd.direct_endpoint)));
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
-        add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
+        add(lv, tag(doc, str(bd.level_name) || "не измерено", direct || (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
-        if (bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
+        if (!direct && bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
         var nw = num(bd.successes) || 0;
-        var wins = el(doc, "td", "n c-wins", String(nw));
+        var wins = el(doc, "td", "n c-wins", direct ? "—" : String(nw));
         var c = parseTime(bd.confirmed);
         var when = el(doc, "td", "n c-when", c ? ago(now - c) : "—");
         if (c) when.title = localTime(c);
-        proto.setAttribute("data-tail", count(nw, "успех", "успеха", "успехов") + " · " + (c ? ago(now - c) : "время неизвестно"));
+        proto.setAttribute("data-tail", (direct ? "" : count(nw, "успех", "успеха", "успехов") + " · ") + (c ? ago(now - c) : "время неизвестно"));
         [t, proto, lv, wins, when].forEach(function (cell) { cell.setAttribute("role", "cell"); });
         add(tr, t, proto, lv, wins, when);
         tb.appendChild(tr);

@@ -461,6 +461,7 @@ impl R2oUdpSessions {
                 key: key.wire_key(),
                 code,
                 num: payload.len().min(u32::MAX as usize) as u32,
+                direct_quic_client_is_low: None,
             },
             self.flow_capacity.limit(),
         );

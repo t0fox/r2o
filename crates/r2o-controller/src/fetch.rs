@@ -1786,6 +1786,43 @@ pub fn r2o_fetch_with_encoding(
     r2o_fetch_with_roots_and_encoding(options, r2o_encoding, ProbeRoots::Mozilla)
 }
 
+/// Проверка прямого HTTPS с обычной проверкой цепочки сертификатов.
+pub fn verify_direct_https(options: &FetchOptions) -> Result<FetchResult, String> {
+    options.validate()?;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(options.deadline)
+        .ok_or_else(|| "срок проверки HTTPS слишком велик".to_owned())?;
+    let address = resolve_target(options)?;
+    let connection = crate::dns_health::trusted_dns_tls_connection(
+        &options.name,
+        options.tls12,
+        None,
+        &[b"http/1.1".to_vec()],
+        Some(ProbeRoots::Mozilla.for_verification()),
+        None,
+    )?;
+    let socket = connect_target(address, options.mark, remaining(deadline)?)
+        .map_err(|error| error.source.to_string())?;
+    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
+        options,
+        socket,
+        address,
+        started,
+        r2o_verification_encoding(&options.path),
+        ProbeRoots::Empty,
+        None,
+        None,
+        Some(R2oFetchPhaseBudget {
+            timeout: options.deadline,
+            deadline: Some(deadline),
+            rtc_transport: R2oRtcProbe::Disabled,
+        }),
+        Some(connection),
+        r2o_tcp_data_packets,
+    )
+}
+
 /// Проверить двусторонний обмен WebSocket после Hello, сохранив общий срок зонда.
 pub fn r2o_fetch_rtc_transport(
     options: &FetchOptions,
