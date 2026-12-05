@@ -20,7 +20,7 @@ use r2o_core::plan::PLAN_MAGIC;
 use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
 use r2o_core::tls::TlsInfo;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -339,20 +339,85 @@ struct VoiceProbeKey {
     server_port: u16,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SuffixPlanKey {
-    suffix: String,
+struct DomainAreaKey {
+    name: String,
     transport: u8,
     family: u8,
     shape: u8,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct DomainBypassKey {
-    name: String,
-    transport: u8,
-    family: u8,
-    shape: u8,
+impl DomainAreaKey {
+    fn order(&self) -> (&str, u8, u8, u8) {
+        (&self.name, self.transport, self.family, self.shape)
+    }
+}
+
+enum DomainSlot {
+    Replace(usize),
+    Add(usize),
+}
+
+/// Упорядоченные записи по имени и области применения.
+struct DomainTable<T>(Vec<(DomainAreaKey, T)>);
+
+impl<T> DomainTable<T> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn position(&self, key: (&str, u8, u8, u8)) -> Result<usize, usize> {
+        self.0.binary_search_by(|(row, _)| row.order().cmp(&key))
+    }
+
+    fn reserve_slot(&mut self, key: &DomainAreaKey, limit: usize) -> Option<DomainSlot> {
+        match self.position(key.order()) {
+            Ok(index) => Some(DomainSlot::Replace(index)),
+            Err(index) if self.0.len() < limit => {
+                self.0.try_reserve(1).ok()?;
+                Some(DomainSlot::Add(index))
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn put(&mut self, slot: DomainSlot, key: DomainAreaKey, value: T) {
+        match slot {
+            DomainSlot::Replace(index) => self.0[index].1 = value,
+            DomainSlot::Add(index) => self.0.insert(index, (key, value)),
+        }
+    }
+
+    fn remove(&mut self, key: (&str, u8, u8, u8)) {
+        if let Ok(index) = self.position(key) {
+            self.0.remove(index);
+        }
+    }
+
+    fn matching_suffixes<'table>(
+        &'table self,
+        host: &str,
+    ) -> impl Iterator<Item = &'table (DomainAreaKey, T)> {
+        std::iter::once(host)
+            .chain(host.match_indices('.').map(|(dot, _)| &host[dot + 1..]))
+            .flat_map(move |suffix| {
+                let start = self
+                    .0
+                    .partition_point(|(key, _)| key.name.as_str() < suffix);
+                self.0[start..]
+                    .iter()
+                    .take_while(move |(key, _)| key.name == suffix)
+            })
+    }
+
+    fn any_suffix(&self, host: &str, mut applies: impl FnMut(&(DomainAreaKey, T)) -> bool) -> bool {
+        if self.0.len() <= SMALL_CANDIDATE_TABLE {
+            self.0
+                .iter()
+                .any(|row| domain_suffix_member(host, &row.0.name) && applies(row))
+        } else {
+            self.matching_suffixes(host).any(applies)
+        }
+    }
 }
 
 pub struct NamePlans {
@@ -362,8 +427,8 @@ pub struct NamePlans {
     tls_record_available: bool,
     dns_plans: HashMap<NamePlanKey, DnsBoundPlan>,
     addr_plans: AddrPlans,
-    suffix_plans: HashMap<SuffixPlanKey, InstalledPlan>,
-    domain_bypasses: HashSet<DomainBypassKey>,
+    suffix_plans: DomainTable<InstalledPlan>,
+    domain_bypasses: DomainTable<()>,
     probes: NameProbes,
     voice_addr_plans: HashMap<Ipv4Addr, InstalledPlan>,
     voice_addr_probes: HashMap<VoiceProbeKey, VoiceProbePlan>,
@@ -1035,8 +1100,8 @@ impl NamePlans {
             tls_record_available: false,
             dns_plans: HashMap::new(),
             addr_plans: AddrPlans::default(),
-            suffix_plans: HashMap::new(),
-            domain_bypasses: HashSet::new(),
+            suffix_plans: DomainTable(Vec::new()),
+            domain_bypasses: DomainTable(Vec::new()),
             probes: NameProbes::default(),
             voice_addr_plans: HashMap::new(),
             voice_addr_probes: HashMap::new(),
@@ -1391,8 +1456,8 @@ impl NamePlans {
                     self.has_tcp_order = false;
                     self.dns_plans.clear();
                     self.addr_plans.clear();
-                    self.suffix_plans.clear();
-                    self.domain_bypasses.clear();
+                    self.suffix_plans.0.clear();
+                    self.domain_bypasses.0.clear();
                     self.probes.clear();
                     self.voice_addr_plans.clear();
                     self.clear_flow_probes();
@@ -1584,8 +1649,7 @@ impl NamePlans {
         } else {
             SHAPE_LEGACY
         };
-        // D2O берёт TCP-профиль из самого ClientHello: при известном профиле
-        // форма переходит в контекст 8–13.
+        // Профиль TCP из пакета с ClientHello уточняет форму до контекста 8–13.
         let tcp_profile = packet.get(tcp.options.clone()).map_or(
             TCP_PROFILE_UNKNOWN,
             PacketView::tcp_options_timestamp_profile,
@@ -1593,8 +1657,7 @@ impl NamePlans {
         Some(r2o_link_shape_tcp_context(base_shape, tcp_profile))
     }
 
-    /// То же, но с признаком управляющей пробы: C передаёт `probe_port` в
-    /// `d2k_plantab_has_ech_target` только для `controller_probe`.
+    /// При управляющей пробе учитывается порт источника при поиске ECH-плана.
     pub fn select_with_quic_host_at_hook_probe(
         &self,
         packet: &[u8],
@@ -1663,6 +1726,14 @@ impl NamePlans {
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
     ) -> Option<PlanSource<'_>> {
+        if !self.has_name_or_addr_plans()
+            && self.dns_plans.is_empty()
+            && self.voice_addr_plans.is_empty()
+            && self.voice_addr_probes.is_empty()
+            && self.addr_probes.is_empty()
+        {
+            return None;
+        }
         let view = PacketView::parse(packet)?;
         if view.protocol == 17 {
             if let Some(probe) = self.addr_probe_binding_at_hook(packet, hook) {
@@ -1803,9 +1874,7 @@ impl NamePlans {
             .and_then(|range| payload.get(range));
         let probe_port = if controller_probe { tcp.source_port } else { 0 };
         let shape = self.observed_tcp_shape(packet, &view, &tcp, &tls, sni, probe_port)?;
-        // R2O-контроллер пока ставит планы в базовой форме 1/2/6, а D2O —
-        // в контексте 8–13. Точный контекст имеет приоритет; базовая форма
-        // остаётся совместимым мостом для уже установленных R2O-планов.
+        // Точный TCP-профиль имеет приоритет над уже установленным планом базовой формы.
         let bridge_shape = r2o_link_shape_tcp_base(shape);
         let fallback_shape = ech_compatible_modern(shape);
         // На дополнительных портах форма ANY относится только к
@@ -2107,7 +2176,7 @@ impl NamePlans {
                     && entry.shape != SHAPE_HTTP
                     && !host.starts_with('@')
                     && entry.installed.plan.stream_input()
-            }) || self.suffix_plans.iter().any(|(key, entry)| {
+            }) || self.suffix_plans.0.iter().any(|(key, entry)| {
                 key.transport == 6 && key.family == family && entry.plan.stream_input()
             }) || self.addr_plans.iter().any(|(address, entry)| {
                 address.family() == family
@@ -2161,6 +2230,13 @@ impl NamePlans {
         self.has_tls_candidate_target_endpoint(name, address, family, source_port, 0)
     }
 
+    fn has_name_or_addr_plans(&self) -> bool {
+        !self.plans.is_empty()
+            || !self.probes.is_empty()
+            || !self.suffix_plans.is_empty()
+            || !self.addr_plans.is_empty()
+    }
+
     /// Для адресной пробы недостаточно одного локального порта: до сборки
     /// SNI удерживаем только сегменты её точного сервера и порта.
     pub fn has_tls_candidate_target_endpoint(
@@ -2171,6 +2247,9 @@ impl NamePlans {
         source_port: u16,
         destination_port: u16,
     ) -> bool {
+        if !self.has_name_or_addr_plans() {
+            return false;
+        }
         let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
         let host =
             if let Some(host) = name.and_then(|name| canonical_name_view(name, &mut lowercase)) {
@@ -2213,12 +2292,11 @@ impl NamePlans {
             return true;
         }
         host.as_ref().is_some_and(|host| {
-            self.suffix_plans.iter().any(|(key, entry)| {
+            self.suffix_plans.any_suffix(host, |(key, entry)| {
                 key.transport == 6
                     && key.family == family
                     && entry.plan.stream_input()
-                    && domain_suffix_member(host, &key.suffix)
-                    && !self.name_is_bypassed(host.as_bytes(), family, key.shape, 6)
+                    && !self.host_is_bypassed(host, family, key.shape, 6)
             })
         }) || address.is_some_and(|address| {
             address.family() == family
@@ -2269,7 +2347,7 @@ impl NamePlans {
             self.plans
                 .iter()
                 .any(|(_, entry)| entry.family == family && entry.shape == SHAPE_QUIC)
-                || self.suffix_plans.keys().any(|key| {
+                || self.suffix_plans.0.iter().any(|(key, _)| {
                     key.transport == 17 && key.family == family && key.shape == SHAPE_QUIC
                 })
                 || self.addr_plans.iter().any(|(address, entry)| {
@@ -2820,21 +2898,19 @@ impl NamePlans {
         if !compatible || !self.r2o_plan_valid(&plan) {
             return (false, control::ACK_BAD_PLAN);
         }
-        let key = SuffixPlanKey {
-            suffix,
+        let key = DomainAreaKey {
+            name: suffix,
             transport: plan.transport,
             family,
             shape,
         };
-        if !self.suffix_plans.contains_key(&key) && self.suffix_plans.len() >= MAX_SUFFIX_PLANS {
+        let Some(slot) = self.suffix_plans.reserve_slot(&key, MAX_SUFFIX_PLANS) else {
             return (false, control::ACK_NO_ROOM);
-        }
-        if self.suffix_plans.try_reserve(1).is_err() {
-            return (false, control::ACK_NO_ROOM);
-        }
+        };
         let generation = self.next_generation();
         let plan = self.share_plan(plan);
-        self.suffix_plans.insert(
+        self.suffix_plans.put(
+            slot,
             key,
             InstalledPlan {
                 addr_meta: Default::default(),
@@ -2862,20 +2938,16 @@ impl NamePlans {
         if !valid_domain_area_context(transport, shape, family) {
             return (false, control::ACK_BAD_ARGS);
         }
-        let key = DomainBypassKey {
+        let key = DomainAreaKey {
             name,
             transport,
             family,
             shape,
         };
-        if !self.domain_bypasses.contains(&key) && self.domain_bypasses.len() >= MAX_DOMAIN_BYPASSES
-        {
+        let Some(slot) = self.domain_bypasses.reserve_slot(&key, MAX_DOMAIN_BYPASSES) else {
             return (false, control::ACK_NO_ROOM);
-        }
-        if self.domain_bypasses.try_reserve(1).is_err() {
-            return (false, control::ACK_NO_ROOM);
-        }
-        self.domain_bypasses.insert(key);
+        };
+        self.domain_bypasses.put(slot, key, ());
         (true, control::ACK_OK)
     }
 
@@ -2895,20 +2967,11 @@ impl NamePlans {
         if !valid_domain_area_context(transport, shape, family) {
             return (false, control::ACK_BAD_ARGS);
         }
+        let key = (name.as_str(), transport, family, shape);
         if suffix {
-            self.suffix_plans.remove(&SuffixPlanKey {
-                suffix: name,
-                transport,
-                family,
-                shape,
-            });
+            self.suffix_plans.remove(key);
         } else {
-            self.domain_bypasses.remove(&DomainBypassKey {
-                name,
-                transport,
-                family,
-                shape,
-            });
+            self.domain_bypasses.remove(key);
         }
         (true, control::ACK_OK)
     }
@@ -4099,9 +4162,9 @@ impl NamePlans {
 
     fn host_has_any_binding(&self, host: &str, family: u8) -> bool {
         self.any_named_plan(host, family, |entry| entry.shape != SHAPE_HTTP)
-            || self.suffix_plans.keys().any(|candidate| {
-                candidate.family == family && domain_suffix_member(host, &candidate.suffix)
-            })
+            || self
+                .suffix_plans
+                .any_suffix(host, |(key, _)| key.family == family)
     }
 
     fn name_has_transport_binding(
@@ -4139,13 +4202,9 @@ impl NamePlans {
     }
 
     fn host_is_bypassed(&self, host: &str, family: u8, shape: u8, transport: u8) -> bool {
-        !self.domain_bypasses.is_empty()
-            && self.domain_bypasses.contains(&DomainBypassKey {
-                name: host.to_owned(),
-                transport,
-                family,
-                shape,
-            })
+        self.domain_bypasses
+            .position((host, transport, family, shape))
+            .is_ok()
     }
 
     fn find_in_domain(
@@ -4173,16 +4232,22 @@ impl NamePlans {
         if self.suffix_plans.is_empty() || self.host_is_bypassed(host, family, shape, transport) {
             return None;
         }
-        self.suffix_plans
-            .iter()
-            .filter(|(key, _)| {
-                key.transport == transport
-                    && key.family == family
-                    && key.shape == shape
-                    && domain_suffix_member(host, &key.suffix)
-            })
-            .max_by_key(|(key, _)| key.suffix.len())
-            .map(|(_, entry)| PlanSource::Installed(entry, shape))
+        let scope = |key: &DomainAreaKey| {
+            key.transport == transport && key.family == family && key.shape == shape
+        };
+        let selected = if self.suffix_plans.0.len() <= SMALL_CANDIDATE_TABLE {
+            self.suffix_plans
+                .0
+                .iter()
+                .filter(|(key, _)| scope(key) && domain_suffix_member(host, &key.name))
+                .max_by_key(|(key, _)| key.name.len())
+        } else {
+            // Сначала проверяем полное имя, затем последовательно убираем метки слева.
+            self.suffix_plans
+                .matching_suffixes(host)
+                .find(|(key, _)| scope(key))
+        };
+        selected.map(|(_, entry)| PlanSource::Installed(entry, shape))
     }
 
     fn next_generation(&self) -> u64 {
@@ -6821,6 +6886,54 @@ mod tests {
                 .ok
         );
         assert!(plans.select(&tcp_tls_packet(name)).is_none());
+
+        let frame = |bytes: Vec<u8>| {
+            let mut frame = control::read_frame(&mut bytes.as_slice()).unwrap();
+            frame.body.extend_from_slice(&[0xA6; 16]);
+            frame
+        };
+        let install = |suffix: &str, family, id| {
+            frame(
+                control::encode_set_suffix(
+                    suffix,
+                    SHAPE_MODERN,
+                    family,
+                    &tls_plan_records([id; 16]),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(plans.handle(&install("example", 4, 1)).ok);
+        assert!(plans.handle(&install("media.example", 4, 2)).ok);
+        assert!(plans.handle(&install("media.example", 6, 3)).ok);
+        for index in (0..super::MAX_SUFFIX_PLANS - 3).rev() {
+            assert!(
+                plans
+                    .handle(&install(&format!("other-{index}.test"), 4, 4))
+                    .ok
+            );
+        }
+        assert!(!plans.handle(&install("overflow.example", 4, 5)).ok);
+        assert!(plans.handle(&install("media.example", 4, 6)).ok);
+        let lookup = |plans: &NamePlans, host: &str, family| {
+            plans
+                .find_in_domain(host.as_bytes(), family, SHAPE_MODERN, 6)
+                .map(|source| source.plan().id)
+        };
+        assert_eq!(lookup(&plans, "leaf.media.example", 4), Some([6; 16]));
+        assert_eq!(lookup(&plans, "leaf.media.example", 6), Some([3; 16]));
+        assert_eq!(lookup(&plans, "notmedia.example", 4), Some([1; 16]));
+        assert_eq!(lookup(&plans, "example.test", 4), None);
+        let bypass =
+            frame(control::encode_set_bypass("leaf.media.example", 6, SHAPE_MODERN, 4).unwrap());
+        assert!(plans.handle(&bypass).ok);
+        assert_eq!(lookup(&plans, "leaf.media.example", 4), None);
+        assert_eq!(lookup(&plans, "deep.leaf.media.example", 4), Some([6; 16]));
+        let delete =
+            frame(control::encode_delete_suffix("media.example", 6, SHAPE_MODERN, 4).unwrap());
+        assert!(plans.handle(&delete).ok);
+        assert_eq!(lookup(&plans, "other.media.example", 4), Some([1; 16]));
+        assert_eq!(lookup(&plans, "other.media.example", 6), Some([3; 16]));
     }
 
     #[test]
@@ -10985,9 +11098,10 @@ mod tests {
         assert!(plans.has_tls_candidate_target(Some(b"hold.example"), None, 4, 0));
         assert!(!plans.has_tls_candidate_target(Some(b"other.example"), None, 4, 0));
 
-        plans.suffix_plans.insert(
-            super::SuffixPlanKey {
-                suffix: "hold.example".into(),
+        plans.suffix_plans.put(
+            super::DomainSlot::Add(0),
+            super::DomainAreaKey {
+                name: "hold.example".into(),
                 transport: 6,
                 family: 4,
                 shape: r2o_core::control::SHAPE_MODERN,
@@ -11000,12 +11114,16 @@ mod tests {
             },
         );
         assert!(plans.has_tls_candidate_target(Some(b"sub.hold.example"), None, 4, 0));
-        plans.domain_bypasses.insert(super::DomainBypassKey {
-            name: "sub.hold.example".into(),
-            transport: 6,
-            family: 4,
-            shape: r2o_core::control::SHAPE_MODERN,
-        });
+        plans.domain_bypasses.put(
+            super::DomainSlot::Add(0),
+            super::DomainAreaKey {
+                name: "sub.hold.example".into(),
+                transport: 6,
+                family: 4,
+                shape: r2o_core::control::SHAPE_MODERN,
+            },
+            (),
+        );
         assert!(!plans.has_tls_candidate_target(Some(b"sub.hold.example"), None, 4, 0));
 
         let address =
@@ -11592,9 +11710,10 @@ mod tests {
         assert!(plans.set_addr_shaped_legacy(address, 4, r2o_core::control::SHAPE_ECH_NO_TS, tcp,));
         assert!(plans.has_ech_target(None, Some(address), 4, 0));
 
-        plans.suffix_plans.insert(
-            super::SuffixPlanKey {
-                suffix: "bypass.example".into(),
+        plans.suffix_plans.put(
+            super::DomainSlot::Add(0),
+            super::DomainAreaKey {
+                name: "bypass.example".into(),
                 transport: 6,
                 family: 4,
                 shape: r2o_core::control::SHAPE_ECH_TS,
@@ -11607,12 +11726,16 @@ mod tests {
             },
         );
         assert!(plans.has_ech_target(Some(b"bypass.example"), None, 4, 0));
-        plans.domain_bypasses.insert(super::DomainBypassKey {
-            name: "bypass.example".into(),
-            transport: 6,
-            family: 4,
-            shape: r2o_core::control::SHAPE_ECH_TS,
-        });
+        plans.domain_bypasses.put(
+            super::DomainSlot::Add(0),
+            super::DomainAreaKey {
+                name: "bypass.example".into(),
+                transport: 6,
+                family: 4,
+                shape: r2o_core::control::SHAPE_ECH_TS,
+            },
+            (),
+        );
         assert!(!plans.has_ech_target(Some(b"bypass.example"), None, 4, 0));
     }
 
