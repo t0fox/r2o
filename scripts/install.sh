@@ -164,7 +164,7 @@ storage_anchor() {
 create_disk_staging() {
     # Временные файлы на диске принадлежат каталогу установки.
     # Запись владельца нужна деинсталлятору, если первая установка прервалась.
-    if ! integration_exists "$ROOT"; then
+    if [ ! -e "$ROOT" ] && [ ! -L "$ROOT" ]; then
         mkdir -p "${ROOT%/*}" && (umask 077; mkdir "$ROOT") ||
             die "не удалось создать каталог установки $ROOT"
         ROOT_CREATED_FOR_STAGING=1
