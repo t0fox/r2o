@@ -38,6 +38,23 @@ pub fn normalize(name: &str) -> Result<String, &'static str> {
     normalize_ascii(name).map(Cow::into_owned)
 }
 
+/// Проверенное имя DNS. Строка в нижнем регистре заимствуется из источника.
+pub struct DomainName<'a>(Cow<'a, str>);
+
+impl<'a> DomainName<'a> {
+    pub fn parse(name: &'a str) -> Result<Self, &'static str> {
+        normalize_ascii(name).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn registrable_domain(&self) -> Option<&str> {
+        Some(&self.0[registrable_start(&self.0)?..])
+    }
+}
+
 fn normalize_ascii(name: &str) -> Result<Cow<'_, str>, &'static str> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > 253 {
@@ -77,9 +94,8 @@ fn normalize_ascii(name: &str) -> Result<Cow<'_, str>, &'static str> {
     if label_len == 0 || previous == Some(b'-') {
         return Err("domain name contains an invalid final label");
     }
-    // C `d2k_domain_normalize` принимает односоставное нечисловое имя
-    // (`localhost`); ограничение на ≥2 метки относится только к base/member,
-    // где нужен известный суффикс PSL.
+    // Нечисловое имя из одной метки допустимо. Для регистрируемого домена
+    // нужна ещё метка публичного суффикса.
     if !has_non_digit {
         return Err("numeric IP literals are not domain names");
     }

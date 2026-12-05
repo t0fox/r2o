@@ -6432,26 +6432,6 @@ fn matching_saved_bootstrap_candidates(
     .collect()
 }
 
-/// Быстрый кандидат для эфемерного голосового узла `*.discord.media`:
-/// план, уже подтверждённый на соседнем узле того же суффикса. Возвращается
-/// только для голосового суффикса и только после сигнала молчания TCP, чтобы
-/// не вмешиваться в заведомо рабочие соединения.
-/// Один бренд в разных TLD: `discord.com` и `discord.gg` дают `discord`.
-/// План DPI-обхода привязан к форме ClientHello, а не к конкретному TLD,
-/// поэтому подтверждённый план бренда можно проверить на соседнем домене.
-#[cfg(unix)]
-fn r2o_same_service_brand(left: &str, right: &str) -> bool {
-    let Some(left) = r2o_controller::domain::registrable_domain(left) else {
-        return false;
-    };
-    let Some(right) = r2o_controller::domain::registrable_domain(right) else {
-        return false;
-    };
-    let left = left.split('.').next().unwrap_or("");
-    let right = right.split('.').next().unwrap_or("");
-    !left.is_empty() && left == right
-}
-
 #[cfg(unix)]
 fn matching_sibling_recovery_candidates(
     catalog: &Catalog,
@@ -6466,6 +6446,9 @@ fn select_sibling_recovery_candidates(
     target: &r2o_controller::discovery::DiscoveryTarget,
     early_rtc: bool,
 ) -> Vec<R2oFamilyRecoveryCandidate> {
+    use r2o_controller::domain::DomainName;
+
+    const RTC_SUFFIX: &str = ".discord.media";
     let max_candidates = if early_rtc { 1 } else { 8 };
 
     if target.shape == SHAPE_QUIC {
@@ -6476,67 +6459,80 @@ fn select_sibling_recovery_candidates(
     if early_rtc && !voice_suffix {
         return Vec::new();
     }
+    if voice_suffix
+        && !early_rtc
+        && catalog
+            .boxes
+            .iter()
+            .all(|record| record.bindings.is_empty())
+    {
+        return Vec::new();
+    }
+    let brand = suffix
+        .as_deref()
+        .filter(|_| !voice_suffix)
+        .and_then(|suffix| suffix.split_once('.').map(|(brand, _)| brand));
     let target_shape = control::r2o_link_shape_tcp_base(target.shape);
     let target_profile = target.tcp_profile();
     let mut candidates = Vec::new();
     for box_record in &catalog.boxes {
+        // Повторная привязка плана этой коробки не добавит уже выбранный текст.
+        let mut last_selected_id = None::<&str>;
         for binding in &box_record.bindings {
-            if !binding.enabled
+            let transport = r2o_catalog_binding_transport(binding);
+            if last_selected_id == Some(binding.plan_id.as_str())
+                || !binding.enabled
                 || binding.level < 3
                 || binding.recheck.since().is_some()
                 || binding.kind != "name"
                 || !binding.ech_origin.is_empty()
-            {
-                continue;
-            }
-            let Ok(name) = normalize(&binding.target) else {
-                continue;
-            };
-            let binding_shape = control::r2o_link_shape_tcp_base(binding.shape);
-            if early_rtc && (binding_shape != target_shape || !name.ends_with(".discord.media")) {
-                continue;
-            }
-            if name == target.host {
-                // Тот же хост, но другая форма ClientHello: пробуем уже
-                // подтверждённый план, вместо повторной классификации.
-                if binding_shape == 0 || binding_shape == target_shape {
-                    continue;
-                }
-            } else {
-                // Соседний узел берём только в той же регистрируемой зоне:
-                // для обычных имён это ускоряет повторное использование уже
-                // подтверждённого плана (например, accounts.youtube.com →
-                // www.youtube.com), а для эфемерных Discord-узлов остаётся
-                // единственным способом не ждать новой классификации.
-                let same_registrable = suffix.is_some()
-                    && r2o_controller::domain::registrable_domain(&name).as_deref()
-                        == suffix.as_deref();
-                // Холодный каталог: план, подтверждённый на discord.com,
-                // должен пробоваться для gateway.discord.gg, хотя это
-                // разные регистрируемые зоны. Сравниваем первый ярлык
-                // зоны (brand): discord.com/discord.gg -> discord.
-                let same_brand = r2o_same_service_brand(&name, &target.host);
-                if !(voice_suffix || same_registrable || same_brand)
-                    || !group_shape_fits(binding_shape, target_shape)
-                {
-                    continue;
-                }
-            }
-            let transport = if binding.transport == 0 {
-                6
-            } else {
-                binding.transport
-            };
-            let family = if binding.family == 0 {
-                4
-            } else {
-                binding.family
-            };
-            if transport != 6
-                || family != target.family
+                || transport != 6
+                || r2o_catalog_binding_family(binding) != target.family
                 || !r2o_controller::discovery::binding_matches_tcp_profile(binding, target_profile)
                 || group_path(transport, &binding.probe_path) != "/"
             {
+                continue;
+            }
+
+            let binding_shape = control::r2o_link_shape_tcp_base(binding.shape);
+            let raw_name = binding.target.strip_suffix('.').unwrap_or(&binding.target);
+            if early_rtc
+                && (binding_shape != target_shape
+                    || !raw_name
+                        .as_bytes()
+                        .last_chunk::<{ RTC_SUFFIX.len() }>()
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(RTC_SUFFIX.as_bytes())))
+            {
+                continue;
+            }
+            // Первая метка регистрируемого домена должна присутствовать в имени.
+            if !voice_suffix
+                && !raw_name.eq_ignore_ascii_case(&target.host)
+                && brand.is_none_or(|brand| {
+                    !raw_name
+                        .split('.')
+                        .any(|label| label.eq_ignore_ascii_case(brand))
+                })
+            {
+                continue;
+            }
+            let Ok(name) = DomainName::parse(&binding.target) else {
+                continue;
+            };
+            let fits = if name.as_str() == target.host {
+                // Для того же хоста ищется подтверждённый план другой формы.
+                binding_shape != 0 && binding_shape != target_shape
+            } else {
+                // Совпадение метки проверяется на границе регистрации из PSL.
+                group_shape_fits(binding_shape, target_shape)
+                    && (voice_suffix
+                        || brand.is_some_and(|brand| {
+                            name.registrable_domain()
+                                .and_then(|domain| domain.split_once('.'))
+                                .is_some_and(|(label, _)| label == brand)
+                        }))
+            };
+            if !fits {
                 continue;
             }
             let Some(saved_plan) = box_record
@@ -6555,12 +6551,14 @@ fn select_sibling_recovery_candidates(
                     candidate.plan_text == saved_plan.text
                 })
             {
+                last_selected_id = Some(&saved_plan.id);
                 continue;
             }
             let Ok(prepared) = PreparedCandidate::prepare(&saved_plan.text, Some(target_shape))
             else {
                 continue;
             };
+            last_selected_id = Some(&saved_plan.id);
             candidates.push(R2oFamilyRecoveryCandidate {
                 plan_id: prepared.plan_id,
                 prepared: Some(prepared),
@@ -75457,6 +75455,10 @@ group_block_proven: false,
             shape: SHAPE_MODERN,
         };
 
+        let empty = Catalog::default();
+        assert!(matching_sibling_recovery_candidates(&empty, &target).is_empty());
+        assert!(!super::select_sibling_recovery_candidates(&empty, &target, true).is_empty());
+
         let candidates = matching_sibling_recovery_candidates(&catalog, &target);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].plan_id, [0x11; 16]);
@@ -75480,6 +75482,19 @@ group_block_proven: false,
         assert!(cold.iter().all(|candidate| {
             candidate.plan_id != [0x11; 16] && candidate.prepared.is_some() && !candidate.group_plan
         }));
+        let mut upper = catalog.clone();
+        upper.boxes[0].bindings[0].target = "FINLAND14104.Discord.Media.".into();
+        let candidates = super::select_sibling_recovery_candidates(&upper, &target, true);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].plan_id, [0x11; 16]);
+
+        upper.boxes[0].bindings[0].target = "edge.discord.media.example.com".into();
+        let candidates = super::select_sibling_recovery_candidates(&upper, &target, true);
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.plan_id != [0x11; 16])
+        );
         let cold_ech = super::select_sibling_recovery_candidates(
             &Catalog::default(),
             &r2o_controller::discovery::DiscoveryTarget {
@@ -75698,24 +75713,29 @@ group_block_proven: false,
                 .iter()
                 .any(|candidate| candidate.plan_id == [0x44; 16])
         );
-        assert!(super::r2o_same_service_brand(
-            "discord.com",
-            "gateway.discord.gg"
-        ));
-        assert!(!super::r2o_same_service_brand(
-            "discord.com",
-            "gateway.notdiscord.com"
-        ));
-
-        let other = r2o_controller::discovery::DiscoveryTarget {
-            host: "api.example.com".into(),
-            ..target
-        };
+        let mut stored = catalog;
+        stored.boxes[0].bindings[0].target = "Edge.Discord.Co.Uk.".into();
         assert!(
-            !matching_sibling_recovery_candidates(&catalog, &other)
+            matching_sibling_recovery_candidates(&stored, &target)
                 .iter()
                 .any(|candidate| candidate.plan_id == [0x44; 16])
         );
+
+        for unrelated in [
+            "gateway.notdiscord.com",
+            "cdn.discord.example.com",
+            "api.example.net",
+        ] {
+            let other = r2o_controller::discovery::DiscoveryTarget {
+                host: unrelated.into(),
+                ..target.clone()
+            };
+            assert!(
+                !matching_sibling_recovery_candidates(&stored, &other)
+                    .iter()
+                    .any(|candidate| candidate.plan_id == [0x44; 16])
+            );
+        }
     }
 
     #[cfg(unix)]
