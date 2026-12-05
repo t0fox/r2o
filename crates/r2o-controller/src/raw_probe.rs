@@ -15,6 +15,7 @@ use crate::classify::{
     trigger_accepts,
 };
 use r2o_core::plan::{OriginalFate, Plan};
+use r2o_core::wire::{checksum_value, internet_checksum, sum16};
 use r2o_datapath::engine::{PacketDecision, decide};
 
 const TCP_SYN: u8 = 0x02;
@@ -38,8 +39,8 @@ static RST_COMMENT_SUPPORTED: AtomicBool = AtomicBool::new(true);
 static RST_STALE_RULE_SWEEP: Once = Once::new();
 static RST_ABANDON_REPORTED: Once = Once::new();
 
-// C `detect/raw.c:57-61`: нормализованная iptables-строка правила подавления
-// RST. Legacy-форма не несёт владельца; owned-форма несёт `d2k-rst:PID`.
+// Нормализованное правило iptables для подавления RST.
+// Версия с владельцем хранит PID в метке правила.
 const RST_PREFIX: &str = "-A OUTPUT -p tcp -m tcp --sport ";
 const RST_LEGACY_SUFFIX: &str = " --tcp-flags RST RST -j DROP";
 const RST_OWNED_MID: &str = " --tcp-flags RST RST -m comment --comment ";
@@ -1128,8 +1129,7 @@ fn compose_from_props(props: &DpiProps, control: Option<&[u8]>) -> Vec<Poison> {
             seqovl: control.map_or(0, |bytes| bytes.len() as i32),
             ..Poison::default()
         };
-        // C `d2k_compose_from_props` выдаёт «всё сразу» и без контроля:
-        // пустая приманка — допустимый вход, а не отсутствие кандидата.
+        // Кандидат допускает пустую контрольную приманку.
         out.push(base);
     }
     out
@@ -1521,45 +1521,25 @@ fn run_command(program: &str, args: &[String]) -> Result<std::process::ExitStatu
     }
 }
 
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in bytes.chunks(2) {
-        if chunk.len() == 2 {
-            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-        } else {
-            sum += u32::from(chunk[0]) << 8;
-        }
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
 #[cfg(test)]
 fn tcp_checksum_valid(source: IpAddr, destination: IpAddr, segment: &[u8]) -> bool {
     tcp_checksum(source, destination, segment) == 0
 }
 
 fn tcp_checksum(source: IpAddr, destination: IpAddr, segment: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(40 + segment.len());
-    match (source, destination) {
+    let protocol = libc::IPPROTO_TCP as u64;
+    let pseudo = match (source, destination) {
         (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            pseudo.extend_from_slice(&source.octets());
-            pseudo.extend_from_slice(&destination.octets());
-            pseudo.extend_from_slice(&[0, libc::IPPROTO_TCP as u8]);
-            pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+            let sum = sum16(&source.octets(), protocol + u64::from(segment.len() as u16));
+            sum16(&destination.octets(), sum)
         }
         (IpAddr::V6(source), IpAddr::V6(destination)) => {
-            pseudo.extend_from_slice(&source.octets());
-            pseudo.extend_from_slice(&destination.octets());
-            pseudo.extend_from_slice(&(segment.len() as u32).to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, libc::IPPROTO_TCP as u8]);
+            let sum = sum16(&source.octets(), protocol + u64::from(segment.len() as u32));
+            sum16(&destination.octets(), sum)
         }
         _ => return 0,
-    }
-    pseudo.extend_from_slice(segment);
-    internet_checksum(&pseudo)
+    };
+    checksum_value(sum16(segment, pseudo))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1728,8 +1708,7 @@ fn run_rule_command(
     match run_command(program, args) {
         Ok(status) => Ok(status),
         Err(error) => {
-            // C `raw_rule_system` мог успеть зафиксировать правило за миг до
-            // SIGKILL: D2K_RAW_RULE_KILLED → rst_release_locked.
+            // При таймауте команда могла успеть установить правило.
             if error.ends_with("command timed out") {
                 rst_release_locked(rule);
             }
@@ -2129,8 +2108,7 @@ fn sweep_stale_iptables() {
         };
         let rules = String::from_utf8_lossy(&output.stdout);
         for line in rules.lines() {
-            // Legacy-правило без метки и owned-правило `d2k-rst:PID` —
-            // только брошенные (`detect/raw.c:137-143`).
+            // Удаляются только правила без действующего владельца.
             if let Some((port, owner)) = rst_rule_stale(line) {
                 let mut args = vec![
                     "-w".to_string(),
@@ -3739,7 +3717,7 @@ mod tests {
         let nft = r2o_rst_uses_nft(Some(fixture["firewall"]), None);
         assert!(nft);
         assert!(!r2o_rst_uses_nft(None, None));
-        // C-паритет `D2K_FW` важнее R2O-имени; неизвестное значение не nft.
+        // Явная настройка бэкенда имеет приоритет над сохранённым значением.
         assert!(r2o_rst_uses_nft(None, Some("nft")));
         assert!(!r2o_rst_uses_nft(Some("iptables"), Some("nft")));
         let rule = RstRule {
@@ -4999,8 +4977,7 @@ mod tests {
         assert_eq!(candidates[2].seqovl, 0);
         assert_eq!(candidates[3].name, "СОБРАНО: фальшивка + порядок");
         assert!(candidates[3].disorder);
-        // C `d2k_compose_from_props` имеет cap 8; Rust Vec не переполняет
-        // массив, но максимум тоже 4.
+        // Число кандидатов укладывается в лимит планировщика.
         assert!(candidates.len() <= 8);
     }
 

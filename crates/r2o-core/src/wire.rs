@@ -45,11 +45,9 @@ pub fn build_tcp_packet(input: &[u8], emission: &Emission, out: &mut [u8]) -> Op
 
 /// Собрать TCP-посылку с номером в пачке плана.
 ///
-/// C `d2k_session_packet` перед каждой посылкой профиля
-/// `tcp-template-v1` присваивает `c.ip_id = ip.ip_id + i`, где `i` — номер
-/// посылки в массиве `acts.v` (`session.c:2524-2530`). Поэтому несколько
-/// посылок одной пачки несут разные IP ID; сборка без номера повторила бы
-/// один и тот же ID и получила бы на получателе ложную связь с фрагментами.
+/// Для профиля `tcp-template-v1` номер посылки прибавляется к IP ID
+/// исходного пакета. Разные идентификаторы позволяют получателю отличать
+/// посылки одной пачки при обработке фрагментов.
 pub fn build_tcp_packet_at(
     input: &[u8],
     emission: &Emission,
@@ -100,8 +98,7 @@ pub fn build_tcp_packet_at(
         if emission.poison & POISON_TS_UP != 0
             && let Some(offset) = timestamp_at
         {
-            // D2O `wire.c` переносит весь 10-байтовый TS option в начало,
-            // не меняя длину блока опций и data offset.
+            // Опция TS перемещается в начало с сохранением длины блока.
             options[..offset + 10].rotate_right(10);
         }
         original_options.len()
@@ -349,12 +346,8 @@ pub fn build_udp_packet(input: &[u8], emission: &Emission, out: &mut [u8]) -> Op
     write_u16(&mut out[udp_offset + 4..udp_offset + 6], udp_len as u16);
     out[udp_offset + UDP_HEADER_LEN..total_len].copy_from_slice(&emission.bytes);
 
-    let pseudo = udp_pseudo_sum(&out[..], view.family, udp_len)?;
-    let checksum = checksum_value(sum16(&out[udp_offset..total_len], pseudo));
-    write_u16(
-        &mut out[udp_offset + 6..udp_offset + 8],
-        if checksum == 0 { u16::MAX } else { checksum },
-    );
+    let checksum = udp_checksum(&out[..total_len], view.family, udp_offset)?;
+    write_u16(&mut out[udp_offset + 6..udp_offset + 8], checksum);
     Some(total_len)
 }
 
@@ -388,10 +381,7 @@ pub fn build_udp_fragments_with_capacity(
     whole_emission.ipfrag = 0;
     let whole_len = build_udp_packet(input, &whole_emission, &mut whole_packet)?;
     whole_packet.truncate(whole_len);
-    // C `d2k_udpfrag_build_ex` (`core/ipfrag.c:52-74`) получает TOS явно:
-    // `session.c:1499` передаёт `pkt[1]` исходного пакета. Обычная сборка
-    // UDP (`wire_udp.c:130`) пишет TOS=0, но фрагментный путь сохраняет
-    // исходный DSCP/ECN. Заголовок надо пересчитать после правки байта.
+    // У IPv4-фрагментов сохраняется исходный DSCP/ECN.
     if view.family == 4 {
         whole_packet[1] = view.traffic_class;
         let checksum = checksum_value(sum16(&whole_packet[..IPV4_HEADER_LEN], 0));
@@ -635,8 +625,15 @@ fn pseudo_sum(src: [u8; 16], dst: [u8; 16], family: u8, tcp_len: usize) -> Optio
     Some(acc)
 }
 
-/// C `pseudo_sum` (`datapath/wire_udp.c:57-65`): псевдозаголовок UDP —
-/// адреса, ноль, proto 17, длина датаграммы; для IPv6 — 32 байта адресов.
+/// Вычислить контрольную сумму UDP с обнулённым полем суммы в датаграмме.
+pub fn udp_checksum(packet: &[u8], family: u8, offset: usize) -> Option<u16> {
+    let datagram = packet.get(offset..)?;
+    let pseudo = udp_pseudo_sum(packet, family, datagram.len())?;
+    let checksum = checksum_value(sum16(datagram, pseudo));
+    Some(if checksum == 0 { u16::MAX } else { checksum })
+}
+
+/// Псевдозаголовок UDP включает адреса, номер протокола и длину датаграммы.
 fn udp_pseudo_sum(packet: &[u8], family: u8, udp_len: usize) -> Option<u64> {
     match family {
         4 => Some(
@@ -654,22 +651,54 @@ fn udp_pseudo_sum(packet: &[u8], family: u8, udp_len: usize) -> Option<u64> {
     }
 }
 
-fn sum16(bytes: &[u8], mut acc: u64) -> u64 {
-    for word in bytes.chunks(2) {
-        acc += if word.len() == 2 {
-            u64::from(u16::from_be_bytes([word[0], word[1]]))
-        } else {
-            u64::from(word[0]) << 8
-        };
+/// Добавить к сумме слова в сетевом порядке. Нечётный хвост дополняется нулём.
+#[inline]
+pub fn sum16(bytes: &[u8], acc: u64) -> u64 {
+    if bytes.len() > 32 {
+        return sum16_blocks(bytes, acc);
     }
-    acc
+    let (words, tail) = bytes.as_chunks::<2>();
+    let part: u32 = words
+        .iter()
+        .map(|word| u32::from(u16::from_be_bytes(*word)))
+        .sum();
+    acc + u64::from(part) + (u64::from(tail.first().copied().unwrap_or(0)) << 8)
 }
 
-fn checksum_value(mut acc: u64) -> u16 {
+#[inline(never)]
+fn sum16_blocks(bytes: &[u8], mut acc: u64) -> u64 {
+    let (words, tail) = bytes.as_chunks::<4>();
+    // В каждом блоке до 65 536 слагаемых по 16 бит, сумма помещается в u32.
+    for block in words.chunks(32_768) {
+        let part: u32 = block
+            .iter()
+            .map(|word| {
+                let word = u32::from_be_bytes(*word);
+                (word >> 16) + (word & 0xffff)
+            })
+            .sum();
+        acc += u64::from(part);
+    }
+    let (last_words, last_byte) = tail.as_chunks::<2>();
+    if let [word] = last_words {
+        acc += u64::from(u16::from_be_bytes(*word));
+    }
+    acc + (u64::from(last_byte.first().copied().unwrap_or(0)) << 8)
+}
+
+/// Свернуть накопленную сумму согласно RFC 1071.
+#[inline]
+pub fn checksum_value(mut acc: u64) -> u16 {
     while acc >> 16 != 0 {
         acc = (acc & 0xffff) + (acc >> 16);
     }
     !(acc as u16)
+}
+
+/// Вычислить контрольную сумму последовательности байтов согласно RFC 1071.
+#[inline]
+pub fn internet_checksum(bytes: &[u8]) -> u16 {
+    checksum_value(sum16(bytes, 0))
 }
 
 fn write_u16(out: &mut [u8], value: u16) {
@@ -683,6 +712,25 @@ fn write_u32(out: &mut [u8], value: u32) {
 #[cfg(test)]
 mod udp_pseudo_sum_tests {
     use super::{sum16, udp_pseudo_sum};
+
+    #[test]
+    fn сумма_совпадает_на_нечётной_длине_и_границе_блока() {
+        let mut bytes = vec![0xff; 131_076];
+        bytes[1] = 0x12;
+        bytes[131_071] = 0xa5;
+        for offset in 0..=1 {
+            for length in [0, 1, 2, 31, 32, 33, 1473, 131_071, 131_072, 131_073] {
+                let bytes = &bytes[offset..offset + length];
+                let expected = bytes
+                    .iter()
+                    .enumerate()
+                    .fold(0x2345u64, |sum, (index, &byte)| {
+                        sum + (u64::from(byte) << if index % 2 == 0 { 8 } else { 0 })
+                    });
+                assert_eq!(sum16(bytes, 0x2345), expected, "{offset}/{length}");
+            }
+        }
+    }
 
     fn c_style_pseudo_header(source: &[u8], destination: &[u8], udp_len: usize) -> Vec<u8> {
         let mut header = Vec::new();

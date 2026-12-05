@@ -1,5 +1,6 @@
 use r2o_core::addr::Address;
 use r2o_core::packet::PacketView;
+use r2o_core::wire::{checksum_value, internet_checksum, sum16};
 
 const IPV4_HEADER_LEN: usize = 20;
 const IPV6_HEADER_LEN: usize = 40;
@@ -35,8 +36,7 @@ pub fn build_http_redirect_packets(input: &[u8], redirect: &[u8]) -> Option<(Vec
         ip_id: view.ip_id,
         payload: redirect,
     })?;
-    // C `d2k_http80_packet` (`http80.c:515-517`) собирает RST с `ip_id=0`,
-    // а не со следующим идентификатором: байты обязаны совпадать.
+    // Отдельный RST использует нулевой IP ID.
     let reset_id = 0;
     let reset = build_segment(SegmentSpec {
         family: view.family,
@@ -113,7 +113,7 @@ fn build_segment(spec: SegmentSpec<'_>) -> Option<Vec<u8>> {
         packet[9] = 6;
         packet[12..16].copy_from_slice(&source.bytes()[..4]);
         packet[16..20].copy_from_slice(&destination.bytes()[..4]);
-        let checksum = checksum(sum16(&packet[..IPV4_HEADER_LEN], 0));
+        let checksum = internet_checksum(&packet[..IPV4_HEADER_LEN]);
         packet[10..12].copy_from_slice(&checksum.to_be_bytes());
     } else {
         packet[0] = 0x60 | (traffic_class >> 4);
@@ -137,7 +137,7 @@ fn build_segment(spec: SegmentSpec<'_>) -> Option<Vec<u8>> {
     packet[tcp_start + 14..tcp_start + 16].copy_from_slice(&window.to_be_bytes());
     packet[tcp_start + TCP_HEADER_LEN..].copy_from_slice(payload);
     let checksum_sum = pseudo_sum(family, source, destination, tcp_len);
-    let tcp_checksum = checksum(sum16(&packet[tcp_start..], checksum_sum));
+    let tcp_checksum = checksum_value(sum16(&packet[tcp_start..], checksum_sum));
     packet[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_checksum.to_be_bytes());
     Some(packet)
 }
@@ -147,24 +147,6 @@ fn pseudo_sum(family: u8, source: Address, destination: Address, tcp_len: usize)
     let width = if family == 4 { 4 } else { 16 };
     sum = sum16(&source.bytes()[..width], sum);
     sum16(&destination.bytes()[..width], sum)
-}
-
-fn sum16(bytes: &[u8], mut sum: u64) -> u64 {
-    for word in bytes.chunks(2) {
-        sum += if word.len() == 2 {
-            u64::from(u16::from_be_bytes([word[0], word[1]]))
-        } else {
-            u64::from(word[0]) << 8
-        };
-    }
-    sum
-}
-
-fn checksum(mut sum: u64) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 #[cfg(test)]
@@ -309,8 +291,7 @@ Location: http://lawfilter.ertelecom.ru\r\nConnection: close\r\n\
 Content-Length: 13\r\n\r\nlawfilter.ru\n";
         let redirect = r2o_core::httpup::redirect_https(b"RuTracker.org", b"/forum/index.php")
             .expect("redirect must build");
-        // Единственное осознанное отличие — бренд product-заголовка; для
-        // побайтовой сверки провода он нормализуется к C `X-D2K`.
+        // Имя заголовка приводится к значению в эталонной фикстуре.
         let redirect = String::from_utf8(redirect)
             .unwrap()
             .replace("X-R2O-HTTP-Upgrade", "X-D2K-HTTP-Upgrade")

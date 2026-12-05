@@ -8,6 +8,7 @@ use r2o_core::plan::{
     PacketInput, Plan,
 };
 use r2o_core::quic::r2o_quic_is_initial;
+use r2o_core::wire::{internet_checksum, udp_checksum};
 use std::collections::{HashMap, TryReserveError, VecDeque};
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
@@ -24,9 +25,9 @@ const TCP_STALL_PACKET_BUDGET: u64 = 25;
 const TCP_STALL_PACKET_SLACK: u64 = 3;
 const TCP_STALL_BUDGETS_MAX: usize = 8;
 const TCP_HELLO_WINDOW: u32 = 8;
-// Matches D2O d2kd.c OUT_BUF = D2K_RESULT_MAX * MAX_PKT (26 * 1600).
+// Буфер посылок одной пачки на 26 пакетов по 1 600 байт.
 const R2O_OUT_BUF_BYTES: usize = 26 * 1600;
-// Matches D2O core/quic.c::D2K_QUIC_MAX_DGRAM.
+// Предел размера датаграммы для проверки QUIC-пробы.
 const R2O_QUIC_MAX_DGRAM: usize = 1500;
 
 /// C `tcp_band_top` (`datapath/session.c:3271-3277`): верхняя граница полосы —
@@ -1072,11 +1073,8 @@ impl TcpSessions {
 
     /// Зачесть завершение только той попытке, которая ещё принадлежит потоку.
     ///
-    /// C `d2k_session_sent` вызывается на каждую ушедшую посылку; Rust узнаёт
-    /// о завершении один раз, когда очередь исполнения опустела, поэтому
-    /// зачитывает все оставшиеся посылки тем же пошаговым счётчиком
-    /// (`sends_done` насыщается 0xFF) и завершает план ровно при
-    /// `sends_left == 0 && !sends_failed`.
+    /// После опустошения очереди зачесть оставшиеся посылки.
+    /// План завершён, когда все посылки учтены и ни одна не завершилась ошибкой.
     pub fn r2o_mark_plan_done_for_execution(
         &mut self,
         key: &[u8; KEY_LEN],
@@ -2703,9 +2701,7 @@ fn decide_udp_packet(
     input.own_after_fakes = true;
     let actions = match plan.apply(&input) {
         Ok(actions) => actions,
-        // C `d2k_plan_apply` отдаёт до 255 посылок, а `handle_udp` отвергает
-        // переполнение `out[]` своим текстом. Rust ограничивает сборку
-        // раньше; наблюдаемый исход и текст обязаны совпасть.
+        // Переполнение пачки отклоняет весь план до сборки пакетов.
         Err(error) if error.kind() == "too-many-emissions" => {
             return PacketDecision::RefusedUdp {
                 note: R2O_RESULT_OVERFLOW_NOTE,
@@ -2746,10 +2742,7 @@ fn r2o_udp_wire_count(actions: &r2o_core::plan::Actions) -> usize {
         })
 }
 
-/// C `handle_udp` после `d2k_plan_apply`: проверка атомарности датаграммы,
-/// судьбы оригинала, сборка посылок. Вынесено отдельной функцией, чтобы
-/// защитные ветки (`HOLD`, несколько payload-посылок) проверялись тем же
-/// кодом, который работает в production.
+/// Проверить атомарность датаграммы и судьбу оригинала перед сборкой посылок.
 #[allow(clippy::too_many_arguments)]
 fn decide_udp_after_apply(
     plan: &Plan,
@@ -2777,11 +2770,8 @@ fn decide_udp_after_apply(
             note: "план режет датаграмму на части — для UDP это порча, не разрез",
         };
     }
-    // C `handle_udp` (`session.c:1452-1470`): `wire_count` считает посылки и
-    // IP-фрагменты, которые из них получатся, и сверяется с `D2K_RESULT_MAX`
-    // ДО судьбы оригинала. Переполнение результата — отказ целиком, а не
-    // обрезанное исполнение; для HOLD это тоже срабатывает раньше отказа
-    // удержания.
+    // Сначала проверяется общий лимит посылок и IP-фрагментов.
+    // Переполнение отменяет исполнение всей пачки до выбора судьбы оригинала.
     if r2o_udp_wire_count(&actions) > r2o_core::plan::WIRE_BATCH_MAX {
         return PacketDecision::RefusedUdp {
             note: R2O_RESULT_OVERFLOW_NOTE,
@@ -3143,10 +3133,8 @@ fn replace_udp_payload(
     output.extend_from_slice(replacement);
     match view.family {
         4 => {
-            // C `d2k_wire_build_udp` (IPv4) собирает заголовок заново:
-            // DSCP/ECN = 0, IP ID = исходный + 1 (ловушка совпадения
-            // идентификатора у сборщика фрагментов), DF = 1, контрольная
-            // сумма заголовка пересчитывается всегда.
+            // У нового IPv4-пакета DSCP/ECN обнуляются, DF устанавливается,
+            // а IP ID увеличивается для отличия от исходной датаграммы.
             *output.get_mut(1)? = 0;
             output
                 .get_mut(4..6)?
@@ -3187,7 +3175,8 @@ fn update_ipv4_checksum(packet: &mut [u8], header_len: usize) -> Option<()> {
         return None;
     }
     packet.get_mut(10..12)?.fill(0);
-    let checksum = finish_checksum(sum_words(&packet[..header_len], 0));
+    let checksum = internet_checksum(&packet[..header_len]);
+    let checksum = if checksum == 0 { u16::MAX } else { checksum };
     packet[10..12].copy_from_slice(&checksum.to_be_bytes());
     Some(())
 }
@@ -3199,45 +3188,9 @@ fn update_udp_checksum(packet: &mut [u8], view: &PacketView) -> Option<()> {
         return None;
     }
     packet.get_mut(udp_start + 6..udp_start + 8)?.fill(0);
-    let mut sum = 0u64;
-    match view.family {
-        4 => {
-            sum = sum_words(packet.get(12..20)?, sum);
-            sum += 17;
-            sum += udp_len as u64;
-        }
-        6 => {
-            sum = sum_words(packet.get(8..40)?, sum);
-            sum += ((udp_len as u32) >> 16) as u64;
-            sum += (udp_len as u32 & 0xffff) as u64;
-            sum += 17;
-        }
-        _ => return None,
-    }
-    sum = sum_words(packet.get(udp_start..udp_start + udp_len)?, sum);
-    let checksum = finish_checksum(sum);
+    let checksum = udp_checksum(&packet[..view.total_len], view.family, udp_start)?;
     packet[udp_start + 6..udp_start + 8].copy_from_slice(&checksum.to_be_bytes());
     Some(())
-}
-
-fn sum_words(bytes: &[u8], mut sum: u64) -> u64 {
-    let mut offset = 0;
-    while offset + 1 < bytes.len() {
-        sum += u64::from(u16::from_be_bytes([bytes[offset], bytes[offset + 1]]));
-        offset += 2;
-    }
-    if offset < bytes.len() {
-        sum += u64::from(bytes[offset]) << 8;
-    }
-    sum
-}
-
-fn finish_checksum(mut sum: u64) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let checksum = !(sum as u16);
-    if checksum == 0 { 0xffff } else { checksum }
 }
 
 pub fn validate_runtime_plan(plan: &Plan) -> Result<(), &'static str> {
@@ -4309,7 +4262,7 @@ mod tests {
 
     #[test]
     fn tcp_band_top_matches_c() {
-        // C `tcp_band_top`: max(budgets)+D2K_TCP_STALL_SLACK; пусто — только slack.
+        // При пустой истории верхняя граница равна допуску.
         assert_eq!(super::tcp_band_top(&[]), super::TCP_STALL_PACKET_SLACK);
         assert_eq!(super::tcp_band_top(&[25]), 28);
         assert_eq!(super::tcp_band_top(&[15, 35]), 38);
@@ -4745,9 +4698,8 @@ mod tests {
 
     #[test]
     fn full_tcp_table_passes_packet_without_plan_like_c() {
-        // C `session_packet`: `d2k_track_get` == NULL — «таблица потоков
-        // полна», и план не применяется. Rust не должен исполнять план без
-        // записи потока: иначе один и тот же план применится повторно.
+        // При заполненной таблице пакет пропускается без плана, чтобы
+        // повторный пакет того же потока не запускал исполнение заново.
         let capacity = R2oFlowCapacity::from_requested(16).unwrap();
         assert_eq!(capacity.limit(), 12);
         let mut sessions = TcpSessions::try_with_capacity(capacity).unwrap();
@@ -7552,7 +7504,7 @@ mod tests {
             probe.r2o_tcp_hello_flows()
         );
 
-        // T: probe + MTU. C `d2k_session_packet_probe_mtu`.
+        // Состояние пробы при изменении MTU.
         let mut probe_mtu = TcpSessions::default();
         let probe_mtu_hello = ipv4_tcp_packet(client, server, 0x18, 64, 1001, &client_hello());
         let before = probe_mtu.session_applied();

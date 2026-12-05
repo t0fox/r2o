@@ -4,6 +4,7 @@ use crate::conntrack::{R2oConntrackNatSource, R2oConntrackTuple, tuple_from_pack
 use crate::engine::{PacketDecision, WirePacket};
 use crate::flow_capacity::{release_sparse_flow_table, try_grow_flow_table};
 use crate::proc_nat::{PROC_CONNTRACK_PATH, R2oProcNatLookup};
+use r2o_core::wire::{checksum_value, internet_checksum, sum16};
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -518,28 +519,35 @@ fn rewrite_fragment(packet: &mut [u8], mapping: R2oConntrackNatSource) -> Option
         return None;
     };
 
-    let mut old_address = [0; 16];
-    let address_len = if family == 4 { 4 } else { 16 };
-    old_address[..address_len].copy_from_slice(packet.get(source_range.clone())?);
-    let old_port = if first {
-        Some(u16::from_be_bytes([
-            *packet.get(udp_offset)?,
-            *packet.get(udp_offset + 1)?,
-        ]))
-    } else {
-        None
-    };
+    let address_len = source_range.len();
+    let new_address = &mapping.address[..address_len];
     let checksum_offset = udp_offset.checked_add(6)?;
-    let old_checksum = if first {
-        Some(u16::from_be_bytes([
-            *packet.get(checksum_offset)?,
-            *packet.get(checksum_offset + 1)?,
-        ]))
+    let udp_checksum = if first {
+        let old_port = u16::from_be_bytes(packet.get(udp_offset..udp_offset + 2)?.try_into().ok()?);
+        let old_checksum = u16::from_be_bytes(
+            packet
+                .get(checksum_offset..checksum_offset + 2)?
+                .try_into()
+                .ok()?,
+        );
+        match old_checksum {
+            0 if family == 6 => return None,
+            0 => Some(0),
+            _ => Some(update_checksum(
+                old_checksum,
+                packet.get(source_range.clone())?,
+                new_address,
+                old_port,
+                mapping.port,
+            )),
+        }
     } else {
         None
     };
 
-    packet.get_mut(source_range.clone())?[..].copy_from_slice(&mapping.address[..address_len]);
+    packet
+        .get_mut(source_range.clone())?
+        .copy_from_slice(new_address);
     if family == 4 {
         let header_len = source_range.end.checked_add(4)?;
         packet.get_mut(10..12)?.fill(0);
@@ -548,57 +556,28 @@ fn rewrite_fragment(packet: &mut [u8], mapping: R2oConntrackNatSource) -> Option
             .get_mut(10..12)?
             .copy_from_slice(&checksum.to_be_bytes());
     }
-    if first {
-        let old_port = old_port?;
-        let old_checksum = old_checksum?;
+    if let Some(checksum) = udp_checksum {
         packet
             .get_mut(udp_offset..udp_offset + 2)?
             .copy_from_slice(&mapping.port.to_be_bytes());
-        if old_checksum != 0 {
-            let mut old_words = Vec::with_capacity(address_len / 2 + 1);
-            let mut new_words = Vec::with_capacity(address_len / 2 + 1);
-            for pair in old_address[..address_len].chunks_exact(2) {
-                old_words.push(u16::from_be_bytes([pair[0], pair[1]]));
-            }
-            for pair in mapping.address[..address_len].chunks_exact(2) {
-                new_words.push(u16::from_be_bytes([pair[0], pair[1]]));
-            }
-            old_words.push(old_port);
-            new_words.push(mapping.port);
-            let checksum = update_checksum(old_checksum, &old_words, &new_words);
-            packet
-                .get_mut(checksum_offset..checksum_offset + 2)?
-                .copy_from_slice(&checksum.to_be_bytes());
-        } else if family == 6 {
-            return None;
-        }
+        packet
+            .get_mut(checksum_offset..checksum_offset + 2)?
+            .copy_from_slice(&checksum.to_be_bytes());
     }
     Some(first)
 }
 
-fn internet_checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0_u32;
-    for pair in bytes.chunks_exact(2) {
-        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
-    }
-    if let Some(last) = bytes.chunks_exact(2).remainder().first() {
-        sum += u32::from(*last) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn update_checksum(checksum: u16, old_words: &[u16], new_words: &[u16]) -> u16 {
-    let mut sum = u32::from(!checksum);
-    for (old, new) in old_words.iter().zip(new_words) {
-        sum += u32::from(!*old) + u32::from(*new);
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let checksum = !(sum as u16);
+fn update_checksum(
+    checksum: u16,
+    old_address: &[u8],
+    new_address: &[u8],
+    old_port: u16,
+    new_port: u16,
+) -> u16 {
+    // Сумма дополнений старых слов по RFC 1624.
+    let old_sum = (old_address.len() / 2) as u64 * u64::from(u16::MAX) - sum16(old_address, 0);
+    let sum = u64::from(!checksum) + old_sum + u64::from(!old_port) + u64::from(new_port);
+    let checksum = checksum_value(sum16(new_address, sum));
     if checksum == 0 { u16::MAX } else { checksum }
 }
 
@@ -1385,11 +1364,18 @@ mod tests {
     #[test]
     fn пересчитывает_контрольную_сумму_при_замене_кортежа() {
         let old = 0x9a17;
-        let old_words = [0xc0a8, 0x0143, 0xc633, 0x6408, 51000];
-        let new_words = [0xcb00, 0x7107, 0xc633, 0x6408, 62000];
-        let updated = update_checksum(old, &old_words, &new_words);
+        let old_address = [192, 168, 1, 67];
+        let new_address = [203, 0, 113, 7];
+        let updated = update_checksum(old, &old_address, &new_address, 51_000, 62_000);
         assert_ne!(updated, 0);
-        assert_eq!(update_checksum(updated, &new_words, &old_words), old);
+        assert_eq!(
+            update_checksum(updated, &new_address, &old_address, 62_000, 51_000),
+            old
+        );
+        assert_eq!(
+            update_checksum(0xdd2f, &[0x55, 0x55], &[0x32, 0x85], 0, 0),
+            u16::MAX
+        );
     }
 
     #[test]
