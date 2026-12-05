@@ -86,6 +86,28 @@ fn проверенный_прямой_маршрут_сохраняет_точ�
     let mut right = base.clone();
     let first = "192.0.2.10:443".parse().unwrap();
     let second = "192.0.2.11:443".parse().unwrap();
+    let mut recovery = base.clone();
+    let repaired = Binding {
+        target: "video.example".into(),
+        transport: 6,
+        family: 4,
+        shape: r2o_core::control::SHAPE_ECH_TCP,
+        tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        verified_by: 1,
+        confirmed: 150,
+        ..Binding::default()
+    };
+    recovery.note_verified_direct(repaired, first);
+    let restored = Catalog::parse(recovery.to_json_at(150).unwrap().as_bytes()).unwrap();
+    assert_eq!(
+        restored.boxes[0].bindings[0].tcp_profile,
+        r2o_core::control::TCP_PROFILE_TS
+    );
+    assert_eq!(
+        restored.boxes[0].bindings[0].measured_endpoint.as_deref(),
+        Some(&first)
+    );
+
     let binding = Binding {
         target: "video.example".into(),
         transport: 17,

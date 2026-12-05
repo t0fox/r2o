@@ -1315,9 +1315,18 @@ impl Catalog {
                     && (box_record.id != DIRECT_BOX
                         || binding.enabled
                         || binding.level != 0
-                        || binding.tcp_profile != 0
                         || !binding.plan_id.is_empty()
                         || !matches!(binding.transport, 6 | 17)
+                        || binding.tcp_profile != 0
+                            && (binding.transport != 6
+                                || binding.port != 443
+                                || binding.verified_by != 1
+                                || !matches!(
+                                    binding.shape,
+                                    r2o_core::control::SHAPE_MODERN
+                                        | r2o_core::control::SHAPE_LEGACY
+                                        | r2o_core::control::SHAPE_ECH_TCP
+                                ))
                         || !binding
                             .measured_endpoint
                             .as_deref()

@@ -145,6 +145,14 @@ const INITIAL_TCP_PLAN_PREFIX: &str = "@initial-tcp/";
 const DNS_DOQ_PLAN_PREFIX: &str = "@dns-doq/";
 const DNS_DOH3_PLAN_PREFIX: &str = "@dns-doh3/";
 pub const DNS_PLAN_LEASE: std::time::Duration = std::time::Duration::from_secs(300);
+/// Срок прямой проверки ECH GREASE ограничен свежестью ответа DNS.
+pub fn direct_initial_lease(shape: u8) -> std::time::Duration {
+    std::time::Duration::from_secs(if r2o_link_shape_tcp_base(shape) == SHAPE_ECH_TCP {
+        60
+    } else {
+        1800
+    })
+}
 
 pub fn tcp_order_plan_key(endpoint: SocketAddr, sni: &[u8]) -> Option<String> {
     if sni.is_empty() {

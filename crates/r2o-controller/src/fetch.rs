@@ -1807,6 +1807,15 @@ pub fn verify_direct_https_stream(
     options: &FetchOptions,
     socket: TcpStream,
 ) -> Result<FetchResult, String> {
+    verify_direct_https_stream_with_grease(options, socket, false)
+}
+
+/// Проверяет прямой HTTPS с тем же наличием ECH GREASE, что у клиента.
+pub fn verify_direct_https_stream_with_grease(
+    options: &FetchOptions,
+    socket: TcpStream,
+    ech_grease: bool,
+) -> Result<FetchResult, String> {
     options.validate()?;
     let started = Instant::now();
     let deadline = started
@@ -1816,14 +1825,25 @@ pub fn verify_direct_https_stream(
     if socket.peer_addr().map_err(|error| error.to_string())? != address {
         return Err("сокет проверки HTTPS подключён к другому адресу".into());
     }
-    let connection = crate::dns_health::trusted_dns_tls_connection(
-        &options.name,
-        options.tls12,
-        None,
-        &[b"http/1.1".to_vec()],
-        Some(ProbeRoots::Mozilla.for_verification()),
-        None,
-    )?;
+    let roots = Some(ProbeRoots::Mozilla.for_verification());
+    let connection = if ech_grease {
+        crate::r2o_tls::r2o_tls_ech_mode_connection(
+            &options.name,
+            crate::ech::r2o_ech_grease_mode()?,
+            None,
+            roots,
+            None,
+        )?
+    } else {
+        crate::dns_health::trusted_dns_tls_connection(
+            &options.name,
+            options.tls12,
+            None,
+            &[b"http/1.1".to_vec()],
+            roots,
+            None,
+        )?
+    };
     r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         options,
         socket,

@@ -475,6 +475,11 @@ fn r2o_ech_parse_https_reply(
     if answers > 64 {
         return Err("ответ HTTPS DNS превышает предел в 64 записи".into());
     }
+    if answers == 0 {
+        return r2o_ech_nodata_ttl(reply, cursor, &expected_name)
+            .map(|ttl| R2oEchDnsAnswer::NoConfig { ttl })
+            .ok_or_else(|| "отсутствие HTTPS RR не подтверждено записью SOA".into());
+    }
     let mut no_ech_ttl = None::<Duration>;
     let mut ambiguous = false;
     for _ in 0..answers {
@@ -562,6 +567,40 @@ fn r2o_ech_parse_https_reply(
         return Ok(R2oEchDnsAnswer::NoConfig { ttl });
     }
     Err("HTTPS RR не содержит совместимой ECH-конфигурации".into())
+}
+
+fn r2o_ech_nodata_ttl(reply: &[u8], mut cursor: usize, expected_name: &str) -> Option<Duration> {
+    let records = r2o_ech_u16(reply, 8).ok()?;
+    if records > 64 {
+        return None;
+    }
+    let mut negative_ttl: Option<u32> = None;
+    for _ in 0..records {
+        let (owner, header) = r2o_ech_dns_name(reply, cursor).ok()?;
+        let length = usize::from(r2o_ech_u16(reply, header + 8).ok()?);
+        let data = header + 10;
+        cursor = data.checked_add(length).filter(|&end| end <= reply.len())?;
+        if r2o_ech_u16(reply, header).ok()? != 6
+            || r2o_ech_u16(reply, header + 2).ok()? != 1
+            || owner.is_empty()
+            || !(expected_name == owner
+                || expected_name
+                    .strip_suffix(&owner)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+        {
+            continue;
+        }
+        let (_, contact) = r2o_ech_dns_name(reply, data).ok()?;
+        let (_, fields) = r2o_ech_dns_name(reply, contact).ok()?;
+        if fields.checked_add(20)? != cursor {
+            return None;
+        }
+        let rr_ttl = u32::from_be_bytes(reply.get(header + 4..header + 8)?.try_into().ok()?);
+        let minimum = u32::from_be_bytes(reply.get(fields + 16..cursor)?.try_into().ok()?);
+        let ttl = rr_ttl.min(minimum);
+        negative_ttl = Some(negative_ttl.map_or(ttl, |known| known.min(ttl)));
+    }
+    negative_ttl.map(|ttl| Duration::from_secs(u64::from(ttl)))
 }
 
 fn r2o_ech_select_config(configs: &[u8]) -> Option<R2oEchConfig> {
@@ -1053,4 +1092,21 @@ mod tests {
             .unwrap();
         assert_eq!(calls.get(), 4);
     }
+}
+#[test]
+fn пустой_https_ответ_требует_soa_и_учитывает_его_срок() {
+    let id = [1, 2];
+    let mut reply = r2o_ech_https_query("a.example", id).unwrap();
+    reply[2..4].copy_from_slice(&[0x81, 0x80]);
+    assert!(r2o_ech_parse_https_reply("a.example", id, &reply).is_err());
+    reply[9] = 1;
+    reply.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1, 0, 0, 0, 90, 0, 22, 0, 0]);
+    reply.extend_from_slice(&[0; 19]);
+    reply.push(60);
+    assert_eq!(
+        r2o_ech_parse_https_reply("a.example", id, &reply).unwrap(),
+        R2oEchDnsAnswer::NoConfig {
+            ttl: Duration::from_secs(60)
+        }
+    );
 }

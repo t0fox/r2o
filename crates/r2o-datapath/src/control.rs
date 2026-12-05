@@ -443,6 +443,7 @@ pub struct NamePlans {
     addr_plans: AddrPlans,
     suffix_plans: DomainTable<InstalledPlan>,
     domain_bypasses: DomainTable<()>,
+    direct_initial: DomainTable<Instant>,
     probes: NameProbes,
     voice_addr_plans: HashMap<Ipv4Addr, InstalledPlan>,
     voice_addr_probes: HashMap<VoiceProbeKey, VoiceProbePlan>,
@@ -1283,6 +1284,7 @@ impl NamePlans {
             addr_plans: AddrPlans::default(),
             suffix_plans: DomainTable(Vec::new()),
             domain_bypasses: DomainTable(Vec::new()),
+            direct_initial: DomainTable(Vec::new()),
             probes: NameProbes::default(),
             voice_addr_plans: HashMap::new(),
             voice_addr_probes: HashMap::new(),
@@ -1818,6 +1820,7 @@ impl NamePlans {
                     self.addr_plans.clear();
                     self.suffix_plans.0.clear();
                     self.domain_bypasses.0.clear();
+                    self.direct_initial.0.clear();
                     self.probes.clear();
                     self.voice_addr_plans.clear();
                     self.clear_flow_probes();
@@ -2394,16 +2397,24 @@ impl NamePlans {
         if ordinary_name
             && !controller_probe
             && hook != Some(crate::netlink::R2O_NF_INET_LOCAL_OUT)
-            && self.has_initial_tcp
-            && tcp_order_shape(shape)
+            && (self.has_initial_tcp || !self.direct_initial.is_empty())
+            && control::is_tcp_context_shape(shape)
             && !tls.extensions_truncated
         {
             let endpoint = SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port);
-            if let Some(key) = control::initial_tcp_plan_key(endpoint, sni)
-                && let Some(plan) =
-                    self.find_named_entry(self.plans.for_name(&key), view.family, shape)
-            {
-                return Some(plan);
+            if let Some(key) = control::initial_tcp_plan_key(endpoint, sni) {
+                if let Ok(position) = self.direct_initial.position((&key, 6, view.family, shape))
+                    && self.direct_initial.0[position].1 > Instant::now()
+                {
+                    return None;
+                }
+                if self.has_initial_tcp
+                    && tcp_order_shape(shape)
+                    && let Some(plan) =
+                        self.find_named_entry(self.plans.for_name(&key), view.family, shape)
+                {
+                    return Some(plan);
+                }
             }
         }
         // Именованного плана нет: первый ClientHello защищает временная
@@ -2661,7 +2672,7 @@ impl NamePlans {
                 }
                 None
             };
-        if (self.has_tcp_order || self.has_initial_tcp)
+        if (self.has_tcp_order || self.has_initial_tcp || !self.direct_initial.is_empty())
             && address.zip(name).is_some_and(|(address, name)| {
                 let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
                 let streams = |host: String| {
@@ -2671,8 +2682,20 @@ impl NamePlans {
                 };
                 self.has_tcp_order
                     && control::tcp_order_plan_key(endpoint, name).is_some_and(streams)
-                    || self.has_initial_tcp
-                        && control::initial_tcp_plan_key(endpoint, name).is_some_and(streams)
+                    || (self.has_initial_tcp || !self.direct_initial.is_empty())
+                        && control::initial_tcp_plan_key(endpoint, name).is_some_and(|key| {
+                            SCOPED_TLS_SHAPES
+                                .into_iter()
+                                .chain([control::SHAPE_ECH_NO_TS, control::SHAPE_ECH_TS])
+                                .any(|shape| {
+                                    self.direct_initial
+                                        .position((&key, 6, family, shape))
+                                        .is_ok_and(|index| {
+                                            self.direct_initial.0[index].1 > Instant::now()
+                                        })
+                                })
+                                || (self.has_initial_tcp && streams(key))
+                        })
             })
         {
             return true;
@@ -3342,12 +3365,29 @@ impl NamePlans {
         if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != name_len + 4 {
             return (false, control::ACK_BAD_ARGS);
         }
-        let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
-            return (false, control::ACK_BAD_ARGS);
-        };
         let transport = body[1 + name_len];
         let shape = body[2 + name_len];
         let family = body[3 + name_len];
+        let bytes = &body[1..1 + name_len];
+        if let Some(name) = direct_initial_area_name(bytes, transport, shape, family) {
+            let now = Instant::now();
+            self.direct_initial.0.retain(|(_, expires)| *expires > now);
+            let key = DomainAreaKey {
+                name,
+                transport,
+                family,
+                shape,
+            };
+            let Some(slot) = self.direct_initial.reserve_slot(&key, 256) else {
+                return (false, control::ACK_NO_ROOM);
+            };
+            self.direct_initial
+                .put(slot, key, now + control::direct_initial_lease(shape));
+            return (true, control::ACK_OK);
+        }
+        let Some(name) = canonical_area_name(bytes) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
         if !valid_domain_area_context(transport, shape, family) {
             return (false, control::ACK_BAD_ARGS);
         }
@@ -3371,12 +3411,18 @@ impl NamePlans {
         if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != name_len + 4 {
             return (false, control::ACK_BAD_ARGS);
         }
-        let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
-            return (false, control::ACK_BAD_ARGS);
-        };
         let transport = body[1 + name_len];
         let shape = body[2 + name_len];
         let family = body[3 + name_len];
+        let bytes = &body[1..1 + name_len];
+        if !suffix && let Some(name) = direct_initial_area_name(bytes, transport, shape, family) {
+            self.direct_initial
+                .remove((name.as_str(), transport, family, shape));
+            return (true, control::ACK_OK);
+        }
+        let Some(name) = canonical_area_name(bytes) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
         if !valid_domain_area_context(transport, shape, family) {
             return (false, control::ACK_BAD_ARGS);
         }
@@ -5919,6 +5965,18 @@ fn canonical_area_name(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(std::str::from_utf8(bytes).ok()?.to_ascii_lowercase())
+}
+
+fn direct_initial_area_name(bytes: &[u8], transport: u8, shape: u8, family: u8) -> Option<String> {
+    let endpoint = control::initial_tcp_plan_endpoint(bytes)?;
+    if transport != 6
+        || !control::is_tcp_context_shape(shape)
+        || !matches!(family, 4 | 6)
+        || endpoint.is_ipv4() != (family == 4)
+    {
+        return None;
+    }
+    Some(std::str::from_utf8(bytes).ok()?.to_owned())
 }
 
 #[cfg(test)]
@@ -10159,6 +10217,22 @@ mod tests {
                     false,
                 )
                 .is_none()
+        );
+
+        let direct = control::encode_set_bypass(&key, 6, SHAPE_MODERN_TS, 4).unwrap();
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut direct.as_slice()).unwrap())
+                .ok
+        );
+        assert!(plans.select(&packet).is_none());
+        assert_eq!(plans.select(&ipv6).map(|plan| plan.id), Some([0x63; 16]));
+        plans.direct_initial.0[0].1 = Instant::now();
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut direct.as_slice()).unwrap())
+                .ok
         );
 
         assert!(

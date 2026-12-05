@@ -4748,15 +4748,24 @@ fn prepare_catalog_for_runtime(
 
 #[cfg(unix)]
 fn r2o_initial_catalog_scope(binding: &Binding) -> Option<(String, u8)> {
-    let endpoint = binding.measured_endpoint.as_deref()?;
     if binding.kind != "initial"
         || binding.level < 3
-        || binding.verified_by != R2O_VERBY_PROBE
+        || !matches!(binding.shape, SHAPE_MODERN | SHAPE_LEGACY)
+    {
+        return None;
+    }
+    r2o_checked_tcp_catalog_scope(binding)
+}
+
+#[cfg(unix)]
+fn r2o_checked_tcp_catalog_scope(binding: &Binding) -> Option<(String, u8)> {
+    let endpoint = binding.measured_endpoint.as_deref()?;
+    if binding.verified_by != R2O_VERBY_PROBE
         || binding.transport != 6
         || binding.recheck.since().is_some()
         || endpoint.port() != binding.port
         || endpoint.is_ipv4() != (binding.family == 4)
-        || !matches!(binding.shape, SHAPE_MODERN | SHAPE_LEGACY)
+        || !matches!(binding.shape, SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP)
         || !matches!(
             binding.tcp_profile,
             control::TCP_PROFILE_NO_TS | control::TCP_PROFILE_TS
@@ -4792,6 +4801,20 @@ fn catalog_commands_with_send_cap(
         let mut prepared_plans = HashMap::new();
         let bindings = box_record.bindings.iter().enumerate();
         bindings.for_each(|(binding_index, binding)| {
+            if binding.kind == "direct" {
+                if r2o_control_wire() == control::WireProfile::V48
+                    && now.saturating_sub(binding.confirmed)
+                        < control::direct_initial_lease(binding.shape).as_secs() as i64
+                    && let Some((key, shape)) = r2o_checked_tcp_catalog_scope(binding)
+                    && let Ok(command) = encode_set_bypass(&key, 6, shape, binding.family)
+                {
+                    commands.push_back(PendingCatalogSyncCommand::new(
+                        binding.target.as_str().into(),
+                        command.into(),
+                    ));
+                }
+                return;
+            }
             if binding.kind == "initial" {
                 if r2o_control_wire() == control::WireProfile::V48
                     && let Some((key, shape)) = r2o_initial_catalog_scope(binding)
@@ -13974,6 +13997,7 @@ struct DirectHttpsTarget {
     transport: u8,
     shape: u8,
     initial_plan: Option<InitialHttpsPlan>,
+    recover_tcp_profile: u8,
 }
 
 #[cfg(unix)]
@@ -14018,6 +14042,7 @@ impl DirectHttpsTarget {
             transport,
             shape,
             initial_plan: None,
+            recover_tcp_profile: control::TCP_PROFILE_UNKNOWN,
         })
     }
 
@@ -14031,6 +14056,23 @@ impl DirectHttpsTarget {
                 &initial.plan_id,
                 wall,
             );
+        }
+        if self.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN {
+            return catalog
+                .boxes
+                .iter()
+                .flat_map(|record| record.bindings.iter())
+                .any(|binding| {
+                    binding.kind == "direct"
+                        && binding.target == self.host
+                        && binding.shape == self.shape
+                        && binding.transport == self.transport
+                        && binding.tcp_profile == self.recover_tcp_profile
+                        && binding.measured_endpoint.as_deref() == Some(&self.server)
+                        && binding.recheck.since().is_none()
+                        && wall.saturating_sub(binding.confirmed)
+                            < control::direct_initial_lease(binding.shape).as_secs() as i64
+                });
         }
         catalog.has_recent_direct_binding(&self.host, self.server, self.transport, self.shape, wall)
     }
@@ -14128,7 +14170,7 @@ impl DirectHttpsTarget {
     fn verify_direct(&self, mark: u32) -> bool {
         let timeout = R2O_DISCOVERY_DIRECT_HTTP_TIME;
         if self.transport == 6 {
-            let options = r2o_controller::fetch::FetchOptions {
+            let mut options = r2o_controller::fetch::FetchOptions {
                 name: self.host.clone(),
                 ip: Some(self.server.ip()),
                 port: self.server.port(),
@@ -14138,7 +14180,37 @@ impl DirectHttpsTarget {
                 wire_len: None,
                 mark: Some(mark),
             };
-            r2o_controller::fetch::verify_direct_https(&options).is_ok_and(|fetch| {
+            let result = if self.recover_tcp_profile == control::TCP_PROFILE_UNKNOWN {
+                r2o_controller::fetch::verify_direct_https(&options)
+            } else {
+                let started = std::time::Instant::now();
+                let ech_grease = r2o_is_ech_shape(self.shape);
+                if ech_grease {
+                    use r2o_controller::ech::{R2oEchDnsAnswer, resolve_ech_dns};
+                    if !matches!(resolve_ech_dns(&self.host, Some(mark)),
+                        Ok(R2oEchDnsAnswer::NoConfig { ttl }) if ttl >= control::direct_initial_lease(self.shape))
+                    {
+                        return false;
+                    }
+                }
+                let family = if self.server.is_ipv4() { 4 } else { 6 };
+                let Ok((stream, _, _, _)) =
+                    BoundTcpProbe::open(family, Some(mark)).and_then(|bound| {
+                        bound.connect(self.server, timeout.saturating_sub(started.elapsed()))
+                    })
+                else {
+                    return false;
+                };
+                let expected_ts = self.recover_tcp_profile == control::TCP_PROFILE_TS;
+                if r2o_controller::fetch::verified_tcp_has_timestamp(&stream) != Some(expected_ts) {
+                    return false;
+                }
+                options.deadline = timeout.saturating_sub(started.elapsed());
+                r2o_controller::fetch::verify_direct_https_stream_with_grease(
+                    &options, stream, ech_grease,
+                )
+            };
+            result.is_ok_and(|fetch| {
                 fetch.address == self.server
                     && fetch.peer_name_ok == Some(true)
                     && fetch.tls == Some(if options.tls12 { "1.2" } else { "1.3" })
@@ -14195,7 +14267,11 @@ impl DirectHttpsChecks {
                 .chain(&self.attempted)
                 .any(|(known, _)| *known == target)
         {
-            self.pending.push_back((target, now));
+            if target.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN {
+                self.pending.push_front((target, now));
+            } else {
+                self.pending.push_back((target, now));
+            }
         }
     }
 
@@ -32712,6 +32788,21 @@ impl ControlClient {
                                 let updated = Arc::make_mut(catalog);
                                 match result {
                                     HttpsCheckResult::Direct => {
+                                        binding.tcp_profile = target.recover_tcp_profile;
+                                        if binding.tcp_profile != control::TCP_PROFILE_UNKNOWN {
+                                            if let Err(error) = self
+                                                .r2o_apply_verified_direct_initial(
+                                                    &binding,
+                                                    target.server,
+                                                )
+                                            {
+                                                eprintln!(
+                                                    "Прямое подключение {}: не удалось отключить начальный план: {error}",
+                                                    binding.target
+                                                );
+                                            }
+                                            initial_runtime_dirty = true;
+                                        }
                                         updated.note_verified_direct(binding, target.server);
                                     }
                                     HttpsCheckResult::Initial(mut proof) => {
@@ -35562,12 +35653,11 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
-                    if event.server_hello
-                        && let Some((_, catalog, _, _)) = discovery.as_ref()
+                    if let Some((_, catalog, _, _)) = discovery.as_ref()
                         && let Some(target) = tcp_hello_names
                             .target_for_tcp_flow(&event.key, std::time::Instant::now())
                     {
-                        if event.planned {
+                        if event.server_hello && event.planned {
                             if let Some(probe) = syn_probes.iter_mut().find(|probe| {
                                 probe.flow_key == event.key
                                     && probe.host == target.endpoint
@@ -35576,10 +35666,26 @@ impl ControlClient {
                                 probe.https_witness = Some(target);
                             }
                         } else if let Ok(server) = target.endpoint.parse()
-                            && let Some(checked) =
+                            && let Some(mut checked) =
                                 DirectHttpsTarget::new(&target.host, server, 6, target.shape)
                         {
-                            direct_https.enqueue(checked, catalog, dns_wall_now);
+                            if event.server_hello {
+                                direct_https.enqueue(checked, catalog, dns_wall_now);
+                            } else if event.planned
+                                && r2o_control_wire() == control::WireProfile::V48
+                                && event.first_record_type == b'H'
+                                && event.record_types == 0
+                                && event.bytes_after_client_hello >= 5
+                                && target.tcp_profile() != control::TCP_PROFILE_UNKNOWN
+                                && self
+                                    .r2o_executed_syn_probe(&event.key, &syn_probes)
+                                    .is_some_and(|probe| !probe.rtc_only)
+                            {
+                                // Ответ похож на открытый HTTP в TLS-потоке. Прямой путь должен пройти свою проверку.
+                                checked.shape = control::r2o_link_shape_tcp_base(target.shape);
+                                checked.recover_tcp_profile = target.tcp_profile();
+                                direct_https.enqueue(checked, catalog, dns_wall_now);
+                            }
                         }
                     }
                     if let Some((worker, _, _, _)) = &mut discovery {
@@ -40201,6 +40307,29 @@ impl ControlClient {
             } else {
                 format!(" (суффикс {})", group.suffix)
             }
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn r2o_apply_verified_direct_initial(
+        &mut self,
+        binding: &Binding,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<(), Box<dyn Error>> {
+        let name = control::initial_tcp_plan_key(endpoint, binding.target.as_bytes())
+            .ok_or("неверная область проверки прямого подключения")?;
+        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            binding.shape,
+            6,
+            binding.tcp_profile,
+        );
+        let command = encode_set_bypass(&name, 6, shape, binding.family)?;
+        let command = control_frame_with_area_id(&command, random_id()?)?;
+        self.send_command(&command, control::COMMAND_SET_BYPASS)?;
+        println!(
+            "{} {endpoint}: прямой TLS проверен, начальный план временно пропущен",
+            binding.target
         );
         Ok(())
     }
