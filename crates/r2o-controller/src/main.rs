@@ -4790,6 +4790,7 @@ fn catalog_commands_with_send_cap(
     let mut commands = VecDeque::new();
     let mut cleanup_count = 0;
     let mut group_commands = Vec::new();
+    let mut scoped_direct = VecDeque::new();
     let mut skipped = 0_usize;
     let mut scoped_initial = std::collections::BTreeMap::new();
     let mut binding_scopes = r2o_catalog_binding_index(catalog);
@@ -4802,13 +4803,22 @@ fn catalog_commands_with_send_cap(
         let bindings = box_record.bindings.iter().enumerate();
         bindings.for_each(|(binding_index, binding)| {
             if binding.kind == "direct" {
+                let lease = control::direct_initial_lease(binding.shape).saturating_sub(
+                    std::time::Duration::from_secs(
+                        now.saturating_sub(binding.confirmed).max(0) as u64
+                    ),
+                );
                 if r2o_control_wire() == control::WireProfile::V48
-                    && now.saturating_sub(binding.confirmed)
-                        < control::direct_initial_lease(binding.shape).as_secs() as i64
+                    && !r2o_is_ech_shape(binding.shape)
                     && let Some((key, shape)) = r2o_checked_tcp_catalog_scope(binding)
-                    && let Ok(command) = encode_set_bypass(&key, 6, shape, binding.family)
+                    && let Ok(command) = control::encode_set_direct_initial_bypass(
+                        &key,
+                        shape,
+                        binding.family,
+                        lease,
+                    )
                 {
-                    commands.push_back(PendingCatalogSyncCommand::new(
+                    scoped_direct.push_back(PendingCatalogSyncCommand::new(
                         binding.target.as_str().into(),
                         command.into(),
                     ));
@@ -5061,6 +5071,7 @@ fn catalog_commands_with_send_cap(
         commands.push_back(PendingCatalogSyncCommand::new(target, command));
     }
     let area_start = commands.len();
+    commands.append(&mut scoped_direct);
     // Сохраняем порядок выбора. Уже проверенная негодная привязка
     // перестаёт скрывать более старые привязки.
     let catalog_changed = !unfit.is_empty();
@@ -14010,7 +14021,7 @@ struct InitialHttpsPlan {
 
 #[cfg(unix)]
 enum HttpsCheckResult {
-    Direct,
+    Direct(Option<std::time::Duration>),
     Initial(InitialHttpsProof),
     Inconclusive,
 }
@@ -14058,21 +14069,7 @@ impl DirectHttpsTarget {
             );
         }
         if self.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN {
-            return catalog
-                .boxes
-                .iter()
-                .flat_map(|record| record.bindings.iter())
-                .any(|binding| {
-                    binding.kind == "direct"
-                        && binding.target == self.host
-                        && binding.shape == self.shape
-                        && binding.transport == self.transport
-                        && binding.tcp_profile == self.recover_tcp_profile
-                        && binding.measured_endpoint.as_deref() == Some(&self.server)
-                        && binding.recheck.since().is_none()
-                        && wall.saturating_sub(binding.confirmed)
-                            < control::direct_initial_lease(binding.shape).as_secs() as i64
-                });
+            return false;
         }
         catalog.has_recent_direct_binding(&self.host, self.server, self.transport, self.shape, wall)
     }
@@ -14167,7 +14164,7 @@ impl DirectHttpsTarget {
         Some(InitialHttpsProof { text, completion })
     }
 
-    fn verify_direct(&self, mark: u32) -> bool {
+    fn verify_direct(&self, mark: u32, recovery_lease: &mut Option<std::time::Duration>) -> bool {
         let timeout = R2O_DISCOVERY_DIRECT_HTTP_TIME;
         if self.transport == 6 {
             let mut options = r2o_controller::fetch::FetchOptions {
@@ -14185,13 +14182,19 @@ impl DirectHttpsTarget {
             } else {
                 let started = std::time::Instant::now();
                 let ech_grease = r2o_is_ech_shape(self.shape);
+                let mut lease = control::direct_initial_lease(self.shape);
                 if ech_grease {
                     use r2o_controller::ech::{R2oEchDnsAnswer, resolve_ech_dns};
-                    if !matches!(resolve_ech_dns(&self.host, Some(mark)),
-                        Ok(R2oEchDnsAnswer::NoConfig { ttl }) if ttl >= control::direct_initial_lease(self.shape))
-                    {
+                    let Ok(R2oEchDnsAnswer::NoConfig { ttl }) =
+                        resolve_ech_dns(&self.host, Some(mark))
+                    else {
+                        println!(
+                            "{} {}: DNS не подтвердил форму ECH GREASE для прямого подключения",
+                            self.host, self.server
+                        );
                         return false;
-                    }
+                    };
+                    lease = lease.min(ttl);
                 }
                 let family = if self.server.is_ipv4() { 4 } else { 6 };
                 let Ok((stream, _, _, _)) =
@@ -14199,16 +14202,37 @@ impl DirectHttpsTarget {
                         bound.connect(self.server, timeout.saturating_sub(started.elapsed()))
                     })
                 else {
+                    println!(
+                        "{} {}: прямое TCP-подключение не установлено",
+                        self.host, self.server
+                    );
                     return false;
                 };
                 let expected_ts = self.recover_tcp_profile == control::TCP_PROFILE_TS;
                 if r2o_controller::fetch::verified_tcp_has_timestamp(&stream) != Some(expected_ts) {
+                    println!(
+                        "{} {}: прямой TCP-зонд получил другой профиль",
+                        self.host, self.server
+                    );
                     return false;
                 }
                 options.deadline = timeout.saturating_sub(started.elapsed());
-                r2o_controller::fetch::verify_direct_https_stream_with_grease(
+                let verified = r2o_controller::fetch::verify_direct_https_stream_with_grease(
                     &options, stream, ech_grease,
-                )
+                );
+                let remaining_lease = lease.saturating_sub(started.elapsed());
+                if remaining_lease.as_secs() == 0 {
+                    return false;
+                }
+                println!(
+                    "{} {}: прямая HTTPS-проверка после начального плана, HTTP={}, ошибка={}",
+                    self.host,
+                    self.server,
+                    verified.as_ref().map_or(0, |result| result.status),
+                    verified.as_ref().err().map_or("-", String::as_str)
+                );
+                *recovery_lease = Some(remaining_lease);
+                verified
             };
             result.is_ok_and(|fetch| {
                 fetch.address == self.server
@@ -14278,8 +14302,14 @@ impl DirectHttpsChecks {
     fn expire(&mut self, now: std::time::Instant) {
         self.pending
             .retain(|(_, at)| now.saturating_duration_since(*at).as_secs() < 30);
-        self.attempted
-            .retain(|(_, at)| now.saturating_duration_since(*at).as_secs() < 120);
+        self.attempted.retain(|(target, at)| {
+            now.saturating_duration_since(*at).as_secs()
+                < if target.recover_tcp_profile == control::TCP_PROFILE_UNKNOWN {
+                    120
+                } else {
+                    5
+                }
+        });
     }
 
     fn dispatch(
@@ -14479,6 +14509,7 @@ impl R2oQuicDiscoveryWorker {
                             continue;
                         }
                         R2oNetworkDiscoveryJob::Direct(target, mark, _permit) => {
+                            let mut lease = None;
                             let result = if let Some(initial) = &target.initial_plan {
                                 target
                                     .verify_initial(initial, mark, &worker_commands)
@@ -14486,8 +14517,8 @@ impl R2oQuicDiscoveryWorker {
                                         HttpsCheckResult::Inconclusive,
                                         HttpsCheckResult::Initial,
                                     )
-                            } else if target.verify_direct(mark) {
-                                HttpsCheckResult::Direct
+                            } else if target.verify_direct(mark, &mut lease) {
+                                HttpsCheckResult::Direct(lease)
                             } else {
                                 HttpsCheckResult::Inconclusive
                             };
@@ -14955,7 +14986,13 @@ struct R2oSynProbe {
     candidate: usize,
     rtc_only: bool,
     deadline: std::time::Instant,
-    https_witness: Option<r2o_controller::discovery::DiscoveryTarget>,
+    https_witness: Option<R2oSynHttpsWitness>,
+}
+
+#[cfg(unix)]
+struct R2oSynHttpsWitness {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    check_direct: bool,
 }
 
 /// Состояние базовой пробы адреса. `confirmed` — кандидат, после которого
@@ -31242,22 +31279,43 @@ impl ControlClient {
                         if now < probe.deadline
                             && probe.https_witness.is_some()
                             && self.r2o_syn_probe_was_applied(probe)
-                            && let Some(target) = probe.https_witness.take()
-                            && let Ok(server) = target.endpoint.parse()
-                            && let Some(mut checked) =
-                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
-                            && let Some(text) = r2o_syn_probe_candidate_text(probe.candidate)
-                            && let Ok(plan_id) = r2o_controller::discovery::stable_plan_id_for_text(
-                                target.family,
-                                checked.shape,
-                                &text,
+                            && let Some(witness) = probe.https_witness.take()
+                            && let Ok(server) = witness.target.endpoint.parse()
+                            && let Some(mut checked) = DirectHttpsTarget::new(
+                                &witness.target.host,
+                                server,
+                                6,
+                                witness.target.shape,
                             )
                         {
-                            checked.initial_plan = Some(InitialHttpsPlan {
-                                candidate: probe.candidate,
-                                tcp_profile: target.tcp_profile(),
-                                plan_id,
-                            });
+                            let target = &witness.target;
+                            if witness.check_direct {
+                                checked.shape = control::r2o_link_shape_tcp_base(target.shape);
+                                checked.recover_tcp_profile = target.tcp_profile();
+                                println!(
+                                    "{} {server}: начальный план подтверждён, ответ не похож на TLS; проверяю прямое подключение",
+                                    target.host
+                                );
+                            } else {
+                                let Some(text) = r2o_syn_probe_candidate_text(probe.candidate)
+                                else {
+                                    continue;
+                                };
+                                let Ok(plan_id) =
+                                    r2o_controller::discovery::stable_plan_id_for_text(
+                                        target.family,
+                                        checked.shape,
+                                        &text,
+                                    )
+                                else {
+                                    continue;
+                                };
+                                checked.initial_plan = Some(InitialHttpsPlan {
+                                    candidate: probe.candidate,
+                                    tcp_profile: target.tcp_profile(),
+                                    plan_id,
+                                });
+                            }
                             direct_https.enqueue(checked, catalog, dns_wall_now);
                         }
                     }
@@ -32787,13 +32845,14 @@ impl ControlClient {
                                 };
                                 let updated = Arc::make_mut(catalog);
                                 match result {
-                                    HttpsCheckResult::Direct => {
-                                        binding.tcp_profile = target.recover_tcp_profile;
-                                        if binding.tcp_profile != control::TCP_PROFILE_UNKNOWN {
+                                    HttpsCheckResult::Direct(lease) => {
+                                        if let Some(lease) = lease {
+                                            binding.tcp_profile = target.recover_tcp_profile;
                                             if let Err(error) = self
                                                 .r2o_apply_verified_direct_initial(
                                                     &binding,
                                                     target.server,
+                                                    lease,
                                                 )
                                             {
                                                 eprintln!(
@@ -32801,7 +32860,11 @@ impl ControlClient {
                                                     binding.target
                                                 );
                                             }
-                                            initial_runtime_dirty = true;
+                                            if r2o_is_ech_shape(binding.shape) {
+                                                binding.tcp_profile = control::TCP_PROFILE_UNKNOWN;
+                                            } else {
+                                                initial_runtime_dirty = true;
+                                            }
                                         }
                                         updated.note_verified_direct(binding, target.server);
                                     }
@@ -33272,8 +33335,9 @@ impl ControlClient {
                             permit,
                         });
                     }
-                    if r2o_pending_quic_discovery.is_empty()
-                        && stun_pending.is_empty()
+                    if (direct_https.pending.front().is_some_and(|(target, _)| {
+                        target.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN
+                    }) || r2o_pending_quic_discovery.is_empty() && stun_pending.is_empty())
                         && let Some(worker) = quic_discovery.as_mut()
                     {
                         direct_https.dispatch(
@@ -35657,35 +35721,31 @@ impl ControlClient {
                         && let Some(target) = tcp_hello_names
                             .target_for_tcp_flow(&event.key, std::time::Instant::now())
                     {
-                        if event.server_hello && event.planned {
-                            if let Some(probe) = syn_probes.iter_mut().find(|probe| {
-                                probe.flow_key == event.key
-                                    && probe.host == target.endpoint
-                                    && !probe.rtc_only
-                            }) {
-                                probe.https_witness = Some(target);
-                            }
-                        } else if let Ok(server) = target.endpoint.parse()
-                            && let Some(mut checked) =
-                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
-                        {
-                            if event.server_hello {
-                                direct_https.enqueue(checked, catalog, dns_wall_now);
-                            } else if event.planned
+                        if event.planned {
+                            // Открытый HTTP вместо TLS требует своей прямой проверки после точного APPLIED.
+                            let check_direct = !event.server_hello
                                 && r2o_control_wire() == control::WireProfile::V48
                                 && event.first_record_type == b'H'
                                 && event.record_types == 0
-                                && event.bytes_after_client_hello >= 5
-                                && target.tcp_profile() != control::TCP_PROFILE_UNKNOWN
-                                && self
-                                    .r2o_executed_syn_probe(&event.key, &syn_probes)
-                                    .is_some_and(|probe| !probe.rtc_only)
+                                && target.tcp_profile() != control::TCP_PROFILE_UNKNOWN;
+                            if (event.server_hello || check_direct)
+                                && let Some(probe) = syn_probes.iter_mut().find(|probe| {
+                                    probe.flow_key == event.key
+                                        && probe.host == target.endpoint
+                                        && !probe.rtc_only
+                                })
                             {
-                                // Ответ похож на открытый HTTP в TLS-потоке. Прямой путь должен пройти свою проверку.
-                                checked.shape = control::r2o_link_shape_tcp_base(target.shape);
-                                checked.recover_tcp_profile = target.tcp_profile();
-                                direct_https.enqueue(checked, catalog, dns_wall_now);
+                                probe.https_witness = Some(R2oSynHttpsWitness {
+                                    target,
+                                    check_direct,
+                                });
                             }
+                        } else if event.server_hello
+                            && let Ok(server) = target.endpoint.parse()
+                            && let Some(checked) =
+                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
+                        {
+                            direct_https.enqueue(checked, catalog, dns_wall_now);
                         }
                     }
                     if let Some((worker, _, _, _)) = &mut discovery {
@@ -40316,6 +40376,7 @@ impl ControlClient {
         &mut self,
         binding: &Binding,
         endpoint: std::net::SocketAddr,
+        lease: std::time::Duration,
     ) -> Result<(), Box<dyn Error>> {
         let name = control::initial_tcp_plan_key(endpoint, binding.target.as_bytes())
             .ok_or("неверная область проверки прямого подключения")?;
@@ -40324,7 +40385,8 @@ impl ControlClient {
             6,
             binding.tcp_profile,
         );
-        let command = encode_set_bypass(&name, 6, shape, binding.family)?;
+        let command =
+            control::encode_set_direct_initial_bypass(&name, shape, binding.family, lease)?;
         let command = control_frame_with_area_id(&command, random_id()?)?;
         self.send_command(&command, control::COMMAND_SET_BYPASS)?;
         println!(

@@ -2131,6 +2131,27 @@ pub fn encode_set_bypass(
     encode_domain_area_key(COMMAND_SET_BYPASS, name, transport, shape, family)
 }
 
+pub fn encode_set_direct_initial_bypass(
+    name: &str,
+    shape: u8,
+    family: u8,
+    lease: std::time::Duration,
+) -> Result<Vec<u8>, &'static str> {
+    let seconds = lease.min(direct_initial_lease(shape)).as_secs() as u16;
+    if seconds == 0
+        || !valid_domain_area_context(6, shape, family)
+        || initial_tcp_plan_endpoint(name.as_bytes()).is_none()
+    {
+        return Err("недопустимая область прямой TLS-проверки");
+    }
+    let mut frame = start_frame(COMMAND_SET_BYPASS, 6 + name.len())?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[6, shape, family]);
+    frame.extend_from_slice(&seconds.to_be_bytes());
+    Ok(frame)
+}
+
 pub fn encode_delete_bypass(
     name: &str,
     transport: u8,

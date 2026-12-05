@@ -3362,7 +3362,11 @@ impl NamePlans {
         let Some(name_len) = body.first().copied().map(usize::from) else {
             return (false, control::ACK_BAD_ARGS);
         };
-        if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != name_len + 4 {
+        let context_end = name_len + 4;
+        if name_len == 0
+            || name_len > control::MAX_DNS_NAME_LEN
+            || !matches!(body.len().checked_sub(context_end), Some(0 | 2))
+        {
             return (false, control::ACK_BAD_ARGS);
         }
         let transport = body[1 + name_len];
@@ -3371,6 +3375,16 @@ impl NamePlans {
         let bytes = &body[1..1 + name_len];
         if let Some(name) = direct_initial_area_name(bytes, transport, shape, family) {
             let now = Instant::now();
+            let maximum = control::direct_initial_lease(shape);
+            let lease = body
+                .get(context_end..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map_or(maximum, |bytes| {
+                    Duration::from_secs(u64::from(u16::from_be_bytes(bytes))).min(maximum)
+                });
+            if lease.is_zero() {
+                return (false, control::ACK_BAD_ARGS);
+            }
             self.direct_initial.0.retain(|(_, expires)| *expires > now);
             let key = DomainAreaKey {
                 name,
@@ -3381,9 +3395,11 @@ impl NamePlans {
             let Some(slot) = self.direct_initial.reserve_slot(&key, 256) else {
                 return (false, control::ACK_NO_ROOM);
             };
-            self.direct_initial
-                .put(slot, key, now + control::direct_initial_lease(shape));
+            self.direct_initial.put(slot, key, now + lease);
             return (true, control::ACK_OK);
+        }
+        if body.len() != context_end {
+            return (false, control::ACK_BAD_ARGS);
         }
         let Some(name) = canonical_area_name(bytes) else {
             return (false, control::ACK_BAD_ARGS);
@@ -10220,7 +10236,9 @@ mod tests {
         );
 
         let direct = |shape, identifier| {
-            let bytes = control::encode_set_bypass(&key, 6, shape, 4).unwrap();
+            let bytes =
+                control::encode_set_direct_initial_bypass(&key, shape, 4, Duration::from_secs(30))
+                    .unwrap();
             let mut frame = control::read_frame(&mut bytes.as_slice()).unwrap();
             frame.body.extend_from_slice(&[identifier; 16]);
             frame
