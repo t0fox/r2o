@@ -2444,14 +2444,15 @@ fn signal_human(signal: &Signal) -> String {
         ttl_delta,
         tos,
         ipid,
+        packets,
         ..
     } = signal;
     match kind.as_str() {
         "rst" => {
             let diagnosis = if signal.rst_peer_mismatch {
-                "сброс до ответа TLS, защита отметила подозрительный TTL"
+                "TCP RST до ServerHello. Защита отметила подозрительный TTL"
             } else {
-                "ранний TCP RST до ответа TLS, источник не установлен"
+                "TCP RST до ServerHello. Источник сброса не установлен"
             };
             if *ttl == 0 {
                 diagnosis.into()
@@ -2464,19 +2465,25 @@ fn signal_human(signal: &Signal) -> String {
             }
         }
         "tls-before-response" => {
-            "TCP установлен, прямые повторы не получили корректного ответа на TLS ClientHello"
-                .into()
+            "TCP устанавливается. В повторных прямых пробах TLS-ответ на ClientHello отсутствовал или был некорректен".into()
         }
-        "volume" => format!("обрыв при передаче около {volume} КБ к серверу"),
-        "rx-volume" => format!("ответ сервера без сжатия стабильно оборвался около {volume} КБ"),
+        "volume" => format!("передача к серверу обрывается около {volume} КБ"),
+        "rx-volume" => {
+            if *packets > 0 {
+                format!("несжатый ответ сервера повторно обрывается около {volume} КБ. Измерено {packets} пакетов ответа")
+            } else {
+                format!("несжатый ответ сервера повторно обрывается около {volume} КБ")
+            }
+        }
         "rx-volume-wire" => {
-            format!("TLS-запись дважды оборвалась около {volume} КБ RX; меньший gzip дошёл")
+            format!("ответ сервера дважды остановился внутри TLS-записи около {volume} КБ. Меньший ответ со сжатием дошёл целиком")
         }
-        "silent" => "после TLS ClientHello ответ не виден".into(),
-        "repeat" => "клиент повторил TLS ClientHello".into(),
-        "код-5" => "TCP RST после начала прикладного обмена".into(),
-        "код-6" => "клиент повторил завершение TCP после обмена".into(),
-        "код-8" => "TCP-поток перестал продвигаться после начала обмена".into(),
+        "silent" => "после ClientHello не видно ответа сервера".into(),
+        "repeat" => "клиент повторил ClientHello, ответа сервера ещё не было видно".into(),
+        "код-5" => "TCP RST после начала обмена прикладными данными".into(),
+        "код-6" => "после обмена клиент повторял TCP FIN без видимого ответа".into(),
+        "код-7" => "QUIC-сервер сначала ответил, затем обратный поток остановился".into(),
+        "код-8" => "TCP-обмен начался, затем передача данных остановилась".into(),
         _ => kind.clone(),
     }
 }
@@ -2498,7 +2505,8 @@ mod tests {
             ttl_delta: 52,
             ..Signal::default()
         };
-        assert!(signal_human(&signal).contains("источник не установлен"));
+        assert!(signal_human(&signal).contains("Источник сброса не установлен"));
+        assert!(signal_human(&signal).contains("до ServerHello"));
         signal.rst_peer_mismatch = true;
         assert!(signal_human(&signal).contains("защита отметила подозрительный TTL"));
         assert!(signal_human(&signal).contains("разность с сервером +52"));
