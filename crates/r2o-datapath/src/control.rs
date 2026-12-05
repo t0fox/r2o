@@ -10219,21 +10219,24 @@ mod tests {
                 .is_none()
         );
 
-        let direct = control::encode_set_bypass(&key, 6, SHAPE_MODERN_TS, 4).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut direct.as_slice()).unwrap())
-                .ok
-        );
+        let direct = |shape, identifier| {
+            let bytes = control::encode_set_bypass(&key, 6, shape, 4).unwrap();
+            let mut frame = control::read_frame(&mut bytes.as_slice()).unwrap();
+            frame.body.extend_from_slice(&[identifier; 16]);
+            frame
+        };
+        assert!(plans.handle(&direct(control::SHAPE_ECH_TS, 1)).ok);
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
+        assert!(plans.handle(&direct(SHAPE_MODERN_TS, 2)).ok);
         assert!(plans.select(&packet).is_none());
         assert_eq!(plans.select(&ipv6).map(|plan| plan.id), Some([0x63; 16]));
-        plans.direct_initial.0[0].1 = Instant::now();
+        let position = plans
+            .direct_initial
+            .position((&key, 6, 4, SHAPE_MODERN_TS))
+            .unwrap();
+        plans.direct_initial.0[position].1 = Instant::now();
         assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut direct.as_slice()).unwrap())
-                .ok
-        );
+        assert!(plans.handle(&direct(SHAPE_MODERN_TS, 3)).ok);
 
         assert!(
             plans
