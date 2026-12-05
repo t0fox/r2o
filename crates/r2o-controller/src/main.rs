@@ -14083,6 +14083,7 @@ struct InitialHttpsPlan {
 #[cfg(unix)]
 enum HttpsCheckResult {
     Direct(Option<std::time::Duration>),
+    InitialRedirect(std::time::Duration),
     Initial(InitialHttpsProof),
     Inconclusive,
 }
@@ -14225,9 +14226,10 @@ impl DirectHttpsTarget {
         Some(InitialHttpsProof { text, completion })
     }
 
-    fn verify_direct(&self, mark: u32, recovery_lease: &mut Option<std::time::Duration>) -> bool {
+    fn verify_direct(&self, mark: u32) -> HttpsCheckResult {
         let timeout = R2O_DISCOVERY_DIRECT_HTTP_TIME;
         if self.transport == 6 {
+            let mut recovery_lease = None;
             let mut options = r2o_controller::fetch::FetchOptions {
                 name: self.host.clone(),
                 ip: Some(self.server.ip()),
@@ -14253,7 +14255,7 @@ impl DirectHttpsTarget {
                             "{} {}: DNS не подтвердил форму ECH GREASE для прямого подключения",
                             self.host, self.server
                         );
-                        return false;
+                        return HttpsCheckResult::Inconclusive;
                     };
                     lease = lease.min(ttl);
                 }
@@ -14272,7 +14274,7 @@ impl DirectHttpsTarget {
                         "{} {}: прямое TCP-подключение не установлено",
                         self.host, self.server
                     );
-                    return false;
+                    return HttpsCheckResult::Inconclusive;
                 };
                 options.deadline = timeout.saturating_sub(started.elapsed());
                 let verified = r2o_controller::fetch::verify_direct_https_stream_with_grease(
@@ -14280,7 +14282,7 @@ impl DirectHttpsTarget {
                 );
                 let remaining_lease = lease.saturating_sub(started.elapsed());
                 if remaining_lease.as_secs() == 0 {
-                    return false;
+                    return HttpsCheckResult::Inconclusive;
                 }
                 println!(
                     "{} {}: прямая HTTPS-проверка после начального плана, HTTP={}, ошибка={}",
@@ -14289,17 +14291,30 @@ impl DirectHttpsTarget {
                     verified.as_ref().map_or(0, |result| result.status),
                     verified.as_ref().err().map_or("-", String::as_str)
                 );
-                *recovery_lease = Some(remaining_lease);
+                recovery_lease = Some(remaining_lease);
                 verified
             };
-            result.is_ok_and(|fetch| {
-                fetch.address == self.server
-                    && fetch.peer_name_ok == Some(true)
-                    && fetch.tls == Some(if options.tls12 { "1.2" } else { "1.3" })
-                    && !fetch.cloudflare_challenge
-                    && fetch.body_bytes > 0
-                    && r2o_controller::fetch::r2o_fetch_result_is_direct_complete(&fetch)
-            })
+            let Ok(fetch) = result else {
+                return HttpsCheckResult::Inconclusive;
+            };
+            if fetch.address != self.server
+                || fetch.peer_name_ok != Some(true)
+                || fetch.tls != Some(if options.tls12 { "1.2" } else { "1.3" })
+                || fetch.cloudflare_challenge
+            {
+                return HttpsCheckResult::Inconclusive;
+            }
+            if fetch.body_bytes > 0
+                && r2o_controller::fetch::r2o_fetch_result_is_direct_complete(&fetch)
+            {
+                HttpsCheckResult::Direct(recovery_lease)
+            } else if let Some(lease) = recovery_lease
+                && r2o_controller::fetch::r2o_fetch_result_origin_redirected(&fetch)
+            {
+                HttpsCheckResult::InitialRedirect(lease)
+            } else {
+                HttpsCheckResult::Inconclusive
+            }
         } else {
             let Ok((socket, true)) =
                 r2o_controller::r2o_quic_http3::r2o_quic_http3_udp_socket_fresh(
@@ -14307,13 +14322,13 @@ impl DirectHttpsTarget {
                     Some(mark),
                 )
             else {
-                return false;
+                return HttpsCheckResult::Inconclusive;
             };
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             else {
-                return false;
+                return HttpsCheckResult::Inconclusive;
             };
             let result = runtime.block_on(r2o_controller::r2o_quic_http3::verify_direct_http3(
                 socket,
@@ -14322,9 +14337,14 @@ impl DirectHttpsTarget {
                 "/",
                 timeout,
             ));
-            result.peer_name_status() == 1
+            if result.peer_name_status() == 1
                 && result.body_bytes > 0
                 && result.verified_application_response()
+            {
+                HttpsCheckResult::Direct(None)
+            } else {
+                HttpsCheckResult::Inconclusive
+            }
         }
     }
 }
@@ -14576,7 +14596,6 @@ impl R2oQuicDiscoveryWorker {
                             continue;
                         }
                         R2oNetworkDiscoveryJob::Direct(target, mark, _permit) => {
-                            let mut lease = None;
                             let result = if let Some(initial) = &target.initial_plan {
                                 target
                                     .verify_initial(initial, mark, &worker_commands)
@@ -14584,10 +14603,8 @@ impl R2oQuicDiscoveryWorker {
                                         HttpsCheckResult::Inconclusive,
                                         HttpsCheckResult::Initial,
                                     )
-                            } else if target.verify_direct(mark, &mut lease) {
-                                HttpsCheckResult::Direct(lease)
                             } else {
-                                HttpsCheckResult::Inconclusive
+                                target.verify_direct(mark)
                             };
                             if address_sender
                                 .send(AddressDiscoveryOutcome::Direct(target, result))
@@ -32918,6 +32935,20 @@ impl ControlClient {
                                     probe_path: "/".into(),
                                     ..Binding::default()
                                 };
+                                if let HttpsCheckResult::InitialRedirect(lease) = result {
+                                    binding.tcp_profile = target.recover_tcp_profile;
+                                    if let Err(error) = self.r2o_apply_verified_direct_initial(
+                                        &binding,
+                                        target.server,
+                                        lease,
+                                    ) {
+                                        eprintln!(
+                                            "Прямое перенаправление {}: не удалось отключить начальный план: {error}",
+                                            binding.target
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let updated = Arc::make_mut(catalog);
                                 match result {
                                     HttpsCheckResult::Direct(lease) => {
@@ -32980,7 +33011,8 @@ impl ControlClient {
                                         }
                                         initial_runtime_dirty |= runtime;
                                     }
-                                    HttpsCheckResult::Inconclusive => unreachable!(),
+                                    HttpsCheckResult::Inconclusive
+                                    | HttpsCheckResult::InitialRedirect(_) => unreachable!(),
                                 }
                                 persistence.mark_dirty();
                                 persistence.publish(catalog);

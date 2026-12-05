@@ -914,6 +914,13 @@ pub fn r2o_fetch_result_origin_responded(result: &FetchResult) -> bool {
         )
 }
 
+/// Полное перенаправление проверяет первый HTTPS-узел без проверки цели перехода.
+pub fn r2o_fetch_result_origin_redirected(result: &FetchResult) -> bool {
+    !result.cloudflare_challenge
+        && r2o_fetch_result_origin_responded(result)
+        && r2o_fetch_external_https_redirect(result.status, result.location.as_bytes())
+}
+
 /// Проверяет, можно ли сохранить ресурсы ответа как подсказки планировщика.
 pub fn r2o_fetch_result_can_remember_resources(result: &FetchResult) -> bool {
     (200..300).contains(&result.status)
@@ -5674,6 +5681,24 @@ mod tests {
             budget_note: None,
             r2o_resources: Vec::new(),
         }
+    }
+
+    #[test]
+    fn полный_редирект_подтверждает_исходный_https_узел() {
+        let mut result =
+            response_for_classification(302, R2oFetchHttpOutcome::Neutral, true, false);
+        result.peer_name_ok = Some(true);
+        result.location = "https://next.example.com/".into();
+        assert!(r2o_fetch_result_origin_redirected(&result));
+        assert!(!r2o_fetch_result_is_direct_complete(&result));
+        result.complete = false;
+        assert!(!r2o_fetch_result_origin_redirected(&result));
+        result.complete = true;
+        result.http_outcome = R2oFetchHttpOutcome::Blocked;
+        assert!(!r2o_fetch_result_origin_redirected(&result));
+        result.http_outcome = R2oFetchHttpOutcome::Neutral;
+        result.peer_name_ok = Some(false);
+        assert!(!r2o_fetch_result_origin_redirected(&result));
     }
 
     #[test]
