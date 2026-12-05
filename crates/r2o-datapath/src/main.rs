@@ -3985,23 +3985,12 @@ mod app {
                                 let decision = if packet_mode == RuntimeMode::Observe {
                                     PacketDecision::Accept
                                 } else {
-                                    let syn_timestamps = (!controller_probe
-                                        && name_plans.has_tcp_initial_scope())
-                                    .then(|| {
-                                        tcp_sessions
-                                            .r2o_client_offers_tcp_timestamps_for_packet(&packet)
-                                    })
-                                    .flatten();
-                                    let selected = name_plans.select_with_flow_context(
+                                    let selected = r2o_select_assembled_plan(
+                                        &name_plans,
+                                        &tcp_sessions,
                                         &packet,
-                                        None,
                                         queue_hook,
                                         controller_probe,
-                                        queue_hook
-                                            == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT),
-                                        None,
-                                        None,
-                                        syn_timestamps,
                                     );
                                     let selected_plan = selected.map_or(&plan, SelectedPlan::plan);
                                     let tcp_syn_ack_seen =
@@ -4123,13 +4112,14 @@ mod app {
                                 let decision = if packet_mode == RuntimeMode::Observe {
                                     PacketDecision::Accept
                                 } else {
-                                    let selected = name_plans.select_with_quic_host_at_hook_probe(
+                                    let selected = r2o_select_assembled_plan(
+                                        &name_plans,
+                                        &tcp_sessions,
                                         &packet,
-                                        None,
                                         queue_hook,
                                         controller_probe,
                                     );
-                                    let selected_plan = selected.unwrap_or(&plan);
+                                    let selected_plan = selected.map_or(&plan, SelectedPlan::plan);
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
                                     let mut conntrack_packet = R2oConntrackPacket::new(&packet);
@@ -6861,6 +6851,28 @@ mod app {
 
     fn r2o_is_controller_probe(mark: Option<u32>, probe_mark: u32) -> bool {
         probe_mark != 0 && mark == Some(probe_mark)
+    }
+
+    fn r2o_select_assembled_plan<'a>(
+        plans: &'a NamePlans,
+        sessions: &TcpSessions,
+        packet: &[u8],
+        hook: Option<u8>,
+        controller_probe: bool,
+    ) -> Option<SelectedPlan<'a>> {
+        let syn_timestamps = (!controller_probe && plans.has_tcp_initial_scope())
+            .then(|| sessions.r2o_client_offers_tcp_timestamps_for_packet(packet))
+            .flatten();
+        plans.select_with_flow_context(
+            packet,
+            None,
+            hook,
+            controller_probe,
+            hook == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT),
+            None,
+            None,
+            syn_timestamps,
+        )
     }
 
     fn r2o_inline_hold_allowed(

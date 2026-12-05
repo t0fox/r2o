@@ -40601,8 +40601,9 @@ impl ControlClient {
         let command = control_frame_with_area_id(&command, random_id()?)?;
         self.send_command(&command, control::COMMAND_SET_BYPASS)?;
         println!(
-            "{} {endpoint}: прямой TLS проверен, начальный план временно пропущен",
-            binding.target
+            "{} {endpoint}: прямой TLS проверен, начальный план временно пропущен на {} с",
+            binding.target,
+            lease.as_secs(),
         );
         Ok(())
     }
