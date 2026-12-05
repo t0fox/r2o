@@ -10676,29 +10676,42 @@ fn r2o_catalog_plan_id(text: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum R2oConfirmedProof {
+    VerifiedBy(u8),
+    InitialRecipe,
+}
+
 /// C `t->ver.replay_proof` / `handshake_proof`: чем именно подтверждён
 /// кандидат. Эти признаки живут в результате зонда рабочего потока, а запись
 /// привязки идёт в главном; переносим их по цели тем же приёмом, что
 /// `R2oDiscoveryMeta`.
 #[cfg(unix)]
 fn r2o_confirmed_proof_map()
--> &'static std::sync::Mutex<HashMap<r2o_controller::discovery::DiscoveryTarget, u8>> {
+-> &'static std::sync::Mutex<HashMap<r2o_controller::discovery::DiscoveryTarget, R2oConfirmedProof>>
+{
     static PROOF: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<r2o_controller::discovery::DiscoveryTarget, u8>>,
+        std::sync::Mutex<HashMap<r2o_controller::discovery::DiscoveryTarget, R2oConfirmedProof>>,
     > = std::sync::OnceLock::new();
     PROOF.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 #[cfg(unix)]
-fn r2o_confirmed_proof_set(target: &r2o_controller::discovery::DiscoveryTarget, verified_by: u8) {
+fn r2o_confirmed_proof_set(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    proof: R2oConfirmedProof,
+) {
     r2o_confirmed_proof_map()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(target.clone(), verified_by);
+        .insert(target.clone(), proof);
 }
 
 #[cfg(unix)]
-fn r2o_confirmed_proof_take(target: &r2o_controller::discovery::DiscoveryTarget) -> Option<u8> {
+fn r2o_confirmed_proof_take(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> Option<R2oConfirmedProof> {
     r2o_confirmed_proof_map()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10807,7 +10820,7 @@ fn r2o_confirm_discovery_outcome(
     {
         // Сохранённая привязка получает уровень подтверждения из результата пробы.
         if outcome.plan_text.is_some() {
-            r2o_confirmed_proof_set(&outcome.target, verified_by);
+            r2o_confirmed_proof_set(&outcome.target, R2oConfirmedProof::VerifiedBy(verified_by));
         } else {
             r2o_confirmed_proof_forget(&outcome.target);
         }
@@ -11338,6 +11351,7 @@ fn r2o_family_recovery_sibling_trial(
                 confirm_mark,
                 commands,
                 probe_deadline,
+                None,
             ) {
                 Ok(true) => {
                     if ech && let Ok(fetch) = &mut result {
@@ -11396,7 +11410,7 @@ fn r2o_collect_family_trial_events(
 #[derive(Clone, Copy)]
 enum R2oFamilyTrialBudget<'a> {
     Standalone,
-    Discovery(std::time::Instant),
+    Discovery(std::time::Instant, Option<bool>),
     Transfer(std::time::Instant),
     RtcTransfer(std::time::Instant, R2oRtcProbe),
     Initial(std::time::Instant, &'a std::cell::Cell<Option<[u8; 16]>>),
@@ -11450,9 +11464,13 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         _ => None,
     };
     let initial = initial_path.is_some();
+    let recipe_timestamps = match budget {
+        R2oFamilyTrialBudget::Discovery(_, timestamps) => timestamps,
+        _ => None,
+    };
     let probe_deadline = match budget {
         R2oFamilyTrialBudget::Standalone => None,
-        R2oFamilyTrialBudget::Discovery(deadline)
+        R2oFamilyTrialBudget::Discovery(deadline, _)
         | R2oFamilyTrialBudget::Transfer(deadline)
         | R2oFamilyTrialBudget::RtcTransfer(deadline, _)
         | R2oFamilyTrialBudget::Initial(deadline, _) => Some(deadline),
@@ -11478,7 +11496,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let phase_budget = || r2o_controller::fetch::R2oFetchPhaseBudget {
             timeout: remaining(step_timeout),
             deadline: match budget {
-                R2oFamilyTrialBudget::Discovery(deadline)
+                R2oFamilyTrialBudget::Discovery(deadline, _)
                 | R2oFamilyTrialBudget::RtcTransfer(deadline, _) => Some(deadline),
                 _ => None,
             },
@@ -11560,7 +11578,9 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let _trial_settle = R2oDnsTrialSettleGuard::new(target);
         // Профиль начального плана задан опцией исходного SYN. Согласие
         // сервера на timestamps проверочному соединению не требуется.
-        let timestamps = has_timestamp.filter(|_| initial).map_or(-1, i8::from);
+        let timestamps = recipe_timestamps
+            .or(has_timestamp.filter(|_| initial))
+            .map_or(-1, i8::from);
         let connected =
             bound.connect_with_timestamps(destination, remaining(step_timeout), timestamps);
         let connect_timeout = connected
@@ -11570,6 +11590,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let mut transport_established = false;
         let mut socket_hold = None;
         let mut initial_flow = None;
+        let mut recipe_flow = None;
         let captured_non_http_alpn = (allow_non_http_alpn && !is_dns)
             .then(|| {
                 client_hello.and_then(r2o_controller::r2o_tls::r2o_tls_client_hello_non_http_alpn)
@@ -11586,6 +11607,9 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 transport_established = true;
                 if initial {
                     initial_flow = Some(r2o_ask_flow_key(local_ip, local_port, destination));
+                }
+                if recipe_timestamps.is_some() {
+                    recipe_flow = Some(r2o_ask_flow_key(local_ip, local_port, destination));
                 }
                 match stream.try_clone() {
                     Err(error) => Err(format!("не удалось удержать сокет до APPLIED: {error}")),
@@ -11747,8 +11771,8 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 fetch.is_some_and(|result| result.complete),
             );
         }
-        let refusal = refusal.or_else(take_refusal);
-        drop(socket_hold);
+        let last_refusal = socket_hold.and_then(R2oFamilyProbeSocket::finish);
+        let refusal = refusal.or(last_refusal);
         let mut events = events?;
         events.extend(delete_result?);
         // C `ver_unsent_early`: отказ может прийти раньше сетевого результата.
@@ -11783,14 +11807,15 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 local_port,
                 candidate.plan_id,
                 trial_id,
-            ) && (!initial
-                || initial_flow == Some(event.key)
-                    && event.execution_id != 0
-                    && event.plan_id == candidate.plan_id
-                    && event.binding.is_known()
-                    && event.binding.temporary
-                    && event.binding.family == target.family
-                    && event.binding.shape == 0)
+            ) && recipe_flow.is_none_or(|flow| flow == event.key)
+                && (!initial
+                    || initial_flow == Some(event.key)
+                        && event.execution_id != 0
+                        && event.plan_id == candidate.plan_id
+                        && event.binding.is_known()
+                        && event.binding.temporary
+                        && event.binding.family == target.family
+                        && event.binding.shape == 0)
                 && (candidate.order_input.is_none()
                     || event.execution_id != 0
                         && event.binding.temporary
@@ -11844,6 +11869,7 @@ struct R2oCandidateTrialPolicy<'a> {
     cancel: &'a AtomicBool,
     deadline: std::time::Instant,
     retries: bool,
+    recipe_timestamps: Option<bool>,
 }
 
 #[cfg(unix)]
@@ -11853,6 +11879,7 @@ impl<'a> R2oCandidateTrialPolicy<'a> {
             cancel,
             deadline,
             retries: true,
+            recipe_timestamps: None,
         }
     }
 
@@ -12646,7 +12673,7 @@ fn r2o_run_discovery_candidate_trial_with_progress(
     let mut bare_retries = 0;
     let mut arm_retries = 0;
     let mut ech_resolver = r2o_controller::ech::R2oEchProbeResolver::default();
-    let (result, applied, _, evidence) = r2o_repeat_candidate_trials(
+    let (result, applied, _, mut evidence) = r2o_repeat_candidate_trials(
         max_retries,
         || {
             // A partial layered RX exchange finishes without a ClientHello
@@ -12702,7 +12729,10 @@ fn r2o_run_discovery_candidate_trial_with_progress(
                                     wire_len,
                                     packet_budget,
                                     encoding,
-                                    R2oFamilyTrialBudget::Discovery(policy.deadline),
+                                    R2oFamilyTrialBudget::Discovery(
+                                        policy.deadline,
+                                        policy.recipe_timestamps,
+                                    ),
                                 )
                             }
                             Err(error) => (Err(error), false, false, false),
@@ -12812,9 +12842,15 @@ fn r2o_run_discovery_candidate_trial_with_progress(
             confirm_mark,
             commands,
             Some(policy.deadline),
+            policy.recipe_timestamps,
         )
         .unwrap_or(false);
         attempts.set(attempts.get() + 1);
+        if policy.recipe_timestamps.is_some()
+            && let Some(counter) = dropped_events
+        {
+            evidence.dropped_after = counter.load(Ordering::Relaxed) as u32;
+        }
         progress(
             attempts.get(),
             usize::from(max_retries) + 2,
@@ -13092,6 +13128,26 @@ fn r2o_recipe_from_measured(
     let hello = hello?;
     r2o_controller::tcp_order::Experiment::from_measured(target, hello, text, send_cap)?
         .recipe(order)
+}
+
+#[cfg(unix)]
+fn r2o_initial_recipe_profile(target: &r2o_controller::discovery::DiscoveryTarget) -> Option<bool> {
+    if r2o_control_wire() != control::WireProfile::V48
+        || !matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
+        || target.address_key().is_some()
+    {
+        return None;
+    }
+    let endpoint: std::net::SocketAddr = target.endpoint.parse().ok()?;
+    if !matches!(target.family, 4 | 6) || endpoint.is_ipv4() != (target.family == 4) {
+        return None;
+    }
+    control::initial_tcp_plan_key(endpoint, target.host.as_bytes())?;
+    match target.tcp_profile() {
+        control::TCP_PROFILE_TS => Some(true),
+        control::TCP_PROFILE_NO_TS => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -13472,6 +13528,7 @@ fn r2o_discovery_client_shape_trial(
     confirm_mark: Option<u32>,
     commands: &dyn HttpSearchCommandSink,
     probe_deadline: Option<std::time::Instant>,
+    recipe_timestamps: Option<bool>,
 ) -> Result<bool, String> {
     let remaining = |limit| r2o_probe_time_left(probe_deadline, limit);
     if target.address_key().is_some() {
@@ -13541,9 +13598,10 @@ fn r2o_discovery_client_shape_trial(
     }
 
     let mut socket_hold = None;
-    let send_result = match bound.connect(
+    let send_result = match bound.connect_with_timestamps(
         destination,
         remaining(r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT),
+        recipe_timestamps.map_or(-1, i8::from),
     ) {
         Ok((mut stream, local_ip, connected_port, _)) if connected_port == local_port => {
             match stream.try_clone() {
@@ -13597,8 +13655,11 @@ fn r2o_discovery_client_shape_trial(
             deadline,
             reply,
         });
-    let refused = refusal.or_else(take_refusal).is_some();
-    drop(socket_hold);
+    let measured_flow = socket_hold
+        .as_ref()
+        .and_then(|held| held.key.map(|key| key.flow));
+    let last_refusal = socket_hold.and_then(R2oFamilyProbeSocket::finish);
+    let refused = refusal.or(last_refusal).is_some();
     if refused {
         delete_result?;
         return Ok(false);
@@ -13609,7 +13670,14 @@ fn r2o_discovery_client_shape_trial(
     Ok(replay_finished_in_time
         && server_hello
         && events.iter().any(|event| {
-            r2o_family_applied_flow_matches(event, target, local_port, candidate.plan_id, trial_id)
+            (recipe_timestamps.is_none() || measured_flow == Some(event.key))
+                && r2o_family_applied_flow_matches(
+                    event,
+                    target,
+                    local_port,
+                    candidate.plan_id,
+                    trial_id,
+                )
         }))
 }
 
@@ -14278,6 +14346,18 @@ impl DirectHttpsTarget {
         if !verified {
             return None;
         }
+        // Нулевой начальный кандидат собирается штатным генератором очереди TLS 1.3.
+        // Для следующей цели этот номер только подсказывает пробу с её ClientHello.
+        let recipe = if initial.candidate == 0 && self.shape == SHAPE_MODERN && path.get().is_some()
+        {
+            r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(
+                r2o_controller::r2o_fallback::COLD_TLS_BURST_ARM,
+                PlanFamily::classify(&text),
+            )
+            .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
+        } else {
+            None
+        };
         let completion = discovery_outcomes::Completion::for_candidate(
             discovery_outcomes::Observation {
                 scope: path.get().map(|path| discovery_outcomes::ProbeScope {
@@ -14299,7 +14379,8 @@ impl DirectHttpsTarget {
             &target,
             self.shape,
         )
-        .with_tls_mode(Some(discovery_outcomes::TlsEvidenceMode::Plain));
+        .with_tls_mode(Some(discovery_outcomes::TlsEvidenceMode::Plain))
+        .with_recipe(recipe);
         Some(InitialHttpsProof { text, completion })
     }
 
@@ -22023,8 +22104,17 @@ impl DiscoveryWorker {
             let mut first_own_batch = own_batches
                 .as_mut()
                 .map(r2o_controller::discovery::OwnFirstBatches::next_batch);
+            let recipe_timestamps = (learn_tls
+                && client_hello.is_some()
+                && probe_scope.is_some()
+                && r2o_recipe_prefilter(&outcomes, &target, true).is_none())
+            .then(|| r2o_initial_recipe_profile(&target))
+            .flatten();
+            let early_recipe_available = recipe_timestamps.is_some();
+            let mut tried_early_recipe = None;
             if candidate_catalog.is_some()
                 && (early_plan.is_some()
+                    || early_recipe_available
                     || first_own_batch
                         .as_ref()
                         .is_some_and(|batch| !batch.is_empty()))
@@ -22371,19 +22461,70 @@ group_block_proven: false,
                             }
                         }
                     }
-                    if let Some((candidate, source, queue_arm)) = early_plan
-                        && !cancel.load(Ordering::Relaxed)
-                        && r2o_discovery_trial_time_available(runner_started.elapsed())
-                        && R2O_DISCOVERY_PROBE_CAP
-                            .saturating_sub(base_probes.saturating_add(own_probes))
+                    let early_recipe = if early_recipe_available
+                        && base_block_proven
+                        && own_trial_policy.active()
+                        && search_probe_cap.saturating_sub(base_probes.saturating_add(own_probes))
                             >= 2
                     {
+                        let route_started = std::time::Instant::now();
+                        begin_attempt().and_then(|scope| {
+                            let route_duration = route_started.elapsed();
+                            let send_cap = runner_send_cap.load(Ordering::Relaxed);
+                            let mut queue = r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(&own_tried);
+                            let mut outcomes = outcomes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let (recipe, text) = outcomes.preferred_generated_with(
+                                Some(scope),
+                                target_key(),
+                                r2o_outcome_wall_time(),
+                                |recipe| queue.prefer(recipe.generated()?, target.shape, send_cap),
+                            ).ok()?;
+                            let trace = recipe_use::Selection::lookup(
+                                Ok(recipe), outcomes.recipe_diagnostics(), route_duration,
+                            );
+                            Some((text, "рецепт перебора из истории", None, Some((recipe, scope, trace))))
+                        })
+                    } else {
+                        None
+                    };
+                    for (candidate, source, queue_arm, learned) in
+                        early_recipe.into_iter().chain(early_plan.map(
+                            |(candidate, source, queue_arm)| (candidate, source, queue_arm, None),
+                        ))
+                    {
+                        let is_learned = learned.is_some();
+                        let cap = if is_learned {
+                            search_probe_cap
+                        } else {
+                            R2O_DISCOVERY_PROBE_CAP
+                        };
+                        if cancel.load(Ordering::Relaxed)
+                            || !r2o_discovery_trial_time_available(runner_started.elapsed())
+                            || cap.saturating_sub(base_probes.saturating_add(own_probes)) < 2
+                        {
+                            break;
+                        }
+                        let key = r2o_controller::r2o_fallback::tried_key(&candidate);
+                        if !is_learned
+                            && tried_early_recipe.is_some_and(|(_, _, attempted)| key == attempted)
+                        {
+                            continue;
+                        }
+                        if let Some((_, _, trace)) = learned {
+                            note_selection(recipe_use::Path::Generated, trace);
+                        }
                         runner_searches
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .update(
                                 &target,
-                                "проверяем выведенный план",
+                                if is_learned {
+                                    "проверяем рецепт синтеза"
+                                } else {
+                                    "проверяем выведенный план"
+                                },
                                 1,
                                 base_probes.saturating_add(own_probes),
                                 &r2o_discovery_plan_candidate(&candidate),
@@ -22397,14 +22538,24 @@ group_block_proven: false,
                             "проверяется на пробном потоке",
                             "ожидается точное подтверждение datapath",
                         );
-                        let route_before = begin_attempt();
+                        let route_before =
+                            learned.map_or_else(begin_attempt, |(_, scope, _)| Some(scope));
+                        let single = queue_arm.is_some() || is_learned;
+                        let policy = if is_learned {
+                            R2oCandidateTrialPolicy {
+                                recipe_timestamps,
+                                ..own_trial_policy
+                            }
+                        } else {
+                            trial_policy
+                        };
                         let attempt_started = std::time::Instant::now();
                         let R2oCandidateTrial {
                             result,
                             applied,
                             probes: attempts,
                             evidence,
-                        } = r2o_run_discovery_candidate_trial_with_retries(
+                        } = r2o_run_discovery_candidate_trial_with_progress(
                             &target,
                             &candidate,
                             &probe_path,
@@ -22413,24 +22564,25 @@ group_block_proven: false,
                             &commands,
                             client_hello.as_deref(),
                             client_has_tcp_timestamps,
+                            false,
                             None,
                             &runner_resource_memory,
                             2,
                             None,
                             r2o_controller::fetch::r2o_verification_encoding(&probe_path),
-                            if queue_arm.is_some() {
-                                trial_policy.single()
-                            } else {
-                                trial_policy
-                            },
+                            false,
+                            if single { policy.single() } else { policy },
+                            !is_learned,
+                            is_learned.then_some(dropped_events.as_ref()),
+                            &mut |_, _, _, _| {},
                         );
                         let id = r2o_catalog_plan_id(&candidate)
                             .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
-                        let recipe = queue_arm.filter(|_| learn_tls && route_before.is_some()).and_then(|arm| {
+                        let recipe = learned.map(|(recipe, _, _)| recipe).or_else(|| queue_arm.filter(|_| learn_tls && route_before.is_some()).and_then(|arm| {
                             r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake)
                                 .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
-                        });
-                        record_attempt(
+                        }));
+                        let result_scope = record_attempt(
                             &id,
                             &candidate,
                             &result,
@@ -22443,22 +22595,47 @@ group_block_proven: false,
                             true,
                         );
                         own_probes = own_probes.saturating_add(attempts);
-                        let early_result = queue_arm.map(|_| {
-                            r2o_discovery_attempt_result(
+                        let recipe_trial = single.then(|| {
+                            r2o_recipe_trial_result(
                                 &result,
                                 applied,
                                 evidence,
-                                trial_policy.active(),
+                                attempts,
+                                attempt_started.elapsed(),
+                                policy.active(),
                             )
                         });
+                        let early_result = recipe_trial.map(|trial| trial.outcome);
                         let verified = match early_result {
                             None => {
                                 r2o_discovery_trial_decision(&target, &result, applied)
                                     == R2oFamilyRecoveryDecision::Verified
                             }
-                            Some(ResultKind::Application) => true,
+                            Some(ResultKind::Application) => {
+                                !is_learned
+                                    || (result_scope == route_before
+                                        && attempts == 2
+                                        && result.as_ref().is_ok_and(r2o_named_https_verified))
+                            }
                             _ => false,
                         };
+                        if let Some((recipe, scope, _)) = learned {
+                            tried_early_recipe = Some((recipe, scope, key));
+                            if result_scope != route_before {
+                                seed_whole = None;
+                            }
+                            if result_scope == route_before
+                                && early_result == Some(ResultKind::Rejected)
+                            {
+                                own_tried.push(key);
+                            }
+                        }
+                        let stop_for_http = is_learned
+                            && result.as_ref().is_ok_and(|fetch| {
+                                fetch.cloudflare_challenge
+                                    || fetch.http_outcome
+                                        == r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
+                            });
                         if verified && r2o_budget_mark_from_result(&result) != R2O_CAT_BUDGET_CUT {
                             let verify = r2o_discovery_verify_snapshot(
                                 &result,
@@ -22476,8 +22653,10 @@ group_block_proven: false,
                                         None => "разрез Geneva подтверждён HTTPS и точным APPLIED"
                                             .into(),
                                     },
-                                    group_block_proven: base_block_proven && queue_arm.is_none(),
-                                    volume_fingerprint: baseline_diagnosis,
+                                    group_block_proven: base_block_proven
+                                        && queue_arm.is_none()
+                                        && !is_learned,
+                                    volume_fingerprint: baseline_diagnosis.clone(),
                                     ..r2o_own_first_exhausted_outcome(target.clone())
                                 },
                                 result,
@@ -22485,6 +22664,19 @@ group_block_proven: false,
                                 &runner_searches,
                             );
                             if outcome.plan_text.is_some() {
+                                if is_learned {
+                                    r2o_confirmed_proof_set(
+                                        &target,
+                                        R2oConfirmedProof::InitialRecipe,
+                                    );
+                                }
+                                if let Some(mut trial) = recipe_trial.filter(|_| is_learned) {
+                                    trial.returned_plan = true;
+                                    note_recipe(
+                                        recipe_use::Path::Generated,
+                                        R2oRecipeProgress::Trial(trial),
+                                    );
+                                }
                                 if let Some(search) = runner_searches
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -22495,6 +22687,20 @@ group_block_proven: false,
                                 }
                                 return outcome;
                             }
+                        }
+                        if let Some(trial) = recipe_trial.filter(|_| is_learned) {
+                            note_recipe(
+                                recipe_use::Path::Generated,
+                                R2oRecipeProgress::Trial(trial),
+                            );
+                        }
+                        if stop_for_http {
+                            return DiscoveryOutcome {
+                                detail: "ранняя проверка рецепта остановилась на ограничении HTTP"
+                                    .into(),
+                                retry_after: Some(R2O_DISCOVERY_CHALLENGE_RETRY),
+                                ..r2o_own_first_exhausted_outcome(target)
+                            };
                         }
                     }
                 }
@@ -23640,6 +23846,11 @@ group_block_proven: false,
                                 target_key(),
                                 r2o_outcome_wall_time(),
                                 |recipe| {
+                                    if tried_early_recipe.is_some_and(|(tested, path, _)| {
+                                        recipe == tested && scope == path
+                                    }) {
+                                        return None;
+                                    }
                                     fallback_queue.prefer(
                                         recipe.generated()?,
                                         target.shape,
@@ -28482,7 +28693,10 @@ fn r2o_discovery_volume_recovery(
             outcome.group_block_proven = false;
             outcome.volume_fingerprint = Some(observed_fingerprint);
             outcome.retry_after = None;
-            r2o_confirmed_proof_set(target, r2o_confirmed_verified_by(&trial.result));
+            r2o_confirmed_proof_set(
+                target,
+                R2oConfirmedProof::VerifiedBy(r2o_confirmed_verified_by(&trial.result)),
+            );
             outcome.detail.push_str(
                 "; изменение границы записи TLS подтверждено точным APPLIED и полным HTTPS-ответом",
             );
@@ -35554,6 +35768,50 @@ impl ControlClient {
                         if let Some(target) = tcp_hello_names.target_for_tcp_flow(&refused.key, now)
                         {
                             if let Some((worker, catalog, catalog_path, _)) = &mut discovery {
+                                let wall_now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs()
+                                    as i64;
+                                let retired_initial = if let Some(binding) = refused.binding
+                                    && refused.execution_id == Some(0)
+                                {
+                                    let pending = queued_catalog_confirmation
+                                        .as_ref()
+                                        .into_iter()
+                                        .chain(catalog_sync.as_ref().and_then(|cursor| {
+                                            cursor
+                                                .binding
+                                                .as_ref()
+                                                .map(|pending| &pending.confirmation)
+                                        }))
+                                        .any(|confirmation| {
+                                            confirmation.scope == CatalogConfirmationScope::Initial
+                                                && confirmation.target == target
+                                                && confirmation.wire_id == refused.plan_id
+                                        });
+                                    if pending
+                                        || !self.r2o_remove_failed_initial_binding(
+                                            &target,
+                                            &refused.plan_id,
+                                            binding,
+                                            catalog,
+                                            wall_now,
+                                        )
+                                    {
+                                        // Отказ старого поколения не попадает в историю непригодных планов.
+                                        continue;
+                                    }
+                                    persist_catalog_update(
+                                        catalog,
+                                        catalog_path,
+                                        wall_now,
+                                        catalog_persistence.as_mut(),
+                                    )?;
+                                    true
+                                } else {
+                                    false
+                                };
                                 // C `on_refused_foreign`: план, не подошедший
                                 // клиенту, запоминается до подтверждения.
                                 worker
@@ -35571,18 +35829,17 @@ impl ControlClient {
                                         target.host
                                     );
                                 } else {
-                                    let wall_now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs()
-                                        as i64;
-                                    let (marked, waiting) = r2o_catalog_mark_flow_unfit(
-                                        catalog,
-                                        &target,
-                                        &refused.plan_id,
-                                        tcp_profile,
-                                        wall_now,
-                                    );
+                                    let (marked, waiting) = if retired_initial {
+                                        (0, 0)
+                                    } else {
+                                        r2o_catalog_mark_flow_unfit(
+                                            catalog,
+                                            &target,
+                                            &refused.plan_id,
+                                            tcp_profile,
+                                            wall_now,
+                                        )
+                                    };
                                     if marked > 0 {
                                         persist_catalog_update(
                                             catalog,
@@ -36878,37 +37135,62 @@ impl ControlClient {
         persistence: &mut R2oCatalogPersistence,
         now: i64,
     ) {
-        let target_shape = control::r2o_link_shape_tcp_base(target.shape);
-        if !matches!(target_shape, SHAPE_MODERN | SHAPE_LEGACY) {
-            return;
-        }
-        let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
-            return;
-        };
-        let Some(key) = control::initial_tcp_plan_key(endpoint, target.host.as_bytes()) else {
-            return;
-        };
         let shape = r2o_controller::discovery::r2o_binding_wire_shape(
-            target_shape,
+            target.shape,
             6,
             target.tcp_profile(),
         );
-        let Some(applied) = self.pending_applied_events.iter().rev().find(|event| {
-            event.key == *flow
+        let Some((id, context)) = self.pending_applied_events.iter().rev().find_map(|event| {
+            (event.key == *flow
                 && event.binding.is_known()
                 && event.binding.kind == 1
                 && !event.binding.temporary
                 && event.binding.family == target.family
                 && event.binding.shape == shape
-                && event.execution_id != 0
+                && event.execution_id != 0)
+                .then_some((event.plan_id, event.binding))
         }) else {
             return;
         };
-        let plan_id: String = applied
-            .plan_id
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        if self.r2o_remove_failed_initial_binding(target, &id, context, catalog, now) {
+            persistence.mark_dirty();
+            persistence.publish(catalog);
+        }
+    }
+
+    #[cfg(unix)]
+    fn r2o_remove_failed_initial_binding(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        plan_id: &[u8; 16],
+        context: control::BindingContext,
+        catalog: &mut Arc<Catalog>,
+        now: i64,
+    ) -> bool {
+        let target_shape = control::r2o_link_shape_tcp_base(target.shape);
+        let shape = r2o_controller::discovery::r2o_binding_wire_shape(
+            target_shape,
+            6,
+            target.tcp_profile(),
+        );
+        if !matches!(target_shape, SHAPE_MODERN | SHAPE_LEGACY)
+            || !control::is_tcp_context_shape(shape)
+            || !context.is_known()
+            || context.kind != 1
+            || context.temporary
+            || context.family != target.family
+            || context.shape != shape
+            || *plan_id == [0; 16]
+        {
+            return false;
+        }
+        let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
+            return false;
+        };
+        let Some(key) = control::initial_tcp_plan_key(endpoint, target.host.as_bytes()) else {
+            return false;
+        };
+        let plan_id: String = plan_id.iter().map(|byte| format!("{byte:02x}")).collect();
         let matches = |binding: &Binding| {
             binding.kind == "initial"
                 && binding.plan_id == plan_id
@@ -36924,18 +37206,18 @@ impl ControlClient {
             .iter()
             .any(|record| record.bindings.iter().any(matches))
         {
-            return;
+            return false;
         }
         // Снимаем только то поколение, которое действительно обслуживало поток.
         // Совпавший ID обычного плана имени здесь не даёт удалить его привязку.
-        let Ok(command) = encode_delete_name_bound(&key, 6, applied.binding) else {
-            return;
+        let Ok(command) = encode_delete_name_bound(&key, 6, context) else {
+            return false;
         };
         if self
             .send_command(&command, control::COMMAND_DEL_NAME_BOUND)
             .is_err()
         {
-            return;
+            return false;
         }
         for record in &mut Arc::make_mut(catalog).boxes {
             if record.bindings.update_where(matches, |binding| {
@@ -36945,8 +37227,7 @@ impl ControlClient {
                 record.updated = record.updated.max(now);
             }
         }
-        persistence.mark_dirty();
-        persistence.publish(catalog);
+        true
     }
 
     #[cfg(unix)]
@@ -40305,7 +40586,9 @@ impl ControlClient {
                 .then_some(candidate.probe_path.as_str()),
             &mut confirmed,
             persistence,
-            Some(r2o_confirmed_verified_by(&outcome.result)),
+            Some(R2oConfirmedProof::VerifiedBy(r2o_confirmed_verified_by(
+                &outcome.result,
+            ))),
         )
     }
 
@@ -40322,7 +40605,7 @@ impl ControlClient {
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
         // C `t->ver` живёт в ячейке задачи до записи привязки; здесь признак
         // доказательства переносится рядом с исходом (см. `r2o_confirmed_proof_map`).
-        let verified_by = r2o_confirmed_proof_take(&outcome.target);
+        let proof = r2o_confirmed_proof_take(&outcome.target);
         if outcome.direct_clear {
             self.apply_discovery_direct_clear(&outcome.target, catalog, catalog_path, persistence)?;
             return Ok(None);
@@ -40407,7 +40690,7 @@ impl ControlClient {
             measured_probe_path,
             confirmed,
             persistence,
-            verified_by,
+            proof,
         )
     }
 
@@ -40421,9 +40704,15 @@ impl ControlClient {
         measured_probe_path: Option<&str>,
         confirmed: &mut bool,
         persistence: Option<&mut R2oCatalogPersistence>,
-        verified_by: Option<u8>,
+        proof: Option<R2oConfirmedProof>,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
         let confirmed_at = std::time::Instant::now();
+        let initial_recipe = matches!(proof, Some(R2oConfirmedProof::InitialRecipe));
+        let verified_by = match proof {
+            Some(R2oConfirmedProof::VerifiedBy(by)) => Some(by),
+            Some(R2oConfirmedProof::InitialRecipe) => Some(R2O_VERBY_PROBE),
+            None => None,
+        };
         let group_block_proven = outcome.group_block_proven;
         let budget_mark = outcome.budget_mark;
         let transferred_own_plan = outcome.transferred_own_plan;
@@ -40437,7 +40726,9 @@ impl ControlClient {
             return Ok(None);
         };
         let mut binding_target = outcome.target.clone();
-        binding_target.shape = r2o_plan_wire_shape(binding_target.shape, has_timestamp);
+        if !initial_recipe {
+            binding_target.shape = r2o_plan_wire_shape(binding_target.shape, has_timestamp);
+        }
         if transferred_own_plan
             && bound_plan_id.as_deref() == r2o_catalog_plan_id(&source_text).as_deref()
             && budget_mark != R2O_CAT_BUDGET_PASSED
@@ -40485,7 +40776,55 @@ impl ControlClient {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let mut updated = previous;
-        let plan_id =
+        let plan_id = if initial_recipe {
+            let endpoint = r2o_initial_recipe_profile(&binding_target)
+                .and_then(|_| binding_target.endpoint.parse().ok())
+                .ok_or("у проверенного рецепта нет точной области начальной привязки")?;
+            if budget_mark == R2O_CAT_BUDGET_CUT {
+                return Ok(None);
+            }
+            let binding = Binding {
+                target: binding_target.host.as_str().into(),
+                family: binding_target.family,
+                shape: binding_target.shape,
+                tcp_profile: binding_target.tcp_profile(),
+                transport: 6,
+                input,
+                confirmed: now,
+                verified_by: R2O_VERBY_PROBE,
+                budget: budget_mark,
+                probe_path: measured_probe_path
+                    .filter(|path| r2o_controller::r2o_resource::r2o_resource_path_ok(path))
+                    .unwrap_or_default()
+                    .into(),
+                ..Binding::default()
+            };
+            let updated = Arc::make_mut(&mut updated);
+            let plan_id = updated
+                .note_verified_initial(
+                    binding,
+                    endpoint,
+                    &source_text,
+                    outcome.volume_fingerprint.as_ref(),
+                )
+                .map_err(|error| {
+                    format!("не удалось сохранить точную привязку рецепта: {error}")
+                })?;
+            // На одном ключе исполнения остаётся последний проверенный план.
+            for record in &mut updated.boxes {
+                record.bindings.retain(|binding| {
+                    !(binding.kind == "initial"
+                        && binding.target == binding_target.host.as_str()
+                        && binding.measured_endpoint.as_deref() == Some(&endpoint)
+                        && binding.family == binding_target.family
+                        && binding.transport == 6
+                        && binding.shape == binding_target.shape
+                        && binding.tcp_profile == binding_target.tcp_profile()
+                        && binding.plan_id != plan_id)
+                });
+            }
+            plan_id
+        } else {
             r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
                 Arc::make_mut(&mut updated),
                 &binding_target,
@@ -40502,8 +40841,10 @@ impl ControlClient {
                 outcome.volume_fingerprint.as_ref(),
                 outcome.volume_box_id.as_deref(),
             )
-            .map_err(|error| format!("не удалось сохранить результат классификации: {error}"))?;
-        if binding_target.shape != SHAPE_HTTP
+            .map_err(|error| format!("не удалось сохранить результат классификации: {error}"))?
+        };
+        if !initial_recipe
+            && binding_target.shape != SHAPE_HTTP
             && let Some(path) = measured_probe_path
             && r2o_controller::r2o_resource::r2o_resource_path_ok(path)
         {
@@ -40516,7 +40857,7 @@ impl ControlClient {
                 path,
             );
         }
-        if let Some(origin) = ech_origin.as_deref() {
+        if !initial_recipe && let Some(origin) = ech_origin.as_deref() {
             r2o_store_confirmed_ech_origin(
                 Arc::make_mut(&mut updated),
                 &binding_target,
@@ -40524,21 +40865,24 @@ impl ControlClient {
                 origin,
             );
         }
-        r2o_store_confirmed_budget(
-            Arc::make_mut(&mut updated),
-            &binding_target,
-            &plan_id,
-            budget_mark,
-        );
-        if let Some(verified_by) = verified_by {
-            r2o_store_confirmed_verified_by(
+        if !initial_recipe {
+            r2o_store_confirmed_budget(
                 Arc::make_mut(&mut updated),
                 &binding_target,
                 &plan_id,
-                verified_by,
+                budget_mark,
             );
+            if let Some(verified_by) = verified_by {
+                r2o_store_confirmed_verified_by(
+                    Arc::make_mut(&mut updated),
+                    &binding_target,
+                    &plan_id,
+                    verified_by,
+                );
+            }
         }
-        if group_block_proven
+        if !initial_recipe
+            && group_block_proven
             && budget_mark != R2O_CAT_BUDGET_CUT
             && let Err(error) = r2o_group_record_confirmed(
                 Arc::make_mut(&mut updated),
@@ -40576,7 +40920,9 @@ impl ControlClient {
             target: binding_target,
             plan_id: plan_id.clone(),
             wire_id,
-            scope: if scoped {
+            scope: if initial_recipe {
+                CatalogConfirmationScope::Initial
+            } else if scoped {
                 CatalogConfirmationScope::TcpOrder
             } else {
                 CatalogConfirmationScope::Name
@@ -40940,6 +41286,13 @@ impl ControlClient {
         if frame.kind == EVENT_PROTOCOL {
             self.r2o_update_send_cap(&frame)?;
         }
+        // Отказ пробы, прочитанный перед ACK, учитываем до выдачи ACK работнику.
+        if frame.kind == EVENT_REFUSED
+            && let Ok(event) = decode_refused(&frame)
+            && R2oFamilyRefusalKey::from_event(&event).is_some()
+        {
+            r2o_note_early_refusal(&event);
+        }
         if !matches!(
             frame.kind,
             EVENT_PROTOCOL
@@ -41158,7 +41511,7 @@ impl R2oFamilyRefusalKey {
 
 #[cfg(unix)]
 struct R2oFamilyProbeSocket {
-    key: R2oFamilyRefusalKey,
+    key: Option<R2oFamilyRefusalKey>,
 }
 
 #[cfg(unix)]
@@ -41181,7 +41534,7 @@ impl R2oFamilyProbeSocket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
         cache.active_family.insert(key, (socket, refusal));
-        Self { key }
+        Self { key: Some(key) }
     }
 
     fn refusal(&self) -> Option<u8> {
@@ -41189,19 +41542,29 @@ impl R2oFamilyProbeSocket {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_family
-            .get(&self.key)
+            .get(&self.key?)
             .and_then(|(_, code)| *code)
+    }
+
+    fn finish(mut self) -> Option<u8> {
+        self.unregister()
+    }
+
+    fn unregister(&mut self) -> Option<u8> {
+        let key = self.key.take()?;
+        r2o_early_refusals()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_family
+            .remove(&key)
+            .and_then(|(_, code)| code)
     }
 }
 
 #[cfg(unix)]
 impl Drop for R2oFamilyProbeSocket {
     fn drop(&mut self) {
-        r2o_early_refusals()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_family
-            .remove(&self.key);
+        self.unregister();
     }
 }
 
@@ -41239,6 +41602,9 @@ fn r2o_note_early_refusal(event: &r2o_core::control::RefusedEvent) {
     }
     let cache = &mut cache.events;
     cache.retain(|(_, at)| now.saturating_duration_since(*at) <= R2O_EARLY_REFUSAL_TTL);
+    if cache.iter().any(|(pending, _)| pending == event) {
+        return;
+    }
     if cache.len() >= 32 {
         cache.pop_front();
     }
@@ -62831,6 +63197,7 @@ mod tests {
             Some(0),
             &commands,
             None,
+            None,
         );
         let elapsed = control.join().unwrap();
         peer.join().unwrap();
@@ -70025,6 +70392,79 @@ group_block_proven: false,
         assert_eq!(events[0].trial_id, [2; 16]);
         assert_eq!(client.pending_applied_events.len(), 1);
         assert_eq!(client.pending_applied_events[0].trial_id, [1; 16]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_hello_replay_observes_refusal_before_delete_ack() {
+        use r2o_core::control;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let probe = TcpStream::connect(endpoint).unwrap();
+        let _server = listener.accept().unwrap();
+        let source = probe.local_addr().unwrap();
+        let flow = super::r2o_ask_flow_key(source.ip(), source.port(), endpoint);
+        let trial_id = [0x81; 16];
+        let plan_id = [0x82; 16];
+        let code = r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_ROUTE;
+        let held = super::R2oFamilyProbeSocket::hold(
+            super::R2oFamilyRefusalKey {
+                flow,
+                plan_id,
+                trial_id,
+            },
+            probe,
+        );
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: VecDeque::new(),
+            pending_applied_events: VecDeque::new(),
+            dropped_events: Default::default(),
+            http_search_started: std::collections::HashMap::new(),
+            http_acknowledged_bindings: std::collections::HashMap::new(),
+        };
+        let refusal = control::RefusedEvent {
+            key: flow,
+            code,
+            plan_id,
+            trial_id,
+            client_shape: Some(SHAPE_MODERN),
+            execution_id: None,
+            binding: None,
+        };
+        control::write_frame(
+            &mut peer,
+            control::EVENT_REFUSED,
+            &refusal.event_body().unwrap(),
+        )
+        .unwrap();
+        let expected = control::COMMAND_DEL_NAME_PROBE;
+        let ack =
+            control::encode_ack_for_trial(expected, true, control::ACK_OK, Some(trial_id)).unwrap();
+        std::io::Write::write_all(&mut peer, &ack).unwrap();
+        let command = control::encode_delete_name_probe_with_trial(
+            "example.test",
+            SHAPE_MODERN,
+            4,
+            source.port(),
+            Some(trial_id),
+        )
+        .unwrap();
+        let reply = client
+            .wait_for_sent_command_ack(&command, expected, Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(reply.ok);
+        assert_eq!(held.finish(), Some(code));
+        assert_eq!(client.pending_events.len(), 1);
     }
 
     #[cfg(unix)]

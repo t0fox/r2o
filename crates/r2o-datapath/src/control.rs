@@ -952,6 +952,7 @@ pub struct SelectedPlan<'a> {
 enum PlanSource<'a> {
     Installed(&'a InstalledPlan, u8),
     Named(&'a NamedPlan),
+    Initial(&'a NamedPlan),
     Address(&'a AddrInstalledPlan),
     NameProbe(&'a ProbePlan, u8),
     VoiceProbe(&'a VoiceProbePlan),
@@ -962,13 +963,17 @@ impl<'a> SelectedPlan<'a> {
     pub fn plan(self) -> &'a Plan {
         self.source.plan()
     }
+
+    pub fn is_initial(self) -> bool {
+        matches!(self.source, PlanSource::Initial(_))
+    }
 }
 
 impl<'a> PlanSource<'a> {
     fn plan(self) -> &'a Plan {
         match self {
             PlanSource::Installed(entry, _) => entry.plan.as_ref(),
-            PlanSource::Named(entry) => &entry.plan,
+            PlanSource::Named(entry) | PlanSource::Initial(entry) => &entry.plan,
             PlanSource::Address(entry) => &entry.plan,
             PlanSource::NameProbe(entry, _) => &entry.plan,
             PlanSource::VoiceProbe(entry) => &entry.plan,
@@ -979,7 +984,9 @@ impl<'a> PlanSource<'a> {
     fn binding(self) -> Option<PlanBinding> {
         let (generation, shape, trial_id) = match self {
             PlanSource::Installed(entry, shape) => (entry.generation, shape, None),
-            PlanSource::Named(entry) => (entry.generation, entry.scope.shape(), None),
+            PlanSource::Named(entry) | PlanSource::Initial(entry) => {
+                (entry.generation, entry.scope.shape(), None)
+            }
             PlanSource::Address(entry) => (entry.generation, entry.scope.shape, None),
             PlanSource::NameProbe(entry, shape) => (entry.generation, shape, Some(entry.trial_id)),
             PlanSource::VoiceProbe(entry) if entry.expires > Instant::now() => (
@@ -2445,10 +2452,10 @@ impl NamePlans {
                 }
                 if self.has_initial_tcp
                     && tcp_order_shape(initial_shape)
-                    && let Some(plan) =
+                    && let Some(PlanSource::Named(plan)) =
                         self.find_named_entry(self.plans.for_name(&key), view.family, initial_shape)
                 {
-                    return Some(plan);
+                    return Some(PlanSource::Initial(plan));
                 }
             }
         }

@@ -3391,6 +3391,7 @@ mod app {
                     let mut udp_quic_deny = false;
                     // Для UDP сохраняем именно выбор по собранному Initial, в том числе отсутствие плана.
                     let mut udp_selected_plan = None;
+                    let mut tcp_selected_plan = None;
                     let mut voice_discovery_packet = None;
                     let mut address_stun_replan = false;
                     let mut owned_dns_probe = false;
@@ -3677,6 +3678,8 @@ mod app {
                         };
                         if is_udp {
                             udp_selected_plan = Some(selected);
+                        } else {
+                            tcp_selected_plan = selected;
                         }
                         let selected_plan = selected.map(SelectedPlan::plan).unwrap_or(
                             if rpdb_observe_only
@@ -3992,6 +3995,7 @@ mod app {
                                         queue_hook,
                                         controller_probe,
                                     );
+                                    tcp_selected_plan = selected;
                                     let selected_plan = selected.map_or(&plan, SelectedPlan::plan);
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
@@ -4119,6 +4123,7 @@ mod app {
                                         queue_hook,
                                         controller_probe,
                                     );
+                                    tcp_selected_plan = selected;
                                     let selected_plan = selected.map_or(&plan, SelectedPlan::plan);
                                     let tcp_syn_ack_seen =
                                         tcp_sessions.r2o_syn_ack_seen_for_packet(&packet);
@@ -4449,18 +4454,37 @@ mod app {
                             r2o_datapath::control::flow_journal_key_for_packet(packet)
                         && key[37] == 6
                     {
-                        let trial_id = name_plans
-                            .applied_event_for_packet_at_hook(packet, next_execution_id, quic_hook)
-                            .filter(|event| event.plan_id == plan_id)
-                            .map_or([0; 16], |event| event.trial_id);
+                        let client_shape = tcp_hello_from_packet(packet).map(|hello| hello.shape);
+                        let report_binding = code
+                            == r2o_datapath::flow_journal::R2O_JOURNAL_REFUSE_FLOW_UNFIT
+                            && client_shape.is_some()
+                            && tcp_selected_plan.is_some_and(SelectedPlan::is_initial);
+                        let selection = tcp_selected_plan
+                            .and_then(|selected| {
+                                name_plans.applied_event_for_plan(
+                                    packet,
+                                    next_execution_id,
+                                    selected,
+                                )
+                            })
+                            .filter(|event| event.plan_id == plan_id);
+                        let binding = selection
+                            .as_ref()
+                            .filter(|event| {
+                                report_binding
+                                    && event.binding.is_known()
+                                    && !event.binding.temporary
+                            })
+                            .map(|event| event.binding);
                         let refused = RefusedEvent {
                             key,
                             code,
                             plan_id,
-                            trial_id,
-                            client_shape: tcp_hello_from_packet(packet).map(|hello| hello.shape),
-                            execution_id: None,
-                            binding: None,
+                            trial_id: selection.map_or([0; 16], |event| event.trial_id),
+                            client_shape,
+                            // Поколение известно, но исполнение не начиналось.
+                            execution_id: binding.map(|_| 0),
+                            binding,
                         };
                         r2o_refuse_coded(
                             &mut control,
