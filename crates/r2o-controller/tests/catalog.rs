@@ -688,6 +688,26 @@ fn skips_unknown_fields_and_round_trips_known_measurement_context() {
 }
 
 #[test]
+fn вид_привязки_сохраняется_до_границы_схемы() {
+    let mut value = serde_json::json!({
+        "boxes": [{
+            "bindings": [{"kind": "абвx"}, {"kind": "tcpord"}, {"kind": ""}, {}]
+        }]
+    });
+    let catalog = Catalog::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+    let serialized = catalog.to_json_at(1_788_765_236).unwrap();
+    let output: Value = serde_json::from_str(&serialized).unwrap();
+    let bindings = output["boxes"][0]["bindings"].as_array().unwrap();
+    let kinds: Vec<_> = bindings.iter().map(|binding| &binding["kind"]).collect();
+    assert_eq!(kinds, ["абвx", "tcpord", "", ""]);
+
+    for kind in ["абвxy", "x\0y"] {
+        value["boxes"][0]["bindings"][0]["kind"] = kind.into();
+        assert!(Catalog::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn binding_tcp_profile_round_trips_and_rejects_unknown_values() {
     let input = br#"{"boxes":[{"id":"box-1","fingerprint":{"signals":[]},"bindings":[{"kind":"name","target":"example.org","plan_id":"plan-1","family":6,"shape":11,"tcp_profile":2,"confirmed":"2026-09-06T04:09:29Z"}]}]}"#;
     let catalog = Catalog::parse(input).unwrap();

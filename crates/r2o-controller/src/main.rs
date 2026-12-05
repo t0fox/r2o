@@ -49231,7 +49231,7 @@ mod tests {
         let mut plan_id = [0; 16];
         plan_id[..10].copy_from_slice(b"plan-match");
         let binding = |plan_id: &str, enabled, family| Binding {
-            kind: "name".to_owned(),
+            kind: "name".into(),
             target: target.host.clone(),
             plan_id: plan_id.to_owned(),
             level: 3,
@@ -67257,7 +67257,7 @@ group_block_proven: false,
             ..Signal::default()
         };
         let bound = |transport: u8, enabled: bool| Binding {
-            kind: "name".to_owned(),
+            kind: "name".into(),
             target: "example.com".to_owned(),
             transport,
             enabled,
@@ -67468,7 +67468,7 @@ group_block_proven: false,
             ..Signal::default()
         };
         let bound = |target: &str, enabled: bool| Binding {
-            kind: "name".to_owned(),
+            kind: "name".into(),
             target: target.to_owned(),
             transport: 6,
             enabled,

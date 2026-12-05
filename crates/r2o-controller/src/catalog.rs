@@ -1,3 +1,5 @@
+#[cfg(target_arch = "aarch64")]
+use arrayvec::ArrayString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
@@ -320,7 +322,7 @@ impl BoxRecord {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Binding {
-    pub kind: String,
+    pub kind: BindingKind,
     pub target: String,
     pub plan_id: String,
     pub level: i32,
@@ -356,6 +358,46 @@ pub struct Binding {
     pub recheck: BindingRecheck,
     #[serde(skip_serializing_if = "is_zero")]
     pub budget: u8,
+}
+
+/// Вид привязки занимает до семи байт в схеме каталога.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct BindingKind(ArrayString<7>);
+
+/// Вид привязки занимает до семи байт в схеме каталога.
+#[cfg(not(target_arch = "aarch64"))]
+pub type BindingKind = String;
+
+#[cfg(target_arch = "aarch64")]
+impl BindingKind {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl std::ops::Deref for BindingKind {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl PartialEq<&str> for BindingKind {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl From<&str> for BindingKind {
+    fn from(kind: &str) -> Self {
+        Self(ArrayString::from(kind).expect("вид привязки должен занимать не более семи байт"))
+    }
 }
 
 /// Отметки повторной проверки привязки.
@@ -1401,7 +1443,7 @@ fn binding_merge_key(binding: &Binding) -> (&str, BindingScopeKey<'_>) {
 
 fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> Binding {
     Binding {
-        kind: local.kind.clone(),
+        kind: local.kind.to_owned(),
         target: local.target.clone(),
         plan_id: local.plan_id.clone(),
         level: merge_field(base.map(|base| &base.level), &local.level, &latest.level),

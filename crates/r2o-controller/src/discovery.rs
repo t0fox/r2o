@@ -1929,7 +1929,7 @@ pub fn bind_confirmed(
         return Ok(());
     }
     selected.bindings.push(Binding {
-        kind: kind.to_owned(),
+        kind: kind.into(),
         target: target.to_owned(),
         plan_id: plan_id.to_owned(),
         level: 3,
