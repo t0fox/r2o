@@ -807,6 +807,24 @@ fn json_response(status: u16, value: &Value) -> Response {
     )
 }
 
+fn message_response(status: u16, message: &str) -> Response {
+    #[derive(serde::Serialize)]
+    struct Message<'a> {
+        message: &'a str,
+        ok: bool,
+    }
+
+    let message = Message {
+        message,
+        ok: status < 400,
+    };
+    Response::new(
+        status,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&message).unwrap_or_else(|_| b"{}".to_vec()),
+    )
+}
+
 #[path = "diagnostic_export.rs"]
 mod diagnostic_export;
 
@@ -1758,7 +1776,7 @@ fn history_row_key(row: &Value) -> String {
             .and_then(|scope| scope.get(field))
             .map(|value| match value {
                 Value::String(text) => text.clone(),
-                other => other.to_string(),
+                other => serde_json::to_string(other).unwrap_or_default(),
             })
             .unwrap_or_default()
     };
@@ -2244,33 +2262,27 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         };
         ("meta-protection-product", label)
     } else {
-        return json_response(404, &json!({"ok":false,"message":"Неизвестная операция"}));
+        return message_response(404, "Неизвестная операция");
     };
     if !config.control_enabled || !same_origin(request) {
-        return json_response(
-            403,
-            &json!({"ok":false,"message":"Управление разрешено только с этой панели"}),
-        );
+        return message_response(403, "Управление разрешено только с этой панели");
     }
     if matches!(command, "engine-start" | "engine-restart") && config.mode == "off" {
-        return json_response(
+        return message_response(
             409,
-            &json!({"ok":false,"message":"В config задан MODE=off; сначала измените режим движка"}),
+            "В config задан MODE=off; сначала измените режим движка",
         );
     }
     let telegram_check = matches!(command, "telegram-check" | "telegram-check-extended");
     if (command == "telegram-enable" || telegram_check)
         && !telegram_config_flags(&config.config_path).1
     {
-        return json_response(
-            409,
-            &json!({"ok":false,"message":"Укажите TG_MODE=local в конфигурации Telegram"}),
-        );
+        return message_response(409, "Укажите TG_MODE=local в конфигурации Telegram");
     }
     if request.header("Transfer-Encoding").is_some()
         || request.header("Content-Length").is_some_and(|v| v != "0")
     {
-        return json_response(400, &json!({"ok":false,"message":"Тело запроса запрещено"}));
+        return message_response(400, "Тело запроса запрещено");
     }
     let manager_present = is_executable_file(&config.manager_path);
     let result = if let Some((product, state)) = meta_product {
@@ -2286,17 +2298,11 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         if matches!(command, "update-install" | "update-rollback")
             && !is_executable_file(&config.service_path)
         {
-            return json_response(
-                409,
-                &json!({"ok":false,"message":"Недоступен адаптер роутера"}),
-            );
+            return message_response(409, "Недоступен адаптер роутера");
         }
         start_update_worker(config, command, selection)
     } else if selection.is_some() || matches!(command, "update-rollback" | "update-cancel") {
-        return json_response(
-            409,
-            &json!({"ok":false,"message":"Менеджер обновлений недоступен"}),
-        );
+        return message_response(409, "Менеджер обновлений недоступен");
     } else {
         start_service_action(config, command, &[])
     };
@@ -2305,18 +2311,10 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
             202,
             &json!({"ok":true,"action":label,"message":"Команда запущена"}),
         ),
-        Err(ActionError::Busy) => json_response(
-            409,
-            &json!({"ok":false,"message":"Предыдущая команда ещё выполняется"}),
-        ),
-        Err(ActionError::Start) => json_response(
-            500,
-            &json!({"ok":false,"message":"Команда службы завершилась ошибкой"}),
-        ),
-        Err(ActionError::ConfigWrite) => json_response(
-            500,
-            &json!({"ok":false,"message":"Команда службы завершилась ошибкой"}),
-        ),
+        Err(ActionError::Busy) => message_response(409, "Предыдущая команда ещё выполняется"),
+        Err(ActionError::Start | ActionError::ConfigWrite) => {
+            message_response(500, "Команда службы завершилась ошибкой")
+        }
     }
 }
 
@@ -2365,7 +2363,7 @@ fn start_service_action(config: &Config, command: &str, args: &[&str]) -> Result
     } else {
         CONTROL_TIMEOUT
     };
-    start_action_command(config, child_command, timeout)
+    start_action(config, child_command, timeout, ActionSetup::None)
 }
 
 fn start_telegram_check(config: &Config, action: &str) -> Result<(), ActionError> {
@@ -2379,13 +2377,14 @@ fn start_telegram_check(config: &Config, action: &str) -> Result<(), ActionError
     {
         return Err(ActionError::Busy);
     }
-    let running = Arc::clone(&config.telegram_check_running);
     let mut command = Command::new(config.service_path.clone());
     command.arg(action);
-    let result =
-        start_action_command_with_completion(config, command, TELEGRAM_CHECK_TIMEOUT, move || {
-            running.store(false, Ordering::Release)
-        });
+    let result = start_action(
+        config,
+        command,
+        TELEGRAM_CHECK_TIMEOUT,
+        ActionSetup::TelegramCheck,
+    );
     if result.is_err() {
         config
             .telegram_check_running
@@ -2484,47 +2483,35 @@ fn start_update_worker(
     Ok(())
 }
 
-fn start_action_command(
-    config: &Config,
-    child_command: Command,
-    timeout: Duration,
-) -> Result<(), ActionError> {
-    start_action_command_with_completion(config, child_command, timeout, || {})
+enum ActionSetup<'a> {
+    None,
+    TelegramCheck,
+    SaveWorkers(&'a [String]),
 }
 
-fn start_action_command_with_completion<F>(
-    config: &Config,
-    child_command: Command,
-    timeout: Duration,
-    on_complete: F,
-) -> Result<(), ActionError>
-where
-    F: FnOnce() + Send + 'static,
-{
-    start_action_command_with_setup(config, child_command, timeout, || Ok(()), on_complete)
-}
-
-fn start_action_command_with_setup<F, S>(
+fn start_action(
     config: &Config,
     mut child_command: Command,
     timeout: Duration,
-    setup: S,
-    on_complete: F,
-) -> Result<(), ActionError>
-where
-    F: FnOnce() + Send + 'static,
-    S: FnOnce() -> Result<(), ActionError>,
-{
+    setup: ActionSetup<'_>,
+) -> Result<(), ActionError> {
     let mut state = config.action.lock().map_err(|_| ActionError::Start)?;
     if *state == "running" {
         return Err(ActionError::Busy);
     }
-    let previous_state = state.clone();
+    let telegram_check = match setup {
+        ActionSetup::None => None,
+        ActionSetup::TelegramCheck => Some(Arc::clone(&config.telegram_check_running)),
+        ActionSetup::SaveWorkers(domains) => {
+            write_worker_config(&config.config_path, domains)
+                .map_err(|_| ActionError::ConfigWrite)?;
+            if config.service_path.as_os_str().is_empty() {
+                return Err(ActionError::Start);
+            }
+            None
+        }
+    };
     *state = "running".into();
-    if let Err(error) = setup() {
-        *state = previous_state;
-        return Err(error);
-    }
     let shared = Arc::clone(&config.action);
     std::thread::Builder::new()
         .name("r2o-panel-action".into())
@@ -2586,7 +2573,9 @@ where
             if let Ok(mut state) = shared.lock() {
                 *state = outcome.into();
             }
-            on_complete();
+            if let Some(running) = telegram_check {
+                running.store(false, Ordering::Release);
+            }
         })
         .map_err(|_| {
             *state = "failed".into();
@@ -2599,32 +2588,20 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
     if request.method == "GET" {
         return match worker_domains_from_config(&config.config_path) {
             Ok(domains) => json_response(200, &json!({"domains":domains})),
-            Err(_) => json_response(
-                500,
-                &json!({"ok":false,"message":"Не удалось прочитать настройки Workers"}),
-            ),
+            Err(_) => message_response(500, "Не удалось прочитать настройки Workers"),
         };
     }
     if !config.control_enabled || !same_origin(request) {
-        return json_response(
-            403,
-            &json!({"ok":false,"message":"Изменять настройки можно только с этой панели"}),
-        );
+        return message_response(403, "Изменять настройки можно только с этой панели");
     }
     if !request.header("Content-Type").is_some_and(|s| {
         s.get(..16)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/json"))
     }) {
-        return json_response(
-            415,
-            &json!({"ok":false,"message":"Ожидается JSON со списком доменов"}),
-        );
+        return message_response(415, "Ожидается JSON со списком доменов");
     }
     if request.header("Transfer-Encoding").is_some() {
-        return json_response(
-            400,
-            &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
-        );
+        return message_response(400, "Проверьте домены: до 8 имён без URL и пути");
     }
     let length = request.header("Content-Length").and_then(|s| {
         (!s.is_empty() && s.len() <= 4 && s.bytes().all(|byte| byte.is_ascii_digit()))
@@ -2632,53 +2609,30 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
             .flatten()
     });
     if length.is_none_or(|n| n == 0 || n > WORKER_BODY_MAX) || length != Some(request.body.len()) {
-        return json_response(
-            400,
-            &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
-        );
+        return message_response(400, "Проверьте домены: до 8 имён без URL и пути");
     }
     let domains = match worker_domains_from_json(request.body) {
         Ok(domains) => domains,
         Err(_) => {
-            return json_response(
-                400,
-                &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
-            );
+            return message_response(400, "Проверьте домены: до 8 имён без URL и пути");
         }
     };
-    let config_path = config.config_path.clone();
-    let service_missing = config.service_path.as_os_str().is_empty();
     let mut command = Command::new(config.service_path.clone());
     command.arg("telegram-restart");
-    match start_action_command_with_setup(
+    match start_action(
         config,
         command,
         CONTROL_TIMEOUT,
-        || {
-            write_worker_config(&config_path, &domains).map_err(|_| ActionError::ConfigWrite)?;
-            if service_missing {
-                return Err(ActionError::Start);
-            }
-            Ok(())
-        },
-        || {},
+        ActionSetup::SaveWorkers(&domains),
     ) {
-        Ok(()) => json_response(
-            202,
-            &json!({"ok":true,"message":"Настройки сохранены, C11 перезапускается"}),
-        ),
-        Err(ActionError::Busy) => json_response(
-            409,
-            &json!({"ok":false,"message":"Дождитесь завершения текущей команды"}),
-        ),
-        Err(ActionError::Start) => json_response(
-            500,
-            &json!({"ok":false,"message":"Настройки сохранены, но C11 не удалось перезапустить"}),
-        ),
-        Err(ActionError::ConfigWrite) => json_response(
-            500,
-            &json!({"ok":false,"message":"Не удалось сохранить настройки Workers"}),
-        ),
+        Ok(()) => message_response(202, "Настройки сохранены, C11 перезапускается"),
+        Err(ActionError::Busy) => message_response(409, "Дождитесь завершения текущей команды"),
+        Err(ActionError::Start) => {
+            message_response(500, "Настройки сохранены, но C11 не удалось перезапустить")
+        }
+        Err(ActionError::ConfigWrite) => {
+            message_response(500, "Не удалось сохранить настройки Workers")
+        }
     }
 }
 
@@ -3026,9 +2980,10 @@ struct EmbeddedAsset {
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
 fn embedded_response(request: &Request<'_>, name: &str, content_type: &str) -> Response {
-    let Some(asset) = embedded_asset(name) else {
+    let Ok(index) = EMBEDDED_ASSETS.binary_search_by(|(key, _)| key.cmp(&name)) else {
         return text_response(404, "not found\n");
     };
+    let asset = &EMBEDDED_ASSETS[index].1;
     let gzip = asset.plain.is_some() && accepts_gzip(request);
     let plain = asset.plain.filter(|_| !gzip);
     let etag = plain.map_or(asset.etag, |(tag, _)| tag);

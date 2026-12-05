@@ -102,22 +102,22 @@ fn main() -> io::Result<()> {
                 .and_then(OsStr::to_str)
                 .is_some_and(|ext| extensions.contains(&ext))
             {
-                assets.push(path);
+                let name = path
+                    .strip_prefix(Path::new("assets"))
+                    .expect("ресурс находится в assets")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                assets.push((name, path));
             }
         }
     }
-    assets.sort_unstable();
+    assets.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let mut manifest = File::create(out.join("embedded_assets.rs"))?;
     writeln!(
         manifest,
-        "fn embedded_asset(name: &str) -> Option<EmbeddedAsset> {{\n    Some(match name {{"
+        "static EMBEDDED_ASSETS: &[(&str, EmbeddedAsset)] = &["
     )?;
-    for path in assets {
-        let name = path
-            .strip_prefix(Path::new("assets"))
-            .expect("ресурс находится в assets")
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (name, path) in assets {
         let mut bytes = fs::read(&path)?;
         if name == "index.html"
             && let Ok(release) = std::env::var("R2O_RELEASE_ID")
@@ -171,9 +171,9 @@ fn main() -> io::Result<()> {
         };
         writeln!(
             manifest,
-            "        {name:?} => EmbeddedAsset {{ bytes: include_bytes!({payload}), etag: {tag:?}, plain: {plain} }},"
+            "    ({name:?}, EmbeddedAsset {{ bytes: include_bytes!({payload}), etag: {tag:?}, plain: {plain} }}),"
         )?;
     }
-    writeln!(manifest, "        _ => return None,\n    }})\n}}")?;
+    writeln!(manifest, "];")?;
     Ok(())
 }

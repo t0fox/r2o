@@ -35,3 +35,6 @@ opt-level = 3
 [profile.panel-compact]
 inherits = "release"
 opt-level = "s"
+
+[profile.panel-compact.package.r2o-core]
+opt-level = "z"
