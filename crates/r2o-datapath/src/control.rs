@@ -2066,6 +2066,29 @@ impl NamePlans {
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
     ) -> Option<SelectedPlan<'_>> {
+        self.select_with_flow_context(
+            packet,
+            quic_host,
+            hook,
+            controller_probe,
+            local_output,
+            snapshot,
+            socket_owner,
+            None,
+        )
+    }
+
+    pub fn select_with_flow_context(
+        &self,
+        packet: &[u8],
+        quic_host: Option<&[u8]>,
+        hook: Option<u8>,
+        controller_probe: bool,
+        local_output: bool,
+        snapshot: Option<&[u8]>,
+        socket_owner: Option<QuicSocketOwner<'_>>,
+        tcp_syn_has_timestamp: Option<bool>,
+    ) -> Option<SelectedPlan<'_>> {
         let source = self.select_plan_source(
             packet,
             quic_host,
@@ -2074,6 +2097,7 @@ impl NamePlans {
             local_output,
             snapshot,
             socket_owner,
+            tcp_syn_has_timestamp,
         )?;
         Some(self.selected(source))
     }
@@ -2094,6 +2118,7 @@ impl NamePlans {
         local_output: bool,
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
+        tcp_syn_has_timestamp: Option<bool>,
     ) -> Option<PlanSource<'_>> {
         if !self.has_name_or_addr_plans()
             && self.dns_plans.is_empty()
@@ -2397,21 +2422,31 @@ impl NamePlans {
         if ordinary_name
             && !controller_probe
             && hook != Some(crate::netlink::R2O_NF_INET_LOCAL_OUT)
-            && (self.has_initial_tcp || !self.direct_initial.is_empty())
+            && self.has_tcp_initial_scope()
             && control::is_tcp_context_shape(shape)
             && !tls.extensions_truncated
         {
+            // Область начального плана измерена по SYN. В ClientHello
+            // timestamps присутствуют только после согласования с сервером.
+            let initial_shape = tcp_syn_has_timestamp.map_or(shape, |has_timestamp| {
+                r2o_link_shape_tcp_context(
+                    bridge_shape,
+                    control::tcp_profile_from_has_timestamp(Some(has_timestamp)),
+                )
+            });
             let endpoint = SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port);
             if let Some(key) = control::initial_tcp_plan_key(endpoint, sni) {
-                if let Ok(position) = self.direct_initial.position((&key, 6, view.family, shape))
+                if let Ok(position) =
+                    self.direct_initial
+                        .position((&key, 6, view.family, initial_shape))
                     && self.direct_initial.0[position].1 > Instant::now()
                 {
                     return None;
                 }
                 if self.has_initial_tcp
-                    && tcp_order_shape(shape)
+                    && tcp_order_shape(initial_shape)
                     && let Some(plan) =
-                        self.find_named_entry(self.plans.for_name(&key), view.family, shape)
+                        self.find_named_entry(self.plans.for_name(&key), view.family, initial_shape)
                 {
                     return Some(plan);
                 }
@@ -2631,6 +2666,10 @@ impl NamePlans {
             || !self.probes.is_empty()
             || !self.suffix_plans.is_empty()
             || !self.addr_plans.is_empty()
+    }
+
+    pub fn has_tcp_initial_scope(&self) -> bool {
+        self.has_initial_tcp || !self.direct_initial.is_empty()
     }
 
     /// Для адресной пробы недостаточно одного локального порта: до сборки
@@ -10174,6 +10213,26 @@ mod tests {
         let options = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0];
         let packet = tcp_tls_packet_with_options(host, &options);
         assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
+        let without_timestamp = tcp_tls_packet(host);
+        let select_initial = |plans: &NamePlans, packet: &[u8], syn_has_timestamp| {
+            plans
+                .select_with_flow_context(
+                    packet,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    None,
+                    Some(syn_has_timestamp),
+                )
+                .map(|selected| selected.plan().id)
+        };
+        assert_eq!(
+            select_initial(&plans, &without_timestamp, true),
+            Some([0x61; 16]),
+        );
+        assert_eq!(select_initial(&plans, &packet, false), None);
         let endpoint6: std::net::SocketAddr = "[2001:db8::2]:443".parse().unwrap();
         let mut ipv6 = vec![0; 40];
         ipv6[0] = 0x60;
@@ -10247,6 +10306,7 @@ mod tests {
         assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
         assert!(plans.handle(&direct(SHAPE_MODERN_TS, 2)).ok);
         assert!(plans.select(&packet).is_none());
+        assert_eq!(select_initial(&plans, &without_timestamp, true), None);
         assert_eq!(plans.select(&ipv6).map(|plan| plan.id), Some([0x63; 16]));
         let position = plans
             .direct_initial

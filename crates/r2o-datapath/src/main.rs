@@ -3647,30 +3647,33 @@ mod app {
                             {
                                 None
                             }
-                            DnsProbeSelection::Unreserved => name_plans
-                                .select_with_quic_snapshot_at_hook_probe(
-                                    bytes,
-                                    quic_hello.as_ref().map(|hello| hello.host.as_slice()),
-                                    quic_hook,
-                                    controller_probe,
-                                    queue_hook
-                                        == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT),
-                                    quic_hello
-                                        .as_ref()
-                                        .and_then(|hello| hello.snapshot.as_deref()),
-                                    udp_replay.as_ref().map_or_else(
-                                        || {
-                                            packet
-                                                .socket_uid
-                                                .map(r2o_datapath::control::QuicSocketOwner::Packet)
-                                        },
-                                        |batch| {
-                                            Some(r2o_datapath::control::QuicSocketOwner::Batch(
-                                                batch,
-                                            ))
-                                        },
-                                    ),
+                            DnsProbeSelection::Unreserved => name_plans.select_with_flow_context(
+                                bytes,
+                                quic_hello.as_ref().map(|hello| hello.host.as_slice()),
+                                quic_hook,
+                                controller_probe,
+                                queue_hook == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT),
+                                quic_hello
+                                    .as_ref()
+                                    .and_then(|hello| hello.snapshot.as_deref()),
+                                udp_replay.as_ref().map_or_else(
+                                    || {
+                                        packet
+                                            .socket_uid
+                                            .map(r2o_datapath::control::QuicSocketOwner::Packet)
+                                    },
+                                    |batch| {
+                                        Some(r2o_datapath::control::QuicSocketOwner::Batch(batch))
+                                    },
                                 ),
+                                (has_tcp_payload
+                                    && !controller_probe
+                                    && name_plans.has_tcp_initial_scope())
+                                .then(|| {
+                                    tcp_sessions.r2o_client_offers_tcp_timestamps_for_packet(bytes)
+                                })
+                                .flatten(),
+                            ),
                         };
                         if is_udp {
                             udp_selected_plan = Some(selected);
@@ -3982,11 +3985,23 @@ mod app {
                                 let decision = if packet_mode == RuntimeMode::Observe {
                                     PacketDecision::Accept
                                 } else {
-                                    let selected = name_plans.select_bound_plan_at_hook_probe(
+                                    let syn_timestamps = (!controller_probe
+                                        && name_plans.has_tcp_initial_scope())
+                                    .then(|| {
+                                        tcp_sessions
+                                            .r2o_client_offers_tcp_timestamps_for_packet(&packet)
+                                    })
+                                    .flatten();
+                                    let selected = name_plans.select_with_flow_context(
                                         &packet,
                                         None,
                                         queue_hook,
                                         controller_probe,
+                                        queue_hook
+                                            == Some(r2o_datapath::netlink::R2O_NF_INET_LOCAL_OUT),
+                                        None,
+                                        None,
+                                        syn_timestamps,
                                     );
                                     let selected_plan = selected.map_or(&plan, SelectedPlan::plan);
                                     let tcp_syn_ack_seen =
