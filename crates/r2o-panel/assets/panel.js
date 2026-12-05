@@ -2947,11 +2947,17 @@
   function experienceFamiliesNode(doc, families) {
     var columns = ["c-family", "c-saved", "c-coverage", "c-outcomes"];
     var table = experienceTable(doc, "experience-family-table", columns,
-      ["Семейство", "Каталог и история", "Поддержка опыта", "Текущий сеанс"]);
+      ["Семейство", "Каталог и история", "Поддержка опыта", "Замеры за сеанс"]);
     families.forEach(function (f) {
       var saved = [count(f.plans, "план", "плана", "планов"),
-        count(f.bindings, "привязка", "привязки", "привязок"),
+        count(f.bindings, "активная привязка", "активные привязки", "активных привязок"),
         count(f.history, "запись истории", "записи истории", "записей истории")];
+      var catalog = [saved.join(" · ")];
+      if (f.initial_bindings) {
+        catalog.push(count(f.initial_bindings, "начальная привязка", "начальные привязки", "начальных привязок") +
+          " · " + count(f.initial_checks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS"));
+      }
+      catalog.push(count(f.recipe_rows, "исход с параметрами", "исхода с параметрами", "исходов с параметрами"));
       var coverage = {
         scoped_tcp: f.history_ranking ? "История TCP влияет на порядок проб" : "История TCP с точной областью",
         runtime_only: "Исходы текущего сеанса",
@@ -2962,7 +2968,7 @@
       if (observed) {
         result = [count(observed.events, "исход", "исхода", "исходов") + " · " +
           count(observed.probes, "проба", "пробы", "проб")];
-        var labels = { applied: "применение", transport_established: "транспорт",
+        var labels = { applied: "применение плана", transport_established: "транспорт",
           transport_ack: "TCP ACK", handshake: "рукопожатие",
           protocol_response: f.family === "quic" ? "QUIC-ответ" : "ответ протокола",
           application: "полный обмен", transport_rejected: "отказ транспорта", rejected: "отказ",
@@ -2972,12 +2978,11 @@
         if (details.length) result.push(details.join(" · "));
       }
       var row = el(doc, "tr");
-      var cells = [[recipeFamilyLabel(f.family)], [saved.join(" · "),
-        count(f.recipe_rows, "исход с параметрами", "исхода с параметрами", "исходов с параметрами")],
+      var cells = [[recipeFamilyLabel(f.family)], catalog,
         [coverage, f.recipe_supported === true ? "Поддерживает параметры для совместимого плана" : "Параметры для переноса не сохраняются"], result];
       cells.forEach(function (parts, index) {
         var cell = el(doc, "td", columns[index], parts[0]);
-        if (parts[1]) cell.appendChild(el(doc, "small", "", parts[1]));
+        parts.slice(1).forEach(function (part) { cell.appendChild(el(doc, "small", "", part)); });
         row.appendChild(cell);
       });
       table.append(row);

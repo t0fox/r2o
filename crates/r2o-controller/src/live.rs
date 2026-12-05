@@ -942,6 +942,8 @@ struct RecipeFamilyStats {
     plans: usize,
     plans_without_history: usize,
     bindings: usize,
+    initial_bindings: usize,
+    initial_checks: usize,
     ech_bindings: usize,
     history: usize,
     history_known: usize,
@@ -1105,6 +1107,8 @@ struct RecipeFamilyRow<'a> {
     history_orphan: usize,
     history_ranking: Option<bool>,
     history_source: Option<FamilyHistory>,
+    initial_bindings: usize,
+    initial_checks: usize,
     outcomes: Option<&'a FamilyOutcomes>,
     plans: usize,
     plans_without_history: usize,
@@ -1266,23 +1270,34 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
     for record in &catalog.boxes {
         totals.saved_bindings = totals.saved_bindings.saturating_add(record.bindings.len());
         for binding in &record.bindings {
-            if !binding.enabled {
+            let initial = binding.kind == "initial";
+            if !binding.enabled && !initial {
                 continue;
             }
-            totals.active_bindings = totals.active_bindings.saturating_add(1);
             let ech = is_ech_binding(binding);
-            if ech {
-                totals.ech_bindings = totals.ech_bindings.saturating_add(1);
+            if binding.enabled {
+                totals.active_bindings = totals.active_bindings.saturating_add(1);
+                if ech {
+                    totals.ech_bindings = totals.ech_bindings.saturating_add(1);
+                }
             }
             let key = plan_key(&binding.plan_id);
             let Some(plan) = plans.get_mut(&key) else {
                 continue;
             };
-            plan.active_bindings += 1;
             let stats = &mut totals.families[plan.family as usize];
-            stats.bindings = stats.bindings.saturating_add(1);
-            if ech {
-                stats.ech_bindings = stats.ech_bindings.saturating_add(1);
+            if initial {
+                stats.initial_bindings = stats.initial_bindings.saturating_add(1);
+                stats.initial_checks = stats
+                    .initial_checks
+                    .saturating_add(binding.successes.max(0) as usize);
+            }
+            if binding.enabled {
+                plan.active_bindings += 1;
+                stats.bindings = stats.bindings.saturating_add(1);
+                if ech {
+                    stats.ech_bindings = stats.ech_bindings.saturating_add(1);
+                }
             }
         }
     }
@@ -1481,6 +1496,8 @@ fn prepare_recipes<'a>(
                 history_orphan: stats.history_orphan,
                 history_ranking: family.map(PlanFamily::history_ranks_plans),
                 history_source: family.map(PlanFamily::history),
+                initial_bindings: stats.initial_bindings,
+                initial_checks: stats.initial_checks,
                 outcomes: observed,
                 plans: stats.plans,
                 plans_without_history: stats.plans_without_history,
@@ -2656,6 +2673,21 @@ mod tests {
                         ech_origin: "witness.example".into(),
                         ..Binding::default()
                     },
+                    Binding {
+                        kind: "initial".into(),
+                        target: "c.example.com".into(),
+                        plan_id: "plan-1".into(),
+                        level: 3,
+                        successes: 2,
+                        port: 443,
+                        transport: 6,
+                        family: 4,
+                        shape: 1,
+                        tcp_profile: 2,
+                        measured_endpoint: Some(Box::new("192.0.2.3:443".parse().unwrap())),
+                        verified_by: 1,
+                        ..Binding::default()
+                    },
                 ]
                 .into(),
                 ..BoxRecord::default()
@@ -2715,7 +2747,7 @@ mod tests {
         assert_eq!(live["state"], "ok");
         assert_eq!(live["history_records"], 1);
         assert_eq!(live["saved_plans"], 1);
-        assert_eq!(live["saved_bindings"], 2);
+        assert_eq!(live["saved_bindings"], 3);
         assert_eq!(live["active_bindings"], 2);
         assert_eq!(live["ech_bindings"], 1);
         assert_eq!(live["represented_families"], 1);
@@ -2730,6 +2762,8 @@ mod tests {
         let split = family("measured_split");
         assert_eq!(split["plans"], 1);
         assert_eq!(split["bindings"], 2);
+        assert_eq!(split["initial_bindings"], 1);
+        assert_eq!(split["initial_checks"], 2);
         assert_eq!(split["ech_bindings"], 1);
         assert_eq!(split["history"], 1);
         assert_eq!(split["history_modeled"], 1);

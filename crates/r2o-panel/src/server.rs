@@ -1711,7 +1711,14 @@ fn merge_recipe_families(
                 .iter_mut()
                 .find(|current| current.get("family").and_then(Value::as_str) == Some(name))
             {
-                for field in ["plans", "plans_without_history", "bindings", "ech_bindings"] {
+                for field in [
+                    "plans",
+                    "plans_without_history",
+                    "bindings",
+                    "ech_bindings",
+                    "initial_bindings",
+                    "initial_checks",
+                ] {
                     let first = existing.get(field).and_then(Value::as_u64).unwrap_or(0);
                     let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
                     existing[field] = Value::from(first.max(second));
@@ -3938,6 +3945,7 @@ mod http_tests {
                 ],
                 "families": [
                     {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
+                        "initial_bindings": 25, "initial_checks": 31,
                         "outcomes": {"events": 1, "probes": 4, "application": 1}, "recipe_supported": false},
                     {"family": "quic", "plans": 0, "history": 0, "outcomes": null},
                     {"family": "voice", "plans": 0, "history": 0, "outcomes": null}
@@ -3981,6 +3989,7 @@ mod http_tests {
                 ],
                 "families": [
                     {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
+                        "initial_bindings": 24, "initial_checks": 30,
                         "outcomes": {"events": 1, "probes": 2, "local_error": 1}, "recipe_supported": false},
                     {"family": "quic", "plans": 0, "bindings": 0, "history": 1, "history_orphan": 1,
                         "outcomes": {"events": 1, "protocol_response": 1}},
@@ -4010,6 +4019,8 @@ mod http_tests {
             .unwrap();
         assert_eq!(composite["plans"], 1);
         assert_eq!(composite["bindings"], 2);
+        assert_eq!(composite["initial_bindings"], 25);
+        assert_eq!(composite["initial_checks"], 31);
         assert_eq!(composite["history"], 2);
         assert_eq!(composite["recipe_supported"], false);
         assert_eq!(
