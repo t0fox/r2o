@@ -24522,8 +24522,9 @@ group_block_proven: false,
                             R2oTlsFallbackPass::FirstResponse => {
                                 fallback_policy.first_tls_response()
                             }
-                            R2oTlsFallbackPass::Deferred => fallback_policy.single(),
-                            R2oTlsFallbackPass::Full => fallback_policy,
+                            R2oTlsFallbackPass::Deferred | R2oTlsFallbackPass::Full => {
+                                fallback_policy
+                            }
                         },
                         false,
                         Some(&dropped_events),
@@ -24597,6 +24598,11 @@ group_block_proven: false,
                         );
                         return outcome;
                     }
+                    let connect_backoff = r2o_discovery_count_connect_timeouts(
+                        &mut connect_timeouts,
+                        candidate_evidence,
+                        applied,
+                    );
                     if pass == R2oTlsFallbackPass::FirstResponse
                         && let Some(arm) = arm
                         && result.as_ref().is_err_and(|error| {
@@ -24612,11 +24618,7 @@ group_block_proven: false,
                                 == r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
                     });
                     last_trial = (result, applied);
-                    if r2o_discovery_count_connect_timeouts(
-                        &mut connect_timeouts,
-                        candidate_evidence,
-                        applied,
-                    ) {
+                    if connect_backoff {
                         outcome.detail.push_str(R2O_DISCOVERY_CONNECT_BACKOFF);
                         break;
                     }
