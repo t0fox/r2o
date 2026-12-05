@@ -11413,9 +11413,21 @@ enum R2oFamilyTrialBudget<'a> {
     Standalone,
     Discovery(std::time::Instant, Option<bool>),
     ClientFirst(std::time::Instant, bool),
+    FirstTlsResponse(std::time::Instant),
     Transfer(std::time::Instant),
     RtcTransfer(std::time::Instant, R2oRtcProbe),
     Initial(std::time::Instant, &'a std::cell::Cell<Option<[u8; 16]>>),
+}
+
+#[cfg(unix)]
+fn r2o_discovery_first_tls_window(connect_us: i64) -> Option<std::time::Duration> {
+    let handshake_us = u64::try_from(connect_us).ok().filter(|&us| us != 0)?;
+    // Учитываем время TCP-рукопожатия и запас на обработку ClientHello сервером.
+    let window_us = handshake_us
+        .saturating_mul(3)
+        .saturating_add(35_000)
+        .clamp(40_000, 650_000);
+    Some(std::time::Duration::from_micros(window_us))
 }
 
 #[cfg(unix)]
@@ -11476,6 +11488,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         R2oFamilyTrialBudget::Standalone => None,
         R2oFamilyTrialBudget::Discovery(deadline, _)
         | R2oFamilyTrialBudget::ClientFirst(deadline, _)
+        | R2oFamilyTrialBudget::FirstTlsResponse(deadline)
         | R2oFamilyTrialBudget::Transfer(deadline)
         | R2oFamilyTrialBudget::RtcTransfer(deadline, _)
         | R2oFamilyTrialBudget::Initial(deadline, _) => Some(deadline),
@@ -11503,10 +11516,12 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             deadline: match budget {
                 R2oFamilyTrialBudget::Discovery(deadline, _)
                 | R2oFamilyTrialBudget::ClientFirst(deadline, _)
+                | R2oFamilyTrialBudget::FirstTlsResponse(deadline)
                 | R2oFamilyTrialBudget::RtcTransfer(deadline, _) => Some(deadline),
                 _ => None,
             },
             rtc_transport,
+            first_tls_response: None,
         };
         let probe_key = if initial {
             destination.to_string()
@@ -11609,7 +11624,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             .then_some(client_hello)
             .flatten();
         let fetch_result = match connected {
-            Ok((stream, local_ip, connected_port, _)) if connected_port == local_port => {
+            Ok((stream, local_ip, connected_port, connect_us)) if connected_port == local_port => {
                 transport_established = true;
                 if initial {
                     initial_flow = Some(r2o_ask_flow_key(local_ip, local_port, destination));
@@ -11703,12 +11718,20 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                                 },
                             )
                         } else {
+                            let phase_budget =
+                                (!transfer || rtc_transport != R2oRtcProbe::Disabled).then(|| {
+                                    let mut phase = phase_budget();
+                                    if matches!(budget, R2oFamilyTrialBudget::FirstTlsResponse(_)) {
+                                        phase.first_tls_response =
+                                            r2o_discovery_first_tls_window(connect_us);
+                                    }
+                                    phase
+                                });
                             r2o_controller::fetch::r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
                                 &options,
                                 stream,
                                 packet_budget,
-                                (!transfer || rtc_transport != R2oRtcProbe::Disabled)
-                                    .then(phase_budget),
+                                phase_budget,
                                 request_encoding,
                             )
                         }
@@ -11883,6 +11906,7 @@ struct R2oCandidateTrialPolicy<'a> {
     retries: bool,
     recipe_timestamps: Option<bool>,
     client_first: bool,
+    first_tls_response: bool,
 }
 
 #[cfg(unix)]
@@ -11894,6 +11918,7 @@ impl<'a> R2oCandidateTrialPolicy<'a> {
             retries: true,
             recipe_timestamps: None,
             client_first: false,
+            first_tls_response: false,
         }
     }
 
@@ -11915,8 +11940,74 @@ impl<'a> R2oCandidateTrialPolicy<'a> {
         }
     }
 
+    fn first_tls_response(self) -> Self {
+        Self {
+            first_tls_response: true,
+            ..self
+        }
+    }
+
     fn active(self) -> bool {
         !self.cancel.load(Ordering::Relaxed) && std::time::Instant::now() < self.deadline
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R2oTlsFallbackPass {
+    FirstResponse,
+    Deferred,
+    Full,
+}
+
+#[cfg(unix)]
+struct R2oTlsFallbackSchedule {
+    first_pass: bool,
+    full_trial_probes: usize,
+    deferred: std::collections::VecDeque<(u8, String)>,
+}
+
+#[cfg(unix)]
+impl R2oTlsFallbackSchedule {
+    fn new(first_pass: bool, repeat_client_hello: bool) -> Self {
+        Self {
+            first_pass,
+            full_trial_probes: 1 + usize::from(repeat_client_hello),
+            deferred: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn reserved_probes(&self) -> usize {
+        self.deferred.len() * self.full_trial_probes
+    }
+
+    fn next(
+        &mut self,
+        remaining: usize,
+        fresh: impl FnOnce() -> Option<(u8, String)>,
+    ) -> Option<(R2oTlsFallbackPass, (u8, String))> {
+        use R2oTlsFallbackPass::{Deferred, FirstResponse, Full};
+        if remaining < self.full_trial_probes {
+            return None;
+        }
+        // Резервируем один полный обмен и возможный повтор ClientHello для каждого
+        // отложенного кандидата. Допускаем один штатный повтор при отсутствии APPLIED,
+        // если первая короткая попытка закончилась явной ошибкой сокета.
+        if self.first_pass && remaining >= self.reserved_probes() + self.full_trial_probes + 2 {
+            if let Some(candidate) = fresh() {
+                return Some((FirstResponse, candidate));
+            }
+            self.first_pass = false;
+            return self
+                .deferred
+                .pop_front()
+                .map(|candidate| (Deferred, candidate));
+        }
+        self.first_pass = false;
+        if let Some(candidate) = self.deferred.pop_front() {
+            return Some((Deferred, candidate));
+        }
+        fresh().map(|candidate| (Full, candidate))
     }
 }
 
@@ -12861,6 +12952,14 @@ fn r2o_run_discovery_candidate_trial_with_progress(
                                             policy.deadline,
                                             timestamps,
                                         ),
+                                        None if policy.first_tls_response
+                                            && candidate.order_input.is_none()
+                                            && trial_ech_config.is_none()
+                                            && !layered_rx
+                                            && packet_budget.is_none() =>
+                                        {
+                                            R2oFamilyTrialBudget::FirstTlsResponse(policy.deadline)
+                                        }
                                         None => R2oFamilyTrialBudget::Discovery(
                                             policy.deadline,
                                             policy.recipe_timestamps,
@@ -12916,7 +13015,11 @@ fn r2o_run_discovery_candidate_trial_with_progress(
             (trial.0, trial.1, trial.2, evidence)
         },
         |(result, applied, transport_established, evidence)| {
-            if evidence.layered_rx_handled
+            if (policy.first_tls_response
+                && result.as_ref().is_err_and(|error| {
+                    error == r2o_controller::fetch::R2O_FIRST_TLS_RESPONSE_DEFERRED
+                }))
+                || evidence.layered_rx_handled
                 || attempts.get().saturating_sub(replay_probes) >= exchange_budget
                 || !policy.active()
                 || r2o_discovery_trial_decision(target, result, *applied)
@@ -24251,12 +24354,32 @@ group_block_proven: false,
                             && !outcome.volume_recovery
                             && !cached_volume_cut
                     }));
+                let allow_non_http_alpn = r2o_discovery_client_alpn_verification_allowed(
+                    &target,
+                    client_hello.as_deref(),
+                    &probe_path,
+                    client_alpn_handshake_blocked,
+                    outcome.volume_recovery || cached_volume_cut,
+                );
+                let mut schedule = R2oTlsFallbackSchedule::new(
+                    learn_tls
+                        && !outcome.volume_recovery
+                        && !cached_volume_cut
+                        && !fallback_policy.client_first
+                        && !allow_non_http_alpn
+                        && target
+                            .endpoint
+                            .parse::<std::net::SocketAddr>()
+                            .is_ok_and(|endpoint| endpoint.port() == 443),
+                    client_hello.is_some(),
+                );
                 loop {
                     let cancelled = cancel.load(Ordering::Relaxed);
+                    let remaining =
+                        r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls);
                     if cancelled
                         || !r2o_discovery_trial_time_available(runner_started.elapsed())
-                        || r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls)
-                            < 1 + usize::from(client_hello.is_some())
+                        || remaining < schedule.full_trial_probes
                     {
                         if lookup_recipe {
                             note_skip(
@@ -24321,21 +24444,31 @@ group_block_proven: false,
                     } else {
                         (None, None)
                     };
-                    let (preferred_recipe, arm, candidate) = if let Some((recipe, text)) = preferred
-                    {
-                        (Some(recipe), None, text)
-                    } else if let Some((arm, text)) =
-                        fallback_queue.next_candidate(target.shape, send_cap)
-                    {
-                        (None, Some(arm), text)
-                    } else {
-                        break;
-                    };
+                    let (preferred_recipe, pass, arm, candidate) =
+                        if let Some((recipe, text)) = preferred {
+                            (Some(recipe), R2oTlsFallbackPass::Full, None, text)
+                        } else if let Some((pass, (arm, text))) = schedule.next(remaining, || {
+                            fallback_queue.next_candidate(target.shape, send_cap)
+                        }) {
+                            (None, pass, Some(arm), text)
+                        } else {
+                            break;
+                        };
                     index += 1;
                     let (phase, candidate_source) = if preferred_recipe.is_some() {
                         ("проверяем рецепт синтеза", "рецепт перебора из истории")
                     } else {
-                        ("проверяем выведенный план", "перебор вариантов")
+                        match pass {
+                            R2oTlsFallbackPass::FirstResponse => {
+                                ("ждём первый ответ TLS", "перебор вариантов")
+                            }
+                            R2oTlsFallbackPass::Deferred => {
+                                ("повторяем пробу с полным сроком", "отложенная проверка")
+                            }
+                            R2oTlsFallbackPass::Full => {
+                                ("проверяем выведенный план", "перебор вариантов")
+                            }
+                        }
                     };
                     runner_searches
                         .lock()
@@ -24378,20 +24511,20 @@ group_block_proven: false,
                         &commands,
                         client_hello.as_deref(),
                         client_has_tcp_timestamps,
-                        r2o_discovery_client_alpn_verification_allowed(
-                            &target,
-                            client_hello.as_deref(),
-                            &probe_path,
-                            client_alpn_handshake_blocked,
-                            outcome.volume_recovery || cached_volume_cut,
-                        ),
+                        allow_non_http_alpn,
                         None,
                         &runner_resource_memory,
-                        r2o_discovery_remaining_probes(&probe_counts, probe_cap, ordinary_tls),
+                        remaining.saturating_sub(schedule.reserved_probes()),
                         None,
                         r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                         false,
-                        fallback_policy,
+                        match pass {
+                            R2oTlsFallbackPass::FirstResponse => {
+                                fallback_policy.first_tls_response()
+                            }
+                            R2oTlsFallbackPass::Deferred => fallback_policy.single(),
+                            R2oTlsFallbackPass::Full => fallback_policy,
+                        },
                         false,
                         Some(&dropped_events),
                         &mut |attempt, _, application, result| {
@@ -24464,6 +24597,15 @@ group_block_proven: false,
                         );
                         return outcome;
                     }
+                    if pass == R2oTlsFallbackPass::FirstResponse
+                        && let Some(arm) = arm
+                        && result.as_ref().is_err_and(|error| {
+                            error == r2o_controller::fetch::R2O_FIRST_TLS_RESPONSE_DEFERRED
+                        })
+                    {
+                        schedule.deferred.push_back((arm, candidate));
+                        continue;
+                    }
                     let stop = result.as_ref().is_ok_and(|fetch| {
                         fetch.cloudflare_challenge
                             || fetch.http_outcome
@@ -24481,6 +24623,14 @@ group_block_proven: false,
                     if stop {
                         break;
                     }
+                }
+                if !schedule.deferred.is_empty() {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        outcome.detail,
+                        "; не завершена полная проверка отложенных кандидатов: {}",
+                        schedule.deferred.len()
+                    );
                 }
                 let challenge_or_denial = last_trial.0.as_ref().is_ok_and(|fetch| {
                     fetch.cloudflare_challenge
@@ -63559,6 +63709,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn first_tls_response_schedule_reserves_full_probe_and_client_hello_per_candidate() {
+        use super::{R2oTlsFallbackPass, R2oTlsFallbackSchedule};
+        use R2oTlsFallbackPass::{Deferred, FirstResponse, Full};
+
+        let mut schedule = R2oTlsFallbackSchedule::new(true, true);
+        for (remaining, arm) in [(8, 1), (7, 2)] {
+            let Some((FirstResponse, candidate)) =
+                schedule.next(remaining, || Some((arm, format!("вариант {arm}"))))
+            else {
+                panic!("для кандидата есть место в коротком проходе");
+            };
+            schedule.deferred.push_back(candidate);
+        }
+        assert_eq!(schedule.reserved_probes(), 4);
+        assert!(matches!(
+            schedule.next(5, || panic!("резерв уже занят")),
+            Some((Deferred, (1, text))) if text == "вариант 1"
+        ));
+        // Первая полная проба потратила оба зонда, включая неудачный повтор ClientHello.
+        assert!(matches!(
+            schedule.next(3, || panic!("в очереди ещё один отложенный вариант")),
+            Some((Deferred, (2, text))) if text == "вариант 2"
+        ));
+        assert_eq!(schedule.reserved_probes(), 0);
+        assert!(matches!(
+            schedule.next(8, || Some((3, "вариант 3".into()))),
+            Some((Full, (3, _)))
+        ));
+
+        let mut schedule = R2oTlsFallbackSchedule::new(true, false);
+        schedule.deferred.push_back((4, "вариант 4".into()));
+        assert!(matches!(
+            schedule.next(12, || None),
+            Some((Deferred, (4, _)))
+        ));
+        assert!(schedule.next(11, || None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn client_first_skips_waiting_for_https_after_the_captured_hello_gets_an_alert() {
         use r2o_core::control::{AppliedEvent, BindingContext};
         use std::io::{Read, Write};
@@ -63567,7 +63757,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         const PLAN: &str = "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n";
-        let run = |client_first| {
+        let run = |client_first: bool, short_response: bool| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = listener.local_addr().unwrap();
             let target = DiscoveryTarget {
@@ -63661,6 +63851,11 @@ mod tests {
                 super::R2oCandidateTrialPolicy::until(&cancel, started + Duration::from_secs(7))
                     .single()
                     .client_first(client_first.then_some(true));
+            let policy = if short_response {
+                policy.first_tls_response()
+            } else {
+                policy
+            };
             let trial = super::r2o_run_discovery_candidate_trial_with_progress(
                 &target,
                 PLAN,
@@ -63702,20 +63897,28 @@ mod tests {
                     trial.result.unwrap_err(),
                     "на ClientHello получен другой ответ"
                 );
+            } else if short_response {
+                assert_eq!(
+                    trial.result.unwrap_err(),
+                    r2o_controller::fetch::R2O_FIRST_TLS_RESPONSE_DEFERRED
+                );
             } else {
                 assert!(trial.result.is_err());
             }
             elapsed
         };
-        let baseline = run(false);
-        let client_first = run(true);
+        let baseline = run(false, false);
+        let client_first = run(true, false);
+        let short_response = run(false, true);
         println!(
-            "R2O_CLIENT_FIRST_TIMING baseline_us={} replay_first_us={}",
+            "R2O_CLIENT_FIRST_TIMING baseline_us={} replay_first_us={} short_response_us={}",
             baseline.as_micros(),
-            client_first.as_micros()
+            client_first.as_micros(),
+            short_response.as_micros()
         );
         assert!(baseline >= Duration::from_secs(4));
         assert!(client_first < Duration::from_secs(1));
+        assert!(short_response < Duration::from_secs(1));
     }
 
     #[cfg(unix)]

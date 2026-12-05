@@ -16,12 +16,15 @@ use rustls::{ProtocolVersion, RootCertStore, StreamOwned};
 const SO_MARK: libc::c_int = 36;
 pub const R2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок сетевой проверки Discovery";
+pub const R2O_FIRST_TLS_RESPONSE_DEFERRED: &str =
+    "первый ответ TLS не получен в короткое окно, нужна полная проверка";
 
 #[derive(Clone, Copy)]
 pub struct R2oFetchPhaseBudget {
     pub timeout: Duration,
     pub deadline: Option<Instant>,
     pub rtc_transport: R2oRtcProbe,
+    pub first_tls_response: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,6 +41,7 @@ impl From<Duration> for R2oFetchPhaseBudget {
             timeout,
             deadline: None,
             rtc_transport: R2oRtcProbe::Disabled,
+            first_tls_response: None,
         }
     }
 }
@@ -1864,6 +1868,7 @@ pub fn verify_direct_https_stream_with_grease(
             timeout: options.deadline,
             deadline: Some(deadline),
             rtc_transport: R2oRtcProbe::Disabled,
+            first_tls_response: None,
         }),
         Some(connection),
         r2o_tcp_data_packets,
@@ -1887,6 +1892,7 @@ pub fn r2o_fetch_rtc_transport(
             timeout: options.deadline,
             deadline: Some(deadline),
             rtc_transport: probe,
+            first_tls_response: None,
         }),
     )
     .map_err(|error| error.message)
@@ -2288,10 +2294,28 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         (connection, socket)
     };
     let mut r2o_socket = R2oTlsTcpStream::new(socket);
+    if let Some(window) = phase_budget.and_then(|budget| budget.first_tls_response)
+        && !tcp_order
+        && ech.is_none()
+        && !dns_probe
+    {
+        r2o_socket.first_response = Some(R2oFirstTlsRead {
+            window,
+            until: None,
+            handshake_end: deadline,
+        });
+    }
     while connection.is_handshaking() {
         set_deadline(&r2o_socket.socket, deadline)?;
         match connection.complete_io(&mut r2o_socket) {
             Ok(_) => {}
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|error| error.is::<R2oDeferredTlsRead>()) =>
+            {
+                return Err(R2O_FIRST_TLS_RESPONSE_DEFERRED.into());
+            }
             // После промежуточного таймаута сокета продолжаем рукопожатие
             // до крайнего срока фазы.
             Err(error)
@@ -2932,6 +2956,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         timeout: options.deadline,
                         deadline: overall_deadline,
                         rtc_transport: R2oRtcProbe::Disabled,
+                        first_tls_response: None,
                     },
                     need,
                     r2o_http_connection_closes(parser.headers()),
@@ -4462,7 +4487,25 @@ struct R2oTlsTcpStream {
     socket: TcpStream,
     r2o_wire_bytes: u64,
     r2o_records: R2oTlsRecordTracker,
+    first_response: Option<R2oFirstTlsRead>,
 }
+
+struct R2oFirstTlsRead {
+    window: Duration,
+    until: Option<Instant>,
+    handshake_end: Instant,
+}
+
+#[derive(Debug)]
+struct R2oDeferredTlsRead;
+
+impl std::fmt::Display for R2oDeferredTlsRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(R2O_FIRST_TLS_RESPONSE_DEFERRED)
+    }
+}
+
+impl std::error::Error for R2oDeferredTlsRead {}
 
 impl R2oTlsTcpStream {
     fn new(socket: TcpStream) -> Self {
@@ -4470,6 +4513,7 @@ impl R2oTlsTcpStream {
             socket,
             r2o_wire_bytes: 0,
             r2o_records: R2oTlsRecordTracker::default(),
+            first_response: None,
         }
     }
 
@@ -4481,11 +4525,57 @@ impl R2oTlsTcpStream {
     fn r2o_record_missing(&self) -> u32 {
         self.r2o_records.body_missing_bytes()
     }
+
+    fn read_first_response(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(window) = self.first_response.as_mut() else {
+            return self.socket.read(buffer);
+        };
+        // Пока ClientHello не принят сокетом к отправке целиком, rustls не читает TLS.
+        let now = Instant::now();
+        let until = *window.until.get_or_insert_with(|| {
+            now.checked_add(window.window)
+                .unwrap_or(window.handshake_end)
+        });
+        if until >= window.handshake_end {
+            self.first_response = None;
+            return self.socket.read(buffer);
+        }
+        let wait = until.saturating_duration_since(now);
+        if wait.is_zero() {
+            return Err(if now < window.handshake_end {
+                io::Error::other(R2oDeferredTlsRead)
+            } else {
+                io::ErrorKind::TimedOut.into()
+            });
+        }
+        self.socket.set_read_timeout(Some(wait))?;
+        let length = match self.socket.read(buffer) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && (until..window.handshake_end).contains(&Instant::now()) =>
+            {
+                return Err(io::Error::other(R2oDeferredTlsRead));
+            }
+            result => result?,
+        };
+        if length != 0 {
+            // Даже один байт оставляет rustls на том же сокете до штатного срока фазы.
+            let remaining = window
+                .handshake_end
+                .saturating_duration_since(Instant::now());
+            self.socket
+                .set_read_timeout(Some(remaining.max(Duration::from_micros(1))))?;
+            self.first_response = None;
+        }
+        Ok(length)
+    }
 }
 
 impl Read for R2oTlsTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let length = self.socket.read(buffer)?;
+        let length = self.read_first_response(buffer)?;
         if length != 0 {
             self.r2o_wire_bytes = self.r2o_wire_bytes.saturating_add(length as u64);
             self.r2o_records.observe(&buffer[..length]);
@@ -6970,6 +7060,120 @@ mod tests {
     }
 
     #[test]
+    fn first_tls_response_window_defers_silence_and_preserves_partial_handshake() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::{net::TcpListener, thread};
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let config = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate_der.clone()], private_key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..9 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_nodelay(true).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                let mut connection = ServerConnection::new(Arc::clone(&config)).unwrap();
+                while !connection.wants_write() {
+                    assert_ne!(connection.read_tls(&mut socket).unwrap(), 0);
+                    connection.process_new_packets().unwrap();
+                }
+                if matches!(attempt, 0 | 1 | 3 | 4 | 7) {
+                    // Приёмник получил ClientHello и оставляет соединение открытым без ответа.
+                    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+                    continue;
+                }
+                if attempt == 6 {
+                    let mut flight = Vec::new();
+                    while connection.wants_write() {
+                        connection.write_tls(&mut flight).unwrap();
+                    }
+                    socket.write_all(&flight[..1]).unwrap();
+                    thread::sleep(Duration::from_millis(170));
+                    socket.write_all(&flight[1..]).unwrap();
+                } else if attempt == 8 {
+                    thread::sleep(Duration::from_millis(170));
+                }
+                let mut tls = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    tls.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
+                    .unwrap();
+                tls.flush().unwrap();
+            }
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            ip: Some(address.ip()),
+            port: address.port(),
+            path: "/".into(),
+            deadline: R2O_VERIFY_STEP_TIMEOUT,
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let fetch = |short: bool| {
+            let budget = R2oFetchPhaseBudget {
+                first_tls_response: short.then_some(Duration::from_millis(40)),
+                ..options.deadline.into()
+            };
+            r2o_fetch_connected_stream_with_roots_and_encoding(
+                &options,
+                TcpStream::connect(address).unwrap(),
+                address,
+                Instant::now(),
+                R2oFetchEncoding::Identity,
+                roots.clone().into(),
+                None,
+                None,
+                Some(budget),
+            )
+        };
+        let started = Instant::now();
+        for _ in 0..2 {
+            assert_ne!(fetch(false).unwrap_err(), R2O_FIRST_TLS_RESPONSE_DEFERRED);
+        }
+        assert!(fetch(false).unwrap().application_verified);
+        let baseline = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(fetch(true).unwrap_err(), R2O_FIRST_TLS_RESPONSE_DEFERRED);
+        }
+        assert!(fetch(true).unwrap().application_verified);
+        let short = started.elapsed();
+        // Первый байт пришёл вовремя, оставшаяся часть ServerHello позже короткого окна.
+        assert!(fetch(true).unwrap().application_verified);
+        assert_eq!(fetch(true).unwrap_err(), R2O_FIRST_TLS_RESPONSE_DEFERRED);
+        // Полная проверка отложенной цели допускает поздний первый байт.
+        assert!(fetch(false).unwrap().application_verified);
+        server.join().unwrap();
+        println!(
+            "R2O_FIRST_TLS_RESPONSE baseline_us={} deferred_us={}",
+            baseline.as_micros(),
+            short.as_micros()
+        );
+        assert!(baseline > short * 10);
+    }
+
+    #[test]
     fn https_полный_ответ_401_403_404_подтверждает_доступность_сервера() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use std::{net::TcpListener, sync::Arc, thread};
@@ -7133,6 +7337,7 @@ mod tests {
                     timeout: Duration::from_secs(2),
                     deadline: limited.then(|| started + options.deadline),
                     rtc_transport: R2oRtcProbe::Disabled,
+                    first_tls_response: None,
                 }),
                 None,
                 |_| {
@@ -9183,6 +9388,7 @@ mod tests {
                     timeout: options.deadline,
                     deadline: Some(Instant::now() + options.deadline),
                     rtc_transport: probe,
+                    first_tls_response: None,
                 }),
             )
             .unwrap();
