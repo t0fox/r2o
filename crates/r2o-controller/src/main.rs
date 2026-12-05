@@ -4857,7 +4857,7 @@ fn catalog_commands_with_storage(
                 };
                 let command = wire_records.frame(|records| {
                     if binding.port == 0 {
-                        r2o_catalog_encode_set_addr(address, shape, records)
+                        encode_set_addr(address, shape, records)
                     } else {
                         control::encode_set_endpoint(
                             std::net::SocketAddr::new(address, binding.port),
@@ -5192,29 +5192,6 @@ fn r2o_catalog_compile_plan(text: &str, plan_id: &str) -> Option<CompiledPlan> {
     compile_plan(text)
         .inspect_err(|error| eprintln!("каталог: план {plan_id} не собирается: {error}"))
         .ok()
-}
-
-#[cfg(unix)]
-fn r2o_catalog_encode_set_addr(
-    address: std::net::IpAddr,
-    shape: u8,
-    wire_records: &[u8],
-) -> Result<Vec<u8>, &'static str> {
-    let mut body = Vec::with_capacity(18 + wire_records.len());
-    match address {
-        std::net::IpAddr::V4(address) => {
-            body.push(4);
-            body.extend_from_slice(&address.octets());
-            body.extend_from_slice(&[0; 12]);
-        }
-        std::net::IpAddr::V6(address) => {
-            body.push(6);
-            body.extend_from_slice(&address.octets());
-        }
-    }
-    body.push(shape);
-    body.extend_from_slice(wire_records);
-    control::encode_frame(COMMAND_SET_ADDR, &body)
 }
 
 /// Снять постоянную привязку того же типа, которым она устанавливалась.
