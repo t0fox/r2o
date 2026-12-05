@@ -20,7 +20,7 @@ use r2o_core::plan::PLAN_MAGIC;
 use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
 use r2o_core::tls::TlsInfo;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -439,6 +439,8 @@ pub struct NamePlans {
     https_names: HttpsNames,
     exact_capacity: usize,
     plan_clock: Cell<u64>,
+    eviction_snapshot: u64,
+    eviction_candidates: Vec<(u64, ExactVictim)>,
     /// C `next_binding`: монотонный номер привязки, не зависящий от revision.
     binding_generation: Cell<u64>,
     shape_misses: Cell<u64>,
@@ -1075,6 +1077,63 @@ enum ExactVictim {
     Probe(NameProbeKey),
 }
 
+const EXACT_EVICTION_BATCH: usize = 64;
+
+enum ExactVictimRef<'a> {
+    Name(&'a str, u8, u8),
+    Addr(AddrPlanKey),
+    Probe(&'a NameProbeKey),
+}
+
+impl ExactVictimRef<'_> {
+    fn try_into_owned(self) -> Option<ExactVictim> {
+        fn copy_name(host: &str, family: u8, shape: u8) -> Option<NamePlanKey> {
+            let mut name = String::new();
+            name.try_reserve_exact(host.len()).ok()?;
+            name.push_str(host);
+            Some(NamePlanKey {
+                host: name,
+                family,
+                shape,
+            })
+        }
+
+        Some(match self {
+            Self::Name(host, family, shape) => ExactVictim::Name(copy_name(host, family, shape)?),
+            Self::Addr(key) => ExactVictim::Addr(key),
+            Self::Probe(key) => ExactVictim::Probe(NameProbeKey {
+                name: copy_name(&key.name.host, key.name.family, key.name.shape)?,
+                source_port: key.source_port,
+            }),
+        })
+    }
+}
+
+struct EvictionCandidate<'a> {
+    rank: (u64, usize),
+    key: ExactVictimRef<'a>,
+}
+
+impl Ord for EvictionCandidate<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank.cmp(&other.rank)
+    }
+}
+
+impl PartialOrd for EvictionCandidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Eq for EvictionCandidate<'_> {}
+
+impl PartialEq for EvictionCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank
+    }
+}
+
 impl Default for NamePlans {
     fn default() -> Self {
         Self::with_capacity(MAX_NAME_PLANS)
@@ -1112,6 +1171,8 @@ impl NamePlans {
             https_names: HttpsNames::default(),
             exact_capacity: exact_capacity.max(1),
             plan_clock: Cell::new(0),
+            eviction_snapshot: 0,
+            eviction_candidates: Vec::new(),
             binding_generation: Cell::new(0),
             shape_misses: Cell::new(0),
             send_maxlen: 0,
@@ -1231,41 +1292,106 @@ impl NamePlans {
         shared
     }
 
-    fn exact_victim(&self) -> Option<ExactVictim> {
-        let mut oldest: Option<(u64, ExactVictim)> = None;
-        for (host, entry) in self.plans.iter() {
-            let used = entry.installed.last_used.get();
-            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
-                oldest = Some((
-                    used,
-                    ExactVictim::Name(NamePlanKey {
-                        host: host.to_owned(),
-                        family: entry.family,
-                        shape: entry.shape,
-                    }),
-                ));
-            }
-        }
-        for (address, entry) in self.addr_plans.iter() {
-            let used = entry.last_used.get();
-            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
-                oldest = Some((
-                    used,
-                    ExactVictim::Addr(AddrPlanKey {
+    fn exact_entries(&self) -> impl Iterator<Item = (u64, ExactVictimRef<'_>)> {
+        self.plans
+            .iter()
+            .map(|(host, entry)| {
+                (
+                    entry.installed.last_used.get(),
+                    ExactVictimRef::Name(host, entry.family, entry.shape),
+                )
+            })
+            .chain(self.addr_plans.iter().map(|(address, entry)| {
+                (
+                    entry.last_used.get(),
+                    ExactVictimRef::Addr(AddrPlanKey {
                         address,
                         shape: entry.addr_meta.shape,
                         port: entry.addr_meta.port,
                     }),
-                ));
+                )
+            }))
+            .chain(self.probes.entries.iter().map(|entry| {
+                (
+                    entry.probe.last_used.get(),
+                    ExactVictimRef::Probe(&entry.key),
+                )
+            }))
+    }
+
+    fn exact_victim(&mut self) -> Option<ExactVictim> {
+        if self.exact_capacity <= EXACT_EVICTION_BATCH {
+            return self.scan_exact_victim();
+        }
+        let clock = self.plan_clock.get();
+        if clock < self.eviction_snapshot {
+            self.eviction_candidates.clear();
+        }
+        while let Some((used, key)) = self.eviction_candidates.pop() {
+            let current = match &key {
+                ExactVictim::Name(key) => self.plans.get(key).map(|entry| entry.last_used.get()),
+                ExactVictim::Addr(key) => {
+                    self.addr_plans.get(key).map(|entry| entry.last_used.get())
+                }
+                ExactVictim::Probe(key) => self.probes.get(key).map(|entry| entry.last_used.get()),
+            };
+            if current == Some(used) {
+                return Some(key);
             }
         }
-        for entry in &self.probes.entries {
-            let used = entry.probe.last_used.get();
-            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
-                oldest = Some((used, ExactVictim::Probe(entry.key.clone())));
+
+        // Новые и использованные записи получают более поздние отметки. Неизменившиеся
+        // кандидаты остаются старше остальных, пока не переполнится счётчик.
+        self.eviction_snapshot = clock;
+        let mut candidates = std::mem::take(&mut self.eviction_candidates);
+        let mut oldest = BinaryHeap::new();
+        if candidates
+            .try_reserve_exact(EXACT_EVICTION_BATCH - 1)
+            .is_err()
+            || oldest.try_reserve_exact(EXACT_EVICTION_BATCH + 1).is_err()
+        {
+            drop(candidates);
+            return self.scan_exact_victim();
+        }
+        for (ordinal, (used, key)) in self.exact_entries().enumerate() {
+            let entry = EvictionCandidate {
+                rank: (used, ordinal),
+                key,
+            };
+            if oldest.len() <= EXACT_EVICTION_BATCH {
+                oldest.push(entry);
+            } else if let Some(mut worst) = oldest.peek_mut()
+                && entry < *worst
+            {
+                *worst = entry;
             }
         }
-        oldest.map(|(_, victim)| victim)
+        let mut oldest = oldest.into_sorted_vec();
+        // При равных отметках порядок обхода таблиц мог измениться между вытеснениями.
+        if oldest
+            .windows(2)
+            .any(|pair| pair[0].rank.0 == pair[1].rank.0)
+        {
+            return oldest.into_iter().next()?.key.try_into_owned();
+        }
+        oldest.truncate(EXACT_EVICTION_BATCH);
+        let mut oldest = oldest.into_iter();
+        let victim = oldest.next()?.key.try_into_owned()?;
+        for entry in oldest.rev() {
+            let Some(key) = entry.key.try_into_owned() else {
+                candidates.clear();
+                break;
+            };
+            candidates.push((entry.rank.0, key));
+        }
+        self.eviction_candidates = candidates;
+        Some(victim)
+    }
+
+    fn scan_exact_victim(&self) -> Option<ExactVictim> {
+        self.exact_entries()
+            .min_by_key(|(used, _)| *used)
+            .and_then(|(_, key)| key.try_into_owned())
     }
 
     fn make_room_exact(&mut self) -> bool {
@@ -1453,6 +1579,7 @@ impl NamePlans {
                 COMMAND_SET_HTTPS => self.set_https(body),
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
+                    self.eviction_candidates = Vec::new();
                     self.has_tcp_order = false;
                     self.dns_plans.clear();
                     self.addr_plans.clear();
@@ -6354,6 +6481,52 @@ mod tests {
                 })
                 .ok
         );
+    }
+
+    #[test]
+    fn пакет_вытеснения_учитывает_доступ_и_переустановку() {
+        let capacity = super::EXACT_EVICTION_BATCH + 2;
+        let mut plans = NamePlans::with_capacity(capacity);
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        let command = encode_set_addr(address, SHAPE_MODERN, &tls_plan_records([7; 16])).unwrap();
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut command.as_slice()).unwrap())
+                .ok
+        );
+        for i in 0..capacity - 1 {
+            assert!(plans.handle(&set_name(&format!("host-{i}.example"))).ok);
+        }
+
+        assert!(plans.handle(&set_name("extra-1.example")).ok);
+        assert!(
+            plans
+                .find_target(
+                    None,
+                    Some(r2o_core::addr::Address::new(address)),
+                    4,
+                    SHAPE_MODERN,
+                    0
+                )
+                .is_none()
+        );
+        assert!(!plans.eviction_candidates.is_empty());
+
+        assert!(plans.select(&tcp_tls_packet("host-0.example")).is_some());
+        let delete = control::encode_delete_name("host-1.example", 6, SHAPE_MODERN, 4).unwrap();
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut delete.as_slice()).unwrap())
+                .ok
+        );
+        assert!(plans.handle(&set_name("host-1.example")).ok);
+
+        assert!(plans.handle(&set_name("extra-2.example")).ok);
+        assert_eq!(plans.r2o_plan_count(), capacity);
+        assert!(plans.select(&tcp_tls_packet("host-0.example")).is_some());
+        assert!(plans.select(&tcp_tls_packet("host-1.example")).is_some());
+        assert!(plans.select(&tcp_tls_packet("host-2.example")).is_none());
+        assert!(plans.select(&tcp_tls_packet("host-3.example")).is_some());
     }
 
     #[test]
