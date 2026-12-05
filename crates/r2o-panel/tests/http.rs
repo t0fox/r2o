@@ -1019,9 +1019,11 @@ fn status_merges_independent_controller_live_snapshots() {
             "family": family, "resolved_ip": ip, "state": state, "checked_at": checked,
         })
     };
-    let profile = |id, connections: Vec<Value>| {
+    let profile = |id, requests_sent: Option<u64>, connections: Vec<Value>| {
         serde_json::json!({
             "profile_id": id, "scope": "router", "configured": true, "service_active": true,
+            "requests_sent": requests_sent,
+            "usage_observed": requests_sent.map(|sent| sent > 0),
             "connections": connections,
         })
     };
@@ -1030,9 +1032,17 @@ fn status_merges_independent_controller_live_snapshots() {
         (
             &live4,
             vec![
-                profile("a", vec![connection(4, "192.0.2.42", "direct_ok", recent)]),
-                profile("b", vec![]),
-                profile("c", vec![connection(4, "192.0.2.42", "failed", recent)]),
+                profile(
+                    "a",
+                    Some(0),
+                    vec![connection(4, "192.0.2.42", "direct_ok", recent)],
+                ),
+                profile("b", None, vec![]),
+                profile(
+                    "c",
+                    None,
+                    vec![connection(4, "192.0.2.42", "failed", recent)],
+                ),
             ],
         ),
         (
@@ -1040,12 +1050,17 @@ fn status_merges_independent_controller_live_snapshots() {
             vec![
                 profile(
                     "a",
+                    Some(42),
                     vec![
                         connection(6, "2001:db8::6", "recovered", recent),
                         connection(4, "192.0.2.43", "detected", None),
                     ],
                 ),
-                profile("b", vec![connection(6, "2001:db8::7", "direct_ok", recent)]),
+                profile(
+                    "b",
+                    Some(7),
+                    vec![connection(6, "2001:db8::7", "direct_ok", recent)],
+                ),
                 serde_json::json!({
                     "profile_id":"c", "scope":"router", "configured":true, "service_active":true,
                     "host":"resolver.example", "resolved_ip":"2001:db8::8", "failure":"no_route",
@@ -1053,6 +1068,7 @@ fn status_merges_independent_controller_live_snapshots() {
                 }),
                 profile(
                     "obsolete",
+                    None,
                     vec![connection(6, "2001:db8::f", "direct_ok", recent)],
                 ),
             ],
@@ -1099,6 +1115,10 @@ fn status_merges_independent_controller_live_snapshots() {
     let dns = knowledge["dns_services"].as_array().unwrap();
     assert_eq!(dns.len(), 3);
     assert_eq!(dns[0]["profile_id"], "a");
+    assert_eq!(dns[0]["requests_sent"], 0);
+    assert_eq!(dns[0]["usage_observed"], false);
+    assert_eq!(dns[1]["requests_sent"], 7);
+    assert_eq!(dns[1]["usage_observed"], true);
     assert_eq!(dns[0]["connections"].as_array().unwrap().len(), 2);
     assert_eq!(dns[0]["connections"][0]["resolved_ip"], "192.0.2.42");
     assert_eq!(dns[0]["connections"][0]["state"], "direct_ok");
