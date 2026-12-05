@@ -270,7 +270,7 @@ impl Outcomes {
             if !box_record.bindings.iter().any(|binding| {
                 binding.enabled
                     && binding.level >= 3
-                    && binding.recheck_since.is_none()
+                    && binding.recheck.since().is_none()
                     && binding.kind == "name"
                     && binding.target == target.host
                     && binding.family == target.family

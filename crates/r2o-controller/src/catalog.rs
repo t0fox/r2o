@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
 
@@ -349,15 +350,100 @@ pub struct Binding {
     pub ech_origin: Box<str>,
     #[serde(
         default,
-        with = "optional_timestamp",
-        skip_serializing_if = "option_is_zero"
+        rename = "recheck_since",
+        skip_serializing_if = "BindingRecheck::skip_timestamp"
     )]
-    pub recheck_since: Option<i64>,
-    /// Монотонная отметка текущего процесса, не попадающая в файл каталога.
-    #[serde(skip)]
-    pub recheck_mono: Option<std::time::Instant>,
+    pub recheck: BindingRecheck,
     #[serde(skip_serializing_if = "is_zero")]
     pub budget: u8,
+}
+
+/// Отметки повторной проверки привязки.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BindingRecheck(
+    #[cfg(not(target_arch = "mips"))] Option<Box<BindingRecheckTimes>>,
+    // При восстановлении большого каталога MIPS быстрее читает отметки из самой привязки.
+    #[cfg(target_arch = "mips")] BindingRecheckTimes,
+);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct BindingRecheckTimes {
+    since: Option<i64>,
+    monotonic: Option<Instant>,
+}
+
+impl BindingRecheck {
+    fn new(since: Option<i64>, monotonic: Option<Instant>) -> Self {
+        let mut recheck = Self::default();
+        recheck.set(since, monotonic);
+        recheck
+    }
+
+    #[inline]
+    fn times(&self) -> Option<&BindingRecheckTimes> {
+        #[cfg(not(target_arch = "mips"))]
+        {
+            self.0.as_deref()
+        }
+        #[cfg(target_arch = "mips")]
+        {
+            Some(&self.0)
+        }
+    }
+
+    pub fn since(&self) -> Option<i64> {
+        self.times().and_then(|times| times.since)
+    }
+
+    pub fn monotonic(&self) -> Option<Instant> {
+        self.times().and_then(|times| times.monotonic)
+    }
+
+    pub fn set(&mut self, since: Option<i64>, monotonic: Option<Instant>) {
+        #[cfg(target_arch = "mips")]
+        {
+            self.0 = BindingRecheckTimes { since, monotonic };
+        }
+        #[cfg(not(target_arch = "mips"))]
+        self.set_compact(since, monotonic);
+    }
+
+    #[cfg(not(target_arch = "mips"))]
+    fn set_compact(&mut self, since: Option<i64>, monotonic: Option<Instant>) {
+        if since.is_none() && monotonic.is_none() {
+            self.0 = None;
+        } else if let Some(times) = self.0.as_mut() {
+            **times = BindingRecheckTimes { since, monotonic };
+        } else {
+            self.0 = Some(Box::new(BindingRecheckTimes { since, monotonic }));
+        }
+    }
+
+    pub fn set_since(&mut self, since: Option<i64>) {
+        self.set(since, self.monotonic());
+    }
+
+    fn skip_timestamp(&self) -> bool {
+        option_is_zero(&self.since())
+    }
+}
+
+impl From<Option<i64>> for BindingRecheck {
+    fn from(since: Option<i64>) -> Self {
+        Self::new(since, None)
+    }
+}
+
+impl Serialize for BindingRecheck {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        optional_timestamp::serialize(&self.since(), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BindingRecheck {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        optional_timestamp::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// Ноль означает
@@ -934,7 +1020,7 @@ impl Catalog {
                         "box {box_index}: invalid RAW endpoint binding"
                     )));
                 }
-                if let Some(recheck_since) = binding.recheck_since {
+                if let Some(recheck_since) = binding.recheck.since() {
                     validate_timestamp(recheck_since)?;
                 }
             }
@@ -1357,15 +1443,17 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
         input: merge_field(base.map(|base| &base.input), &local.input, &latest.input),
         probe_path: local.probe_path.clone(),
         ech_origin: local.ech_origin.clone(),
-        recheck_since: merge_optional_timestamp(
-            base.and_then(|base| base.recheck_since),
-            local.recheck_since,
-            latest.recheck_since,
-        ),
-        recheck_mono: merge_field(
-            base.map(|base| &base.recheck_mono),
-            &local.recheck_mono,
-            &latest.recheck_mono,
+        recheck: BindingRecheck::new(
+            merge_optional_timestamp(
+                base.and_then(|base| base.recheck.since()),
+                local.recheck.since(),
+                latest.recheck.since(),
+            ),
+            merge_field(
+                base.map(|base| base.recheck.monotonic()).as_ref(),
+                &local.recheck.monotonic(),
+                &latest.recheck.monotonic(),
+            ),
         ),
         budget: merge_field(base.map(|base| &base.budget), &local.budget, &latest.budget),
     }

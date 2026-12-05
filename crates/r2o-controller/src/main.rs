@@ -4603,7 +4603,7 @@ fn r2o_catalog_binding_index(catalog: &Catalog) -> CatalogBindingIndex<'_> {
                 || !binding.enabled
                 || r2o_catalog_binding_is_weak(binding)
                 || (binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT)
-                || binding.recheck_since.is_some_and(|since| since != 0)
+                || binding.recheck.since().is_some_and(|since| since != 0)
                 || first_plan_enabled.get(binding.plan_id.as_str()) != Some(&true)
             {
                 continue;
@@ -4752,7 +4752,8 @@ fn catalog_commands_with_storage(
         for (binding_index, binding) in box_record.bindings.iter().enumerate() {
             if !binding.enabled
                 || binding
-                    .recheck_since
+                    .recheck
+                    .since()
                     .is_some_and(|recheck_since| recheck_since != 0)
             {
                 continue;
@@ -4962,8 +4963,7 @@ fn catalog_commands_with_storage(
         for ((box_index, binding_index), marked_mono) in unfit {
             let record = &mut catalog.boxes[box_index];
             let binding = &mut record.bindings[binding_index];
-            binding.recheck_since = Some(marked_at);
-            binding.recheck_mono = Some(marked_mono);
+            binding.recheck.set(Some(marked_at), Some(marked_mono));
             record.updated = marked_at;
         }
     }
@@ -5045,7 +5045,7 @@ fn catalog_commands_with_storage(
         // общим планом группы на первом же синке после restart.
         for box_record in &catalog.boxes {
             for binding in &box_record.bindings {
-                if binding.recheck_since.is_none()
+                if binding.recheck.since().is_none()
                     || !binding.enabled
                     || binding.kind != "name"
                     || binding.transport != 6
@@ -5294,14 +5294,15 @@ fn r2o_catalog_mark_flow_unfit(
                     continue;
                 }
             }
-            if binding.recheck_since.is_some_and(|since| since != 0) {
+            if binding.recheck.since().is_some_and(|since| since != 0) {
                 waiting += 1;
                 continue;
             }
             let box_record = &mut Arc::make_mut(catalog).boxes[box_index];
             let binding = &mut box_record.bindings[binding_index];
-            binding.recheck_since = Some(marked_at);
-            binding.recheck_mono = Some(std::time::Instant::now());
+            binding
+                .recheck
+                .set(Some(marked_at), Some(std::time::Instant::now()));
             box_record.updated = marked_at;
             marked += 1;
         }
@@ -6325,7 +6326,7 @@ fn matching_domain_recovery_candidates(
                 let confirmed = box_record.bindings.iter().any(|binding| {
                     binding.enabled
                         && binding.level >= 3
-                        && binding.recheck_since.is_none()
+                        && binding.recheck.since().is_none()
                         && binding.kind == "name"
                         && normalize(&binding.target).is_ok_and(|name| name == observation.name)
                         && binding.plan_id == observation.plan_id
@@ -6482,7 +6483,7 @@ fn select_sibling_recovery_candidates(
         for binding in &box_record.bindings {
             if !binding.enabled
                 || binding.level < 3
-                || binding.recheck_since.is_some()
+                || binding.recheck.since().is_some()
                 || binding.kind != "name"
                 || !binding.ech_origin.is_empty()
             {
@@ -7585,7 +7586,7 @@ fn saved_http_candidate_keys(
             if binding.kind != "name"
                 || binding.shape != SHAPE_HTTP
                 || binding.transport != 6
-                || (!binding.enabled && !(same_context && binding.recheck_since.is_some()))
+                || (!binding.enabled && !(same_context && binding.recheck.since().is_some()))
             {
                 continue;
             }
@@ -8020,7 +8021,7 @@ fn failed_http_programs(
             if binding.kind != "name"
                 || !binding.target.eq_ignore_ascii_case(&target.host)
                 || binding.enabled
-                || binding.recheck_since.is_none()
+                || binding.recheck.since().is_none()
                 || binding.transport != 6
                 || binding.family != target.family
                 || binding.shape != SHAPE_HTTP
@@ -8104,7 +8105,7 @@ fn catalog_has_http_search_owner(
                 && plan.id.eq_ignore_ascii_case(&plan_id)
         }) && box_record.bindings.iter().any(|binding| {
             binding.enabled
-                && binding.recheck_since.is_none()
+                && binding.recheck.since().is_none()
                 && binding.kind == "name"
                 && binding.target == target.host
                 && binding.plan_id.eq_ignore_ascii_case(&plan_id)
@@ -20305,7 +20306,7 @@ fn r2o_known_voice_discovery_prefix(
         box_record.bindings.iter().find_map(|binding| {
             if !binding.enabled
                 || binding.confirmed == 0
-                || binding.recheck_since.is_some()
+                || binding.recheck.since().is_some()
                 || binding.level < 3
                 || binding.kind != "addr"
                 || binding.target != server
@@ -24170,7 +24171,7 @@ group_block_proven: false,
                 .flat_map(|record| &record.bindings)
                 .find(|binding| {
                     binding.enabled
-                        && binding.recheck_since.is_none()
+                        && binding.recheck.since().is_none()
                         && binding.kind == "name"
                         && binding.target == target.host
                         && (binding.transport == 0
@@ -29935,7 +29936,7 @@ impl ControlClient {
             .flat_map(|record| &mut record.bindings)
         {
             if dns_endpoint_binding(binding, endpoint) && binding.plan_id == id {
-                binding.recheck_since = Some(now.max(1));
+                binding.recheck.set_since(Some(now.max(1)));
             }
         }
         persist_dns_route_change(lock, &mut updated, path, now, persistence)?;
@@ -38122,10 +38123,11 @@ impl ControlClient {
                     && binding.target == host
                     && transport == 17
                     && binding_family == family
-                    && binding.recheck_since.is_none()
+                    && binding.recheck.since().is_none()
                 {
-                    binding.recheck_since = Some(now.max(1));
-                    binding.recheck_mono = Some(std::time::Instant::now());
+                    binding
+                        .recheck
+                        .set(Some(now.max(1)), Some(std::time::Instant::now()));
                     record.updated = now.max(1);
                     marked += 1;
                 }
@@ -49261,20 +49263,20 @@ mod tests {
             (1, 0)
         );
         let bindings = &catalog.boxes[0].bindings;
-        assert_eq!(bindings[0].recheck_since, Some(123));
-        assert_eq!(bindings[0].recheck_mono.is_some(), true);
+        assert_eq!(bindings[0].recheck.since(), Some(123));
+        assert_eq!(bindings[0].recheck.monotonic().is_some(), true);
         assert!(bindings[0].enabled);
         assert_eq!(bindings[0].plan_id, "plan-match");
-        assert_eq!(bindings[1].recheck_since, None);
-        assert_eq!(bindings[2].recheck_since, None);
-        assert_eq!(bindings[3].recheck_since, None);
+        assert_eq!(bindings[1].recheck.since(), None);
+        assert_eq!(bindings[2].recheck.since(), None);
+        assert_eq!(bindings[3].recheck.since(), None);
         assert_eq!(catalog.boxes[0].updated, 123);
 
         assert_eq!(
             r2o_catalog_mark_flow_unfit(&mut catalog, &target, &plan_id, 0, 124),
             (0, 1)
         );
-        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(123));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(123));
     }
 
     #[cfg(unix)]
@@ -51317,7 +51319,7 @@ mod tests {
                 transport: 6,
                 family: 4,
                 shape: SHAPE_ECH_TCP,
-                recheck_since: Some(1),
+                recheck: Some(1).into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -52969,7 +52971,7 @@ mod tests {
                     )),
                     "send_cap={send_cap}"
                 );
-                assert_eq!(binding.recheck_since, None, "send_cap={send_cap}");
+                assert_eq!(binding.recheck.since(), None, "send_cap={send_cap}");
             } else {
                 assert!(compiled.commands.is_empty());
                 let cleanup = compiled
@@ -52980,7 +52982,7 @@ mod tests {
                         super::CatalogInstallOp::Command(_) => None,
                     })
                     .unwrap();
-                assert_eq!(binding.recheck_since, Some(100));
+                assert_eq!(binding.recheck.since(), Some(100));
                 assert_eq!(
                     read_frame(&mut std::io::Cursor::new(cleanup)).unwrap().kind,
                     r2o_core::control::COMMAND_DEL_NAME
@@ -53014,12 +53016,15 @@ mod tests {
         );
         assert!(
             persisted.boxes[0].bindings[0]
-                .recheck_since
+                .recheck
+                .since()
                 .is_some_and(|recheck_since| recheck_since > 0)
         );
         assert_eq!(
-            Catalog::load(&path).unwrap().boxes[0].bindings[0].recheck_since,
-            persisted.boxes[0].bindings[0].recheck_since
+            Catalog::load(&path).unwrap().boxes[0].bindings[0]
+                .recheck
+                .since(),
+            persisted.boxes[0].bindings[0].recheck.since()
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -56548,8 +56553,9 @@ mod tests {
             u8::from(first.marked == 1 && first.delete_runtime),
             catalog.boxes[0].bindings.len()
         ));
-        // Пометка пережила рестарт: recheck_mono отсутствует.
-        catalog.boxes[0].bindings[0].recheck_mono = None;
+        // После перезапуска остаётся только календарная отметка.
+        let recheck = &mut catalog.boxes[0].bindings[0].recheck;
+        recheck.set(recheck.since(), None);
         let second = r2o_controller::discovery::update_direct_clear_bindings(
             &mut catalog,
             &target,
@@ -60087,7 +60093,7 @@ mod tests {
                     transport,
                     family,
                     shape: SHAPE_MODERN,
-                    recheck_since: recheck.then_some(1),
+                    recheck: recheck.then_some(1).into(),
                     ..Binding::default()
                 }],
                 ..BoxRecord::default()
@@ -60148,9 +60154,9 @@ mod tests {
         run_case("weak_level", &catalog, 4, false, &mut output);
         catalog.boxes[0].bindings[0].level = 3;
 
-        catalog.boxes[0].bindings[0].recheck_since = Some(1);
+        catalog.boxes[0].bindings[0].recheck.set_since(Some(1));
         run_case("recheck", &catalog, 4, false, &mut output);
-        catalog.boxes[0].bindings[0].recheck_since = None;
+        catalog.boxes[0].bindings[0].recheck.set_since(None);
 
         catalog.boxes[0].bindings[0].shape = SHAPE_LEGACY;
         run_case("wrong_shape", &catalog, 4, false, &mut output);
@@ -64348,7 +64354,7 @@ group_block_proven: false,
                 family: 4,
                 shape: SHAPE_MODERN,
                 probe_path: "/css/site.css".into(),
-                recheck_since,
+                recheck: recheck_since.into(),
                 ..Binding::default()
             }
         }
@@ -68508,7 +68514,7 @@ group_block_proven: false,
                 verified_by: 1,
                 input: 2,
                 confirmed,
-                recheck_since,
+                recheck: recheck_since.into(),
                 ..Binding::default()
             });
         }
@@ -68682,7 +68688,7 @@ group_block_proven: false,
             shape: SHAPE_HTTP,
             verified_by: 1,
             input: 2,
-            recheck_since: Some(100),
+            recheck: Some(100).into(),
             ..Binding::default()
         };
         let catalog = Catalog {
@@ -71732,8 +71738,9 @@ group_block_proven: false,
                         transport: 6,
                         family: 4,
                         shape: SHAPE_MODERN,
-                        recheck_since: (binding_recheck_since != 0)
-                            .then_some(binding_recheck_since),
+                        recheck: (binding_recheck_since != 0)
+                            .then_some(binding_recheck_since)
+                            .into(),
                         ..Binding::default()
                     }],
                     ..BoxRecord::default()
@@ -73669,9 +73676,9 @@ group_block_proven: false,
             deleted.body,
             super::encode_delete_name(&target.host, 6, SHAPE_MODERN, 4).unwrap()[6..]
         );
-        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
-        assert!(catalog.boxes[0].bindings[0].recheck_mono.is_some());
-        assert!(catalog.boxes[0].bindings[1].recheck_since.is_none());
+        assert!(catalog.boxes[0].bindings[0].recheck.since().is_some());
+        assert!(catalog.boxes[0].bindings[0].recheck.monotonic().is_some());
+        assert!(catalog.boxes[0].bindings[1].recheck.since().is_none());
         assert!(catalog_commands(&catalog).unwrap().commands.is_empty());
         let saved = std::fs::read_to_string(&catalog_path).unwrap();
         assert!(saved.contains("recheck_since"));
@@ -73766,11 +73773,12 @@ group_block_proven: false,
             server.join().unwrap().kind,
             r2o_core::control::COMMAND_DEL_NAME
         );
-        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
+        assert!(catalog.boxes[0].bindings[0].recheck.since().is_some());
         assert!(catalog_commands(&catalog).unwrap().commands.is_empty());
         assert!(
             Catalog::load(&catalog_path).unwrap().boxes[0].bindings[0]
-                .recheck_since
+                .recheck
+                .since()
                 .is_some()
         );
 
@@ -74852,7 +74860,7 @@ group_block_proven: false,
                 // из памяти с загруженным файлом.
                 family: 4,
                 transport: 6,
-                recheck_since: Some(1),
+                recheck: Some(1).into(),
                 ..r2o_controller::catalog::Binding::default()
             }],
             ..BoxRecord::default()
@@ -74861,7 +74869,8 @@ group_block_proven: false,
         let base = Catalog::load(&path).unwrap();
         let started = std::time::Instant::now();
         let mut local = Arc::new(base.clone());
-        Arc::make_mut(&mut local).boxes[0].bindings[0].recheck_mono = Some(started);
+        let recheck = &mut Arc::make_mut(&mut local).boxes[0].bindings[0].recheck;
+        recheck.set(recheck.since(), Some(started));
         let snapshot = Arc::new(std::sync::Mutex::new(Arc::new(base.clone())));
         let mut persistence = super::R2oCatalogPersistence::new(started, snapshot);
         super::persist_catalog_update(&local, &path, 2, Some(&mut persistence)).unwrap();
@@ -74903,7 +74912,10 @@ group_block_proven: false,
                 .is_ok()
         );
         assert_eq!(Catalog::load(&path).unwrap().boxes[0].updated, 3);
-        assert_eq!(local.boxes[0].bindings[0].recheck_mono, Some(started));
+        assert_eq!(
+            local.boxes[0].bindings[0].recheck.monotonic(),
+            Some(started)
+        );
         assert!(Arc::ptr_eq(&local, &persistence.base_catalog));
         assert!(Arc::ptr_eq(
             &local,
@@ -74911,7 +74923,9 @@ group_block_proven: false,
         ));
         assert_eq!(pending.boxes[0].updated, 1);
         assert_eq!(
-            persistence.catalog_snapshot.lock().unwrap().boxes[0].bindings[0].recheck_mono,
+            persistence.catalog_snapshot.lock().unwrap().boxes[0].bindings[0]
+                .recheck
+                .monotonic(),
             Some(started)
         );
         std::fs::remove_dir_all(work).unwrap();
@@ -78040,8 +78054,8 @@ mod tcp_profile_tests {
         let (marked, waiting) =
             r2o_catalog_mark_flow_unfit(&mut catalog, &target, &plan_id, 1, 100);
         assert_eq!((marked, waiting), (1, 0));
-        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
-        assert!(catalog.boxes[0].bindings[1].recheck_since.is_none());
+        assert!(catalog.boxes[0].bindings[0].recheck.since().is_some());
+        assert!(catalog.boxes[0].bindings[1].recheck.since().is_none());
 
         let mut done = R2oFlowUnfitDone::default();
         assert!(!done.contains(&target, &plan_id, 2));

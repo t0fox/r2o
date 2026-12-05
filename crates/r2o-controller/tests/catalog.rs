@@ -260,7 +260,7 @@ fn catalog_json_output_matches_c_fields() {
                 input: 1,
                 probe_path: "probe".into(),
                 ech_origin: "ech".into(),
-                recheck_since: Some(1_788_000_003),
+                recheck: Some(1_788_000_003).into(),
                 budget: 5,
                 ..Binding::default()
             }],
@@ -512,7 +512,23 @@ fn catalog_json_input_handlers_match_c_fields_null_and_errors() {
     assert_eq!(binding.shape, 11);
     assert_eq!(binding.tcp_profile, 2);
     assert_eq!(binding.budget, 5);
-    assert!(binding.recheck_since.is_some_and(|value| value > 0));
+    assert!(binding.recheck.since().is_some_and(|value| value > 0));
+    assert!(binding.recheck.monotonic().is_none());
+    for (timestamp, unix_time, written) in [
+        (Value::Null, None, false),
+        ("1970-01-01T00:00:00Z".into(), Some(0), false),
+        ("1969-12-31T23:59:59Z".into(), Some(-1), true),
+    ] {
+        let mut input: Value = serde_json::from_slice(full).unwrap();
+        input["boxes"][0]["bindings"][0]["recheck_since"] = timestamp.clone();
+        let catalog = Catalog::parse(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), unix_time);
+        let output: Value = serde_json::from_str(&catalog.to_json_at(1).unwrap()).unwrap();
+        assert_eq!(
+            output["boxes"][0]["bindings"][0].get("recheck_since"),
+            written.then_some(&timestamp)
+        );
+    }
     let observation = &catalog.domain_state.as_ref().unwrap().observations[0];
     assert_eq!(observation.key.transport, 6);
     assert_eq!(observation.key.family, 4);

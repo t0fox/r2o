@@ -649,7 +649,8 @@ impl<'a> From<&'a Binding> for LiveBinding<'a> {
             verified_by: binding.verified_by,
             level_name: level_name(binding.level),
             recheck: binding
-                .recheck_since
+                .recheck
+                .since()
                 .is_some_and(|timestamp| timestamp != 0),
         }
     }
@@ -1671,7 +1672,7 @@ fn r2o_live_dns_services(
                 .flat_map(|box_record| &box_record.bindings)
                 .find(|binding| {
                     binding.enabled
-                        && binding.recheck_since.is_none()
+                        && binding.recheck.since().is_none()
                         && binding.target == *target
                         && (if binding.transport == 0 {
                             6
@@ -2887,7 +2888,7 @@ mod tests {
             plan_id: "plan".into(),
             confirmed: 1,
             input: 1,
-            recheck_since: Some(0),
+            recheck: Some(0).into(),
             ..Binding::default()
         };
         let catalog = Catalog {
@@ -2899,7 +2900,7 @@ mod tests {
                         port: 853,
                         dns_query_bytes: 45,
                         raw_profile: "probe".into(),
-                        recheck_since: Some(1),
+                        recheck: Some(1).into(),
                         ..binding
                     },
                 ],
@@ -3335,7 +3336,7 @@ mod tests {
                 vec!["check.example.com"]
             ]
         );
-        catalog.boxes[0].bindings[0].recheck_since = Some(1);
+        catalog.boxes[0].bindings[0].recheck.set_since(Some(1));
         assert_eq!(
             names(&catalog),
             [
@@ -4335,7 +4336,7 @@ mod tests {
                             transport: 6,
                             family: 6,
                             shape: 0,
-                            recheck_since: Some(1700),
+                            recheck: Some(1700).into(),
                             ..Binding::default()
                         },
                     ],
@@ -4661,7 +4662,7 @@ mod tests {
                     transport: 6,
                     family: 4,
                     shape: 1,
-                    recheck_since: Some(1700),
+                    recheck: Some(1700).into(),
                     ..Binding::default()
                 },
                 Binding {

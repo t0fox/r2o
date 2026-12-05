@@ -119,7 +119,7 @@ fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Op
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
-                || binding.recheck_since.is_some_and(|since| since != 0)
+                || binding.recheck.since().is_some_and(|since| since != 0)
                 || binding.level > 0 && binding.level < 3
                 || binding.kind != target_kind
                 || binding.target != target.host
@@ -342,7 +342,7 @@ fn collect_own_plans(
             };
             if !binding.enabled
                 || binding.level < 3
-                || binding.recheck_since.is_some()
+                || binding.recheck.since().is_some()
                 || transport != target_transport
                 || family != target.family
                 || (!quic && !binding_matches_tcp_profile(binding, target_profile))
@@ -1341,7 +1341,7 @@ pub fn matches_confirmed_http_catalog_owner(
             .any(|plan| plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id))
             && box_record.bindings.iter().any(|binding| {
                 binding.enabled
-                    && binding.recheck_since.is_none()
+                    && binding.recheck.since().is_none()
                     && binding.level >= 3
                     && binding.kind == "name"
                     && crate::domain::normalize(&binding.target).is_ok_and(|target| target == host)
@@ -1431,7 +1431,7 @@ pub fn revoke_http_response_binding(
                 && binding.input == 2
             {
                 binding.enabled = false;
-                binding.recheck_since = Some(now);
+                binding.recheck.set_since(Some(now));
                 revoked = true;
             }
         }
@@ -1469,7 +1469,7 @@ pub fn revoke_http_search_binding(
         let previous_len = box_record.bindings.len();
         box_record.bindings.retain(|binding| {
             let owned = binding.enabled
-                && binding.recheck_since.is_none()
+                && binding.recheck.since().is_none()
                 && binding.kind == "name"
                 && binding.target == host
                 && binding.plan_id.eq_ignore_ascii_case(&plan_id)
@@ -1532,7 +1532,7 @@ pub fn has_covering_binding_for_shape(
             let binding_shape = r2o_link_shape_tcp_base(binding.shape);
             binding.enabled
                 && binding.level >= 3
-                && binding.recheck_since.is_none()
+                && binding.recheck.since().is_none()
                 && binding.kind == target.binding_kind()
                 && binding.target == target.host
                 && target.matches_binding_port(binding)
@@ -1573,7 +1573,7 @@ pub(crate) fn matches_confirmed_exact_binding(
     if binding.target != observation.name
         || !binding.enabled
         || binding.level < 3
-        || binding.recheck_since.is_some()
+        || binding.recheck.since().is_some()
         || binding.kind != "name"
     {
         return false;
@@ -1607,7 +1607,7 @@ fn has_usable_binding_with_input(
             // если при её сохранении TCP-профиль ещё не записывался.
             let legacy_remeasure = input == Some(2) && binding_matches_tcp_profile(binding, 0);
             if !binding.enabled
-                || binding.recheck_since.is_some()
+                || binding.recheck.since().is_some()
                 || binding.kind != target.binding_kind()
                 || binding.target != target.host
                 || !target.matches_binding_port(binding)
@@ -1750,8 +1750,8 @@ pub fn update_direct_clear_bindings(
                 continue;
             }
 
-            if binding.recheck_since.is_some() {
-                let independent = binding.recheck_mono.is_none_or(|started| {
+            if binding.recheck.since().is_some() {
+                let independent = binding.recheck.monotonic().is_none_or(|started| {
                     monotonic_now.saturating_duration_since(started) >= RECHECK_GAP
                 });
                 if independent {
@@ -1765,8 +1765,7 @@ pub fn update_direct_clear_bindings(
                 continue;
             }
 
-            binding.recheck_since = Some(now.max(1));
-            binding.recheck_mono = Some(monotonic_now);
+            binding.recheck.set(Some(now.max(1)), Some(monotonic_now));
             update.marked += 1;
             changed = true;
             // C снимает с провода ровно форму привязки, а не форму цели:
@@ -1910,8 +1909,7 @@ pub fn bind_confirmed(
     }) {
         saved.successes = saved.successes.saturating_add(1);
         saved.confirmed = at;
-        saved.recheck_since = None;
-        saved.recheck_mono = None;
+        saved.recheck.set(None, None);
         if saved.plan_id != plan_id {
             saved.budget = 0;
         }
@@ -2380,7 +2378,7 @@ pub(crate) fn has_confirmed_voice_endpoint_matching(
                 && binding.level >= 3
                 && matches!(binding.verified_by, 3 | 4)
                 && matches_source(binding)
-                && binding.recheck_since.unwrap_or(0) == 0
+                && binding.recheck.since().unwrap_or(0) == 0
                 && record
                     .plans
                     .iter()
@@ -2414,7 +2412,7 @@ pub fn confirmed_dns_endpoint(
                 && binding.enabled
                 && binding.level >= 3
                 && binding.verified_by == 1
-                && binding.recheck_since.unwrap_or(0) == 0
+                && binding.recheck.since().unwrap_or(0) == 0
                 && r2o_core::dns_probe::is_dns_probe_wire_length(
                     usize::from(binding.dns_query_bytes),
                     endpoint.transport,
@@ -2623,7 +2621,7 @@ fn has_usable_quic_binding(catalog: &Catalog, endpoint: std::net::SocketAddr) ->
             quic_binding_key(binding, &target, family)
                 && binding.port == endpoint.port()
                 && binding.enabled
-                && binding.recheck_since.unwrap_or(0) == 0
+                && binding.recheck.since().unwrap_or(0) == 0
                 && binding.verified_by == 6
                 && binding.input == 1
                 && record
@@ -3040,8 +3038,8 @@ mod tests {
             update.delete_endpoint_shapes().collect::<Vec<_>>(),
             vec![r2o_core::control::SHAPE_MODERN_TS]
         );
-        assert!(catalog.boxes[0].bindings[1].recheck_since.is_none());
-        assert!(catalog.boxes[0].bindings[2].recheck_since.is_none());
+        assert!(catalog.boxes[0].bindings[1].recheck.since().is_none());
+        assert!(catalog.boxes[0].bindings[2].recheck.since().is_none());
         let update = super::update_direct_clear_bindings(
             &mut catalog,
             &target,
@@ -3245,7 +3243,7 @@ mod tests {
         let first = update_direct_clear_bindings(&mut catalog, &target, 100, mono);
         assert_eq!(first.marked, 1);
         assert!(first.delete_runtime);
-        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
+        assert!(catalog.boxes[0].bindings[0].recheck.since().is_some());
         let waiting = update_direct_clear_bindings(&mut catalog, &target, 101, mono);
         assert_eq!(waiting.waiting, 1);
         let removed = update_direct_clear_bindings(
@@ -3341,7 +3339,7 @@ mod tests {
                 transport: number(7) as u8,
                 family: number(8) as u8,
                 shape: number(9) as u8,
-                recheck_since: (number(10) != 0).then_some(100),
+                recheck: (number(10) != 0).then_some(100).into(),
                 ech_origin: columns[11].into(),
                 ..Binding::default()
             });
@@ -3597,7 +3595,7 @@ mod tests {
                 1 => binding.kind = "raw".into(),
                 2 => binding.family = 4,
                 3 => binding.tcp_profile = 1,
-                4 => binding.recheck_since = Some(0),
+                4 => binding.recheck.set_since(Some(0)),
                 _ => {}
             }
         }
@@ -3919,7 +3917,7 @@ mod tests {
         assert!(super::has_covering_binding(&catalog, &target));
 
         let mut recheck = binding;
-        recheck.recheck_since = Some(1);
+        recheck.recheck.set_since(Some(1));
         let recheck_catalog = Catalog {
             boxes: vec![BoxRecord {
                 bindings: vec![recheck],
@@ -4073,7 +4071,7 @@ mod tests {
         );
         assert_eq!(update.marked, 0);
         assert!(!update.delete_runtime);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, None);
+        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), None);
     }
 
     #[test]
@@ -4391,7 +4389,7 @@ mod tests {
         assert_eq!(result.marked, 1);
         assert_eq!(result.removed, 0);
         assert!(result.delete_runtime);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(100));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(100));
     }
 
     #[test]
@@ -4613,7 +4611,7 @@ mod tests {
                     input: 1,
                     probe_path: "/main.css".into(),
                     ech_origin: "edge.example".into(),
-                    recheck_since: Some(30),
+                    recheck: Some(30).into(),
                     budget: 3,
                     ..Binding::default()
                 }],
@@ -4663,7 +4661,7 @@ mod tests {
         assert_eq!(binding.input, 1);
         assert_eq!(binding.probe_path.as_ref(), "/main.css");
         assert_eq!(binding.ech_origin.as_ref(), "edge.example");
-        assert_eq!(binding.recheck_since, None);
+        assert_eq!(binding.recheck.since(), None);
         assert_eq!(binding.budget, 3);
 
         // Смена плана снимает отметку бюджета и добавляет новый план, не
@@ -4816,7 +4814,7 @@ mod tests {
                         "input": binding.input,
                         "probe_path": binding.probe_path,
                         "ech_origin": binding.ech_origin,
-                        "recheck_since": binding.recheck_since.unwrap_or(0),
+                        "recheck_since": binding.recheck.since().unwrap_or(0),
                         "budget": binding.budget,
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
@@ -4876,7 +4874,7 @@ mod tests {
             binding.level = 5;
             binding.enabled = false;
             binding.budget = 3;
-            binding.recheck_since = Some(30);
+            binding.recheck.set_since(Some(30));
             binding.probe_path = "/main.css".into();
             binding.ech_origin = "edge.example".into();
         }
@@ -5200,7 +5198,7 @@ mod tests {
             100
         ));
         assert!(!catalog.boxes[0].bindings[0].enabled);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(100));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(100));
 
         let mut unrelated = catalog.clone();
         unrelated.boxes[0].bindings[0].enabled = true;
@@ -5304,7 +5302,7 @@ mod tests {
             acknowledged_binding
         ));
 
-        catalog.boxes[0].bindings[0].recheck_since = Some(100);
+        catalog.boxes[0].bindings[0].recheck.set_since(Some(100));
         assert!(!matches_confirmed_http_catalog_owner(
             &catalog,
             &event,
@@ -5357,12 +5355,15 @@ mod tests {
         assert_eq!(first.removed, 0);
         assert_eq!(first.waiting, 0);
         assert!(first.delete_runtime);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(100));
-        assert_eq!(catalog.boxes[0].bindings[0].recheck_mono, Some(started));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(100));
+        assert_eq!(
+            catalog.boxes[0].bindings[0].recheck.monotonic(),
+            Some(started)
+        );
         assert!(
             catalog.boxes[0].bindings[1..]
                 .iter()
-                .all(|binding| binding.recheck_since.is_none())
+                .all(|binding| binding.recheck.since().is_none())
         );
 
         let same_measurement = update_direct_clear_bindings(
@@ -5421,7 +5422,7 @@ mod tests {
                     transport: 6,
                     family: 4,
                     shape: SHAPE_MODERN,
-                    recheck_since: Some(99),
+                    recheck: Some(99).into(),
                     ..Binding::default()
                 }],
                 ..BoxRecord::default()

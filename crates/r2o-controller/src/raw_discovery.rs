@@ -66,7 +66,7 @@ fn compatible(binding: &Binding, endpoint: SocketAddr, profile: Profile) -> bool
     valid_binding(binding)
         && binding.enabled
         && binding.level >= 3
-        && binding.recheck_since.is_none()
+        && binding.recheck.since().is_none()
         && binding.port == endpoint.port()
         && binding.target.parse::<IpAddr>().ok() == Some(endpoint.ip())
         && binding_profile(binding) == Some(profile)
