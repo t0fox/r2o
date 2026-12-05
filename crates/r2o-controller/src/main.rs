@@ -26930,6 +26930,8 @@ group_block_proven: false,
         catalog: &Catalog,
         acknowledged: Option<&CatalogConfirmation>,
     ) {
+        let initial_ack =
+            acknowledged.filter(|binding| binding.scope == CatalogConfirmationScope::Initial);
         let asking: Vec<(
             R2oDiscoveryTaskKey,
             r2o_controller::discovery::DiscoveryTarget,
@@ -26940,8 +26942,16 @@ group_block_proven: false,
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.active
                 .iter()
-                .filter(|(key, _)| {
+                .filter(|(key, target)| {
                     !self.pending_rechecks.contains_key(*key)
+                        && initial_ack.is_none_or(|binding| {
+                            binding.target.host == target.host
+                                && binding.target.endpoint == target.endpoint
+                                && binding.target.family == target.family
+                                && binding.target.tcp_profile() == target.tcp_profile()
+                                && control::r2o_link_shape_tcp_base(binding.target.shape)
+                                    == control::r2o_link_shape_tcp_base(target.shape)
+                        })
                         && searches.entries.get(*key).is_some_and(|search| {
                             matches!(
                                 search.phase,
@@ -27005,7 +27015,7 @@ group_block_proven: false,
                 &failed,
                 &offered,
             );
-            if let Some(binding) = ech_ack {
+            if let Some(binding) = initial_ack.or(ech_ack) {
                 candidates.retain(|candidate| candidate.plan_id == binding.plan_id);
             }
             if !candidates.is_empty() {
@@ -49607,6 +49617,19 @@ mod tests {
             }],
             ..Catalog::default()
         };
+        let unrelated_initial = super::CatalogConfirmation {
+            target: r2o_controller::discovery::DiscoveryTarget {
+                host: "other.example".into(),
+                ..tcp.clone()
+            },
+            plan_id: "plan-yield".into(),
+            wire_id: [0; 16],
+            scope: super::CatalogConfirmationScope::Initial,
+            partial: false,
+            confirmed_at: std::time::Instant::now(),
+        };
+        worker.r2o_yield_asking_to_own_plan(&catalog, Some(&unrelated_initial));
+        assert!(!tcp_cancel.load(Ordering::Relaxed));
         worker.r2o_yield_asking_to_own_plan(&catalog, None);
         assert!(tcp_cancel.load(Ordering::Relaxed));
         assert!(!quic_cancel.load(Ordering::Relaxed));
