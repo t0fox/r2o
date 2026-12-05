@@ -39,8 +39,8 @@ pub enum QuicSocketOwner<'a> {
 }
 
 pub const MAX_NAME_PLANS: usize = 2048;
-/// C `probes[cap]` создаётся на `d2k_plantab_new(d2k_track_capacity(flows))`,
-/// где `--flows` по умолчанию 2048 (`d2kd.c:1141`, `session.c:334`).
+/// Общий предел временных проб разных транспортов,
+/// привязанных к отдельным потокам.
 const MAX_FLOW_PROBES: usize = 2048;
 const MAX_HTTPS_NAMES: usize = 256;
 const MAX_VOICE_ADDR_PLANS: usize = 128;
@@ -48,6 +48,7 @@ const MAX_VOICE_ADDR_PLANS: usize = 128;
 const MAX_SUFFIX_PLANS: usize = 64;
 const MAX_DOMAIN_BYPASSES: usize = 256;
 const MAX_PLAN_NAME_BYTES: usize = 253;
+const MAX_CACHED_PLAN_WIRE: usize = 2048;
 const SMALL_CANDIDATE_TABLE: usize = 8;
 const SMALL_PROBE_TABLE: usize = 2;
 const SCOPED_TLS_SHAPES: [u8; 4] = [
@@ -423,6 +424,7 @@ impl<T> DomainTable<T> {
 pub struct NamePlans {
     plans: NamePlanIndex,
     recent_plans: [Weak<Plan>; 32],
+    recent_wire_plans: [RecentWirePlan; 2],
     has_tcp_order: bool,
     tls_record_available: bool,
     dns_plans: HashMap<NamePlanKey, DnsBoundPlan>,
@@ -447,6 +449,46 @@ pub struct NamePlans {
     send_maxlen: usize,
     revision: u64,
     epoch: [u8; 16],
+}
+
+#[derive(Default)]
+struct RecentWirePlan {
+    wire: Vec<u8>,
+    plan: Weak<Plan>,
+    max_emit: usize,
+}
+
+impl RecentWirePlan {
+    fn matches(&self, wire: &[u8]) -> bool {
+        if self.wire.len() != wire.len() {
+            return false;
+        }
+        // Сравниваем блоками фиксированной длины: memcmp для переменной
+        // длины на части целевых платформ сравнивает байты по одному.
+        let (stored, stored_tail) = self.wire.as_chunks::<16>();
+        let (incoming, incoming_tail) = wire.as_chunks::<16>();
+        stored.iter().zip(incoming).all(|(a, b)| a == b) && stored_tail == incoming_tail
+    }
+}
+
+#[expect(clippy::large_enum_variant, reason = "План хранится на стеке")]
+enum CatalogPlan<'wire> {
+    Cached { plan: Arc<Plan>, max_emit: usize },
+    Parsed { plan: Plan, wire: &'wire [u8] },
+}
+
+impl CatalogPlan<'_> {
+    fn plan(&self) -> &Plan {
+        match self {
+            Self::Cached { plan, .. } => plan,
+            Self::Parsed { plan, .. } => plan,
+        }
+    }
+
+    fn matches(&self, installed: &Plan) -> bool {
+        let plan = self.plan();
+        std::ptr::eq(installed, plan) || installed == plan
+    }
 }
 
 struct InstalledPlan {
@@ -1155,6 +1197,7 @@ impl NamePlans {
         Self {
             plans: NamePlanIndex::default(),
             recent_plans: [const { Weak::new() }; 32],
+            recent_wire_plans: Default::default(),
             has_tcp_order: false,
             tls_record_available: false,
             dns_plans: HashMap::new(),
@@ -1279,17 +1322,73 @@ impl NamePlans {
     }
 
     fn share_plan(&mut self, plan: Plan) -> Arc<Plan> {
+        self.share_plan_wire(plan, &[])
+    }
+
+    fn share_plan_wire(&mut self, plan: Plan, wire: &[u8]) -> Arc<Plan> {
         // Идентификатор выбирает слот кеша. Совместное хранение требует равенства всех полей.
-        let index = usize::from(plan.id[0] ^ plan.id[7] ^ plan.id[15]) % self.recent_plans.len();
+        let id = plan.id;
+        let hash = id[0] ^ id[3] ^ id[7] ^ id[11] ^ id[15];
+        let index = usize::from(hash) % self.recent_plans.len();
         let recent = &mut self.recent_plans[index];
         if let Some(shared) = recent.upgrade()
             && *shared == plan
         {
+            self.remember_plan_wire(wire, &shared);
             return shared;
         }
         let shared = Arc::new(plan);
         *recent = Arc::downgrade(&shared);
         shared
+    }
+
+    fn cached_plan_wire(&self, wire: &[u8]) -> Option<(Arc<Plan>, usize)> {
+        if self.recent_wire_plans[0].wire.is_empty() {
+            return None;
+        }
+        self.recent_wire_plans.iter().find_map(|entry| {
+            if entry.matches(wire) {
+                entry.plan.upgrade().map(|plan| (plan, entry.max_emit))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn decode_catalog_plan<'wire>(&self, wire: &'wire [u8]) -> Option<CatalogPlan<'wire>> {
+        if let Some((plan, max_emit)) = self.cached_plan_wire(wire) {
+            return Some(CatalogPlan::Cached { plan, max_emit });
+        }
+        let plan = Plan::parse_wire(wire).ok()?;
+        Some(CatalogPlan::Parsed { plan, wire })
+    }
+
+    fn remember_plan_wire(&mut self, wire: &[u8], plan: &Arc<Plan>) {
+        if wire.is_empty() || wire.len() > MAX_CACHED_PLAN_WIRE {
+            return;
+        }
+        // Запоминаем байты только после повторного использования или обновления плана.
+        // Слабая ссылка позволяет освободить план после удаления последней привязки.
+        let entry = &mut self.recent_wire_plans[1];
+        if entry
+            .wire
+            .try_reserve_exact(wire.len().saturating_sub(entry.wire.len()))
+            .is_err()
+        {
+            return;
+        }
+        entry.wire.clear();
+        entry.wire.extend_from_slice(wire);
+        entry.plan = Arc::downgrade(plan);
+        entry.max_emit = plan.max_emit();
+        self.recent_wire_plans.swap(0, 1);
+    }
+
+    fn share_catalog_plan(&mut self, plan: CatalogPlan<'_>) -> Arc<Plan> {
+        match plan {
+            CatalogPlan::Cached { plan, .. } => plan,
+            CatalogPlan::Parsed { plan, wire } => self.share_plan_wire(plan, wire),
+        }
     }
 
     fn exact_entries(&self) -> impl Iterator<Item = (u64, ExactVictimRef<'_>)> {
@@ -1431,6 +1530,15 @@ impl NamePlans {
     fn r2o_plan_valid(&self, plan: &Plan) -> bool {
         validate_runtime_plan(plan).is_ok()
             && (self.send_maxlen == 0 || plan.max_emit() <= self.send_maxlen)
+    }
+
+    fn catalog_plan_valid(&self, plan: &CatalogPlan<'_>) -> bool {
+        match plan {
+            CatalogPlan::Cached { max_emit, .. } => {
+                self.send_maxlen == 0 || *max_emit <= self.send_maxlen
+            }
+            CatalogPlan::Parsed { plan, .. } => self.r2o_plan_valid(plan),
+        }
     }
 
     pub fn set_tls_record_available(&mut self, enabled: bool) {
@@ -1579,6 +1687,7 @@ impl NamePlans {
                 COMMAND_SET_HTTPS => self.set_https(body),
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
+                    self.recent_wire_plans = Default::default();
                     self.eviction_candidates = Vec::new();
                     self.has_tcp_order = false;
                     self.dns_plans.clear();
@@ -1678,7 +1787,11 @@ impl NamePlans {
         } else {
             dns_bound_name(name, family, shape)?
         };
-        let plan = Plan::parse_wire(&body[fields_end..]).ok()?;
+        let wire = &body[fields_end..];
+        let plan_id = match self.cached_plan_wire(wire) {
+            Some((plan, _)) => plan.id,
+            None => Plan::parse_wire(wire).ok()?.id,
+        };
         let key = NamePlanKey {
             host,
             family,
@@ -1689,7 +1802,7 @@ impl NamePlans {
         } else {
             &self.dns_plans.get(&key)?.installed
         };
-        if installed.plan.id != plan.id {
+        if installed.plan.id != plan_id {
             return None;
         }
         Some(BindingContext {
@@ -2213,11 +2326,11 @@ impl NamePlans {
         self.https_names.contains(host, now)
     }
 
-    /// Удаляет временные испытания и адресные DNS-планы после отключения контроллера.
+    /// Удаляет временные испытания и именные DNS-привязки после отключения контроллера.
     ///
-    /// C `d2k_plantab_clear_probes` снимает ещё и постоянные name-записи с
-    /// `qdeny`: запрет QUIC — не знание каталога, и без контроллера снимать
-    /// его некому (`plans.c:897-910`).
+    /// Удаляет также именные правила с `qdeny`. Временный запрет QUIC
+    /// должен закончиться при разрыве связи, поскольку контроллер
+    /// больше не сможет снять его отдельной командой.
     pub fn clear_probes(&mut self) {
         let mut cleared = !self.dns_plans.is_empty();
         self.dns_plans.clear();
@@ -2738,11 +2851,15 @@ impl NamePlans {
             family,
             shape,
         };
-        let plan = match Plan::parse_wire(&body[fields_end..]) {
-            Ok(plan) => plan,
-            Err(_) => return (false, control::ACK_BAD_PLAN),
+        let Some(decoded) = self.decode_catalog_plan(&body[fields_end..]) else {
+            return (false, control::ACK_BAD_PLAN);
         };
-        let scoped = control::tcp_order_plan_endpoint(name);
+        let plan = decoded.plan();
+        let scoped = if name.starts_with(b"@") {
+            control::tcp_order_plan_endpoint(name)
+        } else {
+            None
+        };
         match (scoped, plan.scoped_tls_target()) {
             (None, None) => {}
             (Some(endpoint), Some((plan_endpoint, host)))
@@ -2761,11 +2878,11 @@ impl NamePlans {
                 plan.transport == 6 && plan.proto == 1
             }
             _ if is_tcp_context_shape(shape) => plan.transport == 6 && plan.proto == 1,
-            SHAPE_QUIC => valid_quic_plan(&plan),
+            SHAPE_QUIC => valid_quic_plan(plan),
             SHAPE_VOICE => plan.transport == 17 && plan.proto == PROTO_VOICE,
             _ => false,
         };
-        if !compatible || !self.r2o_plan_valid(&plan) {
+        if !compatible || !self.catalog_plan_valid(&decoded) {
             return (false, control::ACK_BAD_PLAN);
         }
         if dns_scope {
@@ -2778,7 +2895,7 @@ impl NamePlans {
                 return (false, control::ACK_NO_ROOM);
             }
             let generation = self.next_generation();
-            let plan = self.share_plan(plan);
+            let plan = self.share_catalog_plan(decoded);
             self.dns_plans.insert(
                 key,
                 DnsBoundPlan {
@@ -2793,15 +2910,15 @@ impl NamePlans {
             );
             return (true, control::ACK_OK);
         }
-        // C `set_name_family` для grandfather не заводит отдельную форму:
-        // обновляет уже измеренную запись имени (HTTP и grandfather не в счёт).
+        // Запись grandfather обновляет существующую измеренную форму имени,
+        // если найдена форма, отличная от HTTP и grandfather.
         if shape == SHAPE_GRANDFATHER
             && let Some(existing) = self.find_name_skip(&key.host, key.family, true)
             && existing.shape != SHAPE_GRANDFATHER
         {
             let clock = self.next_plan_clock();
             let generation = self.next_generation();
-            let plan = self.share_plan(plan);
+            let plan = self.share_catalog_plan(decoded);
             if let Some(installed) = self.plans.get_mut(&existing) {
                 installed.plan = plan;
                 installed.last_used.set(clock);
@@ -2819,14 +2936,18 @@ impl NamePlans {
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
         if let Some(installed) = self.plans.get_mut(&key)
-            && *installed.plan == plan
+            && decoded.matches(&installed.plan)
         {
             installed.generation = generation;
             installed.last_used = last_used;
+            if let CatalogPlan::Parsed { wire, .. } = decoded {
+                let plan = Arc::clone(&installed.plan);
+                self.remember_plan_wire(wire, &plan);
+            }
             self.has_tcp_order |= scoped.is_some();
             return (true, control::ACK_OK);
         }
-        let plan = self.share_plan(plan);
+        let plan = self.share_catalog_plan(decoded);
         if self
             .plans
             .try_insert(
@@ -2856,11 +2977,10 @@ impl NamePlans {
         if !valid_addr_shape(shape) {
             return (false, control::ACK_BAD_ARGS);
         }
-        let plan = match Plan::parse_wire(&body[18..]) {
-            Ok(plan) => plan,
-            Err(_) => return (false, control::ACK_BAD_PLAN),
+        let Some(plan) = self.decode_catalog_plan(&body[18..]) else {
+            return (false, control::ACK_BAD_PLAN);
         };
-        if !addr_plan_matches_shape(shape, &plan) || !self.r2o_plan_valid(&plan) {
+        if !addr_plan_matches_shape(shape, plan.plan()) || !self.catalog_plan_valid(&plan) {
             return (false, control::ACK_BAD_PLAN);
         }
         self.install_addr(
@@ -2904,15 +3024,16 @@ impl NamePlans {
         } else {
             (0, records)
         };
-        let Ok(plan) = Plan::parse_wire(records) else {
+        let Some(decoded) = self.decode_catalog_plan(records) else {
             return (false, control::ACK_BAD_PLAN);
         };
+        let plan = decoded.plan();
         let shape_matches = match dns_transport {
-            Some(6) => crate::engine::is_dns_tcp_split_plan(&plan, usize::from(dns_query_len)),
-            Some(_) => crate::engine::is_dns_udp_fragment_plan(&plan),
-            None => addr_plan_matches_shape(shape, &plan),
+            Some(6) => crate::engine::is_dns_tcp_split_plan(plan, usize::from(dns_query_len)),
+            Some(_) => crate::engine::is_dns_udp_fragment_plan(plan),
+            None => addr_plan_matches_shape(shape, plan),
         };
-        if plan.transport != transport || !shape_matches || !self.r2o_plan_valid(&plan) {
+        if plan.transport != transport || !shape_matches || !self.catalog_plan_valid(&decoded) {
             return (false, control::ACK_BAD_PLAN);
         }
         self.install_addr(
@@ -2921,7 +3042,7 @@ impl NamePlans {
                 shape,
                 port: endpoint.port(),
             },
-            plan,
+            decoded,
             dns_query_len,
         )
     }
@@ -2961,7 +3082,12 @@ impl NamePlans {
         (true, control::ACK_OK)
     }
 
-    fn install_addr(&mut self, key: AddrPlanKey, plan: Plan, dns_query_len: u16) -> (bool, u8) {
+    fn install_addr(
+        &mut self,
+        key: AddrPlanKey,
+        plan: CatalogPlan<'_>,
+        dns_query_len: u16,
+    ) -> (bool, u8) {
         let Some(addr_meta) = AddrPlanMeta::new(key, dns_query_len) else {
             return (false, control::ACK_BAD_ARGS);
         };
@@ -2970,7 +3096,7 @@ impl NamePlans {
         }
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
-        let plan = self.share_plan(plan);
+        let plan = self.share_catalog_plan(plan);
         if self
             .addr_plans
             .try_insert(
@@ -3012,17 +3138,17 @@ impl NamePlans {
         {
             return (false, control::ACK_BAD_ARGS);
         }
-        let plan = match Plan::parse_wire(&body[fields_end..]) {
-            Ok(plan) => plan,
-            Err(_) => return (false, control::ACK_BAD_PLAN),
+        let Some(decoded) = self.decode_catalog_plan(&body[fields_end..]) else {
+            return (false, control::ACK_BAD_PLAN);
         };
+        let plan = decoded.plan();
         let compatible = match shape {
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.transport == 6 && plan.proto == 1,
             _ if is_tcp_context_shape(shape) => plan.transport == 6 && plan.proto == 1,
-            SHAPE_QUIC => valid_quic_plan(&plan),
+            SHAPE_QUIC => valid_quic_plan(plan),
             _ => false,
         };
-        if !compatible || !self.r2o_plan_valid(&plan) {
+        if !compatible || !self.catalog_plan_valid(&decoded) {
             return (false, control::ACK_BAD_PLAN);
         }
         let key = DomainAreaKey {
@@ -3035,7 +3161,7 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         };
         let generation = self.next_generation();
-        let plan = self.share_plan(plan);
+        let plan = self.share_catalog_plan(decoded);
         self.suffix_plans.put(
             slot,
             key,
@@ -3194,8 +3320,8 @@ impl NamePlans {
         {
             return (false, control::ACK_NO_ROOM);
         }
-        // D2O `set_name_trial` снимает прежнюю пробную запись того же
-        // (name, family, port) и того же транспорта (`probe_transport`).
+        // Снимаем прежнюю пробу, если совпадают ключ и транспорт.
+        // Новая запись проходит обычные проверки лимита и резерва таблицы.
         let transport = r2o_probe_transport(&plan, shape);
         if self
             .probes
@@ -4212,7 +4338,7 @@ impl NamePlans {
             port: 0,
         };
         self.candidate_flags.set(CandidateFlags::default());
-        let (ok, _) = self.install_addr(key, plan, 0);
+        let (ok, _) = self.install_addr(key, CatalogPlan::Parsed { plan, wire: &[] }, 0);
         if ok {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -5284,12 +5410,12 @@ impl ControlServer {
         ))
     }
 
-    /// Сохранить QUIC-снимок и, если он ждали, отдать событие немедленно.
+    /// Сохраняет QUIC-снимок и при необходимости возвращает событие.
     ///
-    /// C `d2k_session_shape_family` возвращает QSN-пачку в `EV_SHAPE`
-    /// (`session.c:2966-2980`); R2O `QSN`-формат побайтно совпадает с
-    /// `d2k_qsnap_pack`. В v48 обычный `EVENT_HELLO` уже уходит вызывающим,
-    /// поэтому дополнительное событие не дублируется.
+    /// Ожидание снимается, когда совпали семейство и имя либо задано
+    /// любое имя. В профиле V22 функция возвращает отдельное событие формы.
+    /// В новых профилях вызывающий код уже передаёт снимок
+    /// в составе `EVENT_HELLO`.
     pub fn observe_quic_hello(
         &mut self,
         hello: &crate::capture::QuicHello,
@@ -5483,7 +5609,7 @@ impl ControlServer {
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        // C `d2k_ctl_close` закрывает pfd напрямую, без disconnect_hook.
+        // При уничтожении сервера обработчик потери связи отключён.
         self.disconnect_hook = None;
         self.disconnect();
         if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
@@ -6620,6 +6746,35 @@ mod tests {
         plans.r2o_set_send_maxlen(1500);
         let ack = plans.handle(&frame);
         assert!(ack.ok, "reason={} max_emit={}", ack.reason, plan.max_emit());
+        assert!(plans.handle(&frame).ok);
+        assert!(plans.cached_plan_wire(&frame.body[prefix_len..]).is_some());
+
+        plans.r2o_set_send_maxlen(1);
+        let ack = plans.handle(&frame);
+        assert!(!ack.ok);
+        assert_eq!(ack.reason, control::ACK_BAD_PLAN);
+        plans.r2o_set_send_maxlen(1500);
+
+        // Тот же план не подходит для другой формы.
+        frame.body[prefix_len - 2] = SHAPE_QUIC;
+        let ack = plans.handle(&frame);
+        assert!(!ack.ok);
+        assert_eq!(ack.reason, control::ACK_BAD_PLAN);
+        assert_eq!(plans.r2o_plan_count(), 1);
+        assert!(
+            plans
+                .handle(&Frame {
+                    kind: COMMAND_CLEAR,
+                    body: Vec::new()
+                })
+                .ok
+        );
+        assert!(
+            plans
+                .recent_wire_plans
+                .iter()
+                .all(|entry| entry.wire.capacity() == 0)
+        );
     }
 
     #[test]
@@ -10743,8 +10898,8 @@ mod tests {
         assert_eq!(server.sent_events(), 2);
         assert_eq!(control::read_frame(&mut client).unwrap().kind, EVENT_HELLO);
 
-        // C `d2k_ctl_event` при нехватке места теряет кадр целиком и
-        // увеличивает dropped, но не sent.
+        // При переполнении очереди целый кадр учитывается как потерянный
+        // и не попадает в счётчик отправленных событий.
         server.output_bytes = super::MAX_CONTROL_OUTPUT;
         server.send_event(EVENT_HELLO, &[4]).unwrap();
         assert_eq!(server.sent_events(), 2);
@@ -11034,16 +11189,22 @@ mod tests {
     #[test]
     fn replacing_an_identical_id_with_a_different_plan_keeps_other_bindings() {
         let mut plans = NamePlans::default();
-        let a = set_name("a.example");
-        let b = set_name("b.example");
+        let set_with_pace = |host, pace| {
+            let mut records = plan_header(0, 3);
+            records.extend_from_slice(&tls_plan_records([0; 16])[12..]);
+            records.extend_from_slice(&[0x01, 0x05, 0, 4, 0, 0, 0, pace]);
+            let command = control::encode_set_name(host, SHAPE_MODERN, 4, &records).unwrap();
+            control::read_frame(&mut std::io::Cursor::new(command)).unwrap()
+        };
+        let a = set_with_pace("a.example", 0);
+        let b = set_with_pace("b.example", 0);
         assert!(plans.handle(&a).ok);
         assert!(plans.handle(&b).ok);
+        let records_start = 1 + "a.example".len() + 2;
+        let wire = &a.body[records_start..];
+        assert!(plans.cached_plan_wire(wire).is_some());
 
-        let mut records = plan_header(0, 3);
-        records.extend_from_slice(&tls_plan_records([0; 16])[12..]);
-        records.extend_from_slice(&[0x01, 0x05, 0, 4, 0, 0, 0, 7]);
-        let command = control::encode_set_name("a.example", SHAPE_MODERN, 4, &records).unwrap();
-        let different = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+        let different = set_with_pace("a.example", 7);
         assert!(plans.handle(&different).ok);
 
         let a = plans.select(&tcp_tls_packet("a.example")).unwrap();
@@ -11058,6 +11219,7 @@ mod tests {
                 .iter()
                 .all(|plan| plan.strong_count() == 0)
         );
+        assert!(plans.cached_plan_wire(wire).is_none());
     }
 
     #[test]
