@@ -3,7 +3,7 @@ use r2o_core::control::encode_frame;
 #[cfg(unix)]
 mod catalog_frame;
 #[cfg(unix)]
-use catalog_frame::{CatalogFrame, CatalogFrameWriter, CatalogPlanRecords, CatalogPlanStorage};
+use catalog_frame::{CATALOG_SYNC_CHUNK, CatalogFrame, CatalogPlanRecords};
 #[cfg(unix)]
 mod dns_inventory;
 #[cfg(unix)]
@@ -2379,7 +2379,6 @@ fn serve_catalog(
         &catalog_path,
         &mut catalog,
         client.send_cap.load(Ordering::Relaxed),
-        CatalogPlanStorage::SERVICE,
     )?;
     drop(catalog_lock);
     println!(
@@ -4688,7 +4687,7 @@ fn r2o_index_enabled_plans<'a>(
 #[cfg(test)]
 fn catalog_commands(catalog: &Catalog) -> Result<CompiledCatalog, Box<dyn Error>> {
     let mut catalog = Arc::new(catalog.clone());
-    catalog_commands_with_storage(&mut catalog, 0, 0, CatalogPlanStorage::Shared)
+    catalog_commands_with_send_cap(&mut catalog, 0, 0)
 }
 
 #[cfg(unix)]
@@ -4699,8 +4698,7 @@ fn catalog_commands_for_runtime(
 ) -> Result<(Arc<Catalog>, CompiledCatalog), Box<dyn Error>> {
     let (_lock, catalog) = locked_catalog(path, fallback)?;
     let mut catalog = Arc::new(catalog);
-    let compiled =
-        prepare_catalog_for_runtime(path, &mut catalog, send_cap, CatalogPlanStorage::Shared)?;
+    let compiled = prepare_catalog_for_runtime(path, &mut catalog, send_cap)?;
     Ok((catalog, compiled))
 }
 
@@ -4709,12 +4707,11 @@ fn prepare_catalog_for_runtime(
     path: &Path,
     catalog: &mut Arc<Catalog>,
     send_cap: usize,
-    storage: CatalogPlanStorage,
 ) -> Result<CompiledCatalog, Box<dyn Error>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
-    let compiled = catalog_commands_with_storage(catalog, send_cap, now, storage)?;
+    let compiled = catalog_commands_with_send_cap(catalog, send_cap, now)?;
     if compiled.preparation.catalog_changed {
         catalog.save_atomic(path, now.max(1))?;
     }
@@ -4726,16 +4723,6 @@ fn catalog_commands_with_send_cap(
     catalog: &mut Arc<Catalog>,
     send_cap: usize,
     now: i64,
-) -> Result<CompiledCatalog, Box<dyn Error>> {
-    catalog_commands_with_storage(catalog, send_cap, now, CatalogPlanStorage::SERVICE)
-}
-
-#[cfg(unix)]
-fn catalog_commands_with_storage(
-    catalog: &mut Arc<Catalog>,
-    send_cap: usize,
-    now: i64,
-    storage: CatalogPlanStorage,
 ) -> Result<CompiledCatalog, Box<dyn Error>> {
     let preparation_started = std::time::Instant::now();
     let mut plan_compilations = 0;
@@ -4840,7 +4827,7 @@ fn catalog_commands_with_storage(
                     ))
                     .or_insert_with_key(|&(_, arm_rst)| {
                         plan_compilations += 1;
-                        r2o_catalog_prepare_binding_plan(saved_plan, arm_rst, storage)
+                        r2o_catalog_prepare_binding_plan(saved_plan, arm_rst)
                     })
                 else {
                     skipped += 1;
@@ -4916,7 +4903,7 @@ fn catalog_commands_with_storage(
                 ))
                 .or_insert_with_key(|&(_, arm_rst)| {
                     plan_compilations += 1;
-                    r2o_catalog_prepare_binding_plan(saved_plan, arm_rst, storage)
+                    r2o_catalog_prepare_binding_plan(saved_plan, arm_rst)
                 })
             else {
                 skipped += 1;
@@ -5168,7 +5155,6 @@ impl PreparedCatalogBindingPlan {
 fn r2o_catalog_prepare_binding_plan(
     saved_plan: &r2o_controller::catalog::Plan,
     arm_rst: bool,
-    storage: CatalogPlanStorage,
 ) -> Option<PreparedCatalogBindingPlan> {
     let guarded = arm_rst
         .then(|| r2o_plan_arm_rst_guard_cap(&saved_plan.text, 4096))
@@ -5180,7 +5166,7 @@ fn r2o_catalog_prepare_binding_plan(
     let max_emit = compiled.plan().max_emit();
     let wire_records = r2o_compiled_plan_for_wire(compiled)
         .ok()
-        .map(|bytes| CatalogPlanRecords::new(bytes, storage));
+        .map(CatalogPlanRecords::new);
     Some(PreparedCatalogBindingPlan {
         max_emit,
         wire_records,
@@ -6576,8 +6562,6 @@ fn select_sibling_recovery_candidates(
 }
 
 #[cfg(unix)]
-const CATALOG_SYNC_CHUNK: usize = 8;
-#[cfg(unix)]
 struct PendingCatalogSyncCommand {
     host: CatalogTarget,
     command: CatalogFrame,
@@ -6730,7 +6714,6 @@ impl CatalogAreaAction {
 #[cfg(unix)]
 struct CatalogSyncCursor {
     pending: VecDeque<PendingCatalogSyncCommand>,
-    frame_writer: CatalogFrameWriter,
     pending_area_ack: Option<PendingCatalogAreaAck>,
     binding: Option<PendingCatalogBindingAck>,
     sent: usize,
@@ -7111,7 +7094,6 @@ impl CatalogSyncCursor {
         }
         Ok(Self {
             pending,
-            frame_writer: CatalogFrameWriter::default(),
             pending_area_ack: None,
             binding: None,
             sent: 0,
@@ -7230,6 +7212,26 @@ impl CatalogSyncCursor {
         }
         let mut sent_now = 0;
         while sent_now < CATALOG_SYNC_CHUNK {
+            #[cfg(target_os = "linux")]
+            if CATALOG_SYNC_CHUNK - sent_now > 1 && self.pending.len() > 1 {
+                let frames = self
+                    .pending
+                    .iter()
+                    .take(CATALOG_SYNC_CHUNK - sent_now)
+                    .take_while(|operation| {
+                        matches!(operation.kind, CatalogSyncCommandKind::Chunked)
+                            && operation.command.kind()
+                                != Some(control::COMMAND_INSTALL_CATALOG_BINDING)
+                    })
+                    .map(|operation| &operation.command);
+                let written = CatalogFrame::write_batch(frames, &mut client.socket)?;
+                if written != 0 {
+                    drop(self.pending.drain(..written));
+                    self.sent += written;
+                    sent_now += written;
+                    continue;
+                }
+            }
             let Some(operation) = self.pending.pop_front() else {
                 break;
             };
@@ -7238,8 +7240,7 @@ impl CatalogSyncCursor {
                     .binding
                     .as_mut()
                     .ok_or("у команды установки отсутствует запрос")?;
-                self.frame_writer
-                    .write(&operation.command, &mut client.socket)?;
+                operation.command.write(&mut client.socket)?;
                 binding.sent_at = Some(std::time::Instant::now());
                 return Ok(true);
             }
@@ -7253,10 +7254,7 @@ impl CatalogSyncCursor {
                     id: area_id,
                     action,
                 } = *area;
-                if let Err(error) = self
-                    .frame_writer
-                    .write(&operation.command, &mut client.socket)
-                {
+                if let Err(error) = operation.command.write(&mut client.socket) {
                     eprintln!(
                         "каталог: команда для {} не подтверждена: {error}",
                         operation.host
@@ -7281,10 +7279,7 @@ impl CatalogSyncCursor {
                 });
                 return Ok(true);
             }
-            if let Err(error) = self
-                .frame_writer
-                .write(&operation.command, &mut client.socket)
-            {
+            if let Err(error) = operation.command.write(&mut client.socket) {
                 eprintln!(
                     "каталог: команда для {} не отправилась: {error}",
                     operation.host
