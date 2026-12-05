@@ -100,8 +100,11 @@ import socket
 import ssl
 import sys
 import threading
+import os
+import time
 
 port, lab = int(sys.argv[1]), Path(sys.argv[2])
+delay = float(os.environ.get('R2O_EARLY_RECIPE_SERVER_DELAY', '0'))
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(lab / 'cert.pem', lab / 'key.pem')
 
@@ -110,6 +113,8 @@ def exchange(client, source):
         client.settimeout(4)
         try:
             print(source, 'accept')
+            if delay:
+                time.sleep(delay)
             with context.wrap_socket(client, server_side=True) as tls:
                 print(source, tls.version(), 'handshake')
                 request = tls.makefile('rb').readline()

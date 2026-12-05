@@ -294,15 +294,36 @@ pub fn r2o_tls_replay_client_hello(
     client_hello: &[u8],
     timeout: std::time::Duration,
 ) -> std::io::Result<bool> {
-    if client_hello.len() < 6 || timeout.is_zero() {
-        return Ok(false);
+    r2o_tls_observe_client_hello_replay(stream, client_hello, timeout)
+        .map(|reply| reply == ClientHelloReply::ServerHello)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClientHelloReply {
+    ServerHello,
+    OtherReply,
+    Closed,
+    Deadline,
+    NotSent,
+}
+
+pub fn r2o_tls_observe_client_hello_replay(
+    stream: &mut std::net::TcpStream,
+    client_hello: &[u8],
+    timeout: std::time::Duration,
+) -> std::io::Result<ClientHelloReply> {
+    if client_hello.len() < 6 {
+        return Ok(ClientHelloReply::NotSent);
+    }
+    if timeout.is_zero() {
+        return Ok(ClientHelloReply::Deadline);
     }
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "timeout overflow"))?;
     stream.set_write_timeout(Some(timeout))?;
     if crate::tls12::r2o_tls12_write_all(stream, client_hello).is_err() {
-        return Ok(false);
+        return Ok(ClientHelloReply::NotSent);
     }
     // ServerHello
     // узнаётся по шести байтам записи (`22 03 03 00 01 02`), а не разбором
@@ -315,11 +336,11 @@ pub fn r2o_tls_replay_client_hello(
     while have < 7 && !(have >= 6 && buf[0] == 22) {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            break;
+            return Ok(ClientHelloReply::Deadline);
         }
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut buf[have..]) {
-            Ok(0) => break,
+            Ok(0) => return Ok(ClientHelloReply::Closed),
             Ok(length) => have += length,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error)
@@ -328,12 +349,16 @@ pub fn r2o_tls_replay_client_hello(
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                break;
+                return Ok(ClientHelloReply::Deadline);
             }
             Err(error) => return Err(error),
         }
     }
-    Ok(have >= 6 && buf[0] == 22 && buf[1] == 3 && buf[5] == 2)
+    Ok(if buf[0] == 22 && buf[1] == 3 && buf[5] == 2 {
+        ClientHelloReply::ServerHello
+    } else {
+        ClientHelloReply::OtherReply
+    })
 }
 
 #[cfg(test)]
