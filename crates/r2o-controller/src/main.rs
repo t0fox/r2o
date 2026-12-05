@@ -15078,6 +15078,17 @@ struct R2oSynProbe {
     https_server_hello: bool,
 }
 
+#[cfg(unix)]
+fn r2o_initial_has_non_tls_reply(event: &control::R2oTcpExchangeEvent) -> bool {
+    // Печатный первый байт вне TLS бывает у HTTP-ответа и у HTML-заглушки.
+    // Это повод измерить прямой HTTPS, а не установить исключение.
+    event.planned
+        && !event.server_hello
+        && event.record_types == 0
+        && event.bytes_after_client_hello != 0
+        && event.first_record_type.is_ascii_graphic()
+}
+
 /// Состояние базовой пробы адреса. `confirmed` — кандидат, после которого
 /// пришёл TLS-ответ и адрес остаётся на нём; `next` — следующий кандидат
 /// для адреса, у которого успешного ответа ещё не было.
@@ -35842,10 +35853,8 @@ impl ControlClient {
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
                     if event.planned {
                         // События ответа, ClientHello и APPLIED могут обрабатываться отдельно.
-                        let check_direct = !event.server_hello
-                            && r2o_control_wire() == control::WireProfile::V48
-                            && event.first_record_type == b'H'
-                            && event.record_types == 0;
+                        let check_direct = r2o_control_wire() == control::WireProfile::V48
+                            && r2o_initial_has_non_tls_reply(&event);
                         if check_direct && discovery.is_some() {
                             if initial_https_replies.len() == 128 {
                                 initial_https_replies.pop_front();
@@ -67318,6 +67327,30 @@ group_block_proven: false,
         assert_eq!(client.pending_events.len(), super::MAX_PENDING_EVENTS);
         assert!(client.pending_events.iter().all(|frame| frame == &hello));
         assert!(client.queue_async_frame(hello).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ответ_вне_tls_после_плана_требует_прямой_проверки() {
+        let mut event = super::control::R2oTcpExchangeEvent {
+            key: [0; super::control::KEY_LEN],
+            first_record_type: b'<',
+            bytes_after_client_hello: 599,
+            record_types: 0,
+            server_hello: false,
+            planned: true,
+        };
+        assert!(super::r2o_initial_has_non_tls_reply(&event));
+        event.first_record_type = b'H';
+        assert!(super::r2o_initial_has_non_tls_reply(&event));
+        event.first_record_type = 21;
+        assert!(!super::r2o_initial_has_non_tls_reply(&event));
+        event.first_record_type = b'<';
+        event.planned = false;
+        assert!(!super::r2o_initial_has_non_tls_reply(&event));
+        event.planned = true;
+        event.record_types = 1;
+        assert!(!super::r2o_initial_has_non_tls_reply(&event));
     }
 
     #[cfg(unix)]
