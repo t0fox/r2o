@@ -1419,22 +1419,23 @@ pub fn revoke_http_response_binding(
         {
             continue;
         }
-        for binding in &mut box_record.bindings {
-            if binding.enabled
-                && binding.kind == "name"
-                && binding.target == target.host
-                && binding.plan_id.eq_ignore_ascii_case(&plan_id)
-                && binding.transport == 6
-                && binding.family == target.family
-                && binding.shape == SHAPE_HTTP
-                && binding.verified_by == 1
-                && binding.input == 2
-            {
+        revoked |= box_record.bindings.update_where(
+            |binding| {
+                binding.enabled
+                    && binding.kind == "name"
+                    && binding.target == target.host
+                    && binding.plan_id.eq_ignore_ascii_case(&plan_id)
+                    && binding.transport == 6
+                    && binding.family == target.family
+                    && binding.shape == SHAPE_HTTP
+                    && binding.verified_by == 1
+                    && binding.input == 2
+            },
+            |binding| {
                 binding.enabled = false;
                 binding.recheck.set_since(Some(now));
-                revoked = true;
-            }
-        }
+            },
+        ) != 0;
     }
     revoked
 }
@@ -1894,7 +1895,7 @@ pub fn bind_confirmed(
             enabled: true,
         });
     }
-    if let Some(saved) = selected.bindings.iter_mut().find(|binding| {
+    if let Some(index) = selected.bindings.iter().position(|binding| {
         binding.transport == transport
             && binding.port == port
             && binding.target == target
@@ -1907,6 +1908,7 @@ pub fn bind_confirmed(
             && binding.tcp_profile == tcp_profile
             && crate::catalog::binding_shape_fits(binding.shape, shape)
     }) {
+        let saved = &mut selected.bindings[index];
         saved.successes = saved.successes.saturating_add(1);
         saved.confirmed = at;
         saved.recheck.set(None, None);
@@ -2480,10 +2482,11 @@ pub fn add_confirmed_dns_endpoint(
         .iter_mut()
         .find(|record| record.id == box_id)
         .and_then(|record| {
-            record
+            let position = record
                 .bindings
-                .iter_mut()
-                .find(|binding| dns_endpoint_binding(binding, endpoint))
+                .iter()
+                .position(|binding| dns_endpoint_binding(binding, endpoint))?;
+            Some(&mut record.bindings[position])
         })
         .ok_or("сохранённая привязка DNS отсутствует")?;
     binding.dns_query_bytes = query_len;
@@ -2561,42 +2564,29 @@ fn add_confirmed_quic_binding(
         catalog, &box_id, &plan_id, &plan_text, "quic", target, kind, 17, family, SHAPE_QUIC, 0, 6,
         1, now, port, None,
     )?;
-    // C `verify_confirm` (`sched.c:9475-9489`) переносит измеренный путь в
-    // подтверждённую привязку уже после `bind_confirmed`; пустой путь
-    // прежнюю отметку не стирает.
-    if !probe_path.is_empty()
-        && let Some(record) = catalog.boxes.iter_mut().find(|record| record.id == box_id)
-    {
-        for binding in &mut record.bindings {
-            if binding.kind == kind
-                && binding.target == target
-                && binding.plan_id == plan_id
-                && binding.transport == 17
-                && binding.family == family
-                && binding.port == port
-                && binding.shape == SHAPE_QUIC
-            {
-                binding.probe_path = probe_path.into();
-            }
-        }
-    }
-    // C `verify_confirm` для QUIC/ECH с replay-proof: бюджет потока не
-    // применим, привязка помечается «бюджет не проверен» только на пустую
-    // отметку.
+    // Переносим измеренный путь и отмечаем непроверенный бюджет только на пустой отметке.
     if let Some(record) = catalog.boxes.iter_mut().find(|record| record.id == box_id) {
-        for binding in &mut record.bindings {
-            if binding.kind == kind
-                && binding.target == target
-                && binding.plan_id == plan_id
-                && binding.transport == 17
-                && binding.family == family
-                && binding.port == port
-                && binding.shape == SHAPE_QUIC
-                && binding.budget == 0
-            {
-                binding.budget = 2;
-            }
-        }
+        record.bindings.update_where(
+            |binding| {
+                binding.kind == kind
+                    && binding.target == target
+                    && binding.plan_id == plan_id
+                    && binding.transport == 17
+                    && binding.family == family
+                    && binding.port == port
+                    && binding.shape == SHAPE_QUIC
+                    && (binding.budget == 0
+                        || (!probe_path.is_empty() && binding.probe_path.as_ref() != probe_path))
+            },
+            |binding| {
+                if !probe_path.is_empty() {
+                    binding.probe_path = probe_path.into();
+                }
+                if binding.budget == 0 {
+                    binding.budget = 2;
+                }
+            },
+        );
     }
     Ok(plan_id)
 }
@@ -3231,7 +3221,8 @@ mod tests {
                     family: 4,
                     shape: SHAPE_QUIC,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3865,7 +3856,8 @@ mod tests {
                     binding("other-target.example", "third-witness.example", 6, 30),
                     binding("new-target.example", "", 4, 200),
                     binding("old-target.example", "", 6, 100),
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3906,7 +3898,7 @@ mod tests {
         };
         let catalog = Catalog {
             boxes: vec![BoxRecord {
-                bindings: vec![binding.clone()],
+                bindings: vec![binding.clone()].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3917,7 +3909,7 @@ mod tests {
         recheck.recheck.set_since(Some(1));
         let recheck_catalog = Catalog {
             boxes: vec![BoxRecord {
-                bindings: vec![recheck],
+                bindings: vec![recheck].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3949,7 +3941,8 @@ mod tests {
                     family: 4,
                     shape: SHAPE_MODERN,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3988,7 +3981,8 @@ mod tests {
                         shape: SHAPE_MODERN_TS,
                         tcp_profile: stored_profile,
                         ..Binding::default()
-                    }],
+                    }]
+                    .into(),
                     ..BoxRecord::default()
                 }],
                 ..Catalog::default()
@@ -4053,7 +4047,8 @@ mod tests {
                     family: 4,
                     shape: SHAPE_MODERN,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4105,7 +4100,8 @@ mod tests {
                     confirmed: 100,
                     enabled: true,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4372,7 +4368,8 @@ mod tests {
                     family: 4,
                     shape: SHAPE_ECH_TCP,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4609,7 +4606,8 @@ mod tests {
                     recheck: Some(30).into(),
                     budget: 3,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..crate::catalog::Catalog::default()
@@ -4707,7 +4705,8 @@ mod tests {
                     family: 4,
                     shape: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..crate::catalog::Catalog::default()
@@ -5180,7 +5179,7 @@ mod tests {
                     enabled: true,
                     ..Plan::default()
                 }],
-                bindings: vec![binding],
+                bindings: vec![binding].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5245,7 +5244,8 @@ mod tests {
                     family: 4,
                     shape: SHAPE_HTTP,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5337,7 +5337,8 @@ mod tests {
                     binding("example.com", 4, SHAPE_QUIC),
                     binding("example.com", 6, SHAPE_MODERN),
                     binding("other.example", 4, SHAPE_MODERN),
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5356,8 +5357,10 @@ mod tests {
             Some(started)
         );
         assert!(
-            catalog.boxes[0].bindings[1..]
+            catalog.boxes[0]
+                .bindings
                 .iter()
+                .skip(1)
                 .all(|binding| binding.recheck.since().is_none())
         );
 
@@ -5419,7 +5422,8 @@ mod tests {
                     shape: SHAPE_MODERN,
                     recheck: Some(99).into(),
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5470,7 +5474,8 @@ mod tests {
                     shape: SHAPE_MODERN,
                     tcp_profile: TCP_PROFILE_TS,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5508,7 +5513,8 @@ mod tests {
                     shape: SHAPE_MODERN,
                     tcp_profile: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5555,7 +5561,8 @@ mod tests {
                     enabled: true,
                     level: 3,
                     ..binding
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5606,7 +5613,7 @@ mod tests {
                         ..Plan::default()
                     })
                     .collect(),
-                bindings: vec![binding, newer],
+                bindings: vec![binding, newer].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5655,7 +5662,8 @@ mod tests {
                     shape: SHAPE_QUIC,
                     verified_by: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5701,12 +5709,12 @@ mod tests {
             boxes: vec![
                 BoxRecord {
                     id: "box-a".into(),
-                    bindings: vec![binding("plan-a", 0, 0, 2, 8)],
+                    bindings: vec![binding("plan-a", 0, 0, 2, 8)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
                     id: "box-b".into(),
-                    bindings: vec![binding("plan-b", 6, 4, 1, 1)],
+                    bindings: vec![binding("plan-b", 6, 4, 1, 1)].into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -5927,7 +5935,8 @@ mod tests {
                     shape: SHAPE_QUIC,
                     verified_by: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5983,7 +5992,8 @@ mod tests {
                     shape: 8,
                     tcp_profile: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -6038,7 +6048,8 @@ mod tests {
                     shape: SHAPE_LEGACY_NO_TS,
                     tcp_profile: TCP_PROFILE_NO_TS,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()

@@ -420,7 +420,8 @@ mod tests {
                     transport: 6,
                     port: 443,
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 ..Default::default()
             }],
             ..Default::default()

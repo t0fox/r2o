@@ -82,7 +82,8 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
                 binding(duplicate, "duplicate.test", 443, 1),
                 binding(duplicate, "duplicate.test", 443, 2),
                 binding(reclaiming, "duplicate.test", 443, 2),
-            ],
+            ]
+            .into(),
             ..BoxRecord::default()
         }],
         ..Catalog::default()
@@ -139,25 +140,31 @@ fn concurrent_merge_keeps_first_duplicate_and_stable_order() {
         }],
         ..Catalog::default()
     };
-    let base = catalog(vec![binding("delete.test", 1), binding("keep.test", 1)]);
-    let local = catalog(vec![
-        binding("keep.test", 2),
-        binding("keep.test", 99),
-        binding("local.test", 1),
-    ]);
-    let latest = catalog(vec![
-        binding("delete.test", 3),
-        binding("keep.test", 1),
-        binding("latest.test", 1),
-    ]);
+    let base = catalog(vec![binding("delete.test", 1), binding("keep.test", 1)].into());
+    let local = catalog(
+        vec![
+            binding("keep.test", 2),
+            binding("keep.test", 99),
+            binding("local.test", 1),
+        ]
+        .into(),
+    );
+    let latest = catalog(
+        vec![
+            binding("delete.test", 3),
+            binding("keep.test", 1),
+            binding("latest.test", 1),
+        ]
+        .into(),
+    );
     let merged = Catalog::merge_concurrent_changes(&base, &local, &latest).unwrap();
-    assert_eq!(
-        merged.boxes[0].bindings,
-        [
+    assert!(
+        merged.boxes[0].bindings.iter().eq([
             binding("keep.test", 2),
             binding("local.test", 1),
             binding("latest.test", 1),
         ]
+        .iter())
     );
 }
 
@@ -288,7 +295,8 @@ fn catalog_json_output_matches_c_fields() {
                 recheck: Some(1_788_000_003).into(),
                 budget: 5,
                 ..Binding::default()
-            }],
+            }]
+            .into(),
             ..BoxRecord::default()
         }],
         domain_state: Some(DomainState {
@@ -630,7 +638,7 @@ fn catalog_memory_bytes_matches_c_formula() {
             text: "abc".into(),
             ..Default::default()
         }],
-        bindings: vec![Binding::default()],
+        bindings: vec![Binding::default()].into(),
         ..Default::default()
     });
     let expected = std::mem::size_of::<BoxRecord>() as u64

@@ -1,8 +1,9 @@
-// Расширенный диагностический JSON в стиле D2O требует большего лимита макроса.
+// Вложенные поля диагностического JSON требуют большего лимита макроса.
 #![recursion_limit = "256"]
 
 pub mod ask;
 pub mod catalog;
+mod catalog_bindings;
 pub mod classify;
 pub mod classify_json;
 mod classify_measured;
@@ -43,8 +44,7 @@ pub mod r2o_volume;
 mod raw_probe;
 pub mod sched_log;
 
-/// C не-Linux `d2k_raw_pending_count` (`detect/raw.c:1333`): очередь
-/// отложенных снятий RST на этой платформе не ведётся.
+/// На этой платформе очередь отложенных снятий RST отсутствует.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn rst_pending_count() -> usize {
     0

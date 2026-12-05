@@ -2176,7 +2176,8 @@ mod tests {
                 tcp_profile: profile,
                 successes,
                 ..Binding::default()
-            }],
+            }]
+            .into(),
             ..BoxRecord::default()
         };
         let catalog = Catalog {

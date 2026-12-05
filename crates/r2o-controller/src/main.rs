@@ -5408,20 +5408,17 @@ fn r2o_store_confirmed_probe_path(
 ) {
     let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
     for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
-            if binding.target == target.host
-                && binding.plan_id == plan_id
-                && binding.transport == transport
-                && (if binding.family == 0 {
-                    4
-                } else {
-                    binding.family
-                }) == target.family
-                && binding.shape == target.shape
-            {
-                binding.probe_path = path.into();
-            }
-        }
+        box_record.bindings.update_where(
+            |binding| {
+                binding.target == target.host
+                    && binding.plan_id == plan_id
+                    && binding.transport == transport
+                    && r2o_catalog_binding_family(binding) == target.family
+                    && binding.shape == target.shape
+                    && binding.probe_path.as_ref() != path
+            },
+            |binding| binding.probe_path = path.into(),
+        );
     }
 }
 
@@ -5439,20 +5436,17 @@ fn r2o_store_confirmed_ech_origin(
     }
     let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
     for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
-            if binding.target == target.host
-                && binding.plan_id == plan_id
-                && binding.transport == transport
-                && (if binding.family == 0 {
-                    4
-                } else {
-                    binding.family
-                }) == target.family
-                && binding.shape == target.shape
-            {
-                binding.ech_origin = origin.into();
-            }
-        }
+        box_record.bindings.update_where(
+            |binding| {
+                binding.target == target.host
+                    && binding.plan_id == plan_id
+                    && binding.transport == transport
+                    && r2o_catalog_binding_family(binding) == target.family
+                    && binding.shape == target.shape
+                    && binding.ech_origin.as_ref() != origin
+            },
+            |binding| binding.ech_origin = origin.into(),
+        );
     }
 }
 
@@ -5476,27 +5470,22 @@ fn r2o_store_confirmed_budget(
         "name"
     };
     for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
-            if binding.target != target.host
-                || binding.plan_id != plan_id
-                || binding.kind != kind
-                || (if binding.family == 0 {
-                    4
-                } else {
-                    binding.family
-                }) != target.family
-                || binding.shape != target.shape
-                || binding.transport != transport
-            {
-                continue;
-            }
-            let allowed = mark == R2O_CAT_BUDGET_PASSED
-                || binding.budget == 0
-                || (mark == R2O_CAT_BUDGET_CUT && binding.budget != R2O_CAT_BUDGET_PASSED);
-            if allowed && binding.budget != mark {
-                binding.budget = mark;
-            }
-        }
+        box_record.bindings.update_where(
+            |binding| {
+                let allowed = mark == R2O_CAT_BUDGET_PASSED
+                    || binding.budget == 0
+                    || (mark == R2O_CAT_BUDGET_CUT && binding.budget != R2O_CAT_BUDGET_PASSED);
+                binding.target == target.host
+                    && binding.plan_id == plan_id
+                    && binding.kind == kind
+                    && r2o_catalog_binding_family(binding) == target.family
+                    && binding.shape == target.shape
+                    && binding.transport == transport
+                    && allowed
+                    && binding.budget != mark
+            },
+            |binding| binding.budget = mark,
+        );
     }
 }
 
@@ -5521,22 +5510,18 @@ fn r2o_store_confirmed_verified_by(
         "name"
     };
     for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
-            if binding.target != target.host
-                || binding.plan_id != plan_id
-                || binding.kind != kind
-                || (if binding.family == 0 {
-                    4
-                } else {
-                    binding.family
-                }) != target.family
-                || binding.shape != target.shape
-                || binding.transport != transport
-            {
-                continue;
-            }
-            binding.verified_by = verified_by;
-        }
+        box_record.bindings.update_where(
+            |binding| {
+                binding.target == target.host
+                    && binding.plan_id == plan_id
+                    && binding.kind == kind
+                    && r2o_catalog_binding_family(binding) == target.family
+                    && binding.shape == target.shape
+                    && binding.transport == transport
+                    && binding.verified_by != verified_by
+            },
+            |binding| binding.verified_by = verified_by,
+        );
     }
 }
 
@@ -5558,20 +5543,18 @@ fn r2o_budget_cut_reject(
     };
     let mut marked = 0;
     for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
-            if binding.plan_id != plan_id
-                || binding.target != target.host
-                || binding.kind != kind
-                || r2o_catalog_binding_transport(binding) != transport
-                || r2o_catalog_binding_family(binding) != target.family
-                || binding.shape != shape
-                || binding.budget == R2O_CAT_BUDGET_CUT
-            {
-                continue;
-            }
-            binding.budget = R2O_CAT_BUDGET_CUT;
-            marked += 1;
-        }
+        marked += box_record.bindings.update_where(
+            |binding| {
+                binding.plan_id == plan_id
+                    && binding.target == target.host
+                    && binding.kind == kind
+                    && r2o_catalog_binding_transport(binding) == transport
+                    && r2o_catalog_binding_family(binding) == target.family
+                    && binding.shape == shape
+                    && binding.budget != R2O_CAT_BUDGET_CUT
+            },
+            |binding| binding.budget = R2O_CAT_BUDGET_CUT,
+        );
     }
     marked
 }
@@ -29907,14 +29890,11 @@ impl ControlClient {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        for binding in Arc::make_mut(&mut updated)
-            .boxes
-            .iter_mut()
-            .flat_map(|record| &mut record.bindings)
-        {
-            if dns_endpoint_binding(binding, endpoint) && binding.plan_id == id {
-                binding.recheck.set_since(Some(now.max(1)));
-            }
+        for record in &mut Arc::make_mut(&mut updated).boxes {
+            record.bindings.update_where(
+                |binding| dns_endpoint_binding(binding, endpoint) && binding.plan_id == id,
+                |binding| binding.recheck.set_since(Some(now.max(1))),
+            );
         }
         persist_dns_route_change(lock, &mut updated, path, now, persistence)?;
         *catalog = updated;
@@ -38074,30 +38054,24 @@ impl ControlClient {
         let mut updated = previous;
         let mut marked = 0;
         for record in &mut Arc::make_mut(&mut updated).boxes {
-            for binding in &mut record.bindings {
-                let transport = if binding.transport == 0 {
-                    6
-                } else {
-                    binding.transport
-                };
-                let binding_family = if binding.family == 0 {
-                    4
-                } else {
-                    binding.family
-                };
-                if binding.enabled
-                    && binding.kind == "name"
-                    && binding.target == host
-                    && transport == 17
-                    && binding_family == family
-                    && binding.recheck.since().is_none()
-                {
+            let count = record.bindings.update_where(
+                |binding| {
+                    binding.enabled
+                        && binding.kind == "name"
+                        && binding.target == host
+                        && r2o_catalog_binding_transport(binding) == 17
+                        && r2o_catalog_binding_family(binding) == family
+                        && binding.recheck.since().is_none()
+                },
+                |binding| {
                     binding
                         .recheck
                         .set(Some(now.max(1)), Some(std::time::Instant::now()));
-                    record.updated = now.max(1);
-                    marked += 1;
-                }
+                },
+            );
+            if count != 0 {
+                record.updated = now.max(1);
+                marked += count;
             }
         }
         let plan_id = random_id()?;
@@ -44229,7 +44203,8 @@ mod tests {
                         probe_path: "/legacy.css".into(),
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -45134,9 +45109,9 @@ mod tests {
         }
 
         fn write_event(output: &mut String, event: &serde_json::Value) {
-            // C-сценарии задают целые секунды модельного времени; Rust живёт
-            // на Instant, поэтому сравниваем секундную сетку (как
-            // discovery_diagnostic_elapsed_includes_queue_time_like_d2o).
+            // Сценарии задают целые секунды модельного времени.
+            // Отчёт использует монотонные часы, поэтому перед сравнением
+            // отбрасываем дробную часть секунды.
             let elapsed_ms = event["elapsed_ms"].as_u64().unwrap_or(0) / 1000 * 1000;
             writeln!(
                 output,
@@ -47179,7 +47154,8 @@ mod tests {
                         budget: super::R2O_CAT_BUDGET_PASSED,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -47559,7 +47535,8 @@ mod tests {
                         family,
                         shape,
                         ..Binding::default()
-                    }],
+                    }]
+                    .into(),
                     ..BoxRecord::default()
                 }],
                 ..Catalog::default()
@@ -47614,7 +47591,8 @@ mod tests {
                         budget: super::R2O_CAT_BUDGET_PASSED,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -47883,7 +47861,7 @@ mod tests {
                     family: 4,
                     shape: SHAPE_MODERN,
                     ..Binding::default()
-                }],
+                }].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -47947,7 +47925,8 @@ mod tests {
                     tcp_profile: target.tcp_profile,
                     verified_by: 6,
                     ..Default::default()
-                }],
+                }]
+                .into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -49212,7 +49191,8 @@ mod tests {
                     binding("plan-other", true, 4),
                     binding("plan-match", false, 4),
                     binding("plan-match", true, 6),
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -50107,7 +50087,8 @@ mod tests {
                     shape: 1,
                     input: 2,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -50245,7 +50226,8 @@ mod tests {
                         shape: 1,
                         input: 2,
                         ..Binding::default()
-                    }],
+                    }]
+                    .into(),
                     ..BoxRecord::default()
                 }],
                 ..Catalog::default()
@@ -51281,7 +51263,7 @@ mod tests {
                 shape: SHAPE_ECH_TCP,
                 recheck: Some(1).into(),
                 ..Default::default()
-            }],
+            }].into(),
             ..Default::default()
         });
         let target = r2o_controller::discovery::DiscoveryTarget {
@@ -51987,7 +51969,7 @@ mod tests {
                     family: 4,
                     shape: SHAPE_ECH_TCP,
                     ..Default::default()
-                }],
+                }].into(),
                 ..Default::default()
             }],
             ..Catalog::default()
@@ -52049,7 +52031,7 @@ mod tests {
                     family: 4,
                     shape: SHAPE_ECH_TCP,
                     ..Default::default()
-                }],
+                }].into(),
                 ..Default::default()
             }],
             ..Catalog::default()
@@ -52749,7 +52731,7 @@ mod tests {
                     BoxRecord {
                         id: "newer-box".into(),
                         plans: vec![plan(1)],
-                        bindings: vec![newest],
+                        bindings: vec![newest].into(),
                         ..BoxRecord::default()
                     },
                     BoxRecord {
@@ -52759,7 +52741,8 @@ mod tests {
                             older_modern,
                             binding("plan-test", r2o_core::control::SHAPE_LEGACY, 4, 100),
                             binding("plan-test", SHAPE_MODERN, 6, 100),
-                        ],
+                        ]
+                        .into(),
                         ..BoxRecord::default()
                     },
                 ],
@@ -52826,7 +52809,7 @@ mod tests {
         let mut guarded = BoxRecord {
             id: "guarded".into(),
             plans: vec![plan.clone()],
-            bindings: vec![binding("guarded.test", 4), binding("guarded.test", 6)],
+            bindings: vec![binding("guarded.test", 4), binding("guarded.test", 6)].into(),
             ..BoxRecord::default()
         };
         guarded
@@ -52844,7 +52827,8 @@ mod tests {
                     bindings: vec![
                         binding("first.test", 4),
                         binding("long-name-in-the-catalog.example", 6),
-                    ],
+                    ]
+                    .into(),
                     ..BoxRecord::default()
                 },
                 guarded,
@@ -52916,7 +52900,8 @@ mod tests {
                     shape: SHAPE_MODERN,
                     verified_by: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -53048,7 +53033,8 @@ mod tests {
                         verified_by: 1,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -53091,7 +53077,8 @@ mod tests {
                     verified_by: 4,
                     input: 0,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -53138,7 +53125,7 @@ mod tests {
                     tcp_profile: r2o_core::control::TCP_PROFILE_TS,
                     verified_by: super::R2O_VERBY_PROBE_HANDSHAKE,
                     ..Default::default()
-                }],
+                }].into(),
                 ..Default::default()
             });
         }
@@ -53198,7 +53185,8 @@ mod tests {
                         family,
                         shape: SHAPE_MODERN,
                         ..Default::default()
-                    }],
+                    }]
+                    .into(),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -53262,7 +53250,7 @@ mod tests {
                         verified_by: 1,
                         ..Binding::default()
                     },
-                ],
+                ].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -56493,7 +56481,8 @@ mod tests {
                     family: 4,
                     shape: SHAPE_QUIC,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -58107,7 +58096,7 @@ mod tests {
                 text,
                 ..Default::default()
             }],
-            bindings: vec![binding],
+            bindings: vec![binding].into(),
             ..Default::default()
         });
         assert_eq!(
@@ -58191,7 +58180,8 @@ mod tests {
                         binding("NODE-0.EXAMPLE.".into(), "Shared", 4, 20),
                         binding("node-0.example".into(), "shared", 6, 30),
                         binding("ignored.example".into(), "invalid", 4, 40),
-                    ],
+                    ]
+                    .into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -58239,7 +58229,7 @@ mod tests {
                 text,
                 ..Default::default()
             }],
-            bindings: vec![binding],
+            bindings: vec![binding].into(),
             ..Default::default()
         });
 
@@ -60059,7 +60049,8 @@ mod tests {
                     shape: SHAPE_MODERN,
                     recheck: recheck.then_some(1).into(),
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }
         }
@@ -64274,7 +64265,8 @@ group_block_proven: false,
                 verified_by: 1,
                 input: 2,
                 ..Binding::default()
-            }],
+            }]
+            .into(),
             ..BoxRecord::default()
         });
         assert!(r2o_controller::discovery::has_usable_binding(
@@ -64361,27 +64353,28 @@ group_block_proven: false,
                         binding("a.example.net", &group_plan, None),
                         binding("b.example.net", &group_plan, None),
                         binding("c.example.net", &group_plan, None),
-                    ],
+                    ]
+                    .into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
                     plans: vec![sibling_a.clone()],
-                    bindings: vec![binding("d.example.net", &sibling_a, None)],
+                    bindings: vec![binding("d.example.net", &sibling_a, None)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
                     plans: vec![sibling_b.clone()],
-                    bindings: vec![binding("e.example.net", &sibling_b, None)],
+                    bindings: vec![binding("e.example.net", &sibling_b, None)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
                     plans: vec![recheck_plan.clone()],
-                    bindings: vec![binding("f.example.net", &recheck_plan, Some(9))],
+                    bindings: vec![binding("f.example.net", &recheck_plan, Some(9))].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
                     plans: vec![group_plan.clone()],
-                    bindings: vec![binding("media.example.net", &group_plan, None)],
+                    bindings: vec![binding("media.example.net", &group_plan, None)].into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -64478,7 +64471,8 @@ group_block_proven: false,
                     family: 4,
                     shape: SHAPE_QUIC,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             domain_state: Some(DomainState {
@@ -64575,7 +64569,8 @@ group_block_proven: false,
                     shape: SHAPE_MODERN,
                     probe_path: "/css/confirmed.css".into(),
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -64609,7 +64604,8 @@ group_block_proven: false,
                     shape: SHAPE_QUIC,
                     probe_path: "/css/quic.css".into(),
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -64661,11 +64657,11 @@ group_block_proven: false,
         let catalog = Catalog {
             boxes: vec![
                 BoxRecord {
-                    bindings: vec![binding("/first.css")],
+                    bindings: vec![binding("/first.css")].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
-                    bindings: vec![binding("/second.css")],
+                    bindings: vec![binding("/second.css")].into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -67240,7 +67236,7 @@ group_block_proven: false,
                         ],
                         ..Fingerprint::default()
                     },
-                    bindings: vec![bound(6, true)],
+                    bindings: vec![bound(6, true)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
@@ -67248,7 +67244,7 @@ group_block_proven: false,
                         signals: vec![measured("rx-volume-wire", 64)],
                         ..Fingerprint::default()
                     },
-                    bindings: vec![bound(17, true)],
+                    bindings: vec![bound(17, true)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
@@ -67256,7 +67252,7 @@ group_block_proven: false,
                         signals: vec![measured("rx-volume", 48)],
                         ..Fingerprint::default()
                     },
-                    bindings: vec![bound(6, false)],
+                    bindings: vec![bound(6, false)].into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -67446,7 +67442,7 @@ group_block_proven: false,
                         signals: vec![measured("rx-volume", 29)],
                         ..Fingerprint::default()
                     },
-                    bindings: vec![bound("band.example", true)],
+                    bindings: vec![bound("band.example", true)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
@@ -67454,7 +67450,7 @@ group_block_proven: false,
                         signals: vec![measured("rx-volume-wire", 45)],
                         ..Fingerprint::default()
                     },
-                    bindings: vec![bound("band.example", true)],
+                    bindings: vec![bound("band.example", true)].into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
@@ -67462,7 +67458,7 @@ group_block_proven: false,
                         signals: vec![measured("rx-volume", 60)],
                         ..Fingerprint::default()
                     },
-                    bindings: vec![bound("disabled.example", false)],
+                    bindings: vec![bound("disabled.example", false)].into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -68484,7 +68480,7 @@ group_block_proven: false,
         let catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans,
-                bindings,
+                bindings: bindings.into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -68661,7 +68657,7 @@ group_block_proven: false,
                     enabled: true,
                     ..SavedPlan::default()
                 }],
-                bindings: vec![failed_binding.clone()],
+                bindings: vec![failed_binding.clone()].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -68677,7 +68673,7 @@ group_block_proven: false,
 
         let missing_plan = Catalog {
             boxes: vec![BoxRecord {
-                bindings: vec![failed_binding],
+                bindings: vec![failed_binding].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -69680,7 +69676,8 @@ group_block_proven: false,
                     shape: SHAPE_MODERN,
                     input,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -71703,7 +71700,8 @@ group_block_proven: false,
                             .then_some(binding_recheck_since)
                             .into(),
                         ..Binding::default()
-                    }],
+                    }]
+                    .into(),
                     ..BoxRecord::default()
                 });
             }
@@ -73580,7 +73578,8 @@ group_block_proven: false,
                         shape: r2o_core::control::SHAPE_LEGACY,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -73678,7 +73677,8 @@ group_block_proven: false,
                     family: 4,
                     shape: SHAPE_MODERN,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -74822,7 +74822,8 @@ group_block_proven: false,
                 transport: 6,
                 recheck: Some(1).into(),
                 ..r2o_controller::catalog::Binding::default()
-            }],
+            }]
+            .into(),
             ..BoxRecord::default()
         });
         base.save_atomic(&path, 1).unwrap();
@@ -74988,7 +74989,8 @@ group_block_proven: false,
                     family: 4,
                     ..r2o_controller::catalog::Binding::default()
                 },
-            ],
+            ]
+            .into(),
             ..BoxRecord::default()
         });
         base.save_atomic(&path, 1).unwrap();
@@ -78028,7 +78030,8 @@ mod tcp_profile_tests {
                         tcp_profile: 2,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -78072,7 +78075,8 @@ mod tcp_profile_tests {
                     shape: 1,
                     tcp_profile: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -78118,7 +78122,7 @@ mod tcp_profile_tests {
                     enabled: true,
                     ..Plan::default()
                 }],
-                bindings: vec![old, newer],
+                bindings: vec![old, newer].into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()

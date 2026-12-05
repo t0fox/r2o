@@ -1,3 +1,4 @@
+pub use crate::catalog_bindings::CatalogBindings;
 #[cfg(target_arch = "aarch64")]
 use arrayvec::ArrayString;
 use serde::de::DeserializeOwned;
@@ -69,7 +70,7 @@ pub struct BoxRecord {
     #[serde(deserialize_with = "null_to_default")]
     pub plans: Vec<Plan>,
     #[serde(rename = "bindings", deserialize_with = "null_to_default")]
-    pub bindings: Vec<Binding>,
+    pub bindings: CatalogBindings,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -298,12 +299,14 @@ impl BoxRecord {
             confirmations.push((representative, old.added, old.successes));
         }
         drop(by_plan);
-        for binding in &mut self.bindings {
-            if let Some(&id) = remaps.get(binding.plan_id.as_str()) {
+        self.bindings.update_where(
+            |binding| remaps.contains_key(binding.plan_id.as_str()),
+            |binding| {
+                let id = remaps[binding.plan_id.as_str()];
                 binding.plan_id.clear();
                 binding.plan_id.push_str(id);
-            }
-        }
+            },
+        );
         drop(remaps);
         for (index, added, successes) in confirmations {
             let plan = &mut self.plans[index];
@@ -644,11 +647,11 @@ impl Catalog {
     ) -> Result<Self, CatalogError> {
         let mut merged = Self {
             boxes: merge_entries(
-                &base.boxes,
-                &local.boxes,
-                &latest.boxes,
+                [&base.boxes[..], &local.boxes[..], &latest.boxes[..]]
+                    .map(|items| (items, items.len())),
                 |record| record.id.as_str(),
                 merge_box_record,
+                Vec::with_capacity,
             ),
             domain_state: merge_optional(
                 base.domain_state.as_ref(),
@@ -1241,21 +1244,21 @@ fn merge_optional<T: Clone + PartialEq>(
     }
 }
 
-fn merge_entries<'a, T, K>(
-    base: &'a [T],
-    local: &'a [T],
-    latest: &'a [T],
+fn merge_entries<'a, T: 'a, K, R>(
+    snapshots: [(impl IntoIterator<Item = &'a T>, usize); 3],
     key: impl Fn(&'a T) -> K,
     merge: impl Fn(Option<&T>, &T, &T) -> T,
-) -> Vec<T>
+    with_capacity: impl FnOnce(usize) -> R,
+) -> R
 where
     T: Clone + PartialEq,
     K: Eq + Hash,
+    R: Extend<T>,
 {
-    let capacity = base.len().max(local.len()).max(latest.len());
+    let capacity = snapshots.iter().map(|(_, len)| *len).max().unwrap_or(0);
     let mut index = HashMap::with_capacity(capacity);
     let mut rows = Vec::with_capacity(capacity);
-    for (snapshot, records) in [base, local, latest].into_iter().enumerate() {
+    for (snapshot, (records, _)) in snapshots.into_iter().enumerate() {
         for record in records {
             let row = *index.entry(key(record)).or_insert_with(|| {
                 let next = rows.len();
@@ -1267,7 +1270,7 @@ where
         }
     }
     drop(index);
-    let mut merged = Vec::with_capacity(rows.len());
+    let mut merged = with_capacity(rows.len());
     merged.extend(
         rows.into_iter()
             .filter_map(|[base, local, latest]| merge_optional(base, local, latest, &merge)),
@@ -1322,9 +1325,12 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
     let base_fingerprint_default = Fingerprint::default();
     let base_fingerprint = base_fingerprint.unwrap_or(&base_fingerprint_default);
     let signals = merge_entries(
-        &base_fingerprint.signals,
-        &local.fingerprint.signals,
-        &latest.fingerprint.signals,
+        [
+            &base_fingerprint.signals,
+            &local.fingerprint.signals,
+            &latest.fingerprint.signals,
+        ]
+        .map(|items| (items, items.len())),
         |signal| {
             (
                 signal.kind.as_str(),
@@ -1336,6 +1342,7 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
             )
         },
         merge_signal,
+        Vec::with_capacity,
     );
     let fingerprint = Fingerprint {
         method: merge_field(
@@ -1347,19 +1354,18 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
     };
     let base_plans = base.map_or(&[][..], |base| base.plans.as_slice());
     let plans = merge_entries(
-        base_plans,
-        &local.plans,
-        &latest.plans,
+        [base_plans, &local.plans, &latest.plans].map(|items| (items, items.len())),
         |plan| plan.id.as_str(),
         merge_plan,
+        Vec::with_capacity,
     );
-    let base_bindings = base.map_or(&[][..], |base| base.bindings.as_slice());
+    let empty = CatalogBindings::default();
+    let base_bindings = base.map_or(&empty, |base| &base.bindings);
     let bindings = merge_entries(
-        base_bindings,
-        &local.bindings,
-        &latest.bindings,
+        [base_bindings, &local.bindings, &latest.bindings].map(|items| (items, items.len())),
         binding_merge_key,
         merge_binding,
+        CatalogBindings::with_capacity,
     );
 
     BoxRecord {
@@ -1555,12 +1561,12 @@ fn merge_domain_state(
     latest: &DomainState,
 ) -> DomainState {
     let base_observations = base.map_or(&[][..], |base| base.observations.as_slice());
-    let mut observations = merge_entries(
-        base_observations,
-        &local.observations,
-        &latest.observations,
+    let mut observations: Vec<_> = merge_entries(
+        [base_observations, &local.observations, &latest.observations]
+            .map(|items| (items, items.len())),
         domain_observation_key,
         merge_domain_observation,
+        Vec::with_capacity,
     );
 
     // A non-failure observation replaces another plan's non-failure observation

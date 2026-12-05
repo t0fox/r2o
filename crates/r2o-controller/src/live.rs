@@ -512,20 +512,23 @@ impl Serialize for LiveTimestamp {
     }
 }
 
-struct LiveRows<'a, T, R> {
-    rows: &'a [T],
+struct LiveRows<'a, T, R, S: ?Sized = [T]> {
+    rows: &'a S,
     project: fn(&'a T) -> R,
 }
 
-impl<'a, T, R> LiveRows<'a, T, R> {
-    fn new(rows: &'a [T], project: fn(&'a T) -> R) -> Self {
+impl<'a, T, R, S: ?Sized> LiveRows<'a, T, R, S> {
+    fn new(rows: &'a S, project: fn(&'a T) -> R) -> Self {
         Self { rows, project }
     }
 }
 
-impl<T, R: Serialize> Serialize for LiveRows<'_, T, R> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.rows.iter().map(self.project))
+impl<'a, T: 'a, R: Serialize, S: ?Sized> Serialize for LiveRows<'a, T, R, S>
+where
+    &'a S: IntoIterator<Item = &'a T>,
+{
+    fn serialize<W: Serializer>(&self, serializer: W) -> Result<W::Ok, W::Error> {
+        serializer.collect_seq(self.rows.into_iter().map(self.project))
     }
 }
 
@@ -542,7 +545,7 @@ struct LiveBox<'a> {
     header: LiveBoxHeader<'a>,
     signals: LiveRows<'a, Signal, LiveSignal<'a>>,
     plans: LiveRows<'a, Plan, LivePlan<'a>>,
-    bindings: LiveRows<'a, Binding, LiveBinding<'a>>,
+    bindings: LiveRows<'a, Binding, LiveBinding<'a>, crate::catalog::CatalogBindings>,
 }
 
 impl<'a> From<&'a BoxRecord> for LiveBox<'a> {
@@ -2150,14 +2153,17 @@ fn write_live_boxes(
     flush_live_buffer(file, buffer, 1)
 }
 
-fn write_live_items<T, R: Serialize>(
+fn write_live_items<'a, T: 'a, R: Serialize, S: ?Sized>(
     file: &mut fs::File,
     buffer: &mut Vec<u8>,
     prefix: &[u8],
-    rows: LiveRows<'_, T, R>,
-) -> Result<(), CatalogError> {
+    rows: LiveRows<'a, T, R, S>,
+) -> Result<(), CatalogError>
+where
+    &'a S: IntoIterator<Item = &'a T>,
+{
     buffer.extend_from_slice(prefix);
-    for (index, row) in rows.rows.iter().enumerate() {
+    for (index, row) in rows.rows.into_iter().enumerate() {
         if index != 0 {
             buffer.push(b',');
         }
@@ -2570,7 +2576,8 @@ mod tests {
                         ech_origin: "witness.example".into(),
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -2804,7 +2811,8 @@ mod tests {
                     family: 4,
                     shape: 1,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -2903,7 +2911,8 @@ mod tests {
                         recheck: Some(1).into(),
                         ..binding
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -2988,7 +2997,8 @@ mod tests {
                     level: 3,
                     enabled: true,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             domain_state: Some(DomainState {
@@ -3287,7 +3297,8 @@ mod tests {
                     enabled: true,
                     // Старая привязка без транспортных полей относится к TCP IPv4.
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             domain_state: Some(DomainState {
@@ -3753,7 +3764,8 @@ mod tests {
                     binding("dns.example", "plan-dns", 6, 4),
                     binding("1.1.1.1", "plan-dot", 6, 4),
                     binding("2001:db8::1", "plan-doq", 17, 6),
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3972,7 +3984,8 @@ mod tests {
                     transport: 6,
                     family: 4,
                     ..Binding::default()
-                }],
+                }]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4227,7 +4240,8 @@ mod tests {
                         shape: 1,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4339,7 +4353,8 @@ mod tests {
                             recheck: Some(1700).into(),
                             ..Binding::default()
                         },
-                    ],
+                    ]
+                    .into(),
                     ..BoxRecord::default()
                 },
                 BoxRecord {
@@ -4375,7 +4390,8 @@ mod tests {
                         family: 4,
                         shape: 1,
                         ..Binding::default()
-                    }],
+                    }]
+                    .into(),
                     ..BoxRecord::default()
                 },
             ],
@@ -4734,7 +4750,8 @@ mod tests {
                     shape: 1,
                     ..Binding::default()
                 },
-            ];
+            ]
+            .into();
             catalog
         };
         let groups_catalog = || {
@@ -4751,7 +4768,8 @@ mod tests {
                 family: 4,
                 shape: 1,
                 ..Binding::default()
-            }];
+            }]
+            .into();
             let key = GroupKey {
                 transport: 6,
                 family: 4,
@@ -4972,7 +4990,8 @@ mod tests {
                         shape: 3,
                         ..Binding::default()
                     },
-                ],
+                ]
+                .into(),
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5188,7 +5207,8 @@ mod tests {
                 ech_origin: "edge.example".into(),
                 budget: 3,
                 ..Binding::default()
-            }];
+            }]
+            .into();
             catalog
         };
         let watch_status = || {
