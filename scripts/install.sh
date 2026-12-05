@@ -44,6 +44,7 @@ INSTALL_FROM_ARCHIVE=0
 ROOT_PREEXISTED=0
 TMP=
 DISK_TMP=
+ROOT_CREATED_FOR_STAGING=0
 BUNDLE=
 ARCHIVE=
 BOOTSTRAP_APK=
@@ -54,6 +55,9 @@ die() { echo "r2o: $*" >&2; exit 1; }
 cleanup() {
     [ -z "$TMP" ] || rm -rf "$TMP" 2>/dev/null || true
     [ -z "$DISK_TMP" ] || rm -rf "$DISK_TMP" 2>/dev/null || true
+    if [ "$ROOT_CREATED_FOR_STAGING" -eq 1 ]; then
+        rmdir "$ROOT" 2>/dev/null || true
+    fi
     if [ -n "$BOOTSTRAP_APK" ]; then
         "$APK" del "$BOOTSTRAP_APK" >/dev/null ||
             say "не удалось удалить временные зависимости $BOOTSTRAP_APK"
@@ -155,6 +159,21 @@ storage_anchor() {
     done
     [ -d "$storage_path" ] || die "не удалось найти файловую систему для $ROOT"
     STORAGE_PATH=$storage_path
+}
+
+create_disk_staging() {
+    # Временные файлы на диске принадлежат каталогу установки.
+    # Запись владельца нужна деинсталлятору, если первая установка прервалась.
+    if ! integration_exists "$ROOT"; then
+        mkdir -p "${ROOT%/*}" && (umask 077; mkdir "$ROOT") ||
+            die "не удалось создать каталог установки $ROOT"
+        ROOT_CREATED_FOR_STAGING=1
+    fi
+    integration_directory "$ROOT" || die "небезопасный каталог установки: $ROOT"
+    DISK_TMP=$(mktemp -d "$ROOT/.r2o-install.XXXXXX") ||
+        die "не удалось создать временный каталог в $ROOT"
+    printf 'R2O-INSTALL-STAGING-1 %s\n' "$$" > "$DISK_TMP/.owner" ||
+        die 'не удалось обозначить владельца временного каталога'
 }
 
 free_kb() {
@@ -1038,8 +1057,7 @@ elif [ -z "$archive_bytes" ]; then
     available_bytes=$((($(free_kb "$STORAGE_PATH") - DEPENDENCY_RESERVE_KB) * 1024))
     [ "$available_bytes" -gt 0 ] || die 'на flash нет места для загрузки архива'
     [ "$available_bytes" -le "$MAX_ARCHIVE_BYTES" ] || available_bytes=$MAX_ARCHIVE_BYTES
-    DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
-        die "не удалось создать staging на $STORAGE_PATH"
+    create_disk_staging
     ARCHIVE=$DISK_TMP/$ASSET
     fetch_url "$LATEST/$ASSET" "$ARCHIVE" "$available_bytes" 180 "$expected_sha" ||
         die 'архив недоступен или SHA-256 архива не совпадает с подписанным манифестом'
@@ -1089,8 +1107,7 @@ if [ "$archive_downloaded" -eq 0 ]; then
     if [ "$ARCHIVE_IN_RAM" -eq 1 ]; then
         ARCHIVE=$TMP/$ASSET
     else
-        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
-            die "не удалось создать staging на $STORAGE_PATH"
+        create_disk_staging
         ARCHIVE=$DISK_TMP/$ASSET
     fi
 fi
@@ -1129,9 +1146,7 @@ fi
 if [ "$memory_kb" -lt "$exact_ram_need" ] || [ "$(free_kb "$TMP")" -lt "$bundle_kb" ]; then
     [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ] ||
         die "не хватает ресурсов для предварительной проверки: нужно $exact_ram_need КиБ RAM или ещё $bundle_kb КиБ на разделе установки"
-    [ -n "$DISK_TMP" ] ||
-        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
-        die "не удалось создать staging на $STORAGE_PATH"
+    [ -n "$DISK_TMP" ] || create_disk_staging
     BUNDLE=$DISK_TMP/bundle
     exact_ram_need=$RAM_RESERVE_KB
 fi
@@ -1162,7 +1177,7 @@ datapath=$BUNDLE/builds/r2o-datapath-linux-$ARCH
 if [ -f "${R2O_CONFIG:-$ROOT/config}" ] || [ -L "${R2O_CONFIG:-$ROOT/config}" ]; then
     runtime_config "${R2O_CONFIG:-$ROOT/config}"
 else
-    # Для чистой установки читаем те же настройки и перенос D2K, что применит router/install.sh.
+    # Для чистой установки используем те же настройки и импорт, что и router/install.sh.
     set -- --root "$TMP/preflight-config" --defaults "$BUNDLE/router/config.default"
     donor=${R2O_DONOR_CONFIG:-/opt/d2k/config}
     if [ -f "$donor" ]; then set -- "$@" --donor-config "$donor"; fi

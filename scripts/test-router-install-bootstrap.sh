@@ -766,7 +766,22 @@ ready_kernel
 TEST_TMPFS=1 TEST_FREE_KB=200000 run_install > "$CASE/out" 2>&1 ||
     { cat "$CASE/out" >&2; fail 'low-RAM flash staging did not install'; }
 archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
-case "$archive_output" in "$CASE/tmp"/*) fail 'compressed archive was staged in tmpfs without enough available RAM' ;; esac
+case "$archive_output" in
+    "$CASE/opt/r2o"/.r2o-install.??????/*) ;;
+    *) fail 'временный архив в режиме низкой RAM оказался вне каталога R2O' ;;
+esac
+[ -z "$(find "$CASE/opt" -maxdepth 2 -name '.r2o-install.*' -print -quit)" ] ||
+    fail 'успешная установка оставила временную папку на диске'
+
+new_case low-ram-disk-staging-failure
+printf 'MemAvailable: 8192 kB\n' > "$CASE/meminfo"
+ready_kernel
+if TEST_TMPFS=1 TEST_FREE_KB=200000 TEST_DATAPATH_FAIL=7 run_install > "$CASE/out" 2>&1; then
+    fail 'первая установка с неисправным datapath завершилась успешно'
+fi
+grep -Fq "$CASE/opt/r2o/.r2o-install." "$CASE/fetch.log" ||
+    fail 'при проверке ошибки не использовался временный каталог на диске'
+[ ! -e "$CASE/opt/r2o" ] || fail 'неудачная первая установка оставила каталог на диске'
 
 new_case low-space-single-unpack
 sed 's/^MemAvailable:.*/MemAvailable: 30000 kB/' "$CASE/meminfo" > "$CASE/meminfo.new"

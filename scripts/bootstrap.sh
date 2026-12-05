@@ -3,7 +3,7 @@ set -eu
 set -f
 
 # Контрольную сумму этого файла закрепляет сценарий GitHub Pages.
-INSTALL_SHA256='d8ad79d26a4c651f22a0f74cf89b8e520f286de43c6d3c2731e4ce1367869bbb'
+INSTALL_SHA256='86cef294a9f0041814b43c28eca15952cfe23a2065b9759a2a19a29d1cdfa262'
 source_url=https://raw.githubusercontent.com/t0fox/r2o/${R2O_BOOTSTRAP_REF:-main}/scripts/install.sh
 export PATH="/opt/bin:/opt/sbin:$PATH"
 # Прямой GitHub первым, затем резервные HTTPS-зеркала с проверкой SHA-256.
