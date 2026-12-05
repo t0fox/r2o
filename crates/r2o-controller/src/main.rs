@@ -2097,10 +2097,11 @@ fn r2o_is_ech_shape(shape: u8) -> bool {
 }
 
 fn shape_matches_plan(shape: u8, plan: &Plan) -> bool {
-    match shape {
+    match control::r2o_link_shape_tcp_base(shape) {
         SHAPE_HTTP => plan.transport == 6 && plan.proto == PROTO_HTTP,
-        SHAPE_MODERN | SHAPE_LEGACY | SHAPE_GRANDFATHER => plan.transport == 6 && plan.proto == 1,
-        shape if r2o_is_ech_shape(shape) => plan.transport == 6 && plan.proto == 1,
+        SHAPE_MODERN | SHAPE_LEGACY | SHAPE_GRANDFATHER | SHAPE_ECH_TCP => {
+            plan.transport == 6 && plan.proto == 1
+        }
         SHAPE_QUIC => plan.r2o_is_quic_address_plan(),
         SHAPE_VOICE => plan.transport == 17 && plan.proto == PROTO_VOICE,
         _ => false,
@@ -2108,9 +2109,10 @@ fn shape_matches_plan(shape: u8, plan: &Plan) -> bool {
 }
 
 fn binding_shape_transport(shape: u8, transport: u8) -> bool {
-    match shape {
-        SHAPE_HTTP | SHAPE_MODERN | SHAPE_LEGACY | SHAPE_GRANDFATHER => transport == 6,
-        shape if r2o_is_ech_shape(shape) => transport == 6,
+    match control::r2o_link_shape_tcp_base(shape) {
+        SHAPE_HTTP | SHAPE_MODERN | SHAPE_LEGACY | SHAPE_GRANDFATHER | SHAPE_ECH_TCP => {
+            transport == 6
+        }
         SHAPE_QUIC | SHAPE_VOICE => transport == 17,
         _ => false,
     }
@@ -5075,30 +5077,40 @@ fn catalog_commands_with_send_cap(
                 } else {
                     binding.family
                 };
-                let shape = binding.shape;
-                if !matches!(shape, SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP) {
+                if !matches!(
+                    control::r2o_link_shape_tcp_base(binding.shape),
+                    SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
+                ) {
                     continue;
                 }
-                let key = GroupKey {
+                let shape = control::r2o_link_shape_tcp_context(binding.shape, binding.tcp_profile);
+                let mut key = GroupKey {
                     transport: 6,
                     family,
                     shape,
                     probe_path: binding.probe_path.as_ref().to_owned(),
                     ech_origin: binding.ech_origin.as_ref().to_owned(),
                 };
-                let Some(group) = domain_state.match_domain(&name, &key) else {
-                    continue;
-                };
-                if binding.plan_id != group.plan_id {
-                    continue;
+                for shape in [
+                    Some(shape),
+                    (binding.shape != shape).then_some(binding.shape),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    key.shape = shape;
+                    let Some(group) = r2o_match_group_path(domain_state, &name, &key) else {
+                        continue;
+                    };
+                    if binding.plan_id != group.plan_id
+                        || !seen_bypasses.insert((name.clone(), 6, shape, family))
+                    {
+                        continue;
+                    }
+                    let command = encode_set_bypass(&name, 6, shape, family)
+                        .map_err(|error| format!("SET_BYPASS для recheck {name}: {error}"))?;
+                    bypass_commands.push((format!("исключение {name}"), command));
                 }
-                let wire_key = (name.clone(), 6, shape, family);
-                if !seen_bypasses.insert(wire_key) {
-                    continue;
-                }
-                let command = encode_set_bypass(&name, 6, shape, family)
-                    .map_err(|error| format!("SET_BYPASS для recheck {name}: {error}"))?;
-                bypass_commands.push((format!("исключение {name}"), command));
             }
         }
         for observation in &domain_state.observations {
@@ -5586,7 +5598,11 @@ fn r2o_group_record(
             key: r2o_controller::catalog::GroupKey {
                 transport,
                 family,
-                shape,
+                shape: if transport == 6 {
+                    control::r2o_link_shape_tcp_context(shape, target.tcp_profile())
+                } else {
+                    shape
+                },
                 probe_path: group_path(transport, probe_path).to_owned(),
                 ech_origin: ech_origin.to_owned(),
             },
@@ -6225,13 +6241,18 @@ fn matching_domain_group<'a>(
 ) -> Option<&'a r2o_controller::catalog::DomainGroup> {
     let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
     let selected_path = r2o_target_confirmed_probe_path(catalog, target).unwrap_or_default();
-    let key = GroupKey {
+    let legacy_shape = if r2o_is_ech_shape(target.shape) {
+        SHAPE_MODERN
+    } else {
+        target.shape
+    };
+    let mut key = GroupKey {
         transport,
         family: target.family,
         shape: if r2o_is_ech_shape(target.shape) {
             SHAPE_MODERN
         } else {
-            target.shape
+            control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile())
         },
         probe_path: if transport == 17 || selected_path == "/" {
             String::new()
@@ -6241,7 +6262,13 @@ fn matching_domain_group<'a>(
         ..GroupKey::default()
     };
     let domain_state = catalog.domain_state.as_ref()?;
-    let group = domain_state.match_domain(&target.host, &key)?;
+    let group = r2o_match_group_path(domain_state, &target.host, &key).or_else(|| {
+        if key.shape == legacy_shape {
+            return None;
+        }
+        key.shape = legacy_shape;
+        r2o_match_group_path(domain_state, &target.host, &key)
+    })?;
     let probe_path = group_path(group.key.transport, &group.key.probe_path);
     if probe_path != "/" && !r2o_controller::r2o_resource::r2o_resource_path_ok(probe_path) {
         return None;
@@ -6272,6 +6299,27 @@ fn matching_domain_group<'a>(
 }
 
 #[cfg(unix)]
+fn r2o_match_group_path<'a>(
+    state: &'a r2o_controller::catalog::DomainState,
+    name: &str,
+    key: &GroupKey,
+) -> Option<&'a r2o_controller::catalog::DomainGroup> {
+    state.match_domain(name, key).or_else(|| {
+        // Старые снимки обозначают корневой путь пустой строкой или `/`.
+        let probe_path = match key.probe_path.as_str() {
+            "" => "/",
+            "/" => "",
+            _ => return None,
+        };
+        let alternate = GroupKey {
+            probe_path: probe_path.into(),
+            ..key.clone()
+        };
+        state.match_domain(name, &alternate)
+    })
+}
+
+#[cfg(unix)]
 fn r2o_installed_family_group(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -6282,11 +6330,12 @@ fn r2o_installed_family_group(
     }
     let state = catalog.domain_state.as_ref()?;
     let transport = r2o_discovery_transport(target);
+    let shape = control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile());
     let group = state.groups.iter().find(|group| {
         let key = &group.key;
         key.transport == transport
             && key.family == target.family
-            && key.shape == target.shape
+            && (key.shape == shape || key.shape == target.shape)
             && state
                 .match_domain(&target.host, key)
                 .is_some_and(|matched| std::ptr::eq(matched, *group))
@@ -6311,7 +6360,10 @@ fn r2o_installed_family_group(
                 } else {
                     binding.family
                 }) == target.family
-                && (binding.shape == 0 || binding.shape == target.shape)
+                && (binding.shape == 0
+                    || binding.shape == target.shape
+                    || control::r2o_link_shape_tcp_context(binding.shape, binding.tcp_profile)
+                        == shape)
         })
     {
         return None;
@@ -14329,8 +14381,8 @@ struct DiscoveryOutcome {
     /// C `t->ver.budget` после подтверждения: 1 PASSED, 2 UNCHECKED, 3 CUT,
     /// 0 — не проверялся. Пишется в `Binding.budget` в том же проходе.
     budget_mark: u8,
-    /// C `t->group_block_proven`: прямой замер доказал блокировку (Prefix/
-    /// Whole/Opaque или объёмный обрыв). Только тогда пишется группа.
+    /// Прямой замер показал повторяемую блокировку. Прикладное подтверждение
+    /// такого плана даёт наблюдение для доменного семейства.
     group_block_proven: bool,
     /// C `t->own_first == 2`: план перенесён с другой цели.
     transferred_own_plan: bool,
@@ -21997,10 +22049,13 @@ group_block_proven: false,
                             direct_clear: false,
                             volume_recovery: false,
                             budget_mark: 0,
-                            group_block_proven: false,
+                            group_block_proven: outcome.group_block_proven,
                             transferred_own_plan: false,
                             bound_plan_id: None,
-                            ech_origin: None,
+                            ech_origin: ech_config
+                                .as_ref()
+                                .map(|config| config.origin_name.clone())
+                                .filter(|name| name != &target.host),
                             volume_fingerprint: None,
                             volume_box_id: Some(candidate.box_id),
                             retry_after: None,
@@ -28495,6 +28550,8 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             result.verdict,
             Verdict::Prefix | Verdict::WholePacket | Verdict::Opaque
         );
+    let group_block_proven = !timed_out
+        && r2o_discovery_classifier_block_proven(result.verdict, result.repeats, &result.trace);
     let probes = result.probes;
     let measured_arm = !timed_out && result.hit.is_some();
     let search_owned = r2o_discovery_bridge_search_owned(
@@ -28561,11 +28618,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             direct_clear: !timed_out && result.verdict == Verdict::Clear,
             volume_recovery: false,
             budget_mark: 0,
-            group_block_proven: !timed_out
-                && matches!(
-                    result.verdict,
-                    Verdict::Prefix | Verdict::WholePacket | Verdict::Opaque
-                ),
+            group_block_proven,
             transferred_own_plan: false,
             bound_plan_id: None,
             ech_origin: None,
@@ -28582,6 +28635,25 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         search_owned,
         timed_out || result.stopped,
     )
+}
+
+#[cfg(unix)]
+fn r2o_discovery_classifier_block_proven(
+    verdict: Verdict,
+    repeats: usize,
+    trace: &[r2o_controller::classify::Observation],
+) -> bool {
+    match verdict {
+        Verdict::Prefix | Verdict::WholePacket | Verdict::Opaque => true,
+        // Успех составной пробы сравниваем с полной серией прямых отказов.
+        Verdict::Poisonable => trace
+            .iter()
+            .rfind(|observation| observation.probe == "whole")
+            .is_some_and(|baseline| {
+                baseline.pass == 0 && baseline.fail == repeats && baseline.error.is_none()
+            }),
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
@@ -46977,6 +47049,20 @@ mod tests {
         assert!(!confirmed);
         assert!(catalog.boxes.is_empty());
         assert!(!rejected_path.exists());
+        let mut previous = Catalog::default();
+        r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
+            &mut previous,
+            &target,
+            outcome().plan_text.as_deref().unwrap(),
+            1,
+            2,
+            None,
+            None,
+        )
+        .unwrap();
+        previous.boxes[0].bindings[0].level = 2;
+        previous.save_atomic(&catalog_path, 1).unwrap();
+        catalog = Arc::new(previous);
         client
             .apply_discovery_outcome_with_input_and_persistence(
                 outcome(),
@@ -46996,6 +47082,7 @@ mod tests {
             .flat_map(|box_record| &box_record.bindings)
             .find(|binding| binding.target == target.host)
             .unwrap();
+        assert_eq!(binding.level, 3);
         assert_eq!(binding.budget, super::R2O_CAT_BUDGET_PASSED);
         assert_eq!(binding.probe_path.as_ref(), "/main.css");
         assert_eq!(binding.ech_origin.as_ref(), "edge.example");
@@ -47054,6 +47141,42 @@ mod tests {
         assert_eq!(binding.tcp_profile, 2);
         assert_eq!(binding.shape, r2o_core::control::SHAPE_MODERN_TS);
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn составная_проба_даёт_наблюдение_семейству_после_устойчивого_прямого_отказа() {
+        let mut baseline = [r2o_controller::classify::Observation {
+            probe: "whole".into(),
+            cuts: vec![],
+            delay: std::time::Duration::ZERO,
+            pass: 0,
+            fail: 3,
+            error: None,
+        }];
+        let verdict = super::Verdict::Poisonable;
+        assert!(super::r2o_discovery_classifier_block_proven(
+            verdict, 3, &baseline
+        ));
+        assert!(!super::r2o_discovery_classifier_block_proven(
+            super::Verdict::Flaky,
+            3,
+            &baseline,
+        ));
+        baseline[0].fail = 2;
+        assert!(!super::r2o_discovery_classifier_block_proven(
+            verdict, 3, &baseline
+        ));
+        baseline[0].pass = 1;
+        assert!(!super::r2o_discovery_classifier_block_proven(
+            verdict, 3, &baseline
+        ));
+        baseline[0].pass = 0;
+        baseline[0].fail = 3;
+        baseline[0].error = Some("локальная ошибка".into());
+        assert!(!super::r2o_discovery_classifier_block_proven(
+            verdict, 3, &baseline
+        ));
     }
 
     #[cfg(unix)]
@@ -75705,6 +75828,75 @@ group_block_proven: false,
             )
             .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn семейство_после_перезагрузки_устанавливается_с_измеренным_tcp_профилем() {
+        use r2o_core::control;
+
+        let mut catalog = Catalog::default();
+        let mut target = DiscoveryTarget {
+            tcp_profile: control::TCP_PROFILE_TS,
+            host: "a.example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let plan_id = r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
+            &mut catalog,
+            &target,
+            "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n",
+            1,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        for name in ["a.example.com", "b.example.com", "c.example.com"] {
+            target.host = name.into();
+            assert!(
+                super::r2o_group_record_confirmed(
+                    &mut catalog,
+                    &target,
+                    &plan_id,
+                    target.shape,
+                    "",
+                    "",
+                    1,
+                )
+                .unwrap()
+            );
+        }
+        catalog.boxes[0].bindings[0].recheck.set(Some(2), None);
+        let catalog_json = catalog.to_json_at(2).unwrap();
+        let mut catalog = Arc::new(Catalog::parse(catalog_json.as_bytes()).unwrap());
+        target.host = "new.example.com".into();
+        let group = matching_domain_group(&catalog, &target).unwrap();
+        assert_eq!(group.suffix, "example.com");
+        assert_eq!(group.key.shape, control::SHAPE_MODERN_TS);
+        let key = r2o_controller::live::LiveGroupKey::from(group);
+        let compiled = super::catalog_commands_with_send_cap(&mut catalog, 0, 2).unwrap();
+        assert!(
+            compiled
+                .group_commands
+                .iter()
+                .any(|(_, group)| group == &key)
+        );
+        assert!(
+            compiled
+                .commands
+                .iter()
+                .any(|command| { command.command.kind() == Some(control::COMMAND_SET_BYPASS) })
+        );
+        let active = std::collections::HashSet::from([key.clone()]);
+        assert_eq!(
+            super::r2o_installed_family_group(&catalog, &target, &active),
+            Some(key)
+        );
+        target.tcp_profile = control::TCP_PROFILE_NO_TS;
+        assert!(matching_domain_group(&catalog, &target).is_none());
+        assert!(super::r2o_installed_family_group(&catalog, &target, &active).is_none());
     }
 
     #[cfg(unix)]

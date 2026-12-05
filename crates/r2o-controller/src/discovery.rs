@@ -1608,6 +1608,7 @@ fn has_usable_binding_with_input(
             // если при её сохранении TCP-профиль ещё не записывался.
             let legacy_remeasure = input == Some(2) && binding_matches_tcp_profile(binding, 0);
             if !binding.enabled
+                || (1..3).contains(&binding.level)
                 || binding.recheck.since().is_some()
                 || binding.kind != target.binding_kind()
                 || binding.target != target.host
@@ -1917,6 +1918,7 @@ pub fn bind_confirmed(
         let saved = &mut selected.bindings[index];
         saved.successes = saved.successes.saturating_add(1);
         saved.confirmed = at;
+        saved.level = saved.level.max(3);
         saved.recheck.set(None, None);
         if saved.plan_id != plan_id {
             saved.budget = 0;
