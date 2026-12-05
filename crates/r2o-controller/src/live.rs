@@ -562,14 +562,7 @@ impl<'a> From<&'a BoxRecord> for LiveBox<'a> {
             signals: LiveRows::new(&record.fingerprint.signals, |signal| LiveSignal {
                 kind: &signal.kind,
                 seen: signal.seen,
-                human: signal_human(
-                    &signal.kind,
-                    signal.volume,
-                    signal.ttl,
-                    signal.ttl_delta,
-                    signal.tos,
-                    signal.ipid,
-                ),
+                human: signal_human(signal),
             }),
             plans: LiveRows::new(&record.plans, |plan| LivePlan {
                 id: &plan.id,
@@ -2443,19 +2436,48 @@ fn level_name(level: i32) -> &'static str {
     }
 }
 
-fn signal_human(kind: &str, volume: i32, ttl: u8, ttl_delta: i32, tos: u8, ipid: u16) -> String {
-    match kind {
-        "rst" => format!(
-            "подделанный сброс, TTL {ttl} (на {ttl_delta} от сервера), ToS 0x{tos:02x}, ip id {ipid}"
-        ),
-        "volume" => format!("обрыв по объёму около {volume} КБ"),
-        "rx-volume" => format!("identity-ответ стабильно оборвался около {volume} КБ"),
+fn signal_human(signal: &Signal) -> String {
+    let Signal {
+        kind,
+        volume,
+        ttl,
+        ttl_delta,
+        tos,
+        ipid,
+        ..
+    } = signal;
+    match kind.as_str() {
+        "rst" => {
+            let diagnosis = if signal.rst_peer_mismatch {
+                "сброс до ответа TLS, защита отметила подозрительный TTL"
+            } else {
+                "ранний TCP RST до ответа TLS, источник не установлен"
+            };
+            if *ttl == 0 {
+                diagnosis.into()
+            } else if *ttl_delta != 0 && *ttl_delta != i32::from(*ttl) {
+                format!(
+                    "{diagnosis}. TTL {ttl}, разность с сервером {ttl_delta:+}, ToS 0x{tos:02x}, IP ID {ipid}"
+                )
+            } else {
+                format!("{diagnosis}. TTL {ttl}, ToS 0x{tos:02x}, IP ID {ipid}")
+            }
+        }
+        "tls-before-response" => {
+            "TCP установлен, прямые повторы не получили корректного ответа на TLS ClientHello"
+                .into()
+        }
+        "volume" => format!("обрыв при передаче около {volume} КБ к серверу"),
+        "rx-volume" => format!("ответ сервера без сжатия стабильно оборвался около {volume} КБ"),
         "rx-volume-wire" => {
             format!("TLS-запись дважды оборвалась около {volume} КБ RX; меньший gzip дошёл")
         }
-        "silent" => "ответа на приветствие не было".into(),
-        "repeat" => "приветствие повторено".into(),
-        _ => kind.to_owned(),
+        "silent" => "после TLS ClientHello ответ не виден".into(),
+        "repeat" => "клиент повторил TLS ClientHello".into(),
+        "код-5" => "TCP RST после начала прикладного обмена".into(),
+        "код-6" => "клиент повторил завершение TCP после обмена".into(),
+        "код-8" => "TCP-поток перестал продвигаться после начала обмена".into(),
+        _ => kind.clone(),
     }
 }
 
@@ -2466,6 +2488,22 @@ mod tests {
 
     fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
         ExperienceSnapshot::capture(outcomes, now).into_json(catalog)
+    }
+
+    #[test]
+    fn диагноз_rst_различает_событие_и_чужого_отправителя() {
+        let mut signal = Signal {
+            kind: "rst".into(),
+            ttl: 127,
+            ttl_delta: 52,
+            ..Signal::default()
+        };
+        assert!(signal_human(&signal).contains("источник не установлен"));
+        signal.rst_peer_mismatch = true;
+        assert!(signal_human(&signal).contains("защита отметила подозрительный TTL"));
+        assert!(signal_human(&signal).contains("разность с сервером +52"));
+        signal.ttl_delta = i32::from(signal.ttl);
+        assert!(!signal_human(&signal).contains("разность с сервером"));
     }
 
     #[test]
@@ -3100,7 +3138,7 @@ mod tests {
         assert_eq!(live["confirms"], 1);
         assert_eq!(
             live["boxes"][0]["signals"][0]["human"],
-            "обрыв по объёму около 40 КБ"
+            "обрыв при передаче около 40 КБ к серверу"
         );
         assert_eq!(
             live["boxes"][0]["bindings"][0]["level_name"],

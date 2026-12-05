@@ -1560,6 +1560,8 @@ pub struct ClassifyResult {
     pub verdict: Verdict,
     pub reason: String,
     pub repeats: usize,
+    /// Число завершённых прямых проб, в которых приветствие осталось без ответа.
+    pub tls_baseline_rejections: usize,
     pub probes: usize,
     /// Остаток бюджета меньше размера обязательной серии проб.
     pub probe_budget_exhausted: bool,
@@ -1602,6 +1604,7 @@ impl ClassifyResult {
             verdict: Verdict::Flaky,
             reason: String::new(),
             repeats,
+            tls_baseline_rejections: 0,
             probes: 0,
             probe_budget_exhausted: false,
             duration: Duration::ZERO,
@@ -2217,6 +2220,16 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
             finish_cancelled(&mut result, &options, start);
             return result;
         }
+    }
+
+    if matches!(trigger.accept, Accept::ServerHello | Accept::TlsRecord)
+        && base.pass == 0
+        && base.fail == options.repeats
+        && base.errors == 0
+        && base.unproven == 0
+        && !base.unmarked
+    {
+        result.tls_baseline_rejections = base.fail;
     }
 
     if options.full_detect_semantics && base.pass == 0 && base.errors > 0 {

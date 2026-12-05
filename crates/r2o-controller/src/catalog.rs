@@ -106,7 +106,11 @@ impl Fingerprint {
             return false;
         }
         let mut any_agreement = false;
-        for new_signal in &observed.signals {
+        for new_signal in observed
+            .signals
+            .iter()
+            .filter(|signal| signal.identifies_box())
+        {
             let mut kind_seen = false;
             let mut signal_agrees = false;
             for old_signal in self
@@ -152,6 +156,33 @@ impl Fingerprint {
         }
     }
 
+    pub(crate) fn merge_verified_diagnosis(&mut self, observed: &Self) {
+        if self.method != observed.method {
+            return;
+        }
+        for signal in &observed.signals {
+            if !signal.identifies_box() {
+                if let Some(saved) = self
+                    .signals
+                    .iter_mut()
+                    .find(|saved| saved.kind == signal.kind)
+                {
+                    saved.seen = saved.seen.max(signal.seen);
+                } else if self.signals.len() < MAX_SIGNALS {
+                    self.signals.push(signal.clone());
+                }
+            } else if signal.rst_peer_mismatch {
+                for saved in self
+                    .signals
+                    .iter_mut()
+                    .filter(|saved| saved.kind == signal.kind && same_signal(saved, signal))
+                {
+                    saved.rst_peer_mismatch = true;
+                }
+            }
+        }
+    }
+
     /// Добавить наблюдённые признаки по тем же допускам, что и донорский каталог.
     pub fn merge_observed(&mut self, observed: &Self) {
         if self.signals.is_empty() {
@@ -166,6 +197,7 @@ impl Fingerprint {
                 .find(|saved| saved.kind == signal.kind && same_signal(saved, signal))
             {
                 saved.seen = saved.seen.saturating_add(signal.seen);
+                saved.rst_peer_mismatch |= signal.rst_peer_mismatch;
                 if matches!(
                     signal.kind.as_str(),
                     "volume" | "rx-volume" | "rx-volume-wire"
@@ -192,6 +224,15 @@ pub struct Signal {
     pub seen: i32,
     #[serde(skip_serializing_if = "is_zero")]
     pub packets: i32,
+    #[serde(skip_serializing_if = "is_false")]
+    pub rst_peer_mismatch: bool,
+}
+
+impl Signal {
+    /// Общая стадия отказа описывает диагностику, но не опознаёт коробку.
+    pub(crate) fn identifies_box(&self) -> bool {
+        self.kind != "tls-before-response"
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -757,6 +798,7 @@ impl Catalog {
                     && binding.shape == shape
                     && binding.tcp_profile == tcp_profile
                     && binding.plan_id == plan_id
+                    && binding.recheck.since().is_none()
                     && now.saturating_sub(binding.confirmed) < DIRECT_BINDING_REFRESH
             })
         })
@@ -768,11 +810,12 @@ impl Catalog {
         mut binding: Binding,
         endpoint: SocketAddr,
         source_text: &str,
+        observed: Option<&Fingerprint>,
     ) -> Result<(), String> {
         let canonical = crate::discovery::canonical_plan_text(source_text)?;
         let plan_id = crate::discovery::stable_plan_id(binding.family, binding.shape, &canonical);
         let text = crate::discovery::text_with_id(&canonical, &plan_id)?;
-        let box_id = crate::discovery::r2o_box_id_for(self, &text, None, None);
+        let box_id = crate::discovery::r2o_box_id_for(self, &text, observed, None);
         binding.kind = "initial".into();
         binding.plan_id = plan_id.as_str().into();
         binding.measured_endpoint = Some(Box::new(endpoint));
@@ -782,6 +825,13 @@ impl Catalog {
         let now = binding.confirmed;
         let index = self.r2o_box_ensure(&box_id);
         let record = &mut self.boxes[index];
+        if let Some(observed) = observed {
+            if record.fingerprint.signals.is_empty() {
+                record.fingerprint = observed.clone();
+            } else {
+                record.fingerprint.merge_verified_diagnosis(observed);
+            }
+        }
         if !record.plans.iter().any(|saved| saved.id == plan_id) {
             record.plans.push(Plan {
                 id: plan_id.into(),
@@ -800,6 +850,7 @@ impl Catalog {
             let stored = &mut record.bindings[position];
             stored.confirmed = stored.confirmed.max(now);
             stored.successes = stored.successes.saturating_add(1);
+            stored.recheck = BindingRecheck::default();
         } else {
             record.bindings.push(binding);
             trim_checked_bindings(&mut record.bindings, "initial");
@@ -1621,9 +1672,7 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
     if local.id == DIRECT_BOX {
         trim_checked_bindings(&mut bindings, "direct");
     }
-    if local.id == "box-без-приметы" {
-        trim_checked_bindings(&mut bindings, "initial");
-    }
+    trim_checked_bindings(&mut bindings, "initial");
 
     BoxRecord {
         id: local.id.clone(),
@@ -1653,6 +1702,7 @@ fn merge_signal(base: Option<&Signal>, local: &Signal, latest: &Signal) -> Signa
             &local.packets,
             &latest.packets,
         ),
+        rst_peer_mismatch: local.rst_peer_mismatch || latest.rst_peer_mismatch,
     }
 }
 

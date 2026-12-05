@@ -173,6 +173,7 @@ struct RankedOwnPlan {
     plan_successes: i32,
     lead: bool,
     tier: u8,
+    observed_box: bool,
     experience: u32,
     compatible_successes: i32,
     confirmed: i64,
@@ -255,7 +256,7 @@ pub fn own_first_plans(
     if limit == 0 {
         return Vec::new();
     }
-    let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, None);
+    let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, None, None);
     ranked.sort_by_key(RankedOwnPlan::rank);
     let mut programs = previously_offered_programs(
         ranked
@@ -283,6 +284,7 @@ fn collect_own_plans(
     ech_replay: bool,
     bound_plan_id: Option<&str>,
     experience: Option<&outcomes::Ranking>,
+    observed: Option<&Fingerprint>,
 ) -> Vec<RankedOwnPlan> {
     let target_shape = r2o_link_shape_tcp_base(target.shape);
     if target_shape == SHAPE_ECH_TCP && !ech_replay
@@ -374,6 +376,8 @@ fn collect_own_plans(
         if best_by_plan.is_empty() {
             continue;
         }
+        let observed_box =
+            observed.is_some_and(|signature| box_record.fingerprint.is_compatible_with(signature));
         for (plan_index, plan) in box_record.plans.iter().enumerate() {
             if !plan.enabled || plan.proto != plan_proto || plan.text.len() >= 4096 {
                 continue;
@@ -387,6 +391,7 @@ fn collect_own_plans(
                 plan_successes: plan.successes,
                 lead: bound_plan_id == Some(plan.id.as_str()),
                 tier,
+                observed_box,
                 experience: experience.map_or(0, |ranks| ranks.for_plan(&plan.id, &plan.text)),
                 compatible_successes,
                 confirmed,
@@ -482,11 +487,40 @@ impl<'a> OwnFirstBatches<'a> {
         seen: &[u64],
         experience: Option<&outcomes::Ranking>,
     ) -> Self {
+        Self::with_observed_box(
+            catalog,
+            target,
+            ech_replay,
+            bound_plan_id,
+            tried,
+            seen,
+            experience,
+            None,
+        )
+    }
+
+    pub fn with_observed_box(
+        catalog: &'a Catalog,
+        target: &DiscoveryTarget,
+        ech_replay: bool,
+        bound_plan_id: Option<&str>,
+        tried: &[u64],
+        seen: &[u64],
+        experience: Option<&outcomes::Ranking>,
+        observed: Option<&Fingerprint>,
+    ) -> Self {
         let limit = OWN_PLAN_SEEN_CAP.saturating_sub(seen.len());
         if limit == 0 {
             return Self::default();
         }
-        let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, experience);
+        let mut ranked = collect_own_plans(
+            catalog,
+            target,
+            ech_replay,
+            bound_plan_id,
+            experience,
+            observed,
+        );
         let mut programs = HashSet::new();
         if !tried.is_empty() || !seen.is_empty() {
             ranked.retain(|entry| {
@@ -710,7 +744,11 @@ pub fn known_plans(
     observed: &crate::catalog::Fingerprint,
     tried: &[u64],
 ) -> Vec<KnownPlanCandidate> {
-    if observed.signals.is_empty() {
+    if !observed
+        .signals
+        .iter()
+        .any(crate::catalog::Signal::identifies_box)
+    {
         return Vec::new();
     }
     let proto = if target.shape == SHAPE_QUIC {
@@ -791,7 +829,11 @@ pub(crate) fn r2o_box_id_for(
     let Some(observed) = observed else {
         return "box-без-приметы".to_owned();
     };
-    if observed.signals.is_empty() {
+    if !observed
+        .signals
+        .iter()
+        .any(crate::catalog::Signal::identifies_box)
+    {
         return "box-без-приметы".to_owned();
     }
     let mut matches = catalog
@@ -805,7 +847,11 @@ pub(crate) fn r2o_box_id_for(
     }
 
     let mut hash = 1_469_598_103_934_665_603_u64;
-    for signal in &observed.signals {
+    for signal in observed
+        .signals
+        .iter()
+        .filter(|signal| signal.identifies_box())
+    {
         let evidence = if r2o_is_volume_signal(&signal.kind) {
             format!(
                 "{}/{}/{}/{}/b{}",
@@ -845,6 +891,7 @@ impl RankedOwnPlan {
         (
             Reverse(self.lead),
             self.tier,
+            Reverse(self.observed_box),
             Reverse(self.compatible_successes),
             Reverse(self.plan_successes),
             Reverse(self.confirmed),
@@ -861,6 +908,7 @@ impl RankedOwnPlan {
         (
             Reverse(self.lead),
             self.tier,
+            Reverse(self.observed_box),
             Reverse(repeated),
             self.base_rank(),
             Reverse(self.experience),
@@ -1867,6 +1915,7 @@ pub fn bind_confirmed(
                 selected.fingerprint = observed.clone();
             }
         } else {
+            selected.fingerprint.merge_verified_diagnosis(observed);
             // C обновляет только бюджет пакетов RX-объёма и не переписывает
             // identity-приметы; `seen` здесь не растёт.
             for signal in &observed.signals {
@@ -5764,6 +5813,7 @@ mod tests {
                 plan_successes: plan.successes,
                 lead,
                 tier,
+                observed_box: false,
                 experience: 0,
                 compatible_successes: 0,
                 confirmed,
@@ -6032,6 +6082,95 @@ mod tests {
         assert_eq!(
             own_first_plans(&catalog, &base_target, false, None, &[], &[]).len(),
             1
+        );
+    }
+
+    #[test]
+    fn own_first_проверяет_узнанную_коробку_раньше_популярной() {
+        use crate::catalog::Fingerprint;
+
+        let target = DiscoveryTarget {
+            host: "next.example".into(),
+            endpoint: "192.0.2.7:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let observed = Fingerprint {
+            method: crate::catalog::FINGERPRINT_METHOD,
+            signals: vec![crate::catalog::Signal {
+                kind: "rst".into(),
+                ttl: 62,
+                seen: 1,
+                ..crate::catalog::Signal::default()
+            }],
+        };
+        let record = |id: &str, successes, ttl, cut| BoxRecord {
+            id: id.into(),
+            fingerprint: Fingerprint {
+                signals: vec![crate::catalog::Signal {
+                    ttl,
+                    ..observed.signals[0].clone()
+                }],
+                ..observed.clone()
+            },
+            plans: vec![Plan {
+                id: id.into(),
+                proto: "tls".into(),
+                text: format!("r2o-plan 1 11\nproto tcp tls\nsplit hello_middle +{cut}\n"),
+                enabled: true,
+                successes,
+                ..Plan::default()
+            }],
+            bindings: vec![Binding {
+                kind: "name".into(),
+                target: "previous.example".into(),
+                plan_id: id.into(),
+                level: 3,
+                enabled: true,
+                transport: 6,
+                family: 4,
+                shape: SHAPE_MODERN,
+                successes,
+                ..Binding::default()
+            }]
+            .into(),
+            ..BoxRecord::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![record("popular", 50, 127, 0), record("observed", 1, 62, 1)],
+            ..Catalog::default()
+        };
+        let early = |observed| {
+            super::OwnFirstBatches::with_observed_box(
+                &catalog,
+                &target,
+                false,
+                None,
+                &[],
+                &[],
+                None,
+                observed,
+            )
+            .next_batch()[0]
+                .box_id
+        };
+        assert_eq!(early(None), "popular");
+        assert_eq!(early(Some(&observed)), "observed");
+        assert_eq!(
+            super::OwnFirstBatches::with_observed_box(
+                &catalog,
+                &target,
+                false,
+                Some("popular"),
+                &[],
+                &[],
+                None,
+                Some(&observed),
+            )
+            .next_batch()[0]
+                .box_id,
+            "popular"
         );
     }
 

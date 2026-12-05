@@ -437,6 +437,7 @@ pub struct NamePlans {
     recent_plans: [Weak<Plan>; 32],
     recent_wire_plans: [RecentWirePlan; 2],
     has_tcp_order: bool,
+    has_initial_tcp: bool,
     tls_record_available: bool,
     dns_plans: HashMap<NamePlanKey, DnsBoundPlan>,
     addr_plans: AddrPlans,
@@ -1276,6 +1277,7 @@ impl NamePlans {
             recent_plans: [const { Weak::new() }; 32],
             recent_wire_plans: Default::default(),
             has_tcp_order: false,
+            has_initial_tcp: false,
             tls_record_available: false,
             dns_plans: HashMap::new(),
             addr_plans: AddrPlans::default(),
@@ -1500,6 +1502,7 @@ impl NamePlans {
                 ExactVictim::Name(key) => Self::remove_exact_name(
                     &mut self.plans,
                     &mut self.has_tcp_order,
+                    &mut self.has_initial_tcp,
                     key,
                     Some(used),
                 ),
@@ -1585,9 +1588,13 @@ impl NamePlans {
             return false;
         };
         match &key {
-            ExactVictim::Name(key) => {
-                Self::remove_exact_name(&mut self.plans, &mut self.has_tcp_order, key, None)
-            }
+            ExactVictim::Name(key) => Self::remove_exact_name(
+                &mut self.plans,
+                &mut self.has_tcp_order,
+                &mut self.has_initial_tcp,
+                key,
+                None,
+            ),
             ExactVictim::Addr(key) => self.addr_plans.remove(key, None),
             ExactVictim::Probe(key) => self.probes.remove(key, None),
         }
@@ -1623,6 +1630,7 @@ impl NamePlans {
     fn remove_exact_name(
         plans: &mut NamePlanIndex,
         has_tcp_order: &mut bool,
+        has_initial_tcp: &mut bool,
         key: &NamePlanKey,
         used: Option<u64>,
     ) -> bool {
@@ -1633,6 +1641,11 @@ impl NamePlans {
             *has_tcp_order = plans
                 .values()
                 .any(|entry| entry.plan.scoped_tls_target().is_some());
+        }
+        if control::initial_tcp_plan_endpoint(key.host.as_bytes()).is_some() {
+            *has_initial_tcp = plans
+                .iter()
+                .any(|(host, _)| control::initial_tcp_plan_endpoint(host.as_bytes()).is_some());
         }
         true
     }
@@ -1800,6 +1813,7 @@ impl NamePlans {
                     self.recent_wire_plans = Default::default();
                     self.exact_evictions = ExactEvictions::default();
                     self.has_tcp_order = false;
+                    self.has_initial_tcp = false;
                     self.dns_plans.clear();
                     self.addr_plans.clear();
                     self.suffix_plans.0.clear();
@@ -2319,6 +2333,9 @@ impl NamePlans {
         }
         let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
         let host = canonical_plan_name_view(sni, shape, &mut lowercase)?;
+        if control::initial_tcp_plan_endpoint(sni).is_some() {
+            return None;
+        }
         let ordinary_name = !host.starts_with('@');
         let bridge = (ordinary_name && bridge_shape != shape).then_some(bridge_shape);
         let probe = |shape| {
@@ -2373,6 +2390,21 @@ impl NamePlans {
             });
         if let Some(plan) = plan {
             return Some(plan);
+        }
+        if ordinary_name
+            && !controller_probe
+            && hook != Some(crate::netlink::R2O_NF_INET_LOCAL_OUT)
+            && self.has_initial_tcp
+            && tcp_order_shape(shape)
+            && !tls.extensions_truncated
+        {
+            let endpoint = SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port);
+            if let Some(key) = control::initial_tcp_plan_key(endpoint, sni)
+                && let Some(plan) =
+                    self.find_named_entry(self.plans.for_name(&key), view.family, shape)
+            {
+                return Some(plan);
+            }
         }
         // Именованного плана нет: первый ClientHello защищает временная
         // endpoint-проба, поставленная по SYN до раскрытия SNI.
@@ -2629,17 +2661,18 @@ impl NamePlans {
                 }
                 None
             };
-        if self.has_tcp_order
+        if (self.has_tcp_order || self.has_initial_tcp)
             && address.zip(name).is_some_and(|(address, name)| {
-                control::tcp_order_plan_key(
-                    SocketAddr::new(address.as_ip_addr(), destination_port),
-                    name,
-                )
-                .is_some_and(|host| {
+                let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
+                let streams = |host: String| {
                     self.any_named_plan(&host, family, |entry| {
                         SCOPED_TLS_SHAPES.contains(&entry.scope.shape())
                     })
-                })
+                };
+                self.has_tcp_order
+                    && control::tcp_order_plan_key(endpoint, name).is_some_and(streams)
+                    || self.has_initial_tcp
+                        && control::initial_tcp_plan_key(endpoint, name).is_some_and(streams)
             })
         {
             return true;
@@ -2971,6 +3004,17 @@ impl NamePlans {
         } else {
             None
         };
+        let initial = control::initial_tcp_plan_endpoint(name);
+        if initial.is_some_and(|endpoint| {
+            dns_scope
+                || !tcp_order_shape(shape)
+                || endpoint.is_ipv4() != (family == 4)
+                || plan.transport != 6
+                || plan.proto != 1
+                || plan.scoped_tls_target().is_some()
+        }) {
+            return (false, control::ACK_BAD_PLAN);
+        }
         match (scoped, plan.scoped_tls_target()) {
             (None, None) => {}
             (Some(endpoint), Some((plan_endpoint, host)))
@@ -3056,6 +3100,7 @@ impl NamePlans {
                 self.remember_plan_wire(wire, &plan);
             }
             self.has_tcp_order |= scoped.is_some();
+            self.has_initial_tcp |= initial.is_some();
             return (true, control::ACK_OK);
         }
         let plan = self.share_catalog_plan(decoded);
@@ -3075,6 +3120,7 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         }
         self.has_tcp_order |= scoped.is_some();
+        self.has_initial_tcp |= initial.is_some();
         (true, control::ACK_OK)
     }
 
@@ -3845,6 +3891,7 @@ impl NamePlans {
         Self::remove_exact_name(
             &mut self.plans,
             &mut self.has_tcp_order,
+            &mut self.has_initial_tcp,
             &NamePlanKey {
                 host,
                 family,
@@ -3922,9 +3969,18 @@ impl NamePlans {
                 control::r2o_binding_equal(&current, &binding) && current_transport == transport
             })
         {
-            self.plans.remove(&key, None);
+            Self::remove_exact_name(
+                &mut self.plans,
+                &mut self.has_tcp_order,
+                &mut self.has_initial_tcp,
+                &key,
+                None,
+            );
             self.dns_plans.remove(&key);
             self.revision = self.revision.wrapping_add(1);
+        } else if control::initial_tcp_plan_endpoint(key.host.as_bytes()).is_some() {
+            // Иначе контроллер принял бы устаревшее поколение за снятый резерв.
+            return (false, control::ACK_BAD_ARGS);
         }
         (true, control::ACK_OK)
     }
@@ -4880,7 +4936,9 @@ fn canonical_plan_name_view<'a>(
 ) -> Option<&'a str> {
     if bytes.starts_with(b"@") {
         if (shape == SHAPE_VOICE && bytes == b"@discord-voice")
-            || (tcp_order_shape(shape) && control::tcp_order_plan_endpoint(bytes).is_some())
+            || (tcp_order_shape(shape)
+                && (control::tcp_order_plan_endpoint(bytes).is_some()
+                    || control::initial_tcp_plan_endpoint(bytes).is_some()))
         {
             std::str::from_utf8(bytes).ok()
         } else {
@@ -10024,6 +10082,99 @@ mod tests {
                 .ok
         );
         assert_eq!(plans.select(&rtc).map(|plan| plan.id), Some(binding));
+    }
+
+    #[test]
+    fn начальный_план_выбирается_только_при_совпадении_имени_и_контекста() {
+        use r2o_core::control::SHAPE_MODERN_TS;
+
+        let host = "example.test";
+        let endpoint = "198.51.100.2:443".parse().unwrap();
+        let key = control::initial_tcp_plan_key(endpoint, host.as_bytes()).unwrap();
+        let mut plans = NamePlans::default();
+        assert!(
+            plans
+                .handle(&set_name_shape(&key, SHAPE_MODERN_TS, [0x61; 16]))
+                .ok
+        );
+        let options = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0];
+        let packet = tcp_tls_packet_with_options(host, &options);
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
+        let endpoint6: std::net::SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let mut ipv6 = vec![0; 40];
+        ipv6[0] = 0x60;
+        ipv6[4..6].copy_from_slice(&((packet.len() - 20) as u16).to_be_bytes());
+        ipv6[6] = 6;
+        ipv6[7] = 64;
+        ipv6[8..24].copy_from_slice(
+            &"2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        let std::net::IpAddr::V6(address6) = endpoint6.ip() else {
+            unreachable!();
+        };
+        ipv6[24..40].copy_from_slice(&address6.octets());
+        ipv6.extend_from_slice(&packet[20..]);
+        assert!(plans.select(&ipv6).is_none());
+        let key6 = control::initial_tcp_plan_key(endpoint6, host.as_bytes()).unwrap();
+        let command =
+            control::encode_set_name(&key6, SHAPE_MODERN_TS, 6, &tls_plan_records([0x63; 16]))
+                .unwrap();
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut command.as_slice()).unwrap())
+                .ok
+        );
+        assert_eq!(plans.select(&ipv6).map(|plan| plan.id), Some([0x63; 16]));
+        assert!(plans.select(&tcp_tls_packet(host)).is_none());
+        assert!(
+            plans
+                .select(&tcp_tls_packet_with_options("other.test", &options))
+                .is_none()
+        );
+        assert!(
+            plans
+                .select(&tcp_tls_packet_with_options(&key, &options))
+                .is_none()
+        );
+        let mut other = packet.clone();
+        other[19] = 3;
+        assert!(plans.select(&other).is_none());
+        other[19] = 2;
+        other[22..24].copy_from_slice(&8443_u16.to_be_bytes());
+        assert!(plans.select(&other).is_none());
+        assert!(
+            plans
+                .select_with_quic_host_at_hook_probe(&packet, None, None, true)
+                .is_none()
+        );
+        assert!(
+            plans
+                .select_with_quic_host_at_hook_probe(
+                    &packet,
+                    None,
+                    Some(crate::netlink::R2O_NF_INET_LOCAL_OUT),
+                    false,
+                )
+                .is_none()
+        );
+
+        assert!(
+            plans
+                .handle(&set_name_shape(host, SHAPE_MODERN_TS, [0x62; 16]))
+                .ok
+        );
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x62; 16]));
+        let applied = plans.applied_event_for_packet(&ipv6, 9).unwrap();
+        let delete = control::encode_delete_name_bound(&key6, 6, applied.binding).unwrap();
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut delete.as_slice()).unwrap())
+                .ok
+        );
+        assert!(plans.select(&ipv6).is_none());
     }
 
     #[test]

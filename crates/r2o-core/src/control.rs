@@ -141,6 +141,7 @@ pub const COMMAND_DEL_NAME_BOUND: u16 = 0x0093;
 
 const DNS_TCP_PLAN_PREFIX: &str = "@dns-tcp/";
 const TCP_ORDER_PLAN_PREFIX: &str = "@tcp-order/";
+const INITIAL_TCP_PLAN_PREFIX: &str = "@initial-tcp/";
 const DNS_DOQ_PLAN_PREFIX: &str = "@dns-doq/";
 const DNS_DOH3_PLAN_PREFIX: &str = "@dns-doh3/";
 pub const DNS_PLAN_LEASE: std::time::Duration = std::time::Duration::from_secs(300);
@@ -154,6 +155,18 @@ pub fn tcp_order_plan_key(endpoint: SocketAddr, sni: &[u8]) -> Option<String> {
 
 pub fn tcp_order_plan_endpoint(key: &[u8]) -> Option<SocketAddr> {
     dns_plan_endpoint(TCP_ORDER_PLAN_PREFIX, key)
+}
+
+/// Ключ подтверждённого начального плана для видимого имени и конечной точки.
+pub fn initial_tcp_plan_key(endpoint: SocketAddr, sni: &[u8]) -> Option<String> {
+    if endpoint.port() != 443 || sni.is_empty() {
+        return None;
+    }
+    dns_plan_key(INITIAL_TCP_PLAN_PREFIX, endpoint, sni)
+}
+
+pub fn initial_tcp_plan_endpoint(key: &[u8]) -> Option<SocketAddr> {
+    dns_plan_endpoint(INITIAL_TCP_PLAN_PREFIX, key).filter(|endpoint| endpoint.port() == 443)
 }
 
 /// Ключ TLS-привязки с адресом, портом и видимым SNI. Пустое имя обозначает TLS без SNI.

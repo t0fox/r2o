@@ -10,6 +10,9 @@ const RTA_VIA: u16 = 18;
 const RTA_NEWDST: u16 = 19;
 const RTA_ENCAP_TYPE: u16 = 21;
 const RTA_ENCAP: u16 = 22;
+const RTA_IP_PROTO: u16 = 27;
+const RTA_SPORT: u16 = 28;
+const RTA_DPORT: u16 = 29;
 const RTA_NH_ID: u16 = 30;
 const RTN_LOCAL: u8 = 2;
 
@@ -82,6 +85,39 @@ impl R2oRouteMonitor {
             r2o_interface_name(path.interface)?,
             path.gateway.map(Into::into),
             source.into(),
+        ))
+    }
+
+    /// Найти выходной маршрут TCP-зонда по адресам и портам подключённого сокета.
+    pub fn r2o_local_tcp_probe_route(
+        &mut self,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+        mark: u32,
+    ) -> Option<(String, Option<IpAddr>)> {
+        if source.is_ipv4() != destination.is_ipv4() {
+            return None;
+        }
+        let destination_ip = destination.ip().into();
+        let sequence = self.r2o_next_sequence();
+        let mut query = request(
+            sequence,
+            destination_ip,
+            Some(source.ip().into()),
+            None,
+            mark,
+            0,
+        );
+        route_attribute(&mut query, RTA_IP_PROTO, &[libc::IPPROTO_TCP as u8]);
+        route_attribute(&mut query, RTA_SPORT, &source.port().to_be_bytes());
+        route_attribute(&mut query, RTA_DPORT, &destination.port().to_be_bytes());
+        set_request_size(&mut query);
+        let Lookup::Route(path, _) = self.r2o_receive_lookup(destination_ip, query) else {
+            return None;
+        };
+        Some((
+            r2o_interface_name(path.interface)?,
+            path.gateway.map(Into::into),
         ))
     }
 
@@ -187,6 +223,10 @@ impl R2oRouteMonitor {
     ) -> Lookup {
         let sequence = self.r2o_next_sequence();
         let request = request(sequence, destination, source, input, mark, tos);
+        self.r2o_receive_lookup(destination, request)
+    }
+
+    fn r2o_receive_lookup(&mut self, destination: Address, request: Vec<u8>) -> Lookup {
         let mut result = Lookup::Unavailable;
         if self
             .r2o_receive_request(request, R2O_LOOKUP_BUFFER, R2O_LOOKUP_ROUNDS, |bytes| {
@@ -241,27 +281,33 @@ fn request(
     let dst_start = R2O_NLMSG_HEADER_LEN + R2O_ROUTE_HEADER_LEN + R2O_NLA_HEADER_LEN;
     request[dst_start..].copy_from_slice(&destination.bytes()[..width]);
     request[R2O_NLMSG_HEADER_LEN + 3] = tos;
-    let mut add = |kind: u16, value: &[u8]| {
-        let length = R2O_NLA_HEADER_LEN + value.len();
-        request.extend_from_slice(&(length as u16).to_ne_bytes());
-        request.extend_from_slice(&kind.to_ne_bytes());
-        request.extend_from_slice(value);
-    };
     if let Some(source) = source {
-        add(RTA_SRC, &source.bytes()[..width]);
+        route_attribute(&mut request, RTA_SRC, &source.bytes()[..width]);
     }
     if let Some(input) = input {
-        add(RTA_IIF, &input.to_ne_bytes());
+        route_attribute(&mut request, RTA_IIF, &input.to_ne_bytes());
     }
     if mark != 0 {
-        add(RTA_MARK, &mark.to_ne_bytes());
+        route_attribute(&mut request, RTA_MARK, &mark.to_ne_bytes());
     }
     if source.is_some() {
         request[R2O_NLMSG_HEADER_LEN + 2] = (width * 8) as u8;
     }
+    set_request_size(&mut request);
+    request
+}
+
+fn route_attribute(request: &mut Vec<u8>, kind: u16, value: &[u8]) {
+    let length = R2O_NLA_HEADER_LEN + value.len();
+    request.extend_from_slice(&(length as u16).to_ne_bytes());
+    request.extend_from_slice(&kind.to_ne_bytes());
+    request.extend_from_slice(value);
+    request.resize(request.len().next_multiple_of(4), 0);
+}
+
+fn set_request_size(request: &mut [u8]) {
     let size = request.len() as u32;
     request[..4].copy_from_slice(&size.to_ne_bytes());
-    request
 }
 
 fn parse_path(body: &[u8], destination: Address) -> Option<Lookup> {

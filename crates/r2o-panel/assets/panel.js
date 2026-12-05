@@ -2852,7 +2852,7 @@
     list(m && m.boxes).forEach(function (box) {
       var bindings = new Map();
       list(box && box.bindings).forEach(function (binding) {
-        if (!binding || binding.enabled === false) return;
+        if (!binding || (binding.enabled === false && binding.kind !== "initial")) return;
         var id = str(binding.plan_id);
         if (!bindings.has(id)) bindings.set(id, []);
         bindings.get(id).push(binding);
@@ -2862,9 +2862,13 @@
         var name = str(model && model.family) || str(plan && plan.family) || "unknown";
         var id = str(plan && plan.id);
         var own = bindings.get(id) || [];
-        var ech = 0, lastConfirmedAt = 0;
+        var ech = 0, lastConfirmedAt = 0, initialBindings = 0, initialChecks = 0;
         var compatibility = new Set(), origins = new Set();
         own.forEach(function (bd) {
+          if (bd.kind === "initial") {
+            initialBindings++;
+            initialChecks += num(bd.successes) || 0;
+          }
           if (isEchBinding(bd)) ech++;
           var confirmed = parseTime(bd.confirmed);
           if (confirmed && confirmed > lastConfirmedAt) lastConfirmedAt = confirmed;
@@ -2876,9 +2880,10 @@
           compatibility.add(context.filter(Boolean).join(" · "));
           origins.add(PROOF_ORIGINS[bd.verified_by] || "Источник не записан");
         });
-        bindingCount += own.length;
+        bindingCount += own.length - initialBindings;
         var entry = {
-          box: box, plan: plan, family: name, bindings: own.length, echBindings: ech,
+          box: box, plan: plan, family: name, bindings: own.length - initialBindings, echBindings: ech,
+          initialBindings: initialBindings, initialChecks: initialChecks,
           lastConfirmedAt: lastConfirmedAt, history: 0, lastState: "", lastAt: 0,
           compatibility: Array.from(compatibility), origins: Array.from(origins),
           repeatedChecks: 0, parameterizedChecks: 0
@@ -3061,12 +3066,19 @@
       var bindings = el(doc, "td", "c-bindings");
       bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
       if (entry.echBindings) bindings.appendChild(el(doc, "small", "", "ECH: " + entry.echBindings));
-      if (!entry.bindings) bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
+      if (entry.initialBindings) {
+        bindings.appendChild(el(doc, "small", "", count(entry.initialBindings, "точный резерв", "точных резерва", "точных резервов")));
+      } else if (!entry.bindings) {
+        bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
+      }
       row.appendChild(bindings);
 
       var history = el(doc, "td", "c-history");
       if (num(plan.successes)) {
         history.appendChild(el(doc, "b", "", count(plan.successes, "подтверждение", "подтверждения", "подтверждений")));
+      }
+      if (entry.initialChecks) {
+        history.appendChild(el(doc, "small", "", count(entry.initialChecks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS")));
       }
       if (entry.origins.length) history.appendChild(el(doc, "small", "", entry.origins.join(" · ")));
       if (entry.history) {
@@ -3076,7 +3088,7 @@
         }
         var info = RECIPE_STATES[entry.lastState] || [entry.lastState, ""];
         if (entry.lastState) history.appendChild(tag(doc, info[0], info[1]));
-      } else {
+      } else if (!entry.initialChecks && !num(plan.successes)) {
         history.appendChild(el(doc, "small", "", "Нет результатов"));
       }
       row.appendChild(history);
@@ -4077,7 +4089,7 @@
     var planKey = summaryData.plans.map(function (entry) {
       return [entry.box.id, entry.plan, entry.family, entry.bindings, entry.echBindings,
         entry.lastConfirmedAt, entry.history, entry.lastState, entry.compatibility, entry.origins,
-        entry.repeatedChecks, entry.parameterizedChecks];
+        entry.repeatedChecks, entry.parameterizedChecks, entry.initialBindings, entry.initialChecks];
     });
     function pane(name, total, key, build) {
       var value = self.$("experience-count-" + name);
@@ -4100,7 +4112,7 @@
       } else if (historyTotal) {
         content.push(empty("Подробности записей истории сейчас недоступны."));
       } else {
-        content.push(empty("История результатов пока пуста."));
+        content.push(empty("В истории появятся результаты с подтверждённым сетевым контекстом. Уже сохранённые планы и проверки видны во вкладке «Планы»."));
       }
       if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.push(experienceUsageNode(doc, r));
       return content;
@@ -4258,6 +4270,7 @@
     var signals = list(box.signals);
     if (signals.length) return str(signals[0].human) || str(signals[0].kind);
     if (box.id === "direct") return "Проверенные прямые подключения";
+    if (box.id === "voice-discord-ip-discovery") return "Подтверждённый обмен Discord IP Discovery";
     if (list(box.bindings).some(function (binding) { return binding.kind === "initial"; })) {
       return "Проверенные начальные подключения";
     }
@@ -4320,8 +4333,8 @@
     if (dates.length) aside.appendChild(el(doc, "p", "box-dates", dates.join(" · ")));
 
     var sigWrap = el(doc, "div");
-    var measuredHttps = hasInitial || b.id === "direct";
-    sigWrap.appendChild(el(doc, "h4", "", sigs.length || !measuredHttps ? "Поведение" : "Что проверено"));
+    var measuredBehaviour = hasInitial || b.id === "direct" || b.id === "voice-discord-ip-discovery";
+    sigWrap.appendChild(el(doc, "h4", "", sigs.length || !measuredBehaviour ? "Поведение" : "Что проверено"));
     if (sigs.length) {
       var sl = el(doc, "ul", "signal-list");
       sigs.forEach(function (s) {
@@ -4335,6 +4348,8 @@
         "Discovery получил полный HTTPS-ответ и подтвердил исполнение временного плана. Ниже указаны адрес и профиль каждой проверки."));
     } else if (b.id === "direct") {
       sigWrap.appendChild(el(doc, "p", "box-dates", "Серверы ответили по HTTPS при прямом подключении."));
+    } else if (b.id === "voice-discord-ip-discovery") {
+      sigWrap.appendChild(el(doc, "p", "box-dates", "Обмен Discord IP Discovery проверен отдельно для каждого IP-адреса и UDP-порта."));
     } else {
       sigWrap.appendChild(el(doc, "p", "box-dates", "Приметы не записаны"));
     }
@@ -4406,7 +4421,10 @@
         var checked = direct || initial;
         tr.setAttribute("data-enabled", String(checked || bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
-        if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
+        if (bd.kind === "addr") {
+          var addressDetail = bd.port ? ((bd.transport === 17 ? "UDP-порт " : "TCP-порт ") + bd.port) : "адрес";
+          t.appendChild(el(doc, "small", "", addressDetail));
+        }
         if (bd.measured_endpoint) {
           var profile = bd.tcp_profile === 2 ? " · TCP с TS" : bd.tcp_profile === 1 ? " · TCP без TS" : "";
           t.appendChild(el(doc, "small", "", str(bd.measured_endpoint) + profile));
@@ -4414,7 +4432,9 @@
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", direct || (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
-        if (initial) add(lv, " ", tag(doc, "Временный план", "mute"));
+        if (initial && !bd.recheck && (bd.tcp_profile === 1 || bd.tcp_profile === 2)) {
+          add(lv, " ", tag(doc, "Резерв для этого адреса", "mute"));
+        }
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
         if (!checked && bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
         var nw = num(bd.successes) || 0;

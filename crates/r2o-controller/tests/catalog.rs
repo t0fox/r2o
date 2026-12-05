@@ -8,6 +8,78 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn discord_discovery_обновляет_точную_udp_привязку_в_общей_коробке() {
+    use r2o_controller::voice_discovery::{
+        consolidate_discord_discovery_boxes, r2o_save_confirmed_voice_endpoint_binding,
+        r2o_voice_discovery_only_plan_text,
+    };
+
+    let first = "192.0.2.1:19303".parse().unwrap();
+    let nearby = "192.0.2.1:19304".parse().unwrap();
+    let text = |marker| {
+        let mut prefix = [marker; 20];
+        prefix[..8].copy_from_slice(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+        r2o_voice_discovery_only_plan_text(&prefix)
+    };
+    let mut legacy = Catalog::default();
+    for (marker, endpoint) in [(1, first), (2, first), (3, nearby)] {
+        let mut single = Catalog::default();
+        let id = r2o_save_confirmed_voice_endpoint_binding(
+            &mut single,
+            endpoint,
+            &text(marker),
+            i64::from(marker),
+            4,
+        )
+        .unwrap();
+        single.boxes[0].id = format!("auto-{id}");
+        legacy.boxes.extend(single.boxes);
+    }
+    let stored = Catalog::parse(legacy.to_json_at(3).unwrap().as_bytes()).unwrap();
+    let mut migrated = stored;
+    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 4);
+    let record = &migrated.boxes[0];
+    assert_eq!(migrated.boxes.len(), 1);
+    assert_eq!(record.bindings.len(), 2);
+    assert_eq!(record.plans.len(), 2);
+    assert!(
+        record
+            .bindings
+            .iter()
+            .any(|binding| binding.port == 19303 && binding.confirmed == 2)
+    );
+    assert!(
+        record
+            .bindings
+            .iter()
+            .any(|binding| binding.port == 19304 && binding.confirmed == 3)
+    );
+    r2o_save_confirmed_voice_endpoint_binding(&mut migrated, first, &text(4), 4, 4).unwrap();
+    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 0);
+    assert_eq!(migrated.boxes[0].plans.len(), 2);
+    assert_eq!(migrated.boxes[0].bindings.len(), 2);
+
+    let record = &mut migrated.boxes[0];
+    let mut duplicate = record
+        .bindings
+        .iter()
+        .find(|binding| binding.port == first.port())
+        .unwrap()
+        .clone();
+    duplicate.confirmed -= 1;
+    duplicate.successes = 3;
+    record.bindings.push(duplicate);
+    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 1);
+    let latest = migrated.boxes[0]
+        .bindings
+        .iter()
+        .find(|binding| binding.port == first.port())
+        .unwrap();
+    assert_eq!((latest.confirmed, latest.successes), (4, 3));
+    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 0);
+}
+
+#[test]
 fn проверенный_прямой_маршрут_сохраняет_точную_область_без_правила() {
     let base = Catalog::default();
     let mut left = base.clone();
@@ -78,13 +150,35 @@ fn начальный_план_сохраняет_измеренный_адре�
         confirmed: 150,
         ..Binding::default()
     };
-    left.note_verified_initial(binding.clone(), first, &plan)
+    let mut diagnosed = base.clone();
+    let observed = Fingerprint {
+        method: r2o_controller::catalog::FINGERPRINT_METHOD,
+        signals: vec![Signal {
+            kind: "silent".into(),
+            seen: 1,
+            ..Signal::default()
+        }],
+    };
+    diagnosed
+        .note_verified_initial(binding.clone(), first, &plan, Some(&observed))
+        .unwrap();
+    diagnosed
+        .note_verified_initial(binding.clone(), second, &plan, None)
+        .unwrap();
+    let diagnosed = Catalog::parse(diagnosed.to_json_at(150).unwrap().as_bytes()).unwrap();
+    assert_eq!(diagnosed.boxes.len(), 2);
+    assert_eq!(diagnosed.boxes[0].fingerprint, observed);
+    assert!(diagnosed.boxes[1].fingerprint.signals.is_empty());
+
+    left.note_verified_initial(binding.clone(), first, &plan, None)
         .unwrap();
     binding.tcp_profile = TCP_PROFILE_NO_TS;
     right
-        .note_verified_initial(binding.clone(), first, &plan)
+        .note_verified_initial(binding.clone(), first, &plan, None)
         .unwrap();
-    right.note_verified_initial(binding, second, &plan).unwrap();
+    right
+        .note_verified_initial(binding, second, &plan, None)
+        .unwrap();
 
     let saved = Catalog::merge_concurrent_changes(&base, &left, &right).unwrap();
     let loaded = Catalog::parse(saved.to_json_at(150).unwrap().as_bytes()).unwrap();
@@ -389,6 +483,7 @@ fn catalog_json_output_matches_c_fields() {
                         volume: 16,
                         seen: 2,
                         packets: 45,
+                        rst_peer_mismatch: false,
                     },
                     Signal {
                         kind: "rx-volume-wire".into(),
@@ -399,6 +494,7 @@ fn catalog_json_output_matches_c_fields() {
                         volume: 8,
                         seen: 1,
                         packets: 0,
+                        rst_peer_mismatch: false,
                     },
                 ],
             },
@@ -1210,6 +1306,7 @@ fn fp_add_differential_matches_c_sched() {
             volume,
             seen,
             packets,
+            rst_peer_mismatch: false,
         }
     }
 
