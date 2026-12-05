@@ -243,6 +243,32 @@ impl Outcomes {
         })
     }
 
+    /// Совпадение программы разрешает только свежую проверку на новой цели.
+    pub fn can_recheck_initial_program(
+        &self,
+        scope: ProbeScope,
+        target: u64,
+        program: u64,
+        recipe: PlanParameters,
+        now: u64,
+    ) -> bool {
+        let mut witnessed = false;
+        for entry in self.entries.iter().filter(|entry| entry.scope == scope) {
+            let same_program = entry.program == program;
+            if !same_program && entry.recipe.get() != Some(recipe) {
+                continue;
+            }
+            if entry.rejected_here(target, now)
+                || entry.recipe.is_veto()
+                || entry.recipe == Slot::INVALID
+            {
+                return false;
+            }
+            witnessed |= same_program && entry.recipe.empty() && entry.fresh_success(now);
+        }
+        witnessed
+    }
+
     /// Чтение измеренного рецепта без увеличения счётчика назначенных проб.
     pub fn preferred_recipe(
         &mut self,

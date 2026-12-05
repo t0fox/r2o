@@ -83,6 +83,14 @@ table ip recipe_tls_peer {
     }
 }
 EOF
+if [ "${R2O_EARLY_RECIPE_HISTORY_MODE:-}" = initial ]; then
+    # Лабораторный фильтр запоминает короткую вставку до проверки TCP-контрольной суммы.
+    ip netns exec "$peer" nft -f - <<EOF
+add set ip recipe_tls_peer initial_seen { type inet_service; flags dynamic,timeout; timeout 2s; }
+insert rule ip recipe_tls_peer incoming tcp dport $port ip length > 500 tcp sport @initial_seen accept
+insert rule ip recipe_tls_peer incoming tcp dport $port ip length 104-128 tcp flags & (syn | rst | fin) == 0 update @initial_seen { tcp sport } accept
+EOF
+fi
 openssl req -config /dev/null -x509 -newkey rsa:2048 -nodes -days 1 \
     -subj /CN=order.example.com -addext 'subjectAltName=DNS:order.example.com,DNS:other.example.com' \
     -keyout "$lab/key.pem" -out "$lab/cert.pem" >"$lab/cert.log" 2>&1

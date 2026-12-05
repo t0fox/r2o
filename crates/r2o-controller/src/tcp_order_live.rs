@@ -800,8 +800,88 @@ fn early_recipe_worker_nfq() {
     }
     let mark = Some(291);
     let scope = r2o_local_probe_scope(&target, mark).unwrap();
-    let text = r2o_controller::r2o_fallback::plan(0, target.shape, 1500).unwrap();
-    let descriptor = GeneratedRecipe::tcp_queue(0, PlanFamily::classify(&text)).unwrap();
+    let history_mode = std::env::var("R2O_EARLY_RECIPE_HISTORY_MODE").unwrap_or_default();
+    let initial_history = history_mode == "initial";
+    let mut catalog = Arc::new(Catalog::default());
+    let stock = r2o_syn_probe_candidate_text(0).unwrap();
+    let mut source = target.clone();
+    let mut stock_id = None;
+    if matches!(history_mode.as_str(), "initial" | "priority") {
+        source.host = "other.example.com".into();
+        source.endpoint = "198.51.100.3:443".into();
+        let binding = Binding {
+            target: source.host.as_str().into(),
+            family: source.family,
+            shape: source.shape,
+            tcp_profile: source.tcp_profile(),
+            transport: 6,
+            verified_by: R2O_VERBY_PROBE,
+            confirmed: i64::try_from(r2o_outcome_wall_time()).unwrap(),
+            ..Binding::default()
+        };
+        let endpoint = source.endpoint.parse().unwrap();
+        let catalog = Arc::make_mut(&mut catalog);
+        let id = catalog
+            .note_verified_initial(binding.clone(), endpoint, &stock, None)
+            .unwrap();
+        stock_id = Some(id.clone());
+        // Начальное доказательство остаётся привязано к другому адресу. Свой план
+        // в этом сценарии имеет тот же протокол, но срабатывал на другой цели.
+        let ordinary_id = if initial_history {
+            let other = r2o_controller::r2o_fallback::plan(8, target.shape, 1500).unwrap();
+            catalog
+                .note_verified_initial(binding, endpoint, &other, None)
+                .unwrap()
+        } else {
+            id
+        };
+        let record = &mut catalog.boxes[0];
+        record
+            .plans
+            .iter_mut()
+            .find(|plan| plan.id == ordinary_id)
+            .unwrap()
+            .successes = 4;
+        record.bindings.push(Binding {
+            kind: "name".into(),
+            target: source.host.as_str().into(),
+            plan_id: ordinary_id.as_str().into(),
+            level: 3,
+            successes: 2,
+            enabled: true,
+            transport: 6,
+            family: source.family,
+            shape: source.shape,
+            tcp_profile: source.tcp_profile(),
+            verified_by: R2O_VERBY_PROBE,
+            ..Binding::default()
+        });
+        assert!(
+            !r2o_controller::discovery::OwnFirstBatches::new(
+                &catalog,
+                &target,
+                false,
+                None,
+                &[],
+                &[],
+            )
+            .next_batch()
+            .is_empty()
+        );
+    }
+    let text = if initial_history {
+        stock
+    } else {
+        r2o_controller::r2o_fallback::plan(0, target.shape, 1500).unwrap()
+    };
+    let id = stock_id
+        .filter(|_| initial_history)
+        .unwrap_or_else(|| r2o_catalog_plan_id(&text).unwrap());
+    let descriptor = (!initial_history).then(|| {
+        r2o_controller::discovery::plan_model::PlanParameters::from_generated(
+            GeneratedRecipe::tcp_queue(0, PlanFamily::classify(&text)).unwrap(),
+        )
+    });
     let mut outcomes = discovery_outcomes::Outcomes::default();
     discovery_outcomes::Completion::for_candidate(
         discovery_outcomes::Observation {
@@ -813,18 +893,16 @@ fn early_recipe_worker_nfq() {
             probes: 2,
             elapsed: Duration::from_millis(100),
         },
-        &r2o_catalog_plan_id(&text).unwrap(),
+        &id,
         &text,
-        &target,
+        &source,
         r2o_plan_wire_shape(target.shape, Some(true)),
     )
-    .with_recipe(Some(
-        r2o_controller::discovery::plan_model::PlanParameters::from_generated(descriptor),
-    ))
+    .with_recipe(descriptor)
     .commit(&mut outcomes, r2o_outcome_wall_time());
-    assert!(outcomes.has_generated_recipes());
+    assert_eq!(outcomes.has_generated_recipes(), !initial_history);
     let (commands, receiver) = mpsc::sync_channel(16);
-    let mut catalog = Arc::new(Catalog::default());
+    let outcomes = Arc::new(std::sync::Mutex::new(outcomes));
     let gate = R2oMeasurementGate::new(1);
     let mut worker = DiscoveryWorker::new_with_confirmation(
         Some(45),
@@ -839,7 +917,7 @@ fn early_recipe_worker_nfq() {
         Arc::default(),
         Arc::default(),
         Arc::new(std::sync::Mutex::new(Arc::clone(&catalog))),
-        Arc::new(std::sync::Mutex::new(outcomes)),
+        Arc::clone(&outcomes),
     );
     let service = std::thread::spawn({
         let socket = socket.clone();
@@ -885,6 +963,10 @@ fn early_recipe_worker_nfq() {
         outcome.detail
     );
     assert!(outcome.plan_text.is_some(), "{}", outcome.detail);
+    if let Ok(expected) = std::env::var("R2O_EARLY_RECIPE_EXPECT_SOURCE") {
+        assert!(outcome.detail.contains(&expected), "{}", outcome.detail);
+        assert!(outcomes.lock().unwrap().has_generated_recipes());
+    }
     drop(worker);
     service.join().unwrap();
     if std::env::var("R2O_EARLY_RECIPE_PROOF_ONLY").as_deref() == Ok("1") {

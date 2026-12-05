@@ -2749,6 +2749,29 @@ pub(crate) fn valid_plan_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Возвращает включённый план, если пересборка даёт ту же программу начального подключения.
+pub fn enabled_initial_program<'a>(
+    catalog: &'a Catalog,
+    target: &DiscoveryTarget,
+    initial: &str,
+    rebuilt: &str,
+) -> Option<&'a Plan> {
+    let program = canonical_plan_text(initial).ok()?;
+    if canonical_plan_text(rebuilt).ok()? != program {
+        return None;
+    }
+    let id = stable_plan_id(target.family, target.shape, &program);
+    catalog
+        .boxes
+        .iter()
+        .flat_map(|record| &record.plans)
+        .find(|plan| {
+            plan.enabled
+                && plan.id == id
+                && canonical_plan_text(&plan.text).is_ok_and(|stored| stored == program)
+        })
+}
+
 pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
     let mut canonical = String::with_capacity(text.len());
     visit_canonical_plan(text, |part| canonical.push_str(part))?;

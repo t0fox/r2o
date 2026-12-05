@@ -1962,6 +1962,34 @@ mod tests {
     }
 
     #[test]
+    fn initial_program_hint_requires_same_route_and_respects_rejection_under_another_id() {
+        let mut outcomes = Outcomes::default();
+        let app = observation(ResultKind::Application);
+        let recipe = PlanParameters::from_generated(
+            super::super::generated_recipe::GeneratedRecipe::tcp_queue(7, PlanFamily::Fake)
+                .unwrap(),
+        );
+        Completion::new(app).commit(&mut outcomes, 50);
+        assert!(outcomes.can_recheck_initial_program(SCOPE, 2, app.program, recipe, 51));
+        let other_route = ProbeScope {
+            path: [8; 16],
+            ..SCOPE
+        };
+        assert!(!outcomes.can_recheck_initial_program(other_route, 2, app.program, recipe, 51));
+        assert!(!outcomes.can_recheck_initial_program(SCOPE, 2, app.program, recipe, 51 + MAX_AGE));
+        Completion::new(Observation {
+            plan: plan_key("same program as a different plan"),
+            target: 2,
+            evidence: Evidence::new(ResultKind::Rejected, true, true),
+            ..app
+        })
+        .commit(&mut outcomes, 52);
+        assert!(!outcomes.can_recheck_initial_program(SCOPE, 2, app.program, recipe, 53));
+        assert!(outcomes.can_recheck_initial_program(SCOPE, 3, app.program, recipe, 53));
+        assert!(!outcomes.has_recipes());
+    }
+
+    #[test]
     fn snapshot_decoder_stops_at_first_extra_row_and_requires_complete_json() {
         let mut outcomes = Outcomes::default();
         Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);

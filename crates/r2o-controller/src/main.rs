@@ -13151,6 +13151,51 @@ fn r2o_initial_recipe_profile(target: &r2o_controller::discovery::DiscoveryTarge
 }
 
 #[cfg(unix)]
+struct R2oInitialProgramHint {
+    text: String,
+    parameters: r2o_controller::discovery::plan_model::PlanParameters,
+    program: u64,
+    stored_key: u64,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct R2oEarlyRecipeAttempt {
+    parameters: r2o_controller::discovery::plan_model::PlanParameters,
+    scope: discovery_outcomes::ProbeScope,
+    trace: recipe_use::Selection,
+    initial_program_key: Option<u64>,
+}
+
+#[cfg(unix)]
+fn r2o_initial_program_hint(
+    catalog: &Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    send_cap: usize,
+) -> Option<R2oInitialProgramHint> {
+    use r2o_controller::discovery::{
+        enabled_initial_program, generated_recipe::GeneratedRecipe, plan_model::PlanParameters,
+    };
+
+    if target.shape != SHAPE_MODERN {
+        return None;
+    }
+    let stock = r2o_syn_probe_candidate_text(0)?;
+    let recipe = GeneratedRecipe::tcp_queue(
+        r2o_controller::r2o_fallback::COLD_TLS_BURST_ARM,
+        PlanFamily::classify(&stock),
+    )?;
+    let text = recipe.materialize_tls(target.shape, send_cap)?;
+    let saved = enabled_initial_program(catalog, target, &stock, &text)?;
+    Some(R2oInitialProgramHint {
+        text,
+        parameters: PlanParameters::from_generated(recipe),
+        program: discovery_outcomes::program_key(&stock),
+        stored_key: r2o_controller::r2o_fallback::tried_key(&saved.text),
+    })
+}
+
+#[cfg(unix)]
 fn r2o_recipe_prefilter(
     outcomes: &std::sync::Mutex<discovery_outcomes::Outcomes>,
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -22098,19 +22143,31 @@ impl DiscoveryWorker {
                 }
                 batches
             };
-            let mut own_batches = early_plan
-                .is_none()
+            let recipe_timestamps = (learn_tls && client_hello.is_some() && probe_scope.is_some())
+                .then(|| r2o_initial_recipe_profile(&target))
+                .flatten();
+            let stored_recipe = recipe_timestamps.is_some()
+                && r2o_recipe_prefilter(&outcomes, &target, true).is_none();
+            let initial_hint_cap = runner_send_cap.load(Ordering::Relaxed);
+            let initial_hint = if recipe_timestamps.is_some()
+                && !stored_recipe
+                && !trigger_planned
+                && plan_ranking
+                    .as_ref()
+                    .is_some_and(|ranking| !ranking.is_empty())
+            {
+                candidate_catalog.as_deref().and_then(|catalog| {
+                    r2o_initial_program_hint(catalog, &target, initial_hint_cap)
+                })
+            } else {
+                None
+            };
+            let early_recipe_available = stored_recipe || initial_hint.is_some();
+            let mut own_batches = (early_plan.is_none() && !early_recipe_available)
                 .then(|| prepare_own_batches(&own_tried, &own_seen));
             let mut first_own_batch = own_batches
                 .as_mut()
                 .map(r2o_controller::discovery::OwnFirstBatches::next_batch);
-            let recipe_timestamps = (learn_tls
-                && client_hello.is_some()
-                && probe_scope.is_some()
-                && r2o_recipe_prefilter(&outcomes, &target, true).is_none())
-            .then(|| r2o_initial_recipe_profile(&target))
-            .flatten();
-            let early_recipe_available = recipe_timestamps.is_some();
             let mut tried_early_recipe = None;
             if candidate_catalog.is_some()
                 && (early_plan.is_some()
@@ -22181,6 +22238,338 @@ impl DiscoveryWorker {
                         candidate_catalog.as_deref(),
                         &runner_resource_memory,
                     );
+                    let bound_program = own_bound_plan_id.as_deref().and_then(|id| {
+                        candidate_catalog
+                            .as_deref()?
+                            .boxes
+                            .iter()
+                            .flat_map(|record| &record.plans)
+                            .find(|plan| plan.id == id)
+                            .map(|plan| discovery_outcomes::program_key(&plan.text))
+                    });
+                    let select_early_recipe = |own_tried: &[u64], own_probes: usize| {
+                        if !early_recipe_available
+                            || !base_block_proven
+                            || !own_trial_policy.active()
+                            || search_probe_cap
+                                .saturating_sub(base_probes.saturating_add(own_probes))
+                                < 2
+                        {
+                            return None;
+                        }
+                        let route_started = std::time::Instant::now();
+                        let scope = begin_attempt()?;
+                        let target_key = target_key();
+                        let now = r2o_outcome_wall_time();
+                        if let Some(hint) = initial_hint.as_ref() {
+                            if Some(scope) != probe_scope
+                                || runner_send_cap.load(Ordering::Relaxed) != initial_hint_cap
+                                || own_tried.contains(&hint.stored_key)
+                                || !outcomes
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .can_recheck_initial_program(
+                                        scope,
+                                        target_key,
+                                        hint.program,
+                                        hint.parameters,
+                                        now,
+                                    )
+                            {
+                                return None;
+                            }
+                            return Some((
+                                hint.text.clone(),
+                                "штатный план из истории HTTPS",
+                                R2oEarlyRecipeAttempt {
+                                    parameters: hint.parameters,
+                                    scope,
+                                    trace: recipe_use::Selection::from_initial_program(
+                                        hint.parameters,
+                                        route_started.elapsed(),
+                                    ),
+                                    initial_program_key: Some(hint.stored_key),
+                                },
+                            ));
+                        }
+                        let route_duration = route_started.elapsed();
+                        let send_cap = runner_send_cap.load(Ordering::Relaxed);
+                        let mut queue = r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(own_tried);
+                        let mut outcomes = outcomes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let (recipe, text) = outcomes
+                            .preferred_generated_with(Some(scope), target_key, now, |recipe| {
+                                queue.prefer(recipe.generated()?, target.shape, send_cap)
+                            })
+                            .ok()?;
+                        let trace = recipe_use::Selection::lookup(
+                            Ok(recipe),
+                            outcomes.recipe_diagnostics(),
+                            route_duration,
+                        );
+                        Some((
+                            text,
+                            "рецепт перебора из истории",
+                            R2oEarlyRecipeAttempt {
+                                parameters: recipe,
+                                scope,
+                                trace,
+                                initial_program_key: None,
+                            },
+                        ))
+                    };
+                    let mut check_early_candidate =
+                        |candidate: String,
+                         source: &str,
+                         queue_arm: Option<u8>,
+                         learned: Option<R2oEarlyRecipeAttempt>,
+                         own_probes: &mut usize,
+                         own_tried: &mut Vec<u64>,
+                         seed_whole: &mut Option<r2o_controller::classify::SeedWhole>|
+                         -> Option<DiscoveryOutcome> {
+                            let is_learned = learned.is_some();
+                            let cap = if is_learned {
+                                search_probe_cap
+                            } else {
+                                R2O_DISCOVERY_PROBE_CAP
+                            };
+                            if cancel.load(Ordering::Relaxed)
+                                || !r2o_discovery_trial_time_available(runner_started.elapsed())
+                                || cap.saturating_sub(base_probes.saturating_add(*own_probes)) < 2
+                            {
+                                return None;
+                            }
+                            let key = r2o_controller::r2o_fallback::tried_key(&candidate);
+                            if !is_learned
+                                && tried_early_recipe
+                                    .is_some_and(|(_, _, attempted)| key == attempted)
+                            {
+                                return None;
+                            }
+                            if let Some(recipe) = learned {
+                                note_selection(recipe_use::Path::Generated, recipe.trace);
+                            }
+                            runner_searches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .update(
+                                    &target,
+                                    if is_learned {
+                                        "проверяем рецепт синтеза"
+                                    } else {
+                                        "проверяем выведенный план"
+                                    },
+                                    1,
+                                    base_probes.saturating_add(*own_probes),
+                                    &r2o_discovery_plan_candidate(&candidate),
+                                    source,
+                                );
+                            r2o_discovery_record_plan_progress(
+                                &runner_searches,
+                                &target,
+                                &candidate,
+                                source,
+                                "проверяется на пробном потоке",
+                                "ожидается точное подтверждение datapath",
+                            );
+                            let route_before =
+                                learned.map_or_else(begin_attempt, |recipe| Some(recipe.scope));
+                            let single = queue_arm.is_some() || is_learned;
+                            let policy = if is_learned {
+                                R2oCandidateTrialPolicy {
+                                    recipe_timestamps,
+                                    ..own_trial_policy
+                                }
+                            } else {
+                                trial_policy
+                            };
+                            let attempt_started = std::time::Instant::now();
+                            let R2oCandidateTrial {
+                                result,
+                                applied,
+                                probes: attempts,
+                                evidence,
+                            } = r2o_run_discovery_candidate_trial_with_progress(
+                                &target,
+                                &candidate,
+                                &probe_path,
+                                mark,
+                                confirm_mark,
+                                &commands,
+                                client_hello.as_deref(),
+                                client_has_tcp_timestamps,
+                                false,
+                                None,
+                                &runner_resource_memory,
+                                2,
+                                None,
+                                r2o_controller::fetch::r2o_verification_encoding(&probe_path),
+                                false,
+                                if single { policy.single() } else { policy },
+                                !is_learned,
+                                is_learned.then_some(dropped_events.as_ref()),
+                                &mut |_, _, _, _| {},
+                            );
+                            let id = r2o_catalog_plan_id(&candidate)
+                                .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+                            let named_https = attempts == 2
+                                && result.as_ref().is_ok_and(r2o_named_https_verified);
+                            let budget = r2o_budget_mark_from_result(&result);
+                            let budget_ok = budget != R2O_CAT_BUDGET_CUT
+                                && (!is_learned
+                                    || budget == R2O_CAT_BUDGET_PASSED
+                                    || bound_program.is_none_or(|program| {
+                                        discovery_outcomes::program_key(&candidate) != program
+                                    }));
+                            let recipe = learned
+                                .filter(|recipe| recipe.initial_program_key.is_none() || named_https && budget_ok)
+                                .map(|recipe| recipe.parameters)
+                                .or_else(|| queue_arm.filter(|_| learn_tls && route_before.is_some()).and_then(|arm| {
+                            r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake)
+                                .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
+                        }));
+                            let result_scope = record_attempt(
+                                &id,
+                                &candidate,
+                                &result,
+                                applied,
+                                evidence,
+                                attempts,
+                                attempt_started,
+                                route_before,
+                                recipe,
+                                true,
+                            );
+                            *own_probes = own_probes.saturating_add(attempts);
+                            let recipe_trial = single.then(|| {
+                                r2o_recipe_trial_result(
+                                    &result,
+                                    applied,
+                                    evidence,
+                                    attempts,
+                                    attempt_started.elapsed(),
+                                    policy.active(),
+                                )
+                            });
+                            let early_result = recipe_trial.map(|trial| trial.outcome);
+                            let verified = match early_result {
+                                None => {
+                                    r2o_discovery_trial_decision(&target, &result, applied)
+                                        == R2oFamilyRecoveryDecision::Verified
+                                }
+                                Some(ResultKind::Application) => {
+                                    !is_learned || (result_scope == route_before && named_https)
+                                }
+                                _ => false,
+                            };
+                            if let Some(recipe) = learned {
+                                tried_early_recipe = Some((recipe.parameters, recipe.scope, key));
+                                if result_scope != route_before {
+                                    *seed_whole = None;
+                                }
+                                if result_scope == route_before
+                                    && early_result == Some(ResultKind::Rejected)
+                                {
+                                    own_tried.push(key);
+                                    own_tried.extend(recipe.initial_program_key);
+                                }
+                            }
+                            let stop_for_http = is_learned
+                                && result.as_ref().is_ok_and(|fetch| {
+                                    fetch.cloudflare_challenge
+                                    || fetch.http_outcome
+                                        == r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
+                                });
+                            if verified && budget_ok {
+                                let verify = r2o_discovery_verify_snapshot(
+                                    &result,
+                                    applied,
+                                    true,
+                                    evidence.transport_established,
+                                );
+                                let outcome = r2o_confirm_discovery_outcome_checked(
+                                    DiscoveryOutcome {
+                                        plan_text: Some(candidate),
+                                        detail: match early_result {
+                                            Some(_) => {
+                                                format!(
+                                                    "{source}: подтверждён HTTPS и точный APPLIED"
+                                                )
+                                            }
+                                            None => {
+                                                "разрез Geneva подтверждён HTTPS и точным APPLIED"
+                                                    .into()
+                                            }
+                                        },
+                                        group_block_proven: base_block_proven
+                                            && queue_arm.is_none()
+                                            && !is_learned,
+                                        volume_fingerprint: baseline_diagnosis.clone(),
+                                        ..r2o_own_first_exhausted_outcome(target.clone())
+                                    },
+                                    result,
+                                    applied,
+                                    &runner_searches,
+                                );
+                                if outcome.plan_text.is_some() {
+                                    if is_learned {
+                                        r2o_confirmed_proof_set(
+                                            &target,
+                                            R2oConfirmedProof::InitialRecipe,
+                                        );
+                                    }
+                                    if let Some(mut trial) = recipe_trial.filter(|_| is_learned) {
+                                        trial.returned_plan = true;
+                                        note_recipe(
+                                            recipe_use::Path::Generated,
+                                            R2oRecipeProgress::Trial(trial),
+                                        );
+                                    }
+                                    if let Some(search) = runner_searches
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .entries
+                                        .get_mut(&task_key)
+                                    {
+                                        search.verify = verify;
+                                    }
+                                    return Some(outcome);
+                                }
+                            }
+                            if let Some(trial) = recipe_trial.filter(|_| is_learned) {
+                                note_recipe(
+                                    recipe_use::Path::Generated,
+                                    R2oRecipeProgress::Trial(trial),
+                                );
+                            }
+                            if stop_for_http {
+                                return Some(DiscoveryOutcome {
+                                    detail:
+                                        "ранняя проверка рецепта остановилась на ограничении HTTP"
+                                            .into(),
+                                    retry_after: Some(R2O_DISCOVERY_CHALLENGE_RETRY),
+                                    ..r2o_own_first_exhausted_outcome(target.clone())
+                                });
+                            }
+                            None
+                        };
+                    // Для повторной проверки точной привязки сохраняем порядок её поиска.
+                    if own_bound_plan_id.is_none()
+                        && let Some((text, source, recipe)) =
+                            select_early_recipe(&own_tried, own_probes)
+                        && let Some(outcome) = check_early_candidate(
+                            text,
+                            source,
+                            None,
+                            Some(recipe),
+                            &mut own_probes,
+                            &mut own_tried,
+                            &mut seed_whole,
+                        )
+                    {
+                        return outcome;
+                    }
                     let probe_cap = search_probe_cap;
                     loop {
                         if cancel.load(Ordering::Relaxed)
@@ -22461,247 +22850,33 @@ group_block_proven: false,
                             }
                         }
                     }
-                    let early_recipe = if early_recipe_available
-                        && base_block_proven
-                        && own_trial_policy.active()
-                        && search_probe_cap.saturating_sub(base_probes.saturating_add(own_probes))
-                            >= 2
-                    {
-                        let route_started = std::time::Instant::now();
-                        begin_attempt().and_then(|scope| {
-                            let route_duration = route_started.elapsed();
-                            let send_cap = runner_send_cap.load(Ordering::Relaxed);
-                            let mut queue = r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(&own_tried);
-                            let mut outcomes = outcomes
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let (recipe, text) = outcomes.preferred_generated_with(
-                                Some(scope),
-                                target_key(),
-                                r2o_outcome_wall_time(),
-                                |recipe| queue.prefer(recipe.generated()?, target.shape, send_cap),
-                            ).ok()?;
-                            let trace = recipe_use::Selection::lookup(
-                                Ok(recipe), outcomes.recipe_diagnostics(), route_duration,
-                            );
-                            Some((text, "рецепт перебора из истории", None, Some((recipe, scope, trace))))
-                        })
-                    } else {
-                        None
-                    };
-                    for (candidate, source, queue_arm, learned) in
-                        early_recipe.into_iter().chain(early_plan.map(
-                            |(candidate, source, queue_arm)| (candidate, source, queue_arm, None),
-                        ))
-                    {
-                        let is_learned = learned.is_some();
-                        let cap = if is_learned {
-                            search_probe_cap
-                        } else {
-                            R2O_DISCOVERY_PROBE_CAP
-                        };
-                        if cancel.load(Ordering::Relaxed)
-                            || !r2o_discovery_trial_time_available(runner_started.elapsed())
-                            || cap.saturating_sub(base_probes.saturating_add(own_probes)) < 2
-                        {
-                            break;
-                        }
-                        let key = r2o_controller::r2o_fallback::tried_key(&candidate);
-                        if !is_learned
-                            && tried_early_recipe.is_some_and(|(_, _, attempted)| key == attempted)
-                        {
-                            continue;
-                        }
-                        if let Some((_, _, trace)) = learned {
-                            note_selection(recipe_use::Path::Generated, trace);
-                        }
-                        runner_searches
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .update(
-                                &target,
-                                if is_learned {
-                                    "проверяем рецепт синтеза"
-                                } else {
-                                    "проверяем выведенный план"
-                                },
-                                1,
-                                base_probes.saturating_add(own_probes),
-                                &r2o_discovery_plan_candidate(&candidate),
-                                source,
-                            );
-                        r2o_discovery_record_plan_progress(
-                            &runner_searches,
-                            &target,
-                            &candidate,
+                    if own_bound_plan_id.is_some()
+                        && let Some((text, source, recipe)) =
+                            select_early_recipe(&own_tried, own_probes)
+                        && let Some(outcome) = check_early_candidate(
+                            text,
                             source,
-                            "проверяется на пробном потоке",
-                            "ожидается точное подтверждение datapath",
-                        );
-                        let route_before =
-                            learned.map_or_else(begin_attempt, |(_, scope, _)| Some(scope));
-                        let single = queue_arm.is_some() || is_learned;
-                        let policy = if is_learned {
-                            R2oCandidateTrialPolicy {
-                                recipe_timestamps,
-                                ..own_trial_policy
-                            }
-                        } else {
-                            trial_policy
-                        };
-                        let attempt_started = std::time::Instant::now();
-                        let R2oCandidateTrial {
-                            result,
-                            applied,
-                            probes: attempts,
-                            evidence,
-                        } = r2o_run_discovery_candidate_trial_with_progress(
-                            &target,
-                            &candidate,
-                            &probe_path,
-                            mark,
-                            confirm_mark,
-                            &commands,
-                            client_hello.as_deref(),
-                            client_has_tcp_timestamps,
-                            false,
                             None,
-                            &runner_resource_memory,
-                            2,
+                            Some(recipe),
+                            &mut own_probes,
+                            &mut own_tried,
+                            &mut seed_whole,
+                        )
+                    {
+                        return outcome;
+                    }
+                    if let Some((text, source, arm)) = early_plan
+                        && let Some(outcome) = check_early_candidate(
+                            text,
+                            source,
+                            arm,
                             None,
-                            r2o_controller::fetch::r2o_verification_encoding(&probe_path),
-                            false,
-                            if single { policy.single() } else { policy },
-                            !is_learned,
-                            is_learned.then_some(dropped_events.as_ref()),
-                            &mut |_, _, _, _| {},
-                        );
-                        let id = r2o_catalog_plan_id(&candidate)
-                            .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
-                        let recipe = learned.map(|(recipe, _, _)| recipe).or_else(|| queue_arm.filter(|_| learn_tls && route_before.is_some()).and_then(|arm| {
-                            r2o_controller::discovery::generated_recipe::GeneratedRecipe::tcp_queue(arm, PlanFamily::Fake)
-                                .map(r2o_controller::discovery::plan_model::PlanParameters::from_generated)
-                        }));
-                        let result_scope = record_attempt(
-                            &id,
-                            &candidate,
-                            &result,
-                            applied,
-                            evidence,
-                            attempts,
-                            attempt_started,
-                            route_before,
-                            recipe,
-                            true,
-                        );
-                        own_probes = own_probes.saturating_add(attempts);
-                        let recipe_trial = single.then(|| {
-                            r2o_recipe_trial_result(
-                                &result,
-                                applied,
-                                evidence,
-                                attempts,
-                                attempt_started.elapsed(),
-                                policy.active(),
-                            )
-                        });
-                        let early_result = recipe_trial.map(|trial| trial.outcome);
-                        let verified = match early_result {
-                            None => {
-                                r2o_discovery_trial_decision(&target, &result, applied)
-                                    == R2oFamilyRecoveryDecision::Verified
-                            }
-                            Some(ResultKind::Application) => {
-                                !is_learned
-                                    || (result_scope == route_before
-                                        && attempts == 2
-                                        && result.as_ref().is_ok_and(r2o_named_https_verified))
-                            }
-                            _ => false,
-                        };
-                        if let Some((recipe, scope, _)) = learned {
-                            tried_early_recipe = Some((recipe, scope, key));
-                            if result_scope != route_before {
-                                seed_whole = None;
-                            }
-                            if result_scope == route_before
-                                && early_result == Some(ResultKind::Rejected)
-                            {
-                                own_tried.push(key);
-                            }
-                        }
-                        let stop_for_http = is_learned
-                            && result.as_ref().is_ok_and(|fetch| {
-                                fetch.cloudflare_challenge
-                                    || fetch.http_outcome
-                                        == r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
-                            });
-                        if verified && r2o_budget_mark_from_result(&result) != R2O_CAT_BUDGET_CUT {
-                            let verify = r2o_discovery_verify_snapshot(
-                                &result,
-                                applied,
-                                true,
-                                evidence.transport_established,
-                            );
-                            let outcome = r2o_confirm_discovery_outcome_checked(
-                                DiscoveryOutcome {
-                                    plan_text: Some(candidate),
-                                    detail: match early_result {
-                                        Some(_) => {
-                                            format!("{source}: подтверждён HTTPS и точный APPLIED")
-                                        }
-                                        None => "разрез Geneva подтверждён HTTPS и точным APPLIED"
-                                            .into(),
-                                    },
-                                    group_block_proven: base_block_proven
-                                        && queue_arm.is_none()
-                                        && !is_learned,
-                                    volume_fingerprint: baseline_diagnosis.clone(),
-                                    ..r2o_own_first_exhausted_outcome(target.clone())
-                                },
-                                result,
-                                applied,
-                                &runner_searches,
-                            );
-                            if outcome.plan_text.is_some() {
-                                if is_learned {
-                                    r2o_confirmed_proof_set(
-                                        &target,
-                                        R2oConfirmedProof::InitialRecipe,
-                                    );
-                                }
-                                if let Some(mut trial) = recipe_trial.filter(|_| is_learned) {
-                                    trial.returned_plan = true;
-                                    note_recipe(
-                                        recipe_use::Path::Generated,
-                                        R2oRecipeProgress::Trial(trial),
-                                    );
-                                }
-                                if let Some(search) = runner_searches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .entries
-                                    .get_mut(&task_key)
-                                {
-                                    search.verify = verify;
-                                }
-                                return outcome;
-                            }
-                        }
-                        if let Some(trial) = recipe_trial.filter(|_| is_learned) {
-                            note_recipe(
-                                recipe_use::Path::Generated,
-                                R2oRecipeProgress::Trial(trial),
-                            );
-                        }
-                        if stop_for_http {
-                            return DiscoveryOutcome {
-                                detail: "ранняя проверка рецепта остановилась на ограничении HTTP"
-                                    .into(),
-                                retry_after: Some(R2O_DISCOVERY_CHALLENGE_RETRY),
-                                ..r2o_own_first_exhausted_outcome(target)
-                            };
-                        }
+                            &mut own_probes,
+                            &mut own_tried,
+                            &mut seed_whole,
+                        )
+                    {
+                        return outcome;
                     }
                 }
                 // Ранние кандидаты не подошли — это не повод

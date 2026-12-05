@@ -174,6 +174,20 @@ impl Selection {
             }),
         }
     }
+
+    pub fn from_initial_program(recipe: PlanParameters, route: Duration) -> Self {
+        Self {
+            lookup: true,
+            route_us: micros(route),
+            compatible_rows: 1,
+            candidates: 1,
+            trial: Some(Trial {
+                id: recipe.id(),
+                result: None,
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
