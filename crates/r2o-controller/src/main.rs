@@ -67295,7 +67295,7 @@ group_block_proven: false,
         };
         let endpoint = "192.0.2.10:443".parse().unwrap();
         let target = r2o_controller::discovery::DiscoveryTarget {
-            host: "video.example".into(),
+            host: "video.example.com".into(),
             endpoint: "192.0.2.10:443".into(),
             family: 4,
             shape: super::SHAPE_MODERN,
@@ -67377,7 +67377,7 @@ group_block_proven: false,
                 .is_some()
         );
         let neighbor = r2o_controller::discovery::DiscoveryTarget {
-            host: "other.example".into(),
+            host: "other.example.com".into(),
             ..target.clone()
         };
         assert!(
