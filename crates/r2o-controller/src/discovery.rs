@@ -834,6 +834,14 @@ pub(crate) fn r2o_box_id_for(
         .iter()
         .any(crate::catalog::Signal::identifies_box)
     {
+        // Стадия обрыва описывает пройденный замер, но не распознаёт фильтр.
+        if observed
+            .signals
+            .iter()
+            .any(|signal| signal.kind == "tls-before-response")
+        {
+            return "box-tls-before-response".to_owned();
+        }
         return "box-без-приметы".to_owned();
     }
     let mut matches = catalog
@@ -6269,6 +6277,12 @@ mod tests {
 
         let case1 = id_for(&Catalog::default(), Some(&Fingerprint::default()), None);
         writeln!(output, "case1_no_fp={case1}").unwrap();
+        let tls_stage = fp("tls-before-response", 0, 0, 0, 0);
+        assert_eq!(
+            id_for(&Catalog::default(), Some(&tls_stage), None),
+            "box-tls-before-response"
+        );
+        assert!(!tls_stage.is_compatible_with(&tls_stage));
 
         let one = Catalog {
             boxes: vec![boxrec("box-existing", volume.clone())],

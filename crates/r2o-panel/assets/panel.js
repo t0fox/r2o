@@ -4268,7 +4268,10 @@
 
   function boxEvidenceLabel(box) {
     var signals = list(box.signals);
-    if (signals.length) return str(signals[0].human) || str(signals[0].kind);
+    if (signals.length) {
+      if (box.id === "box-без-приметы") return "Наблюдения отдельных замеров";
+      return str(signals[0].human) || str(signals[0].kind);
+    }
     if (box.id === "direct") return "Проверенные прямые подключения";
     if (box.id === "voice-discord-ip-discovery") return "Подтверждённый обмен Discord IP Discovery";
     if (list(box.bindings).some(function (binding) { return binding.kind === "initial"; })) {
@@ -4334,7 +4337,10 @@
 
     var sigWrap = el(doc, "div");
     var measuredBehaviour = hasInitial || b.id === "direct" || b.id === "voice-discord-ip-discovery";
-    sigWrap.appendChild(el(doc, "h4", "", sigs.length || !measuredBehaviour ? "Поведение" : "Что проверено"));
+    var earlierObservations = sigs.length && b.id === "box-без-приметы";
+    var behaviorTitle = earlierObservations ? "Наблюдения отдельных замеров" :
+      (sigs.length || !measuredBehaviour ? "Поведение" : "Что проверено");
+    sigWrap.appendChild(el(doc, "h4", "", behaviorTitle));
     if (sigs.length) {
       var sl = el(doc, "ul", "signal-list");
       sigs.forEach(function (s) {
