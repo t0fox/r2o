@@ -198,7 +198,7 @@ async function main() {
     recipes: { schema: 2, state: "empty", rows: [], history: [], families: [
       { family: "composite", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
         initial_bindings: 2, initial_checks: 4,
-        history_source: "scoped_tcp", history_ranking: true, outcomes: { events: 1, probes: 3, application: 1 } },
+        history_source: "scoped_tcp", history_ranking: true, outcomes: { events: 1, probes: 3, applied: 1, application: 1 } },
       { family: "tcp_order", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: true,
         history_source: "scoped_tcp", history_ranking: false, outcomes: null },
       { family: "dns", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
@@ -512,12 +512,42 @@ esac
   assert.match(familyCells[0][1], /2 начальные привязки · 4 проверки HTTPS/);
   assert.doesNotMatch(familyCells[1][1], /начальн/);
   assert.match(familyCells[0][2], /История TCP влияет на порядок проб/);
-  assert.match(familyCells[0][3], /полный обмен 1/);
+  assert.match(familyCells[0][3], /план исполнился в пробе 1/);
+  assert.match(familyCells[0][3], /полный обмен в пробе 1/);
   assert.match(familyCells[1][2], /Поддерживает параметры/);
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#experience-tabs [role=tab] span')].map(tab => tab.textContent)"),
     ["Планы", "История", "Привязки"]);
   assert.match(familyCells[1][3], /Проб пока нет/);
   assert.match(familyCells[2][2], /Отдельный учёт протокола/);
+  const confirmed = new Date().toISOString();
+  liveState.boxes.push({
+    id: "initial-https",
+    updated: confirmed,
+    signals: [],
+    plans: [{ id: "initial-plan", proto: "tls", enabled: true }],
+    bindings: [false, true].map((recheck) => ({
+      kind: "initial", target: recheck ? "recheck.example" : "initial.example",
+      plan_id: "initial-plan", family: 4, transport: 6, shape: 1, tcp_profile: 2,
+      port: 443, confirmed, successes: 2, verified_by: 1, enabled: false, recheck,
+    })),
+  });
+  liveState.recipes.active_bindings = 0;
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+  await waitFor(() => evaluate("document.querySelector('#experience-count-bindings').textContent === '2'"),
+    "проверенные начальные привязки входят в итог вкладки");
+  const initialPlan = await evaluate(`[...document.querySelectorAll('#experience-panel-plans .experience-plans tbody tr')]
+    .find(row => row.textContent.includes('initial-plan'))?.querySelector('.c-bindings').textContent`);
+  assert.match(initialPlan, /2 начальные HTTPS-привязки/);
+  await evaluate("document.querySelector('#experience-tab-bindings').click()");
+  const initialBindingRow = await evaluate("document.querySelector('.experience-bindings tbody tr').textContent");
+  assert.match(initialBindingRow, /initial-plan.*2 начальные HTTPS.*Ждут перепроверки — 1/);
+  liveState.boxes.pop();
+  delete liveState.recipes.active_bindings;
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await evaluate("document.querySelector('#experience-tab-plans').click(); document.dispatchEvent(new Event('visibilitychange'))");
+  await waitFor(() => evaluate("document.querySelector('#experience-count-bindings').textContent === '0'"),
+    "после обновления счётчик отражает текущий каталог");
   await evaluate("document.querySelector('#recipes-heading').focus()");
   await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
   await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });

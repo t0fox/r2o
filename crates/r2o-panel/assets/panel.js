@@ -2856,6 +2856,8 @@
     var plans = [];
     var planById = new Map();
     var bindingCount = 0;
+    var initialCount = 0;
+    var enabledInitialCount = 0;
     list(m && m.boxes).forEach(function (box) {
       var bindings = new Map();
       list(box && box.bindings).forEach(function (binding) {
@@ -2869,12 +2871,14 @@
         var name = str(model && model.family) || str(plan && plan.family) || "unknown";
         var id = str(plan && plan.id);
         var own = bindings.get(id) || [];
-        var ech = 0, lastConfirmedAt = 0, initialBindings = 0, initialChecks = 0;
+        var ech = 0, lastConfirmedAt = 0, initialBindings = 0, initialChecks = 0, initialRechecks = 0;
         var compatibility = new Set(), origins = new Set();
         own.forEach(function (bd) {
           if (bd.kind === "initial") {
             initialBindings++;
             initialChecks += num(bd.successes) || 0;
+            if (bd.recheck) initialRechecks++;
+            if (bd.enabled === true) enabledInitialCount++;
           }
           if (isEchBinding(bd)) ech++;
           var confirmed = parseTime(bd.confirmed);
@@ -2888,9 +2892,10 @@
           origins.add(PROOF_ORIGINS[bd.verified_by] || "Источник не записан");
         });
         bindingCount += own.length - initialBindings;
+        initialCount += initialBindings;
         var entry = {
           box: box, plan: plan, family: name, bindings: own.length - initialBindings, echBindings: ech,
-          initialBindings: initialBindings, initialChecks: initialChecks,
+          initialBindings: initialBindings, initialChecks: initialChecks, initialRechecks: initialRechecks,
           lastConfirmedAt: lastConfirmedAt, history: 0, lastState: "", lastAt: 0,
           compatibility: Array.from(compatibility), origins: Array.from(origins),
           repeatedChecks: 0, parameterizedChecks: 0
@@ -2912,7 +2917,7 @@
         }
       }
     });
-    return { plans: plans, bindings: bindingCount };
+    return { plans: plans, bindings: bindingCount, initialBindings: initialCount, enabledInitialBindings: enabledInitialCount };
   }
 
   function experienceUsageNode(doc, r) {
@@ -2968,10 +2973,10 @@
       if (observed) {
         result = [count(observed.events, "исход", "исхода", "исходов") + " · " +
           count(observed.probes, "проба", "пробы", "проб")];
-        var labels = { applied: "применение плана", transport_established: "транспорт",
+        var labels = { applied: "план исполнился в пробе", transport_established: "транспорт",
           transport_ack: "TCP ACK", handshake: "рукопожатие",
           protocol_response: f.family === "quic" ? "QUIC-ответ" : "ответ протокола",
-          application: "полный обмен", transport_rejected: "отказ транспорта", rejected: "отказ",
+          application: "полный обмен в пробе", transport_rejected: "отказ транспорта", rejected: "отказ",
           unknown: "неопределённо", local_error: "локальная ошибка", cancelled: "отменено" };
         var details = Object.keys(labels).filter(function (key) { return labels[key] && observed[key]; })
           .map(function (key) { return labels[key] + " " + observed[key]; });
@@ -3076,10 +3081,10 @@
       row.appendChild(model);
 
       var bindings = el(doc, "td", "c-bindings");
-      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
+      bindings.appendChild(el(doc, "b", "", String(entry.bindings + entry.initialBindings)));
       if (entry.echBindings) bindings.appendChild(el(doc, "small", "", "ECH: " + entry.echBindings));
       if (entry.initialBindings) {
-        bindings.appendChild(el(doc, "small", "", count(entry.initialBindings, "точный резерв", "точных резерва", "точных резервов")));
+        bindings.appendChild(el(doc, "small", "", count(entry.initialBindings, "начальная HTTPS-привязка", "начальные HTTPS-привязки", "начальных HTTPS-привязок")));
       } else if (!entry.bindings) {
         bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
       }
@@ -3210,11 +3215,11 @@
   }
 
   function experienceBindingsNode(doc, summary, app, withoutPlan) {
-    var plans = summary.plans.filter(function (entry) { return entry.bindings > 0; });
+    var plans = summary.plans.filter(function (entry) { return entry.bindings || entry.initialBindings; });
     if (!plans.length) {
       return experienceReasonNode(doc, withoutPlan
         ? count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") + " не связаны с текущим планом каталога."
-        : "Сохранённые планы не имеют активных привязок.");
+        : "У сохранённых планов пока нет привязок.");
     }
     plans.sort(function (a, b) { return (b.lastConfirmedAt || 0) - (a.lastConfirmedAt || 0); });
     var table = experienceTable(doc, "experience-bindings",
@@ -3230,7 +3235,16 @@
       tr.appendChild(plan);
 
       var bindings = el(doc, "td", "c-bindings");
-      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
+      if (entry.bindings) {
+        bindings.appendChild(el(doc, "b", "", count(entry.bindings, "активная", "активные", "активных")));
+      }
+      if (entry.initialBindings) {
+        var initial = count(entry.initialBindings, "начальная HTTPS", "начальные HTTPS", "начальных HTTPS");
+        bindings.appendChild(el(doc, entry.bindings ? "small" : "b", "", initial));
+      }
+      if (entry.initialRechecks) {
+        bindings.appendChild(el(doc, "small", "", "Ждут перепроверки — " + entry.initialRechecks));
+      }
       tr.appendChild(bindings);
 
       var ech = el(doc, "td", "c-ech", entry.echBindings ? String(entry.echBindings) : "—");
@@ -4078,9 +4092,10 @@
     var historyTotal = num(r && r.history_records);
     if (historyTotal === null) historyTotal = history.length;
     var savedPlans = summaryData.plans.length;
-    var bindings = num(r && r.active_bindings);
-    if (bindings === null) bindings = summaryData.bindings;
-    var bindingsWithoutPlan = Math.max(0, bindings - summaryData.bindings);
+    var activeBindings = num(r && r.active_bindings);
+    var bindingsWithoutPlan = activeBindings === null ? 0
+      : Math.max(0, activeBindings - summaryData.bindings - summaryData.enabledInitialBindings);
+    var bindings = summaryData.bindings + summaryData.initialBindings + bindingsWithoutPlan;
     var historyTruncated = historyTotal > history.length;
 
     var message = {
@@ -4101,7 +4116,7 @@
     var planKey = summaryData.plans.map(function (entry) {
       return [entry.box.id, entry.plan, entry.family, entry.bindings, entry.echBindings,
         entry.lastConfirmedAt, entry.history, entry.lastState, entry.compatibility, entry.origins,
-        entry.repeatedChecks, entry.parameterizedChecks, entry.initialBindings, entry.initialChecks];
+        entry.repeatedChecks, entry.parameterizedChecks, entry.initialBindings, entry.initialChecks, entry.initialRechecks];
     });
     function pane(name, total, key, build) {
       var value = self.$("experience-count-" + name);
@@ -4129,7 +4144,7 @@
       if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.push(experienceUsageNode(doc, r));
       return content;
     });
-    pane("bindings", bindings, [bindings, planKey, minute], function () {
+    pane("bindings", bindings, [bindings, bindingsWithoutPlan, planKey, minute], function () {
       return [bindings ? experienceBindingsNode(doc, summaryData, self, bindingsWithoutPlan)
         : empty("Подтверждённых привязок пока нет.")];
     });
