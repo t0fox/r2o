@@ -55,7 +55,8 @@ impl<'a> DomainName<'a> {
     }
 }
 
-fn normalize_ascii(name: &str) -> Result<Cow<'_, str>, &'static str> {
+/// Проверить имя DNS и заимствовать его, если регистр менять не требуется.
+pub fn normalize_ascii(name: &str) -> Result<Cow<'_, str>, &'static str> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() || name.len() > 253 {
         return Err("domain name length is invalid");

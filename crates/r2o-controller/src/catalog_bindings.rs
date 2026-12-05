@@ -34,6 +34,20 @@ impl CatalogBindings {
         self.into_iter()
     }
 
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = &[Binding]> {
+        self.0.iter().map(|block| block.as_slice())
+    }
+
+    pub(crate) fn try_for_each<E>(
+        &self,
+        mut visit: impl FnMut(&Binding) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for chunk in self.chunks() {
+            chunk.iter().try_for_each(&mut visit)?;
+        }
+        Ok(())
+    }
+
     pub fn iter_mut(&mut self) -> BindingIterMut<'_> {
         self.into_iter()
     }

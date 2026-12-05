@@ -2143,9 +2143,27 @@ fn write_live_boxes(
         let row = LiveBox::from(record);
         append_live_json(buffer, &row.header)?;
         buffer.pop();
-        write_live_items(file, buffer, b",\"signals\":[", row.signals)?;
-        write_live_items(file, buffer, b",\"plans\":[", row.plans)?;
-        write_live_items(file, buffer, b",\"bindings\":[", row.bindings)?;
+        write_live_items(
+            file,
+            buffer,
+            b",\"signals\":[",
+            std::iter::once(row.signals.rows),
+            row.signals.project,
+        )?;
+        write_live_items(
+            file,
+            buffer,
+            b",\"plans\":[",
+            std::iter::once(row.plans.rows),
+            row.plans.project,
+        )?;
+        write_live_items(
+            file,
+            buffer,
+            b",\"bindings\":[",
+            row.bindings.rows.chunks(),
+            row.bindings.project,
+        )?;
         buffer.push(b'}');
         flush_live_buffer(file, buffer, LIVE_BUFFER_BYTES)?;
     }
@@ -2153,22 +2171,24 @@ fn write_live_boxes(
     flush_live_buffer(file, buffer, 1)
 }
 
-fn write_live_items<'a, T: 'a, R: Serialize, S: ?Sized>(
+fn write_live_items<'a, T: 'a, R: Serialize>(
     file: &mut fs::File,
     buffer: &mut Vec<u8>,
     prefix: &[u8],
-    rows: LiveRows<'a, T, R, S>,
-) -> Result<(), CatalogError>
-where
-    &'a S: IntoIterator<Item = &'a T>,
-{
+    chunks: impl Iterator<Item = &'a [T]>,
+    project: fn(&'a T) -> R,
+) -> Result<(), CatalogError> {
     buffer.extend_from_slice(prefix);
-    for (index, row) in rows.rows.into_iter().enumerate() {
-        if index != 0 {
-            buffer.push(b',');
+    let mut first = true;
+    for chunk in chunks {
+        for row in chunk {
+            if !first {
+                buffer.push(b',');
+            }
+            first = false;
+            append_live_json(buffer, &project(row))?;
+            flush_live_buffer(file, buffer, LIVE_BUFFER_BYTES)?;
         }
-        append_live_json(buffer, &(rows.project)(row))?;
-        flush_live_buffer(file, buffer, LIVE_BUFFER_BYTES)?;
     }
     buffer.push(b']');
     Ok(())

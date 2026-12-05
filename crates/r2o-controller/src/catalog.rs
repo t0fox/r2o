@@ -1049,7 +1049,7 @@ impl Catalog {
                 validate_string(&plan.text, usize::MAX, "plan.text")?;
                 validate_timestamp(plan.added)?;
             }
-            for binding in &box_record.bindings {
+            box_record.bindings.try_for_each(|binding| {
                 validate_string(&binding.kind, 7, "binding.kind")?;
                 validate_string(&binding.target, 255, "binding.target")?;
                 validate_string(&binding.plan_id, 39, "binding.plan_id")?;
@@ -1076,7 +1076,8 @@ impl Catalog {
                 if let Some(recheck_since) = binding.recheck.since() {
                     validate_timestamp(recheck_since)?;
                 }
-            }
+                Ok(())
+            })?;
         }
         if let Some(groups) = &self.domain_state {
             if groups.groups.len() > MAX_DOMAIN_GROUPS {

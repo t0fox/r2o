@@ -27,7 +27,7 @@ use r2o_controller::classify::{
 use r2o_controller::classify_json::result_json_value as classify_result_json_value;
 #[cfg(unix)]
 use r2o_controller::compose::r2o_plan_tlv_stamp_ident;
-use r2o_controller::domain::normalize;
+use r2o_controller::domain::{normalize, normalize_ascii};
 #[cfg(unix)]
 use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
 use r2o_controller::http_search::{
@@ -2074,15 +2074,18 @@ fn print_help() {
     );
 }
 
-fn normalize_plan_target(target: &str, shape: u8) -> Result<String, String> {
+fn normalize_plan_target(
+    target: &str,
+    shape: u8,
+) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     if shape == SHAPE_VOICE {
         if target.eq_ignore_ascii_case("@discord-voice") {
-            Ok("@discord-voice".to_owned())
+            Ok(std::borrow::Cow::Borrowed("@discord-voice"))
         } else {
-            Err("voice-план должен использовать HOST @discord-voice".to_owned())
+            Err("voice-план должен использовать HOST @discord-voice")
         }
     } else {
-        normalize(target).map_err(|error| error.to_string())
+        normalize_ascii(target)
     }
 }
 
@@ -4595,7 +4598,8 @@ fn r2o_catalog_binding_index(catalog: &Catalog) -> CatalogBindingIndex<'_> {
                 .entry(plan.id.as_str())
                 .or_insert(plan.enabled);
         }
-        for (binding_index, binding) in box_record.bindings.iter().enumerate() {
+        let bindings = box_record.bindings.iter().enumerate();
+        bindings.for_each(|(binding_index, binding)| {
             if !matches!(binding.kind.as_str(), "name" | "addr")
                 || !binding.enabled
                 || r2o_catalog_binding_is_weak(binding)
@@ -4603,7 +4607,7 @@ fn r2o_catalog_binding_index(catalog: &Catalog) -> CatalogBindingIndex<'_> {
                 || binding.recheck.since().is_some_and(|since| since != 0)
                 || first_plan_enabled.get(binding.plan_id.as_str()) != Some(&true)
             {
-                continue;
+                return;
             }
             let position = (box_index, binding_index);
             match index.by_target.entry(&binding.target) {
@@ -4629,7 +4633,7 @@ fn r2o_catalog_binding_index(catalog: &Catalog) -> CatalogBindingIndex<'_> {
                     }
                 }
             }
-        }
+        });
     }
     for positions in index.by_scope.values_mut() {
         if let CatalogBindingPositions::Multiple(positions) = positions {
@@ -4746,43 +4750,44 @@ fn catalog_commands_with_storage(
         let box_injects_rst = r2o_box_injects_rst(box_record);
         let plans_by_id = r2o_index_enabled_plans(box_record.plans.iter());
         let mut prepared_plans = HashMap::new();
-        for (binding_index, binding) in box_record.bindings.iter().enumerate() {
+        let bindings = box_record.bindings.iter().enumerate();
+        bindings.for_each(|(binding_index, binding)| {
             if !binding.enabled
                 || binding
                     .recheck
                     .since()
                     .is_some_and(|recheck_since| recheck_since != 0)
             {
-                continue;
+                return;
             }
             if r2o_newer_name_binding(catalog, &mut binding_scopes, &unfit, binding) {
-                continue;
+                return;
             }
             if r2o_catalog_binding_is_weak(binding)
                 || binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT
             {
                 skipped += 1;
-                continue;
+                return;
             }
             // Привязка RAW требует свежего замера потока.
             if binding.kind == "raw" {
-                continue;
+                return;
             }
             if r2o_control_wire() == control::WireProfile::V48
                 && r2o_controller::voice_discovery::r2o_legacy_auto_voice_binding(binding)
             {
                 // Старый автоматический результат не содержит подтверждённого порта.
-                continue;
+                return;
             }
             if binding.kind == "tcpord" {
                 let Some(saved) = plans_by_id.get(binding.plan_id.as_str()) else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 plan_compilations += 1;
                 let Some(compiled) = r2o_catalog_compile_plan(&saved.text, &saved.id) else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 let plan = compiled.plan();
                 let command = r2o_controller::tcp_order::catalog_key(binding, plan)
@@ -4800,32 +4805,32 @@ fn catalog_commands_with_storage(
                 } else {
                     skipped += 1;
                 }
-                continue;
+                return;
             }
             if binding.kind == "addr" {
                 if control::dns_endpoint_transport(binding.shape).is_some()
                     && binding.dns_query_bytes != 0
                 {
                     // Обычный DNS восстанавливается отдельно по списку резолверов владельца.
-                    continue;
+                    return;
                 }
                 let shape = r2o_catalog_addr_binding_shape(binding);
                 let family = r2o_catalog_binding_family(binding);
                 if shape == 0 || !matches!(family, 4 | 6) {
                     skipped += 1;
-                    continue;
+                    return;
                 }
                 let Ok(address) = binding.target.parse::<std::net::IpAddr>() else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 if address.is_ipv4() != (family == 4) {
                     skipped += 1;
-                    continue;
+                    return;
                 }
                 let Some(saved_plan) = plans_by_id.get(binding.plan_id.as_str()) else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 // Готовый план учитывает признак RST коробки и транспорт привязки.
                 let Some(plan) = prepared_plans
@@ -4839,16 +4844,16 @@ fn catalog_commands_with_storage(
                     })
                 else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 if plan.exceeds_send_cap(send_cap) {
                     unfit.insert((box_index, binding_index), std::time::Instant::now());
                     skipped += 1;
-                    continue;
+                    return;
                 }
                 let Some(wire_records) = &plan.wire_records else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 let command = wire_records.frame(|records| {
                     if binding.port == 0 {
@@ -4863,22 +4868,22 @@ fn catalog_commands_with_storage(
                 });
                 let Ok(command) = command else {
                     skipped += 1;
-                    continue;
+                    return;
                 };
                 commands.push((binding.target.clone(), command));
                 install_order.push(CatalogInstallOp::Command(commands.len() - 1));
-                continue;
+                return;
             }
             if binding.kind != "name" {
                 skipped += 1;
-                continue;
+                return;
             }
             let family = match binding.family {
                 0 | 4 => 4,
                 6 => 6,
                 _ => {
                     skipped += 1;
-                    continue;
+                    return;
                 }
             };
             let stored_shape = if binding.shape == 0 {
@@ -4888,7 +4893,7 @@ fn catalog_commands_with_storage(
             };
             if !binding_shape_transport(stored_shape, r2o_catalog_binding_transport(binding)) {
                 skipped += 1;
-                continue;
+                return;
             }
             // Форма на проводе включает TCP-профиль привязки.
             let shape = r2o_controller::discovery::r2o_binding_wire_shape(
@@ -4898,11 +4903,11 @@ fn catalog_commands_with_storage(
             );
             let Ok(host) = normalize_plan_target(&binding.target, stored_shape) else {
                 skipped += 1;
-                continue;
+                return;
             };
             let Some(saved_plan) = plans_by_id.get(binding.plan_id.as_str()) else {
                 skipped += 1;
-                continue;
+                return;
             };
             let Some(plan) = prepared_plans
                 .entry((
@@ -4915,7 +4920,7 @@ fn catalog_commands_with_storage(
                 })
             else {
                 skipped += 1;
-                continue;
+                return;
             };
             if plan.exceeds_send_cap(send_cap) {
                 unfit.insert((box_index, binding_index), std::time::Instant::now());
@@ -4935,21 +4940,21 @@ fn catalog_commands_with_storage(
                     });
                 }
                 skipped += 1;
-                continue;
+                return;
             }
             let Some(wire_records) = &plan.wire_records else {
                 skipped += 1;
-                continue;
+                return;
             };
             let Ok(command) =
                 wire_records.frame(|records| encode_set_name(&host, shape, family, records))
             else {
                 skipped += 1;
-                continue;
+                return;
             };
             commands.push((binding.target.clone(), command));
             install_order.push(CatalogInstallOp::Command(commands.len() - 1));
-        }
+        });
     }
     // Сохраняем порядок выбора. Уже проверенная негодная привязка
     // перестаёт скрывать более старые привязки.
@@ -75734,6 +75739,21 @@ group_block_proven: false,
             "@discord-voice"
         );
         assert!(normalize_plan_target("@discord-voice", SHAPE_MODERN).is_err());
+    }
+
+    #[test]
+    fn нормализация_цели_заимствует_имя_в_нижнем_регистре() {
+        use std::borrow::Cow;
+
+        assert!(matches!(
+            normalize_plan_target("example.com.", SHAPE_MODERN),
+            Ok(Cow::Borrowed("example.com"))
+        ));
+        assert!(matches!(
+            normalize_plan_target("Example.COM.", SHAPE_MODERN),
+            Ok(Cow::Owned(name)) if name == "example.com"
+        ));
+        assert!(normalize_plan_target("-invalid.example", SHAPE_MODERN).is_err());
     }
 
     #[cfg(unix)]
