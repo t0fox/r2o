@@ -2953,6 +2953,7 @@ fn r2o_read_ndmc_status() -> Option<String> {
         .arg("-c")
         .arg("show dns-proxy")
         .env("LD_LIBRARY_PATH", "")
+        .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -3073,6 +3074,7 @@ impl R2oDnsServices {
         let Some(snapshot) = snapshot else {
             for index in 0..self.live.len() {
                 self.update_dns_evidence(index, None, None, false, false);
+                self.live[index].requests_sent = None;
             }
             self.publish_recovery_services();
             return "unknown";
@@ -3086,19 +3088,43 @@ impl R2oDnsServices {
             .zip(snapshot.observed)
             .enumerate()
         {
-            let evidence = if active != Some(false) && snapshot.journal_available {
-                observed.then_some(wall.max(1)).or_else(|| {
-                    self.live[index].router_seen_at.filter(|seen| {
-                        snapshot.keep_observed && (0..=180).contains(&wall.saturating_sub(*seen))
+            let sent = snapshot
+                .requests_sent
+                .get(index)
+                .copied()
+                .flatten()
+                .filter(|_| active != Some(false));
+            let previous = self.live[index].requests_sent;
+            let counters = previous.zip(sent);
+            let recent_send = active == Some(true)
+                && snapshot.keep_observed
+                && counters.is_some_and(|(previous, current)| current > previous);
+            let counter_reset = counters.is_some_and(|(previous, current)| current < previous);
+            let evidence = if active != Some(false)
+                && (snapshot.journal_available
+                    || snapshot.passive_activity_available
+                    || sent.is_some())
+            {
+                (observed || recent_send)
+                    .then_some(wall.max(1))
+                    .or_else(|| {
+                        self.live[index].router_seen_at.filter(|seen| {
+                            snapshot.keep_observed
+                                && !counter_reset
+                                && (0..=180).contains(&wall.saturating_sub(*seen))
+                        })
                     })
-                })
             } else {
                 None
             };
             self.update_dns_evidence(index, active, evidence, true, snapshot.journal_available);
+            self.live[index].requests_sent = sent;
         }
         self.publish_recovery_services();
-        if snapshot.journal_available {
+        if snapshot.journal_available
+            || snapshot.passive_activity_available
+            || self.live.iter().any(|live| live.requests_sent.is_some())
+        {
             "known"
         } else {
             "activity_unknown"
@@ -41900,6 +41926,8 @@ mod tests {
             services: vec![resolver.clone()],
             active: vec![active],
             observed: vec![observed],
+            requests_sent: vec![],
+            passive_activity_available: false,
             journal_available,
             keep_observed: true,
         };
@@ -41952,12 +41980,56 @@ mod tests {
                 services: vec![],
                 active: vec![],
                 observed: vec![],
+                requests_sent: vec![],
+                passive_activity_available: false,
                 journal_available: true,
                 keep_observed: false,
             }),
             2186,
         );
         assert!(state.services.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_счётчики_отдельно_отличают_историю_новые_запросы_и_сброс() {
+        let services = [
+            "https://doh.example/dns-query",
+            "tls://dot.example",
+            "quic://doq.example",
+        ]
+        .map(|uri| r2o_core::dns_config::dns_uri_parse(uri, None).unwrap());
+        let snapshot = |counts: [u64; 3]| super::dns_inventory::Snapshot {
+            services: services.to_vec(),
+            active: vec![Some(true); 3],
+            observed: vec![false; 3],
+            requests_sent: counts.map(Some).to_vec(),
+            passive_activity_available: false,
+            journal_available: false,
+            keep_observed: true,
+        };
+        let mut state = super::R2oDnsServices::empty();
+        assert_eq!(state.refresh(Some(snapshot([4, 0, 7])), 2000), "known");
+        assert!(state.live.iter().all(|live| live.router_seen_at.is_none()));
+        assert_eq!(state.live[0].requests_sent, Some(4));
+        state.refresh(Some(snapshot([6, 8, 11])), 2030);
+        assert!(
+            state
+                .live
+                .iter()
+                .all(|live| live.router_seen_at == Some(2030))
+        );
+        state.refresh(Some(snapshot([6, 0, 11])), 2060);
+        assert_eq!(state.live[0].router_seen_at, Some(2030));
+        assert_eq!(state.live[1].router_seen_at, None);
+        assert_eq!(state.live[1].requests_sent, Some(0));
+        let mut uncertain = snapshot([6, 8, 11]);
+        uncertain.active = vec![None, Some(false), Some(true)];
+        state.refresh(Some(uncertain), 2070);
+        assert_eq!(state.live[0].requests_sent, Some(6));
+        assert_eq!(state.live[1].requests_sent, None);
+        state.refresh(None, 2090);
+        assert!(state.live.iter().all(|live| live.requests_sent.is_none()));
     }
 
     #[cfg(unix)]
@@ -41980,6 +42052,8 @@ mod tests {
                     services: vec![service],
                     active: vec![Some(true)],
                     observed: vec![true],
+                    requests_sent: vec![],
+                    passive_activity_available: false,
                     journal_available: true,
                     keep_observed: true,
                 }),
@@ -42081,6 +42155,8 @@ mod tests {
                         services: vec![service.clone()],
                         active: vec![Some(true)],
                         observed: vec![false],
+                        requests_sent: vec![],
+                        passive_activity_available: false,
                         journal_available: false,
                         keep_observed: true,
                     }),
@@ -42126,6 +42202,8 @@ mod tests {
                 services: vec![resolver],
                 active: vec![Some(true)],
                 observed: vec![true],
+                requests_sent: vec![],
+                passive_activity_available: false,
                 journal_available: true,
                 keep_observed: true,
             }),

@@ -177,6 +177,8 @@ pub struct DnsServiceLive {
     pub reason: String,
     /// Стенные секунды последнего подтверждённого обращения DNS-службы.
     pub router_seen_at: Option<i64>,
+    /// Накопленные отправки через маршрутизируемый слушатель DNS-прокси.
+    pub requests_sent: Option<u64>,
     pub upstream_active: Option<bool>,
     pub activity_tracked: bool,
     pub inventory_current: bool,
@@ -232,6 +234,7 @@ impl Default for DnsServiceLive {
             plan_applied_at: None,
             reason: String::new(),
             router_seen_at: None,
+            requests_sent: None,
             upstream_active: None,
             activity_tracked: false,
             inventory_current: false,
@@ -1422,11 +1425,15 @@ fn r2o_live_dns_services(
                 row["scope"] = json!("router");
                 row["configured"] = json!(state.inventory_current.then_some(true));
                 row["service_active"] = json!(state.upstream_active);
+                let observed = state.router_seen_at.is_some()
+                    || state.requests_sent.is_some_and(|count| count > 0);
                 row["usage_observed"] = json!(
-                    state.router_seen_at.is_some().then_some(true)
-                        .or_else(|| state.journal_current.then_some(false))
+                    observed.then_some(true).or_else(|| state.requests_sent.map(|_| false))
                 );
-                row["activity"] = json!(if state.router_seen_at.is_some() {
+                if let Some(sent) = state.requests_sent {
+                    row["requests_sent"] = json!(sent);
+                }
+                row["activity"] = json!(if observed {
                     "observed"
                 } else if state.upstream_active == Some(true) {
                     "active"
@@ -1486,7 +1493,7 @@ fn r2o_live_dns_services(
                 let fields = row.as_object_mut().expect("DNS connection object");
                 for key in [
                     "protocol", "host", "port", "sni", "path", "source", "scope",
-                    "configured", "service_active", "usage_observed", "router_seen_at",
+                    "configured", "service_active", "usage_observed", "requests_sent", "router_seen_at",
                 ] {
                     if let Some(value) = fields.remove(key) {
                         profile[key] = value;

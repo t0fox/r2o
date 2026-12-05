@@ -643,6 +643,17 @@ esac
   await evaluate("document.querySelector('#dns-protection-more summary').click()");
   assert.equal(await evaluate("document.querySelector('#dns-protection-more').open && document.querySelector('#dns-protection-extra .meta-chip').textContent === 'Недоступен'"), true);
   const dot = liveState.dns_services[0];
+  const counted = [[dot, 42], [liveState.dns_services[1], 17], [liveState.dns_services[3], 8]];
+  for (const [service, sent] of counted) {
+    service.requests_sent = sent;
+    service.usage_observed = true;
+  }
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await waitFor(() => evaluate(`[42, 17, 8].every(sent =>
+    [...document.querySelectorAll('#dns-protection .dns-service-diagnostics')]
+      .some(card => card.textContent.includes('ЗапросыОтправлено ' + sent)))`),
+  "счётчики запросов отображаются в карточках DoT, DoQ и DoH");
+  for (const [service] of counted) delete service.requests_sent;
   const dotV4 = dot.connections[0];
   const refusedResolver = liveState.dns_services[3];
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('#dns-protection-list > li')].slice(0, 2).map(card =>

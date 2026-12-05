@@ -1340,6 +1340,7 @@ fn normalize_dns_profiles(snapshot: &mut Value) {
                 "configured",
                 "service_active",
                 "usage_observed",
+                "requests_sent",
                 "router_seen_at",
             ] {
                 if let Some(value) = fields.remove(key) {
@@ -1393,8 +1394,17 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
                 && current["service_active"] != false
                 && row["service_active"] != false
             {
-                if row["usage_observed"] == true {
-                    current["usage_observed"] = json!(true);
+                if current["requests_sent"].as_u64().is_none() {
+                    if let Some(sent) = row["requests_sent"].as_u64() {
+                        current["requests_sent"] = json!(sent);
+                        current["usage_observed"] = json!(
+                            sent > 0
+                                || current["usage_observed"] == true
+                                || row["usage_observed"] == true
+                        );
+                    } else if row["usage_observed"] == true {
+                        current["usage_observed"] = json!(true);
+                    }
                 }
                 merge_dns_connections(current, row);
             }
