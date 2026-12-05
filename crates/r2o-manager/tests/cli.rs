@@ -193,18 +193,10 @@ fn update_mark_bad_previous_cli_records_runtime_failure_after_rollback() {
 
 #[test]
 fn router_config_default_panel_bind_default() {
-    let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../router/config.default");
-    let config = fs::read_to_string(defaults).unwrap();
-    let router_default =
-        include_str!("../../r2o-panel/tests/fixtures/d2o-panel-listen-default.txt")
-            .lines()
-            .find_map(|line| line.strip_prefix("PANEL_LISTEN="))
-            .unwrap();
-    assert!(
-        config
-            .lines()
-            .any(|line| line == format!("PANEL_LISTEN={router_default}"))
-    );
+    let panel_address = include_str!("../../../router/config.default")
+        .lines()
+        .find_map(|line| line.strip_prefix("PANEL_LISTEN="));
+    assert_eq!(panel_address, Some("127.0.0.1:8090"));
 }
 
 #[test]

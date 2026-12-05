@@ -137,7 +137,6 @@ fn create_cache(root: &Path, directory: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn archive_ram_directory(root: &Path) -> Option<PathBuf> {
-    use sha2::{Digest, Sha256};
     use std::os::fd::AsRawFd;
 
     let directory = Path::new("/tmp");
@@ -148,7 +147,20 @@ fn archive_ram_directory(root: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let digest = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    let name = root.as_os_str().as_encoded_bytes();
+    // На MIPS короткое имя каталога быстрее хешируется через sha2.
+    #[cfg(target_arch = "mips")]
+    let digest = {
+        use sha2::{Digest, Sha256};
+
+        format!("{:x}", Sha256::digest(name))
+    };
+    #[cfg(not(target_arch = "mips"))]
+    let digest = {
+        use ring::digest::{SHA256, digest};
+
+        crate::to_hex(digest(&SHA256, name).as_ref())
+    };
     Some(directory.join(format!("r2o-update-download-{digest}")))
 }
 

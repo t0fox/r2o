@@ -14,10 +14,10 @@ pub use update::{
 };
 
 use base64::Engine as _;
+use ring::digest::{Context, SHA256};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read};
@@ -284,7 +284,7 @@ pub fn verify_archive<R: Read>(reader: &mut R, expected: &str) -> Result<String,
     {
         return Err(VerifyError::InvalidDigest);
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut buffer = [0u8; 32 * 1024];
     loop {
         let count = reader.read(&mut buffer)?;
@@ -293,7 +293,7 @@ pub fn verify_archive<R: Read>(reader: &mut R, expected: &str) -> Result<String,
         }
         hasher.update(&buffer[..count]);
     }
-    let actual = to_hex(&hasher.finalize());
+    let actual = to_hex(hasher.finish().as_ref());
     if actual != expected {
         return Err(VerifyError::ArchiveDigestMismatch {
             expected: expected.to_owned(),
@@ -417,6 +417,7 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
     use std::io::Cursor;
 
     fn signed_manifest(archive: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

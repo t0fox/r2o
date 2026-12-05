@@ -1,9 +1,9 @@
 mod abi;
 mod rollback_archive;
 
-use super::{VerifyError, space, validate_token, verify_release_archive};
+use super::{VerifyError, space, to_hex, validate_token, verify_release_archive};
 use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -736,7 +736,7 @@ fn open_release_archive(path: &Path) -> Result<File, InstallError> {
 
 struct CheckedArchive<R> {
     reader: R,
-    digest: Option<Sha256>,
+    digest: Option<Context>,
     bytes: u64,
 }
 
@@ -744,7 +744,7 @@ impl<R: Read> CheckedArchive<R> {
     fn new(reader: R, recheck: bool) -> Self {
         Self {
             reader,
-            digest: recheck.then(Sha256::new),
+            digest: recheck.then(|| Context::new(&SHA256)),
             bytes: 0,
         }
     }
@@ -754,7 +754,7 @@ impl<R: Read> CheckedArchive<R> {
             return Ok(());
         }
         io::copy(&mut self, &mut io::sink())?;
-        let actual = format!("{:x}", self.digest.expect("внешний архив").finalize());
+        let actual = to_hex(self.digest.expect("внешний архив").finish().as_ref());
         if actual != expected {
             return Err(VerifyError::ArchiveDigestMismatch {
                 expected: expected.to_owned(),
