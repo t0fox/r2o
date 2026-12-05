@@ -265,6 +265,10 @@
 
   var DISCOVERY_QUEUED = "ожидает безопасного слота замера";
 
+  function displayBoxes(boxes) {
+    return list(boxes).filter(function (box) { return box.id !== "direct"; });
+  }
+
   function model(status, received, now) {
     var snap = (status && status.snapshot) || {};
     var k = (status && status.knowledge) || {};
@@ -278,7 +282,7 @@
       searches: searches, hunting: active.length,
       running: searches.filter(function (s) { return s.phase !== DISCOVERY_QUEUED; }),
       queued: searches.filter(function (s) { return s.phase === DISCOVERY_QUEUED; }),
-      groups: list(k.groups), boxes: list(k.boxes),
+      groups: list(k.groups), boxes: displayBoxes(k.boxes),
       mode: str(snap.mode) || "observe"
     };
 
@@ -3687,7 +3691,7 @@
     var changed = pageKey !== this.catalogKey;
     this.catalogKey = pageKey;
     var m = Object.assign({}, this.m, {
-      boxes: catalog.boxes.page ? list(catalog.boxes.page.boxes) : [],
+      boxes: catalog.boxes.page ? displayBoxes(catalog.boxes.page.boxes) : [],
       groups: catalog.groups.page ? list(catalog.groups.page.groups) : [],
       paged: true,
       groupsComplete: !!catalog.groups.page && !catalog.groups.cursor && !catalog.groups.page.next
