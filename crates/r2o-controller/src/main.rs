@@ -12078,30 +12078,39 @@ fn r2o_outcome_wall_time() -> u64 {
         .as_secs()
 }
 
-// One sample for ranking, then at most four pairs around candidate trials.
-const R2O_DISCOVERY_ROUTE_LOOKUPS: u8 = 9;
+// Одна проверка для ранжирования и до двух для каждой попытки Discovery.
+const R2O_DISCOVERY_ROUTE_LOOKUPS: usize = 1 + 2 * R2O_DISCOVERY_PROBE_CAP;
+const R2O_DISCOVERY_ROUTE_LOOKUP_TIME: std::time::Duration = std::time::Duration::from_millis(1800);
 
 #[derive(Default)]
-struct R2oDiscoveryRouteChecks(std::cell::Cell<u8>);
+struct R2oDiscoveryRouteChecks {
+    used: std::cell::Cell<usize>,
+    spent: std::cell::Cell<std::time::Duration>,
+    #[cfg(target_os = "linux")]
+    monitor: std::cell::RefCell<r2o_datapath::r2o_route::R2oRouteMonitor>,
+}
 
 impl R2oDiscoveryRouteChecks {
     fn sample(
         &self,
         lookup: impl FnOnce() -> Option<discovery_outcomes::ProbeScope>,
     ) -> Option<discovery_outcomes::ProbeScope> {
-        let used = self.0.get();
-        if used == R2O_DISCOVERY_ROUTE_LOOKUPS {
+        let used = self.used.get();
+        let spent = self.spent.get();
+        if used == R2O_DISCOVERY_ROUTE_LOOKUPS || spent >= R2O_DISCOVERY_ROUTE_LOOKUP_TIME {
             return None;
         }
-        self.0.set(used + 1);
+        self.used.set(used + 1);
         let started = std::time::Instant::now();
         let scope = lookup();
+        let elapsed = started.elapsed();
+        self.spent.set(spent.saturating_add(elapsed));
         if std::env::var_os("R2O_DEBUG_APPLIED").is_some() {
             eprintln!(
                 "R2O_DEBUG_APPLIED route_lookup={} scope_known={} elapsed_us={}",
                 used + 1,
                 scope.is_some(),
-                started.elapsed().as_micros(),
+                elapsed.as_micros(),
             );
         }
         scope
@@ -12114,6 +12123,21 @@ impl R2oDiscoveryRouteChecks {
     ) -> Option<discovery_outcomes::ProbeScope> {
         before.filter(|scope| self.sample(lookup) == Some(*scope))
     }
+
+    fn lookup(
+        &self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        mark: Option<u32>,
+    ) -> Option<discovery_outcomes::ProbeScope> {
+        #[cfg(target_os = "linux")]
+        {
+            r2o_local_probe_scope_with_monitor(target, mark, &mut self.monitor.borrow_mut())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            r2o_local_probe_scope(target, mark)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -12121,10 +12145,22 @@ fn r2o_local_probe_scope(
     target: &r2o_controller::discovery::DiscoveryTarget,
     mark: Option<u32>,
 ) -> Option<discovery_outcomes::ProbeScope> {
+    r2o_local_probe_scope_with_monitor(
+        target,
+        mark,
+        &mut r2o_datapath::r2o_route::R2oRouteMonitor::default(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn r2o_local_probe_scope_with_monitor(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    mark: Option<u32>,
+    monitor: &mut r2o_datapath::r2o_route::R2oRouteMonitor,
+) -> Option<discovery_outcomes::ProbeScope> {
     let destination = target.endpoint.parse::<std::net::SocketAddr>().ok()?;
     let mark = r2o_candidate_confirmation_mark(mark).unwrap_or(0x2d);
-    let (interface, gateway, source) = r2o_datapath::r2o_route::R2oRouteMonitor::default()
-        .r2o_local_probe_route(destination.ip(), mark)?;
+    let (interface, gateway, source) = monitor.r2o_local_probe_route(destination.ip(), mark)?;
     Some(discovery_outcomes::ProbeScope {
         path: r2o_datapath::r2o_route::r2o_probe_route_key(mark, &interface, gateway, source),
         port: destination.port(),
@@ -21689,7 +21725,7 @@ impl DiscoveryWorker {
                 ordinary_tls.then_some(TlsEvidenceMode::Plain)
             };
             let route_checks = R2oDiscoveryRouteChecks::default();
-            let lookup_route = || r2o_local_probe_scope(&target, confirm_mark);
+            let lookup_route = || route_checks.lookup(&target, confirm_mark);
             let grease_route = || {
                 lookup_route().map(|scope| discovery_outcomes::ProbeScope {
                     shape: discovery_outcomes::GREASE_HISTORY_SHAPE,
@@ -63098,10 +63134,88 @@ mod tests {
         let unknown = checks.sample(|| None);
         assert_eq!(checks.confirm(unknown, || panic!("unknown path")), None);
         assert_eq!(checks.sample(|| Some(scope)), Some(scope));
+        for _ in checks.used.get()..super::R2O_DISCOVERY_ROUTE_LOOKUPS {
+            assert_eq!(checks.sample(|| Some(scope)), Some(scope));
+        }
         assert_eq!(
             checks.confirm(Some(scope), || panic!("lookup budget reached")),
             None
         );
+        let checks = super::R2oDiscoveryRouteChecks::default();
+        checks.spent.set(super::R2O_DISCOVERY_ROUTE_LOOKUP_TIME);
+        assert_eq!(checks.sample(|| panic!("истёк бюджет времени")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_fallback_result_keeps_its_route_and_precedes_cold_candidates() {
+        use super::discovery_outcomes::{Completion, Observation, Outcomes, ProbeScope};
+        use r2o_controller::discovery::{DiscoveryTarget, generated_recipe::GeneratedRecipe};
+        use r2o_controller::r2o_fallback::FallbackQueue;
+
+        let context = super::control::TCP_PROFILE_TS;
+        let target = DiscoveryTarget {
+            host: "video.example.com".into(),
+            endpoint: "198.51.100.10:443".into(),
+            shape: SHAPE_MODERN,
+            family: 4,
+            tcp_profile: context,
+        };
+        let scope = ProbeScope {
+            path: [7; 16],
+            port: 443,
+            family: target.family,
+            shape: target.shape,
+            profile: context,
+        };
+        let checks = super::R2oDiscoveryRouteChecks::default();
+        checks.sample(|| Some(scope));
+        let mut queue = FallbackQueue::new_owned_search();
+        for _ in 0..20 {
+            queue.next_candidate(scope.shape, 1500).unwrap();
+            checks.sample(|| Some(scope));
+        }
+        let (arm, text) = queue.next_candidate(scope.shape, 1500).unwrap();
+        let descriptor =
+            GeneratedRecipe::tcp_queue(arm, super::PlanFamily::classify(&text)).unwrap();
+        let observation = Observation {
+            scope: checks.confirm(checks.sample(|| Some(scope)), || Some(scope)),
+            plan: 0,
+            program: 0,
+            target: 0,
+            evidence: super::Evidence::new(super::ResultKind::Application, true, true),
+            probes: 1,
+            elapsed: std::time::Duration::from_secs(1),
+        };
+        let mut outcomes = Outcomes::default();
+        Completion::for_candidate(
+            observation,
+            "00000000000000000000000000000000",
+            &text,
+            &target,
+            super::r2o_plan_wire_shape(target.shape, Some(true)),
+        )
+        .with_recipe(Some(
+            r2o_controller::discovery::plan_model::PlanParameters::from_generated(descriptor),
+        ))
+        .commit(&mut outcomes, 100);
+
+        let mut next = FallbackQueue::new_owned_search();
+        let wrong_profile = ProbeScope {
+            profile: super::control::TCP_PROFILE_NO_TS,
+            ..scope
+        };
+        assert!(
+            outcomes
+                .preferred_generated_with(Some(wrong_profile), 11, 101, Some)
+                .is_err()
+        );
+        let (_, selected) = outcomes
+            .preferred_generated_with(Some(scope), 11, 101, |recipe| {
+                next.prefer(recipe.generated()?, scope.shape, 1500)
+            })
+            .unwrap();
+        assert_eq!(selected, text);
     }
 
     #[cfg(unix)]
