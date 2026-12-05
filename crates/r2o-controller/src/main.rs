@@ -6148,6 +6148,43 @@ struct R2oDiscoverySuspectSignal {
 }
 
 #[cfg(unix)]
+fn r2o_same_suspect_scope(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    requested: &r2o_controller::discovery::DiscoveryTarget,
+) -> bool {
+    // Уточнение формы ECH GREASE не меняет путь и TCP-профиль исходного потока.
+    // Другой адрес или профиль требует своей приметы.
+    target.host == requested.host
+        && target.family == requested.family
+        && target.endpoint == requested.endpoint
+        && target.tcp_profile() == requested.tcp_profile()
+        && (r2o_core::control::r2o_link_shape_tcp_base(target.shape)
+            == r2o_core::control::r2o_link_shape_tcp_base(requested.shape)
+            || target.shape == SHAPE_MODERN && r2o_is_ech_shape(requested.shape))
+}
+
+#[cfg(unix)]
+fn r2o_discovery_suspect_fingerprint(
+    fingerprints: &HashMap<
+        r2o_controller::discovery::DiscoveryTarget,
+        r2o_controller::catalog::Fingerprint,
+    >,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    requested: &r2o_controller::discovery::DiscoveryTarget,
+) -> Option<r2o_controller::catalog::Fingerprint> {
+    let mut observed = fingerprints.get(target).cloned();
+    if target != requested
+        && r2o_same_suspect_scope(target, requested)
+        && let Some(original) = fingerprints.get(requested)
+    {
+        observed
+            .get_or_insert_with(r2o_controller::catalog::Fingerprint::default)
+            .merge_observed(original);
+    }
+    observed
+}
+
+#[cfg(unix)]
 fn r2o_discovery_volume_bucket(volume_kb: i32) -> i32 {
     if volume_kb <= 0 {
         return 0;
@@ -20994,6 +21031,7 @@ impl DiscoveryWorker {
         >::new()));
         let runner_suspect_fingerprints = Arc::clone(&suspect_fingerprints);
         let runner: Arc<R2oDiscoveryRunner> = Arc::new(move |target, trigger_planned, cancel| {
+            let requested_target = target.clone();
             // C `detect/classify.c` резолвит host перед пробами. Событие
             // ctlprobe может нести unspecified server IP (`0.0.0.0`/`::`);
             // без резолва R2O отвергал такую цель как localhost и не открывал
@@ -22254,12 +22292,14 @@ group_block_proven: false,
                 }
                 return outcome;
             }
-            let suspect_fingerprint = runner_suspect_fingerprints
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&target)
-                .cloned()
-                .unwrap_or_default();
+            let suspect_fingerprint = r2o_discovery_suspect_fingerprint(
+                &runner_suspect_fingerprints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &target,
+                &requested_target,
+            )
+            .unwrap_or_default();
             let mut discovery_tried = own_tried.clone();
             let mut discovery_candidate_probes = full_counts.candidates;
             if !direct_http_pending
@@ -26648,6 +26688,23 @@ group_block_proven: false,
             for target in &mut self.seen_order {
                 if *target == work.requested_target {
                     *target = outcome.target.clone();
+                }
+            }
+            if r2o_same_suspect_scope(&outcome.target, &work.requested_target) {
+                let mut fingerprints = self
+                    .suspect_fingerprints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(original) = fingerprints.remove(&work.requested_target) {
+                    fingerprints
+                        .entry(outcome.target.clone())
+                        .or_default()
+                        .merge_observed(&original);
+                    self.suspect_fingerprint_order.retain(|target| {
+                        target != &work.requested_target && target != &outcome.target
+                    });
+                    self.suspect_fingerprint_order
+                        .push_back(outcome.target.clone());
                 }
             }
         }
@@ -63956,6 +64013,41 @@ mod tests {
         assert_eq!(signal.tos, 0x88);
         assert_eq!(signal.ipid, 54321);
         assert_eq!(signal.seen, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn примета_сохраняется_при_уточнении_формы_того_же_потока() {
+        let requested = r2o_controller::discovery::DiscoveryTarget {
+            host: "video.example".into(),
+            endpoint: "192.0.2.10:443".into(),
+            family: 4,
+            shape: super::control::SHAPE_ECH_TS,
+            tcp_profile: 0,
+        };
+        let fingerprint = r2o_controller::catalog::Fingerprint {
+            method: r2o_controller::catalog::FINGERPRINT_METHOD,
+            signals: vec![super::r2o_discovery_suspect_signal(1, 127, 61, 0x88, 123).fingerprint],
+        };
+        let fingerprints =
+            std::collections::HashMap::from([(requested.clone(), fingerprint.clone())]);
+        let mut measured = requested.clone();
+        assert!(r2o_controller::discovery::regrade_ech_grease(&mut measured));
+        assert_eq!(
+            super::r2o_discovery_suspect_fingerprint(&fingerprints, &measured, &requested),
+            Some(fingerprint)
+        );
+        measured.tcp_profile = super::control::TCP_PROFILE_NO_TS;
+        assert!(
+            super::r2o_discovery_suspect_fingerprint(&fingerprints, &measured, &requested)
+                .is_none()
+        );
+        measured.tcp_profile = super::control::TCP_PROFILE_TS;
+        measured.endpoint = "192.0.2.11:443".into();
+        assert!(
+            super::r2o_discovery_suspect_fingerprint(&fingerprints, &measured, &requested)
+                .is_none()
+        );
     }
 
     #[cfg(unix)]

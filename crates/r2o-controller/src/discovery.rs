@@ -41,6 +41,7 @@ pub fn regrade_ech_grease(target: &mut DiscoveryTarget) -> bool {
     if !is_ech_shape(target.shape) {
         return false;
     }
+    target.tcp_profile = target.tcp_profile();
     target.shape = SHAPE_MODERN;
     true
 }
