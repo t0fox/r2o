@@ -2508,7 +2508,7 @@ mod tests {
         assert!(signal_human(&signal).contains("Источник сброса не установлен"));
         assert!(signal_human(&signal).contains("до ServerHello"));
         signal.rst_peer_mismatch = true;
-        assert!(signal_human(&signal).contains("защита отметила подозрительный TTL"));
+        assert!(signal_human(&signal).contains("Защита отметила подозрительный TTL"));
         assert!(signal_human(&signal).contains("разность с сервером +52"));
         signal.ttl_delta = i32::from(signal.ttl);
         assert!(!signal_human(&signal).contains("разность с сервером"));
