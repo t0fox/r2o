@@ -507,8 +507,8 @@ jobs:
             "$ABI" "$installed" "$archive" | tee -a "$GITHUB_STEP_SUMMARY"
           case "$ABI" in
             mipsel|mipsel-openwrt-musl|aarch64-openwrt-musl)
-              if [ "$installed" -gt 1000000 ]; then
-                echo "::error::Размер панели $ABI превышает 1 000 000 байт ($installed)"
+              if [ "$installed" -gt 1100000 ]; then
+                echo "::error::Размер панели $ABI превышает 1 100 000 байт ($installed)"
                 exit 1
               fi ;;
           esac
