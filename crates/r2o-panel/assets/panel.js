@@ -4261,23 +4261,14 @@
       protos[shapeLabel(bd.shape, bd.transport)] = true;
       if (bd.family === 6) v6 = true;
       if (bd.recheck) recheck++;
-      if (bd.kind !== "direct" && bd.kind !== "initial" && bd.enabled === false) off++;
+      if (bd.enabled === false) off++;
     });
     return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
   }
 
   function boxEvidenceLabel(box) {
     var signals = list(box.signals);
-    if (signals.length) {
-      if (box.id === "box-без-приметы") return "Наблюдения отдельных замеров";
-      return str(signals[0].human) || str(signals[0].kind);
-    }
-    if (box.id === "direct") return "Проверенные прямые подключения";
-    if (box.id === "voice-discord-ip-discovery") return "Подтверждённый обмен Discord IP Discovery";
-    if (list(box.bindings).some(function (binding) { return binding.kind === "initial"; })) {
-      return "Проверенные начальные подключения";
-    }
-    return "Приметы не записаны";
+    return signals.length ? (str(signals[0].human) || str(signals[0].kind)) : "приметы не записаны";
   }
 
   function catalogGlyph(doc, className, symbol) {
@@ -4298,7 +4289,6 @@
     var sigs = list(b.signals);
     var first = boxEvidenceLabel(b);
     var allBindings = list(b.bindings);
-    var hasInitial = allBindings.some(function (binding) { return binding.kind === "initial"; });
     var facts = boxFacts(allBindings);
     var nPlans = list(b.plans).length;
 
@@ -4336,11 +4326,7 @@
     if (dates.length) aside.appendChild(el(doc, "p", "box-dates", dates.join(" · ")));
 
     var sigWrap = el(doc, "div");
-    var measuredBehaviour = hasInitial || b.id === "direct" || b.id === "voice-discord-ip-discovery";
-    var earlierObservations = sigs.length && b.id === "box-без-приметы";
-    var behaviorTitle = earlierObservations ? "Наблюдения отдельных замеров" :
-      (sigs.length || !measuredBehaviour ? "Поведение" : "Что проверено");
-    sigWrap.appendChild(el(doc, "h4", "", behaviorTitle));
+    sigWrap.appendChild(el(doc, "h4", "", "Поведение"));
     if (sigs.length) {
       var sl = el(doc, "ul", "signal-list");
       sigs.forEach(function (s) {
@@ -4349,13 +4335,6 @@
         sl.appendChild(li);
       });
       sigWrap.appendChild(sl);
-    } else if (hasInitial) {
-      sigWrap.appendChild(el(doc, "p", "box-dates",
-        "Discovery получил полный HTTPS-ответ и подтвердил исполнение временного плана. Ниже указаны адрес и профиль каждой проверки."));
-    } else if (b.id === "direct") {
-      sigWrap.appendChild(el(doc, "p", "box-dates", "Серверы ответили по HTTPS при прямом подключении."));
-    } else if (b.id === "voice-discord-ip-discovery") {
-      sigWrap.appendChild(el(doc, "p", "box-dates", "Обмен Discord IP Discovery проверен отдельно для каждого IP-адреса и UDP-порта."));
     } else {
       sigWrap.appendChild(el(doc, "p", "box-dates", "Приметы не записаны"));
     }
@@ -4366,11 +4345,6 @@
     var plans = el(doc, "div", "plans");
     list(b.plans).forEach(function (p, pi) {
       var confirmed = allBindings.filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
-      var initialChecks = confirmed.reduce(function (sum, binding) {
-        return binding.kind === "initial" ? sum + (num(binding.successes) || 0) : sum;
-      }, 0);
-      var planWins = num(p.successes) || 0;
-      var checks = initialChecks ? count(initialChecks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS") : "";
       var d = el(doc, "details", "plan panel-disclosure");
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
@@ -4382,7 +4356,7 @@
       add(sum,
         tag(doc, str(p.proto).toUpperCase() || "—"),
         el(doc, "span", "plan-gist", gist),
-        el(doc, "span", "plan-wins", planWins || !checks ? count(planWins, "успех", "успеха", "успехов") : checks));
+        el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
       var planText = str(p.text).replace(/d2k-plan/g, "r2o-plan");
       var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);
       pre.tabIndex = 0;
@@ -4390,7 +4364,6 @@
       var explanation = planExplanation(doc, p.text);
       if (explanation && confirmed.length) {
         explanation.appendChild(el(doc, "p", "plan-proof", "Цели с подтверждением: " + confirmed.length));
-        if (checks && planWins) explanation.appendChild(el(doc, "p", "plan-proof", checks));
       }
       add(d, sum, explanation, pre);
       plans.appendChild(d);
@@ -4422,33 +4395,20 @@
         var bd = v.bd;
         var tr = el(doc, "tr");
         tr.setAttribute("role", "row");
-        var direct = bd.kind === "direct";
-        var initial = bd.kind === "initial";
-        var checked = direct || initial;
-        tr.setAttribute("data-enabled", String(checked || bd.enabled !== false));
+        tr.setAttribute("data-enabled", String(bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
-        if (bd.kind === "addr") {
-          var addressDetail = bd.port ? ((bd.transport === 17 ? "UDP-порт " : "TCP-порт ") + bd.port) : "адрес";
-          t.appendChild(el(doc, "small", "", addressDetail));
-        }
-        if (bd.measured_endpoint) {
-          var profile = bd.tcp_profile === 2 ? " · TCP с TS" : bd.tcp_profile === 1 ? " · TCP без TS" : "";
-          t.appendChild(el(doc, "small", "", str(bd.measured_endpoint) + profile));
-        }
+        if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
-        add(lv, tag(doc, str(bd.level_name) || "не измерено", direct || (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
-        if (initial && !bd.recheck && (bd.tcp_profile === 1 || bd.tcp_profile === 2)) {
-          add(lv, " ", tag(doc, "Резерв для этого адреса", "mute"));
-        }
+        add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
-        if (!checked && bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
+        if (bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
         var nw = num(bd.successes) || 0;
-        var wins = el(doc, "td", "n c-wins", direct ? "—" : String(nw));
+        var wins = el(doc, "td", "n c-wins", String(nw));
         var c = parseTime(bd.confirmed);
         var when = el(doc, "td", "n c-when", c ? ago(now - c) : "—");
         if (c) when.title = localTime(c);
-        proto.setAttribute("data-tail", (direct ? "" : count(nw, "успех", "успеха", "успехов") + " · ") + (c ? ago(now - c) : "время неизвестно"));
+        proto.setAttribute("data-tail", count(nw, "успех", "успеха", "успехов") + " · " + (c ? ago(now - c) : "время неизвестно"));
         [t, proto, lv, wins, when].forEach(function (cell) { cell.setAttribute("role", "cell"); });
         add(tr, t, proto, lv, wins, when);
         tb.appendChild(tr);
