@@ -708,12 +708,10 @@
       });
     });
     m.boxes.forEach(function (box, index) {
-      var sigs = list(box.signals);
-      var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
       out.push({
         kind: "box", route: "boxes", boxId: str(box.id),
         title: "Коробка " + (index + 1) + " · " + str(box.id),
-        meta: first + " · " + count(list(box.bindings).length, "цель", "цели", "целей"),
+        meta: boxEvidenceLabel(box) + " · " + count(list(box.bindings).length, "цель", "цели", "целей"),
         icon: "i-boxes"
       });
     });
@@ -4256,6 +4254,16 @@
     return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
   }
 
+  function boxEvidenceLabel(box) {
+    var signals = list(box.signals);
+    if (signals.length) return str(signals[0].human) || str(signals[0].kind);
+    if (box.id === "direct") return "Проверенные прямые подключения";
+    if (list(box.bindings).some(function (binding) { return binding.kind === "initial"; })) {
+      return "Проверенные начальные подключения";
+    }
+    return "Приметы не записаны";
+  }
+
   function catalogGlyph(doc, className, symbol) {
     var glyph = el(doc, "span", className);
     glyph.setAttribute("aria-hidden", "true");
@@ -4272,9 +4280,10 @@
     card.setAttribute("data-flip-id", "box:" + str(b.id));
     if (this.filter) card.open = true;
     var sigs = list(b.signals);
-    var first = b.id === "direct" ? "Проверенные прямые подключения"
-      : sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
-    var facts = boxFacts(list(b.bindings));
+    var first = boxEvidenceLabel(b);
+    var allBindings = list(b.bindings);
+    var hasInitial = allBindings.some(function (binding) { return binding.kind === "initial"; });
+    var facts = boxFacts(allBindings);
     var nPlans = list(b.plans).length;
 
     var summary = el(doc, "summary", "box-summary");
@@ -4311,7 +4320,8 @@
     if (dates.length) aside.appendChild(el(doc, "p", "box-dates", dates.join(" · ")));
 
     var sigWrap = el(doc, "div");
-    sigWrap.appendChild(el(doc, "h4", "", "Поведение"));
+    var measuredHttps = hasInitial || b.id === "direct";
+    sigWrap.appendChild(el(doc, "h4", "", sigs.length || !measuredHttps ? "Поведение" : "Что проверено"));
     if (sigs.length) {
       var sl = el(doc, "ul", "signal-list");
       sigs.forEach(function (s) {
@@ -4320,6 +4330,11 @@
         sl.appendChild(li);
       });
       sigWrap.appendChild(sl);
+    } else if (hasInitial) {
+      sigWrap.appendChild(el(doc, "p", "box-dates",
+        "Discovery получил полный HTTPS-ответ и подтвердил исполнение временного плана. Ниже указаны адрес и профиль каждой проверки."));
+    } else if (b.id === "direct") {
+      sigWrap.appendChild(el(doc, "p", "box-dates", "Серверы ответили по HTTPS при прямом подключении."));
     } else {
       sigWrap.appendChild(el(doc, "p", "box-dates", "Приметы не записаны"));
     }
@@ -4329,6 +4344,12 @@
     plansWrap.appendChild(el(doc, "h4", "", "Планы"));
     var plans = el(doc, "div", "plans");
     list(b.plans).forEach(function (p, pi) {
+      var confirmed = allBindings.filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
+      var initialChecks = confirmed.reduce(function (sum, binding) {
+        return binding.kind === "initial" ? sum + (num(binding.successes) || 0) : sum;
+      }, 0);
+      var planWins = num(p.successes) || 0;
+      var checks = initialChecks ? count(initialChecks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS") : "";
       var d = el(doc, "details", "plan panel-disclosure");
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
@@ -4340,15 +4361,15 @@
       add(sum,
         tag(doc, str(p.proto).toUpperCase() || "—"),
         el(doc, "span", "plan-gist", gist),
-        el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
+        el(doc, "span", "plan-wins", planWins || !checks ? count(planWins, "успех", "успеха", "успехов") : checks));
       var planText = str(p.text).replace(/d2k-plan/g, "r2o-plan");
       var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);
       pre.tabIndex = 0;
       pre.setAttribute("aria-label", "Текст плана " + (str(p.id) || String(pi + 1)));
       var explanation = planExplanation(doc, p.text);
-      var confirmed = list(b.bindings).filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
       if (explanation && confirmed.length) {
         explanation.appendChild(el(doc, "p", "plan-proof", "Цели с подтверждением: " + confirmed.length));
+        if (checks && planWins) explanation.appendChild(el(doc, "p", "plan-proof", checks));
       }
       add(d, sum, explanation, pre);
       plans.appendChild(d);
@@ -4381,14 +4402,19 @@
         var tr = el(doc, "tr");
         tr.setAttribute("role", "row");
         var direct = bd.kind === "direct";
-        var checked = direct || bd.kind === "initial";
+        var initial = bd.kind === "initial";
+        var checked = direct || initial;
         tr.setAttribute("data-enabled", String(checked || bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
-        if (bd.measured_endpoint) t.appendChild(el(doc, "small", "", str(bd.measured_endpoint)));
+        if (bd.measured_endpoint) {
+          var profile = bd.tcp_profile === 2 ? " · TCP с TS" : bd.tcp_profile === 1 ? " · TCP без TS" : "";
+          t.appendChild(el(doc, "small", "", str(bd.measured_endpoint) + profile));
+        }
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", direct || (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
+        if (initial) add(lv, " ", tag(doc, "Временный план", "mute"));
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
         if (!checked && bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
         var nw = num(bd.successes) || 0;
