@@ -92,3 +92,69 @@ fn rejects_packet_larger_than_the_websocket_frame_limit() {
         "отказ должен быть виден bridge и DC discovery"
     );
 }
+
+#[test]
+fn зашифрованные_кадры_совпадают_при_разных_границах_чтения() {
+    for proto in [
+        ProtoTag::Abridged,
+        ProtoTag::Intermediate,
+        ProtoTag::PaddedIntermediate,
+    ] {
+        let init = generate_relay_init(proto, 2);
+        let mut plaintext = Vec::new();
+        let mut ends = Vec::new();
+        for size in [4usize, 28, 512, 16_396, 12] {
+            match proto {
+                ProtoTag::Abridged if size / 4 < 0x7f => plaintext.push((size / 4) as u8),
+                ProtoTag::Abridged => {
+                    plaintext.push(0xff);
+                    plaintext.extend_from_slice(&((size / 4) as u32).to_le_bytes()[..3]);
+                }
+                ProtoTag::Intermediate | ProtoTag::PaddedIntermediate => {
+                    plaintext.extend_from_slice(&(size as u32).to_le_bytes());
+                }
+            }
+            plaintext.resize(plaintext.len() + size, size as u8);
+            ends.push(plaintext.len());
+        }
+
+        let (mut client_cipher, _) = crate::transparent::direct_stream_ciphers(&init);
+        client_cipher.apply_keystream(&mut plaintext);
+
+        for chunk_size in [1, 2, 3, 5, 15, 16, 17, 16 * 1024, plaintext.len()] {
+            let mut splitter = ObfuscatedSplitter::new(proto, &init);
+            let frames: Vec<_> = plaintext
+                .chunks(chunk_size)
+                .flat_map(|chunk| splitter.split(chunk))
+                .collect();
+            assert_eq!(frames.len(), ends.len());
+            let mut start = 0;
+            for (frame, &end) in frames.iter().zip(&ends) {
+                assert_eq!(frame, &plaintext[start..end]);
+                start = end;
+            }
+            assert!(splitter.error().is_none());
+            assert!(splitter.flush().is_empty());
+        }
+    }
+}
+
+#[test]
+fn зашифрованный_поток_сохраняет_правила_нулевой_длины_и_лимита() {
+    let init = generate_relay_init(ProtoTag::Intermediate, 2);
+    let (mut cipher, _) = crate::transparent::direct_stream_ciphers(&init);
+    let mut stream = [0, 0, 0, 0, 21, 22, 23, 24];
+    cipher.apply_keystream(&mut stream);
+    let mut splitter = ObfuscatedSplitter::new(ProtoTag::Intermediate, &init);
+    assert!(splitter.split(&stream[..3]).is_empty());
+    assert_eq!(splitter.split(&stream[3..6]), vec![stream[..6].to_vec()]);
+    assert_eq!(splitter.split(&stream[6..]), vec![stream[6..].to_vec()]);
+
+    let (mut cipher, _) = crate::transparent::direct_stream_ciphers(&init);
+    let mut stream = (MAX_PACKET_BYTES as u32).to_le_bytes();
+    cipher.apply_keystream(&mut stream);
+    let mut splitter = ObfuscatedSplitter::new(ProtoTag::Intermediate, &init);
+    assert!(splitter.split(&stream).is_empty());
+    assert!(splitter.error().is_some());
+    assert!(splitter.flush().is_empty());
+}
