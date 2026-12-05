@@ -2941,7 +2941,7 @@ mod tests {
                     ..Binding::default()
                 },
                 endpoint,
-                "r2o-plan 1 11\nproto tcp tls\nsplit payload_start +1\n",
+                "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +1\n",
                 None,
             )
             .unwrap();
