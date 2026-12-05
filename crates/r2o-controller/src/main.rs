@@ -2383,7 +2383,7 @@ fn serve_catalog(
     drop(catalog_lock);
     println!(
         "каталог загружен: команд {}, пропущено неподдерживаемых {}; применение идёт порциями; {}",
-        compiled.commands.len(),
+        compiled.commands.len() - compiled.cleanup_count,
         compiled.skipped,
         if discover {
             "наблюдение и автопоиск активны"
@@ -4114,20 +4114,11 @@ impl R2oDnsHealth {
 
 #[cfg(unix)]
 #[derive(Debug)]
-enum CatalogInstallOp {
-    Command(usize),
-    CleanupName {
-        host: CatalogTarget,
-        command: Vec<u8>,
-    },
-}
-
-#[cfg(unix)]
-#[derive(Debug)]
 struct CompiledCatalog {
-    commands: Vec<(CatalogTarget, CatalogFrame)>,
-    install_order: Vec<CatalogInstallOp>,
+    commands: VecDeque<PendingCatalogSyncCommand>,
+    area_start: usize,
     group_commands: Vec<(usize, r2o_controller::live::LiveGroupKey)>,
+    cleanup_count: usize,
     skipped: usize,
     tcp_stall_budgets: Vec<u16>,
     preparation: CatalogPreparation,
@@ -4726,8 +4717,8 @@ fn catalog_commands_with_send_cap(
 ) -> Result<CompiledCatalog, Box<dyn Error>> {
     let preparation_started = std::time::Instant::now();
     let mut plan_compilations = 0;
-    let mut commands = Vec::new();
-    let mut install_order = Vec::new();
+    let mut commands = VecDeque::new();
+    let mut cleanup_count = 0;
     let mut group_commands = Vec::new();
     let mut skipped = 0_usize;
     let mut binding_scopes = r2o_catalog_binding_index(catalog);
@@ -4787,8 +4778,10 @@ fn catalog_commands_with_send_cap(
                             .ok()
                     });
                 if let Some(command) = command {
-                    commands.push((binding.target.clone(), command.into()));
-                    install_order.push(CatalogInstallOp::Command(commands.len() - 1));
+                    commands.push_back(PendingCatalogSyncCommand::new(
+                        binding.target.clone(),
+                        command.into(),
+                    ));
                 } else {
                     skipped += 1;
                 }
@@ -4857,8 +4850,10 @@ fn catalog_commands_with_send_cap(
                     skipped += 1;
                     return;
                 };
-                commands.push((binding.target.clone(), command));
-                install_order.push(CatalogInstallOp::Command(commands.len() - 1));
+                commands.push_back(PendingCatalogSyncCommand::new(
+                    binding.target.clone(),
+                    command,
+                ));
                 return;
             }
             if binding.kind != "name" {
@@ -4921,10 +4916,11 @@ fn catalog_commands_with_send_cap(
                     ),
                     r2o_catalog_binding_family(binding),
                 ) {
-                    install_order.push(CatalogInstallOp::CleanupName {
-                        host: binding.target.clone(),
-                        command: delete,
-                    });
+                    commands.push_back(PendingCatalogSyncCommand::new(
+                        binding.target.clone(),
+                        delete.into(),
+                    ));
+                    cleanup_count += 1;
                 }
                 skipped += 1;
                 return;
@@ -4939,10 +4935,14 @@ fn catalog_commands_with_send_cap(
                 skipped += 1;
                 return;
             };
-            commands.push((binding.target.clone(), command));
-            install_order.push(CatalogInstallOp::Command(commands.len() - 1));
+            commands.push_back(PendingCatalogSyncCommand::new(
+                binding.target.clone(),
+                command,
+            ));
         });
     }
+    drop(binding_scopes);
+    let area_start = commands.len();
     // Сохраняем порядок выбора. Уже проверенная негодная привязка
     // перестаёт скрывать более старые привязки.
     let catalog_changed = !unfit.is_empty();
@@ -5114,19 +5114,18 @@ fn catalog_commands_with_send_cap(
             bypass_commands.push((format!("исключение {}", observation.name), command));
         }
         for (host, command) in bypass_commands {
-            commands.push((host.into(), command.into()));
-            install_order.push(CatalogInstallOp::Command(commands.len() - 1));
+            commands.push_back(PendingCatalogSyncCommand::new(host.into(), command.into()));
         }
         for (host, command, key) in suffix_commands {
             group_commands.push((commands.len(), key));
-            commands.push((host.into(), command.into()));
-            install_order.push(CatalogInstallOp::Command(commands.len() - 1));
+            commands.push_back(PendingCatalogSyncCommand::new(host.into(), command.into()));
         }
     }
     Ok(CompiledCatalog {
         commands,
-        install_order,
+        area_start,
         group_commands,
+        cleanup_count,
         skipped,
         tcp_stall_budgets: r2o_tcp_stall_budgets(catalog),
         preparation: CatalogPreparation {
@@ -6562,21 +6561,26 @@ fn select_sibling_recovery_candidates(
 }
 
 #[cfg(unix)]
+#[derive(Debug)]
 struct PendingCatalogSyncCommand {
     host: CatalogTarget,
     command: CatalogFrame,
-    kind: CatalogSyncCommandKind,
+    area: Option<Box<CatalogSyncAreaCommand>>,
 }
 
 #[cfg(unix)]
-enum CatalogSyncCommandKind {
-    Chunked,
-    Other,
-    Area(Box<CatalogSyncAreaCommand>),
-    StallBudgets(Vec<u16>),
+impl PendingCatalogSyncCommand {
+    fn new(host: CatalogTarget, command: CatalogFrame) -> Self {
+        Self {
+            host,
+            command,
+            area: None,
+        }
+    }
 }
 
 #[cfg(unix)]
+#[derive(Debug)]
 struct CatalogSyncAreaCommand {
     expected: u16,
     id: [u8; 16],
@@ -6716,6 +6720,7 @@ struct CatalogSyncCursor {
     pending: VecDeque<PendingCatalogSyncCommand>,
     pending_area_ack: Option<PendingCatalogAreaAck>,
     binding: Option<PendingCatalogBindingAck>,
+    pending_stall_budgets: Option<Vec<u16>>,
     sent: usize,
     skipped: usize,
     areas_failed: bool,
@@ -6931,7 +6936,7 @@ fn catalog_area_queue_stale_deletes(
         pending.push_back(PendingCatalogSyncCommand {
             host: (&key.name).into(),
             command: command.into(),
-            kind: CatalogSyncCommandKind::Area(Box::new(CatalogSyncAreaCommand {
+            area: Some(Box::new(CatalogSyncAreaCommand {
                 expected,
                 id: area_id,
                 action: CatalogAreaAction::Delete(key),
@@ -6981,121 +6986,80 @@ impl CatalogSyncCursor {
     }
 
     fn from_compiled_after(
-        mut compiled: CompiledCatalog,
+        compiled: CompiledCatalog,
         area_sequence: &mut u64,
         installed_areas: &mut [InstalledCatalogArea],
         stall_budgets_sent: &[u16],
     ) -> Result<Self, Box<dyn Error>> {
         let started_at = std::time::Instant::now();
-        let groups = compiled
+        // Подготовленные команды уже стоят в порядке отправки. Отделяем только хвост областей.
+        let mut pending = compiled.commands;
+        let mut areas = pending.split_off(compiled.area_start);
+        let mut groups = compiled
             .group_commands
             .into_iter()
             .collect::<HashMap<_, _>>();
         let mut desired_areas = HashSet::new();
-        for (index, (_, command)) in compiled.commands.iter().enumerate() {
-            if let Some(action) =
-                catalog_area_action(command.prefix(), groups.get(&index).cloned())?
+        for (index, operation) in areas.iter_mut().enumerate() {
+            let expected = operation
+                .command
+                .kind()
+                .ok_or("кадр области каталога обрезан")?;
+            let action = catalog_area_action(
+                operation.command.prefix(),
+                groups.remove(&(compiled.area_start + index)),
+            )?
+            .ok_or("команда области каталога не имеет действия")?;
+            desired_areas.insert(action.key().clone());
+            operation.area = Some(Box::new(CatalogSyncAreaCommand {
+                expected,
+                id: [0; 16],
+                action,
+            }));
+        }
+        catalog_area_queue_stale_deletes(
+            &mut pending,
+            installed_areas,
+            &desired_areas,
+            area_sequence,
+        )?;
+        for mut operation in areas {
+            let area = operation
+                .area
+                .as_mut()
+                .expect("действие области подготовлено");
+            if let CatalogAreaAction::Set(desired) = &area.action
+                && installed_areas.iter().any(|installed| {
+                    installed.key == desired.key
+                        && installed.confirmed
+                        && installed.plan_id == desired.plan_id
+                })
             {
-                desired_areas.insert(action.key().clone());
+                continue;
             }
+            *area_sequence = area_sequence.wrapping_add(1);
+            area.id[..8].copy_from_slice(&area_sequence.to_ne_bytes());
+            operation.command =
+                control_frame_with_area_id(operation.command.prefix(), area.id)?.into();
+            pending.push_back(operation);
         }
-        let mut pending = VecDeque::new();
-        let mut stale_deletes_queued = false;
-        for operation in compiled.install_order {
-            match operation {
-                CatalogInstallOp::Command(index) => {
-                    let (host, command) = compiled
-                        .commands
-                        .get_mut(index)
-                        .filter(|(_, command)| !command.prefix().is_empty())
-                        .ok_or("команда каталога отсутствует или уже поставлена в очередь")?;
-                    let kind = command.kind();
-                    let area_command = kind.is_some_and(|kind| {
-                        matches!(
-                            kind,
-                            control::COMMAND_SET_SUFFIX
-                                | control::COMMAND_DEL_SUFFIX
-                                | control::COMMAND_SET_BYPASS
-                                | control::COMMAND_DEL_BYPASS
-                        )
-                    });
-                    let area_action =
-                        catalog_area_action(command.prefix(), groups.get(&index).cloned())?;
-                    if area_command && !stale_deletes_queued {
-                        catalog_area_queue_stale_deletes(
-                            &mut pending,
-                            installed_areas,
-                            &desired_areas,
-                            area_sequence,
-                        )?;
-                        stale_deletes_queued = true;
-                    }
-                    if let Some(CatalogAreaAction::Set(desired)) = &area_action
-                        && installed_areas.iter().any(|installed| {
-                            installed.key == desired.key
-                                && installed.confirmed
-                                && installed.plan_id == desired.plan_id
-                        })
-                    {
-                        continue;
-                    }
-                    // Список установки ссылается на каждый кадр один раз.
-                    // Очередь забирает буферы, а кадр области получает свой ID.
-                    let command = std::mem::take(command);
-                    let (command, kind) = if area_command {
-                        *area_sequence = area_sequence.wrapping_add(1);
-                        let mut area_id = [0; 16];
-                        area_id[..8].copy_from_slice(&area_sequence.to_ne_bytes());
-                        (
-                            control_frame_with_area_id(command.prefix(), area_id)?.into(),
-                            CatalogSyncCommandKind::Area(Box::new(CatalogSyncAreaCommand {
-                                expected: kind.expect("тип команды области"),
-                                id: area_id,
-                                action: area_action
-                                    .ok_or("команда области каталога не имеет действия")?,
-                            })),
-                        )
-                    } else if matches!(kind, Some(COMMAND_SET_NAME | COMMAND_SET_ADDR)) {
-                        (command, CatalogSyncCommandKind::Chunked)
-                    } else {
-                        (command, CatalogSyncCommandKind::Other)
-                    };
-                    pending.push_back(PendingCatalogSyncCommand {
-                        host: std::mem::take(host),
-                        command,
-                        kind,
-                    });
-                }
-                CatalogInstallOp::CleanupName { host, command } => {
-                    pending.push_back(PendingCatalogSyncCommand {
-                        host,
-                        command: command.into(),
-                        kind: CatalogSyncCommandKind::Other,
-                    });
-                }
-            }
-        }
-        if !stale_deletes_queued {
-            catalog_area_queue_stale_deletes(
-                &mut pending,
-                installed_areas,
-                &desired_areas,
-                area_sequence,
-            )?;
-        }
-        if r2o_stall_budgets_changed(&compiled.tcp_stall_budgets, stall_budgets_sent) {
-            pending.push_back(PendingCatalogSyncCommand {
-                host: "бюджеты потока TCP".into(),
-                command: encode_set_tcp_stall_budgets(&compiled.tcp_stall_budgets)
-                    .map_err(|error| format!("SET_TCP_STALL_BUDGETS: {error}"))?
-                    .into(),
-                kind: CatalogSyncCommandKind::StallBudgets(compiled.tcp_stall_budgets),
-            });
-        }
+        let pending_stall_budgets =
+            if r2o_stall_budgets_changed(&compiled.tcp_stall_budgets, stall_budgets_sent) {
+                pending.push_back(PendingCatalogSyncCommand::new(
+                    "бюджеты потока TCP".into(),
+                    encode_set_tcp_stall_budgets(&compiled.tcp_stall_budgets)
+                        .map_err(|error| format!("SET_TCP_STALL_BUDGETS: {error}"))?
+                        .into(),
+                ));
+                Some(compiled.tcp_stall_budgets)
+            } else {
+                None
+            };
         Ok(Self {
             pending,
             pending_area_ack: None,
             binding: None,
+            pending_stall_budgets,
             sent: 0,
             skipped: compiled.skipped,
             areas_failed: false,
@@ -7219,9 +7183,10 @@ impl CatalogSyncCursor {
                     .iter()
                     .take(CATALOG_SYNC_CHUNK - sent_now)
                     .take_while(|operation| {
-                        matches!(operation.kind, CatalogSyncCommandKind::Chunked)
-                            && operation.command.kind()
-                                != Some(control::COMMAND_INSTALL_CATALOG_BINDING)
+                        matches!(
+                            operation.command.kind(),
+                            Some(COMMAND_SET_NAME | COMMAND_SET_ADDR)
+                        )
                     })
                     .map(|operation| &operation.command);
                 let written = CatalogFrame::write_batch(frames, &mut client.socket)?;
@@ -7235,7 +7200,8 @@ impl CatalogSyncCursor {
             let Some(operation) = self.pending.pop_front() else {
                 break;
             };
-            if operation.command.kind() == Some(control::COMMAND_INSTALL_CATALOG_BINDING) {
+            let kind = operation.command.kind();
+            if kind == Some(control::COMMAND_INSTALL_CATALOG_BINDING) {
                 let binding = self
                     .binding
                     .as_mut()
@@ -7244,7 +7210,7 @@ impl CatalogSyncCursor {
                 binding.sent_at = Some(std::time::Instant::now());
                 return Ok(true);
             }
-            if let CatalogSyncCommandKind::Area(area) = operation.kind {
+            if let Some(area) = operation.area {
                 if self.areas_failed {
                     self.skipped += 1;
                     continue;
@@ -7279,6 +7245,11 @@ impl CatalogSyncCursor {
                 });
                 return Ok(true);
             }
+            let budgets = if kind == Some(control::COMMAND_SET_TCP_STALL_BUDGETS) {
+                self.pending_stall_budgets.take()
+            } else {
+                None
+            };
             if let Err(error) = operation.command.write(&mut client.socket) {
                 eprintln!(
                     "каталог: команда для {} не отправилась: {error}",
@@ -7288,12 +7259,11 @@ impl CatalogSyncCursor {
                 continue;
             }
             self.sent += 1;
-            match operation.kind {
-                CatalogSyncCommandKind::Chunked => sent_now += 1,
-                CatalogSyncCommandKind::StallBudgets(budgets) => {
-                    self.stall_budgets_sent = budgets;
-                }
-                _ => {}
+            if matches!(kind, Some(COMMAND_SET_NAME | COMMAND_SET_ADDR)) {
+                sent_now += 1;
+            }
+            if let Some(budgets) = budgets {
+                self.stall_budgets_sent = budgets;
             }
         }
         Ok(!self.pending.is_empty() || self.pending_area_ack.is_some())
@@ -51268,7 +51238,8 @@ mod tests {
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100)
             .expect("каталог с групповым исключением должен компилироваться");
         let mut bypass_names = Vec::new();
-        for (_, bytes) in &compiled.commands {
+        for entry in &compiled.commands {
+            let bytes = &entry.command;
             let frame = read_frame(&mut std::io::Cursor::new(bytes.wire())).unwrap();
             if frame.kind == r2o_core::control::COMMAND_SET_BYPASS {
                 let name_len = usize::from(frame.body[0]);
@@ -52054,7 +52025,8 @@ mod tests {
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100)
             .expect("каталог с операторским запретом должен компилироваться");
         let mut bypass = false;
-        for (_, bytes) in &compiled.commands {
+        for entry in &compiled.commands {
+            let bytes = &entry.command;
             let frame = read_frame(&mut std::io::Cursor::new(bytes.wire())).unwrap();
             if frame.kind != r2o_core::control::COMMAND_SET_BYPASS {
                 continue;
@@ -52529,17 +52501,11 @@ mod tests {
         assert!(Catalog::import_donor_file(&donor, &migrated, 100).unwrap());
         let mut catalog = Arc::new(Catalog::load(&migrated).unwrap());
         let compiled = super::catalog_commands_with_send_cap(&mut catalog, 1280, 100).unwrap();
-        assert_eq!(compiled.commands.len(), 1);
+        assert_eq!(compiled.commands.len(), 2);
+        assert_eq!(compiled.cleanup_count, 1);
         assert_eq!(
-            compiled
-                .install_order
-                .iter()
-                .filter(|operation| matches!(
-                    operation,
-                    super::CatalogInstallOp::CleanupName { .. }
-                ))
-                .count(),
-            1
+            compiled.commands[1].command.kind(),
+            Some(super::COMMAND_DEL_NAME)
         );
 
         let socket_path = directory.join("control.sock");
@@ -52742,8 +52708,12 @@ mod tests {
             let modern_ipv4_plan_ids = compiled
                 .commands
                 .iter()
-                .filter_map(|(_, bytes)| {
-                    let frame = read_frame(&mut std::io::Cursor::new(bytes.wire())).unwrap();
+                .filter_map(|entry| {
+                    let frame =
+                        read_frame(&mut std::io::Cursor::new(entry.command.wire())).unwrap();
+                    if frame.kind != COMMAND_SET_NAME {
+                        return None;
+                    }
                     let name_len = usize::from(*frame.body.first()?);
                     if frame.body.get(1..1 + name_len)? != b"same-context.test"
                         || frame.body.get(1 + name_len).copied() != Some(SHAPE_MODERN)
@@ -52817,7 +52787,8 @@ mod tests {
         let plain = compile_text(&plan.text).unwrap();
         let guarded = compile_text(&super::r2o_plan_arm_rst_guard(&plan.text)).unwrap();
         assert_ne!(plain, guarded);
-        for (i, (host, command)) in compiled.commands.iter().enumerate() {
+        for (i, entry) in compiled.commands.iter().enumerate() {
+            let (host, command) = (&entry.host, &entry.command);
             let expected = if i < 2 { &plain } else { &guarded };
             let expected = super::r2o_plan_records_for_wire(expected).unwrap();
             let family = if i % 2 == 0 { 4 } else { 6 };
@@ -52830,9 +52801,10 @@ mod tests {
         let buffers: Vec<_> = compiled
             .commands
             .iter()
-            .map(|(host, command)| (host.to_string(), command.prefix().as_ptr()))
+            .map(|entry| (entry.host.to_string(), entry.command.prefix().as_ptr()))
             .collect();
-        let long_name = compiled.commands[1].0.as_ptr();
+        let queue_buffer = compiled.commands.as_slices().0.as_ptr();
+        let long_name = compiled.commands[1].host.as_ptr();
         let cursor = super::CatalogSyncCursor::from_compiled(compiled, &mut 0, &mut []).unwrap();
         assert_eq!(
             cursor
@@ -52843,6 +52815,7 @@ mod tests {
             buffers,
         );
         assert_eq!(cursor.pending[1].host.as_ptr(), long_name);
+        assert_eq!(cursor.pending.as_slices().0.as_ptr(), queue_buffer);
     }
 
     #[cfg(unix)]
@@ -52891,24 +52864,12 @@ mod tests {
             let binding = &catalog.boxes[0].bindings[0];
             if should_fit {
                 assert_eq!(compiled.commands.len(), 1, "send_cap={send_cap}");
-                assert!(
-                    !compiled.install_order.iter().any(|operation| matches!(
-                        operation,
-                        super::CatalogInstallOp::CleanupName { .. }
-                    )),
-                    "send_cap={send_cap}"
-                );
+                assert_eq!(compiled.cleanup_count, 0, "send_cap={send_cap}");
                 assert_eq!(binding.recheck.since(), None, "send_cap={send_cap}");
             } else {
-                assert!(compiled.commands.is_empty());
-                let cleanup = compiled
-                    .install_order
-                    .iter()
-                    .find_map(|operation| match operation {
-                        super::CatalogInstallOp::CleanupName { command, .. } => Some(command),
-                        super::CatalogInstallOp::Command(_) => None,
-                    })
-                    .unwrap();
+                assert_eq!(compiled.commands.len(), 1);
+                assert_eq!(compiled.cleanup_count, 1);
+                let cleanup = compiled.commands[0].command.wire();
                 assert_eq!(binding.recheck.since(), Some(100));
                 assert_eq!(
                     read_frame(&mut std::io::Cursor::new(cleanup)).unwrap().kind,
@@ -52930,16 +52891,10 @@ mod tests {
         fixture.save_atomic(&path, 100).unwrap();
         let (persisted, compiled) =
             super::catalog_commands_for_runtime(&path, &fixture, 1280).unwrap();
+        assert_eq!(compiled.cleanup_count, 1);
         assert_eq!(
-            compiled
-                .install_order
-                .iter()
-                .filter(|operation| matches!(
-                    operation,
-                    super::CatalogInstallOp::CleanupName { .. }
-                ))
-                .count(),
-            1
+            compiled.commands[0].command.kind(),
+            Some(super::COMMAND_DEL_NAME)
         );
         assert!(
             persisted.boxes[0].bindings[0]
@@ -53019,7 +52974,10 @@ mod tests {
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.skipped, 1);
         assert_eq!(compiled.commands.len(), 1);
-        let frame = read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+        let frame = read_frame(&mut std::io::Cursor::new(
+            compiled.commands[0].command.wire(),
+        ))
+        .unwrap();
         let name_len = usize::from(frame.body[0]);
         assert_eq!(&frame.body[1..1 + name_len], b"valid.example");
     }
@@ -53064,7 +53022,10 @@ mod tests {
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.commands.len(), 1);
         assert_eq!(compiled.skipped, 0);
-        let command = read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+        let command = read_frame(&mut std::io::Cursor::new(
+            compiled.commands[0].command.wire(),
+        ))
+        .unwrap();
         assert_eq!(command.kind, r2o_core::control::COMMAND_SET_ADDR);
         assert_eq!(command.body[0], 4);
         assert_eq!(&command.body[1..5], &[198, 51, 100, 8]);
@@ -53108,7 +53069,10 @@ mod tests {
         }
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.commands.len(), 1);
-        let frame = read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+        let frame = read_frame(&mut std::io::Cursor::new(
+            compiled.commands[0].command.wire(),
+        ))
+        .unwrap();
         assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_ADDR);
         assert_eq!(frame.body[17], r2o_core::control::SHAPE_MODERN_TS);
         let plan = r2o_core::plan::Plan::parse_wire(&frame.body[18..]).unwrap();
@@ -53125,7 +53089,8 @@ mod tests {
         catalog.boxes[1].bindings[0].port = 8443;
         let compiled = catalog_commands(&catalog).unwrap();
         let mut endpoints = Vec::new();
-        for (_, bytes) in compiled.commands {
+        for entry in compiled.commands {
+            let bytes = entry.command;
             let frame = read_frame(&mut bytes.wire().as_ref()).unwrap();
             assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_ENDPOINT);
             let (endpoint, shape) = r2o_core::control::decode_endpoint_key(
@@ -53236,7 +53201,8 @@ mod tests {
         assert_eq!(compiled.commands.len(), 2);
         let mut saw_addr = false;
         let mut saw_grandfather_name = false;
-        for (_, bytes) in &compiled.commands {
+        for entry in &compiled.commands {
+            let bytes = &entry.command;
             let frame = read_frame(&mut std::io::Cursor::new(bytes.wire())).unwrap();
             match frame.kind {
                 r2o_core::control::COMMAND_SET_ADDR => {
@@ -53289,7 +53255,8 @@ mod tests {
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.skipped, 0);
         assert_eq!(compiled.commands.len(), 6);
-        for ((_, bytes), binding) in compiled.commands.iter().zip(&catalog.boxes[0].bindings) {
+        for (entry, binding) in compiled.commands.iter().zip(&catalog.boxes[0].bindings) {
+            let bytes = &entry.command;
             let frame = read_frame(&mut std::io::Cursor::new(bytes.wire())).unwrap();
             assert_eq!(frame.kind, COMMAND_SET_NAME);
             assert_eq!(frame.body[1 + usize::from(frame.body[0])], binding.shape);
@@ -53347,26 +53314,17 @@ mod tests {
             ech_origin: String::new(),
         };
         let compiled = CompiledCatalog {
-            commands: vec![
-                (
-                    "bad-plan.example".into(),
-                    command("bad-plan.example").into(),
-                ),
-                (
-                    "installed.example".into(),
-                    command("installed.example").into(),
-                ),
-                (
-                    "full-table.example".into(),
-                    command("full-table.example").into(),
-                ),
-            ],
-            install_order: vec![
-                super::CatalogInstallOp::Command(0),
-                super::CatalogInstallOp::Command(1),
-                super::CatalogInstallOp::Command(2),
-            ],
+            commands: [
+                "bad-plan.example",
+                "installed.example",
+                "full-table.example",
+            ]
+            .into_iter()
+            .map(|host| super::PendingCatalogSyncCommand::new(host.into(), command(host).into()))
+            .collect(),
+            area_start: 0,
             group_commands: vec![(1, group.clone())],
+            cleanup_count: 0,
             skipped: 0,
             tcp_stall_budgets: Vec::new(),
             preparation: Default::default(),
@@ -61819,8 +61777,8 @@ mod tests {
         assert_eq!(binding.probe_path.as_ref(), "/main.css");
         let commands = super::catalog_commands_with_send_cap(&mut saved, 0, 0).unwrap();
         let mut plans = r2o_datapath::control::NamePlans::default();
-        for (_, bytes) in commands.commands {
-            let frame = read_frame(&mut std::io::Cursor::new(bytes.wire())).unwrap();
+        for entry in commands.commands {
+            let frame = read_frame(&mut std::io::Cursor::new(entry.command.wire())).unwrap();
             assert!(plans.handle(&frame).ok);
         }
         assert!(
@@ -67109,7 +67067,8 @@ group_block_proven: false,
         ));
         let sync = catalog_commands(&catalog).unwrap();
         assert_eq!(sync.commands.len(), 3);
-        for ((_, bytes), expected) in sync.commands.iter().zip([first, second, third]) {
+        for (entry, expected) in sync.commands.iter().zip([first, second, third]) {
+            let bytes = &entry.command;
             let frame = read_frame(&mut bytes.wire().as_ref()).unwrap();
             assert_eq!(frame.kind, COMMAND_SET_ENDPOINT);
             assert_eq!(
@@ -67355,9 +67314,10 @@ group_block_proven: false,
     #[test]
     fn stall_budgets_push_only_when_changed_like_c() {
         let compiled = || super::CompiledCatalog {
-            commands: Vec::new(),
-            install_order: Vec::new(),
+            commands: Default::default(),
+            area_start: 0,
             group_commands: Vec::new(),
+            cleanup_count: 0,
             skipped: 0,
             tcp_stall_budgets: vec![25, 32],
             preparation: Default::default(),
@@ -67373,10 +67333,7 @@ group_block_proven: false,
         )
         .unwrap();
         assert!(
-            !same.pending.iter().any(|command| matches!(
-                command.kind,
-                super::CatalogSyncCommandKind::StallBudgets(_)
-            )),
+            same.pending.is_empty() && same.pending_stall_budgets.is_none(),
             "при совпадении с отправленным списком команда не ставится"
         );
         let changed = super::CatalogSyncCursor::from_compiled_after(
@@ -67387,10 +67344,12 @@ group_block_proven: false,
         )
         .unwrap();
         assert!(
-            changed
-                .pending
-                .iter()
-                .any(|command| matches!(&command.kind, super::CatalogSyncCommandKind::StallBudgets(budgets) if budgets == &[25, 32])),
+            changed.pending_stall_budgets.as_deref() == Some(&[25, 32])
+                && changed
+                    .pending
+                    .front()
+                    .and_then(|entry| entry.command.kind())
+                    == Some(super::control::COMMAND_SET_TCP_STALL_BUDGETS),
             "изменённый список обязан поехать в датапат"
         );
     }
@@ -67567,7 +67526,10 @@ group_block_proven: false,
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.skipped, 0);
         assert_eq!(compiled.commands.len(), 1);
-        let command = read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+        let command = read_frame(&mut std::io::Cursor::new(
+            compiled.commands[0].command.wire(),
+        ))
+        .unwrap();
         assert_eq!(command.kind, super::COMMAND_SET_ADDR);
         assert_eq!(command.body[0], 4);
         assert_eq!(&command.body[1..5], &[198, 51, 100, 20]);
@@ -67599,8 +67561,10 @@ group_block_proven: false,
             let compiled = catalog_commands(&catalog).unwrap();
             assert_eq!(compiled.skipped, 0);
             assert_eq!(compiled.commands.len(), 1);
-            let command =
-                read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+            let command = read_frame(&mut std::io::Cursor::new(
+                compiled.commands[0].command.wire(),
+            ))
+            .unwrap();
             assert_eq!(command.kind, super::COMMAND_SET_ADDR);
             let plan = Plan::parse(&command.body[18..]).unwrap();
             assert!(plan.r2o_is_quic_address_plan());
@@ -74042,9 +74006,10 @@ group_block_proven: false,
             body: Vec::new(),
         });
         let compiled = super::CompiledCatalog {
-            commands: Vec::new(),
-            install_order: Vec::new(),
+            commands: Default::default(),
+            area_start: 0,
             group_commands: Vec::new(),
+            cleanup_count: 0,
             skipped: 0,
             tcp_stall_budgets: vec![25, 32],
             preparation: Default::default(),
@@ -74394,7 +74359,7 @@ group_block_proven: false,
                 compiled
                     .commands
                     .iter()
-                    .any(|(host, _)| host == &target.host)
+                    .any(|entry| entry.host.as_str() == target.host.as_str())
             );
             let mut server_stream = server.join().unwrap();
             server_stream.set_nonblocking(true).unwrap();
@@ -75838,7 +75803,10 @@ group_block_proven: false,
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.skipped, 0);
         assert_eq!(compiled.commands.len(), 1);
-        let command = read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+        let command = read_frame(&mut std::io::Cursor::new(
+            compiled.commands[0].command.wire(),
+        ))
+        .unwrap();
         assert_eq!(command.kind, r2o_core::control::COMMAND_SET_ENDPOINT);
         let (key, records) = command.body.split_at(r2o_core::control::ENDPOINT_KEY_LEN);
         assert_eq!(
@@ -75877,8 +75845,10 @@ group_block_proven: false,
             let compiled = catalog_commands(&catalog).unwrap();
             assert_eq!(compiled.commands.len(), 1);
             assert_eq!(compiled.skipped, 0);
-            let command =
-                read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+            let command = read_frame(&mut std::io::Cursor::new(
+                compiled.commands[0].command.wire(),
+            ))
+            .unwrap();
             assert_eq!(command.kind, r2o_core::control::COMMAND_SET_ADDR);
             assert_eq!(command.body[17], SHAPE_VOICE);
             let plan = Plan::parse(&command.body[18..]).unwrap();
@@ -75897,7 +75867,10 @@ group_block_proven: false,
         catalog.boxes[0].bindings[0].input = 1;
         let compiled = catalog_commands(&catalog).unwrap();
         assert_eq!(compiled.commands.len(), 1);
-        let command = read_frame(&mut std::io::Cursor::new(compiled.commands[0].1.wire())).unwrap();
+        let command = read_frame(&mut std::io::Cursor::new(
+            compiled.commands[0].command.wire(),
+        ))
+        .unwrap();
         assert_eq!(command.kind, COMMAND_SET_NAME);
     }
 
@@ -77259,7 +77232,7 @@ group_block_proven: false,
         assert_eq!(restored.boxes[0].bindings[0].verified_by, 4);
         assert_eq!(restored.boxes[0].bindings[0].port, target_c.server.port());
         let compiled = super::catalog_commands(&restored).unwrap();
-        let reapplied = compiled.commands[0].1.wire();
+        let reapplied = compiled.commands[0].command.wire();
         assert_eq!(
             u16::from_be_bytes([reapplied[4], reapplied[5]]),
             r2o_core::control::COMMAND_SET_ENDPOINT
@@ -77333,7 +77306,7 @@ group_block_proven: false,
             let reapply = &super::catalog_commands(&persisted_after_nak)
                 .unwrap()
                 .commands[0]
-                .1;
+                .command;
             let reapply_socket_path = nak_directory.join("restart.sock");
             let reapply_listener = UnixListener::bind(&reapply_socket_path).unwrap();
             let reapply_server = std::thread::spawn(move || {
@@ -77518,7 +77491,7 @@ group_block_proven: false,
         assert_eq!(fallback_compiled.skipped, 0);
         assert_eq!(fallback_compiled.commands.len(), 1);
         let fallback_reapplied = super::read_frame(&mut std::io::Cursor::new(
-            fallback_compiled.commands[0].1.wire(),
+            fallback_compiled.commands[0].command.wire(),
         ))
         .unwrap();
         assert_eq!(
