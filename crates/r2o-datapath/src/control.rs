@@ -85,6 +85,12 @@ struct NamePlanKey {
     shape: u8,
 }
 
+impl NamePlanKey {
+    fn scope(&self) -> NamePlanScope {
+        NamePlanScope::new(self.family, self.shape)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct AddrPlanKey {
     address: Address,
@@ -131,7 +137,7 @@ impl AddrPlanMeta {
         })
     }
 
-    fn scope(&self) -> AddrPlanScope {
+    fn key(&self) -> AddrPlanScope {
         AddrPlanScope {
             shape: self.shape,
             port: self.port,
@@ -491,8 +497,9 @@ impl CatalogPlan<'_> {
     }
 }
 
-struct InstalledPlan {
-    addr_meta: AddrPlanMeta,
+// Ограничения хранятся в записи той таблицы, которая их использует.
+struct InstalledPlan<Scope = ()> {
+    scope: Scope,
     plan: Arc<Plan>,
     generation: u64,
     last_used: Cell<u64>,
@@ -551,17 +558,25 @@ impl<T> PlanGroup<T> {
     }
 }
 
-struct NamedPlan {
-    family: u8,
-    shape: u8,
-    installed: InstalledPlan,
-}
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+// Старший байт задаёт семейство, младший — форму.
+struct NamePlanScope(u16);
 
-impl NamedPlan {
-    fn scope(&self) -> (u8, u8) {
-        (self.family, self.shape)
+impl NamePlanScope {
+    fn new(family: u8, shape: u8) -> Self {
+        Self(u16::from_be_bytes([family, shape]))
+    }
+
+    fn family(self) -> u8 {
+        self.0.to_be_bytes()[0]
+    }
+
+    fn shape(self) -> u8 {
+        self.0.to_be_bytes()[1]
     }
 }
+
+type NamedPlan = InstalledPlan<NamePlanScope>;
 
 /// Постоянные привязки одного имени используют общий ключ. Лимит каталога
 /// учитывает каждую форму и семейство отдельно.
@@ -600,28 +615,26 @@ impl NamePlanIndex {
         })
     }
 
-    fn values(&self) -> impl Iterator<Item = &InstalledPlan> {
-        self.iter().map(|(_, entry)| &entry.installed)
+    fn values(&self) -> impl Iterator<Item = &NamedPlan> {
+        self.iter().map(|(_, entry)| entry)
     }
 
-    fn get(&self, key: &NamePlanKey) -> Option<&InstalledPlan> {
+    fn get(&self, key: &NamePlanKey) -> Option<&NamedPlan> {
         let entries = self.for_name(&key.host);
         let index = entries
-            .binary_search_by_key(&(key.family, key.shape), NamedPlan::scope)
+            .binary_search_by_key(&key.scope(), |entry| entry.scope)
             .ok()?;
-        Some(&entries[index].installed)
+        Some(&entries[index])
     }
 
-    fn get_mut(&mut self, key: &NamePlanKey) -> Option<&mut InstalledPlan> {
+    fn get_mut(&mut self, key: &NamePlanKey) -> Option<&mut NamedPlan> {
         match self.by_name.get_mut(key.host.as_str())? {
-            PlanGroup::One(entry) => {
-                (entry.scope() == (key.family, key.shape)).then_some(&mut entry.installed)
-            }
+            PlanGroup::One(entry) => (entry.scope == key.scope()).then_some(entry),
             PlanGroup::Several(entries) => {
                 let index = entries
-                    .binary_search_by_key(&(key.family, key.shape), NamedPlan::scope)
+                    .binary_search_by_key(&key.scope(), |entry| entry.scope)
                     .ok()?;
-                Some(&mut entries[index].installed)
+                Some(&mut entries[index])
             }
         }
     }
@@ -636,12 +649,13 @@ impl NamePlanIndex {
         installed: InstalledPlan,
     ) -> Result<(), std::collections::TryReserveError> {
         let plan = NamedPlan {
-            family: key.family,
-            shape: key.shape,
-            installed,
+            scope: key.scope(),
+            plan: installed.plan,
+            generation: installed.generation,
+            last_used: installed.last_used,
         };
         if let Some(group) = self.by_name.get_mut(key.host.as_str()) {
-            self.len += usize::from(group.insert(plan, NamedPlan::scope)?);
+            self.len += usize::from(group.insert(plan, |entry| entry.scope)?);
         } else {
             self.by_name.try_reserve(1)?;
             self.by_name
@@ -656,11 +670,11 @@ impl NamePlanIndex {
         self.try_insert(key, installed).unwrap();
     }
 
-    fn remove(&mut self, key: &NamePlanKey) -> Option<InstalledPlan> {
+    fn remove(&mut self, key: &NamePlanKey) -> Option<NamedPlan> {
         let group = self.by_name.get_mut(key.host.as_str())?;
-        let scope = (key.family, key.shape);
+        let scope = key.scope();
         let removed = match group {
-            PlanGroup::One(plan) if plan.scope() == scope => {
+            PlanGroup::One(plan) if plan.scope == scope => {
                 let PlanGroup::One(plan) = self.by_name.remove(key.host.as_str())? else {
                     unreachable!();
                 };
@@ -668,7 +682,9 @@ impl NamePlanIndex {
             }
             PlanGroup::One(_) => return None,
             PlanGroup::Several(plans) => {
-                let index = plans.binary_search_by_key(&scope, NamedPlan::scope).ok()?;
+                let index = plans
+                    .binary_search_by_key(&scope, |entry| entry.scope)
+                    .ok()?;
                 let removed = plans.remove(index);
                 if plans.len() == 1 {
                     *group = PlanGroup::One(plans.pop().unwrap());
@@ -678,14 +694,14 @@ impl NamePlanIndex {
         };
         self.len -= 1;
         self.release_empty();
-        Some(removed.installed)
+        Some(removed)
     }
 
     fn remove_family(&mut self, host: &str, family: u8) -> usize {
         let Some(group) = self.by_name.get_mut(host) else {
             return 0;
         };
-        let (retain, removed) = Self::retain_group(group, |plan| plan.family != family);
+        let (retain, removed) = Self::retain_group(group, |plan| plan.scope.family() != family);
         if !retain {
             self.by_name.remove(host);
         }
@@ -694,10 +710,10 @@ impl NamePlanIndex {
         removed
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&InstalledPlan) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(&NamedPlan) -> bool) {
         let len = &mut self.len;
         self.by_name.retain(|_, group| {
-            let (retain, removed) = Self::retain_group(group, |plan| keep(&plan.installed));
+            let (retain, removed) = Self::retain_group(group, &mut keep);
             *len -= removed;
             retain
         });
@@ -738,7 +754,8 @@ impl NamePlanIndex {
     }
 }
 
-type AddrPlanGroup = PlanGroup<InstalledPlan>;
+type AddrInstalledPlan = InstalledPlan<AddrPlanMeta>;
+type AddrPlanGroup = PlanGroup<AddrInstalledPlan>;
 
 /// Одна запись хранится в таблице IP. Для нескольких привязок одного IP
 /// формы и порты упорядочены внутри адресной группы.
@@ -761,7 +778,7 @@ impl AddrPlans {
         !self.for_address(address).is_empty()
     }
 
-    fn for_address(&self, address: Address) -> &[InstalledPlan] {
+    fn for_address(&self, address: Address) -> &[AddrInstalledPlan] {
         let group = if self.by_address.capacity() <= SMALL_CANDIDATE_TABLE {
             self.by_address
                 .iter()
@@ -772,13 +789,13 @@ impl AddrPlans {
         group.map_or(&[], AddrPlanGroup::entries)
     }
 
-    fn iter(&self) -> impl Iterator<Item = (Address, &InstalledPlan)> {
+    fn iter(&self) -> impl Iterator<Item = (Address, &AddrInstalledPlan)> {
         self.by_address
             .iter()
             .flat_map(|(&address, group)| group.entries().iter().map(move |plan| (address, plan)))
     }
 
-    fn get(&self, key: &AddrPlanKey) -> Option<&InstalledPlan> {
+    fn get(&self, key: &AddrPlanKey) -> Option<&AddrInstalledPlan> {
         find_addr_scope(self.for_address(key.address), key.scope())
     }
 
@@ -789,10 +806,10 @@ impl AddrPlans {
     fn try_insert(
         &mut self,
         address: Address,
-        plan: InstalledPlan,
+        plan: AddrInstalledPlan,
     ) -> Result<(), std::collections::TryReserveError> {
         if let Some(group) = self.by_address.get_mut(&address) {
-            self.len += usize::from(group.insert(plan, |entry| entry.addr_meta.scope())?);
+            self.len += usize::from(group.insert(plan, |entry| entry.scope.key())?);
         } else {
             self.by_address.try_reserve(1)?;
             self.by_address.insert(address, AddrPlanGroup::One(plan));
@@ -802,8 +819,13 @@ impl AddrPlans {
     }
 
     #[cfg(test)]
-    fn insert(&mut self, key: AddrPlanKey, mut plan: InstalledPlan) {
-        plan.addr_meta = AddrPlanMeta::new(key, 0).unwrap();
+    fn insert(&mut self, key: AddrPlanKey, plan: InstalledPlan) {
+        let plan = AddrInstalledPlan {
+            scope: AddrPlanMeta::new(key, 0).unwrap(),
+            plan: plan.plan,
+            generation: plan.generation,
+            last_used: plan.last_used,
+        };
         self.try_insert(key.address, plan).unwrap();
     }
 
@@ -813,12 +835,12 @@ impl AddrPlans {
         };
         let scope = key.scope();
         match group {
-            AddrPlanGroup::One(plan) if plan.addr_meta.scope() == scope => {
+            AddrPlanGroup::One(plan) if plan.scope.key() == scope => {
                 self.by_address.remove(&key.address);
             }
             AddrPlanGroup::One(_) => return,
             AddrPlanGroup::Several(plans) => {
-                let Ok(index) = plans.binary_search_by_key(&scope, |entry| entry.addr_meta.scope())
+                let Ok(index) = plans.binary_search_by_key(&scope, |entry| entry.scope.key())
                 else {
                     return;
                 };
@@ -855,12 +877,15 @@ impl AddrPlans {
     }
 }
 
-fn find_addr_scope(plans: &[InstalledPlan], scope: AddrPlanScope) -> Option<&InstalledPlan> {
+fn find_addr_scope(
+    plans: &[AddrInstalledPlan],
+    scope: AddrPlanScope,
+) -> Option<&AddrInstalledPlan> {
     if let [plan] = plans {
-        return (plan.addr_meta.scope() == scope).then_some(plan);
+        return (plan.scope.key() == scope).then_some(plan);
     }
     let index = plans
-        .binary_search_by_key(&scope, |entry| entry.addr_meta.scope())
+        .binary_search_by_key(&scope, |entry| entry.scope.key())
         .ok()?;
     plans.get(index)
 }
@@ -908,6 +933,8 @@ pub struct SelectedPlan<'a> {
 #[derive(Clone, Copy)]
 enum PlanSource<'a> {
     Installed(&'a InstalledPlan, u8),
+    Named(&'a NamedPlan),
+    Address(&'a AddrInstalledPlan),
     NameProbe(&'a ProbePlan, u8),
     VoiceProbe(&'a VoiceProbePlan),
     AddrProbe(&'a AddrProbePlan),
@@ -923,6 +950,8 @@ impl<'a> PlanSource<'a> {
     fn plan(self) -> &'a Plan {
         match self {
             PlanSource::Installed(entry, _) => entry.plan.as_ref(),
+            PlanSource::Named(entry) => &entry.plan,
+            PlanSource::Address(entry) => &entry.plan,
             PlanSource::NameProbe(entry, _) => &entry.plan,
             PlanSource::VoiceProbe(entry) => &entry.plan,
             PlanSource::AddrProbe(entry) => &entry.plan,
@@ -932,6 +961,8 @@ impl<'a> PlanSource<'a> {
     fn binding(self) -> Option<PlanBinding> {
         let (generation, shape, trial_id) = match self {
             PlanSource::Installed(entry, shape) => (entry.generation, shape, None),
+            PlanSource::Named(entry) => (entry.generation, entry.scope.shape(), None),
+            PlanSource::Address(entry) => (entry.generation, entry.scope.shape, None),
             PlanSource::NameProbe(entry, shape) => (entry.generation, shape, Some(entry.trial_id)),
             PlanSource::VoiceProbe(entry) if entry.expires > Instant::now() => (
                 entry.generation,
@@ -1313,7 +1344,7 @@ impl NamePlans {
         next
     }
 
-    fn touch(entry: &InstalledPlan, clock: u64) {
+    fn touch<Scope>(entry: &InstalledPlan<Scope>, clock: u64) {
         entry.last_used.set(clock);
     }
 
@@ -1396,8 +1427,8 @@ impl NamePlans {
             .iter()
             .map(|(host, entry)| {
                 (
-                    entry.installed.last_used.get(),
-                    ExactVictimRef::Name(host, entry.family, entry.shape),
+                    entry.last_used.get(),
+                    ExactVictimRef::Name(host, entry.scope.family(), entry.scope.shape()),
                 )
             })
             .chain(self.addr_plans.iter().map(|(address, entry)| {
@@ -1405,8 +1436,8 @@ impl NamePlans {
                     entry.last_used.get(),
                     ExactVictimRef::Addr(AddrPlanKey {
                         address,
-                        shape: entry.addr_meta.shape,
-                        port: entry.addr_meta.port,
+                        shape: entry.scope.shape,
+                        port: entry.scope.port,
                     }),
                 )
             }))
@@ -1797,16 +1828,18 @@ impl NamePlans {
             family,
             shape,
         };
-        let installed = if shape == SHAPE_HTTP {
-            self.plans.get(&key)?
+        let (id, generation) = if shape == SHAPE_HTTP {
+            let installed = self.plans.get(&key)?;
+            (installed.plan.id, installed.generation)
         } else {
-            &self.dns_plans.get(&key)?.installed
+            let installed = &self.dns_plans.get(&key)?.installed;
+            (installed.plan.id, installed.generation)
         };
-        if installed.plan.id != plan_id {
+        if id != plan_id {
             return None;
         }
         Some(BindingContext {
-            generation: installed.generation,
+            generation,
             kind: if shape == SHAPE_QUIC { 2 } else { 1 },
             family,
             shape,
@@ -2314,7 +2347,8 @@ impl NamePlans {
 
     fn host_has_udp_binding(&self, host: &str, family: u8) -> bool {
         self.any_named_plan(host, family, |entry| {
-            r2o_shape_is_udp(entry.shape) || entry.shape == 0
+            let shape = entry.scope.shape();
+            r2o_shape_is_udp(shape) || shape == 0
         })
     }
 
@@ -2412,16 +2446,16 @@ impl NamePlans {
     pub fn has_tls_candidate(&self, family: u8) -> bool {
         self.cached_candidate(family, CandidateFlags::TLS, || {
             self.plans.iter().any(|(host, entry)| {
-                entry.family == family
-                    && entry.shape != SHAPE_HTTP
+                entry.scope.family() == family
+                    && entry.scope.shape() != SHAPE_HTTP
                     && !host.starts_with('@')
-                    && entry.installed.plan.stream_input()
+                    && entry.plan.stream_input()
             }) || self.suffix_plans.0.iter().any(|(key, entry)| {
                 key.transport == 6 && key.family == family && entry.plan.stream_input()
             }) || self.addr_plans.iter().any(|(address, entry)| {
                 address.family() == family
                     && matches!(
-                        r2o_link_shape_tcp_base(entry.addr_meta.shape),
+                        r2o_link_shape_tcp_base(entry.scope.shape),
                         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
                     )
                     && entry.plan.stream_input()
@@ -2494,7 +2528,7 @@ impl NamePlans {
         let host =
             if let Some(host) = name.and_then(|name| canonical_name_view(name, &mut lowercase)) {
                 if self.any_named_plan(host, family, |entry| {
-                    entry.shape != SHAPE_HTTP && entry.installed.plan.stream_input()
+                    entry.scope.shape() != SHAPE_HTTP && entry.plan.stream_input()
                 }) || self.has_stream_probe(host, family, source_port)
                 {
                     return true;
@@ -2524,7 +2558,7 @@ impl NamePlans {
                 )
                 .is_some_and(|host| {
                     self.any_named_plan(&host, family, |entry| {
-                        SCOPED_TLS_SHAPES.contains(&entry.shape)
+                        SCOPED_TLS_SHAPES.contains(&entry.scope.shape())
                     })
                 })
             })
@@ -2541,7 +2575,7 @@ impl NamePlans {
         }) || address.is_some_and(|address| {
             address.family() == family
                 && self.addr_plans.for_address(address).iter().any(|entry| {
-                    let shape = entry.addr_meta.shape;
+                    let shape = entry.scope.shape;
                     matches!(
                         r2o_link_shape_tcp_base(shape),
                         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
@@ -2573,7 +2607,7 @@ impl NamePlans {
             self.cached_candidate(family, CandidateFlags::HTTP, || {
                 self.plans
                     .iter()
-                    .any(|(_, entry)| entry.family == family && entry.shape == SHAPE_HTTP)
+                    .any(|(_, entry)| entry.scope == NamePlanScope::new(family, SHAPE_HTTP))
             })
         } else {
             self.probes
@@ -2586,12 +2620,12 @@ impl NamePlans {
         self.cached_candidate(family, CandidateFlags::QUIC, || {
             self.plans
                 .iter()
-                .any(|(_, entry)| entry.family == family && entry.shape == SHAPE_QUIC)
+                .any(|(_, entry)| entry.scope == NamePlanScope::new(family, SHAPE_QUIC))
                 || self.suffix_plans.0.iter().any(|(key, _)| {
                     key.transport == 17 && key.family == family && key.shape == SHAPE_QUIC
                 })
                 || self.addr_plans.iter().any(|(address, entry)| {
-                    address.family() == family && entry.addr_meta.shape == SHAPE_QUIC
+                    address.family() == family && entry.scope.shape == SHAPE_QUIC
                 })
         })
     }
@@ -2717,8 +2751,7 @@ impl NamePlans {
             && let Some(entry) = self.endpoint_entry(view.dst, SHAPE_VOICE, r2o_destination_port)
             && entry.plan.ipfrag == 0
         {
-            Self::touch(entry, self.next_plan_clock());
-            return Some(PlanSource::Installed(entry, SHAPE_VOICE));
+            return Some(self.select_addr_entry(entry));
         }
         let r2o_plan = self.voice_addr_plans.get(&r2o_server)?;
         Some(PlanSource::Installed(r2o_plan, SHAPE_VOICE))
@@ -2812,11 +2845,10 @@ impl NamePlans {
             return DnsProbeSelection::Unreserved;
         };
         if payload.is_some_and(|payload| {
-            payload.len() == entry.addr_meta.dns_wire_len(view.protocol)
+            payload.len() == entry.scope.dns_wire_len(view.protocol)
                 && r2o_core::dns_probe::is_dns_probe_wire(payload, view.protocol)
         }) {
-            Self::touch(entry, self.next_plan_clock());
-            DnsProbeSelection::Matched(self.selected(PlanSource::Installed(entry, shape)))
+            DnsProbeSelection::Matched(self.selected(self.select_addr_entry(entry)))
         } else {
             DnsProbeSelection::Unreserved
         }
@@ -2903,7 +2935,7 @@ impl NamePlans {
                         plan,
                         generation,
                         last_used: Cell::new(0),
-                        addr_meta: Default::default(),
+                        scope: (),
                     },
                     expires: now + control::DNS_PLAN_LEASE,
                 },
@@ -2953,7 +2985,7 @@ impl NamePlans {
             .try_insert(
                 key,
                 InstalledPlan {
-                    addr_meta: Default::default(),
+                    scope: (),
                     plan,
                     generation,
                     last_used,
@@ -3088,7 +3120,7 @@ impl NamePlans {
         plan: CatalogPlan<'_>,
         dns_query_len: u16,
     ) -> (bool, u8) {
-        let Some(addr_meta) = AddrPlanMeta::new(key, dns_query_len) else {
+        let Some(scope) = AddrPlanMeta::new(key, dns_query_len) else {
             return (false, control::ACK_BAD_ARGS);
         };
         if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
@@ -3102,7 +3134,7 @@ impl NamePlans {
             .try_insert(
                 key.address,
                 InstalledPlan {
-                    addr_meta,
+                    scope,
                     plan,
                     generation,
                     last_used,
@@ -3166,7 +3198,7 @@ impl NamePlans {
             slot,
             key,
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan,
                 generation,
                 last_used: Cell::new(0),
@@ -3382,7 +3414,7 @@ impl NamePlans {
         self.voice_addr_plans.insert(
             r2o_server,
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan,
                 generation: r2o_generation,
                 last_used: Cell::new(0),
@@ -3783,19 +3815,24 @@ impl NamePlans {
         let installed = self
             .plans
             .get(&key)
-            .or_else(|| self.dns_plans.get(&key).map(|entry| &entry.installed));
+            .map(|entry| (entry.generation, entry.plan.transport))
+            .or_else(|| {
+                self.dns_plans.get(&key).map(|entry| {
+                    let plan = &entry.installed;
+                    (plan.generation, plan.plan.transport)
+                })
+            });
         if self.epoch == binding.epoch
-            && installed.is_some_and(|installed| {
+            && installed.is_some_and(|(generation, current_transport)| {
                 let current = BindingContext {
-                    generation: installed.generation,
+                    generation,
                     kind,
                     family: binding.family,
                     shape: binding.shape,
                     temporary: false,
                     epoch: self.epoch,
                 };
-                control::r2o_binding_equal(&current, &binding)
-                    && installed.plan.transport == transport
+                control::r2o_binding_equal(&current, &binding) && current_transport == transport
             })
         {
             self.plans.remove(&key);
@@ -3842,14 +3879,16 @@ impl NamePlans {
         let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
         let host = name.and_then(|name| canonical_name_view(name, &mut lowercase));
         if host.is_some_and(|host| {
-            self.any_named_plan(host, family, |entry| Self::is_ech_shape(entry.shape))
+            self.any_named_plan(host, family, |entry| {
+                Self::is_ech_shape(entry.scope.shape())
+            })
         }) {
             return true;
         }
         if addr.is_some_and(|address| {
             address.family() == family
                 && self.addr_plans.for_address(address).iter().any(|entry| {
-                    let shape = entry.addr_meta.shape;
+                    let shape = entry.scope.shape;
                     Self::is_ech_shape(shape)
                         && host.as_ref().is_none_or(|host| {
                             !self.name_is_bypassed(host.as_bytes(), family, shape, 6)
@@ -3879,14 +3918,13 @@ impl NamePlans {
 
     /// Первая постоянная привязка имени в семействе по порядку формы.
     fn find_name_skip(&self, host: &str, family: u8, skip_http: bool) -> Option<NamePlanKey> {
-        let entry =
-            self.plans.for_name(host).iter().find(|entry| {
-                entry.family == family && !(skip_http && entry.shape == SHAPE_HTTP)
-            })?;
+        let entry = self.plans.for_name(host).iter().find(|entry| {
+            entry.scope.family() == family && !(skip_http && entry.scope.shape() == SHAPE_HTTP)
+        })?;
         Some(NamePlanKey {
             host: host.to_owned(),
             family,
-            shape: entry.shape,
+            shape: entry.scope.shape(),
         })
     }
 
@@ -3898,8 +3936,8 @@ impl NamePlans {
         self.plans
             .for_name(host)
             .iter()
-            .find(|entry| entry.family == family && entry.shape != SHAPE_HTTP)
-            .map(|entry| entry.installed.plan.as_ref())
+            .find(|entry| entry.scope.family() == family && entry.scope.shape() != SHAPE_HTTP)
+            .map(|entry| entry.plan.as_ref())
     }
 
     /// Совместимая привязка без ограничения серверного порта.
@@ -3910,12 +3948,12 @@ impl NamePlans {
     }
 
     fn compatible_addr_candidate(
-        plans: &[InstalledPlan],
+        plans: &[AddrInstalledPlan],
         seen_shape: u8,
-    ) -> Option<&InstalledPlan> {
-        plans.iter().find(|entry| {
-            entry.addr_meta.port == 0 && r2o_shape_fits(entry.addr_meta.shape, seen_shape)
-        })
+    ) -> Option<&AddrInstalledPlan> {
+        plans
+            .iter()
+            .find(|entry| entry.scope.port == 0 && r2o_shape_fits(entry.scope.shape, seen_shape))
     }
 
     fn find_exact(&self, bytes: &[u8], family: u8, shape: u8) -> Option<PlanSource<'_>> {
@@ -3933,12 +3971,14 @@ impl NamePlans {
         family: u8,
         shape: u8,
     ) -> Option<PlanSource<'a>> {
-        let entry = &entries
-            .iter()
-            .find(|entry| entry.family == family && entry.shape == shape)?
-            .installed;
+        let scope = NamePlanScope::new(family, shape);
+        let entry = if let [entry] = entries {
+            (entry.scope == scope).then_some(entry)
+        } else {
+            entries.iter().find(|entry| entry.scope == scope)
+        }?;
         Self::touch(entry, self.next_plan_clock());
-        Some(PlanSource::Installed(entry, shape))
+        Some(PlanSource::Named(entry))
     }
 
     fn find_dns_tcp_plan(
@@ -4300,7 +4340,7 @@ impl NamePlans {
         self.addr_plans
             .for_address(address)
             .iter()
-            .find(|entry| entry.addr_meta.port == 0)
+            .find(|entry| entry.scope.port == 0)
             .map(|entry| entry.plan.as_ref())
     }
 
@@ -4347,11 +4387,10 @@ impl NamePlans {
 
     fn find_endpoint(&self, address: Address, shape: u8, port: u16) -> Option<PlanSource<'_>> {
         let entry = self.endpoint_entry(address, shape, port)?;
-        Self::touch(entry, self.next_plan_clock());
-        Some(PlanSource::Installed(entry, shape))
+        Some(self.select_addr_entry(entry))
     }
 
-    fn endpoint_entry(&self, address: Address, shape: u8, port: u16) -> Option<&InstalledPlan> {
+    fn endpoint_entry(&self, address: Address, shape: u8, port: u16) -> Option<&AddrInstalledPlan> {
         self.addr_plans.get(&AddrPlanKey {
             address,
             shape,
@@ -4364,12 +4403,12 @@ impl NamePlans {
         Some(self.select_addr_entry(entry))
     }
 
-    fn select_addr_entry<'a>(&self, entry: &'a InstalledPlan) -> PlanSource<'a> {
+    fn select_addr_entry<'a>(&self, entry: &'a AddrInstalledPlan) -> PlanSource<'a> {
         Self::touch(entry, self.next_plan_clock());
-        PlanSource::Installed(entry, entry.addr_meta.shape)
+        PlanSource::Address(entry)
     }
 
-    fn addr_candidate(plans: &[InstalledPlan], shape: u8) -> Option<&InstalledPlan> {
+    fn addr_candidate(plans: &[AddrInstalledPlan], shape: u8) -> Option<&AddrInstalledPlan> {
         find_addr_scope(plans, AddrPlanScope { shape, port: 0 }).or_else(|| {
             let shape = ech_compatible_modern(shape)?;
             find_addr_scope(plans, AddrPlanScope { shape, port: 0 })
@@ -4414,7 +4453,7 @@ impl NamePlans {
     }
 
     fn host_has_any_binding(&self, host: &str, family: u8) -> bool {
-        self.any_named_plan(host, family, |entry| entry.shape != SHAPE_HTTP)
+        self.any_named_plan(host, family, |entry| entry.scope.shape() != SHAPE_HTTP)
             || self
                 .suffix_plans
                 .any_suffix(host, |(key, _)| key.family == family)
@@ -4431,16 +4470,14 @@ impl NamePlans {
         let Some(host) = canonical_plan_name_view(bytes, shape, &mut lowercase) else {
             return false;
         };
-        self.any_named_plan(host, family, |entry| {
-            entry.installed.plan.transport == transport
-        })
+        self.any_named_plan(host, family, |entry| entry.plan.transport == transport)
     }
 
     fn any_named_plan(&self, host: &str, family: u8, matches: impl Fn(&NamedPlan) -> bool) -> bool {
         self.plans
             .for_name(host)
             .iter()
-            .any(|entry| entry.family == family && matches(entry))
+            .any(|entry| entry.scope.family() == family && matches(entry))
     }
 
     fn name_is_bypassed(&self, bytes: &[u8], family: u8, shape: u8, transport: u8) -> bool {
@@ -10340,7 +10377,7 @@ mod tests {
                 shape: SHAPE_HTTP,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -11125,7 +11162,7 @@ mod tests {
                     port: 0,
                 },
                 InstalledPlan {
-                    addr_meta: Default::default(),
+                    scope: (),
                     plan: Plan::default().into(),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
@@ -11237,7 +11274,7 @@ mod tests {
                     port: 0,
                 },
                 InstalledPlan {
-                    addr_meta: Default::default(),
+                    scope: (),
                     plan: Plan::default().into(),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
@@ -11455,7 +11492,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: plan.clone().into(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -11473,7 +11510,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: plan.clone().into(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
@@ -11501,7 +11538,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: plan.into(),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
@@ -11529,7 +11566,7 @@ mod tests {
                     port: 0,
                 },
                 InstalledPlan {
-                    addr_meta: Default::default(),
+                    scope: (),
                     plan: stream_input_tls_plan().into(),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
@@ -11582,7 +11619,7 @@ mod tests {
                 shape: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -11611,7 +11648,7 @@ mod tests {
                 shape: SHAPE_LEGACY,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan {
                     id: [0xE1; 16],
                     ..Plan::default()
@@ -11679,7 +11716,7 @@ mod tests {
                 shape: SHAPE_QUIC,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan {
                     id: [0xE3; 16],
                     ..Plan::default()
@@ -11706,7 +11743,7 @@ mod tests {
                 shape: SHAPE_MODERN,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan {
                     id: [0xE4; 16],
                     ..Plan::default()
@@ -11723,7 +11760,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan {
                     id: [0xE5; 16],
                     ..Plan::default()
@@ -11764,7 +11801,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -11787,7 +11824,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
@@ -11810,7 +11847,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_VOICE,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
@@ -11833,7 +11870,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_LEGACY,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
@@ -11856,7 +11893,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 5,
                 last_used: std::cell::Cell::new(0),
@@ -11966,7 +12003,7 @@ mod tests {
     }
 
     #[test]
-    fn address_group_metadata_fits_the_previous_bucket() {
+    fn installed_plan_metadata_fits_the_catalog_tables() {
         use std::{cell::Cell, mem::size_of, sync::Arc};
 
         #[allow(dead_code)]
@@ -11976,10 +12013,18 @@ mod tests {
             generation: u64,
             last_used: Cell<u64>,
         }
+        #[allow(dead_code)]
+        struct PreviousNamedPlan {
+            family: u8,
+            shape: u8,
+            installed: super::AddrInstalledPlan,
+        }
+        assert!(size_of::<super::NamedPlan>() < size_of::<PreviousNamedPlan>());
         assert_eq!(
-            size_of::<InstalledPlan>(),
+            size_of::<super::AddrInstalledPlan>(),
             size_of::<PreviousInstalledPlan>()
         );
+        assert!(size_of::<InstalledPlan>() <= size_of::<super::AddrInstalledPlan>());
         assert!(
             size_of::<(super::Address, super::AddrPlanGroup)>()
                 <= size_of::<(super::AddrPlanKey, PreviousInstalledPlan)>()
@@ -12019,7 +12064,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -12042,7 +12087,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
@@ -12085,7 +12130,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_ECH_TS,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
@@ -12153,7 +12198,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_HTTP,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
@@ -12217,7 +12262,7 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -12230,7 +12275,7 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                addr_meta: Default::default(),
+                scope: (),
                 plan: Plan::default().into(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
