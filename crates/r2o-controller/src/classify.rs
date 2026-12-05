@@ -1271,6 +1271,8 @@ pub struct ClassifyOptions {
     pub confirm_clear: bool,
     /// Остановить базовую серию после подтверждённых противоположных исходов.
     pub stop_on_mixed_baseline: bool,
+    /// Передать замер полному классификатору при таймауте подключения.
+    pub stop_on_baseline_dial_timeout: bool,
     /// Limit the raw poison sweep to one hypothesis, as D2O `--only` does.
     pub only_poison: Option<String>,
     /// Skip these exact names in property, composed, and normal poison sweeps.
@@ -1388,6 +1390,7 @@ pub struct SeedWhole {
     pub errors: usize,
     pub unproven: usize,
     pub marked: bool,
+    pub mixed_early: bool,
     pub error: Option<String>,
 }
 
@@ -1415,6 +1418,7 @@ impl Default for ClassifyOptions {
             full_detect_semantics: true,
             confirm_clear: false,
             stop_on_mixed_baseline: false,
+            stop_on_baseline_dial_timeout: false,
             only_poison: None,
             skip_poisons: Vec::new(),
             control: None,
@@ -1845,6 +1849,7 @@ fn measure<B: ProbeBackend>(
         && let Some(seed) = &options.seed_whole
         && seed.input == seed_input(trigger, target)
         && seed.repeats == options.repeats
+        && (!seed.mixed_early || options.stop_on_mixed_baseline)
         && !seed.error.as_deref().is_some_and(is_dial_timeout_text)
     {
         let tally = Tally {
@@ -1853,8 +1858,8 @@ fn measure<B: ProbeBackend>(
             errors: seed.errors,
             unproven: seed.unproven,
             unmarked: !seed.marked,
+            mixed_early: seed.mixed_early,
             error: seed.error.clone().map(ProbeError::Transport),
-            ..Tally::default()
         };
         let observation = &mut result.trace[index];
         observation.pass = tally.pass;
@@ -1900,8 +1905,9 @@ fn measure<B: ProbeBackend>(
     let mut tally = Tally::default();
     let raw_before = current_raw_dial_count();
     let failures_before = result.rst_rule_failures_since_start();
-    let stop_on_mixed =
-        options.stop_on_mixed_baseline && spec.name == "whole" && spec.cuts.is_empty();
+    let whole = spec.name == "whole" && spec.cuts.is_empty();
+    let stop_on_mixed = whole && options.stop_on_mixed_baseline;
+    let stop_on_dial_timeout = whole && options.stop_on_baseline_dial_timeout;
     let (note_probes, note_pass, note_fail) =
         r2o_progress_seen_args(false, spec.name, result.probes, tally.pass, tally.fail);
     progress(spec.name, note_probes, note_pass, note_fail);
@@ -2013,6 +2019,8 @@ fn measure<B: ProbeBackend>(
         if outcome.as_ref().is_ok_and(|outcome| outcome.is_unmarked()) {
             tally.unmarked = true;
         }
+        let dial_timeout =
+            stop_on_dial_timeout && outcome.as_ref().is_err_and(ProbeError::is_dial_timeout);
         match outcome {
             Ok(ProbeOutcome::Accepted | ProbeOutcome::AcceptedUnmarked) => {
                 tally.pass += 1;
@@ -2035,6 +2043,9 @@ fn measure<B: ProbeBackend>(
             }
         }
         progress(spec.name, result.probes, tally.pass, tally.fail);
+        if dial_timeout {
+            break;
+        }
         if stop_on_mixed
             && tally.pass > 0
             && tally.fail > 0
@@ -2770,7 +2781,8 @@ pub fn run_base_with_backend_progress<B: ProbeBackend>(
     }
     let mut result = ClassifyResult::new(address, options.repeats);
     let base = measure_baseline(backend, &target, trigger, &options, &mut result, progress);
-    let complete = base.pass.saturating_add(base.fail) >= options.repeats
+    let complete = !stopped(&options)
+        && (base.mixed_early || base.pass.saturating_add(base.fail) >= options.repeats)
         && !base.error.as_ref().is_some_and(ProbeError::is_dial_timeout);
     let seed_whole = complete.then(|| SeedWhole {
         input: seed_input(trigger, &target),
@@ -2780,6 +2792,7 @@ pub fn run_base_with_backend_progress<B: ProbeBackend>(
         errors: base.errors,
         unproven: base.unproven,
         marked: !base.unmarked,
+        mixed_early: base.mixed_early,
         error: base.error.as_ref().map(|error| error.message().to_owned()),
     });
     BaseProbe {
@@ -3215,6 +3228,76 @@ mod raw_connect_fallback_tests {
                 assert!(result.reason.ends_with("1 прошло из 2"));
             }
         }
+    }
+
+    #[test]
+    fn ранняя_база_передаёт_смешанный_исход_без_новых_проб() {
+        let (mut backend, target, trigger, mut options, _) = fixture(
+            &[Ok(ProbeOutcome::Rejected), Ok(ProbeOutcome::Accepted)],
+            &[],
+        );
+        options.repeats = 3;
+        options.stop_on_mixed_baseline = true;
+        options.stop_on_baseline_dial_timeout = true;
+        let address = format!("{}:{}", target.host, target.port);
+        let base = super::run_base_with_backend_progress(
+            &address,
+            &trigger,
+            options.clone(),
+            &mut backend,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(base.probes, 2);
+        assert!(!base.blocked);
+        let seed = base.seed_whole.expect("завершённый смешанный исход");
+        assert!(seed.mixed_early && seed.marked);
+
+        options.seed_whole = Some(seed);
+        options.stop_on_baseline_dial_timeout = false;
+        let result = super::run_with_backend(&address, &trigger, options, &mut backend);
+        assert_eq!(result.verdict, Verdict::Flaky);
+        assert_eq!(result.probes, 0);
+        assert_eq!(backend.targets.len(), 2);
+        assert!(result.reason.ends_with("1 прошло из 2"));
+    }
+
+    #[test]
+    fn ранняя_база_передаёт_таймаут_tcp_полному_классификатору() {
+        let timeout = Err(ProbeError::DialTimeout("TCP не установился".into()));
+        let (mut backend, target, trigger, mut options, _) = fixture(
+            &[
+                timeout.clone(),
+                timeout.clone(),
+                timeout.clone(),
+                timeout,
+                Ok(ProbeOutcome::Accepted),
+                Ok(ProbeOutcome::Rejected),
+            ],
+            &[],
+        );
+        options.repeats = 3;
+        options.stop_on_baseline_dial_timeout = true;
+        let address = format!("{}:{}", target.host, target.port);
+        let base = super::run_base_with_backend_progress(
+            &address,
+            &trigger,
+            options.clone(),
+            &mut backend,
+            &mut |_, _, _, _| {},
+        );
+        assert_eq!(base.probes, 1);
+        assert!(base.seed_whole.is_none());
+        assert!(!base.blocked);
+
+        options.stop_on_baseline_dial_timeout = false;
+        options.stop_on_mixed_baseline = true;
+        options.full_detect_semantics = true;
+        let result = super::run_with_backend(&address, &trigger, options, &mut backend);
+        assert_eq!(result.verdict, Verdict::Flaky);
+        assert_eq!(result.probes, 5);
+        assert_eq!(result.trace.len(), 2);
+        assert_eq!(result.trace[0].error.as_deref(), Some("TCP не установился"));
+        assert_eq!((result.trace[1].pass, result.trace[1].fail), (1, 1));
     }
 
     #[test]
@@ -4397,6 +4480,7 @@ mod progress_seen_tests {
                 errors: 0,
                 unproven: 0,
                 marked: true,
+                mixed_early: false,
                 error: None,
             }),
             ..super::ClassifyOptions::default()

@@ -22688,13 +22688,19 @@ impl DiscoveryWorker {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     searches.update(&target, "проверяем целое приветствие", 0, 0, "", "");
                 }
-                let base_options = r2o_discovery_classify_options(
+                let mut base_options = r2o_discovery_classify_options(
                     mark,
                     client_has_tcp_timestamps,
                     target.tcp_profile(),
                     Arc::clone(&cancel),
                     None,
                 );
+                if learn_tls && client_hello.is_some() {
+                    // При неоднозначном базовом замере перебор всё равно не
+                    // начнётся. Полный классификатор сам управляет повторами TCP.
+                    base_options.stop_on_mixed_baseline = true;
+                    base_options.stop_on_baseline_dial_timeout = true;
+                }
                 // C `ask_settle`: старт отдельного базового прогона.
                 runner_searches
                     .lock()

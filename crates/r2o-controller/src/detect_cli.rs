@@ -812,6 +812,7 @@ pub fn run(
         full_detect_semantics: true,
         confirm_clear: false,
         stop_on_mixed_baseline: false,
+        stop_on_baseline_dial_timeout: false,
         only_poison: options.only_poison,
         skip_poisons: options.skip_poisons,
         control: options.control,
