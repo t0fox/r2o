@@ -11532,7 +11532,11 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         // C `T_TRIAL_SETTLE`: план уже записан/принят, сетевой зонд ещё не
         // вернулся. Guard снимает метку на любом выходе.
         let _trial_settle = R2oDnsTrialSettleGuard::new(target);
-        let connected = bound.connect(destination, remaining(step_timeout));
+        // Профиль начального плана задан опцией исходного SYN. Согласие
+        // сервера на timestamps проверочному соединению не требуется.
+        let timestamps = has_timestamp.filter(|_| initial).map_or(-1, i8::from);
+        let connected =
+            bound.connect_with_timestamps(destination, remaining(step_timeout), timestamps);
         let connect_timeout = connected
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
@@ -11591,25 +11595,16 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                             mark: confirmation_mark,
                         };
                         if let Some(path) = initial_path {
-                            if has_timestamp.is_some()
-                                && r2o_controller::fetch::verified_tcp_has_timestamp(&stream)
-                                    != has_timestamp
-                            {
-                                Err("TCP-профиль проверочного сокета отличается".into())
-                            } else {
-                                let source = std::net::SocketAddr::new(local_ip, local_port);
-                                let lookup = || {
-                                    r2o_local_tcp_probe_path(source, destination, confirmation_mark)
-                                };
-                                let before = has_timestamp.and_then(|_| lookup());
-                                let verified = r2o_controller::fetch::verify_direct_https_stream(
-                                    &options, stream,
-                                );
-                                if verified.is_ok() {
-                                    path.set(before.filter(|&route| lookup() == Some(route)));
-                                }
-                                verified
+                            let source = std::net::SocketAddr::new(local_ip, local_port);
+                            let lookup =
+                                || r2o_local_tcp_probe_path(source, destination, confirmation_mark);
+                            let before = has_timestamp.and_then(|_| lookup());
+                            let verified =
+                                r2o_controller::fetch::verify_direct_https_stream(&options, stream);
+                            if verified.is_ok() {
+                                path.set(before.filter(|&route| lookup() == Some(route)));
                             }
+                            verified
                         } else if let Some((wire_len, sni_offset)) = candidate.order_input {
                             r2o_controller::fetch::fetch_tcp_order(
                                 &options,
@@ -14263,9 +14258,14 @@ impl DirectHttpsTarget {
                     lease = lease.min(ttl);
                 }
                 let family = if self.server.is_ipv4() { 4 } else { 6 };
+                let timestamps = i8::from(self.recover_tcp_profile == control::TCP_PROFILE_TS);
                 let Ok((stream, _, _, _)) =
                     BoundTcpProbe::open(family, Some(mark)).and_then(|bound| {
-                        bound.connect(self.server, timeout.saturating_sub(started.elapsed()))
+                        bound.connect_with_timestamps(
+                            self.server,
+                            timeout.saturating_sub(started.elapsed()),
+                            timestamps,
+                        )
                     })
                 else {
                     println!(
@@ -14274,14 +14274,6 @@ impl DirectHttpsTarget {
                     );
                     return false;
                 };
-                let expected_ts = self.recover_tcp_profile == control::TCP_PROFILE_TS;
-                if r2o_controller::fetch::verified_tcp_has_timestamp(&stream) != Some(expected_ts) {
-                    println!(
-                        "{} {}: прямой TCP-зонд получил другой профиль",
-                        self.host, self.server
-                    );
-                    return false;
-                }
                 options.deadline = timeout.saturating_sub(started.elapsed());
                 let verified = r2o_controller::fetch::verify_direct_https_stream_with_grease(
                     &options, stream, ech_grease,

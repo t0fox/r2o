@@ -4685,21 +4685,6 @@ fn r2o_tcp_info(fd: std::os::fd::RawFd) -> Option<(libc::tcp_info, usize)> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn verified_tcp_has_timestamp(socket: &TcpStream) -> Option<bool> {
-    use std::os::fd::AsRawFd;
-
-    const TCPI_OPT_TIMESTAMPS: u8 = 1;
-    let (info, length) = r2o_tcp_info(socket.as_raw_fd())?;
-    (length > std::mem::offset_of!(libc::tcp_info, tcpi_options))
-        .then_some(info.tcpi_options & TCPI_OPT_TIMESTAMPS != 0)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-pub fn verified_tcp_has_timestamp(_socket: &TcpStream) -> Option<bool> {
-    None
-}
-
-#[cfg(target_os = "linux")]
 fn r2o_tcp_info_data_packets(fd: std::os::fd::RawFd) -> Option<u32> {
     let (r2o_info, r2o_length) = r2o_tcp_info(fd)?;
     let r2o_packets_end = std::mem::offset_of!(libc::tcp_info, tcpi_data_segs_out)
