@@ -161,8 +161,8 @@ fn normalized_family(family: u8) -> u8 {
 
 fn binding_budget_rank(budget: u8) -> u8 {
     match budget {
-        1 => 2, // D2K_CAT_BUDGET_PASSED
-        3 => 0, // D2K_CAT_BUDGET_CUT
+        1 => 2, // Объёмная проверка пройдена.
+        3 => 0, // Объёмная проверка выявила обрыв.
         _ => 1,
     }
 }
@@ -1069,7 +1069,7 @@ impl DiscoveryTarget {
         let high_port = u16::from_be_bytes([event.key[35], event.key[36]]);
         let low_ip: [u8; 16] = event.key[1..17].try_into().ok()?;
         let high_ip: [u8; 16] = event.key[17..33].try_into().ok()?;
-        // Старые события без направления используют эвристику портов D2K.
+        // В событиях без направления сервер определяется по портам потока.
         let (address, port) = match event.tcp_client_is_low {
             Some(true) => (ip_from_flow_key(family, high_ip)?, high_port),
             Some(false) => (ip_from_flow_key(family, low_ip)?, low_port),
@@ -1637,10 +1637,10 @@ fn has_usable_binding_with_input(
     })
 }
 
-/// C `clear_binding_matches` (`core/sched.c:5253-5260`): привязка относится к
-/// прямому проходу этой цели. Ноль в транспорте/семействе — старое значение
-/// по умолчанию; форма сравнивается через `d2k_cat_shape_fits` (ноль с любой
-/// стороны — «не измерено»); MODERN не покрывает ECH в этой проверке.
+/// Проверить, относится ли привязка к прямому проходу этой цели.
+/// Ноль в транспорте или семействе обозначает значение по умолчанию.
+/// Нулевая форма обозначает отсутствие замера и подходит к любой форме.
+/// Для измеренных форм MODERN и ECH проверяются отдельно.
 pub(crate) fn r2o_clear_binding_matches(
     kind: &str,
     binding_target: &str,
@@ -2035,8 +2035,7 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
     )
 }
 
-/// C `D2K_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/d2k_catalog.h:250-256`):
-/// полнота входа, которой добыта привязка.
+/// Полнота входных данных, на которых подтверждена привязка.
 pub const R2O_INPUT_CLIENT: u8 = 1;
 pub const R2O_INPUT_PROFILE: u8 = 2;
 pub const R2O_INPUT_TRANSFER: u8 = 3;
@@ -2089,9 +2088,8 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .endpoint
         .parse()
         .map_err(|_| "discovery endpoint must be an IP socket address")?;
-    // C `bind_confirmed` принимает любой серверный порт: d2k охватывает весь
-    // IP-трафик, а не только 443/80. Порт 80 для HTTP задаёт
-    // `from_http_portal`, здесь проверяется лишь семейство и ненулевой порт.
+    // Здесь проверяются семейство IP и ненулевой порт.
+    // Порт по умолчанию для HTTP задаёт `from_http_portal`.
     if endpoint.port() == 0 || endpoint.is_ipv4() != (target.family == 4) {
         return Err("discovery endpoint disagrees with its target family or port".into());
     }
@@ -2660,8 +2658,7 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
     plan.transport == 6
         && match shape {
             SHAPE_HTTP => plan.proto == r2o_core::plan::PROTO_HTTP,
-            // ECH-предложение — тоже TLS 1.3 по TCP: C-оракул пишет привязку
-            // формой D2K_LINK_SHAPE_ECH_TCP и принимает те же TLS-планы.
+            // Для ECH по TCP подходят TLS-планы, привязка хранит отдельную форму ECH.
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.proto == 1,
             _ if r2o_core::control::is_tcp_context_shape(shape) => plan.proto == 1,
             _ => false,
@@ -4238,9 +4235,7 @@ mod tests {
 
     #[test]
     fn ech_предложение_сохраняет_подтверждённый_tls_план_формой_ech() {
-        // C-оракул: record_shape ECH-задачи — D2K_LINK_SHAPE_ECH_TCP,
-        // bind_confirmed пишет привязку этой формой. Сохранение не должно
-        // отвергать цель только за то, что клиент предложил ECH.
+        // Цель с предложением ECH сохраняет подтверждённую привязку с формой ECH.
         let target = DiscoveryTarget {
             tcp_profile: 0,
             host: "gateway.discord.gg".into(),

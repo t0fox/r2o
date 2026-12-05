@@ -112,7 +112,7 @@ impl Fingerprint {
         any_agreement
     }
 
-    /// Обновить только объёмные приметы, не смешивая identity (как bind_confirmed D2O).
+    /// Обновить объёмные приметы с сохранением идентификационных полей.
     pub fn merge_volume_observed(&mut self, observed: &Self) {
         if self.method != observed.method {
             return;

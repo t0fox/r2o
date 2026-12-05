@@ -400,8 +400,7 @@ fn r2o_ask_command(arguments: &[std::ffi::OsString]) -> Option<i32> {
             Ok(code) => Some(code),
             Err(error) => {
                 eprintln!("r2o-controller --ask: {error}");
-                // Ошибки входных файлов C `d2kask` завершает кодом 2
-                // (read_hex_file → return 2), отказ выполнения — кодом 1.
+                // Код 2 обозначает ошибку входных данных, код 1 — ошибку выполнения.
                 Some(if error.downcast_ref::<CliUsageError>().is_some() {
                     2
                 } else {
@@ -612,8 +611,8 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
 
     for (index, question) in AskQuestion::ALL.iter().copied().enumerate() {
         if question == AskQuestion::ProtocolParse && control_trigger.is_none() {
-            // C: d2k_props_question_plan отказывает без control; шаг остаётся
-            // NOT_ASKED, а print_question называет причину.
+            // Для этого вопроса нужен контрольный снимок. При его отсутствии
+            // отчёт сохраняет причину пропуска.
             continue;
         }
         let trial_id = random_id()?;
@@ -641,7 +640,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
             Ok(bound) => bound,
             Err(_error) => {
                 steps[index].plan_len = plan_len;
-                steps[index].rc = 1; // D2K_STEP_SEND_FAIL
+                steps[index].rc = 1; // Сокет для пробы не удалось открыть.
                 steps[index].err = "порт для вопроса не занялся".into();
                 continue;
             }
@@ -673,7 +672,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
                     .into());
                 }
                 steps[index].plan_len = plan_len;
-                steps[index].rc = 2; // D2K_STEP_NO_ACK
+                steps[index].rc = 2; // Подтверждение установки плана не получено.
                 steps[index].err = error.to_string();
                 continue;
             }
@@ -688,16 +687,14 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
         if !ack.ok {
             steps[index].plan_len = plan_len;
             steps[index].ack_code = ack.reason;
-            steps[index].rc = 3; // D2K_STEP_REFUSED
+            steps[index].rc = 3; // Datapath отклонил установку плана.
             continue;
         }
         steps[index].plan_len = plan_len;
         steps[index].ack_ok = true;
 
-        // Production call-site C `d2k_props_contact_on_family`: тот же
-        // контракт use_fd/out_fd, что проверяет test-props-contact. Сокет уже
-        // занят под вопрос, план стоит ровно на его местном порту; contract
-        // подключается, выставляет таймауты, шлёт снимок и возвращает fd.
+        // План установлен на локальном порту зарезервированного сокета.
+        // Проба подключается через этот сокет и возвращает его после отправки снимка.
         let contact = r2o_props_contact_on_family_tcp_profile_contract(
             Some(bound.socket),
             &destination.ip().to_string(),
@@ -721,7 +718,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
                     .into());
                 }
                 let _ = (local_ip, local_port);
-                steps[index].rc = 4; // D2K_STEP_CONTACT_FAIL
+                steps[index].rc = 4; // Сбой при подключении к цели.
                 steps[index].err = "обращение к цели не вернуло сокет".into();
                 continue;
             }
@@ -735,7 +732,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
                     )
                     .into());
                 }
-                steps[index].rc = 4; // D2K_STEP_CONTACT_FAIL
+                steps[index].rc = 4; // Сбой при подключении к цели.
                 steps[index].err = error.to_string();
                 continue;
             }
@@ -744,7 +741,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
             client.retire_question(&options.sni, shape, family, source_port);
             drop(stream);
             steps[index].local_port = Some(local_port);
-            steps[index].rc = 4; // D2K_STEP_CONTACT_FAIL
+            steps[index].rc = 4; // Сбой при подключении к цели.
             steps[index].err = "локальный порт сокета изменился".into();
             continue;
         }
@@ -763,7 +760,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
                 }
                 drop(stream);
                 steps[index].local_port = Some(local_port);
-                steps[index].rc = 5; // D2K_STEP_NO_EXCHANGE
+                steps[index].rc = 5; // Обмен с целью не подтверждён.
                 steps[index].err = error.to_string();
                 continue;
             }
@@ -773,7 +770,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
             drop(stream);
             record_question_passed(&mut properties, question);
             steps[index].local_port = Some(local_port);
-            steps[index].rc = 9; // D2K_STEP_PASSED
+            steps[index].rc = 9; // Проба прошла.
             if let Some(exchange) = proof.exchange {
                 steps[index].bytes = exchange.bytes_after_client_hello;
                 steps[index].first_type = exchange.first_record_type;
@@ -786,7 +783,7 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
             client.retire_question(&options.sni, shape, family, source_port);
             drop(stream);
             steps[index].local_port = Some(local_port);
-            steps[index].rc = 8; // D2K_STEP_UNSENT
+            steps[index].rc = 8; // Datapath сообщил об отказе отправки.
             steps[index].err = format!("код отказа отправки {code}");
             continue;
         }
@@ -795,11 +792,11 @@ fn run_r2o_ask(options: AskCliOptions) -> Result<i32, Box<dyn Error>> {
         drop(stream);
         steps[index].local_port = Some(local_port);
         steps[index].rc = if !proof.applied {
-            6 // D2K_STEP_NO_APPLIED
+            6 // Применение плана не подтверждено.
         } else if !proof.exchange_seen {
-            5 // D2K_STEP_NO_EXCHANGE
+            5 // Обмен с целью не подтверждён.
         } else {
-            7 // D2K_STEP_NO_SERVER_HELLO
+            7 // Нет подтверждения по ServerHello.
         };
         if let Some(exchange) = proof.exchange {
             steps[index].bytes = exchange.bytes_after_client_hello;
@@ -1066,8 +1063,7 @@ fn r2o_voice_list_command(r2o_arguments: &[std::ffi::OsString]) -> Option<i32> {
         return None;
     }
 
-    // C `d2kvoice --list` разбирает весь набор флагов и игнорирует всё, кроме
-    // `--conntrack`; повторяем этот контракт, а не требуем ровно два слова.
+    // В режиме списка все параметры разбираются штатно, источник задаёт `--conntrack`.
     let r2o_options = match r2o_parse_voice_options(&r2o_arguments[1..]) {
         Ok(r2o_options) => r2o_options,
         Err(r2o_error) => {
@@ -2001,8 +1997,7 @@ fn parse_serve_both_options(arguments: &[std::ffi::OsString]) -> Result<ServeBot
 }
 
 fn parse_mark(value: &str) -> Result<u32, String> {
-    // C d2kc: strtoul(value, NULL, 0) — десятичная, 0x-шестнадцатеричная и
-    // 0-восьмеричная запись. Раньше Rust принимал только десятичную.
+    // Метка допускает десятичную, шестнадцатеричную (`0x`) и восьмеричную (`0`) запись.
     let value = value
         .trim_start()
         .strip_prefix('+')
@@ -2751,7 +2746,7 @@ fn r2o_write_http_plans(path: &Path, catalog: &Catalog, now: i64) {
     }
 }
 
-/// C `d2k_httpsearch_load` + `install`: поставить планы из файла датапату.
+/// Загрузить планы HTTP из каталога и установить их в Datapath.
 #[cfg(unix)]
 fn r2o_install_http_plans(client: &mut ControlClient, catalog_path: &Path) {
     let plans_path = catalog_path.with_file_name("http-plans.txt");
@@ -3139,7 +3134,7 @@ fn r2o_read_dns_service_files(
 #[cfg(unix)]
 const R2O_DNS_TASK_CAPACITY: usize = 64;
 
-/// Состояние `dns_services`/`dns_service_live` текущего D2O main.
+/// Состояние настроенных DNS-служб и их проверок.
 #[cfg(unix)]
 struct R2oDnsServices {
     services: Vec<r2o_core::dns_config::DnsService>,
@@ -3818,9 +3813,8 @@ thread_local! {
     static R2O_DNS_PREFLIGHT_FORCE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// C `d2k_sched_bind_hook` + `d2k_sched_mark_hook` для health-сокета: до
-/// запуска worker'а проверяем ровно те две локальные операции, ошибки которых
-/// C называет разными текстами.
+/// Проверить привязку сокета и установку метки перед запуском проверки DNS.
+/// Ошибки этих операций учитываются отдельно.
 #[cfg(unix)]
 fn r2o_dns_health_preflight(transport: u8, family: u8, mark: Option<u32>) -> R2oDnsHealthPreflight {
     #[cfg(test)]
@@ -7463,7 +7457,7 @@ fn r2o_http_delete_binding_allowed(
     family: u8,
     binding: &r2o_core::control::BindingContext,
 ) -> bool {
-    // C `hs_del_plan`: binding есть, family совпадает, d2k_binding_known.
+    // Удаление относится к известной постоянной именной привязке этого семейства.
     binding.family == family && binding.is_known() && !binding.temporary && binding.kind == 1
 }
 
@@ -7518,7 +7512,7 @@ impl ControlClient {
         deadline: std::time::Instant,
     ) -> Result<Option<r2o_core::control::Ack>, Box<dyn Error>> {
         let expected_trial_id = control_command_trial_id(command, expected);
-        // D2O V22 подтверждает удаление адресной пробы без trial ID.
+        // В протоколе V22 подтверждение удаления адресной пробы приходит без trial ID.
         let allow_untagged_delete =
             expected == COMMAND_DEL_ADDR_PROBE && r2o_control_wire() == control::WireProfile::V22;
         loop {
@@ -7619,10 +7613,10 @@ const R2O_HTTP_QUEUE_LIMIT_BYTES: usize = 32 * 1024;
 const R2O_HTTP_FAILURE_LIMIT_BYTES: usize = 64 * 1024;
 #[cfg(unix)]
 const R2O_HTTP_FAILURE_RECORD_LIMIT_BYTES: usize = 8 * 1024;
-/// `sizeof(rec)` D2O; посчитано по тому же C-структурному определению.
+/// Учётный размер одной записи диагностики HTTP.
 #[cfg(unix)]
 const R2O_HTTP_RECORD_BYTES: usize = 1480;
-/// `sizeof(pend)` D2O.
+/// Учётный размер элемента очереди диагностики HTTP.
 #[cfg(unix)]
 const R2O_HTTP_QUEUE_ITEM_BYTES: usize = 273;
 #[cfg(unix)]
@@ -7982,9 +7976,8 @@ fn measured_http_candidate_keys(catalog: &Catalog) -> Vec<String> {
         R2O_HS_MEASURED_SEEN_MAX, R2oHttpMeasuredPoisons, plan_poison_specs,
     };
 
-    // C `hs_measured_poisons` (`d2kc.c`): собрать спеки подтверждённых
-    // TLS-планов (не больше 64), самые успешные первыми, затем регистрировать
-    // их через `d2k_httpsearch_measured_poison`.
+    // Зарегистрировать до 64 вариантов из подтверждённых TLS-планов.
+    // Сначала идут варианты с наибольшим числом успешных применений.
     let mut seen = Vec::new();
     'boxes: for box_record in &catalog.boxes {
         for plan in &box_record.plans {
@@ -10245,8 +10238,8 @@ fn r2o_budget_mark_from_result(result: &Result<r2o_controller::fetch::FetchResul
     }
 }
 
-/// C `t->ver.budget` (`core/include/d2k_verify.h:197-200`). Нумерация
-/// донорская: каталожная отметка (`R2O_CAT_BUDGET_*`) — другое поле.
+/// Итог объёмной проверки отдельной пробы. Для каталога он преобразуется
+/// в отметку `R2O_CAT_BUDGET_*`.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oConfirmBudget {
@@ -10270,9 +10263,9 @@ fn r2o_confirm_budget_from_mark(mark: u8) -> R2oConfirmBudget {
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct R2oConfirmVolumeLadder {
-    /// C `t->vol.verdict == D2K_VOL_CUT` — измерен обрыв исходящей лестницы.
+    /// Измерен обрыв исходящей объёмной проверки.
     volume_cut: bool,
-    /// C `t->vol.rx_cut` — обрыв входящего тела уже доказан.
+    /// Подтверждён обрыв входящего тела ответа.
     rx_cut: bool,
     /// C `ladder_candidate(t)`: план пришёл из лестницы белого имени.
     ladder_candidate: bool,
@@ -10458,9 +10451,7 @@ fn r2o_confirm_discovery_outcome(
     if outcome.plan_text.is_none()
         || r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified
     {
-        // C `verify_confirm` пишет `D2K_VERBY_REPLAY_HANDSHAKE`/`PROBE_HANDSHAKE`
-        // по `t->ver.replay_proof`/`handshake_proof`. Признак остаётся в
-        // результате зонда, поэтому передаётся записи привязки по цели.
+        // Сохранённая привязка получает уровень подтверждения из результата пробы.
         if outcome.plan_text.is_some() {
             r2o_confirmed_proof_set(&outcome.target, verified_by);
         } else {
@@ -12944,7 +12935,7 @@ fn r2o_compiled_plan_for_wire(compiled: CompiledPlan) -> Result<Vec<u8>, String>
         .map_err(|error| format!("R2OP→D2KP: {error}"))
 }
 
-/// План для внешнего провода: v22 C-датапат принимает только `D2KP`.
+/// Подготовить план для текущего профиля IPC. Профиль V22 использует `D2KP`.
 fn r2o_plan_records_for_wire(records: &[u8]) -> Result<Vec<u8>, String> {
     r2o_plan_records_for_profile(r2o_control_wire(), records)
 }
@@ -14835,14 +14826,14 @@ const R2O_DISCOVERY_PARTIAL_FINISH_RETRY: std::time::Duration =
 #[cfg(unix)]
 const R2O_DISCOVERY_LATE_RST_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(10 * 60);
-/// D2O `AREA_RETRY_BASE_MS`; в тестах уменьшено, чтобы проверять backoff быстро.
+/// Начальная задержка перед повтором. Тесты используют короткий интервал.
 #[cfg(unix)]
 #[cfg(not(test))]
 const R2O_AREA_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(15);
 #[cfg(unix)]
 #[cfg(test)]
 const R2O_AREA_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(50);
-/// D2O `AREA_RETRY_MAX_MS`.
+/// Верхняя граница задержки перед повтором.
 #[cfg(unix)]
 const R2O_AREA_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 #[cfg(unix)]
@@ -15347,10 +15338,8 @@ impl R2oEchWitnessResolutionCache {
         } else {
             self.next
         };
-        // C `ech_rr_store`: курсор двигается всегда, когда выбранный слот
-        // совпал с `ech_rr_next`, включая повторную запись существующего
-        // имени в этом слоте. Иначе следующее новое имя вытесняет не тот
-        // слот, что в D2O.
+        // Запись в текущий слот сдвигает курсор даже при обновлении имени.
+        // Следующая вставка вытеснит запись уже из следующего слота.
         if slot == self.next {
             self.next = (self.next + 1) % R2O_DISCOVERY_ECH_RR_CAPACITY;
         }
@@ -15403,10 +15392,8 @@ fn r2o_ev_outer_appdata(event: Option<&r2o_core::control::LegacyExchangeEvent>) 
     event.is_some_and(|event| event.seen_types & 0x08 != 0)
 }
 
-/// C `on_exchange` (`sched.c:10626-10649`), ветвь `d2k_ev_outer_appdata`:
-/// последующий TLS-ответ по подтверждённому имени освобождает только задачу
-/// наблюдения (`T_WATCHING`), но не подтверждённый план. Собственный зонд
-/// узнаётся по ключу потока (`t->ver_flow`), а не по флагу `planned`.
+/// Последующий TLS-ответ по подтверждённому имени завершает наблюдение
+/// с сохранением плана. Собственный зонд определяется по ключу потока.
 #[cfg(unix)]
 fn r2o_handle_outer_appdata_followup(
     worker: &mut DiscoveryWorker,
@@ -15494,8 +15481,7 @@ fn r2o_say_quiet(key: &str, line: String) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .allow(key, std::time::Instant::now());
     if allowed {
-        // В d2kc `say_fn` — это `sched_say`, поэтому подтверждённая строка
-        // получает локальный префикс времени и flush, как в C.
+        // Запись получает локальную отметку времени и сразу сбрасывается в журнал.
         r2o_sched_say(&line);
     }
 }
@@ -15795,9 +15781,8 @@ struct R2oDiscoveryQueueEntry {
     queued_event: u64,
     hot_event: u64,
     catalog_generation: u64,
-    /// D2O `tcp.worker_arg`: аргумент задачи замера, освобождается при
-    /// извлечении/истечении/сбросе очереди. Держит счётчик живым ровно
-    /// столько, сколько задача ждёт worker'а.
+    /// Учёт ожидающей задачи заканчивается при её извлечении, истечении
+    /// срока ожидания или сбросе очереди.
     #[allow(dead_code)]
     memory: R2oDiagTrackedMemory,
 }
@@ -15840,8 +15825,7 @@ impl Drop for R2oDiagTrackedMemory {
 
 #[cfg(unix)]
 impl R2oDiscoveryQueueEntry {
-    /// D2O `sizeof(worker_arg)` из `core/sched.c`; счётчик site 0 показывает
-    /// столько же байт на ожидающую задачу замера.
+    /// Учётный размер ожидающей задачи для счётчика памяти очереди.
     const R2O_WORKER_ARG_BYTES: usize = 512;
 
     fn new(
@@ -15921,9 +15905,7 @@ impl R2oOwnPlanHistory {
     }
 }
 
-/// Структурированный итог последней пробы кандидата: то, что C `task.ver`
-/// получает от `d2k_verify_*`. Строки progress остаются для журнала; эти поля
-/// питают DNS task-ячейку и live-секцию.
+/// Итог последней пробы кандидата для состояния DNS-задачи и снимка панели.
 #[cfg(unix)]
 #[derive(Clone, Debug, Default)]
 struct R2oDiscoveryVerify {
@@ -16793,9 +16775,8 @@ fn r2o_discovery_record_plan_progress(
         .update_plan_progress(target, plan_text, source, application, last_result);
 }
 
-/// C `d2k_ver_result` из фактического результата пробы. Уровень — не догадка:
-/// APPLICATION только для полного прикладного ответа, HANDSHAKE — для
-/// завершённого рукопожатия/доказательства, TRANSPORT — когда TCP встал.
+/// Определить наивысший подтверждённый уровень пробы по установлению TCP,
+/// завершению рукопожатия и получению полного прикладного ответа.
 #[cfg(unix)]
 fn r2o_discovery_verify_snapshot(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
@@ -18491,12 +18472,11 @@ struct R2oShapeWait {
     planned: bool,
 }
 
-/// C `task.prop_*`: состояние вопроса о свойствах.
+/// Состояние пробы свойств.
 ///
-/// `T_PROPS_CONTACT` копит применения/ответы до ключа потока (`early`,
-/// `early_x`), `T_PROPS_WAIT` сверяет полный ключ (`flow`) и plan_id.
-/// Первый прошедший вопрос обновляет `DpiProps` и завершает опрос — как
-/// `d2k_props_question_passed` + `question_retire` в C.
+/// Ранние события накапливаются до получения ключа потока. Затем события
+/// сверяются по ключу потока и идентификатору плана. Первый успешный ответ
+/// обновляет `DpiProps` и завершает опрос.
 #[cfg(unix)]
 #[derive(Clone, Debug, Default)]
 struct R2oPropsState {
@@ -21990,8 +21970,7 @@ group_block_proven: false,
                     r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(
                         &discovery_tried,
                     );
-                // Сначала проверенный generic-кандидат pad64+seqovl: он
-                // закрывает SNI-блокировку без полного перебора d2o.
+                // Первым проверяется базовый кандидат pad64+seqovl для блокировки по SNI.
                 let seed = r2o_controller::r2o_fallback::r2o_pad64_seed(plan_shape, send_cap)
                     .filter(|text| {
                         !discovery_tried.contains(&r2o_controller::r2o_fallback::tried_key(text))
@@ -26664,7 +26643,7 @@ group_block_proven: false,
             } else if !r2o_discovery_volume_challenge_outcome(&outcome) {
                 let failed_at = std::time::Instant::now();
                 let default_retry = outcome.retry_after.unwrap_or(R2O_DISCOVERY_FAILURE_RETRY);
-                // D2O area_retry_delay: 15 с, далее удвоение до 5 минут.
+                // Задержка перед повтором растёт до пяти минут.
                 let previous_retry = self.failed_retry_after.get(&failure_key).copied();
                 let backoff = match previous_retry {
                     Some(previous) if previous < R2O_AREA_RETRY_MAX => {
@@ -26698,7 +26677,7 @@ group_block_proven: false,
                 // имени. После неудачного поиска её должен заменить
                 // failure-cooldown: иначе имя остаётся в `seen` навсегда и
                 // после истечения backoff повторная классификация всё равно
-                // отклоняется. D2O повторяет область после area_retry_delay.
+                // отклоняется. Следующая попытка начинается по истечении задержки.
                 // Прямой CLEAR — отдельная лестница 10/30/60 минут: её
                 // состояние держится в clear_streaks и не должно терять seen.
                 if !outcome.direct_clear {
@@ -28021,10 +28000,8 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech(
     (outcome, probes)
 }
 
-/// D2O считает HTTPS RR имени доказательством «настоящего ECH» только когда
-/// `public_name` конфигурации не совпадает с самим именем: тогда имя — origin,
-/// а снаружи уходит public_name. Если же `public_name == name`, это внешнее
-/// имя ECH; обычный замер по нему бессмыслен, нужен повтор байтов клиента.
+/// Прямая ECH-проба использует имя origin и отдельное внешнее `public_name`.
+/// Для цели, совпадающей с внешним именем, нужен повтор байтов клиента.
 #[cfg(unix)]
 fn r2o_ech_direct_config_usable(
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -28249,8 +28226,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         }
     };
     let white = r2o_discovery_white_trigger(white_name);
-    // C `d2k_detect_sched_tcp` получает ip/port, а не строку endpoint:
-    // разбираем проверенный SocketAddr, чтобы IPv6 получил ровно `[ip]:port`.
+    // Разбор SocketAddr разделяет числовой адрес и порт, в том числе для IPv6.
     let (bridge_ip, bridge_port) = match target.endpoint.parse::<std::net::SocketAddr>() {
         Ok(address) => (address.ip().to_string(), address.port()),
         Err(_) => {
@@ -28881,7 +28857,7 @@ fn r2o_ask_pos_decided(properties: &r2o_controller::classify::DpiProps, pos: usi
     }
 }
 
-/// Поля C `d2k_props_step`, нужные `print_step`.
+/// Данные одного шага пробы для печати в отчёте.
 #[cfg(unix)]
 #[derive(Default)]
 struct R2oAskStep {
@@ -33213,13 +33189,8 @@ impl ControlClient {
                         let target = r2o_late_rx_hellos
                             .discovery_target_for_tcp_silence(&event, std::time::Instant::now());
                         if let Some(target) = target {
-                            // D2O не снимает установленный план по одному
-                            // «молчанию»: area_failure оставляет план
-                            // установленным и назначает повтор. Снятие
-                            // привязки здесь превращало кратковременную
-                            // задержку ответа в полный обрыв до следующего
-                            // подтверждения. Привязку снимает только
-                            // доказанный отказ (RX-проверка/RST-после-APPLIED).
+                            // Молчание запускает повторную проверку с сохранением плана.
+                            // Для снятия привязки нужен подтверждённый отказ.
                             let family_candidates = discovery
                                 .as_ref()
                                 .map(|(_, catalog, _, _)| {
@@ -33704,11 +33675,8 @@ impl ControlClient {
                             }
                             Some(mut input) => {
                                 if event.planned {
-                                    // План сохраняется: зависание ещё не
-                                    // доказанный отказ. D2O оставляет area
-                                    // установленной и назначает повтор;
-                                    // снятие привязки здесь рвало рабочий
-                                    // gateway на каждом OP_HELLO timeout.
+                                    // При задержке ответа план остаётся установленным
+                                    // до результата повторной проверки.
                                     let _ = &input.discovery_target;
                                 }
                                 if let Some((discovery_worker, catalog, _, _)) = discovery.as_ref()
@@ -36053,13 +36021,11 @@ impl ControlClient {
         Ok(())
     }
 
-    /// Обработать C-событие SUSPECT (0x0002) в v22-профиле.
+    /// Обработать событие SUSPECT (0x0002) профиля V22.
     ///
-    /// C HELLO не несёт форму приветствия, поэтому цель строится по ключу
-    /// потока и `client_shape` из самого SUSPECT. Коды совпадают с
-    /// D2K_SUSPECT_*; для 1/2/3/4 повторяется семантика R2O-событий, для
-    /// 5/6/8 запускается полная классификация (R2O late-RX требует снимок,
-    /// которого у C SUSPECT нет).
+    /// Цель строится по ключу потока и полю `client_shape` из SUSPECT.
+    /// Коды 1–4 имеют собственные обработчики. Коды 5, 6 и 8 запускают
+    /// полную классификацию, поскольку для проверки позднего ответа нужен снимок.
     #[cfg(unix)]
     fn r2o_handle_legacy_suspect(
         &mut self,
@@ -36088,7 +36054,7 @@ impl ControlClient {
             );
             return;
         };
-        // C `on_suspect`: Telegram VPS-туннель и имя-приманка D2K не цели.
+        // Discovery пропускает домены туннелей Telegram и контрольную приманку.
         if r2o_controller::domain::is_telegram_tunnel_domain(&target.host) {
             println!(
                 "v22 SUSPECT {}: замер не запускаю: домен обслуживается Telegram VPS-туннелем",
@@ -40148,10 +40114,8 @@ fn r2o_props_bind_udp() -> std::io::Result<(std::os::fd::OwnedFd, u16)> {
     r2o_props_bind_udp_family(4)
 }
 
-/// C `d2k_props_contact_on_family_tcp_profile` (`compose.c:632-753`) в
-/// контрактной форме: `use_fd`/`out_fd` и коды -1/-3. Production
-/// `run_r2o_ask` продолжает пользоваться прежней обёрткой, которая отдаёт
-/// поток с уже выставленными таймаутами.
+/// Выполнить пробу через переданный сокет или открыть новый.
+/// По запросу возвращает сокет с настроенными таймаутами.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn r2o_props_contact_on_family_tcp_profile_contract(
@@ -40210,7 +40174,7 @@ fn r2o_props_contact_on_family_tcp_profile_contract(
     }
 }
 
-/// Коды контракта `d2k_props_contact_on_family_tcp_profile` словами.
+/// Текстовое описание ошибки подключения для отчёта.
 #[cfg(unix)]
 fn r2o_props_contact_error_text(code: i32) -> String {
     match code {
@@ -42746,8 +42710,7 @@ mod tests {
         state.live[0].http_status = 200;
         snapshot(&state, "task_overrides_health");
 
-        // Подтверждённая задача в T_WATCHING без плана live и без ответа:
-        // общая ветка «Подозрение передано в штатный конвейер D2O».
+        // Подтверждённая задача в ожидании ответа передаёт событие в Discovery.
         set_task(
             &mut state,
             r2o_controller::live::DnsTaskState::Watching,
@@ -45048,7 +45011,7 @@ mod tests {
         write_event(&mut output, &event, 4000, 500);
         worker.searches.lock().unwrap().entries.clear();
 
-        // 5/6. d2k_sched_free -> shutdown для двух незакрытых задач.
+        // 5/6. Завершение планировщика обрабатывает две незакрытые задачи.
         let shutdown_a = target("shutdown-a.example", "198.51.100.64", 1);
         let shutdown_b = target("shutdown-b.example", "198.51.100.65", 3);
         {
@@ -45094,11 +45057,8 @@ mod tests {
         }
     }
 
-    /// C/Rust differential порядка терминальной жизни задачи: task_reset,
-    /// task_done, task_fail и d2k_sched_free. Сверяются событие, его
-    /// однократность, освобождение слота, состояние отдыха и shutdown в
-    /// порядке слотов. C-ресурсы (fd, join, madvise) пишутся отдельным
-    /// файлом: в Rust задачи не держат fd, а madvise отсутствует.
+    /// Проверяет однократность терминальных событий и освобождение слотов
+    /// при сбросе, успехе, отказе и остановке планировщика.
     #[cfg(unix)]
     #[test]
     fn scheduler_task_lifecycle_order_matches_c() {
@@ -45422,8 +45382,7 @@ mod tests {
         )
         .unwrap();
 
-        // 4. d2k_sched_free: shutdown по слотам, даже когда report_id идёт
-        //    против порядка слотов (9 в слоте 0, 2 в слоте 1).
+        // 4. Завершение идёт по слотам даже при обратном порядке идентификаторов.
         let shutdown_a = target("shutdown-a.example", "198.51.100.63", 1);
         let shutdown_b = target("shutdown-b.example", "198.51.100.64", 3);
         let shutdown_a_key = super::r2o_discovery_task_key(&shutdown_a);
@@ -48109,7 +48068,7 @@ mod tests {
             super::SHAPE_LEGACY,
             super::SHAPE_LEGACY
         ));
-        // C `d2k_cat_shape_fits` не делает исключения MODERN→ECH_TCP.
+        // Область группы с формой MODERN сопоставляется отдельно от ECH_TCP.
         assert!(!super::group_shape_fits(
             super::SHAPE_MODERN,
             super::SHAPE_ECH_TCP
@@ -48616,7 +48575,7 @@ mod tests {
         assert_eq!(&identified[4..identified.len() - 16], &base[4..]);
         assert_eq!(&identified[identified.len() - 16..], &id);
 
-        // C `d2k_link_set_suffix_family` без identity шлёт 16 нулевых байт.
+        // Кадр без идентификатора области заканчивается 16 нулевыми байтами.
         let zeros = control_frame_with_area_id(&base, [0; 16]).unwrap();
         assert_eq!(&zeros[zeros.len() - 16..], &[0; 16]);
 
@@ -52580,9 +52539,9 @@ mod tests {
         let compiled =
             super::catalog_commands_with_send_cap(&mut catalog, u16::MAX as usize, 1).unwrap();
 
-        // d2o core/sched.c::d2k_sched_sync_step sends 75 commands for this
-        // catalog and counts only the 111 weak plus 115 unshaped bindings.
-        // Seventeen stronger-context duplicates are intentionally not skips.
+        // Для этого каталога ожидаются 75 команд. Счётчик пропусков включает
+        // 111 слабых привязок и 115 привязок без формы. Более точные
+        // дубликаты учитываются при выборе команды по области.
         assert_eq!(compiled.commands.len(), 75);
         assert_eq!(compiled.skipped, 226);
         std::fs::remove_dir_all(directory).unwrap();
@@ -55802,9 +55761,8 @@ mod tests {
         assert!(!worker.r2o_note_followup_tls_observation(&unknown));
     }
 
-    /// C-дифференциал `on_exchange`/`d2k_ev_outer_appdata`: задачу
-    /// `T_WATCHING` освобождает только ЧУЖОЙ поток; собственный зонд
-    /// (`t->ver_flow`) и неподтверждённая задача остаются на месте.
+    /// Подтверждённое наблюдение завершается по стороннему потоку.
+    /// События собственного зонда и неподтверждённые задачи остаются в работе.
     #[cfg(unix)]
     #[test]
     fn outer_appdata_followup_matches_c() {
@@ -60617,8 +60575,7 @@ mod tests {
         ) -> (String, bool, bool, u32) {
             let prepared = super::r2o_prepare_discovery_candidate(target, source_text).unwrap();
             let plan_id = prepared.plan_id;
-            // C install_next всегда конвертирует текст в D2KP; профиль V22
-            // выбирает тот же провод, что у C-оракула.
+            // Проверка профиля V22 отправляет план в формате D2KP.
             let wire_records = super::r2o_plan_records_for_profile(
                 r2o_core::control::WireProfile::V22,
                 &prepared.wire_records,
@@ -68568,10 +68525,8 @@ group_block_proven: false,
     fn measured_http_candidates_canonicalize_out_of_order_specs() {
         use r2o_controller::catalog::Plan as SavedPlan;
 
-        // C `d2k_httpsearch_measured_poison` переставляет признаки в
-        // канонический порядок ttl, badsum, seqshift, поэтому спека из
-        // плана `badsum ttl=64` даёт ключ `fake:ttl=64+badsum`, а не
-        // невалидный `fake:badsum+ttl=64`.
+        // Признаки ключа нормализуются в порядке ttl, badsum, seqshift.
+        // Вход `badsum ttl=64` даёт ключ `fake:ttl=64+badsum`.
         let catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![SavedPlan {
@@ -72806,9 +72761,8 @@ group_block_proven: false,
         started.sort();
         // Очередная пара стартов зависит от гонки постановки задач и wake
         // worker'а: под нагрузкой worker может взять первую задачу до
-        // постановки второй. Проверяем инвариант C: стартовали ровно две,
-        // третья ждёт первого тика; порядок очереди покрыт отдельным
-        // `d2o_scheduler_queue_order_matches_donor`.
+        // постановки второй. Первые две задачи стартуют, третья ждёт
+        // первого тика планировщика.
         let all = ["first.example", "second.example", "third.example"];
         let mut waiting = None;
         for name in all {
