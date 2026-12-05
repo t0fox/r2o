@@ -4,7 +4,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -32,7 +32,7 @@ enum SystemDnsLookup {
     Failed,
 }
 
-/// Один DoH endpoint D2O `route_dns.c` (порядок и транспорт важны).
+/// Адрес DoH-резолвера и его HTTP-транспорт.
 struct DohEndpoint {
     host: &'static str,
     ip: &'static str,
@@ -57,10 +57,21 @@ const DOH_ENDPOINTS: &[DohEndpoint] = &[
     },
 ];
 
-/// TLS-профили DoH: отдельный для h1 (без ALPN) и h2 (ALPN h2), как C.
+/// TLS-профили DoH с общими доверенными корнями и отдельными кэшами сессий.
 pub(crate) struct DohTls {
-    pub(crate) h1: Arc<rustls::ClientConfig>,
-    pub(crate) h2: Arc<rustls::ClientConfig>,
+    h1: Arc<rustls::ClientConfig>,
+    h2: OnceLock<Arc<rustls::ClientConfig>>,
+}
+
+impl DohTls {
+    fn http2(&self) -> &Arc<rustls::ClientConfig> {
+        self.h2.get_or_init(|| {
+            let mut config = self.h1.as_ref().clone();
+            config.alpn_protocols = vec![b"h2".to_vec()];
+            config.resumption = rustls::client::Resumption::default();
+            Arc::new(config)
+        })
+    }
 }
 
 static DOH_TLS_CACHE: LazyLock<Mutex<HashMap<Option<PathBuf>, Result<Arc<DohTls>, String>>>> =
@@ -75,12 +86,12 @@ pub(crate) fn doh_tls(ca_bundle: Option<&Path>) -> Result<Arc<DohTls>, String> {
     if cache.len() >= 8 {
         cache.clear();
     }
-    let built = (|| {
-        Ok::<_, String>(Arc::new(DohTls {
-            h1: build_doh_tls_config(key.as_deref(), false)?,
-            h2: build_doh_tls_config(key.as_deref(), true)?,
-        }))
-    })();
+    let built = build_doh_tls_config(key.as_deref()).map(|config| {
+        Arc::new(DohTls {
+            h1: Arc::new(config),
+            h2: OnceLock::new(),
+        })
+    });
     cache.insert(key, built.clone());
     built
 }
@@ -104,17 +115,12 @@ pub(crate) async fn resolve_cf_ips(
     outbound: &OutboundConnector,
     ca_bundle: Option<&Path>,
 ) -> Result<Vec<IpAddr>, String> {
-    let system_domain = domain.to_string();
-    let doh_domain = domain.to_string();
-    // Как C: при недоступном CA/TLS DoH просто не используется, а системный
-    // DNS остаётся рабочим путём.
-    let tls = doh_tls(ca_bundle).ok();
     resolve_cf_ips_with_status(
         domain,
-        move || async move { system_dns_lookup(system_domain).await },
+        || system_dns_lookup(domain.to_owned()),
         move || async move {
-            let tls = tls?;
-            resolve_doh_ips(&doh_domain, outbound, &tls).await
+            let tls = doh_tls(ca_bundle).ok()?;
+            resolve_doh_ips(domain, outbound, &tls).await
         },
     )
     .await
@@ -416,7 +422,7 @@ async fn query_wire(
             "application/dns-message",
             query,
             outbound,
-            Arc::clone(&tls.h2),
+            Arc::clone(tls.http2()),
             DOH_REQUEST_TIMEOUT,
         )
         .await
@@ -488,8 +494,7 @@ pub(crate) fn interleave_addresses(replies: &[ProtectedReply]) -> Vec<(IpAddr, &
     result
 }
 
-/// Проверить CA bundle до старта, как C `tg_tls_client_context` в main.c:
-/// при явно заданном, но нечитаемом/пустом файле запуск прекращается.
+/// Проверить явно заданный CA bundle до запуска сервера.
 pub fn validate_doh_ca_bundle(path: &Path) -> Result<(), String> {
     doh_tls(Some(path)).map(|_| ())
 }
@@ -554,7 +559,7 @@ mod tests {
     };
 
     #[test]
-    fn doh_ca_bundle_validation_matches_c_startup() {
+    fn doh_проверяет_ca_bundle_и_готовит_http2_по_запросу() {
         let missing = std::env::temp_dir().join("r2o-tg14-missing-ca.pem");
         let _ = std::fs::remove_file(&missing);
         assert!(super::validate_doh_ca_bundle(&missing).is_err());
@@ -571,7 +576,36 @@ mod tests {
         ));
         std::fs::write(&path, ca.serialize_pem().unwrap()).unwrap();
         assert!(super::validate_doh_ca_bundle(&path).is_ok());
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let tls = super::doh_tls(Some(&path)).unwrap();
+        assert!(tls.h1.alpn_protocols.is_empty());
+        assert!(tls.h2.get().is_none());
+        let h2 = tls.http2();
+        assert_eq!(h2.alpn_protocols, [b"h2".to_vec()]);
+        assert!(Arc::ptr_eq(h2, tls.http2()));
+        assert!(tls.h1.alpn_protocols.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dns_из_кэша_не_создаёт_tls_профиль() {
+        let domain = "cached-doh-profile.test";
+        let bundle =
+            std::env::temp_dir().join(format!("r2o-cached-doh-profile-{}.pem", std::process::id()));
+        let ips = vec!["192.0.2.1".parse().unwrap()];
+        cache_cf_ips(domain, ips.clone(), Duration::from_secs(60));
+
+        let outbound = crate::outbound::OutboundConnector::direct();
+        let result = super::resolve_cf_ips(domain, &outbound, Some(&bundle)).await;
+        clear_cf_ip(domain);
+
+        assert_eq!(result.unwrap(), ips);
+        assert!(
+            !super::DOH_TLS_CACHE
+                .lock()
+                .unwrap()
+                .contains_key(&Some(bundle))
+        );
     }
 
     #[test]

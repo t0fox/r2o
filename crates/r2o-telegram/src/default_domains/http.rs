@@ -20,41 +20,33 @@ fn build_tls_config() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
-/// TLS-конфиг DoH: при заданном `ca_bundle` доверять только ему, как C
-/// `tg_tls_client_context` (`SSL_CTX_load_verify_locations`). `http2`
-/// включает ALPN `h2`; иначе ALPN не предлагается, как C h1-путь.
+/// Общая проверка сертификатов для обоих транспортов DoH.
+/// Явно заданный CA bundle полностью заменяет встроенные корни.
 pub(crate) fn build_doh_tls_config(
     ca_bundle: Option<&std::path::Path>,
-    http2: bool,
-) -> Result<Arc<rustls::ClientConfig>, String> {
-    let root_store = if let Some(path) = ca_bundle {
-        let file = std::fs::File::open(path)
-            .map_err(|error| format!("не удалось открыть CA bundle {}: {error}", path.display()))?;
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
-            roots
-                .add(cert.map_err(|error| format!("некорректный CA cert: {error}"))?)
-                .map_err(|error| format!("не удалось добавить CA cert: {error}"))?;
-        }
-        if roots.is_empty() {
-            return Err(format!(
-                "CA bundle {} не содержит сертификатов",
-                path.display()
-            ));
-        }
-        roots
-    } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        roots
+) -> Result<rustls::ClientConfig, String> {
+    let Some(path) = ca_bundle else {
+        return Ok(build_tls_config());
     };
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    if http2 {
-        config.alpn_protocols = vec![b"h2".to_vec()];
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("не удалось открыть CA bundle {}: {error}", path.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
+        roots
+            .add(cert.map_err(|error| format!("некорректный CA cert: {error}"))?)
+            .map_err(|error| format!("не удалось добавить CA cert: {error}"))?;
     }
-    Ok(Arc::new(config))
+    if roots.is_empty() {
+        return Err(format!(
+            "CA bundle {} не содержит сертификатов",
+            path.display()
+        ));
+    }
+
+    Ok(rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 /// Выполнить HTTPS GET и вернуть тело ответа в виде `String`.
