@@ -9970,6 +9970,7 @@ const R2O_FAMILY_RECOVERY_QUEUE: usize = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oFamilyRecoveryMode {
     Discovery,
+    PlannedSilence,
     PlanNews(std::time::Instant),
     RtcRecheck(std::time::Instant),
 }
@@ -10295,7 +10296,9 @@ impl R2oFamilyRecoveryWorker {
             mode,
             queued_at,
             deadline: match mode {
-                R2oFamilyRecoveryMode::Discovery => queued_at + R2O_FAMILY_RECOVERY_BUDGET,
+                R2oFamilyRecoveryMode::Discovery | R2oFamilyRecoveryMode::PlannedSilence => {
+                    queued_at + R2O_FAMILY_RECOVERY_BUDGET
+                }
                 R2oFamilyRecoveryMode::PlanNews(deadline)
                 | R2oFamilyRecoveryMode::RtcRecheck(deadline) => deadline,
             },
@@ -10387,7 +10390,9 @@ fn r2o_family_recovery_failure_action(
     mode: R2oFamilyRecoveryMode,
 ) -> R2oFamilyRecoveryFailureAction {
     match mode {
-        R2oFamilyRecoveryMode::Discovery => R2oFamilyRecoveryFailureAction::FullClassifier,
+        R2oFamilyRecoveryMode::Discovery | R2oFamilyRecoveryMode::PlannedSilence => {
+            R2oFamilyRecoveryFailureAction::FullClassifier
+        }
         R2oFamilyRecoveryMode::PlanNews(_) | R2oFamilyRecoveryMode::RtcRecheck(_) => {
             R2oFamilyRecoveryFailureAction::WaitForEvidence
         }
@@ -22205,7 +22210,7 @@ impl DiscoveryWorker {
                                         "по {} план {} — это план потока подозрения, бюджет не пройден: кандидат не подтверждаю, продолжаю свои планы",
                                         target.host, candidate.box_id
                                     );
-                                    break;
+                                    continue;
                                 }
                                 let candidate_outcome = DiscoveryOutcome {
                                     target: target.clone(),
@@ -32500,10 +32505,20 @@ impl ControlClient {
                             let bootstrap = outcome.bootstrap;
                             let queued = catalog_confirmation_pending
                                 || discovery.as_mut().is_some_and(|(worker, _, _, _)| {
-                                    self.r2o_queue_after_family_failure(
-                                        worker,
-                                        outcome.target.clone(),
-                                    )
+                                    if outcome.mode == R2oFamilyRecoveryMode::PlannedSilence {
+                                        self.r2o_queue_tcp_suspect(
+                                            worker,
+                                            outcome.target.clone(),
+                                            r2o_discovery_suspect_signal(3, 0, 0, 0, 0),
+                                            R2oSuspectQueueMode::ConfirmedFailure,
+                                            true,
+                                        )
+                                    } else {
+                                        self.r2o_queue_after_family_failure(
+                                            worker,
+                                            outcome.target.clone(),
+                                        )
+                                    }
                                 });
                             println!(
                                 "сохранённые планы {} не подтвердились для {}: {}; {}",
@@ -34449,12 +34464,13 @@ impl ControlClient {
                                         })
                                         .flatten();
                                     family_recovery.as_mut().is_some_and(|worker| {
-                                        worker.queue(
+                                        worker.queue_task(
                                             target.clone(),
                                             family_candidates,
                                             mark,
                                             false,
                                             snapshot,
+                                            R2oFamilyRecoveryMode::PlannedSilence,
                                         )
                                     })
                                 };
@@ -61836,10 +61852,12 @@ mod tests {
     fn only_confirmed_failure_enters_full_classifier_after_family_probe() {
         use super::{R2oFamilyRecoveryFailureAction as Action, R2oFamilyRecoveryMode as Mode};
         let now = std::time::Instant::now();
-        assert_eq!(
-            super::r2o_family_recovery_failure_action(Mode::Discovery),
-            Action::FullClassifier
-        );
+        for mode in [Mode::Discovery, Mode::PlannedSilence] {
+            assert_eq!(
+                super::r2o_family_recovery_failure_action(mode),
+                Action::FullClassifier
+            );
+        }
         for mode in [Mode::PlanNews(now), Mode::RtcRecheck(now)] {
             assert_eq!(
                 super::r2o_family_recovery_failure_action(mode),
