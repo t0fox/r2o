@@ -18,6 +18,8 @@ pub const R2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок сетевой проверки Discovery";
 pub const R2O_FIRST_TLS_RESPONSE_DEFERRED: &str =
     "первый ответ TLS не получен в короткое окно, нужна полная проверка";
+pub const R2O_TLS_HANDSHAKE_NO_RESPONSE: &str =
+    "TLS-рукопожатие не завершилось: сервер не ответил на ClientHello до истечения срока";
 
 #[derive(Clone, Copy)]
 pub struct R2oFetchPhaseBudget {
@@ -2306,6 +2308,13 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         });
     }
     while connection.is_handshaking() {
+        if !tcp_order
+            && r2o_socket.read_timed_out
+            && r2o_socket.r2o_wire_bytes == 0
+            && Instant::now() >= deadline
+        {
+            return Err(R2O_TLS_HANDSHAKE_NO_RESPONSE.into());
+        }
         set_deadline(&r2o_socket.socket, deadline)?;
         match connection.complete_io(&mut r2o_socket) {
             Ok(_) => {}
@@ -2329,6 +2338,9 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 if Instant::now() >= deadline {
                     if tcp_order {
                         return Err(format!("{TCP_ORDER_PEER_FAILURE}: {error}"));
+                    }
+                    if r2o_socket.read_timed_out && r2o_socket.r2o_wire_bytes == 0 {
+                        return Err(R2O_TLS_HANDSHAKE_NO_RESPONSE.into());
                     }
                     return Err(format!("TLS-рукопожатие не завершилось: {error}"));
                 }
@@ -4488,6 +4500,7 @@ struct R2oTlsTcpStream {
     r2o_wire_bytes: u64,
     r2o_records: R2oTlsRecordTracker,
     first_response: Option<R2oFirstTlsRead>,
+    read_timed_out: bool,
 }
 
 struct R2oFirstTlsRead {
@@ -4514,6 +4527,7 @@ impl R2oTlsTcpStream {
             r2o_wire_bytes: 0,
             r2o_records: R2oTlsRecordTracker::default(),
             first_response: None,
+            read_timed_out: false,
         }
     }
 
@@ -4569,7 +4583,14 @@ impl R2oTlsTcpStream {
 
 impl Read for R2oTlsTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let length = self.read_first_response(buffer)?;
+        let result = self.read_first_response(buffer);
+        self.read_timed_out = result.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        });
+        let length = result?;
         if length != 0 {
             self.r2o_wire_bytes = self.r2o_wire_bytes.saturating_add(length as u64);
             self.r2o_records.observe(&buffer[..length]);
@@ -4580,6 +4601,15 @@ impl Read for R2oTlsTcpStream {
 
 impl Write for R2oTlsTcpStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let Some(window) = self.first_response.as_ref() {
+            let wait = window
+                .handshake_end
+                .saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.socket.set_write_timeout(Some(wait))?;
+        }
         self.socket.write(buffer)
     }
 
