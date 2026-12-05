@@ -5748,6 +5748,56 @@ fn r2o_discovery_volume_fetch_options(
 }
 
 #[cfg(unix)]
+fn r2o_discovery_direct_http_probe(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    path: &str,
+    mark: Option<u32>,
+    ech: Option<&r2o_controller::ech::R2oEchConfig>,
+    deadline: std::time::Instant,
+) -> Option<Result<r2o_controller::fetch::FetchResult, String>> {
+    let shape = control::r2o_link_shape_tcp_base(target.shape);
+    if !matches!(shape, SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP)
+        || target.address_key().is_some()
+        || r2o_dns_tcp_trial_for_target(target)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return None;
+    }
+    let deadline = deadline.min(std::time::Instant::now() + R2O_DISCOVERY_DIRECT_HTTP_TIME);
+    let mut options = r2o_discovery_volume_fetch_options(target, path, mark, None).ok()?;
+    options.tls12 = shape == SHAPE_LEGACY;
+    options.deadline = deadline.saturating_duration_since(std::time::Instant::now());
+    if options.deadline.is_zero() {
+        return None;
+    }
+    let encoding = r2o_controller::fetch::r2o_verification_encoding(path);
+    if let Some(ech) = ech {
+        let endpoint = target.endpoint.parse().ok()?;
+        let config = r2o_controller::ech::r2o_ech_tls_config(ech).ok()?;
+        let result = (|| {
+            let bound =
+                BoundTcpProbe::open(target.family, mark).map_err(|error| error.to_string())?;
+            let (stream, _, _, _) = bound
+                .connect(endpoint, options.deadline)
+                .map_err(|error| error.to_string())?;
+            options.deadline = deadline.saturating_duration_since(std::time::Instant::now());
+            r2o_controller::fetch::r2o_fetch_ech_connected_stream_with_phase_budget(
+                &options, stream, &config, None, encoding,
+            )
+        })();
+        return Some(result);
+    }
+    if shape == SHAPE_ECH_TCP {
+        return None;
+    }
+    Some(r2o_controller::fetch::r2o_fetch_with_encoding(
+        &options, encoding,
+    ))
+}
+
+#[cfg(unix)]
 fn r2o_discovery_measure_volume(
     options: &r2o_controller::fetch::FetchOptions,
     alternate_path: Option<&str>,
@@ -5903,7 +5953,14 @@ fn r2o_discovery_settle_direct_http(
     outcome: &mut DiscoveryOutcome,
     rx: Option<&r2o_controller::fetch::R2oFetchVolumeRxResult>,
 ) {
-    if rx.is_some_and(|rx| rx.direct_complete) {
+    if rx.is_some_and(|rx| {
+        rx.direct_complete
+            && rx.first.as_ref().is_some_and(|first| {
+                r2o_controller::fetch::r2o_fetch_result_origin_responded(first)
+                    && r2o_controller::fetch::r2o_fetch_result_is_direct_complete(first)
+                    && outcome.target.endpoint.parse().ok() == Some(first.address)
+            })
+    }) {
         r2o_discovery_meta_set(&outcome.target, true, outcome.target.shape);
         outcome.detail.push_str("; получен полный HTTP-ответ");
         return;
@@ -5911,6 +5968,18 @@ fn r2o_discovery_settle_direct_http(
     if let Some(first) = rx.and_then(|rx| rx.first.as_ref())
         && r2o_discovery_mark_partial_rx_inconclusive(outcome, &first.r2o_volume_observation, false)
     {
+        return;
+    }
+    if let Some(first) = rx.and_then(|rx| rx.first.as_ref())
+        && r2o_controller::fetch::r2o_fetch_result_origin_responded(first)
+    {
+        outcome.direct_clear = false;
+        outcome.plan_text = None;
+        outcome.retry_after = Some(R2O_DISCOVERY_CLEAR_RETRY_FIRST);
+        outcome.detail.push_str(&format!(
+            "; исходный сервер напрямую вернул HTTP {}, прикладной успех не подтверждён",
+            first.status,
+        ));
         return;
     }
     outcome.direct_clear = false;
@@ -8388,9 +8457,9 @@ struct R2oQuicConfirmProof {
 
 #[cfg(unix)]
 impl R2oQuicConfirmProof {
-    /// The caller has already checked the HTTP/3 verdict and exact APPLIED.
+    /// Вызывается после полного ответа HTTP/3 и точного APPLIED.
     fn confirmed_http3(data: &r2o_controller::r2o_quic_http3::R2oQuicHttp3Result) -> Self {
-        let result = if data.complete {
+        let result = if data.verified_application_response() {
             ResultKind::Application
         } else {
             ResultKind::ProtocolResponse
@@ -9382,7 +9451,7 @@ fn r2o_quic_short_control_path() -> Option<String> {
         .secure_random
         .fill(&mut random)
         .ok()?;
-    let mut path = String::from("/d2k-");
+    let mut path = String::from("/r2o-");
     for byte in random {
         path.push(char::from(HEX[usize::from(byte >> 4)]));
         path.push(char::from(HEX[usize::from(byte & 0x0f)]));
@@ -10032,12 +10101,14 @@ fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> boo
             .is_none_or(|accepted| accepted && fetch.peer_name_ok == Some(true))
         && fetch.complete
         && fetch.application_verified
+        && fetch.peer_name_ok != Some(false)
         && !fetch.r2o_volume_observation.local_limit
-        && (matches!(fetch.status, 101 | 204 | 304)
+        && !fetch.r2o_volume_observation.resource_mismatch
+        && (matches!(fetch.status, 101 | 204)
             || fetch
                 .body_expected
                 .is_none_or(|expected| expected == fetch.body_bytes))
-        && (fetch.status == 101 || (200..600).contains(&fetch.status))
+        && (fetch.status == 101 || r2o_core::http_response::successful_status(fetch.status))
         && !fetch.cloudflare_challenge
         && !matches!(
             fetch.http_outcome,
@@ -10109,13 +10180,32 @@ fn r2o_family_recovery_decision(
         if fetch.dns_probe.is_some() {
             return fetch.verified_dns_reply();
         }
-        fetch.verified_tls_only() || r2o_verified_http_response(fetch)
+        r2o_verified_http_response(fetch)
     });
     if response_complete && applied {
         R2oFamilyRecoveryDecision::Verified
     } else {
         R2oFamilyRecoveryDecision::Reclassify
     }
+}
+
+#[cfg(unix)]
+fn r2o_discovery_trial_decision(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+    applied: bool,
+) -> R2oFamilyRecoveryDecision {
+    // У адресной TLS-пробы без SNI нет контракта HTTP. Её доказательство
+    // ограничено успешным TLS-обменом и не переносится на именную привязку.
+    if applied
+        && target.address_key().is_some()
+        && result
+            .as_ref()
+            .is_ok_and(|fetch| fetch.tls.is_some() && fetch.verified_tls_only())
+    {
+        return R2oFamilyRecoveryDecision::Verified;
+    }
+    r2o_family_recovery_decision(result, applied)
 }
 
 #[cfg(unix)]
@@ -10298,6 +10388,9 @@ fn r2o_confirmed_proof_forget(target: &r2o_controller::discovery::DiscoveryTarge
 #[cfg(unix)]
 fn r2o_confirmed_verified_by(result: &Result<r2o_controller::fetch::FetchResult, String>) -> u8 {
     match result {
+        Ok(fetch) if fetch.verified_dns_reply() || r2o_verified_http_response(fetch) => {
+            R2O_VERBY_PROBE
+        }
         Ok(fetch) if fetch.r2o_volume_observation.replay_proof => R2O_VERBY_REPLAY_HANDSHAKE,
         Ok(fetch) if fetch.verified_tls_only() => R2O_VERBY_PROBE_HANDSHAKE,
         _ => R2O_VERBY_PROBE,
@@ -10382,7 +10475,8 @@ fn r2o_confirm_discovery_outcome(
         return outcome;
     }
     if outcome.plan_text.is_none()
-        || r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified
+        || r2o_discovery_trial_decision(&outcome.target, &result, applied)
+            == R2oFamilyRecoveryDecision::Verified
     {
         // Сохранённая привязка получает уровень подтверждения из результата пробы.
         if outcome.plan_text.is_some() {
@@ -10403,8 +10497,8 @@ fn r2o_confirm_discovery_outcome(
             "; сервер вернул Cloudflare challenge: это не подтверждает обход и кандидат не сохранён",
         );
     } else {
-        let verified =
-            r2o_family_recovery_decision(&result, true) == R2oFamilyRecoveryDecision::Verified;
+        let verified = r2o_discovery_trial_decision(&outcome.target, &result, true)
+            == R2oFamilyRecoveryDecision::Verified;
         outcome.detail.push_str(if verified {
             "; кандидат не сохранён, протокольное подтверждение=да"
         } else {
@@ -10774,6 +10868,23 @@ fn r2o_family_recovery_run(
             }
         }
         let decision = outcome.decision();
+        if decision == R2oFamilyRecoveryDecision::Verified
+            && rtc_before.is_none()
+            && let Some(Ok(direct)) = r2o_discovery_direct_http_probe(
+                &task.target,
+                &candidate.probe_path,
+                task.measure_mark,
+                None,
+                deadline,
+            )
+            && r2o_controller::fetch::r2o_fetch_result_origin_responded(&direct)
+        {
+            outcome.result = Err(format!(
+                "прямой контроль семейной пробы получил HTTP {}; привязка не требуется",
+                direct.status,
+            ));
+            return outcome;
+        }
         println!(
             "семейная проба {}: попытка={}, длительность={} мс, APPLIED={}, подтверждение={}",
             task.target.host,
@@ -11293,7 +11404,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             matched
         });
         if !transfer_finished_in_time
-            && r2o_family_recovery_decision(&fetch_result, applied)
+            && r2o_discovery_trial_decision(target, &fetch_result, applied)
                 == R2oFamilyRecoveryDecision::Verified
         {
             return Err("срок семейной проверки истёк до получения доказательства".into());
@@ -11672,6 +11783,13 @@ fn r2o_discovery_attempt_result(
         Ok(fetch) if evidence.transport_established && r2o_named_https_verified(fetch) => {
             Application
         }
+        Ok(fetch)
+            if evidence.transport_established
+                && !fetch.cloudflare_challenge
+                && r2o_controller::fetch::r2o_fetch_result_origin_responded(fetch) =>
+        {
+            ProtocolResponse
+        }
         Ok(fetch) if fetch.handshake_verified => Handshake,
         _ => Unknown,
     }
@@ -11682,8 +11800,7 @@ fn r2o_own_plan_failed(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     evidence: R2oCandidateTrialEvidence,
 ) -> bool {
-    // A trial with APPLIED is still only an attempt if the peer's result is
-    // ambiguous. Only a complete, authenticated rejection persists as failed.
+    // Учитываем провал плана только после полного ответа с подтверждённой блокировкой.
     evidence.transport_established
         && !evidence.local_limit
         && !evidence.layered_rx_handled
@@ -12151,7 +12268,7 @@ fn r2o_run_discovery_candidate_trial_with_progress(
                 );
             let (trial, dropped_before, dropped_after) = sequence;
             let verified = !layered_rx_handled
-                && r2o_family_recovery_decision(&trial.0, trial.1)
+                && r2o_discovery_trial_decision(target, &trial.0, trial.1)
                     == R2oFamilyRecoveryDecision::Verified;
             let (application, result) = r2o_discovery_plan_result(&trial.0, trial.1, verified);
             progress(
@@ -12179,7 +12296,7 @@ fn r2o_run_discovery_candidate_trial_with_progress(
             if evidence.layered_rx_handled
                 || attempts.get() >= exchange_budget
                 || !policy.active()
-                || r2o_family_recovery_decision(result, *applied)
+                || r2o_discovery_trial_decision(target, result, *applied)
                     == R2oFamilyRecoveryDecision::Verified
             {
                 return false;
@@ -12202,7 +12319,8 @@ fn r2o_run_discovery_candidate_trial_with_progress(
     );
     if !evidence.layered_rx_handled
         && !result.as_ref().is_ok_and(|fetch| fetch.handshake_verified)
-        && r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified
+        && r2o_discovery_trial_decision(target, &result, applied)
+            == R2oFamilyRecoveryDecision::Verified
         && let Some(client_hello) = client_hello
     {
         progress(
@@ -12386,6 +12504,7 @@ fn r2o_discovery_candidate_retryable(
         && !fetch.r2o_volume_observation.local_limit
         && !fetch.cloudflare_challenge
         && fetch.http_outcome != r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
+        && !(fetch.status >= 400 && r2o_controller::fetch::r2o_fetch_result_origin_responded(fetch))
 }
 
 #[cfg(unix)]
@@ -14694,6 +14813,10 @@ const R2O_DISCOVERY_TASK_REST: std::time::Duration = std::time::Duration::from_s
 // минут: приоритетные пробы дают результат меньше чем за минуту, а
 // остаток лучше повторить отдельной задачей.
 const R2O_DISCOVERY_TASK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(240);
+#[cfg(unix)]
+const R2O_DISCOVERY_DIRECT_HTTP_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(unix)]
+const R2O_DISCOVERY_SAVED_PLAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
 #[cfg(unix)]
 fn r2o_discovery_trial_time_available(elapsed: std::time::Duration) -> bool {
     r2o_controller::quic_replay::r2o_quic_budget_left_elapsed(elapsed, R2O_DISCOVERY_TASK_LIFETIME)
@@ -20625,6 +20748,72 @@ impl DiscoveryWorker {
             };
             let (ech_witness_candidates, next_witness, ech_config, ech_grease) =
                 prepare_ech(&mut target, client_hello.is_some());
+            let (direct_path, _) = r2o_discovery_resource_probe_paths(
+                &target,
+                candidate_catalog.as_deref(),
+                &runner_resource_memory,
+            );
+            let direct_http = (!cancel.load(Ordering::Relaxed))
+                .then(|| {
+                    r2o_discovery_direct_http_probe(
+                        &target,
+                        &direct_path,
+                        mark,
+                        ech_config.as_ref(),
+                        runner_deadline,
+                    )
+                })
+                .flatten();
+            let direct_probes = usize::from(direct_http.is_some());
+            if let Some(Ok(fetch)) = direct_http
+                && r2o_controller::fetch::r2o_fetch_result_origin_responded(&fetch)
+            {
+                let mut outcome = r2o_own_first_exhausted_outcome(target.clone());
+                outcome.detail = format!(
+                    "прямой контроль получил HTTP {} с измеренного адреса; установка плана прекращена",
+                    fetch.status,
+                );
+                outcome.retry_after = Some(R2O_DISCOVERY_CLEAR_RETRY_FIRST);
+                // Синтетический HTTP-зонд не воспроизводит отпечаток клиентского TLS.
+                // Для перепроверки привязки дополнительно нужны два прямых прохода ClientHello.
+                if trigger_planned
+                    && r2o_controller::fetch::r2o_fetch_result_is_direct_complete(&fetch)
+                    && let Some(hello) = client_hello.as_deref()
+                    && let Ok(trigger) =
+                        r2o_discovery_trigger(&target, Some(hello), ech_config.as_ref())
+                {
+                    let recheck_deadline = runner_deadline
+                        .min(std::time::Instant::now() + R2O_DISCOVERY_DIRECT_HTTP_TIME);
+                    let (base, timed_out) =
+                        r2o_run_with_deadline(Arc::clone(&cancel), recheck_deadline, |cancel| {
+                            let mut options = r2o_discovery_classify_options(
+                                mark,
+                                client_has_tcp_timestamps,
+                                target.tcp_profile(),
+                                cancel,
+                                None,
+                            );
+                            options.repeats = 2;
+                            r2o_controller::classify::run_base_with_backend_progress(
+                                &target.endpoint,
+                                &trigger,
+                                options,
+                                &mut r2o_controller::classify::TcpProbeBackend,
+                                &mut |_, _, _, _| {},
+                            )
+                        });
+                    if !timed_out
+                        && base.seed_whole.is_some_and(|seed| {
+                            seed.pass >= 2 && seed.pass == seed.repeats && seed.errors == 0
+                        })
+                    {
+                        outcome.direct_clear = true;
+                        outcome.retry_after = None;
+                        r2o_discovery_meta_set(&target, true, target.shape);
+                    }
+                }
+                return outcome;
+            }
             let ordinary_tls = matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
                 && ech_config.is_none()
                 && target.address_key().is_none();
@@ -20791,7 +20980,7 @@ impl DiscoveryWorker {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .update_probe_progress(&progress_target, probe, probes, passed, failed);
             };
-            let mut base_probes = 0;
+            let mut base_probes = direct_probes;
             let mut seed_whole = None;
             let ech_replay = r2o_discovery_ech_replay_required(
                 &target,
@@ -20951,13 +21140,16 @@ impl DiscoveryWorker {
                             &mut progress,
                         )
                     });
-                base_probes = base.probes;
+                base_probes = base_probes.saturating_add(base.probes);
                 runner_searches
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .settle_ask(&target, base.probes);
                 seed_whole = base.seed_whole;
                 if base.blocked {
+                    let own_deadline = runner_deadline
+                        .min(std::time::Instant::now() + R2O_DISCOVERY_SAVED_PLAN_WINDOW);
+                    let own_trial_policy = R2oCandidateTrialPolicy::until(&cancel, own_deadline);
                     let own_cached_volume_cut = r2o_discovery_cached_volume_cut(
                         &runner_volume_searches,
                         &target,
@@ -20976,7 +21168,7 @@ impl DiscoveryWorker {
                     loop {
                         if cancel.load(Ordering::Relaxed)
                             || base_probes.saturating_add(own_probes) >= probe_cap
-                            || !r2o_discovery_trial_time_available(runner_started.elapsed())
+                            || !own_trial_policy.active()
                         {
                             break;
                         }
@@ -21004,7 +21196,7 @@ impl DiscoveryWorker {
                         for candidate in batch {
                             if cancel.load(Ordering::Relaxed)
                                 || base_probes.saturating_add(own_probes) >= probe_cap
-                                || !r2o_discovery_trial_time_available(runner_started.elapsed())
+                                || !own_trial_policy.active()
                             {
                                 break;
                             }
@@ -21076,7 +21268,7 @@ impl DiscoveryWorker {
                                 None,
                                 r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                                 target.shape == SHAPE_MODERN && ech_config.is_none(),
-                                trial_policy,
+                                own_trial_policy,
                                 false,
                                 Some(&dropped_events),
                                 &mut candidate_progress,
@@ -21098,7 +21290,7 @@ impl DiscoveryWorker {
                                 own_tried.push(candidate.key);
                             }
                             let candidate_verified = !candidate_evidence.layered_rx_handled
-                                && r2o_family_recovery_decision(&result, applied)
+                                && r2o_discovery_trial_decision(&target, &result, applied)
                                     == R2oFamilyRecoveryDecision::Verified;
                             if !candidate_verified
                                 && applied
@@ -21122,7 +21314,7 @@ impl DiscoveryWorker {
                                 .as_ref()
                                 .is_ok_and(|fetch| fetch.cloudflare_challenge);
                             let result_action = r2o_controller::discovery::own_first_result_action(
-                                r2o_discovery_trial_time_available(runner_started.elapsed()),
+                                own_trial_policy.active(),
                                 candidate_verified,
                                 cloudflare_challenge,
                             );
@@ -21327,13 +21519,10 @@ group_block_proven: false,
                         });
                         let verified = match early_result {
                             None => {
-                                r2o_family_recovery_decision(&result, applied)
+                                r2o_discovery_trial_decision(&target, &result, applied)
                                     == R2oFamilyRecoveryDecision::Verified
                             }
                             Some(ResultKind::Application) => true,
-                            // Для уже захваченного ECH-приветствия штатный
-                            // верификатор может подтвердить только рукопожатие.
-                            Some(ResultKind::Handshake) => r2o_is_ech_shape(target.shape),
                             _ => false,
                         };
                         if verified && r2o_budget_mark_from_result(&result) != R2O_CAT_BUDGET_CUT {
@@ -21347,9 +21536,6 @@ group_block_proven: false,
                                 DiscoveryOutcome {
                                     plan_text: Some(candidate),
                                     detail: match early_result {
-                                        Some(ResultKind::Handshake) => format!(
-                                            "{source}: подтверждено рукопожатие ECH и точный APPLIED"
-                                        ),
                                         Some(_) => {
                                             format!("{source}: подтверждён HTTPS и точный APPLIED")
                                         }
@@ -21579,7 +21765,7 @@ group_block_proven: false,
                                 true,
                             );
                         }
-                        if r2o_family_recovery_decision(&result, applied)
+                        if r2o_discovery_trial_decision(&target, &result, applied)
                             == R2oFamilyRecoveryDecision::Verified
                         {
                             outcome.plan_text = Some(plan.clone());
@@ -21627,7 +21813,10 @@ group_block_proven: false,
                 .unwrap_or_default();
             let mut discovery_tried = own_tried.clone();
             let mut discovery_candidate_probes = full_counts.candidates;
-            if known_plans_allowed && !suspect_fingerprint.signals.is_empty() {
+            if !direct_http_pending
+                && known_plans_allowed
+                && !suspect_fingerprint.signals.is_empty()
+            {
                 let known = r2o_controller::discovery::known_plans(
                     candidate_catalog
                         .as_deref()
@@ -21742,7 +21931,7 @@ group_block_proven: false,
                             true,
                         );
                     }
-                    let verified = r2o_family_recovery_decision(&result, applied)
+                    let verified = r2o_discovery_trial_decision(&target, &result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
                     runner_searches
                         .lock()
@@ -22059,7 +22248,7 @@ group_block_proven: false,
                 );
             }
             let mut probes_used = probe_counts.candidates;
-            let primary_verified = r2o_family_recovery_decision(&result, applied)
+            let primary_verified = r2o_discovery_trial_decision(&target, &result, applied)
                 == R2oFamilyRecoveryDecision::Verified;
             runner_searches
                 .lock()
@@ -22634,7 +22823,7 @@ group_block_proven: false,
                             true,
                         );
                     }
-                    let verified = r2o_family_recovery_decision(&result, applied)
+                    let verified = r2o_discovery_trial_decision(&target, &result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
                     if let Some(elapsed) = saved_elapsed {
                         let mut trial = r2o_recipe_trial_result(
@@ -22905,7 +23094,7 @@ group_block_proven: false,
                     probes_used = probes_used.saturating_add(trial.probes);
                     result = trial.result;
                     applied = trial.applied;
-                    let verified = r2o_family_recovery_decision(&result, applied)
+                    let verified = r2o_discovery_trial_decision(&target, &result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
                     let (application, last_result) =
                         r2o_discovery_plan_result(&result, applied, verified);
@@ -23167,7 +23356,7 @@ group_block_proven: false,
                     rejected_witnesses.extend(newly_rejected);
                     result = candidate_result;
                     applied = candidate_applied;
-                    let verified = r2o_family_recovery_decision(&result, applied)
+                    let verified = r2o_discovery_trial_decision(&target, &result, applied)
                         == R2oFamilyRecoveryDecision::Verified;
                     let (application, last_result) =
                         r2o_discovery_plan_result(&result, applied, verified);
@@ -23195,7 +23384,7 @@ group_block_proven: false,
                     cache.record(witness, expires, now);
                 }
             }
-            let final_verified = r2o_family_recovery_decision(&result, applied)
+            let final_verified = r2o_discovery_trial_decision(&target, &result, applied)
                 == R2oFamilyRecoveryDecision::Verified;
             let (application, last_result) =
                 r2o_discovery_plan_result(&result, applied, final_verified);
@@ -37309,7 +37498,35 @@ impl ControlClient {
         match base_action {
             r2o_controller::quic_replay::R2oQuicDirectAction::Stop => return Ok(None),
             r2o_controller::quic_replay::R2oQuicDirectAction::Candidates => {
-                if r2o_quic_trial_remaining(started_at, measurement_permit).is_zero() {
+                let direct_remaining = r2o_quic_trial_remaining(started_at, measurement_permit)
+                    .min(R2O_DISCOVERY_DIRECT_HTTP_TIME);
+                if direct_remaining.is_zero() || cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if let Ok((socket, true)) =
+                    r2o_controller::r2o_quic_http3::r2o_quic_http3_udp_socket_fresh(
+                        server, r2o_mark,
+                    )
+                {
+                    let result = runtime.block_on(
+                        r2o_controller::r2o_quic_http3::r2o_quic_http3_get_with_max_duration(
+                            socket,
+                            server,
+                            &server_name,
+                            probe_path,
+                            request_timeout,
+                            roots.clone(),
+                            direct_remaining,
+                        ),
+                    );
+                    if result.origin_responded() {
+                        println!(
+                            "прямой HTTP/3 вернул статус {}; план не нужен",
+                            result.status
+                        );
+                        return Ok(None);
+                    }
+                } else {
                     return Ok(None);
                 }
                 std::thread::sleep(r2o_controller::quic_replay::R2O_QUIC_RESIDUAL_GAP);
@@ -37391,6 +37608,13 @@ impl ControlClient {
                         data_remaining,
                     ),
                 );
+                if baseline_result.origin_responded() {
+                    println!(
+                        "прямой HTTP/3 вернул статус {}; план не нужен",
+                        baseline_result.status
+                    );
+                    return Ok(None);
+                }
                 let baseline_verdict =
                     r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&baseline_result);
                 let repeated_baseline;
@@ -37530,8 +37754,8 @@ impl ControlClient {
             }
         }
 
-        // Raw baseline probes bypass NFQUEUE. Candidate confirmation uses a
-        // fresh unmarked socket so the temporary plan can emit exact APPLIED.
+        // Прямые пробы обходят NFQUEUE. Кандидат проверяется на новом
+        // сокете без метки, чтобы временный план мог дать точный APPLIED.
         let mut candidate_probes = Vec::new();
         // Первый Initial обрезан по CRYPTO —
         // разрез такому клиенту не предлагаем (плюс quic_multi ниже).
@@ -37673,7 +37897,7 @@ impl ControlClient {
                 continue;
             };
             let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data);
-            if data.r2o_quic_stalled
+            if !data.verified_application_response()
                 || !r2o_controller::quic_replay::r2o_quic_data_proof_confirmed(
                     data.handshake_confirmed,
                     outcome.applied,
@@ -37805,13 +38029,15 @@ impl ControlClient {
                     continue;
                 };
                 let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data);
-                if r2o_controller::quic_replay::r2o_quic_candidate_proves_selection(
-                    decision,
-                    outcome.applied,
-                    data.r2o_quic_stalled,
-                    data.handshake_confirmed,
-                    data_verdict,
-                ) {
+                if data.verified_application_response()
+                    && r2o_controller::quic_replay::r2o_quic_candidate_proves_selection(
+                        decision,
+                        outcome.applied,
+                        data.r2o_quic_stalled,
+                        data.handshake_confirmed,
+                        data_verdict,
+                    )
+                {
                     selected_plan = Some((
                         outcome.plan_text,
                         candidate.name,
@@ -37951,13 +38177,15 @@ impl ControlClient {
                     continue;
                 };
                 let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data);
-                if r2o_controller::quic_replay::r2o_quic_candidate_proves_selection(
-                    decision,
-                    outcome.applied,
-                    data.r2o_quic_stalled,
-                    data.handshake_confirmed,
-                    data_verdict,
-                ) {
+                if data.verified_application_response()
+                    && r2o_controller::quic_replay::r2o_quic_candidate_proves_selection(
+                        decision,
+                        outcome.applied,
+                        data.r2o_quic_stalled,
+                        data.handshake_confirmed,
+                        data_verdict,
+                    )
+                {
                     selected_plan = Some((
                         outcome.plan_text,
                         candidate.name,
@@ -39040,6 +39268,13 @@ impl ControlClient {
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
     ) -> Result<(), Box<dyn Error>> {
+        // Пометка и снятие точной привязки требуют свежей прикладной пробы.
+        let Some(meta) = r2o_discovery_meta_take(target) else {
+            return Ok(());
+        };
+        if !meta.rx_direct_complete || meta.asked_shape != target.shape {
+            return Ok(());
+        }
         let (_lock, previous) =
             locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
         let now = std::time::SystemTime::now()
@@ -39052,30 +39287,22 @@ impl ControlClient {
             now,
             std::time::Instant::now(),
         );
-        // DIRECT_CLEAR пишется в group_record только когда
-        // прямой ответ измерен прикладным уровнем (`vol.rx_direct_complete`).
-        // Метаданные классификатора приходят отдельно от канала исходов.
-        let meta = r2o_discovery_meta_take(target);
-        let group_recorded = if meta.is_some_and(|meta| meta.rx_direct_complete) {
-            let probe_path =
-                r2o_target_confirmed_probe_path(&updated, target).unwrap_or_else(|| "/".to_owned());
-            match r2o_group_record_direct_clear(
-                Arc::make_mut(&mut updated),
-                target,
-                &probe_path,
-                now,
-            ) {
-                Ok(recorded) => recorded,
-                Err(error) => {
-                    eprintln!(
-                        "группа DIRECT_CLEAR для {} не записана: {error}",
-                        target.host
-                    );
-                    false
-                }
+        let probe_path =
+            r2o_target_confirmed_probe_path(&updated, target).unwrap_or_else(|| "/".to_owned());
+        let group_recorded = match r2o_group_record_direct_clear(
+            Arc::make_mut(&mut updated),
+            target,
+            &probe_path,
+            now,
+        ) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                eprintln!(
+                    "группа DIRECT_CLEAR для {} не записана: {error}",
+                    target.host
+                );
+                false
             }
-        } else {
-            false
         };
         if result.marked == 0 && result.removed == 0 && !group_recorded {
             *catalog = previous;
@@ -41059,6 +41286,11 @@ fn run_http_baseline_on_stream<S: std::io::Read + std::io::Write>(
             result.answer = r2o_controller::http_search::Answer::Cut;
             break;
         }
+        // Если первый GET служит контролем другого пути, прикладной исход
+        // определяет следующий запрос к наблюдаемому ресурсу.
+        if path == request_path && !r2o_core::http_response::successful_status(response.status) {
+            break;
+        }
         result.complete_responses += 1;
         if response.connection_close {
             break;
@@ -41121,13 +41353,14 @@ fn r2o_run_http_trial_stream(
         )
         .map_err(|error| error.to_string())?;
         result.answer = response.answer;
-        if response.answer != r2o_controller::http_search::Answer::Real || !response.complete {
+        if response.answer != r2o_controller::http_search::Answer::Real
+            || !response.complete
+            || (path == request_path
+                && !r2o_core::http_response::successful_status(response.status))
+        {
             break;
         }
         result.complete_responses += 1;
-        if response.connection_close {
-            break;
-        }
         if response.connection_close {
             break;
         }
@@ -41366,6 +41599,7 @@ mod tests {
         );
         record(PlanFamily::Quic, partial, 0);
         data.complete = true;
+        data.completed_successful_response = true;
         let full = R2oQuicConfirmProof::confirmed_http3(&data).evidence;
         assert_eq!(full, Evidence::new(ResultKind::Application, true, true));
         record(PlanFamily::Quic, full, 0);
@@ -53420,7 +53654,7 @@ mod tests {
     fn короткий_http3_контроль_использует_случайный_путь() {
         let path = super::r2o_quic_short_control_path().unwrap();
         assert_eq!(path.len(), 13);
-        assert!(path.starts_with("/d2k-"));
+        assert!(path.starts_with("/r2o-"));
         assert!(path[5..].bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
@@ -58484,13 +58718,30 @@ mod tests {
         assert_eq!(
             r2o_family_recovery_decision(&Ok(replay_proof.clone()), false),
             R2oFamilyRecoveryDecision::Reclassify,
-            "ServerHello without the matching APPLIED event cannot verify a candidate"
+            "ServerHello без точного APPLIED не подтверждает план"
         );
         assert_eq!(
             r2o_family_recovery_decision(&Ok(replay_proof), true),
-            R2oFamilyRecoveryDecision::Verified,
-            "the captured ClientHello plus ServerHello and exact APPLIED is sufficient"
+            R2oFamilyRecoveryDecision::Reclassify,
+            "ServerHello и точный APPLIED оставляют прикладной результат неизвестным"
         );
+        for status in [401, 403, 404] {
+            let mut denied = fetch.clone();
+            denied.status = status;
+            denied.peer_name_ok = Some(true);
+            assert!(r2o_controller::fetch::r2o_fetch_result_origin_responded(
+                &denied
+            ));
+            assert_eq!(
+                r2o_family_recovery_decision(&Ok(denied.clone()), true),
+                R2oFamilyRecoveryDecision::Reclassify,
+            );
+            assert!(!super::r2o_discovery_candidate_retryable(
+                &Ok(denied),
+                true,
+                true
+            ));
+        }
         let mut ech_result = fetch.clone();
         ech_result.ech_accepted = Some(true);
         ech_result.peer_name_ok = Some(true);
@@ -61960,7 +62211,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn family_ech_trial_checks_captured_hello_before_returning_temporary_plan() {
+    fn family_ech_replay_checks_client_hello_without_confirming_a_binding() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::time::Duration;
@@ -62030,15 +62281,20 @@ mod tests {
             };
             assert_eq!(shape, super::SHAPE_ECH_TS);
             reply.send(Ok(None)).unwrap();
-            let super::HttpSearchCommand::CollectApplied {
+            let super::HttpSearchCommand::DeleteProbe {
+                port: removed,
+                shape: removed_shape,
                 trial_id: requested,
+                collect_trial: Some(collected),
                 reply,
                 ..
             } = receiver.recv_timeout(Duration::from_secs(2)).unwrap()
             else {
-                panic!("ожидался запрос APPLIED");
+                panic!("ожидалось снятие пробы со сбором APPLIED");
             };
             assert_eq!(requested, trial_id);
+            assert_eq!(collected, trial_id);
+            assert_eq!((removed, removed_shape), (port, shape));
             reply
                 .send(Ok(vec![r2o_core::control::AppliedEvent {
                     key: super::r2o_ask_flow_key(endpoint.ip(), port, endpoint),
@@ -62055,17 +62311,6 @@ mod tests {
                     },
                 }]))
                 .unwrap();
-            let super::HttpSearchCommand::DeleteProbe {
-                port: removed,
-                shape: removed_shape,
-                reply,
-                ..
-            } = receiver.recv_timeout(Duration::from_secs(2)).unwrap()
-            else {
-                panic!("ожидалось снятие временной пробы");
-            };
-            assert_eq!((removed, removed_shape), (port, shape));
-            reply.send(Ok(Vec::new())).unwrap();
         });
         let result = super::r2o_family_recovery_run(
             super::R2oFamilyRecoveryTask {
@@ -62083,11 +62328,10 @@ mod tests {
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         assert!(result.applied, "{:?}", result.result);
-        assert!(result.client_input);
         let fetch = result.result.unwrap();
-        assert!(fetch.r2o_volume_observation.replay_proof);
+        assert!(fetch.handshake_verified);
         assert!(!fetch.application_verified);
-        assert_eq!(result.temporary_candidate.unwrap().plan_id, plan_id);
+        assert!(result.temporary_candidate.is_none());
         controller.join().unwrap();
         server.join().unwrap();
     }
@@ -63597,6 +63841,11 @@ group_block_proven: false,
             &mut outcome,
             Some(&R2oFetchVolumeRxResult {
                 direct_complete: true,
+                first: Some(FetchResult {
+                    address: target.endpoint.parse().unwrap(),
+                    peer_name_ok: Some(true),
+                    ..r2o_test_fetch_result()
+                }),
                 ..Default::default()
             }),
         );
@@ -63812,11 +64061,8 @@ group_block_proven: false,
     #[test]
     fn исходящая_fake_sni_лестница_идёт_по_гейту_verify_confirm() {
         let mut response = r2o_test_fetch_result();
-        response.status = 403;
-        response.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
-        // C `verify_confirm` (`sched.c:9593-9605`): «бюджет не проверялся» при
-        // незакрытом соединении — не обрыв, кандидат подтверждается. Отказ
-        // требует NOT_APPLICABLE/CUT либо закрытия соединения.
+        // Полный HTTPS-ответ может подтвердить план на открытом соединении.
+        // Отдельно проверяем признаки обрыва и неприменимого бюджета.
         let without_budget = Ok(response.clone());
         assert_eq!(
             super::r2o_discovery_volume_ladder_decision(&without_budget, true, true),
@@ -66032,7 +66278,7 @@ group_block_proven: false,
             let mut peers = Vec::new();
             let mut collecting_candidates = false;
             let mut control_initials = 0;
-            let mut target_initials = 0;
+            let mut target_sockets = std::collections::HashSet::new();
             loop {
                 let mut packet = [0; 1500];
                 match udp_server.recv_from(&mut packet) {
@@ -66053,7 +66299,7 @@ group_block_proven: false,
                                 control_initials += 1;
                                 let _ = udp_server.send_to(&VERSION_NEGOTIATION, peer);
                             } else {
-                                target_initials += 1;
+                                target_sockets.insert(peer);
                             }
                         }
                     }
@@ -66071,7 +66317,7 @@ group_block_proven: false,
                     Err(error) => panic!("ошибка приёмника UDP: {error}"),
                 }
             }
-            (peers, control_initials, target_initials)
+            (peers, control_initials, target_sockets)
         });
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let control_thread = std::thread::spawn(move || {
@@ -66216,18 +66462,19 @@ group_block_proven: false,
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
 
-        // Close both worker pipes before joins so an early outcome cannot strand fixture threads.
+        // Закрываем оба канала до ожидания потоков стенда.
         drop(client);
         drop(worker);
-        let (peers, control_initials, target_initials) = udp_thread.join().unwrap();
+        let (peers, control_initials, target_sockets) = udp_thread.join().unwrap();
         control_thread.join().unwrap();
         assert_eq!(
             control_initials, 6,
-            "d2o повторно проверяет остаточную блокировку нейтральным Initial перед кандидатами"
+            "контроллер перепроверяет остаточную блокировку нейтральным Initial"
         );
         assert_eq!(
-            target_initials, 3,
-            "при молчащем Initial до кандидатов не должен идти обычный HTTP/3 baseline"
+            target_sockets.len(),
+            4,
+            "три повтора клиентского Initial и один ограниченный прямой HTTP/3-зонд"
         );
         assert!(peers.len() >= 48);
         let candidate_peers: std::collections::HashSet<_> = peers.iter().copied().collect();
@@ -68310,6 +68557,54 @@ group_block_proven: false,
             http_request_paths(&stream.requests),
             ["/watch/42", "/watch/42"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_ответы_401_403_404_останавливают_поиск_без_зачёта_обмена() {
+        for status in [401, 403, 404] {
+            let mut stream = HttpBaselineFixture {
+                responses: std::io::Cursor::new(
+                    format!("HTTP/1.1 {status} Error\r\nContent-Length: 4\r\n\r\nbody")
+                        .into_bytes(),
+                ),
+                requests: Vec::new(),
+            };
+            let result = super::run_http_baseline_on_stream(
+                "local.example",
+                b"/resource",
+                true,
+                &mut stream,
+                0,
+            )
+            .unwrap();
+            assert_eq!(result.answer, r2o_controller::http_search::Answer::Real);
+            assert_eq!(result.complete_responses, 0);
+            assert_eq!(http_request_paths(&stream.requests), ["/resource"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_отказ_контрольного_пути_не_подменяет_ответ_ресурса() {
+        let mut stream = HttpBaselineFixture {
+            responses: std::io::Cursor::new(
+                b"HTTP/1.1 404 Error\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"
+                    .to_vec(),
+            ),
+            requests: Vec::new(),
+        };
+        let result = super::run_http_baseline_on_stream(
+            "local.example",
+            b"/resource",
+            false,
+            &mut stream,
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.answer, r2o_controller::http_search::Answer::Real);
+        assert_eq!(result.complete_responses, 2);
+        assert_eq!(http_request_paths(&stream.requests), ["/", "/resource"]);
     }
 
     #[cfg(unix)]
@@ -73567,6 +73862,22 @@ group_block_proven: false,
         };
 
         client
+            .apply_discovery_direct_clear(
+                &target,
+                &mut Arc::new(catalog.clone()),
+                &catalog_path,
+                None,
+            )
+            .unwrap();
+        assert!(
+            Catalog::load(&catalog_path).unwrap().boxes[0].bindings[0]
+                .recheck
+                .since()
+                .is_none()
+        );
+
+        super::r2o_discovery_meta_set(&target, true, target.shape);
+        client
             .apply_discovery_outcome(outcome, &mut catalog, &catalog_path)
             .unwrap();
 
@@ -73665,6 +73976,7 @@ group_block_proven: false,
             retry_after: None,
         };
 
+        super::r2o_discovery_meta_set(&target, true, target.shape);
         assert!(
             client
                 .apply_discovery_outcome(outcome, &mut catalog, &catalog_path)

@@ -365,6 +365,8 @@ pub struct R2oQuicHttp3Result {
     /// Уникальные байты ТЕКУЩЕГО потока.
     pub current_app_bytes: u64,
     pub complete: bool,
+    /// Хотя бы один успешный HTTP-ответ дочитан до конца в рамках замера.
+    pub completed_successful_response: bool,
     pub requests: u32,
     pub datagrams: u64,
     pub budget_required: bool,
@@ -389,6 +391,7 @@ impl Default for R2oQuicHttp3Result {
             app_bytes: 0,
             current_app_bytes: 0,
             complete: false,
+            completed_successful_response: false,
             requests: 0,
             datagrams: 0,
             budget_required: false,
@@ -410,7 +413,26 @@ impl R2oQuicHttp3Result {
     pub fn peer_name_status(&self) -> i8 {
         self.peer_name
     }
+
+    /// Ответ исходного сервера достаточен, чтобы остановить подбор плана.
+    pub fn origin_responded(&self) -> bool {
+        !self.local_refusal
+            && self.handshake_confirmed
+            && self.peer_name_status() == 1
+            && (self.completed_successful_response
+                || (300..600).contains(&self.status) && self.status != 451)
+    }
+
+    pub fn verified_application_response(&self) -> bool {
+        self.handshake_confirmed
+            && !self.local_refusal
+            && !self.r2o_quic_stalled
+            && r2o_http3_success_status(self.status)
+            && self.completed_successful_response
+    }
 }
+
+use r2o_core::http_response::successful_status as r2o_http3_success_status;
 
 /// Сверка имени листового сертификата.
 /// Значение -1 означает, что сертификат не разобран или SAN отсутствует.
@@ -1511,10 +1533,11 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let mut total_body_bytes = 0_u64;
     let mut status = 0_u16;
     let mut requests = 0_u32;
+    let mut completed_successful_response = false;
     let mut last_response_complete = false;
     let mut last_complete_response_app_bytes = 0_u64;
     let mut failed_repeat_app_bytes = 0_u64;
-    // A one-shot default-budget check is reserved for the short-control probe.
+    // У короткой контрольной пробы свой бюджет без повторного запроса.
     let mut budget_driver = R2oQuicBudgetDriver::r2o_new(budget_packets);
     let mut stall = R2oQuicHttp3Stall::r2o_initialize(
         connection.rtt(),
@@ -1553,6 +1576,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         }
         let requests_before_attempt = requests;
         let request_app_bytes_start = r2o_quic_http3_app_bytes_load(&app_bytes);
+        let request_body_bytes_start = total_body_bytes;
         let request_result = tokio::time::timeout(request_timeout, async {
             status = 0;
             result.lock().unwrap().status = status;
@@ -1589,8 +1613,8 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                 datagrams_before = r2o_quic_http3_datagrams(&connection);
             }
 
-            loop {
-                let response_status = r2o_quic_http3_wait_with_stall(
+            let expected_body_bytes = loop {
+                let response = r2o_quic_http3_wait_with_stall(
                     &connection,
                     &mut stall,
                     &app_bytes,
@@ -1609,14 +1633,14 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         }
                     }
                 })?
-                .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?
-                .status()
-                .as_u16();
-                if status == 0 {
-                    status = response_status;
-                    result.lock().unwrap().status = status;
+                .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?;
+                let response_status = response.status().as_u16();
+                if (100..200).contains(&response_status) && response_status != 101 {
+                    continue;
                 }
-                if status == 451 {
+                status = response_status;
+                result.lock().unwrap().status = status;
+                if status == 451 || repeated && !r2o_http3_success_status(status) {
                     return Ok::<bool, String>(false);
                 }
                 if budget_active {
@@ -1671,10 +1695,17 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         _ => {}
                     }
                 }
-                if response_status == 101 || !(100..200).contains(&response_status) {
-                    break;
-                }
-            }
+                let expected = response
+                    .headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .map(|value| {
+                        value
+                            .to_str()
+                            .ok()
+                            .and_then(|value| value.parse::<u64>().ok())
+                    });
+                break expected;
+            };
             loop {
                 let received = r2o_quic_http3_wait_with_stall(
                     &connection,
@@ -1736,6 +1767,15 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                             .is_some()
                         {
                             continue;
+                        }
+                        let body_bytes = total_body_bytes.saturating_sub(request_body_bytes_start);
+                        // FIN завершает поток. Для прикладного подтверждения
+                        // тело также должно совпасть с заявленной длиной.
+                        if r2o_http3_success_status(status)
+                            && expected_body_bytes
+                                .is_none_or(|expected| expected == Some(body_bytes))
+                        {
+                            completed_successful_response = true;
                         }
                         if budget_active {
                             let packets = r2o_quic_http3_datagrams(&connection)
@@ -1853,7 +1893,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
 
         if !repeated
             || budget_driver.r2o_result().budget == R2oQuicBudgetOutcome::Passed
-            || status == 451
+            || !r2o_http3_success_status(status)
             || !last_response_complete
         {
             break;
@@ -1877,6 +1917,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         state.budget = budget_result.budget;
         state.complete =
             !repeated && last_response_complete && app_complete && !state.r2o_quic_stalled;
+        state.completed_successful_response = completed_successful_response;
         state.r2o_ping_probes = stall.probes_sent;
         state.r2o_ping_acks = stall.probes_acked;
     }

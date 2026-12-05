@@ -1751,10 +1751,13 @@ pub fn update_direct_clear_bindings(
                 continue;
             }
 
-            if binding.recheck.since().is_some() {
-                let independent = binding.recheck.monotonic().is_none_or(|started| {
-                    monotonic_now.saturating_duration_since(started) >= RECHECK_GAP
-                });
+            if let Some(since) = binding.recheck.since() {
+                let independent = match binding.recheck.monotonic() {
+                    Some(started) => {
+                        monotonic_now.saturating_duration_since(started) >= RECHECK_GAP
+                    }
+                    None => now.saturating_sub(since) >= RECHECK_GAP.as_secs() as i64,
+                };
                 if independent {
                     box_record.bindings.remove(index);
                     update.removed += 1;
@@ -5399,7 +5402,7 @@ mod tests {
     }
 
     #[test]
-    fn метка_перепроверки_после_перезапуска_считается_отдельным_замером() {
+    fn перезапуск_не_сокращает_интервал_независимой_перепроверки() {
         use super::{DiscoveryTarget, update_direct_clear_bindings};
         use crate::catalog::{Binding, BoxRecord, Catalog};
         use r2o_core::control::SHAPE_MODERN;
@@ -5431,6 +5434,11 @@ mod tests {
 
         let result =
             update_direct_clear_bindings(&mut catalog, &target, 100, std::time::Instant::now());
+        assert_eq!(result.removed, 0);
+        assert_eq!(result.waiting, 1);
+
+        let result =
+            update_direct_clear_bindings(&mut catalog, &target, 159, std::time::Instant::now());
 
         assert_eq!(result.removed, 1);
         assert_eq!(result.marked, 0);

@@ -45,10 +45,14 @@ pub fn r2o_quic_data_judge(
     if status == 451 {
         return R2oQuicDataVerdict::Cut;
     }
-    if status > 0 && complete {
+    let successful = crate::http_response::successful_status(status);
+    if status != 0 && !successful {
+        return R2oQuicDataVerdict::NotRun;
+    }
+    if successful && complete {
         return R2oQuicDataVerdict::Pass;
     }
-    if status > 0 && budget_ok && !stalled {
+    if successful && budget_ok && !stalled {
         return R2oQuicDataVerdict::Pass;
     }
     if stalled {
@@ -57,15 +61,13 @@ pub fn r2o_quic_data_judge(
     if status == 0 && headers_too_long {
         return R2oQuicDataVerdict::NotRun;
     }
-    if !need_complete && status > 0 && app_bytes >= R2O_QUIC_DATA_BYTES {
+    if !need_complete && successful && app_bytes >= R2O_QUIC_DATA_BYTES {
         return R2oQuicDataVerdict::Pass;
     }
     R2oQuicDataVerdict::NotRun
 }
 
-/// C `d2k_quic_arm_data_judge` (`core/include/d2k_quicprobe.h:454-461`):
-/// без рукопожатия — NO_HANDSHAKE; нет кода или 451 — CUT; полный ответ или
-/// порог байт — PASS; иначе CUT.
+/// Прикладной результат QUIC-пробы с проверкой кода и передачи данных.
 pub fn r2o_quic_arm_data_judge(
     handshake: bool,
     status: i32,
@@ -77,6 +79,9 @@ pub fn r2o_quic_arm_data_judge(
     }
     if status <= 0 || status == 451 {
         return R2oQuicDataVerdict::Cut;
+    }
+    if !u16::try_from(status).is_ok_and(crate::http_response::successful_status) {
+        return R2oQuicDataVerdict::NotRun;
     }
     if complete || app_bytes >= R2O_QUIC_DATA_BYTES {
         return R2oQuicDataVerdict::Pass;

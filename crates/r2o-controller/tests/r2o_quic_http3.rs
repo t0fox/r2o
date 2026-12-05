@@ -41,11 +41,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig};
 
 use r2o_controller::r2o_quic_http3::{
-    r2o_quic_http3_get, r2o_quic_http3_get_with_max_duration, r2o_quic_http3_measure,
+    R2oQuicHttp3Result, r2o_quic_http3_get, r2o_quic_http3_get_with_max_duration,
+    r2o_quic_http3_measure,
 };
 
-#[tokio::test]
-async fn r2o_http3_соблюдает_оставшийся_срок_задачи() {
+async fn r2o_http3_замер_с_задержанным_телом(
+    status: u16,
+) -> R2oQuicHttp3Result {
     let certificate_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]);
     let certificate = rcgen::Certificate::from_params(certificate_params).unwrap();
     let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
@@ -74,7 +76,7 @@ async fn r2o_http3_соблюдает_оставшийся_срок_задачи
         stream
             .send_response(
                 http::Response::builder()
-                    .status(200)
+                    .status(status)
                     .header(http::header::CONTENT_LENGTH, "16")
                     .body(())
                     .unwrap(),
@@ -108,10 +110,31 @@ async fn r2o_http3_соблюдает_оставшийся_срок_задачи
     .expect("HTTP/3-замер превысил общий срок задачи");
 
     assert!(result.handshake_confirmed, "результат HTTP/3: {result:?}");
-    assert_eq!(result.status, 200, "результат HTTP/3: {result:?}");
+    assert_eq!(result.status, status, "результат HTTP/3: {result:?}");
     assert!(result.error.is_some(), "результат HTTP/3: {result:?}");
     assert!(started.elapsed() < Duration::from_secs(4));
     server.abort();
+    result
+}
+
+#[tokio::test]
+async fn r2o_http3_соблюдает_оставшийся_срок_задачи() {
+    let result = r2o_http3_замер_с_задержанным_телом(200).await;
+    assert!(!result.origin_responded());
+    assert!(!result.verified_application_response());
+}
+
+#[tokio::test]
+async fn r2o_http3_различает_доступность_сервера_и_успех_приложения() {
+    for status in [401, 403, 404] {
+        let result = r2o_http3_замер_с_задержанным_телом(status).await;
+        assert!(result.origin_responded());
+        assert!(!result.verified_application_response());
+        assert_eq!(
+            r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&result),
+            r2o_core::quic::R2oQuicDataVerdict::NotRun,
+        );
+    }
 }
 
 #[tokio::test]
@@ -341,6 +364,7 @@ async fn r2o_http3_считает_полноту_по_fin_при_расхожд�
     assert_eq!(result.status, 200, "результат HTTP/3: {result:?}");
     assert_eq!(result.body_bytes, 2, "результат HTTP/3: {result:?}");
     assert!(result.complete, "результат HTTP/3: {result:?}");
+    assert!(!result.verified_application_response(), "{result:?}");
     assert!(result.error.is_none(), "результат HTTP/3: {result:?}");
     let _ = shutdown_sender.send(());
     server.abort();
@@ -599,6 +623,7 @@ async fn r2o_http3_повторяет_get_до_прохождения_пакет
     assert!((2..=3).contains(&result.requests));
     assert!(result.budget_passed);
     assert!(!result.complete);
+    assert!(result.verified_application_response());
 
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.connect(server_address).unwrap();

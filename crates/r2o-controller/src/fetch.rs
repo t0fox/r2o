@@ -463,9 +463,8 @@ fn r2o_request_page_final(
     })
 }
 
-/// C `request_page_budget` без IO: принимает уже разобранный ответ и
-/// возвращает ровно те level/status/complete/budget/location/reason, которые
-/// C выставил бы после `read_status_rd`/`budget_tcp`.
+/// Оценивает разобранный ответ и определяет, завершить ли пробу или
+/// продолжить её по разрешённому перенаправлению на том же сервере.
 pub fn r2o_request_page_budget_from_state(
     state: &R2oRequestPageBudgetState<'_>,
 ) -> R2oRequestPageDecision {
@@ -538,7 +537,7 @@ pub fn r2o_request_page_budget_from_state(
         {
             return r2o_request_page_final(
                 state,
-                R2oRequestPageLevel::Application,
+                R2oRequestPageLevel::Handshake,
                 format!(
                     "HTTP {}, HTTPS redirect получен полностью ({} байт); цель перехода не проверялась",
                     response.status, response.body_bytes
@@ -573,6 +572,13 @@ pub fn r2o_request_page_budget_from_state(
         && (!state.requested_range || matches!(response.status, 200 | 206))
         && (response.status != 206 || response.range_expected == Some(response.body_bytes))
     {
+        if !r2o_core::http_response::successful_status(response.status) {
+            return r2o_request_page_final(
+                state,
+                R2oRequestPageLevel::Handshake,
+                format!("сервер завершил ответ с кодом HTTP {}", response.status),
+            );
+        }
         return r2o_request_page_final(
             state,
             R2oRequestPageLevel::Application,
@@ -881,10 +887,27 @@ pub fn r2o_verify_tls_replayed_client_hello(
 
 /// Проверяет завершённый HTTP-ответ для прямого RX-результата.
 pub fn r2o_fetch_result_is_direct_complete(result: &FetchResult) -> bool {
-    (200..300).contains(&result.status)
+    r2o_core::http_response::successful_status(result.status)
         && result.complete
         && result.application_verified
         && !result.r2o_volume_observation.resource_mismatch
+        && !matches!(
+            result.http_outcome,
+            R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
+        )
+}
+
+/// Полный аутентифицированный ответ показывает, что HTTP-сервер доступен.
+pub fn r2o_fetch_result_origin_responded(result: &FetchResult) -> bool {
+    result.tls.is_some()
+        && result.peer_name_ok == Some(true)
+        && result.ech_accepted != Some(false)
+        && result.dns_probe.is_none()
+        && (200..600).contains(&result.status)
+        && result.status != 451
+        && result.complete
+        && !result.r2o_volume_observation.resource_mismatch
+        && !result.r2o_volume_observation.local_limit
         && !matches!(
             result.http_outcome,
             R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
@@ -1497,26 +1520,16 @@ fn r2o_ech_connect_existing(
     result
 }
 
-/// C `ech_http_denial` + уровни `request_page_budget`: 429 становится
-/// CHALLENGE только если ответ ещё не DENIED/BLOCKPAGE.
-fn r2o_ech_fetch_level(fetch: &FetchResult, host: &str) -> i32 {
+/// Ответ ECH-пробы с HTTP 429 учитывается как проверка браузера, если
+/// классификатор ещё не распознал блокировку или юридический отказ.
+fn r2o_ech_fetch_level(fetch: &FetchResult) -> i32 {
     let base = if fetch.cloudflare_challenge {
         crate::live::R2O_VER_CHALLENGE
     } else if fetch.http_outcome == R2oFetchHttpOutcome::Blocked {
         crate::live::R2O_VER_BLOCKPAGE
     } else if fetch.http_outcome == R2oFetchHttpOutcome::LegalDenial {
         crate::live::R2O_VER_DENIED
-    } else if (300..400).contains(&fetch.status) {
-        if fetch.complete
-            && r2o_fetch_external_https_redirect(fetch.status, fetch.location.as_bytes())
-            && r2o_fetch_same_origin_redirect(&fetch.location, host).is_none()
-        {
-            crate::live::R2O_VER_APPLICATION
-        } else {
-            crate::live::R2O_VER_HANDSHAKE
-        }
-    } else if fetch.status != 0 && fetch.complete && !fetch.r2o_volume_observation.resource_mismatch
-    {
+    } else if r2o_fetch_result_is_direct_complete(fetch) {
         crate::live::R2O_VER_APPLICATION
     } else {
         crate::live::R2O_VER_HANDSHAKE
@@ -1657,7 +1670,7 @@ pub fn r2o_verify_probe_ech_on(
     };
     match r2o_fetch_ech_connected_stream_with_phase_timeout(&options, stream, config, deadline) {
         Ok(fetch) => {
-            outcome.level = r2o_ech_fetch_level(&fetch, origin);
+            outcome.level = r2o_ech_fetch_level(&fetch);
             outcome.name_ok = match fetch.peer_name_ok {
                 Some(true) => 1,
                 Some(false) => 0,
@@ -2821,10 +2834,8 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             Vec::new()
         };
         let (r2o_packet_budget, r2o_budget_note) = if let Some(need) = packet_budget {
-            // C `request_page_budget` вызывает `budget_tcp` только после
-            // успешной/подтверждённой страницы; challenge, BLOCKED/LEGAL_DENIAL
-            // и неподтверждённый redirect выходят раньше, оставляя
-            // NOT_CHECKED (0), а не NOT_APPLICABLE.
+            // Повторные запросы для измерения бюджета допустимы только
+            // после полного прикладного ответа.
             if complete
                 && parser.status() >= 100
                 && parser.headers_complete()
@@ -6857,6 +6868,74 @@ mod tests {
     }
 
     #[test]
+    fn https_полный_ответ_401_403_404_подтверждает_доступность_сервера() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::{net::TcpListener, sync::Arc, thread};
+
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let mut roots = RootCertStore::empty();
+        roots.add(der.clone()).unwrap();
+        let config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![der], key)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for status in [401, 403, 404, 200] {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let connection = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut stream = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET /resource HTTP/1.1\r\n"));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Status\r\nContent-Length: 4\r\n\r\nbody"
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            ip: Some(endpoint.ip()),
+            port: endpoint.port(),
+            path: "/resource".into(),
+            deadline: Duration::from_secs(3),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        for status in [401, 403, 404, 200] {
+            let result = r2o_fetch_with_roots_and_encoding(
+                &options,
+                R2oFetchEncoding::Identity,
+                roots.clone().into(),
+            )
+            .unwrap();
+            assert_eq!(result.address, endpoint);
+            assert_eq!(result.status, status);
+            assert!(r2o_fetch_result_origin_responded(&result));
+            assert_eq!(r2o_fetch_result_is_direct_complete(&result), status == 200);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn https_ответ_после_общего_срока_не_подтверждает_план() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use rustls::{ServerConfig, ServerConnection};
@@ -7016,7 +7095,7 @@ mod tests {
             let mut stream = StreamOwned::new(connection, socket);
             let large_body = vec![b'x'; 256 * 1024];
             let mut requests = 0;
-            for body in [&b"denied"[..], &b"denied-again"[..], large_body.as_slice()] {
+            for body in [&b"first"[..], &b"second"[..], large_body.as_slice()] {
                 let mut request = Vec::new();
                 let mut byte = [0_u8; 1];
                 while !request.ends_with(b"\r\n\r\n") {
@@ -7027,7 +7106,7 @@ mod tests {
                 }
                 requests += 1;
                 let headers = format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(headers.as_bytes()).unwrap();
@@ -7043,7 +7122,7 @@ mod tests {
             name: "localhost".into(),
             port: address.port(),
             ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            path: "/denied".into(),
+            path: "/resource".into(),
             deadline: Duration::from_secs(5),
             tls12: false,
             wire_len: None,
@@ -7065,7 +7144,7 @@ mod tests {
             |_| packet_counts.next(),
         )
         .expect("завершить HTTP-проверку бюджета TCP");
-        assert_eq!(result.status, 403);
+        assert_eq!(result.status, 200);
         assert!(result.complete);
         assert!(result.application_verified);
         assert_eq!(
@@ -8683,66 +8762,39 @@ mod tests {
         };
 
         let mut fetch = response_for_classification(200, R2oFetchHttpOutcome::Neutral, true, true);
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_APPLICATION
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_APPLICATION);
 
         fetch.complete = false;
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_HANDSHAKE
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_HANDSHAKE);
 
         fetch.status = 403;
         fetch.complete = true;
         fetch.http_outcome = R2oFetchHttpOutcome::Blocked;
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_BLOCKPAGE
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_BLOCKPAGE);
 
         fetch.http_outcome = R2oFetchHttpOutcome::LegalDenial;
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_DENIED
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_DENIED);
 
         fetch.status = 429;
         fetch.http_outcome = R2oFetchHttpOutcome::Neutral;
         fetch.complete = true;
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_CHALLENGE
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_CHALLENGE);
         assert_eq!(
             r2o_ech_probe_reason(&fetch, R2O_VER_CHALLENGE),
             "ECH origin ответил HTTP 429; подбор не должен усиливать отказ сервера"
         );
 
         fetch.http_outcome = R2oFetchHttpOutcome::Blocked;
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_BLOCKPAGE
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_BLOCKPAGE);
         fetch.http_outcome = R2oFetchHttpOutcome::LegalDenial;
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_DENIED
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_DENIED);
 
         fetch.status = 302;
         fetch.http_outcome = R2oFetchHttpOutcome::Neutral;
         fetch.location = "https://other.example/next".into();
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_APPLICATION
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_HANDSHAKE);
         fetch.location = "/next".into();
-        assert_eq!(
-            r2o_ech_fetch_level(&fetch, "origin.example"),
-            R2O_VER_HANDSHAKE
-        );
+        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_HANDSHAKE);
     }
 
     #[test]

@@ -701,6 +701,11 @@ pub fn r2o_quic_trial_data_verdict(
 pub fn r2o_quic_short_control_data_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
 ) -> R2oQuicDataVerdict {
+    // У контрольного пути нет прикладного контракта, проверяется только
+    // возможность целиком получить короткий ответ исходного сервера.
+    if result.complete && result.origin_responded() && !result.r2o_quic_stalled {
+        return R2oQuicDataVerdict::Pass;
+    }
     r2o_quic_data_judge(
         result.handshake_confirmed,
         result.status,
