@@ -1865,8 +1865,20 @@ fn parse_whole_utc_timestamp(bytes: &[u8]) -> Option<i64> {
     else {
         return None;
     };
-    let year =
-        i32::from(parse_decimal_pair(y0, y1)?) * 100 + i32::from(parse_decimal_pair(y2, y3)?);
+    let year_in_century = i32::from(parse_decimal_pair(y2, y3)?);
+    let (year_start, leap) = if [y0, y1] == *b"20" {
+        // В 2000–2099 годах високосный день добавляется каждые четыре года.
+        (
+            days_before_year(2000) + year_in_century * 365 + (year_in_century + 3) / 4,
+            year_in_century % 4 == 0,
+        )
+    } else {
+        let year = i32::from(parse_decimal_pair(y0, y1)?) * 100 + year_in_century;
+        (
+            days_before_year(year),
+            year % 4 == 0 && (year % 100 != 0 || year % 400 == 0),
+        )
+    };
     let month = usize::from(parse_decimal_pair(m0, m1)?.checked_sub(1)?);
     let day = i32::from(parse_decimal_pair(d0, d1)?);
     let hour = i32::from(parse_decimal_pair(h0, h1)?);
@@ -1882,16 +1894,11 @@ fn parse_whole_utc_timestamp(bytes: &[u8]) -> Option<i64> {
     let [start, end, ..] = MONTH_STARTS.get(month..)? else {
         return None;
     };
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     let month_length = end - start + i32::from(leap && month == 1);
     if !(1..=month_length).contains(&day) {
         return None;
     }
-    let days = days_before_year(year) - days_before_year(1970)
-        + start
-        + i32::from(leap && month > 1)
-        + day
-        - 1;
+    let days = year_start - days_before_year(1970) + start + i32::from(leap && month > 1) + day - 1;
     let seconds = hour * 3600 + minute * 60 + second;
     Some(i64::from(days) * 86_400 + i64::from(seconds))
 }
@@ -2135,7 +2142,12 @@ mod timestamp_tests {
             "1969-12-31T23:59:59.125Z",
             "0000-02-29T00:00:00Z",
             "1900-02-29T00:00:00Z",
+            "1999-12-31T23:59:59Z",
             "2000-02-29T00:00:00Z",
+            "2001-02-29T00:00:00Z",
+            "2096-02-29T00:00:00Z",
+            "2099-12-31T23:59:59Z",
+            "2100-02-29T00:00:00Z",
             "2100-03-01T00:00:00Z",
             "2026-13-01T00:00:00Z",
             "2026-01-32T00:00:00Z",
