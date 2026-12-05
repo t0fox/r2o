@@ -4626,15 +4626,15 @@ pub struct ControlServer {
     discovery_events: u64,
     /// C `disconnect_hook`: вызывается при разрыве живого пира.
     disconnect_hook: Option<Box<dyn FnMut() + Send>>,
-    // D2O хранит снимки нескольких целей. Один последний снимок на семейство
-    // терялся на занятом роутере: ARM_SHAPE приходил уже после того, как его
-    // вытеснило приветствие другого клиента, и Discovery шёл без ClientHello.
+    // Кэш хранит снимки нескольких целей каждого семейства. Запрос ARM_SHAPE
+    // получает снимок нужной цели, даже если позже пришло приветствие
+    // другого клиента.
     last_client_shapes: VecDeque<CachedClientShape>,
     /// C `shape_armed[shape_slot(transport, family)]`: 4 слота
     /// TCP/UDP × IPv4/IPv6.
     armed_shapes: [Option<Vec<u8>>; 4],
-    /// QUIC-снимки C `last_hello[shape_slot(17, family)]`: QSN-пачка
-    /// совместима с `d2k_qsnap_pack`, а событие для v22 — `EV_SHAPE`.
+    /// Кэш QUIC-снимков для запрошенных целей и семейств. В профиле v22
+    /// снимок передаётся как событие `EV_SHAPE`.
     last_quic_shapes: VecDeque<CachedQuicShape>,
     /// C `shape_opts[shape_slot(6,family)]`: TCP-опции клиента для формы TCP.
     shape_tcp_options: [Option<Vec<u8>>; 4],
@@ -5236,19 +5236,29 @@ impl ControlServer {
     fn read_peer(&mut self, frames: &mut Vec<Frame>) -> bool {
         let mut buffer = [0; 8192];
         loop {
+            let available = (control::FRAME_MAX + 4 - self.input.len()).min(buffer.len());
             let result = match self.peer.as_mut() {
-                Some(peer) => peer.read(&mut buffer),
+                Some(peer) => peer.read(&mut buffer[..available]),
                 None => return true,
             };
             match result {
                 Ok(0) => return false,
                 Ok(length) => {
-                    if self.input.len().saturating_add(length) > control::FRAME_MAX + 4 {
-                        return false;
-                    }
-                    self.input.extend_from_slice(&buffer[..length]);
-                    if !self.take_complete_frames(frames) {
-                        return false;
+                    // Сохраняем между чтениями только хвост незавершённого кадра.
+                    let bytes = &buffer[..length];
+                    if self.input.is_empty() {
+                        let Some(consumed) = Self::take_complete_frames(bytes, frames) else {
+                            return false;
+                        };
+                        self.input.extend_from_slice(&bytes[consumed..]);
+                    } else {
+                        self.input.extend_from_slice(bytes);
+                        let Some(consumed) = Self::take_complete_frames(&self.input, frames) else {
+                            return false;
+                        };
+                        if consumed != 0 {
+                            drop(self.input.drain(..consumed));
+                        }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
@@ -5258,33 +5268,29 @@ impl ControlServer {
         }
     }
 
-    fn take_complete_frames(&mut self, frames: &mut Vec<Frame>) -> bool {
-        loop {
-            if self.input.len() < 4 {
-                return true;
-            }
-            let length =
-                u32::from_be_bytes(self.input[..4].try_into().expect("four byte prefix")) as usize;
+    fn take_complete_frames(mut bytes: &[u8], frames: &mut Vec<Frame>) -> Option<usize> {
+        let total = bytes.len();
+        while let Some(header) = bytes.first_chunk::<4>() {
+            let length = u32::from_be_bytes(*header) as usize;
             if !(2..=control::FRAME_MAX).contains(&length) {
-                return false;
+                return None;
             }
-            let frame_len = length + 4;
-            if self.input.len() < frame_len {
-                return true;
-            }
-            let kind = u16::from_be_bytes([self.input[4], self.input[5]]);
+            let Some((frame, remaining)) = bytes.split_at_checked(length + 4) else {
+                break;
+            };
             frames.push(Frame {
-                kind,
-                body: self.input[6..frame_len].to_vec(),
+                kind: u16::from_be_bytes([frame[4], frame[5]]),
+                body: frame[6..].to_vec(),
             });
-            self.input.drain(..frame_len);
+            bytes = remaining;
         }
+        Some(total - bytes.len())
     }
 
     /// Поставить кадр в кольцо целиком. `false` — кадр потерян.
     ///
-    /// C `d2k_ctl_event` считает `sent++` только после успешной записи
-    /// заголовка и тела в кольцо (`ctl.c:244-253`).
+    /// Счётчик отправленных событий увеличивается при успешной постановке
+    /// полного кадра в кольцо.
     fn enqueue(&mut self, bytes: Vec<u8>) -> bool {
         if self.peer.is_none() {
             return false;
@@ -6174,6 +6180,31 @@ mod tests {
         drop(client);
         drop(server);
         std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn кадр_предельной_длины_принимается_перед_следующей_командой() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("r2o-max-control-{nonce}.sock"));
+        let mut server = super::ControlServer::open(&path, 65535).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let body = vec![0x31; control::FRAME_MAX - 2];
+        let mut wire = control::encode_frame(COMMAND_SET_NAME, &body).unwrap();
+        wire.extend(control::encode_frame(COMMAND_DEL_NAME, &[0x32; 5]).unwrap());
+
+        client.write_all(&wire[..3]).unwrap();
+        assert!(server.poll().unwrap().is_empty());
+        client.write_all(&wire[3..]).unwrap();
+        let frames = server.poll().unwrap();
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].kind, COMMAND_SET_NAME);
+        assert_eq!(frames[0].body, body);
+        assert_eq!(frames[1].kind, COMMAND_DEL_NAME);
+        assert_eq!(frames[1].body, [0x32; 5]);
     }
 
     #[test]
