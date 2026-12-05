@@ -55,6 +55,93 @@ fn проверенный_прямой_маршрут_сохраняет_точ�
 }
 
 #[test]
+fn начальный_план_сохраняет_измеренный_адрес_и_tcp_профиль() {
+    use r2o_core::control::{SHAPE_MODERN, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
+
+    let base = Catalog::default();
+    let mut left = base.clone();
+    let mut right = base.clone();
+    let first = "192.0.2.10:443".parse().unwrap();
+    let second = "192.0.2.11:443".parse().unwrap();
+    let plan = r2o_controller::r2o_fallback::plan(
+        usize::from(r2o_controller::r2o_fallback::COLD_TLS_BURST_ARM),
+        SHAPE_MODERN,
+        0,
+    )
+    .unwrap();
+    let mut binding = Binding {
+        target: "video.example".into(),
+        transport: 6,
+        family: 4,
+        shape: SHAPE_MODERN,
+        tcp_profile: TCP_PROFILE_TS,
+        confirmed: 150,
+        ..Binding::default()
+    };
+    left.note_verified_initial(binding.clone(), first, &plan)
+        .unwrap();
+    binding.tcp_profile = TCP_PROFILE_NO_TS;
+    right
+        .note_verified_initial(binding.clone(), first, &plan)
+        .unwrap();
+    right.note_verified_initial(binding, second, &plan).unwrap();
+
+    let saved = Catalog::merge_concurrent_changes(&base, &left, &right).unwrap();
+    let loaded = Catalog::parse(saved.to_json_at(150).unwrap().as_bytes()).unwrap();
+    assert_eq!(loaded.boxes[0].bindings.len(), 3);
+    assert_eq!(loaded.boxes[0].plans.len(), 1);
+    let plan = &loaded.boxes[0].plans[0];
+    assert_eq!(plan.successes, 0);
+    assert!(loaded.boxes[0].bindings.iter().all(|binding| {
+        binding.kind == "initial"
+            && binding.plan_id == plan.id
+            && binding.level == 3
+            && !binding.enabled
+    }));
+    assert!(loaded.has_recent_initial_binding(
+        "video.example",
+        first,
+        SHAPE_MODERN,
+        TCP_PROFILE_TS,
+        plan.id.as_str(),
+        151
+    ));
+    assert!(loaded.has_recent_initial_binding(
+        "video.example",
+        first,
+        SHAPE_MODERN,
+        TCP_PROFILE_NO_TS,
+        plan.id.as_str(),
+        151
+    ));
+    assert!(loaded.has_recent_initial_binding(
+        "video.example",
+        second,
+        SHAPE_MODERN,
+        TCP_PROFILE_NO_TS,
+        plan.id.as_str(),
+        151
+    ));
+    assert!(!loaded.has_recent_initial_binding(
+        "video.example",
+        second,
+        SHAPE_MODERN,
+        TCP_PROFILE_TS,
+        plan.id.as_str(),
+        151
+    ));
+    assert!(!loaded.has_recent_initial_binding(
+        "video.example",
+        first,
+        SHAPE_MODERN,
+        TCP_PROFILE_TS,
+        "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
+        151
+    ));
+    assert!(loaded.domain_state.is_none());
+}
+
+#[test]
 fn каталог_сохраняет_короткие_и_длинные_имена_целей() {
     let names = [
         "",

@@ -1794,6 +1794,28 @@ pub fn verify_direct_https(options: &FetchOptions) -> Result<FetchResult, String
         .checked_add(options.deadline)
         .ok_or_else(|| "срок проверки HTTPS слишком велик".to_owned())?;
     let address = resolve_target(options)?;
+    let socket = connect_target(address, options.mark, remaining(deadline)?)
+        .map_err(|error| error.source.to_string())?;
+    let mut options = options.clone();
+    options.ip = Some(address.ip());
+    options.deadline = remaining(deadline)?;
+    verify_direct_https_stream(&options, socket)
+}
+
+/// Проверяет HTTPS на уже подключённом сокете со сверкой цепочки сертификатов.
+pub fn verify_direct_https_stream(
+    options: &FetchOptions,
+    socket: TcpStream,
+) -> Result<FetchResult, String> {
+    options.validate()?;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(options.deadline)
+        .ok_or_else(|| "срок проверки HTTPS слишком велик".to_owned())?;
+    let address = resolve_target(options)?;
+    if socket.peer_addr().map_err(|error| error.to_string())? != address {
+        return Err("сокет проверки HTTPS подключён к другому адресу".into());
+    }
     let connection = crate::dns_health::trusted_dns_tls_connection(
         &options.name,
         options.tls12,
@@ -1802,8 +1824,6 @@ pub fn verify_direct_https(options: &FetchOptions) -> Result<FetchResult, String
         Some(ProbeRoots::Mozilla.for_verification()),
         None,
     )?;
-    let socket = connect_target(address, options.mark, remaining(deadline)?)
-        .map_err(|error| error.source.to_string())?;
     r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         options,
         socket,
@@ -4642,6 +4662,21 @@ fn r2o_tcp_info(fd: std::os::fd::RawFd) -> Option<(libc::tcp_info, usize)> {
         return None;
     }
     Some((unsafe { r2o_info.assume_init() }, r2o_length as usize))
+}
+
+#[cfg(target_os = "linux")]
+pub fn verified_tcp_has_timestamp(socket: &TcpStream) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+
+    const TCPI_OPT_TIMESTAMPS: u8 = 1;
+    let (info, length) = r2o_tcp_info(socket.as_raw_fd())?;
+    (length > std::mem::offset_of!(libc::tcp_info, tcpi_options))
+        .then_some(info.tcpi_options & TCPI_OPT_TIMESTAMPS != 0)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn verified_tcp_has_timestamp(_socket: &TcpStream) -> Option<bool> {
+    None
 }
 
 #[cfg(target_os = "linux")]

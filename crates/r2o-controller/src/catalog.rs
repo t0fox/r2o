@@ -364,8 +364,8 @@ pub struct Binding {
     pub shape: u8,
     /// Измеренный TCP-профиль (0 — неизвестен, 1 — без TS, 2 — с TS).
     pub tcp_profile: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub direct_endpoint: Option<Box<SocketAddr>>,
+    #[serde(alias = "direct_endpoint", skip_serializing_if = "Option::is_none")]
+    pub measured_endpoint: Option<Box<SocketAddr>>,
     pub verified_by: u8,
     pub input: u8,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -448,6 +448,7 @@ impl BindingKind {
             "addr" => Some("addr"),
             "name" => Some("name"),
             "direct" => Some("direct"),
+            "initial" => Some("initial"),
             "raw" => Some("raw"),
             "tcpord" => Some("tcpord"),
             _ => None,
@@ -707,7 +708,7 @@ impl Catalog {
             .is_some_and(|record| {
                 record.bindings.iter().any(|binding| {
                     binding.target == host
-                        && binding.direct_endpoint.as_deref() == Some(&endpoint)
+                        && binding.measured_endpoint.as_deref() == Some(&endpoint)
                         && binding.transport == transport
                         && binding.shape == shape
                         && now.saturating_sub(binding.confirmed) < DIRECT_BINDING_REFRESH
@@ -718,7 +719,7 @@ impl Catalog {
     /// Запись штатной проверки прямого HTTPS доступна в каталоге коробок.
     pub fn note_verified_direct(&mut self, mut binding: Binding, endpoint: SocketAddr) {
         binding.kind = "direct".into();
-        binding.direct_endpoint = Some(Box::new(endpoint));
+        binding.measured_endpoint = Some(Box::new(endpoint));
         binding.port = endpoint.port();
         let now = binding.confirmed;
         let index = self.r2o_box_ensure(DIRECT_BOX);
@@ -731,12 +732,83 @@ impl Catalog {
             record.bindings[position].confirmed = record.bindings[position].confirmed.max(now);
         } else {
             record.bindings.push(binding);
-            trim_direct_box(&mut record.bindings);
+            trim_checked_bindings(&mut record.bindings, "direct");
         }
         if record.created == 0 {
             record.created = now;
         }
         record.updated = record.updated.max(now);
+    }
+
+    pub fn has_recent_initial_binding(
+        &self,
+        host: &str,
+        endpoint: SocketAddr,
+        shape: u8,
+        tcp_profile: u8,
+        plan_id: &str,
+        now: i64,
+    ) -> bool {
+        self.boxes.iter().any(|record| {
+            record.bindings.iter().any(|binding| {
+                binding.kind == "initial"
+                    && binding.target == host
+                    && binding.measured_endpoint.as_deref() == Some(&endpoint)
+                    && binding.shape == shape
+                    && binding.tcp_profile == tcp_profile
+                    && binding.plan_id == plan_id
+                    && now.saturating_sub(binding.confirmed) < DIRECT_BINDING_REFRESH
+            })
+        })
+    }
+
+    /// Сохранить план начального подключения для проверенного имени и адреса.
+    pub fn note_verified_initial(
+        &mut self,
+        mut binding: Binding,
+        endpoint: SocketAddr,
+        source_text: &str,
+    ) -> Result<(), String> {
+        let canonical = crate::discovery::canonical_plan_text(source_text)?;
+        let plan_id = crate::discovery::stable_plan_id(binding.family, binding.shape, &canonical);
+        let text = crate::discovery::text_with_id(&canonical, &plan_id)?;
+        let box_id = crate::discovery::r2o_box_id_for(self, &text, None, None);
+        binding.kind = "initial".into();
+        binding.plan_id = plan_id.as_str().into();
+        binding.measured_endpoint = Some(Box::new(endpoint));
+        binding.port = endpoint.port();
+        binding.level = 3;
+        binding.successes = 1;
+        let now = binding.confirmed;
+        let index = self.r2o_box_ensure(&box_id);
+        let record = &mut self.boxes[index];
+        if !record.plans.iter().any(|saved| saved.id == plan_id) {
+            record.plans.push(Plan {
+                id: plan_id.into(),
+                proto: "tls".into(),
+                text,
+                added: now,
+                successes: 0,
+                enabled: true,
+            });
+        }
+        let existing = record
+            .bindings
+            .iter()
+            .position(|stored| binding_merge_key(stored) == binding_merge_key(&binding));
+        if let Some(position) = existing {
+            let stored = &mut record.bindings[position];
+            stored.confirmed = stored.confirmed.max(now);
+            stored.successes = stored.successes.saturating_add(1);
+        } else {
+            record.bindings.push(binding);
+            trim_checked_bindings(&mut record.bindings, "initial");
+        }
+        if record.created == 0 {
+            record.created = now;
+        }
+        record.updated = record.updated.max(now);
+        Ok(())
     }
 
     /// C `box_ensure` (`core/sched.c`): найти коробку по id или создать
@@ -1195,14 +1267,35 @@ impl Catalog {
                         || binding.tcp_profile != 0
                         || !binding.plan_id.is_empty()
                         || !matches!(binding.transport, 6 | 17)
-                        || !binding.direct_endpoint.as_deref().is_some_and(|endpoint| {
-                            binding.port != 0
-                                && endpoint.port() == binding.port
-                                && endpoint.is_ipv4() == (binding.family == 4)
-                        }))
+                        || !binding
+                            .measured_endpoint
+                            .as_deref()
+                            .is_some_and(|endpoint| {
+                                binding.port != 0
+                                    && endpoint.port() == binding.port
+                                    && endpoint.is_ipv4() == (binding.family == 4)
+                            }))
                 {
                     return Err(CatalogError::new(format!(
                         "box {box_index}: invalid direct binding"
+                    )));
+                }
+                if binding.kind == "initial"
+                    && (binding.enabled
+                        || binding.level != 3
+                        || binding.plan_id.is_empty()
+                        || binding.transport != 6
+                        || !binding
+                            .measured_endpoint
+                            .as_deref()
+                            .is_some_and(|endpoint| {
+                                binding.port != 0
+                                    && endpoint.port() == binding.port
+                                    && endpoint.is_ipv4() == (binding.family == 4)
+                            }))
+                {
+                    return Err(CatalogError::new(format!(
+                        "box {box_index}: invalid initial plan binding"
                     )));
                 }
                 if (binding.kind == "raw" || !binding.raw_profile.is_empty())
@@ -1460,11 +1553,16 @@ fn merge_counter(base: Option<i32>, local: i32, latest: i32) -> i32 {
     }
 }
 
-fn trim_direct_box(bindings: &mut CatalogBindings) {
-    while bindings.len() > DIRECT_BINDINGS_MAX {
+fn trim_checked_bindings(bindings: &mut CatalogBindings, kind: &str) {
+    let count = bindings
+        .iter()
+        .filter(|binding| binding.kind.as_str() == kind)
+        .count();
+    for _ in DIRECT_BINDINGS_MAX..count {
         let Some((oldest, _)) = bindings
             .iter()
             .enumerate()
+            .filter(|(_, binding)| binding.kind.as_str() == kind)
             .min_by_key(|(_, binding)| binding.confirmed)
         else {
             break;
@@ -1521,7 +1619,10 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
         CatalogBindings::with_capacity,
     );
     if local.id == DIRECT_BOX {
-        trim_direct_box(&mut bindings);
+        trim_checked_bindings(&mut bindings, "direct");
+    }
+    if local.id == "box-без-приметы" {
+        trim_checked_bindings(&mut bindings, "initial");
     }
 
     BoxRecord {
@@ -1578,7 +1679,19 @@ fn merge_plan(base: Option<&Plan>, local: &Plan, latest: &Plan) -> Plan {
 struct BindingScopeKey<'a>(&'a Binding);
 
 impl BindingScopeKey<'_> {
-    fn fields(&self) -> (&str, &str, u8, u8, u8, u16, &str, &str, Option<&SocketAddr>) {
+    fn fields(
+        &self,
+    ) -> (
+        &str,
+        &str,
+        u8,
+        u8,
+        u8,
+        u16,
+        &str,
+        &str,
+        Option<(&SocketAddr, u8)>,
+    ) {
         let binding = self.0;
         (
             binding.kind.as_str(),
@@ -1589,7 +1702,10 @@ impl BindingScopeKey<'_> {
             binding.port,
             binding.probe_path.as_ref(),
             binding.ech_origin.as_ref(),
-            binding.direct_endpoint.as_deref(),
+            binding
+                .measured_endpoint
+                .as_deref()
+                .map(|endpoint| (endpoint, binding.tcp_profile)),
         )
     }
 }
@@ -1648,7 +1764,7 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
             &local.tcp_profile,
             &latest.tcp_profile,
         ),
-        direct_endpoint: local.direct_endpoint.clone(),
+        measured_endpoint: local.measured_endpoint.clone(),
         verified_by: merge_field(
             base.map(|base| &base.verified_by),
             &local.verified_by,

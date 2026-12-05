@@ -615,7 +615,7 @@ struct LiveBinding<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    direct_endpoint: Option<&'a std::net::SocketAddr>,
+    measured_endpoint: Option<&'a std::net::SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dns_query_bytes: Option<u16>,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -640,7 +640,7 @@ impl<'a> From<&'a Binding> for LiveBinding<'a> {
             successes: binding.successes,
             enabled: binding.enabled,
             port: (binding.port != 0).then_some(binding.port),
-            direct_endpoint: binding.direct_endpoint.as_deref(),
+            measured_endpoint: binding.measured_endpoint.as_deref(),
             dns_query_bytes: (binding.dns_query_bytes != 0).then_some(binding.dns_query_bytes),
             raw_profile: &binding.raw_profile,
             transport: if binding.transport == 0 {
@@ -656,10 +656,10 @@ impl<'a> From<&'a Binding> for LiveBinding<'a> {
             shape: binding.shape,
             tcp_profile: binding.tcp_profile,
             verified_by: binding.verified_by,
-            level_name: if binding.kind == "direct" {
-                "Прямой HTTPS проверен"
-            } else {
-                level_name(binding.level)
+            level_name: match binding.kind.as_str() {
+                "direct" => "Прямой HTTPS проверен",
+                "initial" => "Начальный план проверен",
+                _ => level_name(binding.level),
             },
             recheck: binding
                 .recheck

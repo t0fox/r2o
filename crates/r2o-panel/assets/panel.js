@@ -3554,7 +3554,7 @@
 
   App.prototype.bindingMatches = function (binding) {
     return this.matches(binding.target) || this.matches(targetLabel(binding.target))
-      || (binding.direct_endpoint && this.matches(binding.direct_endpoint));
+      || (binding.measured_endpoint && this.matches(binding.measured_endpoint));
   };
 
   App.prototype.renderCatalog = function (force) {
@@ -4251,7 +4251,7 @@
       protos[shapeLabel(bd.shape, bd.transport)] = true;
       if (bd.family === 6) v6 = true;
       if (bd.recheck) recheck++;
-      if (bd.kind !== "direct" && bd.enabled === false) off++;
+      if (bd.kind !== "direct" && bd.kind !== "initial" && bd.enabled === false) off++;
     });
     return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
   }
@@ -4381,15 +4381,16 @@
         var tr = el(doc, "tr");
         tr.setAttribute("role", "row");
         var direct = bd.kind === "direct";
-        tr.setAttribute("data-enabled", String(direct || bd.enabled !== false));
+        var checked = direct || bd.kind === "initial";
+        tr.setAttribute("data-enabled", String(checked || bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
-        if (bd.direct_endpoint) t.appendChild(el(doc, "small", "", str(bd.direct_endpoint)));
+        if (bd.measured_endpoint) t.appendChild(el(doc, "small", "", str(bd.measured_endpoint)));
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", direct || (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
-        if (!direct && bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
+        if (!checked && bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
         var nw = num(bd.successes) || 0;
         var wins = el(doc, "td", "n c-wins", direct ? "—" : String(nw));
         var c = parseTime(bd.confirmed);

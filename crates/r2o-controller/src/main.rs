@@ -11154,6 +11154,7 @@ enum R2oFamilyTrialBudget {
     Discovery(std::time::Instant),
     Transfer(std::time::Instant),
     RtcTransfer(std::time::Instant, R2oRtcProbe),
+    Initial(std::time::Instant),
 }
 
 #[cfg(unix)]
@@ -11199,11 +11200,13 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         pin,
     );
     r2o_controller::fetch::r2o_fetch_dot_query_set(dot_frame, pin);
+    let initial = matches!(budget, R2oFamilyTrialBudget::Initial(_));
     let probe_deadline = match budget {
         R2oFamilyTrialBudget::Standalone => None,
         R2oFamilyTrialBudget::Discovery(deadline)
         | R2oFamilyTrialBudget::Transfer(deadline)
-        | R2oFamilyTrialBudget::RtcTransfer(deadline, _) => Some(deadline),
+        | R2oFamilyTrialBudget::RtcTransfer(deadline, _)
+        | R2oFamilyTrialBudget::Initial(deadline) => Some(deadline),
     };
     let rtc_transport = match budget {
         R2oFamilyTrialBudget::RtcTransfer(_, probe) => probe,
@@ -11232,7 +11235,11 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             },
             rtc_transport,
         };
-        let probe_key = target.probe_key();
+        let probe_key = if initial {
+            destination.to_string()
+        } else {
+            target.probe_key()
+        };
         let address_alpn = if !is_dns && target.address_key().is_some() {
             let trigger = r2o_discovery_trigger(target, client_hello, None)?;
             Some(
@@ -11245,7 +11252,11 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let ech_tls = ech
             .map(r2o_controller::ech::r2o_ech_tls_config)
             .transpose()?;
-        let wire_shape = r2o_plan_wire_shape(target.shape, has_timestamp);
+        let wire_shape = if initial {
+            0
+        } else {
+            r2o_plan_wire_shape(target.shape, has_timestamp)
+        };
         let confirmation_mark = r2o_candidate_confirmation_mark(confirm_mark);
         let bound = BoundTcpProbe::open(target.family, confirmation_mark)
             .map_err(|error| format!("не удалось открыть сокет семейной пробы: {error}"))?;
@@ -11305,6 +11316,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let connect_us = phase_elapsed_us();
         let mut transport_established = false;
         let mut socket_hold = None;
+        let mut initial_flow = None;
         let captured_non_http_alpn = (allow_non_http_alpn && !is_dns)
             .then(|| {
                 client_hello.and_then(r2o_controller::r2o_tls::r2o_tls_client_hello_non_http_alpn)
@@ -11319,6 +11331,9 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let fetch_result = match connected {
             Ok((stream, local_ip, connected_port, _)) if connected_port == local_port => {
                 transport_established = true;
+                if initial {
+                    initial_flow = Some(r2o_ask_flow_key(local_ip, local_port, destination));
+                }
                 match stream.try_clone() {
                     Err(error) => Err(format!("не удалось удержать сокет до APPLIED: {error}")),
                     Ok(held) => {
@@ -11352,7 +11367,16 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                             wire_len,
                             mark: confirmation_mark,
                         };
-                        if let Some((wire_len, sni_offset)) = candidate.order_input {
+                        if initial {
+                            if has_timestamp.is_some()
+                                && r2o_controller::fetch::verified_tcp_has_timestamp(&stream)
+                                    != has_timestamp
+                            {
+                                Err("TCP-профиль проверочного сокета отличается".into())
+                            } else {
+                                r2o_controller::fetch::verify_direct_https_stream(&options, stream)
+                            }
+                        } else if let Some((wire_len, sni_offset)) = candidate.order_input {
                             r2o_controller::fetch::fetch_tcp_order(
                                 &options,
                                 stream,
@@ -11410,7 +11434,9 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             Err(error) => Err(format!("не удалось подключить семейную пробу: {error}")),
         };
         let exchange_us = phase_elapsed_us();
-        let applied_grace = remaining(if transfer {
+        let applied_grace = remaining(if initial {
+            std::time::Duration::ZERO
+        } else if transfer {
             r2o_family_transfer_applied_grace(&fetch_result, rtc_transport)
         } else {
             r2o_family_applied_grace(&fetch_result)
@@ -11433,8 +11459,8 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let applied_us = phase_elapsed_us();
         // Срок ограничивает получение ответа и APPLIED. Снятие уже выполненной
         // пробы обязательно и может завершиться после срока.
-        let transfer_finished_in_time =
-            !transfer || probe_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline);
+        let transfer_finished_in_time = (!transfer && !initial)
+            || probe_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline);
         let delete_result =
             ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
                 host: probe_key.clone(),
@@ -11502,24 +11528,34 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
                 local_port,
                 candidate.plan_id,
                 trial_id,
-            ) && (candidate.order_input.is_none()
-                || event.execution_id != 0
+            ) && (!initial
+                || initial_flow == Some(event.key)
+                    && event.execution_id != 0
+                    && event.plan_id == candidate.plan_id
+                    && event.binding.is_known()
                     && event.binding.temporary
-                    && event.binding.shape == wire_shape);
+                    && event.binding.family == target.family
+                    && event.binding.shape == 0)
+                && (candidate.order_input.is_none()
+                    || event.execution_id != 0
+                        && event.binding.temporary
+                        && event.binding.shape == wire_shape);
             if matched {
                 applied_flow = Some(event.key);
             }
             matched
         });
         if !transfer_finished_in_time
-            && r2o_discovery_trial_decision(target, &fetch_result, applied)
-                == R2oFamilyRecoveryDecision::Verified
+            && (initial
+                || r2o_discovery_trial_decision(target, &fetch_result, applied)
+                    == R2oFamilyRecoveryDecision::Verified)
         {
             return Err("срок семейной проверки истёк до получения доказательства".into());
         }
         // C `t->ver_flow` заполняется по ключу реального зонда; здесь тот же
         // ключ берётся из подтверждённого APPLIED и передаётся main loop.
-        if fetch_result.is_ok()
+        if !initial
+            && fetch_result.is_ok()
             && let Some(flow) = applied_flow
         {
             let dns_plan = fetch_result
@@ -13778,6 +13814,22 @@ struct DirectHttpsTarget {
     server: std::net::SocketAddr,
     transport: u8,
     shape: u8,
+    initial_plan: Option<InitialHttpsPlan>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InitialHttpsPlan {
+    candidate: usize,
+    tcp_profile: u8,
+    plan_id: String,
+}
+
+#[cfg(unix)]
+enum HttpsCheckResult {
+    Direct,
+    Initial(String),
+    Inconclusive,
 }
 
 #[cfg(unix)]
@@ -13800,14 +13852,87 @@ impl DirectHttpsTarget {
             server,
             transport,
             shape,
+            initial_plan: None,
         })
     }
 
     fn recent(&self, catalog: &Catalog, wall: i64) -> bool {
+        if let Some(initial) = &self.initial_plan {
+            return catalog.has_recent_initial_binding(
+                &self.host,
+                self.server,
+                self.shape,
+                initial.tcp_profile,
+                &initial.plan_id,
+                wall,
+            );
+        }
         catalog.has_recent_direct_binding(&self.host, self.server, self.transport, self.shape, wall)
     }
 
-    fn verify(&self, mark: u32) -> bool {
+    fn verify_initial(
+        &self,
+        initial: &InitialHttpsPlan,
+        confirm_mark: u32,
+        commands: &dyn HttpSearchCommandSink,
+    ) -> Option<String> {
+        let text = r2o_syn_probe_candidate_text(initial.candidate)?;
+        let prepared = PreparedCandidate::prepare(&text, Some(self.shape)).ok()?;
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: self.host.clone(),
+            endpoint: self.server.to_string(),
+            family: if self.server.is_ipv4() { 4 } else { 6 },
+            shape: self.shape,
+            tcp_profile: initial.tcp_profile,
+        };
+        let has_timestamp = match initial.tcp_profile {
+            control::TCP_PROFILE_TS => Some(true),
+            control::TCP_PROFILE_NO_TS => Some(false),
+            _ => None,
+        };
+        let (fetch, applied, _, _) = r2o_family_recovery_sibling_trial_with_ech_state(
+            &target,
+            self.server,
+            &prepared,
+            "/",
+            Some(confirm_mark),
+            commands,
+            None,
+            None,
+            has_timestamp,
+            false,
+            None,
+            None,
+            r2o_controller::fetch::r2o_verification_encoding("/"),
+            R2oFamilyTrialBudget::Initial(
+                std::time::Instant::now() + R2O_DISCOVERY_INITIAL_HTTPS_TIME,
+            ),
+        );
+        let verified = applied
+            && fetch.as_ref().is_ok_and(|fetch| {
+                fetch.address == self.server
+                    && fetch.tls
+                        == Some(if self.shape == SHAPE_LEGACY {
+                            "1.2"
+                        } else {
+                            "1.3"
+                        })
+                    && fetch.body_bytes > 0
+                    && r2o_named_https_verified(fetch)
+            });
+        println!(
+            "начальный план {} {}: HTTP={}, APPLIED={}, подтверждение={}, ошибка={}",
+            self.host,
+            self.server,
+            fetch.as_ref().map_or(0, |fetch| fetch.status),
+            applied,
+            verified,
+            fetch.as_ref().err().map_or("-", String::as_str),
+        );
+        verified.then_some(text)
+    }
+
+    fn verify_direct(&self, mark: u32) -> bool {
         let timeout = R2O_DISCOVERY_DIRECT_HTTP_TIME;
         if self.transport == 6 {
             let options = r2o_controller::fetch::FetchOptions {
@@ -13893,6 +14018,7 @@ impl DirectHttpsChecks {
         worker: &mut R2oQuicDiscoveryWorker,
         gate: &r2o_controller::r2o_resource_limit::R2oMeasurementGate,
         mark: Option<u32>,
+        confirm_mark: Option<u32>,
         now: std::time::Instant,
     ) {
         self.expire(now);
@@ -13908,7 +14034,13 @@ impl DirectHttpsChecks {
         let Some((target, _)) = self.pending.front() else {
             return;
         };
+        let mark = if target.initial_plan.is_some() {
+            Some(confirm_mark.unwrap_or(0x2d))
+        } else {
+            mark
+        };
         let Some(mark) = mark.filter(|mark| *mark != 0) else {
+            self.pending.pop_front();
             return;
         };
         let Some(permit) = gate.r2o_try_acquire_queued() else {
@@ -13940,7 +14072,7 @@ enum R2oNetworkDiscoveryJob {
 enum AddressDiscoveryOutcome {
     Stun(StunDiscoveryOutcome),
     PlainDns(std::net::SocketAddr, u8, Result<PlainDnsVerdict, String>),
-    Direct(DirectHttpsTarget, bool),
+    Direct(DirectHttpsTarget, HttpsCheckResult),
 }
 
 #[cfg(unix)]
@@ -14078,9 +14210,20 @@ impl R2oQuicDiscoveryWorker {
                             continue;
                         }
                         R2oNetworkDiscoveryJob::Direct(target, mark, _permit) => {
-                            let verified = target.verify(mark);
+                            let result = if let Some(initial) = &target.initial_plan {
+                                target
+                                    .verify_initial(initial, mark, &worker_commands)
+                                    .map_or(
+                                        HttpsCheckResult::Inconclusive,
+                                        HttpsCheckResult::Initial,
+                                    )
+                            } else if target.verify_direct(mark) {
+                                HttpsCheckResult::Direct
+                            } else {
+                                HttpsCheckResult::Inconclusive
+                            };
                             if address_sender
-                                .send(AddressDiscoveryOutcome::Direct(target, verified))
+                                .send(AddressDiscoveryOutcome::Direct(target, result))
                                 .is_err()
                             {
                                 break;
@@ -14543,6 +14686,7 @@ struct R2oSynProbe {
     candidate: usize,
     rtc_only: bool,
     deadline: std::time::Instant,
+    https_witness: Option<r2o_controller::discovery::DiscoveryTarget>,
 }
 
 /// Состояние базовой пробы адреса. `confirmed` — кандидат, после которого
@@ -14555,35 +14699,28 @@ struct R2oSynChoice {
     next: usize,
 }
 
-#[cfg(unix)]
-fn r2o_syn_probe_plan(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
-    let text = r2o_controller::r2o_fallback::plan(index, SHAPE_MODERN, 0)?;
-    let text = r2o_controller::discovery::plan_text_for_trial(&text, id).ok()?;
-    PreparedCandidate::prepare(&text, Some(SHAPE_MODERN)).ok()
-}
-
-#[cfg(unix)]
-fn r2o_syn_probe_seed(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
-    let text = r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
-        .into_iter()
-        .nth(index)?;
-    let text = r2o_controller::discovery::plan_text_for_trial(&text, id).ok()?;
-    PreparedCandidate::prepare(&text, Some(SHAPE_MODERN)).ok()
-}
-
 /// Базовые кандидаты холодного открытия: именованный endpoint-план и
 /// варианты ECH-паддинга. Порядок универсален и не привязан к ресурсам.
 #[cfg(unix)]
+fn r2o_syn_probe_candidate_text(index: usize) -> Option<String> {
+    let id = [0x4d, 0x77, 0x76, 0x75, 0x74, 0x73].get(index).copied()?;
+    let text = if index == 0 {
+        r2o_controller::r2o_fallback::plan(
+            usize::from(r2o_controller::r2o_fallback::COLD_TLS_BURST_ARM),
+            SHAPE_MODERN,
+            0,
+        )?
+    } else {
+        r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+            .into_iter()
+            .nth(index - 1)?
+    };
+    r2o_controller::discovery::plan_text_for_trial(&text, [id; 16]).ok()
+}
+
+#[cfg(unix)]
 fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
-    match index {
-        0 => r2o_syn_probe_plan(7, [0x4d; 16]),
-        1 => r2o_syn_probe_seed(0, [0x77; 16]),
-        2 => r2o_syn_probe_seed(1, [0x76; 16]),
-        3 => r2o_syn_probe_seed(2, [0x75; 16]),
-        4 => r2o_syn_probe_seed(3, [0x74; 16]),
-        5 => r2o_syn_probe_seed(4, [0x73; 16]),
-        _ => None,
-    }
+    PreparedCandidate::prepare(&r2o_syn_probe_candidate_text(index)?, Some(SHAPE_MODERN)).ok()
 }
 
 struct DiscoveryOutcome {
@@ -15111,6 +15248,8 @@ const R2O_DISCOVERY_TASK_REST: std::time::Duration = std::time::Duration::from_s
 const R2O_DISCOVERY_TASK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(240);
 #[cfg(unix)]
 const R2O_DISCOVERY_DIRECT_HTTP_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(unix)]
+const R2O_DISCOVERY_INITIAL_HTTPS_TIME: std::time::Duration = std::time::Duration::from_secs(4);
 #[cfg(unix)]
 const R2O_DISCOVERY_SAVED_PLAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
 #[cfg(unix)]
@@ -30774,6 +30913,31 @@ impl ControlClient {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs() as i64;
+                if let Some((_, catalog, _, _)) = discovery.as_ref() {
+                    for probe in &mut syn_probes {
+                        if now < probe.deadline
+                            && probe.https_witness.is_some()
+                            && self.r2o_syn_probe_was_applied(probe)
+                            && let Some(target) = probe.https_witness.take()
+                            && let Ok(server) = target.endpoint.parse()
+                            && let Some(mut checked) =
+                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
+                            && let Some(text) = r2o_syn_probe_candidate_text(probe.candidate)
+                            && let Ok(plan_id) = r2o_controller::discovery::stable_plan_id_for_text(
+                                target.family,
+                                checked.shape,
+                                &text,
+                            )
+                        {
+                            checked.initial_plan = Some(InitialHttpsPlan {
+                                candidate: probe.candidate,
+                                tcp_profile: target.tcp_profile(),
+                                plan_id,
+                            });
+                            direct_https.enqueue(checked, catalog, dns_wall_now);
+                        }
+                    }
+                }
                 if let Some(meta) = &mut meta_traffic {
                     let targets = meta.poll(now, dns_wall_now.max(0) as u64);
                     if let Some((worker, catalog, _, _)) = &mut discovery {
@@ -32276,25 +32440,41 @@ impl ControlClient {
                 {
                     let outcome = match outcome {
                         AddressDiscoveryOutcome::Stun(outcome) => outcome,
-                        AddressDiscoveryOutcome::Direct(target, verified) => {
-                            if verified
+                        AddressDiscoveryOutcome::Direct(target, result) => {
+                            if !matches!(result, HttpsCheckResult::Inconclusive)
                                 && let Some((_, catalog, _, _)) = discovery.as_mut()
                                 && let Some(persistence) = catalog_persistence.as_mut()
                                 && !target.recent(catalog, dns_wall_now)
                             {
-                                Arc::make_mut(catalog).note_verified_direct(
-                                    Binding {
-                                        target: target.host.into(),
-                                        confirmed: dns_wall_now,
-                                        transport: target.transport,
-                                        family: if target.server.is_ipv4() { 4 } else { 6 },
-                                        shape: target.shape,
-                                        verified_by: R2O_VERBY_PROBE,
-                                        probe_path: "/".into(),
-                                        ..Binding::default()
-                                    },
-                                    target.server,
-                                );
+                                let mut binding = Binding {
+                                    target: target.host.into(),
+                                    confirmed: dns_wall_now,
+                                    transport: target.transport,
+                                    family: if target.server.is_ipv4() { 4 } else { 6 },
+                                    shape: target.shape,
+                                    verified_by: R2O_VERBY_PROBE,
+                                    probe_path: "/".into(),
+                                    ..Binding::default()
+                                };
+                                let updated = Arc::make_mut(catalog);
+                                match result {
+                                    HttpsCheckResult::Direct => {
+                                        updated.note_verified_direct(binding, target.server);
+                                    }
+                                    HttpsCheckResult::Initial(text) => {
+                                        binding.tcp_profile =
+                                            target.initial_plan.map_or(0, |plan| plan.tcp_profile);
+                                        if let Err(error) = updated.note_verified_initial(
+                                            binding,
+                                            target.server,
+                                            &text,
+                                        ) {
+                                            eprintln!("начальный план не сохранён: {error}");
+                                            continue;
+                                        }
+                                    }
+                                    HttpsCheckResult::Inconclusive => unreachable!(),
+                                }
                                 persistence.mark_dirty();
                                 persistence.publish(catalog);
                             }
@@ -32731,6 +32911,7 @@ impl ControlClient {
                             worker,
                             &measurement_gate,
                             discovery.as_ref().and_then(|(_, _, _, mark)| *mark),
+                            confirm_mark,
                             now,
                         );
                     }
@@ -35087,11 +35268,21 @@ impl ControlClient {
                         && let Some((_, catalog, _, _)) = discovery.as_ref()
                         && let Some(target) = tcp_hello_names
                             .target_for_tcp_flow(&event.key, std::time::Instant::now())
-                        && let Ok(server) = target.endpoint.parse()
-                        && let Some(target) =
-                            DirectHttpsTarget::new(&target.host, server, 6, target.shape)
                     {
-                        direct_https.enqueue(target, catalog, dns_wall_now);
+                        if event.planned {
+                            if let Some(probe) = syn_probes.iter_mut().find(|probe| {
+                                probe.flow_key == event.key
+                                    && probe.host == target.endpoint
+                                    && !probe.rtc_only
+                            }) {
+                                probe.https_witness = Some(target);
+                            }
+                        } else if let Ok(server) = target.endpoint.parse()
+                            && let Some(checked) =
+                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
+                        {
+                            direct_https.enqueue(checked, catalog, dns_wall_now);
+                        }
                     }
                     if let Some((worker, _, _, _)) = &mut discovery {
                         worker
@@ -35884,22 +36075,19 @@ impl ControlClient {
             .iter()
             .find(|probe| &probe.flow_key == key && now < probe.deadline)?;
         // APPLIED мог прийти при ожидании другой управляющей команды.
-        self.pending_applied_events
-            .iter()
-            .rev()
-            .any(|applied| {
-                applied.execution_id != 0
-                    && applied.binding.is_known()
-                    && applied.binding.temporary
-                    && applied.binding.family == probe.family
-                    && r2o_ask_applied_matches(
-                        applied,
-                        &probe.flow_key,
-                        probe.plan_id,
-                        probe.trial_id,
-                    )
-            })
-            .then_some(probe)
+        self.r2o_syn_probe_was_applied(probe).then_some(probe)
+    }
+
+    #[cfg(unix)]
+    fn r2o_syn_probe_was_applied(&self, probe: &R2oSynProbe) -> bool {
+        self.pending_applied_events.iter().rev().any(|applied| {
+            applied.execution_id != 0
+                && applied.binding.is_known()
+                && applied.binding.temporary
+                && applied.binding.family == probe.family
+                && applied.binding.shape == probe.shape
+                && r2o_ask_applied_matches(applied, &probe.flow_key, probe.plan_id, probe.trial_id)
+        })
     }
 
     #[cfg(unix)]
@@ -36029,6 +36217,7 @@ impl ControlClient {
             candidate: index,
             rtc_only: server.port() != 443,
             deadline: std::time::Instant::now() + R2O_SYN_PROBE_TTL,
+            https_witness: None,
         });
         true
     }
@@ -66395,6 +66584,7 @@ group_block_proven: false,
                 candidate: 0,
                 rtc_only: false,
                 deadline: std::time::Instant::now() + super::R2O_SYN_PROBE_TTL,
+                https_witness: None,
             });
         }
         assert!(!client.r2o_install_syn_probe(
@@ -66462,6 +66652,7 @@ group_block_proven: false,
             candidate: 1,
             rtc_only: false,
             deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
+            https_witness: None,
         }];
         let exchange = super::control::R2oTcpExchangeEvent {
             key,
@@ -66530,6 +66721,7 @@ group_block_proven: false,
             candidate: 2,
             rtc_only: false,
             deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
+            https_witness: None,
         };
         let later_key = later.flow_key;
         applied.key = later_key;
