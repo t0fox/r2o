@@ -2329,6 +2329,7 @@ dependencies = [
  "r2o-panel",
  "r2o-telegram",
  "rcgen",
+ "rustc-hash",
  "rustls",
  "serde",
  "serde_json",

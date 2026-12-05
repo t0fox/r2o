@@ -88,7 +88,7 @@ fn catalog(boxes: usize) -> Catalog {
         .map(|group| {
             let plans: Vec<_> = (0..8)
                 .map(|i| Plan {
-                    id: format!("{i}"),
+                    id: format!("{i}").into(),
                     proto: "tls".into(),
                     text: format!("proto tcp tls\nsplit hello_middle +{i}\norder forward\n"),
                     enabled: true,

@@ -368,6 +368,8 @@ impl<'de> Deserialize<'de> for CatalogBindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "mips")]
+    use crate::catalog::Catalog;
 
     fn sample() -> CatalogBindings {
         (0..(BLOCK_LEN * 3 + 5))
@@ -377,6 +379,56 @@ mod tests {
                 ..Binding::default()
             })
             .collect()
+    }
+
+    #[test]
+    #[cfg(target_arch = "mips")]
+    fn каталог_разделяет_id_известных_планов_между_блоками() {
+        let plans = ["first-same", "other-same"];
+        let rows: Vec<_> = (0..BLOCK_LEN + 3)
+            .map(|index| {
+                serde_json::json!({
+                    "kind": if index == BLOCK_LEN - 1 { "raw" } else { "name" },
+                    "target": format!("example-{index}.test"),
+                    "plan_id": if index == 2 { "orphan" } else { plans[index % plans.len()] },
+                })
+            })
+            .collect();
+        let mut input = format!(
+            "{{\"boxes\":[{{\"plans\":[{{\"id\":\"{}\"}},{{\"id\":\"{}\"}}],\"bindings\":{}}}]}}",
+            plans[0],
+            plans[1],
+            serde_json::Value::Array(rows)
+        );
+        input.push_str(&" ".repeat(48 * 1024));
+        let loaded = Catalog::parse(input.as_bytes()).unwrap();
+        let record = &loaded.boxes[0];
+        let known = &record.plans[0].id;
+        let collision = &record.plans[1].id;
+        assert_eq!(record.bindings.len(), BLOCK_LEN + 2);
+        assert_eq!(
+            record.bindings[BLOCK_LEN - 1].target,
+            format!("example-{BLOCK_LEN}.test")
+        );
+        assert!(record.bindings[0].plan_id.shares_storage_with(known));
+        assert!(record.bindings[1].plan_id.shares_storage_with(collision));
+        assert!(
+            record.bindings[BLOCK_LEN - 1]
+                .plan_id
+                .shares_storage_with(known)
+        );
+        assert!(
+            record.bindings[BLOCK_LEN]
+                .plan_id
+                .shares_storage_with(collision)
+        );
+        assert_eq!(record.bindings[2].plan_id, "orphan");
+        assert!(!record.bindings[2].plan_id.shares_storage_with(known));
+
+        let mut changed = record.bindings.clone();
+        changed[0].plan_id = "other".into();
+        assert!(record.bindings[0].plan_id.shares_storage_with(known));
+        assert_eq!(changed[0].plan_id, "other");
     }
 
     #[test]

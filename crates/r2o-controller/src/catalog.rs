@@ -16,9 +16,19 @@ use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
+#[cfg(target_arch = "mips")]
+mod plan_id;
+#[cfg(target_arch = "mips")]
+pub use plan_id::CatalogPlanId;
+#[cfg(target_arch = "mips")]
+use plan_id::RestorePlanIds;
+#[cfg(not(target_arch = "mips"))]
+pub type CatalogPlanId = String;
+
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CATALOG_PATH_BYTES: usize = 255;
+const MAX_PLAN_ID_BYTES: usize = 39;
 const MAX_SIGNALS: usize = 8;
 const MAX_DOMAIN_GROUPS: usize = 64;
 const MAX_DOMAIN_OBSERVATIONS: usize = 256;
@@ -183,7 +193,7 @@ pub struct Signal {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Plan {
-    pub id: String,
+    pub id: CatalogPlanId,
     pub proto: String,
     pub text: String,
     #[serde(with = "timestamp")]
@@ -199,7 +209,7 @@ impl Plan {
                 .text
                 .lines()
                 .find_map(|line| line.strip_prefix("id "))
-                .is_some_and(|id| id == self.id)
+                .is_some_and(|id| self.id == id)
     }
 
     fn same_program(&self, other: &Self) -> bool {
@@ -294,7 +304,7 @@ impl BoxRecord {
                 }
                 continue;
             }
-            remaps.insert(old.id.as_str(), new.id.as_str());
+            remaps.insert(old.id.as_str(), new.id.clone());
             removed.insert(alias);
             confirmations.push((representative, old.added, old.successes));
         }
@@ -302,9 +312,8 @@ impl BoxRecord {
         self.bindings.update_where(
             |binding| remaps.contains_key(binding.plan_id.as_str()),
             |binding| {
-                let id = remaps[binding.plan_id.as_str()];
-                binding.plan_id.clear();
-                binding.plan_id.push_str(id);
+                let id = &remaps[binding.plan_id.as_str()];
+                binding.plan_id.clone_from(id);
             },
         );
         drop(remaps);
@@ -327,7 +336,11 @@ impl BoxRecord {
 pub struct Binding {
     pub kind: BindingKind,
     pub target: CatalogTarget,
-    pub plan_id: String,
+    #[cfg_attr(
+        target_arch = "mips",
+        serde(deserialize_with = "CatalogPlanId::deserialize_binding")
+    )]
+    pub plan_id: CatalogPlanId,
     pub level: i32,
     #[serde(with = "timestamp")]
     pub confirmed: i64,
@@ -753,8 +766,13 @@ impl Catalog {
             return Err(CatalogError::new("catalog file exceeds 64 MiB"));
         }
         check_json_depth(input)?;
-        let decoded: CatalogInput = serde_json::from_slice(input)
-            .map_err(|error| CatalogError::new(format!("invalid catalog JSON: {error}")))?;
+        let decoded: CatalogInput = {
+            // Словарь нужен только на время чтения большого снимка.
+            #[cfg(target_arch = "mips")]
+            let _plan_ids = (input.len() >= 48 * 1024).then(RestorePlanIds::begin);
+            serde_json::from_slice(input)
+        }
+        .map_err(|error| CatalogError::new(format!("invalid catalog JSON: {error}")))?;
         if decoded.schema.is_some_and(|schema| schema != 1) {
             return Err(CatalogError::new("unsupported catalog schema"));
         }
@@ -786,9 +804,8 @@ impl Catalog {
             domain_state,
             network_whitelist: decoded.network_whitelist,
         };
-        // Schema 1 controllers predating RAW keep the binding kind but omit
-        // raw_profile on save. Its exact scope cannot be recovered.
         for record in &mut catalog.boxes {
+            // У старой RAW-привязки без профиля нельзя восстановить точную область.
             record
                 .bindings
                 .retain(|binding| binding.kind != "raw" || !binding.raw_profile.is_empty());
@@ -1096,7 +1113,7 @@ impl Catalog {
                 validate_string(&signal.kind, 23, "signal.kind")?;
             }
             for plan in &box_record.plans {
-                validate_string(&plan.id, 39, "plan.id")?;
+                validate_plan_id(&plan.id, "plan.id")?;
                 validate_string(&plan.proto, 7, "plan.proto")?;
                 validate_string(&plan.text, usize::MAX, "plan.text")?;
                 validate_timestamp(plan.added)?;
@@ -1104,7 +1121,7 @@ impl Catalog {
             box_record.bindings.try_for_each(|binding| {
                 validate_string(&binding.kind, 7, "binding.kind")?;
                 validate_string(&binding.target, 255, "binding.target")?;
-                validate_string(&binding.plan_id, 39, "binding.plan_id")?;
+                validate_plan_id(&binding.plan_id, "binding.plan_id")?;
                 validate_string(&binding.probe_path, 511, "binding.probe_path")?;
                 validate_string(&binding.ech_origin, 255, "binding.ech_origin")?;
                 validate_timestamp(binding.confirmed)?;
@@ -1726,6 +1743,17 @@ fn same_signal(saved: &Signal, observed: &Signal) -> bool {
 fn validate_group_key(key: &GroupKey) -> Result<(), CatalogError> {
     validate_string(&key.probe_path, 255, "domain.probe_path")?;
     validate_string(&key.ech_origin, 255, "domain.ech_origin")
+}
+
+fn validate_plan_id(id: &CatalogPlanId, field: &str) -> Result<(), CatalogError> {
+    #[cfg(target_arch = "mips")]
+    {
+        id.validate(field)
+    }
+    #[cfg(not(target_arch = "mips"))]
+    {
+        validate_string(id, MAX_PLAN_ID_BYTES, field)
+    }
 }
 
 fn validate_string(value: &str, max_bytes: usize, field: &str) -> Result<(), CatalogError> {

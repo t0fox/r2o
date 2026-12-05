@@ -37,6 +37,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 arrayvec = { version = "0.7", default-features = false, features = ["serde"] }
 compact_str = { version = "0.10", features = ["serde"] }
 
+[target.'cfg(target_arch = "mips")'.dependencies]
+rustc-hash = "2.1"
+
 [dev-dependencies]
 rcgen = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "r2o-test-invalid-finished"] }

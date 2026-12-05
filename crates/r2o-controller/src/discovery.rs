@@ -148,7 +148,7 @@ fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Op
     exact
         .filter(|binding| can_select(binding))
         .or_else(|| legacy.filter(|binding| can_select(binding)))
-        .map(|binding| binding.plan_id.clone())
+        .map(|binding| binding.plan_id.as_str().to_owned())
 }
 
 fn normalized_transport(transport: u8) -> u8 {
@@ -270,7 +270,7 @@ pub fn own_first_plans(
         .take(limit)
         .map(|(box_id, plan)| OwnPlanCandidate {
             box_id: box_id.to_owned(),
-            plan_id: plan.id.clone(),
+            plan_id: plan.id.as_str().to_owned(),
             text: plan.text.clone(),
         })
         .collect()
@@ -1886,18 +1886,21 @@ pub fn bind_confirmed(
         }
     }
     selected.updated = at;
-    if let Some(saved) = selected.plans.iter_mut().find(|plan| plan.id == plan_id) {
+    let shared_id = if let Some(saved) = selected.plans.iter_mut().find(|plan| plan.id == plan_id) {
         saved.successes = saved.successes.saturating_add(1);
+        saved.id.clone()
     } else {
+        let id = crate::catalog::CatalogPlanId::from(plan_id);
         selected.plans.push(Plan {
-            id: plan_id.to_owned(),
+            id: id.clone(),
             proto: proto.to_owned(),
             text: plan_text.to_owned(),
             added: at,
             successes: 1,
             enabled: true,
         });
-    }
+        id
+    };
     if let Some(index) = selected.bindings.iter().position(|binding| {
         binding.transport == transport
             && binding.port == port
@@ -1918,7 +1921,7 @@ pub fn bind_confirmed(
         if saved.plan_id != plan_id {
             saved.budget = 0;
         }
-        saved.plan_id = plan_id.to_owned();
+        saved.plan_id = shared_id;
         if shape != 0 {
             saved.shape = shape;
         }
@@ -1936,7 +1939,7 @@ pub fn bind_confirmed(
     selected.bindings.push(Binding {
         kind: kind.into(),
         target: target.into(),
-        plan_id: plan_id.to_owned(),
+        plan_id: shared_id,
         level: 3,
         confirmed: at,
         successes: 1,
@@ -2177,7 +2180,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             })
         })
         .map(|plan| plan.id.clone())
-        .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text));
+        .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text).into());
     let mut plan_text = text_with_id(&canonical_text, &plan_id)?;
     let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, preferred_box_id);
     // У программы может быть несколько независимо подтверждённых контекстов
@@ -2249,7 +2252,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         state
             .learn(DomainObservation {
                 name: target.host.clone(),
-                plan_id: plan_id.clone(),
+                plan_id: plan_id.as_str().to_owned(),
                 key: GroupKey {
                     transport: 6,
                     family: target.family,
@@ -2262,7 +2265,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             .map_err(|error| format!("catalog domain observation: {error}"))?;
     }
 
-    Ok(plan_id)
+    Ok(plan_id.as_str().to_owned())
 }
 
 /// Сохранить QUIC-адрес только после подтверждённого повтора рукопожатия.
@@ -3313,7 +3316,7 @@ mod tests {
             let plan_id = columns[1].to_owned();
             let text = columns[2].to_owned();
             catalog.boxes[box_index].plans.push(Plan {
-                id: plan_id.clone(),
+                id: plan_id.clone().into(),
                 proto: "tls".into(),
                 text: text.clone(),
                 successes: number(3) as i32,
@@ -3323,7 +3326,7 @@ mod tests {
             catalog.boxes[box_index].bindings.push(Binding {
                 kind: "name".into(),
                 target: "other.example".into(),
-                plan_id,
+                plan_id: plan_id.into(),
                 level: number(6) as i32,
                 confirmed: number(12),
                 enabled: number(5) != 0,
@@ -3380,7 +3383,7 @@ mod tests {
     fn save_own_candidate(record: &mut BoxRecord, text: String, successes: i32) -> &mut Binding {
         let id = format!("plan-{}", record.plans.len());
         record.plans.push(Plan {
-            id: id.clone(),
+            id: id.clone().into(),
             proto: "tls".into(),
             text,
             enabled: true,
@@ -3389,7 +3392,7 @@ mod tests {
         record.bindings.push(Binding {
             kind: "name".into(),
             target: "saved.example".into(),
-            plan_id: id,
+            plan_id: id.into(),
             level: 3,
             enabled: true,
             transport: 6,
@@ -4521,7 +4524,7 @@ mod tests {
                         }],
                     },
                     plans: vec![Plan {
-                        id: plan_a_id.clone(),
+                        id: plan_a_id.clone().into(),
                         proto: "tls".into(),
                         text: plan_text(&plan_a_id),
                         enabled: true,
@@ -4541,7 +4544,7 @@ mod tests {
                         }],
                     },
                     plans: vec![Plan {
-                        id: plan_b_id.clone(),
+                        id: plan_b_id.clone().into(),
                         proto: "tls".into(),
                         text: plan_text(&plan_b_id),
                         enabled: true,
@@ -5165,7 +5168,7 @@ mod tests {
         let binding = Binding {
             kind: "name".into(),
             target: "example.com".into(),
-            plan_id: "11".repeat(16),
+            plan_id: "11".repeat(16).into(),
             enabled: true,
             transport: 6,
             family: 4,
@@ -5177,7 +5180,7 @@ mod tests {
         let mut catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![Plan {
-                    id: "11".repeat(16),
+                    id: "11".repeat(16).into(),
                     proto: "http".into(),
                     enabled: true,
                     ..Plan::default()
@@ -5232,7 +5235,7 @@ mod tests {
         let mut catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![Plan {
-                    id: "11".repeat(16),
+                    id: "11".repeat(16).into(),
                     proto: "http".into(),
                     enabled: true,
                     ..Plan::default()
@@ -5240,7 +5243,7 @@ mod tests {
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: "example.com".into(),
-                    plan_id: "11".repeat(16),
+                    plan_id: "11".repeat(16).into(),
                     level: 3,
                     enabled: true,
                     transport: 6,

@@ -234,7 +234,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
     }
 
     let r2o_box = &mut r2o_catalog.boxes[r2o_box_index];
-    if let Some(r2o_saved) = r2o_box
+    let shared_id = if let Some(r2o_saved) = r2o_box
         .plans
         .iter_mut()
         .find(|r2o_saved| r2o_saved.id == r2o_plan_id)
@@ -244,21 +244,24 @@ fn r2o_save_confirmed_voice_binding_for_target(
         r2o_saved.enabled = true;
         r2o_saved.added = r2o_now;
         r2o_saved.successes = r2o_saved.successes.saturating_add(1);
+        r2o_saved.id.clone()
     } else {
+        let id = crate::catalog::CatalogPlanId::from(r2o_plan_id.as_str());
         r2o_box.plans.push(crate::catalog::Plan {
-            id: r2o_plan_id.clone(),
+            id: id.clone(),
             proto: "voice".into(),
             text: r2o_text.to_owned(),
             added: r2o_now,
             successes: 1,
             enabled: true,
         });
-    }
+        id
+    };
     r2o_box.updated = r2o_now;
     r2o_box.bindings.push(crate::catalog::Binding {
         kind: r2o_kind.into(),
         target: r2o_target.into(),
-        plan_id: r2o_plan_id.clone(),
+        plan_id: shared_id,
         level: 3,
         confirmed: r2o_now,
         successes: r2o_prior_successes.saturating_add(1),

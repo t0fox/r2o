@@ -5089,7 +5089,7 @@ fn catalog_commands_with_send_cap(
                 let Some(group) = domain_state.match_domain(&name, &key) else {
                     continue;
                 };
-                if group.plan_id != binding.plan_id {
+                if binding.plan_id != group.plan_id {
                     continue;
                 }
                 let wire_key = (name.clone(), 6, shape, family);
@@ -24305,7 +24305,8 @@ group_block_proven: false,
                 })
             {
                 reason = "в каталоге есть ранее подтверждённый план";
-                plan_id.clone_from(&binding.plan_id);
+                plan_id.clear();
+                plan_id.push_str(&binding.plan_id);
             } else {
                 let failure_key = r2o_discovery_failure_key(target);
                 if let Some(failed_at) = self.failed_at.get(&failure_key) {
@@ -29206,7 +29207,7 @@ fn r2o_exclude_failed_group_with_policy(
                     .plans
                     .iter()
                     .any(|plan| plan.id == binding.plan_id && plan.enabled)
-                    .then(|| binding.plan_id.clone())
+                    .then(|| binding.plan_id.as_str().to_owned())
             })
         })
         .or_else(|| {
@@ -44444,7 +44445,7 @@ mod tests {
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -44454,7 +44455,7 @@ mod tests {
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -47395,7 +47396,7 @@ mod tests {
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -47405,7 +47406,7 @@ mod tests {
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -47787,7 +47788,7 @@ mod tests {
                     bindings: vec![Binding {
                         kind: "name".into(),
                         target: bind_target.into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         budget,
                         transport,
@@ -47831,7 +47832,7 @@ mod tests {
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -47842,7 +47843,7 @@ mod tests {
                     Binding {
                         kind: "name".into(),
                         target: "other.example".into(),
-                        plan_id: plan_id.clone(),
+                        plan_id: plan_id.clone().into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -48165,7 +48166,7 @@ mod tests {
         let catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![r2o_controller::catalog::Plan {
-                    id: id.clone(),
+                    id: id.clone().into(),
                     proto: "tls".into(),
                     text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\n"),
                     enabled: true,
@@ -48175,7 +48176,7 @@ mod tests {
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: (&target.host).into(),
-                    plan_id: id.clone(),
+                    plan_id: id.clone().into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -49433,7 +49434,7 @@ mod tests {
         let binding = |plan_id: &str, enabled, family| Binding {
             kind: "name".into(),
             target: (&target.host).into(),
-            plan_id: plan_id.to_owned(),
+            plan_id: plan_id.to_owned().into(),
             level: 3,
             enabled,
             transport: 6,
@@ -51505,7 +51506,7 @@ mod tests {
         Arc::make_mut(&mut catalog).boxes.push(r2o_controller::catalog::BoxRecord {
             id: "auto-a0479".into(),
             plans: vec![r2o_controller::catalog::Plan {
-                id: plan_id.clone(),
+                id: plan_id.clone().into(),
                 proto: "tls".into(),
                 text: "r2o-plan 1 5\nproto tcp tls\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n".into(),
                 enabled: true,
@@ -51514,7 +51515,7 @@ mod tests {
             bindings: vec![Binding {
                 kind: "name".into(),
                 target: "gateway.discord.gg".into(),
-                plan_id: plan_id.clone(),
+                plan_id: plan_id.clone().into(),
                 level: 3,
                 enabled: true,
                 transport: 6,
@@ -52213,7 +52214,7 @@ mod tests {
             boxes: vec![r2o_controller::catalog::BoxRecord {
                 id: "auto-a0479".into(),
                 plans: vec![r2o_controller::catalog::Plan {
-                    id: plan_id.clone(),
+                    id: plan_id.clone().into(),
                     proto: "tls".into(),
                     text: "r2o-plan 1 5\nproto tcp tls\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n".into(),
                     enabled: true,
@@ -52222,7 +52223,7 @@ mod tests {
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: "media.discordapp.net".into(),
-                    plan_id: plan_id.clone(),
+                    plan_id: plan_id.clone().into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -52275,7 +52276,7 @@ mod tests {
             boxes: vec![r2o_controller::catalog::BoxRecord {
                 id: "auto-a0479".into(),
                 plans: vec![r2o_controller::catalog::Plan {
-                    id: plan_id.clone(),
+                    id: plan_id.clone().into(),
                     proto: "tls".into(),
                     text: "r2o-plan 1 5\nproto tcp tls\nsegment 1400\npayload-pad64 2 1 15\nseqovl payload=2 poison=0\norder forward\n".into(),
                     enabled: true,
@@ -52284,7 +52285,7 @@ mod tests {
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: "gateway.discord.gg".into(),
-                    plan_id: plan_id.clone(),
+                    plan_id: plan_id.clone().into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -53356,7 +53357,7 @@ mod tests {
             catalog.boxes.push(BoxRecord {
                 id: format!("address-box-{index}"),
                 plans: vec![r2o_controller::catalog::Plan {
-                    id: plan_id.clone(),
+                    id: plan_id.clone().into(),
                     proto: "tls".into(),
                     text: format!("r2o-plan 1 11\nid 0000000000000000000000000000000{index}\nproto tcp tls\nsplit payload_start +{}\n", index + 1),
                     enabled: true,
@@ -53365,7 +53366,7 @@ mod tests {
                 bindings: vec![Binding {
                     kind: "addr".into(),
                     target: "198.51.100.20".into(),
-                    plan_id,
+                    plan_id: plan_id.into(),
                     level: 3,
                     confirmed,
                     enabled: true,
@@ -58298,7 +58299,7 @@ mod tests {
         let mut catalog = r2o_controller::catalog::Catalog::default();
         catalog.boxes.push(r2o_controller::catalog::BoxRecord {
             plans: vec![r2o_controller::catalog::Plan {
-                id: plan_id,
+                id: plan_id.into(),
                 text,
                 ..Default::default()
             }],
@@ -58329,7 +58330,7 @@ mod tests {
         let binding = r2o_controller::catalog::Binding {
             kind: "name".into(),
             target: "Example.COM".into(),
-            plan_id: plan_id.clone(),
+            plan_id: plan_id.clone().into(),
             enabled: true,
             transport: 6,
             family: 4,
@@ -58339,7 +58340,7 @@ mod tests {
         let mut catalog = r2o_controller::catalog::Catalog::default();
         catalog.boxes.push(r2o_controller::catalog::BoxRecord {
             plans: vec![r2o_controller::catalog::Plan {
-                id: plan_id,
+                id: plan_id.into(),
                 text,
                 ..Default::default()
             }],
@@ -58377,7 +58378,7 @@ mod tests {
                 BoxRecord {
                     plans: (0..70)
                         .map(|index| Plan {
-                            id: format!("Plan-{index}"),
+                            id: format!("Plan-{index}").into(),
                             text: candidate_text("split", None).unwrap(),
                             ..Plan::default()
                         })
@@ -58461,7 +58462,7 @@ mod tests {
         let binding = r2o_controller::catalog::Binding {
             kind: "name".into(),
             target: "Confirmed.Example".into(),
-            plan_id: plan_id.clone(),
+            plan_id: plan_id.clone().into(),
             enabled: true,
             transport: 6,
             family: 4,
@@ -58472,7 +58473,7 @@ mod tests {
         let mut catalog = r2o_controller::catalog::Catalog::default();
         catalog.boxes.push(r2o_controller::catalog::BoxRecord {
             plans: vec![r2o_controller::catalog::Plan {
-                id: plan_id,
+                id: plan_id.into(),
                 text,
                 ..Default::default()
             }],
@@ -64421,7 +64422,7 @@ group_block_proven: false,
         fn saved_plan(id: u8, successes: i32, split: i32) -> r2o_controller::catalog::Plan {
             let id = format!("{id:02x}").repeat(16);
             r2o_controller::catalog::Plan {
-                id: id.clone(),
+                id: id.clone().into(),
                 proto: "tls".into(),
                 text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +{split}\n"),
                 successes,
@@ -64503,7 +64504,7 @@ group_block_proven: false,
             id: "volume-source".into(),
             fingerprint: Fingerprint::default(),
             plans: vec![r2o_controller::catalog::Plan {
-                id: plan_id.clone(),
+                id: plan_id.clone().into(),
                 proto: "tls".into(),
                 text: r2o_controller::r2o_rx_volume::r2o_rx_volume_plan(0, "hcaptcha.com", 1492)
                     .unwrap(),
@@ -64514,7 +64515,7 @@ group_block_proven: false,
             bindings: vec![Binding {
                 kind: "name".into(),
                 target: (&target.host).into(),
-                plan_id,
+                plan_id: plan_id.into(),
                 level: 3,
                 confirmed: 100,
                 enabled: true,
@@ -64547,7 +64548,7 @@ group_block_proven: false,
         fn saved_tls_plan(id: u8, ttl: u8) -> SavedPlan {
             let id_hex = format!("{id:02x}").repeat(16);
             SavedPlan {
-                id: id_hex.clone(),
+                id: id_hex.clone().into(),
                 proto: "tls".into(),
                 text: format!(
                     "r2o-plan 1 11\nid {id_hex}\nproto tcp tls\nsplit sni_middle +{ttl}\n"
@@ -64576,7 +64577,7 @@ group_block_proven: false,
         fn observation(name: &str, plan: &SavedPlan) -> r2o_controller::catalog::DomainObservation {
             DomainObservation {
                 name: name.into(),
-                plan_id: plan.id.clone(),
+                plan_id: plan.id.to_string(),
                 key: r2o_controller::catalog::GroupKey {
                     transport: 6,
                     family: 4,
@@ -64704,7 +64705,7 @@ group_block_proven: false,
 
         let plan_id = "ab".repeat(16);
         let plan = SavedPlan {
-            id: plan_id.clone(),
+            id: plan_id.clone().into(),
             proto: "quic".into(),
             text: format!("r2o-plan 1 10\nid {plan_id}\nproto udp quic\nquicsplit 1\n"),
             enabled: true,
@@ -64723,7 +64724,7 @@ group_block_proven: false,
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: "q.example.net".into(),
-                    plan_id: plan_id.clone(),
+                    plan_id: plan_id.clone().into(),
                     level: 3,
                     enabled: true,
                     transport: 17,
@@ -68761,7 +68762,7 @@ group_block_proven: false,
         {
             let id = format!("{:02x}", index + 1).repeat(16);
             plans.push(SavedPlan {
-                id: id.clone(),
+                id: id.clone().into(),
                 proto: "http".into(),
                 text: r2o_controller::http_search::candidate_text(
                     key,
@@ -68779,7 +68780,7 @@ group_block_proven: false,
                     host
                 }
                 .into(),
-                plan_id: id,
+                plan_id: id.into(),
                 enabled,
                 transport: 6,
                 family: 4,
@@ -68952,7 +68953,7 @@ group_block_proven: false,
         let failed_binding = Binding {
             kind: "name".into(),
             target: (&target.host).into(),
-            plan_id: plan_id.clone(),
+            plan_id: plan_id.clone().into(),
             enabled: false,
             transport: 6,
             family: 4,
@@ -68965,7 +68966,7 @@ group_block_proven: false,
         let catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![SavedPlan {
-                    id: plan_id,
+                    id: plan_id.into(),
                     proto: "http".into(),
                     text: plan_text,
                     enabled: true,
@@ -73875,7 +73876,7 @@ group_block_proven: false,
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: "11".repeat(16),
+                        plan_id: "11".repeat(16).into(),
                         enabled: true,
                         transport: 6,
                         family: 4,
@@ -73885,7 +73886,7 @@ group_block_proven: false,
                     Binding {
                         kind: "name".into(),
                         target: (&target.host).into(),
-                        plan_id: "22".repeat(16),
+                        plan_id: "22".repeat(16).into(),
                         enabled: false,
                         transport: 6,
                         family: 4,
@@ -74001,7 +74002,7 @@ group_block_proven: false,
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: (&target.host).into(),
-                    plan_id: "33".repeat(16),
+                    plan_id: "33".repeat(16).into(),
                     enabled: true,
                     transport: 6,
                     family: 4,
