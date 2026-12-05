@@ -4163,12 +4163,20 @@ struct CompiledCatalog {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogConfirmationScope {
+    Name,
+    TcpOrder,
+    Initial,
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
 struct CatalogConfirmation {
     target: r2o_controller::discovery::DiscoveryTarget,
     plan_id: String,
     wire_id: [u8; 16],
-    scoped: bool,
+    scope: CatalogConfirmationScope,
     partial: bool,
     confirmed_at: std::time::Instant,
 }
@@ -4228,13 +4236,26 @@ impl CatalogConfirmation {
                 if wire_shape != shape || family != self.target.family {
                     return None;
                 }
-                if self.scoped {
-                    let endpoint = self.target.endpoint.parse().ok()?;
-                    let key = control::tcp_order_plan_key(endpoint, host.as_bytes())?;
-                    (key.as_bytes() == name).then(|| command.records(records))
-                } else {
-                    (host.as_bytes() == name).then(|| command.records(records))
-                }
+                let matches = match self.scope {
+                    CatalogConfirmationScope::Name => host.as_bytes() == name,
+                    CatalogConfirmationScope::TcpOrder => {
+                        control::tcp_order_plan_key(
+                            self.target.endpoint.parse().ok()?,
+                            host.as_bytes(),
+                        )?
+                        .as_bytes()
+                            == name
+                    }
+                    CatalogConfirmationScope::Initial => {
+                        control::initial_tcp_plan_key(
+                            self.target.endpoint.parse().ok()?,
+                            host.as_bytes(),
+                        )?
+                        .as_bytes()
+                            == name
+                    }
+                };
+                matches.then(|| command.records(records))
             }
             control::COMMAND_SET_ENDPOINT if self.target.address_key().is_some() => {
                 let (key, records) = body.split_at_checked(control::ENDPOINT_KEY_LEN)?;
@@ -26936,7 +26957,7 @@ group_block_proven: false,
                     && binding.target.endpoint == target.endpoint
                     && binding.target.family == target.family
                     && binding.target.tcp_profile() == target.tcp_profile()
-                    && !binding.scoped
+                    && binding.scope == CatalogConfirmationScope::Name
                     && !binding.partial
                     && self.family_client_hello(&target).is_some()
             });
@@ -33003,30 +33024,30 @@ impl ControlClient {
                                     HttpsCheckResult::Initial(mut proof) => {
                                         binding.tcp_profile =
                                             target.initial_plan.map_or(0, |plan| plan.tcp_profile);
-                                        let runtime =
-                                            binding.tcp_profile != control::TCP_PROFILE_UNKNOWN;
-                                        let observed = if runtime {
-                                            worker.active_suspect_fingerprint(
-                                                &r2o_controller::discovery::DiscoveryTarget {
-                                                    host: binding.target.as_str().to_owned(),
-                                                    endpoint: target.server.to_string(),
-                                                    family: binding.family,
-                                                    shape: binding.shape,
-                                                    tcp_profile: binding.tcp_profile,
-                                                },
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        if let Err(error) = updated.note_verified_initial(
+                                        let runtime_target = (binding.tcp_profile
+                                            != control::TCP_PROFILE_UNKNOWN)
+                                            .then(|| r2o_controller::discovery::DiscoveryTarget {
+                                                host: binding.target.as_str().to_owned(),
+                                                endpoint: target.server.to_string(),
+                                                family: binding.family,
+                                                shape: binding.shape,
+                                                tcp_profile: binding.tcp_profile,
+                                            });
+                                        let observed = runtime_target.as_ref().and_then(|target| {
+                                            worker.active_suspect_fingerprint(target)
+                                        });
+                                        let plan_id = match updated.note_verified_initial(
                                             binding,
                                             target.server,
                                             &proof.text,
                                             observed.as_ref(),
                                         ) {
-                                            eprintln!("начальный план не сохранён: {error}");
-                                            continue;
-                                        }
+                                            Ok(id) => id,
+                                            Err(error) => {
+                                                eprintln!("начальный план не сохранён: {error}");
+                                                continue;
+                                            }
+                                        };
                                         if let Some(outcomes) = outcome_stats.as_ref() {
                                             proof.completion.commit(
                                                 &mut outcomes.lock().unwrap_or_else(
@@ -33035,7 +33056,29 @@ impl ControlClient {
                                                 r2o_outcome_wall_time(),
                                             );
                                         }
-                                        initial_runtime_dirty |= runtime;
+                                        if let Some(target) = runtime_target {
+                                            // Применяем подтверждённый план из памяти.
+                                            // После записи повторно сверяем каталог на случай слияния.
+                                            pending_catalog_sync
+                                                .get_or_insert(CatalogSyncRequest::Rebuild);
+                                            initial_runtime_dirty = true;
+                                            if queued_catalog_confirmation.is_none()
+                                                && catalog_sync
+                                                    .as_ref()
+                                                    .is_none_or(|cursor| cursor.binding.is_none())
+                                                && let Ok(id) = u128::from_str_radix(&plan_id, 16)
+                                            {
+                                                queued_catalog_confirmation =
+                                                    Some(CatalogConfirmation {
+                                                        target,
+                                                        plan_id,
+                                                        wire_id: id.to_be_bytes(),
+                                                        scope: CatalogConfirmationScope::Initial,
+                                                        partial: false,
+                                                        confirmed_at: std::time::Instant::now(),
+                                                    });
+                                            }
+                                        }
                                     }
                                     HttpsCheckResult::Inconclusive
                                     | HttpsCheckResult::InitialRedirect(_) => unreachable!(),
@@ -40472,7 +40515,11 @@ impl ControlClient {
             target: binding_target,
             plan_id: plan_id.clone(),
             wire_id,
-            scoped,
+            scope: if scoped {
+                CatalogConfirmationScope::TcpOrder
+            } else {
+                CatalogConfirmationScope::Name
+            },
             partial: budget_mark == R2O_CAT_BUDGET_CUT,
             confirmed_at,
         });
@@ -49613,7 +49660,7 @@ mod tests {
             target: binding_target.clone(),
             plan_id: id.clone(),
             wire_id: [0xab; 16],
-            scoped: false,
+            scope: super::CatalogConfirmationScope::Name,
             partial: false,
             confirmed_at: std::time::Instant::now(),
         };
@@ -53475,7 +53522,7 @@ mod tests {
                 target: publishing.clone(),
                 plan_id: "77".repeat(16),
                 wire_id: [0x77; 16],
-                scoped: false,
+                scope: super::CatalogConfirmationScope::Name,
                 partial: false,
                 confirmed_at: sent_at,
             },
@@ -76245,7 +76292,7 @@ group_block_proven: false,
                 .plan()
                 .id,
             plan_id: plan_id.clone(),
-            scoped: false,
+            scope: super::CatalogConfirmationScope::Name,
             partial: false,
             confirmed_at: Instant::now(),
         };
@@ -76341,6 +76388,83 @@ group_block_proven: false,
         assert_eq!(datapath.r2o_plan_count(), 0);
         let receipt = restarted.observe_binding_ack(refusal).unwrap();
         assert!(receipt.outcome(refusal, 6, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn подтверждённая_начальная_привязка_устанавливается_до_сохранения() {
+        use super::{CatalogConfirmation, CatalogConfirmationScope, CatalogSyncCursor, control};
+        use r2o_controller::discovery::DiscoveryTarget;
+
+        let target = DiscoveryTarget {
+            host: "video.example.com".into(),
+            endpoint: "192.0.2.10:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: control::TCP_PROFILE_TS,
+        };
+        let now = std::time::Instant::now();
+        let mut catalog = Arc::new(Catalog::default());
+        let snapshot = Arc::new(std::sync::Mutex::new(Arc::clone(&catalog)));
+        let mut persistence = super::R2oCatalogPersistence::new(now, snapshot);
+        let plan_id = Arc::make_mut(&mut catalog)
+            .note_verified_initial(
+                super::Binding {
+                    target: target.host.as_str().into(),
+                    family: target.family,
+                    transport: 6,
+                    shape: target.shape,
+                    tcp_profile: target.tcp_profile,
+                    confirmed: 1,
+                    verified_by: super::R2O_VERBY_PROBE,
+                    ..Default::default()
+                },
+                target.endpoint.parse().unwrap(),
+                &super::r2o_syn_probe_candidate_text(0).unwrap(),
+                None,
+            )
+            .unwrap();
+        persistence.mark_dirty();
+        persistence.publish(&catalog);
+        let nonce = u128::from_be_bytes(super::random_id().unwrap());
+        let path = std::env::temp_dir().join(format!("r2o-initial-{nonce}.json"));
+        assert!(
+            !persistence
+                .persist_due(&mut catalog, &path, now, 1)
+                .unwrap()
+        );
+        assert!(!path.exists());
+
+        let compiled = super::catalog_commands(&catalog).unwrap();
+        let mut cursor = CatalogSyncCursor::from_compiled(compiled, &mut 0, &mut []).unwrap();
+        let mut confirmation = CatalogConfirmation {
+            target: DiscoveryTarget {
+                endpoint: "192.0.2.10:8443".into(),
+                ..target.clone()
+            },
+            wire_id: u128::from_str_radix(&plan_id, 16).unwrap().to_be_bytes(),
+            plan_id,
+            scope: CatalogConfirmationScope::Initial,
+            partial: false,
+            confirmed_at: now,
+        };
+        confirmation = cursor
+            .attach_confirmation(confirmation, persistence.generation)
+            .unwrap_err();
+        confirmation.target = target;
+        cursor
+            .attach_confirmation(confirmation, persistence.generation)
+            .unwrap();
+        let command = &cursor.pending.front().unwrap().command;
+        let frame = control::read_frame(&mut std::io::Cursor::new(command.wire())).unwrap();
+        let mut datapath = r2o_datapath::control::NamePlans::default();
+        let ack = datapath.handle(&frame);
+        assert!(ack.ok);
+        assert!(datapath.has_tcp_initial_scope());
+        cursor.binding.as_mut().unwrap().sent_at = Some(now);
+        let receipt = cursor.observe_binding_ack(ack).unwrap();
+        assert_eq!(receipt.outcome(ack, persistence.generation, true), Ok(()));
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

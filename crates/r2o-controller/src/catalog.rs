@@ -811,7 +811,7 @@ impl Catalog {
         endpoint: SocketAddr,
         source_text: &str,
         observed: Option<&Fingerprint>,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let canonical = crate::discovery::canonical_plan_text(source_text)?;
         let plan_id = crate::discovery::stable_plan_id(binding.family, binding.shape, &canonical);
         let text = crate::discovery::text_with_id(&canonical, &plan_id)?;
@@ -834,7 +834,7 @@ impl Catalog {
         }
         if !record.plans.iter().any(|saved| saved.id == plan_id) {
             record.plans.push(Plan {
-                id: plan_id.into(),
+                id: plan_id.as_str().into(),
                 proto: "tls".into(),
                 text,
                 added: now,
@@ -859,7 +859,7 @@ impl Catalog {
             record.created = now;
         }
         record.updated = record.updated.max(now);
-        Ok(())
+        Ok(plan_id)
     }
 
     /// C `box_ensure` (`core/sched.c`): найти коробку по id или создать
