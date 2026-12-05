@@ -2945,7 +2945,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let candidates = |target| own_first_plans(&catalog, target, false, None, &[], &[]);
+        let candidates =
+            |target: &DiscoveryTarget| own_first_plans(&catalog, target, false, None, &[], &[]);
         assert_eq!(candidates(&target).len(), 1);
         assert!(
             candidates(&DiscoveryTarget {
