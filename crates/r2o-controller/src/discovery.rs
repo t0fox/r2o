@@ -1930,7 +1930,7 @@ pub fn bind_confirmed(
     }
     selected.bindings.push(Binding {
         kind: kind.into(),
-        target: target.to_owned(),
+        target: target.into(),
         plan_id: plan_id.to_owned(),
         level: 3,
         confirmed: at,
@@ -3022,7 +3022,7 @@ mod tests {
 
         // Другая цель с теми же байтами плана не принадлежит этой перепроверке.
         let mut neighbor = catalog.boxes[0].bindings[0].clone();
-        neighbor.target = peer.host;
+        neighbor.target = peer.host.into();
         catalog.boxes[0].bindings.push(neighbor);
         let mut other_port = catalog.boxes[0].bindings[0].clone();
         other_port.port = 8443;
@@ -3224,7 +3224,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     enabled: true,
                     level: 3,
                     transport: 17,
@@ -3896,7 +3896,7 @@ mod tests {
         };
         let binding = Binding {
             kind: "name".into(),
-            target: target.host.clone(),
+            target: (&target.host).into(),
             level: 3,
             enabled: true,
             transport: 6,
@@ -3942,7 +3942,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -3980,7 +3980,7 @@ mod tests {
                 boxes: vec![BoxRecord {
                     bindings: vec![Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         level: 3,
                         enabled: true,
                         transport: 6,
@@ -4046,7 +4046,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -4366,7 +4366,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     enabled: true,
                     transport: 6,
                     family: 4,
@@ -5412,7 +5412,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     enabled: true,
                     transport: 6,
                     family: 4,
@@ -5462,7 +5462,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -5500,7 +5500,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -5535,7 +5535,7 @@ mod tests {
         };
         let binding = Binding {
             kind: "name".into(),
-            target: target.host.clone(),
+            target: (&target.host).into(),
             family: 4,
             transport: 6,
             shape: 8,
@@ -5579,7 +5579,7 @@ mod tests {
         };
         let binding = Binding {
             kind: "name".into(),
-            target: target.host.clone(),
+            target: (&target.host).into(),
             plan_id: "old".into(),
             level: 3,
             enabled: true,
@@ -5646,7 +5646,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: "plan".into(),
                     level: 3,
                     enabled: true,
@@ -5918,7 +5918,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: "plan-quic".into(),
                     level: 3,
                     enabled: true,
@@ -5974,7 +5974,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: "plan".into(),
                     level: 3,
                     enabled: true,

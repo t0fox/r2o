@@ -455,6 +455,7 @@ dependencies = [
  "castaway",
  "cfg-if",
  "itoa",
+ "serde",
  "static_assertions",
  "zmij",
 ]
@@ -2311,6 +2312,7 @@ dependencies = [
  "arrayvec",
  "base64",
  "bytes",
+ "compact_str",
  "h2",
  "h3",
  "h3-quinn",

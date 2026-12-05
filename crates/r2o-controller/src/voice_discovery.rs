@@ -257,7 +257,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
     r2o_box.updated = r2o_now;
     r2o_box.bindings.push(crate::catalog::Binding {
         kind: r2o_kind.into(),
-        target: r2o_target,
+        target: r2o_target.into(),
         plan_id: r2o_plan_id.clone(),
         level: 3,
         confirmed: r2o_now,

@@ -409,7 +409,7 @@ mod tests {
                     ..Default::default()
                 }],
                 bindings: vec![Binding {
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: id.clone(),
                     kind: "name".into(),
                     enabled: true,

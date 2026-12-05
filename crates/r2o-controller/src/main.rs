@@ -18,7 +18,7 @@ use r2o_controller::ask::{
     record_question_passed, validate_hello,
 };
 #[cfg(unix)]
-use r2o_controller::catalog::Binding;
+use r2o_controller::catalog::{Binding, CatalogTarget};
 use r2o_controller::catalog::{Catalog, DomainObservation, GroupKey};
 use r2o_controller::classify::{
     Accept, ClassifyOptions, ProbeBackend, ProbeTarget, TcpProbeBackend, Trigger, Verdict,
@@ -4114,13 +4114,16 @@ impl R2oDnsHealth {
 #[derive(Debug)]
 enum CatalogInstallOp {
     Command(usize),
-    CleanupName { host: String, command: Vec<u8> },
+    CleanupName {
+        host: CatalogTarget,
+        command: Vec<u8>,
+    },
 }
 
 #[cfg(unix)]
 #[derive(Debug)]
 struct CompiledCatalog {
-    commands: Vec<(String, CatalogFrame)>,
+    commands: Vec<(CatalogTarget, CatalogFrame)>,
     install_order: Vec<CatalogInstallOp>,
     group_commands: Vec<(usize, r2o_controller::live::LiveGroupKey)>,
     skipped: usize,
@@ -5119,12 +5122,12 @@ fn catalog_commands_with_storage(
             bypass_commands.push((format!("исключение {}", observation.name), command));
         }
         for (host, command) in bypass_commands {
-            commands.push((host, command.into()));
+            commands.push((host.into(), command.into()));
             install_order.push(CatalogInstallOp::Command(commands.len() - 1));
         }
         for (host, command, key) in suffix_commands {
             group_commands.push((commands.len(), key));
-            commands.push((host, command.into()));
+            commands.push((host.into(), command.into()));
             install_order.push(CatalogInstallOp::Command(commands.len() - 1));
         }
     }
@@ -6611,7 +6614,7 @@ fn select_sibling_recovery_candidates(
 const CATALOG_SYNC_CHUNK: usize = 8;
 #[cfg(unix)]
 struct PendingCatalogSyncCommand {
-    host: String,
+    host: CatalogTarget,
     command: CatalogFrame,
     kind: CatalogSyncCommandKind,
 }
@@ -6805,7 +6808,7 @@ impl PendingCatalogBindingAck {
 
 #[cfg(unix)]
 struct PendingCatalogAreaAck {
-    host: String,
+    host: CatalogTarget,
     expected: u16,
     area_id: [u8; 16],
     action: CatalogAreaAction,
@@ -6978,7 +6981,7 @@ fn catalog_area_queue_stale_deletes(
             CatalogAreaKind::Bypass => control::COMMAND_DEL_BYPASS,
         };
         pending.push_back(PendingCatalogSyncCommand {
-            host: key.name.clone(),
+            host: (&key.name).into(),
             command: command.into(),
             kind: CatalogSyncCommandKind::Area(Box::new(CatalogSyncAreaCommand {
                 expected,
@@ -44207,7 +44210,7 @@ mod tests {
                 bindings: vec![
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: plan_id.clone(),
                         enabled: true,
                         transport: 6,
@@ -44217,7 +44220,7 @@ mod tests {
                     },
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: plan_id.clone(),
                         enabled: true,
                         transport: 6,
@@ -47042,7 +47045,7 @@ mod tests {
                     .iter()
                     .map(|budget| Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: "plan-1".into(),
                         level: 3,
                         enabled: true,
@@ -47157,7 +47160,7 @@ mod tests {
                 bindings: vec![
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: plan_id.clone(),
                         enabled: true,
                         transport: 6,
@@ -47167,7 +47170,7 @@ mod tests {
                     },
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: plan_id.clone(),
                         enabled: true,
                         transport: 6,
@@ -47591,7 +47594,7 @@ mod tests {
                 bindings: vec![
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: plan_id.clone(),
                         enabled: true,
                         transport: 6,
@@ -47934,7 +47937,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: id.clone(),
                     level: 3,
                     enabled: true,
@@ -49191,7 +49194,7 @@ mod tests {
         plan_id[..10].copy_from_slice(b"plan-match");
         let binding = |plan_id: &str, enabled, family| Binding {
             kind: "name".into(),
-            target: target.host.clone(),
+            target: (&target.host).into(),
             plan_id: plan_id.to_owned(),
             level: 3,
             enabled,
@@ -52838,7 +52841,10 @@ mod tests {
                 BoxRecord {
                     id: "direct".into(),
                     plans: vec![plan.clone()],
-                    bindings: vec![binding("first.test", 4), binding("second.test", 6)],
+                    bindings: vec![
+                        binding("first.test", 4),
+                        binding("long-name-in-the-catalog.example", 6),
+                    ],
                     ..BoxRecord::default()
                 },
                 guarded,
@@ -52863,17 +52869,19 @@ mod tests {
         let buffers: Vec<_> = compiled
             .commands
             .iter()
-            .map(|(host, command)| (host.as_ptr(), command.prefix().as_ptr()))
+            .map(|(host, command)| (host.to_string(), command.prefix().as_ptr()))
             .collect();
+        let long_name = compiled.commands[1].0.as_ptr();
         let cursor = super::CatalogSyncCursor::from_compiled(compiled, &mut 0, &mut []).unwrap();
         assert_eq!(
             cursor
                 .pending
                 .iter()
-                .map(|entry| (entry.host.as_ptr(), entry.command.prefix().as_ptr()))
+                .map(|entry| (entry.host.to_string(), entry.command.prefix().as_ptr()))
                 .collect::<Vec<_>>(),
             buffers,
         );
+        assert_eq!(cursor.pending[1].host.as_ptr(), long_name);
     }
 
     #[cfg(unix)]
@@ -53299,7 +53307,7 @@ mod tests {
                 bindings: (r2o_core::control::SHAPE_MODERN_NO_TS..=r2o_core::control::SHAPE_ECH_TS)
                     .map(|shape| Binding {
                         kind: "name".into(),
-                        target: format!("profile-{shape}.example"),
+                        target: format!("profile-{shape}.example").into(),
                         plan_id: "plan-test".into(),
                         level: 3,
                         enabled: true,
@@ -56478,7 +56486,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     enabled: true,
                     level: 3,
                     transport: 17,
@@ -58119,7 +58127,7 @@ mod tests {
 
         let binding = |target: String, plan_id: &str, family: u8, confirmed: i64| Binding {
             kind: "name".into(),
-            target,
+            target: target.into(),
             plan_id: plan_id.into(),
             family,
             transport: 6,
@@ -64255,7 +64263,7 @@ group_block_proven: false,
             }],
             bindings: vec![Binding {
                 kind: "name".into(),
-                target: target.host.clone(),
+                target: (&target.host).into(),
                 plan_id,
                 level: 3,
                 confirmed: 100,
@@ -67215,7 +67223,7 @@ group_block_proven: false,
         };
         let bound = |transport: u8, enabled: bool| Binding {
             kind: "name".into(),
-            target: "example.com".to_owned(),
+            target: "example.com".into(),
             transport,
             enabled,
             ..Binding::default()
@@ -67426,7 +67434,7 @@ group_block_proven: false,
         };
         let bound = |target: &str, enabled: bool| Binding {
             kind: "name".into(),
-            target: target.to_owned(),
+            target: target.into(),
             transport: 6,
             enabled,
             ..Binding::default()
@@ -68633,7 +68641,7 @@ group_block_proven: false,
             r2o_controller::http_search::candidate_text("fake:badsum", Some(&[7; 16])).unwrap();
         let failed_binding = Binding {
             kind: "name".into(),
-            target: target.host.clone(),
+            target: (&target.host).into(),
             plan_id: plan_id.clone(),
             enabled: false,
             transport: 6,
@@ -69663,7 +69671,7 @@ group_block_proven: false,
                 id: "box".into(),
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: "plan".into(),
                     level: 3,
                     enabled: true,
@@ -71684,7 +71692,7 @@ group_block_proven: false,
                     id: "box-1".into(),
                     bindings: vec![Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: "plan-1".into(),
                         level: 3,
                         enabled: true,
@@ -73554,7 +73562,7 @@ group_block_proven: false,
                 bindings: vec![
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: "11".repeat(16),
                         enabled: true,
                         transport: 6,
@@ -73564,7 +73572,7 @@ group_block_proven: false,
                     },
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: "22".repeat(16),
                         enabled: false,
                         transport: 6,
@@ -73663,7 +73671,7 @@ group_block_proven: false,
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: target.host.clone(),
+                    target: (&target.host).into(),
                     plan_id: "33".repeat(16),
                     enabled: true,
                     transport: 6,
@@ -73814,7 +73822,7 @@ group_block_proven: false,
                     .iter()
                     .map(|target| Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: plan_id.into(),
                         enabled: true,
                         level: 3,
@@ -77998,7 +78006,7 @@ mod tcp_profile_tests {
                 bindings: vec![
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: "plan-a".into(),
                         level: 3,
                         enabled: true,
@@ -78010,7 +78018,7 @@ mod tcp_profile_tests {
                     },
                     Binding {
                         kind: "name".into(),
-                        target: target.host.clone(),
+                        target: (&target.host).into(),
                         plan_id: "plan-b".into(),
                         level: 3,
                         enabled: true,
@@ -78056,7 +78064,7 @@ mod tcp_profile_tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: observation.name.clone(),
+                    target: (&observation.name).into(),
                     level: 3,
                     enabled: true,
                     transport: 6,

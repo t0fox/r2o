@@ -8,6 +8,31 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn каталог_сохраняет_короткие_и_длинные_имена_целей() {
+    let names = [
+        "",
+        "abcdefghij.t",
+        "abcdefghijk.t",
+        "abcdefghijklmnopqrstuv.t",
+        "abcdefghijklmnopqrstuvw.t",
+        "пример.испытание",
+    ];
+    let bindings: Vec<_> = names
+        .iter()
+        .map(|name| serde_json::json!({"kind": "name", "target": name, "family": 4}))
+        .collect();
+    let input = serde_json::json!({"schema": 1, "boxes": [{"bindings": bindings}]});
+    let catalog = Catalog::parse(input.to_string().as_bytes()).unwrap();
+    let encoded = catalog.clone().to_json_at(100).unwrap();
+    let output: Value = serde_json::from_str(&encoded).unwrap();
+    for (index, name) in names.into_iter().enumerate() {
+        assert_eq!(catalog.boxes[0].bindings[index].target.as_str(), name);
+        assert_eq!(output["boxes"][0]["bindings"][index]["target"], name);
+    }
+    assert_eq!(Catalog::parse(encoded.as_bytes()).unwrap(), catalog);
+}
+
+#[test]
 #[cfg(unix)]
 fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     let first = "11111111111111111111111111111111";

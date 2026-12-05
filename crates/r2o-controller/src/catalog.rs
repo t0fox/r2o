@@ -323,7 +323,7 @@ impl BoxRecord {
 #[serde(default)]
 pub struct Binding {
     pub kind: BindingKind,
-    pub target: String,
+    pub target: CatalogTarget,
     pub plan_id: String,
     pub level: i32,
     #[serde(with = "timestamp")]
@@ -359,6 +359,14 @@ pub struct Binding {
     #[serde(skip_serializing_if = "is_zero")]
     pub budget: u8,
 }
+
+/// Имя или адрес цели в каталоге и очереди применения.
+#[cfg(target_arch = "aarch64")]
+pub type CatalogTarget = compact_str::CompactString;
+
+// На MIPS обычные строки быстрее при чтении каталога с длинными именами.
+#[cfg(not(target_arch = "aarch64"))]
+pub type CatalogTarget = String;
 
 /// Вид привязки занимает до семи байт в схеме каталога.
 #[cfg(target_arch = "aarch64")]

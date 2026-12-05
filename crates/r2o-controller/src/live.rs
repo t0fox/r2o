@@ -5439,7 +5439,7 @@ mod tests {
                 id: "route".into(),
                 bindings: (0..512)
                     .map(|index| Binding {
-                        target: format!("host-{index}.example.test"),
+                        target: format!("host-{index}.example.test").into(),
                         ..Binding::default()
                     })
                     .collect(),
