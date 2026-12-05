@@ -129,12 +129,35 @@ async fn r2o_http3_различает_доступность_сервера_и_�
     for status in [401, 403, 404] {
         let result = r2o_http3_замер_с_задержанным_телом(status).await;
         assert!(result.origin_responded());
+        assert!(!result.direct_response_complete());
         assert!(!result.verified_application_response());
         assert_eq!(
             r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&result),
             r2o_core::quic::R2oQuicDataVerdict::NotRun,
         );
     }
+}
+
+#[test]
+fn прямой_ответ_http3_сверяет_полноту_и_объём() {
+    use r2o_controller::r2o_quic_http3::R2oQuicHttp3Result;
+
+    let mut result = R2oQuicHttp3Result {
+        status: 404,
+        handshake_confirmed: true,
+        peer_name: 1,
+        complete: true,
+        budget_required: true,
+        ..R2oQuicHttp3Result::default()
+    };
+    assert!(result.direct_response_complete());
+    result.status = 200;
+    result.completed_successful_response = true;
+    assert!(!result.direct_response_complete());
+    result.budget_passed = true;
+    assert!(result.direct_response_complete());
+    result.r2o_quic_stalled = true;
+    assert!(!result.direct_response_complete());
 }
 
 #[tokio::test]

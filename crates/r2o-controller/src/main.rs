@@ -14990,9 +14990,10 @@ struct R2oSynProbe {
 }
 
 #[cfg(unix)]
-struct R2oSynHttpsWitness {
-    target: r2o_controller::discovery::DiscoveryTarget,
-    check_direct: bool,
+#[derive(Clone, Copy)]
+enum R2oSynHttpsWitness {
+    ServerHello,
+    NonTlsResponse,
 }
 
 /// Состояние базовой пробы адреса. `confirmed` — кандидат, после которого
@@ -31279,17 +31280,18 @@ impl ControlClient {
                         if now < probe.deadline
                             && probe.https_witness.is_some()
                             && self.r2o_syn_probe_was_applied(probe)
-                            && let Some(witness) = probe.https_witness.take()
-                            && let Ok(server) = witness.target.endpoint.parse()
-                            && let Some(mut checked) = DirectHttpsTarget::new(
-                                &witness.target.host,
-                                server,
-                                6,
-                                witness.target.shape,
-                            )
+                            && let Some(witness) = probe.https_witness
+                            && let Some(target) =
+                                tcp_hello_names.target_for_tcp_flow(&probe.flow_key, now)
+                            && (!matches!(witness, R2oSynHttpsWitness::NonTlsResponse)
+                                || target.tcp_profile() != control::TCP_PROFILE_UNKNOWN)
+                            && target.endpoint == probe.host
+                            && let Ok(server) = target.endpoint.parse()
+                            && let Some(mut checked) =
+                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
                         {
-                            let target = &witness.target;
-                            if witness.check_direct {
+                            probe.https_witness = None;
+                            if matches!(witness, R2oSynHttpsWitness::NonTlsResponse) {
                                 checked.shape = control::r2o_link_shape_tcp_base(target.shape);
                                 checked.recover_tcp_profile = target.tcp_profile();
                                 println!(
@@ -35717,36 +35719,32 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
-                    if let Some((_, catalog, _, _)) = discovery.as_ref()
+                    if event.planned {
+                        // События ответа, ClientHello и APPLIED могут обрабатываться отдельно.
+                        let check_direct = !event.server_hello
+                            && r2o_control_wire() == control::WireProfile::V48
+                            && event.first_record_type == b'H'
+                            && event.record_types == 0;
+                        if (event.server_hello || check_direct)
+                            && let Some(probe) = syn_probes
+                                .iter_mut()
+                                .find(|probe| probe.flow_key == event.key && !probe.rtc_only)
+                        {
+                            probe.https_witness = Some(if check_direct {
+                                R2oSynHttpsWitness::NonTlsResponse
+                            } else {
+                                R2oSynHttpsWitness::ServerHello
+                            });
+                        }
+                    } else if event.server_hello
+                        && let Some((_, catalog, _, _)) = discovery.as_ref()
                         && let Some(target) = tcp_hello_names
                             .target_for_tcp_flow(&event.key, std::time::Instant::now())
+                        && let Ok(server) = target.endpoint.parse()
+                        && let Some(checked) =
+                            DirectHttpsTarget::new(&target.host, server, 6, target.shape)
                     {
-                        if event.planned {
-                            // Открытый HTTP вместо TLS требует своей прямой проверки после точного APPLIED.
-                            let check_direct = !event.server_hello
-                                && r2o_control_wire() == control::WireProfile::V48
-                                && event.first_record_type == b'H'
-                                && event.record_types == 0
-                                && target.tcp_profile() != control::TCP_PROFILE_UNKNOWN;
-                            if (event.server_hello || check_direct)
-                                && let Some(probe) = syn_probes.iter_mut().find(|probe| {
-                                    probe.flow_key == event.key
-                                        && probe.host == target.endpoint
-                                        && !probe.rtc_only
-                                })
-                            {
-                                probe.https_witness = Some(R2oSynHttpsWitness {
-                                    target,
-                                    check_direct,
-                                });
-                            }
-                        } else if event.server_hello
-                            && let Ok(server) = target.endpoint.parse()
-                            && let Some(checked) =
-                                DirectHttpsTarget::new(&target.host, server, 6, target.shape)
-                        {
-                            direct_https.enqueue(checked, catalog, dns_wall_now);
-                        }
+                        direct_https.enqueue(checked, catalog, dns_wall_now);
                     }
                     if let Some((worker, _, _, _)) = &mut discovery {
                         worker
@@ -38652,7 +38650,7 @@ impl ControlClient {
                             direct_remaining,
                         ),
                     );
-                    if result.origin_responded() {
+                    if result.direct_response_complete() {
                         println!(
                             "прямой HTTP/3 вернул статус {}; план не нужен",
                             result.status
@@ -38741,7 +38739,7 @@ impl ControlClient {
                         data_remaining,
                     ),
                 );
-                if baseline_result.origin_responded() {
+                if baseline_result.direct_response_complete() {
                     println!(
                         "прямой HTTP/3 вернул статус {}; план не нужен",
                         baseline_result.status

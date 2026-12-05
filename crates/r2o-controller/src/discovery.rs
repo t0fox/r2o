@@ -12,7 +12,7 @@ use r2o_core::control::{
 };
 use r2o_core::plan::Plan as RuntimePlan;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU64;
 
 use crate::catalog::{
@@ -317,6 +317,7 @@ fn collect_own_plans(
     let target_transport = if quic { 17 } else { 6 };
     let target_profile = target.tcp_profile();
     let address_target = std::cell::OnceCell::new();
+    let target_endpoint = std::cell::OnceCell::new();
     let mut ranked = Vec::<RankedOwnPlan>::new();
     let mut ranked_by_text = HashMap::new();
     let mut best_by_plan = HashMap::<&str, (u8, i32, i64)>::new();
@@ -343,20 +344,41 @@ fn collect_own_plans(
                 (binding_shape == want || Some(binding_shape) == cross)
                     && binding.ech_origin.is_empty()
             };
-            if !binding.enabled
-                || binding.level < 3
+            if binding.level < 3
                 || binding.recheck.since().is_some()
                 || transport != target_transport
                 || family != target.family
                 || (!quic && !binding_matches_tcp_profile(binding, target_profile))
                 || (quic && binding.verified_by != 1)
                 || !shape_matches
-                || (binding.kind != "name"
-                    && !(binding.kind == "addr"
-                        && binding.verified_by == 5
-                        && *address_target.get_or_init(|| target.address_key().is_some())
-                        && binding.target.parse::<IpAddr>().is_ok()))
             {
+                continue;
+            }
+            let eligible = if binding.kind == "initial" {
+                // Начальный план участвует в повторной проверке только в своей измеренной области.
+                !quic
+                    && !ech_replay
+                    && binding_shape == want
+                    && binding.verified_by == 1
+                    && target_profile != 0
+                    && binding.tcp_profile == target_profile
+                    && binding.target.as_str() == target.host
+                    && target_endpoint
+                        .get_or_init(|| target.endpoint.parse::<SocketAddr>().ok())
+                        .as_ref()
+                        .is_some_and(|endpoint| {
+                            binding.measured_endpoint.as_deref() == Some(endpoint)
+                                && binding.port == endpoint.port()
+                        })
+            } else {
+                binding.enabled
+                    && (binding.kind == "name"
+                        || binding.kind == "addr"
+                            && binding.verified_by == 5
+                            && *address_target.get_or_init(|| target.address_key().is_some())
+                            && binding.target.parse::<IpAddr>().is_ok())
+            };
+            if !eligible {
                 continue;
             }
             let tier = u8::from(binding_shape != want);
@@ -2892,6 +2914,61 @@ mod tests {
         BindingContext, HttpResponseEvent, KEY_LEN, SHAPE_ECH_TCP, SHAPE_HTTP, SHAPE_MODERN,
     };
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn own_first_перепроверяет_начальный_план_в_измеренной_области() {
+        use r2o_core::control::{TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
+
+        let endpoint: std::net::SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let mut catalog = Catalog::default();
+        let target = DiscoveryTarget {
+            host: "video.example".into(),
+            endpoint: endpoint.to_string(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: TCP_PROFILE_TS,
+        };
+        catalog
+            .note_verified_initial(
+                Binding {
+                    target: target.host.as_str().into(),
+                    family: 4,
+                    transport: 6,
+                    shape: SHAPE_MODERN,
+                    tcp_profile: TCP_PROFILE_TS,
+                    confirmed: 150,
+                    verified_by: 1,
+                    ..Binding::default()
+                },
+                endpoint,
+                "r2o-plan 1 11\nproto tcp tls\nsplit payload_start +1\n",
+                None,
+            )
+            .unwrap();
+        let candidates = |target| own_first_plans(&catalog, target, false, None, &[], &[]);
+        assert_eq!(candidates(&target).len(), 1);
+        assert!(
+            candidates(&DiscoveryTarget {
+                host: "other.example".into(),
+                ..target.clone()
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&DiscoveryTarget {
+                endpoint: "192.0.2.10:8443".into(),
+                ..target.clone()
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&DiscoveryTarget {
+                tcp_profile: TCP_PROFILE_NO_TS,
+                ..target
+            })
+            .is_empty()
+        );
+    }
 
     fn hello_key(
         family: u8,

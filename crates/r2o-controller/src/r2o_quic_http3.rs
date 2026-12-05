@@ -414,13 +414,23 @@ impl R2oQuicHttp3Result {
         self.peer_name
     }
 
-    /// Ответ исходного сервера достаточен, чтобы остановить подбор плана.
+    /// Распознан ответ исходного сервера, в том числе по заголовкам.
     pub fn origin_responded(&self) -> bool {
         !self.local_refusal
             && self.handshake_confirmed
             && self.peer_name_status() == 1
             && (self.completed_successful_response
                 || (300..600).contains(&self.status) && self.status != 451)
+    }
+
+    /// Прямой контроль дошёл полностью. Для успешного ответа учитываем заданный объём проверки.
+    pub fn direct_response_complete(&self) -> bool {
+        self.complete
+            && !self.r2o_quic_stalled
+            && self.origin_responded()
+            && (!self.budget_required
+                || !r2o_http3_success_status(self.status)
+                || self.budget_passed)
     }
 
     pub fn verified_application_response(&self) -> bool {
