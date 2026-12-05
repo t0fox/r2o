@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
-use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
+use time::{OffsetDateTime, UtcOffset};
 
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
@@ -378,7 +378,7 @@ pub type CatalogTarget = String;
 pub struct BindingKind(ArrayString<7>);
 
 /// Вид привязки занимает до семи байт в схеме каталога.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "mips")))]
 pub type BindingKind = String;
 
 #[cfg(target_arch = "aarch64")]
@@ -388,7 +388,7 @@ impl BindingKind {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
 impl std::ops::Deref for BindingKind {
     type Target = str;
 
@@ -397,7 +397,7 @@ impl std::ops::Deref for BindingKind {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
 impl PartialEq<&str> for BindingKind {
     fn eq(&self, other: &&str) -> bool {
         self.as_str() == *other
@@ -408,6 +408,58 @@ impl PartialEq<&str> for BindingKind {
 impl From<&str> for BindingKind {
     fn from(kind: &str) -> Self {
         Self(ArrayString::from(kind).expect("вид привязки должен занимать не более семи байт"))
+    }
+}
+
+/// Вид привязки с общим хранением названий известных видов.
+#[cfg(target_arch = "mips")]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct BindingKind(Cow<'static, str>);
+
+#[cfg(target_arch = "mips")]
+impl BindingKind {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn known(kind: &str) -> Option<&'static str> {
+        match kind {
+            "" => Some(""),
+            "addr" => Some("addr"),
+            "name" => Some("name"),
+            "raw" => Some("raw"),
+            "tcpord" => Some("tcpord"),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_arch = "mips")]
+impl From<&str> for BindingKind {
+    fn from(kind: &str) -> Self {
+        Self(Self::known(kind).map_or_else(|| Cow::Owned(kind.to_owned()), Cow::Borrowed))
+    }
+}
+
+#[cfg(target_arch = "mips")]
+impl<'de> Deserialize<'de> for BindingKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+
+        impl serde::de::Visitor<'_> for KindVisitor {
+            type Value = BindingKind;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("вид привязки")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, kind: &str) -> Result<Self::Value, E> {
+                Ok(kind.into())
+            }
+        }
+
+        deserializer.deserialize_str(KindVisitor)
     }
 }
 
@@ -1787,15 +1839,38 @@ fn parse_whole_utc_timestamp(bytes: &[u8]) -> Option<i64> {
     };
     let year =
         i32::from(parse_decimal_pair(y0, y1)?) * 100 + i32::from(parse_decimal_pair(y2, y3)?);
-    let month = Month::try_from(parse_decimal_pair(m0, m1)?).ok()?;
-    let date = Date::from_calendar_date(year, month, parse_decimal_pair(d0, d1)?).ok()?;
-    let time = Time::from_hms(
-        parse_decimal_pair(h0, h1)?,
-        parse_decimal_pair(n0, n1)?,
-        parse_decimal_pair(s0, s1)?,
-    )
-    .ok()?;
-    Some(OffsetDateTime::new_utc(date, time).unix_timestamp())
+    let month = usize::from(parse_decimal_pair(m0, m1)?.checked_sub(1)?);
+    let day = i32::from(parse_decimal_pair(d0, d1)?);
+    let hour = i32::from(parse_decimal_pair(h0, h1)?);
+    let minute = i32::from(parse_decimal_pair(n0, n1)?);
+    let second = i32::from(parse_decimal_pair(s0, s1)?);
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+
+    // Год и месяц уже разобраны из фиксированного формата UTC.
+    // Считаем дни и секунды отдельно, расширяя до i64 при переводе в Unix-время.
+    const MONTH_STARTS: [i32; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
+    let [start, end, ..] = MONTH_STARTS.get(month..)? else {
+        return None;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_length = end - start + i32::from(leap && month == 1);
+    if !(1..=month_length).contains(&day) {
+        return None;
+    }
+    let days = days_before_year(year) - days_before_year(1970)
+        + start
+        + i32::from(leap && month > 1)
+        + day
+        - 1;
+    let seconds = hour * 3600 + minute * 60 + second;
+    Some(i64::from(days) * 86_400 + i64::from(seconds))
+}
+
+// Число дней до 1 января года, включая високосный 0000 год.
+const fn days_before_year(year: i32) -> i32 {
+    year * 365 + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400
 }
 
 fn parse_decimal_pair(first: u8, second: u8) -> Option<u8> {
@@ -2011,7 +2086,10 @@ mod timestamp_tests {
             let reference = date.format(&Rfc3339).unwrap();
             let mut buffer = [0; 20];
             assert_eq!(format_timestamp(seconds, &mut buffer).unwrap(), reference);
-            assert_eq!(parse_timestamp(&reference).unwrap(), seconds);
+            assert_eq!(
+                parse_whole_utc_timestamp(reference.as_bytes()),
+                Some(seconds)
+            );
             assert!(validate_timestamp(seconds).is_ok());
         }
         for seconds in [i64::MIN, first - 1, last + 1, i64::MAX] {
@@ -2029,6 +2107,8 @@ mod timestamp_tests {
             "1969-12-31T23:59:59.125Z",
             "0000-02-29T00:00:00Z",
             "1900-02-29T00:00:00Z",
+            "2000-02-29T00:00:00Z",
+            "2100-03-01T00:00:00Z",
             "2026-13-01T00:00:00Z",
             "2026-01-32T00:00:00Z",
             "2026-01-01T24:00:00Z",
