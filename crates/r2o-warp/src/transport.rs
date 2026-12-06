@@ -1,4 +1,7 @@
-use crate::{MTU, Protocol, account, masque, wireguard::Wireguard};
+use crate::{
+    MTU, Protocol, account, masque,
+    wireguard::{HandshakeDiagnostics, Wireguard},
+};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -53,6 +56,8 @@ pub(crate) enum Tunnel {
 }
 
 impl Tunnel {
+    pub const HANDSHAKE_BUDGET: Duration = crate::wireguard::HANDSHAKE_BUDGET;
+
     pub fn open(
         account: &Account,
         endpoint: SocketAddr,
@@ -72,8 +77,19 @@ impl Tunnel {
 
     pub fn handshake(&mut self, deadline: Instant) -> io::Result<Duration> {
         match self {
-            Self::Wireguard(tunnel) => tunnel.handshake(deadline),
-            Self::Masque(tunnel) => tunnel.handshake(deadline),
+            Self::Wireguard(tunnel) => {
+                tunnel.handshake(deadline.min(Instant::now() + Self::HANDSHAKE_BUDGET))
+            }
+            Self::Masque(tunnel) => {
+                tunnel.handshake(deadline.min(Instant::now() + Duration::from_secs(2)))
+            }
+        }
+    }
+
+    pub fn handshake_diagnostics(&self) -> Option<HandshakeDiagnostics> {
+        match self {
+            Self::Wireguard(tunnel) => Some(tunnel.handshake_diagnostics()),
+            Self::Masque(_) => None,
         }
     }
 

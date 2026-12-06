@@ -137,14 +137,21 @@ fn run() -> io::Result<()> {
             Ok(account) => account.revoke(&dir),
             Err(_) => masque::Account::revoke_pending(&dir),
         },
-        (Some("scan"), [protocol] | [protocol, "--speed"]) => {
+        (Some("scan"), [protocol, options @ ..]) => {
+            let protocol = Protocol::parse(protocol)?;
+            let (target, speed) = match options {
+                [] => (None, false),
+                ["--speed"] => (None, true),
+                ["--endpoint", address] | ["--endpoint", address, "--speed"] => {
+                    let address = address
+                        .parse::<SocketAddr>()
+                        .map_err(|_| invalid("ожидался адрес узла IP:порт"))?;
+                    (Some(address), options.len() == 3)
+                }
+                _ => return Err(usage()),
+            };
             let operation = operation::Operation::start(&dir, "scan")?;
-            scan::run(
-                &dir,
-                Protocol::parse(protocol)?,
-                options.len() == 2,
-                &operation,
-            )
+            scan::run(&dir, protocol, speed, target, &operation)
         }
         (Some("configure"), []) => {
             let mut bytes = Vec::new();

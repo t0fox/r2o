@@ -1,5 +1,6 @@
 use crate::{MTU, Protocol, account::Account};
 use boringtun::noise::{Tunn, TunnResult};
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -9,6 +10,27 @@ pub(crate) const JUNK_MIN: usize = 40;
 pub(crate) const JUNK_MAX: usize = 80;
 const PACKET_BUFFER: usize = MTU + 128;
 const MAX_INPUTS: usize = 32;
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const HANDSHAKE_BUDGET: Duration = Duration::from_secs(7);
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct HandshakeDiagnostics {
+    pub initiation_sent: u8,
+    pub datagrams_received: u32,
+    pub responses_received: u32,
+    pub cookies_received: u32,
+    pub cookies_accepted: u32,
+    pub cookie_retries: u8,
+    pub rejected_packets: u32,
+    pub authenticated: bool,
+}
+
+enum Received {
+    Ignored,
+    Cookie,
+    Response,
+    Packet(usize),
+}
 
 pub(crate) struct Wireguard {
     socket: UdpSocket,
@@ -17,6 +39,8 @@ pub(crate) struct Wireguard {
     reserved: [u8; 3],
     protocol: Protocol,
     streaming: bool,
+    retry_after: Duration,
+    handshake_diagnostics: HandshakeDiagnostics,
     input: [u8; PACKET_BUFFER],
     output: [u8; PACKET_BUFFER],
 }
@@ -37,12 +61,13 @@ impl Wireguard {
         if !r2o_core::random::fill_exact(&mut index) {
             return Err(io::Error::other("источник случайных чисел недоступен"));
         }
+        let index = u32::from_ne_bytes(index);
         let tunnel = Tunn::new(
             account.secret(),
             account.peer(),
             None,
             Some(25),
-            u32::from_ne_bytes(index) & 0x00ff_ffff,
+            index & 0x00ff_ffff,
             None,
         );
         Ok(Self {
@@ -52,6 +77,8 @@ impl Wireguard {
             reserved: account.reserved,
             protocol,
             streaming: false,
+            retry_after: RETRY_AFTER + Duration::from_millis(u64::from(index % 334)),
+            handshake_diagnostics: HandshakeDiagnostics::default(),
             input: [0; PACKET_BUFFER],
             output: [0; PACKET_BUFFER],
         })
@@ -72,20 +99,82 @@ impl Wireguard {
 
     pub fn handshake(&mut self, deadline: Instant) -> io::Result<Duration> {
         let start = Instant::now();
+        self.handshake_diagnostics = HandshakeDiagnostics::default();
+        if start >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.initiate(false)?;
+        let retry_at = Instant::now() + self.retry_after;
+        let mut cookie_pending = false;
+        let mut scratch = [0; MTU];
+        loop {
+            let waiting_to_retry = self.handshake_diagnostics.initiation_sent == 1;
+            let wait_until = if waiting_to_retry {
+                deadline.min(retry_at)
+            } else {
+                deadline
+            };
+            let len = match self.read_datagram(wait_until) {
+                Ok(len) => len,
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && waiting_to_retry
+                        && Instant::now() < deadline =>
+                {
+                    if Instant::now() >= retry_at {
+                        // BoringTun строит новое сообщение и сам заполняет MAC2 сохранённым cookie.
+                        self.initiate(true)?;
+                        self.handshake_diagnostics.cookie_retries = u8::from(cookie_pending);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let diagnostics = &mut self.handshake_diagnostics;
+            diagnostics.datagrams_received = diagnostics.datagrams_received.saturating_add(1);
+            match self.input[..len].first() {
+                Some(2) => {
+                    diagnostics.responses_received =
+                        diagnostics.responses_received.saturating_add(1);
+                }
+                Some(3) => {
+                    diagnostics.cookies_received = diagnostics.cookies_received.saturating_add(1);
+                }
+                _ => {}
+            }
+            match self.process_datagram(len, &mut scratch)? {
+                Received::Response => {
+                    self.handshake_diagnostics.authenticated = true;
+                    return Ok(start.elapsed());
+                }
+                Received::Cookie => {
+                    let accepted = &mut self.handshake_diagnostics.cookies_accepted;
+                    *accepted = accepted.saturating_add(1);
+                    cookie_pending = true;
+                }
+                Received::Ignored => {
+                    let rejected = &mut self.handshake_diagnostics.rejected_packets;
+                    *rejected = rejected.saturating_add(1);
+                }
+                Received::Packet(_) => {}
+            }
+        }
+    }
+
+    fn initiate(&mut self, retry: bool) -> io::Result<()> {
         let TunnResult::WriteToNetwork(frame) = self
             .tunnel
-            .format_handshake_initiation(&mut self.output, false)
+            .format_handshake_initiation(&mut self.output, retry)
         else {
             return Err(io::Error::other("не удалось начать рукопожатие WireGuard"));
         };
         send(&self.socket, self.reserved, self.protocol, frame)?;
-        let mut scratch = [0; MTU];
-        loop {
-            self.receive(&mut scratch, deadline)?;
-            if self.tunnel.time_since_last_handshake().is_some() {
-                return Ok(start.elapsed());
-            }
-        }
+        self.handshake_diagnostics.initiation_sent += 1;
+        Ok(())
+    }
+
+    pub fn handshake_diagnostics(&self) -> HandshakeDiagnostics {
+        self.handshake_diagnostics
     }
 
     pub fn write(&mut self, packet: &[u8]) -> io::Result<()> {
@@ -107,48 +196,68 @@ impl Wireguard {
 
     pub fn receive(&mut self, packet: &mut [u8; MTU], deadline: Instant) -> io::Result<usize> {
         for _ in 0..MAX_INPUTS {
-            let time = deadline.saturating_duration_since(Instant::now());
-            if time.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            if !self.streaming {
-                self.socket.set_read_timeout(Some(time))?;
-            }
-            let n = self.socket.recv(&mut self.input).map_err(receive_error)?;
-            let frame = &mut self.input[..n];
-            if frame.len() < 4 || !(1..=4).contains(&frame[0]) {
-                continue;
-            }
-            // Тег регистрации WARP занимает зарезервированные байты WireGuard.
-            frame[1..4].fill(0);
-            match self
-                .tunnel
-                .decapsulate(Some(self.peer.ip()), frame, &mut self.output)
-            {
-                TunnResult::WriteToNetwork(data) => {
-                    send(&self.socket, self.reserved, self.protocol, data)?;
-                    // После рукопожатия библиотека может вернуть отложенные пакеты.
-                    for _ in 0..MAX_INPUTS {
-                        let TunnResult::WriteToNetwork(data) =
-                            self.tunnel.decapsulate(None, &[], &mut self.output)
-                        else {
-                            break;
-                        };
-                        send(&self.socket, self.reserved, self.protocol, data)?;
-                    }
-                    return Ok(0);
-                }
-                TunnResult::WriteToTunnelV4(data, _) | TunnResult::WriteToTunnelV6(data, _)
-                    if data.len() <= MTU =>
-                {
-                    packet[..data.len()].copy_from_slice(data);
-                    return Ok(data.len());
-                }
-                TunnResult::Done => return Ok(0),
-                _ => continue,
+            let len = self.read_datagram(deadline)?;
+            match self.process_datagram(len, packet)? {
+                Received::Packet(len) => return Ok(len),
+                Received::Cookie | Received::Response => return Ok(0),
+                Received::Ignored => {}
             }
         }
         Ok(0)
+    }
+
+    fn read_datagram(&mut self, deadline: Instant) -> io::Result<usize> {
+        let time = deadline.saturating_duration_since(Instant::now());
+        if time.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if !self.streaming {
+            self.socket.set_read_timeout(Some(time))?;
+        }
+        self.socket.recv(&mut self.input).map_err(receive_error)
+    }
+
+    fn process_datagram(&mut self, len: usize, packet: &mut [u8; MTU]) -> io::Result<Received> {
+        let frame = &mut self.input[..len];
+        if frame.len() < 4 || !(1..=4).contains(&frame[0]) {
+            return Ok(Received::Ignored);
+        }
+        let kind = frame[0];
+        // Тег регистрации WARP занимает зарезервированные байты WireGuard.
+        frame[1..4].fill(0);
+        match self
+            .tunnel
+            .decapsulate(Some(self.peer.ip()), frame, &mut self.output)
+        {
+            TunnResult::WriteToNetwork(data) => {
+                // После подлинного ответа BoringTun отправляет зашифрованный keepalive.
+                let accepted = matches!((kind, data.first()), (1, Some(2)) | (2, Some(4)));
+                send(&self.socket, self.reserved, self.protocol, data)?;
+                // После рукопожатия библиотека может вернуть отложенные пакеты.
+                for _ in 0..MAX_INPUTS {
+                    let TunnResult::WriteToNetwork(data) =
+                        self.tunnel.decapsulate(None, &[], &mut self.output)
+                    else {
+                        break;
+                    };
+                    send(&self.socket, self.reserved, self.protocol, data)?;
+                }
+                Ok(if accepted {
+                    Received::Response
+                } else {
+                    Received::Packet(0)
+                })
+            }
+            TunnResult::WriteToTunnelV4(data, _) | TunnResult::WriteToTunnelV6(data, _)
+                if data.len() <= MTU =>
+            {
+                packet[..data.len()].copy_from_slice(data);
+                Ok(Received::Packet(data.len()))
+            }
+            TunnResult::Done if kind == 3 => Ok(Received::Cookie),
+            TunnResult::Done => Ok(Received::Packet(0)),
+            _ => Ok(Received::Ignored),
+        }
     }
 }
 

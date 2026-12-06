@@ -7,6 +7,7 @@ use crate::{
     operation::Operation,
     state,
     transport::{Account, Tunnel},
+    wireguard::HandshakeDiagnostics,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -68,6 +69,34 @@ enum Outcome {
     Confirmed,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum HandshakeError {
+    TimedOut,
+    NetworkUnreachable,
+    HostUnreachable,
+    AddressUnavailable,
+    ConnectionRefused,
+    ConnectionReset,
+    PermissionDenied,
+    Other,
+}
+
+impl From<io::ErrorKind> for HandshakeError {
+    fn from(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::TimedOut => Self::TimedOut,
+            io::ErrorKind::NetworkUnreachable => Self::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable => Self::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable => Self::AddressUnavailable,
+            io::ErrorKind::ConnectionRefused => Self::ConnectionRefused,
+            io::ErrorKind::ConnectionReset => Self::ConnectionReset,
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ResultRow {
     pub endpoint: Endpoint,
@@ -75,6 +104,10 @@ pub(crate) struct ResultRow {
     masque_name: Option<ServerName>,
     outcome: Outcome,
     handshake_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handshake_diagnostics: Option<HandshakeDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handshake_error: Option<HandshakeError>,
     https_ms: Option<u64>,
     loss_percent: Option<u8>,
     #[serde(default)]
@@ -108,12 +141,19 @@ pub(crate) fn run(
     dir: &Path,
     protocol: Protocol,
     speed: bool,
+    target: Option<SocketAddr>,
     operation: &Operation,
 ) -> io::Result<()> {
     let start = Instant::now();
     let account = Account::load(dir, protocol)?;
     let mut catalog = read_catalog(dir, &account, protocol)?;
-    let candidates = candidates(&account, protocol, &catalog, None)?;
+    let candidates = match target {
+        Some(address) => {
+            validate_endpoint(protocol, address)?;
+            vec![Endpoint { protocol, address }]
+        }
+        None => candidates(&account, protocol, &catalog, None)?,
+    };
     let total = candidates.len();
     let parallel = parallelism(total);
     let mut current = Vec::with_capacity(total);
@@ -169,8 +209,14 @@ pub(crate) fn run(
                         pending.pop_front()
                     });
                     for endpoint in endpoints {
-                        let row =
-                            measure(account, probe, endpoint, catalog.name(endpoint), operation);
+                        let row = measure(
+                            account,
+                            probe,
+                            endpoint,
+                            catalog.name(endpoint),
+                            operation,
+                            deadline,
+                        );
                         if row.outcome == Outcome::Confirmed {
                             confirmed.fetch_add(1, Ordering::Relaxed);
                         }
@@ -213,7 +259,7 @@ pub(crate) fn run(
                     endpoint.protocol,
                     row.masque_name,
                 )?;
-                tunnel.handshake(Instant::now() + Duration::from_secs(2))?;
+                tunnel.handshake(Instant::now() + Tunnel::HANDSHAKE_BUDGET)?;
                 probe.speed(&mut tunnel, &account)
             })()
             .ok();
@@ -270,6 +316,8 @@ pub(crate) fn remember(
             masque_name,
             outcome: Outcome::Confirmed,
             handshake_ms: Some(duration_ms(handshake)),
+            handshake_diagnostics: None,
+            handshake_error: None,
             https_ms: Some(duration_ms(latency)),
             loss_percent: None,
             https_loss_percent: Some(0),
@@ -527,12 +575,15 @@ fn measure(
     endpoint: Endpoint,
     preferred_name: Option<ServerName>,
     operation: &Operation,
+    deadline: Instant,
 ) -> ResultRow {
     let mut row = ResultRow {
         endpoint,
         masque_name: None,
         outcome: Outcome::LocalError,
         handshake_ms: None,
+        handshake_diagnostics: None,
+        handshake_error: None,
         https_ms: None,
         loss_percent: None,
         https_loss_percent: None,
@@ -543,24 +594,31 @@ fn measure(
         speed_bps: None,
         tested_at: now(),
     };
-    let Ok(mut tunnel) = Tunnel::open(account, endpoint.address, endpoint.protocol, preferred_name)
-    else {
-        return row;
-    };
-    let latency = match tunnel.handshake(Instant::now() + Duration::from_secs(2)) {
+    let mut tunnel =
+        match Tunnel::open(account, endpoint.address, endpoint.protocol, preferred_name) {
+            Ok(tunnel) => tunnel,
+            Err(error) => {
+                row.handshake_error = Some(error.kind().into());
+                return row;
+            }
+        };
+    let result = tunnel.handshake(deadline);
+    row.handshake_diagnostics = tunnel.handshake_diagnostics();
+    let latency = match result {
         Ok(latency) => latency,
-        Err(error)
+        Err(error) => {
+            let kind = error.kind();
+            row.handshake_error = Some(kind.into());
             if matches!(
-                error.kind(),
+                kind,
                 io::ErrorKind::TimedOut
                     | io::ErrorKind::ConnectionRefused
                     | io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            row.outcome = Outcome::NoHandshake;
+            ) {
+                row.outcome = Outcome::NoHandshake;
+            }
             return row;
         }
-        Err(_) => return row,
     };
     row.handshake_ms = Some(duration_ms(latency));
     row.masque_name = tunnel.server_name();

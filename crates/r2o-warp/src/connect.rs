@@ -12,6 +12,7 @@ use crate::{
     scan::{self, Endpoint},
     state,
     transport::{Account, Tunnel},
+    wireguard::HandshakeDiagnostics,
 };
 use r2o_core::process_diagnostics::{ProcStat, status_number};
 use serde::Serialize;
@@ -32,6 +33,8 @@ struct Status<'a> {
     phase: &'static str,
     protocol: Protocol,
     endpoint: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handshake_diagnostics: Option<HandshakeDiagnostics>,
     latency_ms: Option<u64>,
     region: Option<&'a str>,
     node: Option<&'a str>,
@@ -50,6 +53,7 @@ impl<'a> Status<'a> {
             phase: "connecting",
             protocol,
             endpoint: None,
+            handshake_diagnostics: None,
             latency_ms: None,
             region: None,
             node: None,
@@ -186,9 +190,22 @@ fn session(
     let (endpoint, name) = target;
     let mut tunnel = Tunnel::open(account, endpoint.address, endpoint.protocol, name)
         .map_err(SessionError::Probe)?;
-    let handshake = tunnel
-        .handshake(Instant::now() + Duration::from_secs(2))
-        .map_err(SessionError::Probe)?;
+    let result = tunnel.handshake(Instant::now() + Tunnel::HANDSHAKE_BUDGET);
+    let diagnostics = tunnel.handshake_diagnostics();
+    let handshake = result.map_err(|error| {
+        let error = match diagnostics {
+            Some(stats) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}. WireGuard: отправлено {}, получено {}, отклонено {}, cookie принято {}/{}, повторов с cookie {}",
+                        stats.initiation_sent, stats.datagrams_received, stats.rejected_packets,
+                        stats.cookies_accepted, stats.cookies_received, stats.cookie_retries
+                    ),
+                ),
+            None => error,
+        };
+        SessionError::Probe(error)
+    })?;
     let (warmup, _) = probe
         .metadata(&mut tunnel, account)
         .map_err(SessionError::Probe)?;
@@ -205,6 +222,7 @@ fn session(
     let mut status = Status::new(endpoint.protocol);
     status.phase = "ready";
     status.endpoint = Some(endpoint.address);
+    status.handshake_diagnostics = diagnostics;
     status.latency_ms = Some(duration_ms(latency));
     status.region = Some(&meta.country);
     status.node = Some(&meta.colo.iata);
