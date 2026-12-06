@@ -21,11 +21,19 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn https_metadata_exchange_over_authenticated_masque() {
-    probe_fixture("192.0.2.45".parse().unwrap());
-    probe_fixture("2001:db8:2::45".parse().unwrap());
+    probe_fixture("192.0.2.45".parse().unwrap(), None);
+    probe_fixture("2001:db8:2::45".parse().unwrap(), None);
 }
 
-fn probe_fixture(target: IpAddr) {
+#[test]
+fn https_metadata_uses_another_address_if_first_is_unreachable() {
+    probe_fixture(
+        "192.0.2.45".parse().unwrap(),
+        Some("192.0.2.46".parse().unwrap()),
+    );
+}
+
+fn probe_fixture(target: IpAddr, first: Option<IpAddr>) {
     let outer_cert = rcgen::generate_simple_self_signed(vec!["masque.test".into()]).unwrap();
     let account = masque::Account::fixture(outer_cert.get_key_pair().public_key_der());
     let verifier = Arc::new(PinnedClient {
@@ -44,7 +52,11 @@ fn probe_fixture(target: IpAddr) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let probe = Probe {
-        addresses: vec![(target, 443).into()],
+        addresses: first
+            .into_iter()
+            .chain([target])
+            .map(|address| (address, 443).into())
+            .collect(),
         tls: Arc::new(tls),
     };
     let (endpoint, worker) = connect_fixture(outer_cert, inner_cert, target, verifier);

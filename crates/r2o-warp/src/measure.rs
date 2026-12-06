@@ -71,8 +71,29 @@ impl Probe {
         tunnel: &mut Tunnel,
         account: &Account,
     ) -> io::Result<(Duration, Metadata)> {
+        let (first, alternate) = self.targets(account)?;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        if let Some(alternate) = alternate {
+            // Последние две секунды общего бюджета оставляем другому адресу.
+            if let Ok(result) =
+                self.metadata_at(tunnel, account, first, deadline - Duration::from_secs(2))
+            {
+                return Ok(result);
+            }
+            return self.metadata_at(tunnel, account, alternate, deadline);
+        }
+        self.metadata_at(tunnel, account, first, deadline)
+    }
+
+    fn metadata_at(
+        &self,
+        tunnel: &mut Tunnel,
+        account: &Account,
+        address: SocketAddr,
+        deadline: Instant,
+    ) -> io::Result<(Duration, Metadata)> {
         let start = Instant::now();
-        let mut stream = self.open(tunnel, account, "/meta", IO_TIMEOUT)?;
+        let mut stream = self.open(tunnel, account, address, "/meta", deadline)?;
         let mut raw = Vec::with_capacity(4096);
         let mut buffer = [0; 4096];
         let mut parser = HttpResponseParser::with_verify_header_capacity(false, HEAD_LIMIT - 1);
@@ -124,7 +145,14 @@ impl Probe {
 
     pub fn speed(&self, tunnel: &mut Tunnel, account: &Account) -> io::Result<u64> {
         let path = format!("/__down?bytes={SPEED_BYTES}");
-        let mut stream = self.open(tunnel, account, &path, Duration::from_secs(10))?;
+        let (address, _) = self.targets(account)?;
+        let mut stream = self.open(
+            tunnel,
+            account,
+            address,
+            &path,
+            Instant::now() + Duration::from_secs(10),
+        )?;
         let start = Instant::now();
         let mut bytes_read = 0;
         let mut buffer = [0; 8192];
@@ -148,20 +176,32 @@ impl Probe {
         Ok((SPEED_BYTES as u64 * 8 * 1000) / duration_ms(start.elapsed()).max(1))
     }
 
+    fn targets(&self, account: &Account) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
+        let has_ipv6 = account.ipv6().is_some();
+        let mut addresses = self
+            .addresses
+            .iter()
+            .copied()
+            .filter(|address| address.is_ipv4() || has_ipv6);
+        let first = addresses
+            .next()
+            .ok_or_else(|| io::Error::other("нет адреса проверки для семейства туннеля"))?;
+        let alternate = addresses
+            .clone()
+            .find(|address| address.is_ipv4() != first.is_ipv4())
+            .or_else(|| addresses.find(|address| *address != first));
+        Ok((first, alternate))
+    }
+
     fn open<'a>(
         &self,
         tunnel: &'a mut Tunnel,
         account: &Account,
+        address: SocketAddr,
         path: &str,
-        timeout: Duration,
+        deadline: Instant,
     ) -> io::Result<StreamOwned<ClientConnection, Stream<'a>>> {
-        let address = self
-            .addresses
-            .iter()
-            .find(|address| address.is_ipv4() || account.ipv6().is_some())
-            .ok_or_else(|| io::Error::other("нет адреса проверки для семейства туннеля"))?;
-        let deadline = Instant::now() + timeout;
-        let stream = Stream::connect(tunnel, account, *address, deadline)?;
+        let stream = Stream::connect(tunnel, account, address, deadline)?;
         let name = rustls::pki_types::ServerName::try_from(HOST).map_err(io::Error::other)?;
         let client = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
         let mut stream = StreamOwned::new(client, stream);
