@@ -98,7 +98,7 @@ fn echo(protocol: Protocol, count: usize, path: DirectPath) {
     let junk = receiver.join().unwrap();
     assert_eq!(
         junk,
-        if protocol == Protocol::AmneziaWg {
+        if protocol == Protocol::AmneziaWg && path == DirectPath::Marked {
             JUNK_COUNT
         } else {
             0
@@ -126,6 +126,7 @@ fn amnezia_wireguard_sends_junk_and_transfers_data() {
 #[test]
 fn direct_warp_preamble_preserves_wireguard_handshake_and_transit() {
     echo(Protocol::Wireguard, 128, DirectPath::System);
+    echo(Protocol::AmneziaWg, 128, DirectPath::System);
 }
 
 fn check_retransmission(protocol: Protocol, challenge: bool) {

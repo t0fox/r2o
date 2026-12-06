@@ -728,13 +728,12 @@ class WarpPanel {
     const protocol = this.$("warp-protocol").value;
     const mode = this.$("warp-location-mode").value;
     const account = protocol.startsWith("masque") ? state.masque_account : state.wireguard_account;
-    const accountName = protocol.startsWith("masque") ? "MASQUE" : "WireGuard и AmneziaWG";
     this.text("warp-mode-note", mode === "foreign-edge"
       ? "Прямой туннель к зарубежной площадке. Публичный IP может остаться российским."
       : protocol.startsWith("masque")
       ? "R2O сам зарегистрирует аккаунт и найдёт узел MASQUE."
       : "R2O сам подбирает узел и использует MASQUE, если прямой путь недоступен.");
-    this.text("warp-account-status", account ? "Регистрация есть · " + accountName : "Нужна регистрация · " + accountName);
+    this.text("warp-account-status", account ? "Зарегистрирован" : "Нужна регистрация");
     this.$("warp-register").hidden = !!account;
     this.$("warp-register").disabled = !!blocked;
     this.$("warp-enable-account").hidden = !account;
@@ -753,6 +752,7 @@ class WarpPanel {
     this.$("warp-cancel").disabled = !state.controls || busy === "stop";
     this.$("warp-speed-test").disabled = !canScan;
     this.$("warp-location-mode").disabled = !controls || scanning;
+    this.$("warp-protocol").disabled = !controls || scanning;
     this.$("warp-connect").disabled = !!blocked || this.routesDirty;
     this.$("warp-connect").hidden = state.operation === "connect" || !!state.starting;
     this.$("warp-stop").hidden = state.operation !== "connect" && !state.starting;

@@ -36,18 +36,27 @@
   background: var(--surface-deep); color: var(--ink-2); font: .78rem var(--mono);
 }
 .warp-screen-state:has(.lamp[data-tone="ok"]) { border-color: var(--ok-line); }
-.warp-account, .warp-card-head, .warp-actions, .warp-settings {
+.warp-card-head, .warp-actions {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
 }
-.warp-account, .warp-card-head { justify-content: space-between; }
+.warp-card-head { justify-content: space-between; }
 .warp-account, .warp-card {
   padding: clamp(14px, 2vw, 21px); margin-block-end: 12px;
 }
-.warp-account-details { color: var(--ink-2); font-size: .82rem; }
-.warp-account-details[open] { flex-basis: 100%; }
-.warp-account-details summary { cursor: pointer; }
-.warp-account-details .warp-settings,
-.warp-account-details .warp-actions { margin-block-start: 8px; }
+.warp-connection-settings {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: 12px; max-inline-size: 480px;
+}
+.warp-settings { display: grid; gap: 5px; }
+.warp-settings select { min-inline-size: 0; inline-size: 100%; }
+.warp-account #warp-mode-note { margin-block-start: 10px; }
+.warp-account-details {
+  margin-block-start: 14px; padding-block-start: 12px; border-block-start: 1px solid var(--line);
+  color: var(--ink-2); font-size: .82rem;
+}
+.warp-account-details summary { cursor: pointer; color: var(--ink); inline-size: fit-content; }
+.warp-account-details summary span { color: var(--ink-2); margin-inline-start: 8px; }
+.warp-account-details .warp-actions { margin-block-start: 10px; }
 .warp-overview-grid, .warp-game-grid { display: grid; gap: 0 12px; }
 .warp-overview-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr)); }
 .warp-game-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
@@ -185,8 +194,11 @@
   .warp-node-choices { max-block-size: 194px; }
   .warp-chart-grid, .warp-routing-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .warp-routing-grid { gap: 10px; }
-  .warp-account, .warp-card-head { align-items: flex-start; }
+  .warp-card-head { align-items: flex-start; }
   .warp-table { max-block-size: 440px; }
+}
+@media (max-width: 470px) {
+  .warp-connection-settings { grid-template-columns: minmax(0, 1fr); }
 }
 
 .warp-game-search {

@@ -120,7 +120,7 @@ impl Wireguard {
             r2o_core::warp::mark_outer(&socket)?;
         }
         socket.connect(endpoint)?;
-        let preamble = if protocol == Protocol::Wireguard && path == DirectPath::System {
+        let preamble = if path == DirectPath::System {
             Preamble::Cloudflare
         } else {
             Preamble::for_protocol(protocol)

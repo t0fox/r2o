@@ -11,18 +11,8 @@
           <div class="warp-screen-state" role="status"><span class="lamp" id="warp-lamp" data-tone="idle" aria-hidden="true"></span><span id="warp-tunnel-label">Туннель отключён</span></div>
         </header>
 
-        <section class="warp-account card" aria-label="Режим подключения">
-          <p class="warp-secondary" id="warp-mode-note">R2O сам регистрирует аккаунт и подбирает рабочий путь.</p>
-          <div class="warp-settings">
-            <label for="warp-location-mode">Подключение</label>
-            <select class="panel-select" id="warp-location-mode" aria-describedby="warp-mode-note" data-native-select>
-              <option value="auto">Автоматически</option>
-              <option value="foreign-edge">Зарубежный узел · напрямую</option>
-              <option value="foreign">Зарубежный публичный IP</option>
-            </select>
-          </div>
-          <details class="warp-account-details">
-            <summary>Протокол и аккаунт</summary>
+        <section class="warp-account card" aria-label="Настройки подключения">
+          <div class="warp-connection-settings">
             <div class="warp-settings">
               <label for="warp-protocol">Протокол</label>
               <select class="panel-select" id="warp-protocol" data-native-select>
@@ -31,7 +21,18 @@
                 <option value="masque-h2">MASQUE</option>
               </select>
             </div>
-            <p class="warp-secondary" id="warp-account-status"></p>
+            <div class="warp-settings">
+              <label for="warp-location-mode">Режим подключения</label>
+              <select class="panel-select" id="warp-location-mode" aria-describedby="warp-mode-note" data-native-select>
+                <option value="auto">Автоматически</option>
+                <option value="foreign-edge">Зарубежный узел · напрямую</option>
+                <option value="foreign">Зарубежный публичный IP</option>
+              </select>
+            </div>
+          </div>
+          <p class="warp-secondary" id="warp-mode-note">R2O сам регистрирует аккаунт и подбирает рабочий путь.</p>
+          <details class="warp-account-details">
+            <summary>Аккаунт WARP <span id="warp-account-status"></span></summary>
             <div class="warp-actions">
               <button type="button" class="btn" id="warp-register" data-warp-action="register" disabled>Зарегистрировать</button>
               <button type="button" class="btn" id="warp-enable-account" data-warp-action="enable-account" hidden disabled>Включить аккаунт</button>
