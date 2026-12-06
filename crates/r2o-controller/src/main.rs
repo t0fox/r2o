@@ -15563,6 +15563,12 @@ struct DirectHttpsChecks {
 
 #[cfg(unix)]
 impl DirectHttpsChecks {
+    fn recovery_pending(&self) -> bool {
+        self.pending
+            .front()
+            .is_some_and(|(target, _)| target.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN)
+    }
+
     fn enqueue(&mut self, target: DirectHttpsTarget, catalog: &Catalog, wall: i64) {
         let now = std::time::Instant::now();
         self.expire(now);
@@ -15612,19 +15618,25 @@ impl DirectHttpsChecks {
         confirm_mark: Option<u32>,
         now: std::time::Instant,
     ) {
-        self.expire(now);
-        if worker.direct_active
-            || !worker.has_capacity()
-            || self
-                .attempted
-                .back()
-                .is_some_and(|(_, at)| now.saturating_duration_since(*at).as_secs() < 1)
-        {
+        if worker.direct_active || !worker.has_capacity() {
             return;
         }
+        self.expire(now);
         let Some((target, _)) = self.pending.front() else {
             return;
         };
+        let recovery = self.recovery_pending();
+        if self
+            .attempted
+            .iter()
+            .rev()
+            .take_while(|(_, at)| now.saturating_duration_since(*at).as_secs() < 1)
+            .any(|(known, _)| {
+                !recovery || known.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN
+            })
+        {
+            return;
+        }
         let mark = if target.initial_plan.is_some() {
             Some(confirm_mark.unwrap_or(0x2d))
         } else {
@@ -16306,9 +16318,8 @@ struct R2oSynProbe {
 #[cfg(unix)]
 fn r2o_initial_has_non_tls_reply(event: &control::R2oTcpExchangeEvent) -> bool {
     // Печатный первый байт вне TLS бывает у HTTP-ответа и у HTML-заглушки.
-    // Это повод измерить прямой HTTPS, а не установить исключение.
-    event.planned
-        && !event.server_hello
+    // Само исполнение плана сверяется отдельно по APPLIED.
+    !event.server_hello
         && event.record_types == 0
         && event.bytes_after_client_hello != 0
         && event.first_record_type.is_ascii_graphic()
@@ -33306,17 +33317,17 @@ impl ControlClient {
                     .unwrap_or_default()
                     .as_secs() as i64;
                 if let Some((_, catalog, _, _)) = discovery.as_ref() {
-                    initial_https_replies.retain(|(flow, deadline)| {
+                    initial_https_replies.retain(|(reply, deadline)| {
                         if now >= *deadline {
                             return false;
                         }
                         let Some(checked) = self.r2o_initial_direct_target(
-                            flow, now, &tcp_hello_names, &syn_probes, catalog,
+                            reply, now, &tcp_hello_names, &syn_probes, catalog,
                         ) else {
                             return true;
                         };
                         println!(
-                            "{} {}: начальный план подтверждён, ответ не похож на TLS; проверяю прямое подключение",
+                            "{} {}: после начальной пробы получен ответ вне TLS; проверяю прямое подключение",
                             checked.host, checked.server
                         );
                         direct_https.enqueue(checked, catalog, dns_wall_now);
@@ -33364,6 +33375,18 @@ impl ControlClient {
                             direct_https.enqueue(checked, catalog, dns_wall_now);
                         }
                     }
+                }
+                if direct_https.recovery_pending()
+                    && let Some(worker) = quic_discovery.as_mut()
+                {
+                    // Приоритетное восстановление может запускаться при заполненной очереди событий.
+                    direct_https.dispatch(
+                        worker,
+                        &measurement_gate,
+                        discovery.as_ref().and_then(|(_, _, _, mark)| *mark),
+                        confirm_mark,
+                        now,
+                    );
                 }
                 if let Some(meta) = &mut meta_traffic {
                     let targets = meta.poll(now, dns_wall_now.max(0) as u64);
@@ -35424,9 +35447,8 @@ impl ControlClient {
                             permit,
                         });
                     }
-                    if (direct_https.pending.front().is_some_and(|(target, _)| {
-                        target.recover_tcp_profile != control::TCP_PROFILE_UNKNOWN
-                    }) || r2o_pending_quic_discovery.is_empty() && stun_pending.is_empty())
+                    if r2o_pending_quic_discovery.is_empty()
+                        && stun_pending.is_empty()
                         && let Some(worker) = quic_discovery.as_mut()
                     {
                         direct_https.dispatch(
@@ -37868,16 +37890,17 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
-                    if event.planned {
-                        // События ответа, ClientHello и APPLIED могут обрабатываться отдельно.
-                        let check_direct = r2o_control_wire() == control::WireProfile::V48
-                            && r2o_initial_has_non_tls_reply(&event);
-                        if check_direct && discovery.is_some() {
-                            if initial_https_replies.len() == 128 {
-                                initial_https_replies.pop_front();
-                            }
-                            initial_https_replies.push_back((event.key, now + R2O_SYN_PROBE_TTL));
+                    // Ответ может прийти до завершения отправки плана и сообщения APPLIED.
+                    if r2o_control_wire() == control::WireProfile::V48
+                        && discovery.is_some()
+                        && r2o_initial_has_non_tls_reply(&event)
+                    {
+                        if initial_https_replies.len() == 128 {
+                            initial_https_replies.pop_front();
                         }
+                        initial_https_replies.push_back((event, now + R2O_SYN_PROBE_TTL));
+                    }
+                    if event.planned {
                         if event.server_hello
                             && let Some(probe) = syn_probes
                                 .iter_mut()
@@ -37916,7 +37939,7 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_SYN {
                     let event = decode_r2o_tcp_syn(&frame)
                         .map_err(|error| format!("событие первого SYN: {error}"))?;
-                    initial_https_replies.retain(|(flow, _)| *flow != event.key);
+                    initial_https_replies.retain(|(reply, _)| reply.key != event.key);
                     if let Some((_, catalog, path, _)) = &mut discovery {
                         let _ = self.r2o_install_syn_probe(
                             &event,
@@ -38705,21 +38728,29 @@ impl ControlClient {
     #[cfg(unix)]
     fn r2o_initial_direct_target(
         &self,
-        flow: &[u8; control::KEY_LEN],
+        reply: &control::R2oTcpExchangeEvent,
         now: std::time::Instant,
         hellos: &R2oTcpHelloCache,
         probes: &[R2oSynProbe],
         catalog: &Catalog,
     ) -> Option<DirectHttpsTarget> {
+        let flow = &reply.key;
         let target = hellos.target_for_tcp_flow(flow, now)?;
         let server = target.endpoint.parse().ok()?;
         let profile = target.tcp_profile();
         if profile == control::TCP_PROFILE_UNKNOWN {
             return None;
         }
-        let temporary = self
-            .r2o_executed_syn_probe(flow, probes)
-            .is_some_and(|probe| !probe.rtc_only && probe.host == target.endpoint);
+        // Ответ может закрыть поток до завершения отложенных посылок.
+        // Подтверждённая установка пробы и признак применения разрешают
+        // отдельную проверку оригинального HTTPS на том же адресе.
+        let temporary = probes.iter().any(|probe| {
+            probe.flow_key == *flow
+                && now < probe.deadline
+                && !probe.rtc_only
+                && probe.host == target.endpoint
+                && (reply.planned || self.r2o_syn_probe_was_applied(probe))
+        });
         if !temporary
             && self
                 .r2o_initial_applied(flow, &target, server, catalog)
@@ -52599,6 +52630,64 @@ mod tests {
         };
         assert_eq!(frame.kind, 0x9000);
         assert_eq!(frame.body, b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn urgent_https_recovery_dispatches_after_an_unrelated_check() {
+        use super::{DirectHttpsChecks, DirectHttpsTarget, R2oNetworkDiscoveryJob};
+        use std::time::{Duration, Instant};
+
+        let server = "192.0.2.10:443".parse().unwrap();
+        let ordinary =
+            DirectHttpsTarget::new("regular.example.com", server, 6, SHAPE_MODERN).unwrap();
+        let mut recovery =
+            DirectHttpsTarget::new("recovery.example.com", server, 6, SHAPE_MODERN).unwrap();
+        recovery.recover_tcp_profile = super::control::TCP_PROFILE_TS;
+        let mut neighbor =
+            DirectHttpsTarget::new("neighbor.example.com", server, 6, SHAPE_MODERN).unwrap();
+        neighbor.recover_tcp_profile = super::control::TCP_PROFILE_TS;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut worker = super::R2oQuicDiscoveryWorker::r2o_new_with_progress(None, None);
+        worker.jobs = Some(sender);
+        let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+        let catalog = Catalog::default();
+        let mut checks = DirectHttpsChecks::default();
+        let now = Instant::now();
+        checks
+            .attempted
+            .push_back((ordinary, now - Duration::from_millis(50)));
+        checks.enqueue(recovery.clone(), &catalog, 0);
+        checks.dispatch(&mut worker, &gate, Some(47), Some(46), now);
+        let R2oNetworkDiscoveryJob::Direct(target, 47, permit) = receiver.try_recv().unwrap()
+        else {
+            panic!("ожидалась прямая HTTPS-проверка");
+        };
+        assert_eq!(target, recovery);
+        drop(permit);
+        worker.direct_active = false;
+        checks.enqueue(recovery, &catalog, 0);
+        assert!(checks.pending.is_empty());
+        checks.enqueue(neighbor.clone(), &catalog, 0);
+        checks.dispatch(
+            &mut worker,
+            &gate,
+            Some(47),
+            Some(46),
+            now + Duration::from_millis(99),
+        );
+        assert!(receiver.try_recv().is_err());
+        checks.dispatch(
+            &mut worker,
+            &gate,
+            Some(47),
+            Some(46),
+            now + Duration::from_secs(1),
+        );
+        let R2oNetworkDiscoveryJob::Direct(target, 47, _) = receiver.try_recv().unwrap() else {
+            panic!("ожидалась проверка соседней цели");
+        };
+        assert_eq!(target, neighbor);
     }
 
     #[cfg(unix)]
@@ -71135,7 +71224,7 @@ group_block_proven: false,
         assert!(!super::r2o_initial_has_non_tls_reply(&event));
         event.first_record_type = b'<';
         event.planned = false;
-        assert!(!super::r2o_initial_has_non_tls_reply(&event));
+        assert!(super::r2o_initial_has_non_tls_reply(&event));
         event.planned = true;
         event.record_types = 1;
         assert!(!super::r2o_initial_has_non_tls_reply(&event));
@@ -71183,6 +71272,14 @@ group_block_proven: false,
             .unwrap();
         let binding = catalog.boxes[0].bindings.iter().next().unwrap();
         let flow = super::r2o_ask_flow_key("192.0.2.1".parse().unwrap(), 49152, endpoint);
+        let mut reply = super::control::R2oTcpExchangeEvent {
+            key: flow,
+            first_record_type: b'H',
+            bytes_after_client_hello: 220,
+            record_types: 0,
+            server_hello: false,
+            planned: true,
+        };
         let mut event = super::control::AppliedEvent {
             key: flow,
             plan_id: u128::from_str_radix(&binding.plan_id, 16)
@@ -71213,7 +71310,7 @@ group_block_proven: false,
         let mut hellos = super::R2oTcpHelloCache::default();
         assert!(
             client
-                .r2o_initial_direct_target(&flow, now, &hellos, &[], &catalog)
+                .r2o_initial_direct_target(&reply, now, &hellos, &[], &catalog)
                 .is_none()
         );
         hellos.note(
@@ -71229,7 +71326,7 @@ group_block_proven: false,
             now,
         );
         let recovery = client
-            .r2o_initial_direct_target(&flow, now, &hellos, &[], &catalog)
+            .r2o_initial_direct_target(&reply, now, &hellos, &[], &catalog)
             .unwrap();
         assert_eq!(recovery.host, target.host);
         assert_eq!(recovery.server, endpoint);
@@ -71259,6 +71356,55 @@ group_block_proven: false,
         assert!(
             client
                 .r2o_initial_applied(&flow, &target, endpoint, &catalog)
+                .is_none()
+        );
+        client.pending_applied_events.clear();
+        let mut probe = super::R2oSynProbe {
+            flow_key: flow,
+            trial_id: [0x12; 16],
+            plan_id: [0x4d; 16],
+            host: endpoint.to_string(),
+            family: 4,
+            port: 49152,
+            shape: 0,
+            candidate: 0,
+            rtc_only: false,
+            deadline: now + super::R2O_SYN_PROBE_TTL,
+            https_server_hello: false,
+        };
+        assert!(
+            client
+                .r2o_initial_direct_target(&reply, now, &hellos, &[], &catalog)
+                .is_none()
+        );
+        assert!(
+            client
+                .r2o_initial_direct_target(
+                    &reply,
+                    now,
+                    &hellos,
+                    std::slice::from_ref(&probe),
+                    &catalog
+                )
+                .is_some()
+        );
+        reply.planned = false;
+        assert!(
+            client
+                .r2o_initial_direct_target(
+                    &reply,
+                    now,
+                    &hellos,
+                    std::slice::from_ref(&probe),
+                    &catalog
+                )
+                .is_none()
+        );
+        reply.planned = true;
+        probe.flow_key[34] ^= 1;
+        assert!(
+            client
+                .r2o_initial_direct_target(&reply, now, &hellos, &[probe], &catalog)
                 .is_none()
         );
     }
