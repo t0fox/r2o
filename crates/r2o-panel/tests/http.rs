@@ -905,6 +905,60 @@ fn live_catalog_revision_reuses_only_catalog_arrays() {
 }
 
 #[test]
+fn ревизия_каталога_следует_за_выбранным_снимком_ipv6() {
+    let temp = TempDir::new();
+    let live4 = temp.file("live4.json");
+    let live6 = temp.file("live6.json");
+    fs::write(
+        &live4,
+        json!({"linked":true,"boxes":[],"groups":[],"searches":[],"targets":0}).to_string(),
+    )
+    .unwrap();
+    let write_extra = |box_id| {
+        fs::write(
+            &live6,
+            json!({
+                "linked": true,
+                "boxes": [{"id": box_id}],
+                "groups": [{"suffix": "ipv6.example"}],
+                "searches": [{"target": "v6.example", "family": 6}],
+                "targets": 1,
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    write_extra("before");
+    let mut config = Config::default();
+    config.live_path = live4;
+    config.live_extra_paths = vec![live6.clone()];
+    config.engine_pid_path = temp.file("engine.pid");
+    config.controller_pid_path = temp.file("controller.pid");
+    let get = |query: &str| {
+        let (_, _, body) = request(
+            &config,
+            &format!("GET /api/status{query} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let before = get("");
+    assert_eq!(before["knowledge"]["boxes"][0]["id"], "before");
+    write_extra("after");
+    let revision = before["catalog_revision"].as_str().unwrap();
+    let after = get(&format!("?catalog_revision={revision}"));
+    assert_eq!(after["catalog_unchanged"], false);
+    assert_eq!(after["knowledge"]["boxes"][0]["id"], "after");
+    assert_eq!(after["knowledge"]["groups"][0]["suffix"], "ipv6.example");
+    assert_eq!(after["knowledge"]["searches"][0]["target"], "v6.example");
+
+    let new_revision = after["catalog_revision"].as_str().unwrap();
+    let reused = get(&format!("?catalog_revision={new_revision}"));
+    assert_eq!(reused["catalog_unchanged"], true);
+    assert_eq!(reused["knowledge"]["boxes"], Value::Null);
+    assert_eq!(reused["knowledge"]["searches"][0]["target"], "v6.example");
+}
+
+#[test]
 fn status_merges_independent_controller_live_snapshots() {
     let temp = TempDir::new();
     let live4 = temp.file("live4.json");

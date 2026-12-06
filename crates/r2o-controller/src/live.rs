@@ -491,6 +491,16 @@ pub fn snapshot_with_areas_and_dns(
         let object = value
             .as_object_mut()
             .ok_or_else(|| CatalogError::new("serialized live box is not an object"))?;
+        if let Some(bindings) = object.get_mut("bindings").and_then(Value::as_array_mut) {
+            let previous = bindings.len();
+            // При откате эти результаты остаются в файле, но движок не применяет такие привязки.
+            bindings
+                .retain(|binding| !matches!(binding["kind"].as_str(), Some("initial" | "direct")));
+            if previous != 0 && bindings.is_empty() {
+                continue;
+            }
+            targets += bindings.len() as u64;
+        }
         for key in ["created", "updated"] {
             if let Some(timestamp) = object.get(key) {
                 let timestamp = c_live_time(timestamp);
@@ -597,7 +607,6 @@ pub fn snapshot_with_areas_and_dns(
                 binding.insert("recheck".into(), Value::Bool(recheck));
             }
         }
-        targets += record.bindings.len() as u64;
         object.insert("signals".into(), Value::Array(signals));
         boxes.push(value);
     }
@@ -2049,6 +2058,50 @@ mod tests {
         assert_eq!(stored["plans_without_history"], 1);
         assert_eq!(stored["recipe_supported"], true);
         assert!(stored["outcomes"].is_null());
+    }
+
+    #[test]
+    fn снимок_коробок_скрывает_привязки_нового_формата_сохраняя_каталог() {
+        let binding = |kind: &str| Binding {
+            kind: kind.into(),
+            target: "fixture.example".into(),
+            family: 4,
+            ..Binding::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![
+                BoxRecord {
+                    id: "mixed".into(),
+                    bindings: vec![binding("initial"), binding("name"), binding("addr")],
+                    ..BoxRecord::default()
+                },
+                BoxRecord {
+                    id: "earlier-direct-checks".into(),
+                    bindings: vec![binding("direct")],
+                    ..BoxRecord::default()
+                },
+            ],
+            ..Catalog::default()
+        };
+        let view = snapshot(
+            &catalog,
+            Path::new("catalog.json"),
+            &HashSet::new(),
+            Vec::new(),
+            json!({}),
+            DiscoveryStatus::default(),
+        )
+        .unwrap();
+
+        let boxes = view["boxes"].as_array().unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0]["id"], "mixed");
+        assert_eq!(boxes[0]["bindings"].as_array().unwrap().len(), 2);
+        assert_eq!(boxes[0]["bindings"][0]["kind"], "name");
+        assert_eq!(boxes[0]["bindings"][1]["kind"], "addr");
+        assert_eq!(view["targets"], 2);
+        assert_eq!(catalog.boxes[0].bindings[0].kind, "initial");
+        assert_eq!(catalog.boxes[1].bindings[0].kind, "direct");
     }
 
     #[test]

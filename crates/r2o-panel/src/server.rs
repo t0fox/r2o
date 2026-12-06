@@ -1036,7 +1036,7 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
 
 fn api_status(config: &Config, query: &str) -> Response {
     let live_bytes = read_regular_file(&config.live_path, LIVE_STATUS_MAX).ok();
-    let live_revision = live_bytes.as_deref().and_then(catalog_revision);
+    let mut live_revision = live_bytes.as_deref().and_then(catalog_revision);
     let mut live = live_bytes
         .as_deref()
         .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
@@ -1061,7 +1061,10 @@ fn api_status(config: &Config, query: &str) -> Response {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
     for path in &config.live_extra_paths {
-        let Some(mut extra) = read_json_object(path, BODY_MAX) else {
+        let Ok(extra_bytes) = read_regular_file(path, BODY_MAX) else {
+            continue;
+        };
+        let Ok(mut extra @ Value::Object(_)) = serde_json::from_slice::<Value>(&extra_bytes) else {
             continue;
         };
         let extra_mtime = fs::metadata(path)
@@ -1080,8 +1083,22 @@ fn api_status(config: &Config, query: &str) -> Response {
         });
         if extra_fresh && extra.get("linked").and_then(Value::as_bool) == Some(true) {
             if let Some(live) = &mut live {
+                let use_extra_catalog = extra["confirms"].as_u64().unwrap_or(0)
+                    > live["confirms"].as_u64().unwrap_or(0)
+                    || extra["targets"].as_u64().unwrap_or(0)
+                        > live["targets"].as_u64().unwrap_or(0);
+                if use_extra_catalog {
+                    // Если массивы взяты из разных файлов, пока не используем общую ревизию.
+                    live_revision = if extra.get("boxes").is_some() && extra.get("groups").is_some()
+                    {
+                        catalog_revision(&extra_bytes)
+                    } else {
+                        None
+                    };
+                }
+                drop(extra_bytes);
                 normalize_dns_profiles(&mut extra);
-                merge_live_snapshot(live, &extra);
+                merge_live_snapshot(live, &extra, use_extra_catalog);
             }
         }
     }
@@ -1173,7 +1190,7 @@ fn api_status(config: &Config, query: &str) -> Response {
     json_response(200, &result)
 }
 
-fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
+fn merge_live_snapshot(primary: &mut Value, extra: &Value, use_extra_catalog: bool) {
     let primary_has_searches = primary
         .get("searches")
         .and_then(Value::as_array)
@@ -1326,11 +1343,7 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
         }
     }
 
-    let primary_confirms = primary["confirms"].as_u64().unwrap_or(0);
-    let extra_confirms = extra["confirms"].as_u64().unwrap_or(0);
-    let primary_targets = primary["targets"].as_u64().unwrap_or(0);
-    let extra_targets = extra["targets"].as_u64().unwrap_or(0);
-    if extra_confirms > primary_confirms || extra_targets > primary_targets {
+    if use_extra_catalog {
         for key in ["boxes", "groups", "targets"] {
             if let Some(value) = extra.get(key) {
                 primary[key] = value.clone();
