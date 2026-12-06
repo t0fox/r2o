@@ -7,7 +7,7 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -271,15 +271,24 @@ impl Reply {
                 .transpose()?
                 .unwrap_or_default(),
             endpoint: peer.endpoint.as_ref().and_then(|endpoint| {
-                [endpoint.v4.as_deref(), endpoint.v6.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|value| value.parse().ok())
+                parse_endpoint(endpoint.v4.as_deref())
+                    .filter(SocketAddr::is_ipv4)
+                    .or_else(|| parse_endpoint(endpoint.v6.as_deref()).filter(SocketAddr::is_ipv6))
             }),
         };
         account.validate()?;
         Ok(account)
     }
+}
+
+fn parse_endpoint(value: Option<&str>) -> Option<SocketAddr> {
+    let value = value?;
+    value.parse().ok().or_else(|| {
+        value
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip, 0))
+    })
 }
 
 fn decode<const N: usize>(value: &str) -> io::Result<[u8; N]> {

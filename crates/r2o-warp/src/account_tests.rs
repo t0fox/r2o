@@ -26,7 +26,7 @@ fn registration_recovers_failed_enable_and_revokes_locally() {
     let fixture = thread::spawn(move || {
         let created = json!({
             "id": "test-device", "token": "token-from-fixture", "config": {
-                "peers": [{"public_key": STANDARD.encode([23; 32]), "endpoint": {"v4": "", "v6": "future-format"}}],
+                "peers": [{"public_key": STANDARD.encode([23; 32]), "endpoint": {"v4": "162.159.192.10:0", "v6": "2606:4700:100::10"}}],
                 "interface": {"addresses": {"v4": "172.16.0.5/32", "v6": "2606:4700:110::9/128"}},
                 "client_id": "AQID"
             }
@@ -89,7 +89,7 @@ fn registration_recovers_failed_enable_and_revokes_locally() {
     let saved = Account::load(&dir.0).unwrap();
     assert_eq!(saved.id, "test-device");
     assert_eq!(saved.reserved, [1, 2, 3]);
-    assert!(saved.endpoint.is_none());
+    assert_eq!(saved.endpoint, Some("162.159.192.10:0".parse().unwrap()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

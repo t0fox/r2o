@@ -29,6 +29,25 @@ const SCAN_LIMIT: Duration = Duration::from_secs(90);
 const CATALOG_TTL: u64 = 7 * 24 * 60 * 60;
 const MAX_CATALOG: u64 = 128 * 1024;
 const WG_PORTS: [u16; 4] = [2408, 500, 1701, 4500];
+const WG_ALTERNATE_PORT: u16 = 854;
+const WG_NETWORKS_V4: [[u8; 3]; 15] = [
+    [8, 6, 112],
+    [8, 47, 69],
+    [188, 114, 96],
+    [188, 114, 97],
+    [162, 159, 192],
+    [188, 114, 98],
+    [188, 114, 99],
+    [8, 34, 70],
+    [8, 34, 146],
+    [8, 35, 211],
+    [8, 39, 125],
+    [8, 39, 204],
+    [8, 39, 214],
+    [162, 159, 195],
+    [162, 159, 193],
+];
+const WG_NETWORKS_V6: [u16; 3] = [0xd0, 0xd1, 0x100];
 const MASQUE_PORTS: [u16; 7] = [443, 500, 1701, 4500, 4443, 8443, 8095];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
@@ -353,33 +372,32 @@ fn candidates(
     {
         push(row.endpoint.address);
     }
-    if let Some(address) = account.endpoint() {
-        push(address);
+    if let Some(mut address) = account.endpoint() {
+        if address.port() == 0 {
+            for port in WG_PORTS {
+                address.set_port(port);
+                push(address);
+            }
+        } else {
+            push(address);
+        }
     }
-    let ports: &[u16] = if protocol.masque().is_some() {
-        &MASQUE_PORTS
-    } else {
-        &WG_PORTS
-    };
-    let (blocks, prefixes): (&[u8], &[u16]) = if protocol.masque().is_some() {
-        (&[198, 199], &[0x103, 0x104])
-    } else {
-        (&[192, 193], &[0x100])
-    };
-    for &port in ports {
+    if protocol.masque().is_none() {
+        wireguard_candidates(account.ipv6().is_some(), push)?;
+        return Ok(result);
+    }
+
+    let (blocks, prefixes): (&[u8], &[u16]) = (&[198, 199], &[0x103, 0x104]);
+    for port in MASQUE_PORTS {
         if protocol == Protocol::MasqueH3 {
             for host in [1, 2] {
                 push((Ipv4Addr::new(162, 159, 198, host), port).into());
             }
-        } else if protocol == Protocol::MasqueH2 {
+        } else {
             for host in [2, 1] {
                 for &block in blocks {
                     push((Ipv4Addr::new(162, 159, block, host), port).into());
                 }
-            }
-        } else {
-            for &block in blocks {
-                push((Ipv4Addr::new(162, 159, block, 1), port).into());
             }
         }
         if account.ipv6().is_some() && protocol == Protocol::MasqueH3 {
@@ -403,7 +421,7 @@ fn candidates(
     for (index, sample) in random.as_chunks::<2>().0.iter().enumerate() {
         let host = 1 + sample[0] % 254;
         let block = blocks[index % blocks.len()];
-        let port = ports[index % ports.len()];
+        let port = MASQUE_PORTS[index % MASQUE_PORTS.len()];
         if protocol != Protocol::MasqueH3 {
             push((Ipv4Addr::new(162, 159, block, host), port).into());
         }
@@ -421,6 +439,39 @@ fn candidates(
     Ok(result)
 }
 
+fn wireguard_candidates(ipv6: bool, mut push: impl FnMut(SocketAddr)) -> io::Result<()> {
+    let mut random = [0; WG_NETWORKS_V4.len()];
+    if !r2o_core::random::fill_exact(&mut random) {
+        return Err(io::Error::other("источник случайных чисел недоступен"));
+    }
+    // Сначала проверяем разные сети, затем меняем адрес и порт внутри каждой сети.
+    for [a, b, c] in WG_NETWORKS_V4 {
+        push((Ipv4Addr::new(a, b, c, 1), WG_PORTS[0]).into());
+    }
+    if ipv6 {
+        for prefix in WG_NETWORKS_V6 {
+            for port in [WG_PORTS[0], WG_ALTERNATE_PORT] {
+                push(
+                    (
+                        std::net::Ipv6Addr::new(0x2606, 0x4700, prefix, 0, 0, 0, 0, 1),
+                        port,
+                    )
+                        .into(),
+                );
+            }
+        }
+    }
+    for port in [WG_ALTERNATE_PORT, WG_PORTS[1], WG_PORTS[2], WG_PORTS[3]] {
+        for [a, b, c] in WG_NETWORKS_V4.into_iter().take(4) {
+            push((Ipv4Addr::new(a, b, c, 1), port).into());
+        }
+    }
+    for ([a, b, c], sample) in WG_NETWORKS_V4.into_iter().zip(random) {
+        push((Ipv4Addr::new(a, b, c, 2 + sample % 253), WG_PORTS[0]).into());
+    }
+    Ok(())
+}
+
 fn catalog_name(protocol: Protocol) -> &'static str {
     if protocol.masque().is_some() {
         "endpoints-masque.json"
@@ -436,16 +487,27 @@ pub(crate) fn validate_endpoint(protocol: Protocol, address: SocketAddr) -> io::
             matches!(ip.octets(), [162, 159, 198, 1 | 2])
         }
         IpAddr::V4(ip) if masque => matches!(ip.octets(), [162, 159, 198 | 199, 1..=254]),
-        IpAddr::V4(ip) => matches!(ip.octets(), [162, 159, 192 | 193, 1..=254]),
+        IpAddr::V4(ip) => {
+            let [a, b, c, host] = ip.octets();
+            (1..=254).contains(&host) && WG_NETWORKS_V4.contains(&[a, b, c])
+        }
         IpAddr::V6(ip) if protocol == Protocol::MasqueH3 => matches!(
             ip.segments(),
             [0x2606, 0x4700, 0x103 | 0x104, 0, 0, 0, 0, 1 | 2]
         ),
         IpAddr::V6(ip) if masque => matches!(ip.segments()[..3], [0x2606, 0x4700, 0x103 | 0x104]),
-        IpAddr::V6(ip) => ip.segments()[..3] == [0x2606, 0x4700, 0x100],
+        IpAddr::V6(ip) => {
+            let [a, b, c, ..] = ip.segments();
+            [a, b] == [0x2606, 0x4700] && WG_NETWORKS_V6.contains(&c)
+        }
     };
-    let ports: &[u16] = if masque { &MASQUE_PORTS } else { &WG_PORTS };
-    if !allowed_ip || !ports.contains(&address.port()) {
+    let port = address.port();
+    let allowed_port = if masque {
+        MASQUE_PORTS.contains(&port)
+    } else {
+        WG_PORTS.contains(&port) || port == WG_ALTERNATE_PORT
+    };
+    if !allowed_ip || !allowed_port {
         return Err(invalid("endpoint находится вне диапазонов Cloudflare WARP"));
     }
     Ok(())
@@ -596,6 +658,44 @@ mod tests {
     fn account() -> Account {
         let peer = boringtun::x25519::PublicKey::from([2; 32]);
         Account::Wireguard(crate::account::Account::fixture([1; 32], peer))
+    }
+
+    #[test]
+    fn registration_addresses_with_port_zero_are_tried_first_for_both_wireguard_modes() {
+        for host in ["162.159.192.10:0", "[2606:4700:100::10]:0"] {
+            let host: SocketAddr = host.parse().unwrap();
+            let Account::Wireguard(mut account) = account() else {
+                unreachable!();
+            };
+            account.endpoint = Some(host);
+            let account = Account::Wireguard(account);
+            for protocol in [Protocol::Wireguard, Protocol::AmneziaWg] {
+                let rows = candidates(&account, protocol, &Catalog::default(), None).unwrap();
+                for (row, port) in rows[..WG_PORTS.len()].iter().zip(WG_PORTS) {
+                    assert_eq!(row.address, SocketAddr::new(host.ip(), port));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wireguard_search_samples_reserve_networks_and_alternate_port() {
+        let account = account();
+        let rows = candidates(&account, Protocol::Wireguard, &Catalog::default(), None).unwrap();
+        let addresses = |address: &str| {
+            rows.iter()
+                .any(|row| row.address == address.parse::<SocketAddr>().unwrap())
+        };
+        assert!(rows.len() <= MAX_TARGETS);
+        assert!(addresses("8.6.112.1:2408"));
+        assert!(addresses("188.114.96.1:854"));
+        assert!(addresses("188.114.99.1:2408"));
+        assert!(
+            validate_endpoint(Protocol::Wireguard, "188.114.100.1:2408".parse().unwrap()).is_err()
+        );
+        assert!(
+            validate_endpoint(Protocol::MasqueH3, "188.114.96.1:2408".parse().unwrap()).is_err()
+        );
     }
 
     #[test]
