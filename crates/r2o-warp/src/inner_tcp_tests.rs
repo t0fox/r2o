@@ -1,4 +1,4 @@
-use super::{HOST, Probe};
+use super::{HOST, Probe, probe_addresses};
 use crate::{MTU, Protocol, masque, transport};
 use bytes::Bytes;
 use rustls::client::danger::HandshakeSignatureValid;
@@ -30,6 +30,26 @@ fn https_metadata_uses_another_address_if_first_is_unreachable() {
     probe_fixture(
         "192.0.2.45".parse().unwrap(),
         Some("192.0.2.46".parse().unwrap()),
+    );
+}
+
+#[test]
+fn metadata_keeps_ipv4_after_many_ipv6_addresses_and_dns_policy_replies() {
+    let public_v4: SocketAddr = "192.0.2.45:443".parse().unwrap();
+    let addresses = (1..=10).map(|id| format!("[2001:db8:2::{id}]:443").parse().unwrap());
+    let result = probe_addresses(addresses.chain([
+        "0.0.0.0:443".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+        public_v4,
+        public_v4,
+    ]));
+    assert_eq!(
+        result,
+        [
+            public_v4,
+            "[2001:db8:2::1]:443".parse().unwrap(),
+            "[2001:db8:2::2]:443".parse().unwrap()
+        ]
     );
 }
 

@@ -39,15 +39,7 @@ pub(crate) struct Colo {
 impl Probe {
     pub fn new() -> io::Result<Self> {
         // Используем системный резолвер шлюза для выбора адреса. HTTPS идёт через туннель.
-        let mut addresses = (HOST, 443)
-            .to_socket_addrs()?
-            .filter(|address| {
-                let ip = address.ip();
-                !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
-            })
-            .take(8)
-            .collect::<Vec<_>>();
-        addresses.sort_by_key(SocketAddr::is_ipv6);
+        let addresses = probe_addresses((HOST, 443).to_socket_addrs()?);
         if addresses.is_empty() {
             return Err(io::Error::other(
                 "DNS-политика или пустой ответ для сервиса проверки WARP",
@@ -213,6 +205,30 @@ impl Probe {
         stream.flush()?;
         Ok(stream)
     }
+}
+
+fn probe_addresses(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut addresses = Vec::with_capacity(4);
+    let mut per_family = [0; 2];
+    for address in addrs {
+        let ip = address.ip();
+        let count = &mut per_family[usize::from(address.is_ipv6())];
+        if *count == 2
+            || ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || addresses.contains(&address)
+        {
+            continue;
+        }
+        addresses.push(address);
+        *count += 1;
+        if addresses.len() == 4 {
+            break;
+        }
+    }
+    addresses.sort_by_key(SocketAddr::is_ipv6);
+    addresses
 }
 
 fn valid_upper(value: &str, n: usize) -> bool {
