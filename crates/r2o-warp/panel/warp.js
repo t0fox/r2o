@@ -434,12 +434,16 @@ class GamePanel {
         });
         break;
       }
-      case "lists":
-        meta.textContent = this.settings.lists.length + " списков · "
-          + this.settings.lists.reduce((sum, item) => sum + item.entries.length, 0) + " записей";
-        rows.replaceChildren(...this.settings.lists.filter(list => this.matches(query, list.title, ...list.entries))
+      case "lists": {
+        const lists = this.settings.lists;
+        meta.hidden = !lists.length;
+        this.$("warp-lists-search").parentElement.hidden = !lists.length;
+        meta.textContent = lists.length + " списков · "
+          + lists.reduce((sum, item) => sum + item.entries.length, 0) + " записей";
+        rows.replaceChildren(...lists.filter(list => this.matches(query, list.title, ...list.entries))
           .map(list => this.listRow(list)));
         break;
+      }
     }
     if (!rows.firstElementChild) rows.append(create(this.doc, "p", query ? "По вашему запросу ничего не найдено."
       : { games: "Обновите списки, чтобы загрузить игровые профили.", devices: "Устройства появятся автоматически, когда их увидит роутер.", lists: "Добавьте свой список адресов или доменов." }[group]));
@@ -449,7 +453,7 @@ class GamePanel {
     const row = create(this.doc, "article");
     row.className = "warp-game-entry";
     const head = create(this.doc, "div");
-    head.className = "warp-card-head";
+    head.className = "warp-game-entry-head";
     const name = create(this.doc, "span");
     name.className = "warp-game-label";
     name.append(gameIcon(this.doc, icon), create(this.doc, "strong", title));
@@ -495,7 +499,7 @@ class GamePanel {
   }
 
   deviceRow(device, profiles) {
-    const { row, head, name } = this.row(device.name || device.mac, "device");
+    const { row, name } = this.row(device.name || device.mac, "device");
     row.dataset.mac = device.mac;
     const details = create(this.doc, "span", [device.name && device.mac, device.interface, ...device.addresses].filter(Boolean).join(" · "));
     details.className = "warp-game-tag";
@@ -524,17 +528,19 @@ class GamePanel {
       if (select.value === "profiles") replacement.querySelector("details").open = true;
       replacement.querySelector("select").focus();
     };
-    head.append(select);
     const effective = stored?.mode === "profiles" ? stored.profiles : !stored ? this.settings.selected : [];
     const active = create(this.doc, "p");
     active.className = "warp-secondary";
     active.toggleAttribute("data-warp-inherited", !stored);
+    active.hidden = stored?.mode === "direct" || stored?.mode === "all";
     const showActive = () => {
-      if (stored?.mode === "direct" || stored?.mode === "all") active.textContent = deviceModes[stored.mode];
-      else active.textContent = this.profileSummary(effective, profiles);
+      active.textContent = this.profileSummary(effective, profiles);
     };
     showActive();
-    row.append(active);
+    const controls = create(this.doc, "div");
+    controls.className = "warp-device-controls";
+    controls.append(select, active);
+    row.append(controls);
     if (stored?.mode === "profiles") {
       const folder = create(this.doc, "details");
       const summary = create(this.doc, "summary", "Выбрать профили устройства");
