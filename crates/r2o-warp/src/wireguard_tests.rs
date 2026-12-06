@@ -10,7 +10,7 @@ const PACKETS: usize = 8192;
 const BATCH: usize = 8;
 const SIZE: usize = 1200;
 
-fn echo(protocol: Protocol, count: usize) {
+fn echo(protocol: Protocol, count: usize, path: DirectPath) {
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let endpoint = peer.local_addr().unwrap();
@@ -25,6 +25,14 @@ fn echo(protocol: Protocol, count: usize) {
         let mut data = [0; MTU];
         let mut done = 0;
         let mut junk = 0;
+        if path == DirectPath::System {
+            let (len, _) = peer.recv_from(&mut input).unwrap();
+            assert_eq!(&input[2..len], WARP_PREAMBLE);
+            for _ in 0..6 {
+                let (len, _) = peer.recv_from(&mut input).unwrap();
+                assert!((10..=50).contains(&len));
+            }
+        }
         while done < count {
             let (len, from) = peer.recv_from(&mut input).unwrap();
             let wire = &mut input[..len];
@@ -58,7 +66,7 @@ fn echo(protocol: Protocol, count: usize) {
         }
         junk
     });
-    let mut tunnel = Wireguard::open(&account, endpoint, protocol).unwrap();
+    let mut tunnel = Wireguard::open(&account, endpoint, protocol, path).unwrap();
     let handshake = tunnel
         .handshake(Instant::now() + Duration::from_secs(1))
         .unwrap();
@@ -107,12 +115,17 @@ fn echo(protocol: Protocol, count: usize) {
 
 #[test]
 fn wireguard_authenticated_loopback() {
-    echo(Protocol::Wireguard, PACKETS);
+    echo(Protocol::Wireguard, PACKETS, DirectPath::Marked);
 }
 
 #[test]
 fn amnezia_wireguard_sends_junk_and_transfers_data() {
-    echo(Protocol::AmneziaWg, 128);
+    echo(Protocol::AmneziaWg, 128, DirectPath::Marked);
+}
+
+#[test]
+fn direct_warp_preamble_preserves_wireguard_handshake_and_transit() {
+    echo(Protocol::Wireguard, 128, DirectPath::System);
 }
 
 fn check_retransmission(protocol: Protocol, challenge: bool) {
@@ -186,7 +199,7 @@ fn check_retransmission(protocol: Protocol, challenge: bool) {
             }
         }
     });
-    let mut tunnel = Wireguard::open(&account, endpoint, protocol).unwrap();
+    let mut tunnel = Wireguard::open(&account, endpoint, protocol, DirectPath::Marked).unwrap();
     let elapsed = tunnel.handshake(Instant::now() + HANDSHAKE_BUDGET).unwrap();
     assert!(elapsed >= RETRY_AFTER);
     tunnel.write(&payload).unwrap();
@@ -237,7 +250,8 @@ fn invalid_response_does_not_confirm_handshake() {
         peer.send_to(&counterfeit, client).unwrap();
         thread::sleep(Duration::from_millis(120));
     });
-    let mut tunnel = Wireguard::open(&account, address, Protocol::Wireguard).unwrap();
+    let mut tunnel =
+        Wireguard::open(&account, address, Protocol::Wireguard, DirectPath::Marked).unwrap();
     assert_eq!(
         tunnel
             .handshake(Instant::now() + Duration::from_millis(100))
@@ -262,5 +276,5 @@ fn invalid_response_does_not_confirm_handshake() {
 #[test]
 #[ignore = "длительный замер для изолированного стенда"]
 fn wireguard_loopback_soak() {
-    echo(Protocol::Wireguard, 131_072);
+    echo(Protocol::Wireguard, 131_072, DirectPath::Marked);
 }

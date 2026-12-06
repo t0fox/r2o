@@ -30,6 +30,7 @@ const HEARTBEAT: Duration = Duration::from_secs(3);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(9);
 const DOMAIN_REFRESH: Duration = Duration::from_secs(60);
 const NO_FOREIGN_EXIT: &str = "подтверждённый зарубежный выход WARP не найден";
+const NO_FOREIGN_EDGE: &str = "зарубежный узел для прямого подключения WARP не найден";
 
 #[derive(Serialize)]
 struct Status<'a> {
@@ -45,6 +46,7 @@ struct Status<'a> {
     exit: Option<&'a ObservedExit>,
     exit_ipv6: Option<&'a ObservedExit>,
     node: Option<&'a str>,
+    node_city: Option<&'a str>,
     node_country: Option<&'a str>,
     rx_bps: u64,
     tx_bps: u64,
@@ -67,6 +69,7 @@ impl<'a> Status<'a> {
             exit: None,
             exit_ipv6: None,
             node: None,
+            node_city: None,
             node_country: None,
             rx_bps: 0,
             tx_bps: 0,
@@ -111,15 +114,12 @@ pub(crate) fn run(
         exit_policy,
         operation,
     );
-    status.phase = if result
-        .as_ref()
-        .is_err_and(|error| error.to_string() == NO_FOREIGN_EXIT)
-    {
-        "foreign-unavailable"
-    } else {
-        "stopped"
-    };
     status.error = result.as_ref().err().map(ToString::to_string);
+    status.phase = match status.error.as_deref() {
+        Some(NO_FOREIGN_EXIT) => "foreign-unavailable",
+        Some(NO_FOREIGN_EDGE) => "foreign-edge-unavailable",
+        _ => "stopped",
+    };
     status.write(dir)?;
     result
 }
@@ -139,7 +139,7 @@ fn supervise(
         Account::load(dir, protocol)?
     };
     let automatic = automatic && protocol.masque().is_none();
-    let strict = exit_policy == ExitPolicy::Foreign;
+    let strict = exit_policy != ExitPolicy::Any;
     let routing = Routing::load_or_default(dir)?;
     linux::check(&routing)?;
     let mut selection = Selection::new(routing, LiveGames::new(dir)?);
@@ -158,7 +158,8 @@ fn supervise(
             }
         };
         let previous = lost.take();
-        let probe_carrier = automatic && (direct.is_empty() || previous.is_some());
+        let probe_carrier =
+            automatic && exit_policy.allows_carrier() && (direct.is_empty() || previous.is_some());
         let mut last_error = None;
         for discover in [false, true]
             .into_iter()
@@ -177,6 +178,7 @@ fn supervise(
                     )?;
                     if !found
                         && automatic
+                        && exit_policy.allows_carrier()
                         && !operation.stopped()
                         && let Err(error) = scan::find_carrier(
                             dir,
@@ -190,8 +192,9 @@ fn supervise(
                         eprintln!("r2o-warp: не удалось проверить запасной путь: {error}");
                     }
                 }
-                let mut candidates = scan::foreign_direct(dir, &account, protocol, preferred)?;
-                if automatic {
+                let mut candidates =
+                    scan::foreign_direct(dir, &account, protocol, preferred, exit_policy)?;
+                if automatic && exit_policy.allows_carrier() {
                     candidates.extend(
                         scan::carrier_routes(dir, &account, protocol, None, exit_policy)
                             .unwrap_or_default()
@@ -287,7 +290,13 @@ fn supervise(
             }
         }
         if strict && !operation.stopped() {
-            return Err(io::Error::other(NO_FOREIGN_EXIT));
+            return Err(io::Error::other(
+                if exit_policy == ExitPolicy::ForeignEdge {
+                    NO_FOREIGN_EDGE
+                } else {
+                    NO_FOREIGN_EXIT
+                },
+            ));
         }
         if let Some(error) = last_error {
             recovering(dir, protocol, via_masque, error)?;
@@ -365,7 +374,13 @@ fn session(
             endpoint.protocol,
             carrier,
         ),
-        None => Tunnel::open(account, endpoint.address, endpoint.protocol, name),
+        None => Tunnel::open(
+            account,
+            endpoint.address,
+            endpoint.protocol,
+            name,
+            exit_policy.direct_path(),
+        ),
     }
     .map_err(SessionError::Probe)?;
     let result = tunnel.handshake(Instant::now() + Tunnel::HANDSHAKE_BUDGET);
@@ -409,15 +424,19 @@ fn session(
             .flatten()
     };
     let exit = observe(&mut tunnel, false);
-    if !exit_policy.accepts(exit.as_ref()) && !operation.stopped() {
-        return Err(SessionError::Probe(io::Error::other(
-            "узел не подтвердил зарубежную страну выхода IPv4",
-        )));
+    let node_country = Some(meta.colo.cca2.as_str());
+    if !exit_policy.accepts(exit.as_ref(), node_country) && !operation.stopped() {
+        let reason = if exit_policy == ExitPolicy::ForeignEdge {
+            "не подтверждена зарубежная площадка Cloudflare"
+        } else {
+            "узел не подтвердил зарубежную страну выхода IPv4"
+        };
+        return Err(SessionError::Probe(io::Error::other(reason)));
     }
     let exit_ipv6 = account.ipv6().and_then(|_| observe(&mut tunnel, true));
     let ipv6 = account
         .ipv6()
-        .filter(|_| exit_ipv6.is_some() && exit_policy.accepts(exit_ipv6.as_ref()));
+        .filter(|_| exit_ipv6.is_some() && exit_policy.accepts(exit_ipv6.as_ref(), node_country));
     if operation.stopped() {
         return Ok(());
     }
@@ -430,6 +449,7 @@ fn session(
     status.exit = exit.as_ref();
     status.exit_ipv6 = ipv6.and(exit_ipv6.as_ref());
     status.node = Some(&meta.colo.iata);
+    status.node_city = Some(&meta.colo.city);
     status.node_country = Some(&meta.colo.cca2);
     tunnel.enable_readiness().map_err(SessionError::Routing)?;
     selection.poll().map_err(SessionError::Routing)?;

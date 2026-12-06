@@ -3,11 +3,11 @@ use crate::{
     echo::Echo,
     invalid,
     masque::ServerName,
-    measure::{ObservedExit, Probe},
+    measure::{ObservedExit, Probe, iso_country},
     operation::Operation,
     state,
     transport::{Account, Tunnel},
-    wireguard::HandshakeDiagnostics,
+    wireguard::{DirectPath, HandshakeDiagnostics},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -29,6 +29,7 @@ const ENOUGH_CONFIRMED: usize = 6;
 const SCAN_LIMIT: Duration = Duration::from_secs(90);
 const AUTO_DIRECT_LIMIT: Duration = Duration::from_secs(12);
 const FOREIGN_DIRECT_LIMIT: Duration = Duration::from_secs(30);
+const FOREIGN_EDGE_LIMIT: Duration = Duration::from_secs(75);
 const AUTO_DIRECT_TARGETS: usize = 12;
 const CATALOG_TTL: u64 = 7 * 24 * 60 * 60;
 const MAX_CATALOG: u64 = 128 * 1024;
@@ -60,11 +61,33 @@ const MASQUE_PORTS: [u16; 7] = [443, 500, 1701, 4500, 4443, 8443, 8095];
 pub(crate) enum ExitPolicy {
     Any,
     Foreign,
+    ForeignEdge,
 }
 
 impl ExitPolicy {
-    pub fn accepts(self, exit: Option<&ObservedExit>) -> bool {
-        self == Self::Any || exit.is_some_and(ObservedExit::is_foreign)
+    pub fn accepts(self, exit: Option<&ObservedExit>, node_country: Option<&str>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Foreign => exit.is_some_and(ObservedExit::is_foreign),
+            Self::ForeignEdge => node_country.is_some_and(|code| code != "RU" && iso_country(code)),
+        }
+    }
+
+    pub fn allows_carrier(self) -> bool {
+        self != Self::ForeignEdge
+    }
+
+    pub fn direct_path(self) -> DirectPath {
+        if self == Self::ForeignEdge {
+            // Системный маршрут позволяет R2O обработать UDP к зарубежному узлу.
+            DirectPath::System
+        } else {
+            DirectPath::Marked
+        }
+    }
+
+    fn accepts_row(self, row: &ResultRow) -> bool {
+        self.accepts(row.exit.as_ref(), row.node_country.as_deref())
     }
 }
 
@@ -163,6 +186,8 @@ struct ScanStatus<'a> {
     parallel: usize,
     elapsed_ms: u64,
     foreign_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    foreign_edge_only: bool,
     rows: &'a [ResultRow],
 }
 
@@ -186,7 +211,7 @@ pub(crate) fn run(
         None => candidates(&account, protocol, &catalog, None)?,
     };
     if quick {
-        let limit = if exit_policy == ExitPolicy::Foreign {
+        let limit = if exit_policy != ExitPolicy::Any {
             16
         } else {
             AUTO_DIRECT_TARGETS
@@ -195,13 +220,19 @@ pub(crate) fn run(
         candidates.truncate(limit);
     }
     let total = candidates.len();
-    let parallel = parallelism(total);
+    // Сессии с одним ключом могут перехватить ответы друг у друга.
+    let (parallel, enough) = if exit_policy == ExitPolicy::ForeignEdge {
+        (1, 1)
+    } else {
+        (parallelism(total), ENOUGH_CONFIRMED)
+    };
     let mut current = Vec::with_capacity(total);
     let probe = Probe::new()?;
     let queue = Mutex::new(VecDeque::from(candidates));
     let confirmed = AtomicUsize::new(0);
     let deadline = start
         + match (quick, exit_policy) {
+            (_, ExitPolicy::ForeignEdge) => FOREIGN_EDGE_LIMIT,
             (true, ExitPolicy::Foreign) => FOREIGN_DIRECT_LIMIT,
             (true, ExitPolicy::Any) => AUTO_DIRECT_LIMIT,
             (false, _) => SCAN_LIMIT,
@@ -219,6 +250,7 @@ pub(crate) fn run(
             parallel,
             elapsed_ms: duration_ms(start.elapsed()),
             foreign_only: exit_policy == ExitPolicy::Foreign,
+            foreign_edge_only: exit_policy == ExitPolicy::ForeignEdge,
             rows,
         };
         state::snapshot(
@@ -245,8 +277,8 @@ pub(crate) fn run(
                 .spawn_scoped(scope, move || {
                     let endpoints = std::iter::from_fn(|| {
                         let mut pending = queue.lock().expect("очередь целей WARP");
-                        if pending.len() + MIN_SAMPLE <= total
-                            && confirmed.load(Ordering::Relaxed) >= ENOUGH_CONFIRMED
+                        if (enough == 1 || pending.len() + MIN_SAMPLE <= total)
+                            && confirmed.load(Ordering::Relaxed) >= enough
                             || operation.stopped()
                             || Instant::now() >= deadline
                         {
@@ -264,13 +296,12 @@ pub(crate) fn run(
                                 endpoint.address,
                                 endpoint.protocol,
                                 catalog.name(endpoint),
+                                exit_policy.direct_path(),
                             ),
                             operation,
                             deadline,
                         );
-                        if row.outcome == Outcome::Confirmed
-                            && exit_policy.accepts(row.exit.as_ref())
-                        {
+                        if row.outcome == Outcome::Confirmed && exit_policy.accepts_row(&row) {
                             confirmed.fetch_add(1, Ordering::Relaxed);
                         }
                         if sender.send(row).is_err() {
@@ -299,9 +330,7 @@ pub(crate) fn run(
         publish(&current, "speed")?;
         for row in current
             .iter_mut()
-            .filter(|row| {
-                row.outcome == Outcome::Confirmed && exit_policy.accepts(row.exit.as_ref())
-            })
+            .filter(|row| row.outcome == Outcome::Confirmed && exit_policy.accepts_row(row))
             .take(3)
         {
             if operation.stopped() {
@@ -314,6 +343,7 @@ pub(crate) fn run(
                     endpoint.address,
                     endpoint.protocol,
                     row.masque_name,
+                    exit_policy.direct_path(),
                 )?;
                 tunnel.handshake(Instant::now() + Tunnel::HANDSHAKE_BUDGET)?;
                 probe.speed(&mut tunnel, &account)
@@ -352,7 +382,7 @@ pub(crate) fn run(
     )?;
     Ok(current
         .iter()
-        .any(|row| row.outcome == Outcome::Confirmed && exit_policy.accepts(row.exit.as_ref())))
+        .any(|row| row.outcome == Outcome::Confirmed && exit_policy.accepts_row(row)))
 }
 
 #[cfg(target_os = "linux")]
@@ -470,11 +500,12 @@ pub(crate) fn foreign_direct(
     account: &Account,
     protocol: Protocol,
     preferred: Option<SocketAddr>,
+    policy: ExitPolicy,
 ) -> io::Result<Vec<Candidate>> {
     let mut catalog = read_catalog(dir, account, protocol)?;
-    catalog.rows.retain(|row| {
-        row.endpoint.protocol == protocol && row.exit.as_ref().is_some_and(ObservedExit::is_foreign)
-    });
+    catalog
+        .rows
+        .retain(|row| row.endpoint.protocol == protocol && policy.accepts_row(row));
     if let Some(index) = catalog
         .rows
         .iter()
@@ -482,12 +513,30 @@ pub(crate) fn foreign_direct(
     {
         catalog.rows[..=index].rotate_right(1);
     }
-    Ok(catalog
+    let mut candidates: Vec<_> = catalog
         .rows
         .iter()
         .take(3)
         .map(ResultRow::candidate)
-        .collect())
+        .collect();
+    if policy == ExitPolicy::ForeignEdge
+        && let Some(address) = preferred
+        && !candidates
+            .iter()
+            .any(|candidate| candidate.endpoint.address == address)
+    {
+        validate_endpoint(protocol, address)?;
+        candidates.insert(
+            0,
+            Candidate {
+                endpoint: Endpoint { protocol, address },
+                name: None,
+                via_masque: None,
+                foreign: false,
+            },
+        );
+    }
+    Ok(candidates)
 }
 
 #[cfg(target_os = "linux")]
@@ -537,7 +586,7 @@ pub(crate) fn carrier_routes(
     Ok(catalog
         .rows
         .iter()
-        .filter(|row| exit_policy.accepts(row.exit.as_ref()))
+        .filter(|row| exit_policy.accepts_row(row))
         .map(ResultRow::candidate)
         .collect())
 }
@@ -565,6 +614,7 @@ pub(crate) fn find_carrier(
                 parallel: 1,
                 elapsed_ms: duration_ms(started.elapsed()),
                 foreign_only: exit_policy == ExitPolicy::Foreign,
+                foreign_edge_only: false,
                 rows,
             };
             state::snapshot(
@@ -628,7 +678,7 @@ pub(crate) fn find_carrier(
                 deadline,
             );
             row.via_masque = Some(address);
-            if row.outcome == Outcome::Confirmed && exit_policy.accepts(row.exit.as_ref()) {
+            if row.outcome == Outcome::Confirmed && exit_policy.accepts_row(&row) {
                 accepted += 1;
             }
             rows.push(row);
@@ -668,7 +718,7 @@ pub(crate) fn find_carrier(
         .take_while(|row| row.outcome == Outcome::Confirmed);
     let fresh = confirmed
         .clone()
-        .find(|row| exit_policy.accepts(row.exit.as_ref()))
+        .find(|row| exit_policy.accepts_row(row))
         .map(ResultRow::candidate);
     if confirmed.clone().next().is_some() {
         for row in confirmed {

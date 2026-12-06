@@ -90,9 +90,16 @@ fn trace_keeps_edge_country_out_of_strict_exit_policy() {
     use crate::scan::ExitPolicy;
     let domestic = b"colo=HEL\nloc=RU\nip=104.28.15.23\nwarp=on\n";
     let foreign = b"colo=DME\nloc=FI\nip=104.28.15.23\nwarp=plus\n";
-    assert!(!ExitPolicy::Foreign.accepts(Some(&parse_trace(domestic, false).unwrap())));
-    assert!(ExitPolicy::Foreign.accepts(Some(&parse_trace(foreign, false).unwrap())));
-    assert!(!ExitPolicy::Foreign.accepts(None));
+    assert!(parse_trace(foreign, true).is_err());
+    let domestic = parse_trace(domestic, false).unwrap();
+    let foreign = parse_trace(foreign, false).unwrap();
+    assert!(!ExitPolicy::Foreign.accepts(Some(&domestic), Some("DE")));
+    assert!(ExitPolicy::Foreign.accepts(Some(&foreign), Some("RU")));
+    assert!(!ExitPolicy::Foreign.accepts(None, Some("DE")));
+    assert!(ExitPolicy::ForeignEdge.accepts(Some(&domestic), Some("DE")));
+    assert!(!ExitPolicy::ForeignEdge.accepts(Some(&foreign), Some("RU")));
+    assert!(!ExitPolicy::ForeignEdge.accepts(Some(&foreign), Some("XX")));
+    assert!(!ExitPolicy::ForeignEdge.allows_carrier());
     for rejected in [
         "colo=HEL\nloc=FI\nip=104.28.15.23\nwarp=off\n",
         "colo=HEL\nloc=FI\nip=10.16.0.2\nwarp=on\n",
@@ -106,7 +113,6 @@ fn trace_keeps_edge_country_out_of_strict_exit_policy() {
             "{rejected}"
         );
     }
-    assert!(parse_trace(foreign, true).is_err());
 }
 
 #[test]
@@ -173,7 +179,14 @@ fn with_probe_fixture(
         tls: Arc::new(tls),
     };
     let (endpoint, worker) = connect_fixture(outer_cert, inner_cert, target, verifier);
-    let mut tunnel = transport::Tunnel::open(&account, endpoint, Protocol::MasqueH2, None).unwrap();
+    let mut tunnel = transport::Tunnel::open(
+        &account,
+        endpoint,
+        Protocol::MasqueH2,
+        None,
+        crate::wireguard::DirectPath::Marked,
+    )
+    .unwrap();
     tunnel
         .handshake(Instant::now() + Duration::from_secs(3))
         .unwrap();

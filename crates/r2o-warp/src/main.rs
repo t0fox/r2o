@@ -67,11 +67,19 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-#[cfg(target_os = "linux")]
-fn exit_policy<'a>(options: &'a [&'a str]) -> (ExitPolicy, &'a [&'a str]) {
-    match options.strip_prefix(&["--foreign"]) {
-        Some(rest) => (ExitPolicy::Foreign, rest),
-        None => (ExitPolicy::Any, options),
+fn exit_policy<'a>(
+    protocol: Protocol,
+    options: &'a [&'a str],
+) -> io::Result<(ExitPolicy, &'a [&'a str])> {
+    match options {
+        ["--foreign", rest @ ..] => Ok((ExitPolicy::Foreign, rest)),
+        ["--foreign-edge", rest @ ..] if protocol.masque().is_none() => {
+            Ok((ExitPolicy::ForeignEdge, rest))
+        }
+        ["--foreign-edge", ..] => Err(invalid(
+            "зарубежный узел требует прямого WireGuard или AmneziaWG",
+        )),
+        _ => Ok((ExitPolicy::Any, options)),
     }
 }
 
@@ -140,11 +148,8 @@ fn run() -> io::Result<()> {
     if let (Some("scan"), [protocol, "--auto", "--replace", rest @ ..]) =
         (command.to_str(), options.as_slice())
     {
-        Protocol::parse(protocol)?;
-        if !matches!(
-            rest,
-            [] | ["--speed"] | ["--foreign"] | ["--foreign", "--speed"]
-        ) {
+        let (_, rest) = exit_policy(Protocol::parse(protocol)?, rest)?;
+        if !matches!(rest, [] | ["--speed"]) {
             return Err(usage());
         }
         operation::stop(&dir)?;
@@ -165,7 +170,7 @@ fn run() -> io::Result<()> {
             #[cfg(target_os = "linux")]
             if let Some(options) = options.strip_prefix(&["--auto"]) {
                 let options = options.strip_prefix(&["--replace"]).unwrap_or(options);
-                let (exit_policy, options) = exit_policy(options);
+                let (exit_policy, options) = exit_policy(protocol, options)?;
                 let speed = match options {
                     [] => false,
                     ["--speed"] => true,
@@ -178,6 +183,7 @@ fn run() -> io::Result<()> {
                 if !scan::run(&dir, protocol, speed, None, quick, exit_policy, &operation)?
                     && !operation.stopped()
                     && quick
+                    && exit_policy.allows_carrier()
                 {
                     return scan::find_carrier(
                         &dir,
@@ -230,7 +236,7 @@ fn run() -> io::Result<()> {
             let automatic = options.first() == Some(&"--auto");
             let options = options.strip_prefix(&["--auto"]).unwrap_or(options);
             let (exit_policy, options) = if automatic {
-                exit_policy(options)
+                exit_policy(protocol, options)?
             } else {
                 (ExitPolicy::Any, options)
             };

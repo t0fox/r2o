@@ -77,9 +77,10 @@ impl Tunnel {
         endpoint: SocketAddr,
         protocol: Protocol,
         preferred_name: Option<masque::ServerName>,
+        path: crate::wireguard::DirectPath,
     ) -> io::Result<Self> {
         match account {
-            Account::Wireguard(account) => Wireguard::open(account, endpoint, protocol)
+            Account::Wireguard(account) => Wireguard::open(account, endpoint, protocol, path)
                 .map(|tunnel| Self::Wireguard(Box::new(tunnel))),
             Account::Masque(account) => {
                 let mode = protocol.masque().expect("ожидался протокол MASQUE");

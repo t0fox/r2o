@@ -149,14 +149,33 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         action,
         "connect-foreign" | "scan-foreign" | "scan-foreign-speed"
     );
+    let foreign_edge = matches!(
+        action,
+        "connect-foreign-edge" | "scan-foreign-edge" | "scan-foreign-edge-speed"
+    );
+    if foreign_edge && !matches!(protocol, "wireguard" | "amnezia-wg") {
+        return error(
+            400,
+            "Для прямого подключения выберите WireGuard или AmneziaWG",
+        );
+    }
     let auto_scan = matches!(
         action,
-        "scan-auto" | "scan-auto-speed" | "scan-foreign" | "scan-foreign-speed"
+        "scan-auto"
+            | "scan-auto-speed"
+            | "scan-foreign"
+            | "scan-foreign-speed"
+            | "scan-foreign-edge"
+            | "scan-foreign-edge-speed"
     );
     let body_limit = match action {
         "configure" => ROUTING_MAX,
         "configure-games" => GAMES_MAX,
-        "connect" | "connect-auto" | "connect-foreign" if !request.body.is_empty() => CONNECT_MAX,
+        "connect" | "connect-auto" | "connect-foreign" | "connect-foreign-edge"
+            if !request.body.is_empty() =>
+        {
+            CONNECT_MAX
+        }
         _ => 0,
     };
     let (input, endpoint, via_masque) = if body_limit > 0 {
@@ -180,7 +199,10 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         let Ok(Value::Object(body)) = serde_json::from_slice(request.body) else {
             return error(400, "Проверьте размер и формат настроек WARP");
         };
-        if matches!(action, "connect" | "connect-auto" | "connect-foreign") {
+        if matches!(
+            action,
+            "connect" | "connect-auto" | "connect-foreign" | "connect-foreign-edge"
+        ) {
             let address = |name| {
                 body.get(name).and_then(Value::as_str).and_then(|value| {
                     value
@@ -251,7 +273,9 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         ("scan-speed", protocol) if is_transport(protocol) => ("scan", "scan", Some(protocol)),
         (_, protocol) if auto_scan && is_transport(protocol) => ("scan", "scan", Some(protocol)),
         ("connect", protocol) if is_transport(protocol) => ("connect", "connect", Some(protocol)),
-        ("connect-auto" | "connect-foreign", protocol) if is_transport(protocol) => {
+        ("connect-auto" | "connect-foreign" | "connect-foreign-edge", protocol)
+            if is_transport(protocol) =>
+        {
             ("connect", "connect", Some(protocol))
         }
         _ => return error(404, "Неизвестная операция WARP"),
@@ -288,11 +312,19 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         if let Some(protocol) = protocol {
             command.arg(protocol);
         }
-        if auto_scan || matches!(action, "connect-auto" | "connect-foreign") {
+        if auto_scan
+            || matches!(
+                action,
+                "connect-auto" | "connect-foreign" | "connect-foreign-edge"
+            )
+        {
             command.arg("--auto");
         }
         if action == "connect-foreign" {
             command.arg("--foreign");
+        }
+        if action == "connect-foreign-edge" {
+            command.arg("--foreign-edge");
         }
         if let Some(address) = endpoint {
             command.arg("--endpoint").arg(address.to_string());
@@ -314,9 +346,12 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     if foreign && auto_scan {
         command.arg("--foreign");
     }
+    if foreign_edge && auto_scan {
+        command.arg("--foreign-edge");
+    }
     if matches!(
         action,
-        "scan-speed" | "scan-auto-speed" | "scan-foreign-speed"
+        "scan-speed" | "scan-auto-speed" | "scan-foreign-speed" | "scan-foreign-edge-speed"
     ) {
         command.arg("--speed");
     }
@@ -574,9 +609,12 @@ fn status(config: &Config, details: bool, controls: bool) -> Response {
     if active == Some("connect") || last == Some(("connect", false)) {
         let tunnel = tunnel_state(&runtime);
         if active == Some("connect")
-            || tunnel
-                .as_ref()
-                .is_some_and(|item| item["phase"] == "foreign-unavailable")
+            || tunnel.as_ref().is_some_and(|item| {
+                matches!(
+                    item["phase"].as_str(),
+                    Some("foreign-unavailable" | "foreign-edge-unavailable")
+                )
+            })
         {
             body["tunnel"] = json!(tunnel);
         }
@@ -606,6 +644,7 @@ fn tunnel_state(runtime: &Path) -> Option<Value> {
             "exit",
             "exit_ipv6",
             "node",
+            "node_city",
             "node_country",
             "rx_bps",
             "tx_bps",
@@ -696,6 +735,7 @@ fn scan_state(dir: &Path) -> Option<Value> {
             "parallel",
             "elapsed_ms",
             "foreign_only",
+            "foreign_edge_only",
             "rows",
         ],
     )?;

@@ -13,7 +13,14 @@
 
         <section class="warp-account card" aria-label="Режим подключения">
           <p class="warp-secondary" id="warp-mode-note">R2O сам регистрирует аккаунт и подбирает рабочий путь.</p>
-          <label class="warp-check"><input id="warp-foreign-only" type="checkbox"> Только зарубежный выход</label>
+          <div class="warp-settings">
+            <label for="warp-location-mode">Подключение</label>
+            <select class="panel-select" id="warp-location-mode" aria-describedby="warp-mode-note" data-native-select>
+              <option value="auto">Автоматически</option>
+              <option value="foreign-edge">Зарубежный узел · напрямую</option>
+              <option value="foreign">Зарубежный публичный IP</option>
+            </select>
+          </div>
           <details class="warp-account-details">
             <summary>Протокол и аккаунт</summary>
             <div class="warp-settings">
@@ -63,10 +70,10 @@
                 <button type="button" class="btn" id="warp-stop" data-warp-action="stop" hidden disabled>Отключить</button>
               </div>
             </header>
-            <dl class="warp-metrics">
-              <div><dt>Адрес узла</dt><dd id="warp-active-endpoint">—</dd></div>
+            <dl class="warp-metrics warp-metrics-connection">
               <div><dt>Узел Cloudflare</dt><dd id="warp-active-location">—</dd></div>
               <div><dt>Публичный выход</dt><dd id="warp-active-exit">—</dd></div>
+              <div><dt>Адрес узла</dt><dd id="warp-active-endpoint">—</dd></div>
               <div><dt>Задержка</dt><dd id="warp-active-latency">—</dd></div>
               <div class="warp-metrics-wide"><dt>Приём / передача</dt><dd id="warp-active-bps">—</dd></div>
             </dl>

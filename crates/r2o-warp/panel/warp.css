@@ -112,6 +112,8 @@
 }
 .warp-metrics > div { background: var(--surface-deep); padding: 10px 12px; }
 .warp-metrics > .warp-metrics-wide { grid-column: 1 / -1; }
+.warp-metrics.warp-metrics-connection { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.warp-geo-detail { margin-top: 3px; color: var(--ink-2); overflow-wrap: anywhere; }
 .warp-metrics dt { color: var(--ink-2); font-size: .77rem; }
 .warp-metrics dd {
   margin: 5px 0 0; color: var(--ink); font: 600 .9rem var(--mono);

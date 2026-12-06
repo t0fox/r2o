@@ -14,6 +14,10 @@ STUN и восстановление исключений firewall на Keenetic
 
 [MIT, Copyright (c) 2026 Necronicle](docs/licenses/traffic-components-mit.txt).
 
+Совместимая преамбула прямого WireGuard в `crates/r2o-warp/src/wireguard.rs`
+использует формат пакетов из [z2OW, ревизия `fb55d0a`](https://github.com/t0fox/z2OW/blob/fb55d0a280a6276413da4c508b6cc8a60e09088b/z2k-warpd/internal/transport/wg/bind.go).
+Сохранено уведомление [MIT, Copyright (c) 2026 Necronicle](docs/licenses/traffic-components-mit.txt).
+
 ## Telegram MTProto/WSS-прокси
 
 - Источник: [`t0fox/z2kOW`](https://github.com/t0fox/z2kOW), каталог

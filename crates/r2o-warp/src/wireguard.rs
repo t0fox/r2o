@@ -13,6 +13,31 @@ const MAX_INPUTS: usize = 32;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 pub(crate) const HANDSHAKE_BUDGET: Duration = Duration::from_secs(7);
 
+const WARP_PREAMBLE: &[u8] = b"\x85\x80\x00\x01\x00\x01\x00\x00\x00\x00\x06icloud\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x10\x5a\x00\x04MX77";
+
+#[derive(Clone, Copy)]
+enum Preamble {
+    None,
+    Cloudflare,
+    Amnezia,
+}
+
+impl Preamble {
+    fn for_protocol(protocol: Protocol) -> Self {
+        if protocol == Protocol::AmneziaWg {
+            Self::Amnezia
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum DirectPath {
+    Marked,
+    System,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct HandshakeDiagnostics {
     pub initiation_sent: u8,
@@ -37,7 +62,7 @@ pub(crate) struct Wireguard {
     peer: SocketAddr,
     tunnel: Tunn,
     reserved: [u8; 3],
-    protocol: Protocol,
+    preamble: Preamble,
     streaming: bool,
     retry_after: Duration,
     handshake_diagnostics: HandshakeDiagnostics,
@@ -79,18 +104,28 @@ impl DatagramSocket {
 }
 
 impl Wireguard {
-    pub fn open(account: &Account, endpoint: SocketAddr, protocol: Protocol) -> io::Result<Self> {
+    pub fn open(
+        account: &Account,
+        endpoint: SocketAddr,
+        protocol: Protocol,
+        path: DirectPath,
+    ) -> io::Result<Self> {
         let socket = UdpSocket::bind(if endpoint.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
         })?;
         #[cfg(target_os = "linux")]
-        if !endpoint.ip().is_loopback() {
+        if !endpoint.ip().is_loopback() && path == DirectPath::Marked {
             r2o_core::warp::mark_outer(&socket)?;
         }
         socket.connect(endpoint)?;
-        Self::with_socket(account, endpoint, protocol, DatagramSocket::Direct(socket))
+        let preamble = if protocol == Protocol::Wireguard && path == DirectPath::System {
+            Preamble::Cloudflare
+        } else {
+            Preamble::for_protocol(protocol)
+        };
+        Self::with_socket(account, endpoint, preamble, DatagramSocket::Direct(socket))
     }
 
     #[cfg(target_os = "linux")]
@@ -101,13 +136,13 @@ impl Wireguard {
         carrier: &crate::masque_carrier::MasqueRoute,
     ) -> io::Result<Self> {
         let socket = DatagramSocket::Masque(Box::new(carrier.connect(endpoint)?));
-        Self::with_socket(account, endpoint, protocol, socket)
+        Self::with_socket(account, endpoint, Preamble::for_protocol(protocol), socket)
     }
 
     fn with_socket(
         account: &Account,
         endpoint: SocketAddr,
-        protocol: Protocol,
+        preamble: Preamble,
         socket: DatagramSocket,
     ) -> io::Result<Self> {
         let mut index = [0; 4];
@@ -128,7 +163,7 @@ impl Wireguard {
             peer: endpoint,
             tunnel,
             reserved: account.reserved,
-            protocol,
+            preamble,
             streaming: false,
             retry_after: RETRY_AFTER + Duration::from_millis(u64::from(index % 334)),
             handshake_diagnostics: HandshakeDiagnostics::default(),
@@ -226,7 +261,7 @@ impl Wireguard {
         else {
             return Err(io::Error::other("не удалось начать рукопожатие WireGuard"));
         };
-        send(&mut self.socket, self.reserved, self.protocol, frame)?;
+        send(&mut self.socket, self.reserved, self.preamble, frame)?;
         self.handshake_diagnostics.initiation_sent += 1;
         Ok(())
     }
@@ -243,7 +278,7 @@ impl Wireguard {
             ));
         }
         let result = self.tunnel.encapsulate(packet, &mut self.output);
-        send_result(&mut self.socket, self.reserved, self.protocol, result)
+        send_result(&mut self.socket, self.reserved, self.preamble, result)
     }
 
     #[cfg(target_os = "linux")]
@@ -252,7 +287,7 @@ impl Wireguard {
             carrier.check()?;
         }
         let result = self.tunnel.update_timers(&mut self.output);
-        send_result(&mut self.socket, self.reserved, self.protocol, result)
+        send_result(&mut self.socket, self.reserved, self.preamble, result)
     }
 
     pub fn receive(&mut self, packet: &mut [u8; MTU], deadline: Instant) -> io::Result<usize> {
@@ -287,7 +322,7 @@ impl Wireguard {
             TunnResult::WriteToNetwork(data) => {
                 // После подлинного ответа BoringTun отправляет зашифрованный keepalive.
                 let accepted = matches!((kind, data.first()), (1, Some(2)) | (2, Some(4)));
-                send(&mut self.socket, self.reserved, self.protocol, data)?;
+                send(&mut self.socket, self.reserved, self.preamble, data)?;
                 // После рукопожатия библиотека может вернуть отложенные пакеты.
                 for _ in 0..MAX_INPUTS {
                     let TunnResult::WriteToNetwork(data) =
@@ -295,7 +330,7 @@ impl Wireguard {
                     else {
                         break;
                     };
-                    send(&mut self.socket, self.reserved, self.protocol, data)?;
+                    send(&mut self.socket, self.reserved, self.preamble, data)?;
                 }
                 Ok(if accepted {
                     Received::Response
@@ -330,20 +365,40 @@ fn receive_error(error: io::Error) -> io::Error {
 fn send(
     socket: &mut DatagramSocket,
     reserved: [u8; 3],
-    protocol: Protocol,
+    preamble: Preamble,
     data: &mut [u8],
 ) -> io::Result<()> {
     if data.len() < 4 || data.len() > PACKET_BUFFER {
         return Err(io::Error::other("некорректный кадр WireGuard"));
     }
-    if data[0] == 1 && protocol == Protocol::AmneziaWg {
-        let mut junk = [0; JUNK_MAX + 1];
-        for _ in 0..JUNK_COUNT {
-            if !r2o_core::random::fill_exact(&mut junk) {
-                return Err(io::Error::other("источник случайных чисел недоступен"));
+    if data[0] == 1 {
+        match preamble {
+            Preamble::None => {}
+            Preamble::Cloudflare => {
+                // Формат первого обмена совпадает с проверенным путём z2OW.
+                let mut random = [0; 2 + 6 * 51];
+                if !r2o_core::random::fill_exact(&mut random) {
+                    return Err(io::Error::other("источник случайных чисел недоступен"));
+                }
+                let mut first = [0; 2 + WARP_PREAMBLE.len()];
+                first[..2].copy_from_slice(&random[..2]);
+                first[2..].copy_from_slice(WARP_PREAMBLE);
+                socket.send(&first)?;
+                for block in random[2..].as_chunks::<51>().0 {
+                    let len = 10 + usize::from(block[50]) % 41;
+                    socket.send(&block[..len])?;
+                }
             }
-            let len = JUNK_MIN + usize::from(junk[JUNK_MAX]) % (JUNK_MAX - JUNK_MIN + 1);
-            socket.send(&junk[..len])?;
+            Preamble::Amnezia => {
+                let mut junk = [0; JUNK_MAX + 1];
+                for _ in 0..JUNK_COUNT {
+                    if !r2o_core::random::fill_exact(&mut junk) {
+                        return Err(io::Error::other("источник случайных чисел недоступен"));
+                    }
+                    let len = JUNK_MIN + usize::from(junk[JUNK_MAX]) % (JUNK_MAX - JUNK_MIN + 1);
+                    socket.send(&junk[..len])?;
+                }
+            }
         }
     }
     data[1..4].copy_from_slice(&reserved);
@@ -354,11 +409,11 @@ fn send(
 fn send_result(
     socket: &mut DatagramSocket,
     reserved: [u8; 3],
-    protocol: Protocol,
+    preamble: Preamble,
     result: TunnResult<'_>,
 ) -> io::Result<()> {
     match result {
-        TunnResult::WriteToNetwork(data) => send(socket, reserved, protocol, data),
+        TunnResult::WriteToNetwork(data) => send(socket, reserved, preamble, data),
         TunnResult::Done => Ok(()),
         TunnResult::Err(error) => Err(io::Error::other(format!("WireGuard: {error:?}"))),
         TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => {

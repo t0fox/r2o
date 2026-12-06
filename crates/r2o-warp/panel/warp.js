@@ -107,8 +107,11 @@ function sortRows(rows, field) {
   });
 }
 
-function foreignExit(row) {
-  return !!(row.exit?.ip && row.exit.country && row.exit.country !== "RU");
+function matchesLocation(row, mode) {
+  if (mode === "foreign-edge") {
+    return !row.via_masque && /^[A-Z]{2}$/.test(row.node_country) && row.node_country !== "RU";
+  }
+  return mode !== "foreign" || !!(row.exit?.ip && row.exit.country && row.exit.country !== "RU");
 }
 
 function best(rows, field, descending) {
@@ -618,8 +621,18 @@ class WarpPanel {
     this.samples = [];
     this.scanKey = "";
     this.preferred = {};
-    this.$("warp-protocol").addEventListener("change", () => this.render());
-    this.$("warp-foreign-only").addEventListener("change", () => this.render());
+    this.$("warp-protocol").addEventListener("change", () => {
+      if (this.$("warp-protocol").value.startsWith("masque") && this.$("warp-location-mode").value === "foreign-edge") {
+        this.$("warp-location-mode").value = "auto";
+      }
+      this.render();
+    });
+    this.$("warp-location-mode").addEventListener("change", () => {
+      if (this.$("warp-location-mode").value === "foreign-edge" && this.$("warp-protocol").value.startsWith("masque")) {
+        this.$("warp-protocol").value = "wireguard";
+      }
+      this.render();
+    });
     this.$("warp-confirmed-only").addEventListener("change", () => this.renderScan());
     this.$("warp-sort").addEventListener("change", () => {
       this.renderEndpoints(this.$("warp-protocol").value);
@@ -686,15 +699,14 @@ class WarpPanel {
     let command = action;
     if (["register", "enable-account", "revoke"].includes(action)) command = action + "/" + hasAccount;
     let settings = data.routing;
-    const strict = this.$("warp-foreign-only").checked;
+    const mode = this.$("warp-location-mode").value;
     if (action === "connect") {
-      command = (strict ? "connect-foreign/" : "connect-auto/") + protocol;
+      command = "connect-" + mode + "/" + protocol;
       const endpoint = this.$("warp-endpoint").value;
       if (endpoint) settings = { endpoint };
     }
     if (action === "scan") {
-      const mode = strict ? "scan-foreign" : "scan-auto";
-      command = mode + (this.$("warp-speed-test").checked ? "-speed/" : "/") + protocol;
+      command = "scan-" + mode + (this.$("warp-speed-test").checked ? "-speed/" : "/") + protocol;
     }
     this.error = "";
     if (action === "configure") this.savingRoutes = true;
@@ -714,9 +726,12 @@ class WarpPanel {
     }
 
     const protocol = this.$("warp-protocol").value;
+    const mode = this.$("warp-location-mode").value;
     const account = protocol.startsWith("masque") ? state.masque_account : state.wireguard_account;
     const accountName = protocol.startsWith("masque") ? "MASQUE" : "WireGuard и AmneziaWG";
-    this.text("warp-mode-note", protocol.startsWith("masque")
+    this.text("warp-mode-note", mode === "foreign-edge"
+      ? "Прямой туннель к зарубежной площадке. Публичный IP может остаться российским."
+      : protocol.startsWith("masque")
       ? "R2O сам зарегистрирует аккаунт и найдёт узел MASQUE."
       : "R2O сам подбирает узел и использует MASQUE, если прямой путь недоступен.");
     this.text("warp-account-status", account ? "Регистрация есть · " + accountName : "Нужна регистрация · " + accountName);
@@ -737,7 +752,7 @@ class WarpPanel {
     this.$("warp-cancel").hidden = state.operation !== "scan";
     this.$("warp-cancel").disabled = !state.controls || busy === "stop";
     this.$("warp-speed-test").disabled = !canScan;
-    this.$("warp-foreign-only").disabled = !controls || scanning;
+    this.$("warp-location-mode").disabled = !controls || scanning;
     this.$("warp-connect").disabled = !!blocked || this.routesDirty;
     this.$("warp-connect").hidden = state.operation === "connect" || !!state.starting;
     this.$("warp-stop").hidden = state.operation !== "connect" && !state.starting;
@@ -748,9 +763,12 @@ class WarpPanel {
     const parentError = this.manager.error;
     const warpError = this.error || (["configure-games", "refresh-games", "install", "rollback", "remove"]
       .includes(parentError?.action) ? "" : parentError?.message);
-    const lastMessage = last && (!last.ok && last.action === "connect" && state.tunnel?.phase === "foreign-unavailable"
-      ? "Подтверждённый зарубежный выход не найден. Туннель отключён."
-      : last.ok ? completed[last.action] : failed[last.action]);
+    const unavailable = {
+      "foreign-unavailable": "Подтверждённый зарубежный выход не найден. Туннель отключён.",
+      "foreign-edge-unavailable": "Зарубежный узел для прямого подключения не найден. Туннель отключён."
+    };
+    const lastMessage = last && (last.ok ? completed[last.action]
+      : (last.action === "connect" && unavailable[state.tunnel?.phase]) || failed[last.action]);
     const message = warpError || lastMessage || (busy && "Операция WARP выполняется…") || "";
     this.$("warp-operation-message").hidden = !message;
     this.$("warp-operation-message").dataset.tone = warpError || last?.ok === false ? "bad" : "idle";
@@ -779,15 +797,15 @@ class WarpPanel {
 
   renderEndpoints(protocol) {
     const scan = this.state.scan;
-    const strict = this.$("warp-foreign-only").checked;
+    const mode = this.$("warp-location-mode").value;
     const complete = scan?.protocol === protocol && scan.phase === "complete";
     const rows = complete && Array.isArray(scan.rows)
-      ? scan.rows.filter(row => row?.endpoint?.address && row.outcome === "confirmed" && (!strict || foreignExit(row))) : [];
+      ? scan.rows.filter(row => row?.endpoint?.address && row.outcome === "confirmed" && matchesLocation(row, mode)) : [];
     this.$("warp-picker-controls").hidden = !rows.length;
     const query = this.$("warp-node-search").value.trim().toLocaleLowerCase();
     const sort = this.$("warp-sort").value;
     const controls = this.state.controls;
-    const key = JSON.stringify([protocol, sort, query, controls, rows]);
+    const key = JSON.stringify([protocol, mode, sort, query, controls, rows]);
     const choices = this.$("warp-node-choices");
     if (this.endpointKey !== key) {
       this.endpointKey = key;
@@ -819,7 +837,7 @@ class WarpPanel {
         } else title.textContent = "Автоматически";
         const meta = create(this.doc, "span", row
           ? [row.endpoint.address, delay(row.https_ms), finite(row.speed_bps) ? rate(row.speed_bps) : ""].filter(Boolean).join(" · ")
-          : "Прямое подключение или через MASQUE");
+          : mode === "foreign-edge" ? "Только прямое подключение" : "Прямое подключение или через MASQUE");
         if (row?.via_masque) meta.append(" · Через MASQUE");
         if (row?.exit?.country) meta.append(" · Выход " + countryName(row.exit.country));
         meta.className = "warp-node-choice-meta";
@@ -839,8 +857,9 @@ class WarpPanel {
       country.hidden = !code;
       if (code) country.replaceChildren("Выход ", countryLabel(this.doc, code));
     }
-    this.text("warp-endpoint-note", strict && complete && !rows.length
-      ? "Подтверждённого зарубежного выхода в результатах нет."
+    this.text("warp-endpoint-note", mode !== "auto" && complete && !rows.length
+      ? mode === "foreign-edge" ? "Зарубежного узла для прямого подключения в результатах нет."
+        : "Подтверждённого зарубежного выхода в результатах нет."
       : rows.length
       ? "При сбое выбранного узла R2O проверяет другие точки."
       : "Для ручного выбора выполните поиск узлов на этом транспорте.");
@@ -850,7 +869,7 @@ class WarpPanel {
     const state = this.state;
     if (!state || this.app.screen !== "warp") return;
     const protocol = this.$("warp-protocol").value;
-    const strict = this.$("warp-foreign-only").checked;
+    const mode = this.$("warp-location-mode").value;
     const scan = state.scan?.protocol === protocol ? state.scan : null;
     const scanning = state.busy === "scan" || this.localAction === "scan" || state.operation === "scan";
     const phase = scan?.phase;
@@ -873,7 +892,7 @@ class WarpPanel {
     progress.max = Math.max(1, total || 1);
     if (done === undefined || phase === "speed" || phase === "complete") progress.removeAttribute("value");
     else progress.value = done;
-    const good = rows.filter(row => row.outcome === "confirmed" && (!strict || foreignExit(row)));
+    const good = rows.filter(row => row.outcome === "confirmed" && matchesLocation(row, mode));
     const latencies = best(good, "https_ms", false);
     const speeds = best(good, "speed_bps", true);
     this.text("warp-checked", done === undefined || total === undefined ? "—" : done + " / " + total);
@@ -888,7 +907,7 @@ class WarpPanel {
     this.$("warp-rows-empty").hidden = !!shown.length;
     this.text("warp-rows-empty", !scan ? "Запустите поиск для выбранного транспорта."
       : confirmedOnly ? "Подтверждённых узлов пока нет." : "Результатов пока нет.");
-    const key = JSON.stringify([strict, confirmedOnly, sort, phase, rows, this.preferred[protocol]]);
+    const key = JSON.stringify([mode, confirmedOnly, sort, phase, rows, this.preferred[protocol]]);
     if (this.scanKey === key) return;
     this.scanKey = key;
     bars(this.$("warp-latency-bars"), latencies, "https_ms", delay, "Нет подтверждённых измерений.");
@@ -916,7 +935,7 @@ class WarpPanel {
       } else {
         region.textContent = "—";
       }
-      if (row.outcome === "confirmed" && phase === "complete" && (!strict || foreignExit(row))) {
+      if (row.outcome === "confirmed" && phase === "complete" && matchesLocation(row, mode)) {
         const selected = row.endpoint.address === this.preferred[protocol];
         node.toggleAttribute("data-preferred", selected);
         const choose = create(this.doc, "button", selected ? "Выбран" : "Выбрать");
@@ -954,15 +973,21 @@ class WarpPanel {
     this.$("warp-lamp").dataset.tone = phase === "ready" ? "ok" : live ? "warn" : "idle";
     if (this.app.screen !== "warp") return;
     const transport = live && tunnel.protocol ? " " + (labels[tunnel.protocol] || tunnel.protocol) : "";
-    const carrier = live && tunnel.via_masque ? " через MASQUE." : "";
-    this.text("warp-tunnel-note", (notes[phase] || "") + transport + carrier);
+    const carrier = tunnel.via_masque ? " через MASQUE."
+      : tunnel.protocol === "wireguard" || tunnel.protocol === "amnezia-wg" ? " напрямую." : "";
+    this.text("warp-tunnel-note", (notes[phase] || "") + transport + (live ? carrier : ""));
     this.text("warp-active-endpoint", tunnel.endpoint || "—");
-    const locationKey = JSON.stringify([tunnel.node_country, tunnel.node, tunnel.exit, tunnel.exit_ipv6]);
+    const locationKey = JSON.stringify([tunnel.node_country, tunnel.node_city, tunnel.node, tunnel.exit, tunnel.exit_ipv6]);
     if (this.activeLocationKey !== locationKey) {
       this.activeLocationKey = locationKey;
       const location = this.$("warp-active-location");
       const parts = [tunnel.node_country && countryLabel(this.doc, tunnel.node_country), tunnel.node].filter(Boolean);
       location.replaceChildren(...(parts.length ? parts.flatMap((part, index) => index ? [" · ", part] : [part]) : ["—"]));
+      if (tunnel.node_city) {
+        const city = create(this.doc, "div", tunnel.node_city);
+        city.className = "warp-geo-detail";
+        location.append(city);
+      }
       const exits = [["IPv4", tunnel.exit], ["IPv6", tunnel.exit_ipv6]]
         .filter(([, exit]) => exit?.ip && exit.country)
         .map(([family, exit]) => {
