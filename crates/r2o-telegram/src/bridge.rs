@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cipher::StreamCipher;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -17,8 +18,9 @@ use crate::crypto::ProtoTag;
 use crate::memory_budget::{BudgetReservation, MemoryBudget};
 use crate::response_observer::MtprotoResponseObserver;
 use crate::routing::{RouteFeedback, WsFraming};
-use crate::splitter::ObfuscatedSplitter;
+use crate::splitter::MsgSplitter;
 use crate::stats::ConnectionTelemetry;
+use crate::transparent;
 use crate::ws_client::{TgWsStream, media_tag};
 
 const RELAY_BUF_SIZE: usize = 16 * 1024;
@@ -392,8 +394,8 @@ pub(crate) async fn bridge_transparent_ws(
             bytes_up.fetch_add(init.len(), Ordering::Relaxed);
             activity.touch();
 
-            let mut splitter =
-                (framing == WsFraming::Packets).then(|| ObfuscatedSplitter::new(proto, &init));
+            let (mut decrypt, mut encrypt) = transparent::direct_stream_ciphers(&init);
+            let mut splitter = (framing == WsFraming::Packets).then(|| MsgSplitter::new(proto));
             let mut buffer = vec![0u8; RELAY_BUF_SIZE];
             loop {
                 let length = match client_read.read(&mut buffer).await {
@@ -406,7 +408,8 @@ pub(crate) async fn bridge_transparent_ws(
                 telemetry.record_client_bytes(length as u64);
 
                 if let Some(splitter) = splitter.as_mut() {
-                    let frames = splitter.split(&buffer[..length]);
+                    decrypt.apply_keystream(&mut buffer[..length]);
+                    let frames = splitter.split_and_encrypt(&mut buffer[..length], &mut encrypt);
                     if let Some(error) = splitter.error() {
                         return UploadEnd::Aborted(format!("ошибка кадрирования MTProto: {error}"));
                     }
@@ -992,83 +995,6 @@ mod tests {
             .await
             .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn мост_передаёт_исходные_зашифрованные_кадры() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
-        use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
-
-        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client_addr = client_listener.local_addr().unwrap();
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let proto = ProtoTag::Intermediate;
-        let init = crate::crypto::generate_relay_init(proto, 2);
-        let response = [3u8; 8];
-        let mut wire = 32_000u32.to_le_bytes().to_vec();
-        wire.resize(32_004, 0x5a);
-        let boundary = wire.len();
-        wire.extend_from_slice(&[4, 0, 0, 0, 1, 2, 3, 4]);
-        crate::transparent::direct_stream_ciphers(&init)
-            .0
-            .apply_keystream(&mut wire);
-        let stats = Arc::new(crate::stats::RuntimeStats::new());
-        let guard = stats.connection_started();
-        let client = async {
-            let mut socket = TcpStream::connect(client_addr).await.unwrap();
-            socket.write_all(&wire).await.unwrap();
-            let mut received = [0; 8];
-            socket.read_exact(&mut received).await.unwrap();
-            assert_eq!(received, response);
-        };
-        let relay = async {
-            let (socket, peer) = client_listener.accept().await.unwrap();
-            let upstream = TcpStream::connect(upstream_addr).await.unwrap();
-            let (ws, _) = client_async(
-                format!("ws://{upstream_addr}/"),
-                MaybeTlsStream::Plain(upstream),
-            )
-            .await
-            .unwrap();
-            super::bridge_transparent_ws(
-                socket,
-                ws,
-                init,
-                peer,
-                upstream_addr,
-                995,
-                false,
-                proto,
-                crate::routing::WsFraming::Packets,
-                "локальный стенд",
-                RouteFeedback::direct(995, false, "192.0.2.1", Duration::from_secs(1)),
-                guard.telemetry(),
-                None,
-                false,
-            )
-            .await;
-        };
-        let upstream = async {
-            let (socket, _) = upstream_listener.accept().await.unwrap();
-            let mut ws = accept_async(socket).await.unwrap();
-            for expected in [init.as_slice(), &wire[..boundary], &wire[boundary..]] {
-                assert_eq!(
-                    ws.next().await.unwrap().unwrap(),
-                    Message::Binary(expected.to_vec())
-                );
-            }
-            ws.send(Message::Binary(response.to_vec())).await.unwrap();
-            ws.send(Message::Close(None)).await.unwrap();
-            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
-        };
-        tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(client, relay, upstream);
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]

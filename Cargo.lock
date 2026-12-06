@@ -148,9 +148,6 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "asn1-rs"
@@ -455,7 +452,6 @@ dependencies = [
  "castaway",
  "cfg-if",
  "itoa",
- "serde",
  "static_assertions",
  "zmij",
 ]
@@ -2305,44 +2301,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "r2o-controller"
-version = "0.1.0"
-dependencies = [
- "aes-gcm 0.10.3",
- "arrayvec",
- "base64",
- "bytes",
- "compact_str",
- "h2",
- "h3",
- "h3-quinn",
- "hpke",
- "http",
- "libc",
- "memchr",
- "proptest",
- "quinn",
- "r2o-core",
- "r2o-datapath",
- "r2o-http2",
- "r2o-manager",
- "r2o-panel",
- "r2o-telegram",
- "rcgen",
- "rustc-hash",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "time",
- "tls-parser",
- "tokio",
- "tokio-rustls",
- "webpki-roots 0.26.11",
- "x509-parser",
-]
-
-[[package]]
 name = "r2o-core"
 version = "0.1.0"
 dependencies = [
@@ -2360,26 +2318,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2o-controller"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "base64",
+ "bytes",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "hpke",
+ "http",
+ "libc",
+ "memchr",
+ "proptest",
+ "quinn",
+ "r2o-core",
+ "r2o-datapath",
+ "r2o-manager",
+ "r2o-panel",
+ "r2o-telegram",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+ "tls-parser",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+ "x509-parser",
+]
+
+[[package]]
 name = "r2o-datapath"
 version = "0.1.0"
 dependencies = [
  "etherparse",
  "libc",
- "memchr",
  "proptest",
  "r2o-core",
  "serde_json",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "r2o-http2"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "h2",
- "tokio",
- "tokio-rustls",
 ]
 
 [[package]]
@@ -2406,7 +2387,6 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
- "memchr",
  "miniz_oxide",
  "oxc_allocator",
  "oxc_codegen",
@@ -2414,7 +2394,6 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "r2o-core",
- "serde",
  "serde_json",
  "time",
  "zopfli",
@@ -2441,7 +2420,6 @@ dependencies = [
  "httparse",
  "libc",
  "r2o-core",
- "r2o-http2",
  "rand 0.9.5",
  "rcgen",
  "ring",

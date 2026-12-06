@@ -91,32 +91,3 @@ if kill -0 "$sleep_pid" 2>/dev/null; then
 fi
 sleep_pid=
 echo 'uninstall проверил аварийную остановку, сохранение при ошибке DNS и успешный повтор'
-
-bootstrap_root=$TEMP/bootstrap/r2o
-abandoned_stage=$bootstrap_root/.r2o-install.dead01
-active_stage=$bootstrap_root/.r2o-install.live01
-foreign_stage=$TEMP/bootstrap/.r2o-install.other1
-mkdir -p "$abandoned_stage" "$active_stage" "$foreign_stage"
-printf 'R2O-INSTALL-STAGING-1 2147483647\n' > "$abandoned_stage/.owner"
-printf 'R2O-INSTALL-STAGING-1 %s\n' "$$" > "$active_stage/.owner"
-printf 'подписанный архив\n' > "$abandoned_stage/archive.tar.gz"
-printf 'чужие данные\n' > "$foreign_stage/keep"
-
-if R2O_DIR="$bootstrap_root" sh "$UNINSTALL" --yes; then
-    echo 'uninstall удалил данные работающего установщика' >&2
-    exit 1
-fi
-[ -d "$active_stage" ] && [ -f "$abandoned_stage/archive.tar.gz" ] || exit 1
-
-mv "$active_stage" "$TEMP/active-stage"
-printf 'неизвестное состояние\n' > "$bootstrap_root/config"
-if R2O_DIR="$bootstrap_root" sh "$UNINSTALL" --yes; then
-    echo 'uninstall удалил установку с неподтверждённым конфигом' >&2
-    exit 1
-fi
-[ -f "$bootstrap_root/config" ] && [ -f "$abandoned_stage/archive.tar.gz" ] || exit 1
-
-rm "$bootstrap_root/config"
-R2O_DIR="$bootstrap_root" sh "$UNINSTALL" --yes
-[ ! -e "$bootstrap_root" ] && grep -Fxq 'чужие данные' "$foreign_stage/keep" || exit 1
-echo 'uninstall удалил временные файлы прерванной установки и сохранил соседние каталоги'

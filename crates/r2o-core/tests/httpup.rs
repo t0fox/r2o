@@ -180,8 +180,6 @@ fn http_request_regression() {
     );
     assert!(output.contains("partial rc=1 host=6578616d706c652e636f6d head=0 end_known=0 end=0\n"));
     assert!(output.contains("host8080 rc=0 host= head=0 end_known=0 end=0\n"));
-    assert!(output.contains("method20 rc=1 host=61 "));
-    assert!(output.contains("method21 rc=0 host= head=0 end_known=0 end=0\n"));
 }
 
 #[test]

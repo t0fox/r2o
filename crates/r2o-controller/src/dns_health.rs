@@ -1064,7 +1064,7 @@ pub(crate) fn trusted_dns_tls_connection(
     tls12: bool,
     wire_len: Option<usize>,
     alpn: &[Vec<u8>],
-    roots: Option<Arc<RootCertStore>>,
+    roots: Arc<RootCertStore>,
     pin: Option<[u8; 32]>,
 ) -> Result<rustls::ClientConnection, String> {
     let config = trusted_dns_tls_config(tls12, wire_len, alpn, roots, pin)?;
@@ -1076,7 +1076,7 @@ fn trusted_dns_tls_config(
     tls12: bool,
     wire_len: Option<usize>,
     alpn: &[Vec<u8>],
-    roots: Option<Arc<RootCertStore>>,
+    roots: Arc<RootCertStore>,
     pin: Option<[u8; 32]>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
     let versions = if tls12 {
@@ -1093,7 +1093,7 @@ fn trusted_dns_tls_config(
         Some(pin) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(DnsSpkiVerifier::new(pin, algorithms))),
-        None => builder.with_root_certificates(roots.unwrap_or_else(dns_roots)),
+        None => builder.with_root_certificates(roots),
     }
     .with_no_client_auth();
     config.alpn_protocols = alpn.to_vec();
@@ -1201,7 +1201,7 @@ fn tls_connect(
     roots: Arc<RootCertStore>,
     pin: Option<[u8; 32]>,
 ) -> Result<DnsTlsStream, (DnsHealthFailure, String)> {
-    let mut connection = trusted_dns_tls_connection(name, false, None, alpn, Some(roots), pin)
+    let mut connection = trusted_dns_tls_connection(name, false, None, alpn, roots, pin)
         .map_err(|error| (DnsHealthFailure::Configuration, error))?;
     let mut stream = stream;
     while connection.is_handshaking() {
@@ -1294,7 +1294,7 @@ pub(crate) fn connect_doh_tls(
     tls12: bool,
     wire_len: Option<usize>,
     deadline: Instant,
-    roots: Option<Arc<RootCertStore>>,
+    roots: Arc<RootCertStore>,
     pin: Option<[u8; 32]>,
 ) -> Result<DohTls, (DnsHealthFailure, String)> {
     let configuration = |error| (DnsHealthFailure::Configuration, error);
@@ -1395,7 +1395,7 @@ impl DohHttp2 {
                     .handshake(self.stream)
                     .await
                     .map_err(h2_error)?;
-                tokio::spawn(r2o_http2::ClientConnection::from(connection));
+                tokio::spawn(connection);
 
                 let mut sender = sender.ready().await.map_err(h2_error)?;
                 let sent = Instant::now();
@@ -1517,7 +1517,7 @@ fn probe_doh(
     } else {
         service.sni.as_str()
     };
-    let mut stream = match connect_doh_tls(stream, name, false, None, deadline, Some(roots), pin) {
+    let mut stream = match connect_doh_tls(stream, name, false, None, deadline, roots, pin) {
         Ok(DohTls::Http1(tls)) => {
             result.tls_handshake = true;
             tls
@@ -2049,7 +2049,7 @@ async fn probe_doh3_on(
     }
 }
 
-pub(crate) fn dns_roots() -> Arc<RootCertStore> {
+fn dns_roots() -> Arc<RootCertStore> {
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     Arc::clone(ROOTS.get_or_init(|| {
         Arc::new(RootCertStore {

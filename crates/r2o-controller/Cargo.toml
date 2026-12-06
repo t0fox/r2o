@@ -7,7 +7,6 @@ description = "Адаптивный контроллер и каталог ре�
 
 [dependencies]
 r2o-core = { package = "r2o-core", path = "../r2o-core" }
-r2o-http2 = { path = "../r2o-http2" }
 r2o-datapath = { package = "r2o-datapath", path = "../r2o-datapath" }
 r2o-manager = { path = "../r2o-manager" }
 r2o-panel = { path = "../r2o-panel" }
@@ -32,13 +31,6 @@ bytes = "1"
 http = "1"
 tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-arrayvec = { version = "0.7", default-features = false, features = ["serde"] }
-compact_str = { version = "0.10", features = ["serde"] }
-
-[target.'cfg(target_arch = "mips")'.dependencies]
-rustc-hash = "2.1"
 
 [dev-dependencies]
 rcgen = "0.12"

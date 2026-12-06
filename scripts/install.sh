@@ -44,7 +44,6 @@ INSTALL_FROM_ARCHIVE=0
 ROOT_PREEXISTED=0
 TMP=
 DISK_TMP=
-ROOT_CREATED_FOR_STAGING=0
 BUNDLE=
 ARCHIVE=
 BOOTSTRAP_APK=
@@ -55,9 +54,6 @@ die() { echo "r2o: $*" >&2; exit 1; }
 cleanup() {
     [ -z "$TMP" ] || rm -rf "$TMP" 2>/dev/null || true
     [ -z "$DISK_TMP" ] || rm -rf "$DISK_TMP" 2>/dev/null || true
-    if [ "$ROOT_CREATED_FOR_STAGING" -eq 1 ]; then
-        rmdir "$ROOT" 2>/dev/null || true
-    fi
     if [ -n "$BOOTSTRAP_APK" ]; then
         "$APK" del "$BOOTSTRAP_APK" >/dev/null ||
             say "не удалось удалить временные зависимости $BOOTSTRAP_APK"
@@ -161,21 +157,6 @@ storage_anchor() {
     STORAGE_PATH=$storage_path
 }
 
-create_disk_staging() {
-    # Временные файлы на диске принадлежат каталогу установки.
-    # Запись владельца нужна деинсталлятору, если первая установка прервалась.
-    if [ ! -e "$ROOT" ] && [ ! -L "$ROOT" ]; then
-        mkdir -p "${ROOT%/*}" && (umask 077; mkdir "$ROOT") ||
-            die "не удалось создать каталог установки $ROOT"
-        ROOT_CREATED_FOR_STAGING=1
-    fi
-    integration_directory "$ROOT" || die "небезопасный каталог установки: $ROOT"
-    DISK_TMP=$(mktemp -d "$ROOT/.r2o-install.XXXXXX") ||
-        die "не удалось создать временный каталог в $ROOT"
-    printf 'R2O-INSTALL-STAGING-1 %s\n' "$$" > "$DISK_TMP/.owner" ||
-        die 'не удалось обозначить владельца временного каталога'
-}
-
 free_kb() {
     free_value=$(df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }')
     case "$free_value" in ''|*[!0-9]*) die "не удалось определить свободное место на $1" ;; esac
@@ -230,16 +211,15 @@ memory_available_kb() {
 check_install_resources() {
     [ "$(free_kb "$STORAGE_PATH")" -ge "$DEPENDENCY_RESERVE_KB" ] ||
         die "нужно не менее $DEPENDENCY_RESERVE_KB КиБ места на разделе установки"
-    available_ram=$(memory_available_kb)
-    [ "$available_ram" -ge "$RAM_RESERVE_KB" ] ||
-        die "для установки нужно $RAM_RESERVE_KB КиБ RAM, доступно $available_ram КиБ; освободите память и повторите запуск"
+    [ "$(memory_available_kb)" -ge "$RAM_RESERVE_KB" ] ||
+        die "для установки нужно не менее $RAM_RESERVE_KB КиБ свободной RAM; освободите память и повторите запуск"
 }
 
 install_packages() {
     [ "$#" -gt 0 ] || return 0
     check_install_resources
-    [ "$available_ram" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
-        die "для установки зависимостей ($*) нужно $PACKAGE_RAM_RESERVE_KB КиБ RAM, доступно $available_ram КиБ"
+    [ "$(memory_available_kb)" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
+        die "для установки зависимостей нужно не менее $PACKAGE_RAM_RESERVE_KB КиБ свободной RAM"
     say "устанавливаю зависимости: $*"
     if [ -n "$APK" ]; then
         "$APK" -U add "$@" || die "apk не установил зависимости. Проверьте репозитории своей прошивки и выполните: $APK update && $APK add $*"
@@ -1058,7 +1038,8 @@ elif [ -z "$archive_bytes" ]; then
     available_bytes=$((($(free_kb "$STORAGE_PATH") - DEPENDENCY_RESERVE_KB) * 1024))
     [ "$available_bytes" -gt 0 ] || die 'на flash нет места для загрузки архива'
     [ "$available_bytes" -le "$MAX_ARCHIVE_BYTES" ] || available_bytes=$MAX_ARCHIVE_BYTES
-    create_disk_staging
+    DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
+        die "не удалось создать staging на $STORAGE_PATH"
     ARCHIVE=$DISK_TMP/$ASSET
     fetch_url "$LATEST/$ASSET" "$ARCHIVE" "$available_bytes" 180 "$expected_sha" ||
         die 'архив недоступен или SHA-256 архива не совпадает с подписанным манифестом'
@@ -1082,21 +1063,24 @@ if temporary_in_memory; then
 fi
 extra_archive_kb=$archive_kb
 [ "$archive_downloaded" -eq 0 ] || extra_archive_kb=0
-ram_both_need=$((extra_archive_kb + expanded_bound_kb + PACKAGE_RAM_RESERVE_KB))
+ram_both_need=$((extra_archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
+ram_bundle_need=$((expanded_bound_kb + RAM_RESERVE_KB))
 ram_archive_need=$((extra_archive_kb + RAM_RESERVE_KB))
 flash_one=$((expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 flash_archive_one=$((extra_archive_kb + expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 if [ "$memory_kb" -ge "$ram_both_need" ] && [ "$flash_kb" -ge "$flash_one" ] &&
         [ "$tmpfs_kb" -ge "$((extra_archive_kb + expanded_bound_kb))" ]; then
     ARCHIVE_IN_RAM=1
-elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
-    # Сохраняем RAM для пакетного менеджера. Выпуск распакует менеджер R2O
-    # сразу на том установки, без полной промежуточной копии в tmpfs.
-    ARCHIVE_IN_RAM=0
-    INSTALL_FROM_ARCHIVE=1
 elif [ "$extra_archive_kb" -gt 0 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
         [ "$flash_kb" -ge "$flash_one" ] && [ "$tmpfs_kb" -ge "$extra_archive_kb" ]; then
     ARCHIVE_IN_RAM=1
+    INSTALL_FROM_ARCHIVE=1
+elif [ "$memory_kb" -ge "$ram_bundle_need" ] && [ "$flash_kb" -ge "$flash_archive_one" ] &&
+        [ "$tmpfs_kb" -ge "$expanded_bound_kb" ]; then
+    ARCHIVE_IN_RAM=0
+elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
+    # Менеджер распакует подписанный архив сразу на том установки.
+    ARCHIVE_IN_RAM=0
     INSTALL_FROM_ARCHIVE=1
 else
     die "не хватает ресурсов до установки: RAM ${memory_kb} КиБ; flash ${flash_kb} КиБ; архив до ${archive_kb} КиБ, распаковка до ${expanded_bound_kb} КиБ"
@@ -1105,7 +1089,8 @@ if [ "$archive_downloaded" -eq 0 ]; then
     if [ "$ARCHIVE_IN_RAM" -eq 1 ]; then
         ARCHIVE=$TMP/$ASSET
     else
-        create_disk_staging
+        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
+            die "не удалось создать staging на $STORAGE_PATH"
         ARCHIVE=$DISK_TMP/$ASSET
     fi
 fi
@@ -1122,7 +1107,7 @@ actual_sha=$(sha256_file "$ARCHIVE")
 [ "$actual_sha" = "$expected_sha" ] || die 'SHA-256 архива не совпадает с подписанным манифестом'
 verify_archive_listing
 
-# Повторно проверяем точные размеры после проверки подписи и SHA-256.
+# Recheck exact sizes after authentication and before unpacking or activation.
 flash_kb=$(free_kb "$STORAGE_PATH")
 exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
 [ "$flash_kb" -ge "$exact_flash_need" ] || die "после загрузки не хватает flash под распаковку и откат: нужно $exact_flash_need КиБ, свободно $flash_kb КиБ"
@@ -1130,10 +1115,6 @@ memory_kb=$(memory_available_kb)
 bootstrap_manager=builds/r2o-manager-linux-$ARCH
 bootstrap_datapath=builds/r2o-datapath-linux-$ARCH
 bundle_kb=$EXPANDED_KB
-tmp_free_kb=$(free_kb "$TMP")
-if [ "$memory_kb" -lt "$((PACKAGE_RAM_RESERVE_KB + bundle_kb))" ] || [ "$tmp_free_kb" -lt "$bundle_kb" ]; then
-    INSTALL_FROM_ARCHIVE=1
-fi
 if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
     bootstrap_bytes=$(awk -v manager="$bootstrap_manager" -v datapath="$bootstrap_datapath" '
         substr($0, 1, 1) == "-" && ($NF ~ /^router\// || $NF == manager || $NF == datapath) { total += $3 }
@@ -1141,17 +1122,20 @@ if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
     ' "$TMP/archive-listing")
     bundle_kb=$(((bootstrap_bytes + 1023) / 1024))
 fi
-[ "$memory_kb" -ge "$RAM_RESERVE_KB" ] ||
-    die "после проверки осталось мало RAM: нужно $RAM_RESERVE_KB КиБ, доступно $memory_kb КиБ"
-if [ "$tmp_free_kb" -ge "$bundle_kb" ] &&
-        { [ "$tmp_in_ram" -eq 0 ] || [ "$memory_kb" -ge "$((PACKAGE_RAM_RESERVE_KB + bundle_kb))" ]; }; then
-    :
-elif [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ]; then
-    [ -n "$DISK_TMP" ] || create_disk_staging
-    BUNDLE=$DISK_TMP/bundle
-elif [ "$tmp_free_kb" -lt "$bundle_kb" ] || [ "$memory_kb" -lt "$((RAM_RESERVE_KB + bundle_kb))" ]; then
-    die "не хватает ресурсов для предварительной проверки: нужно $((RAM_RESERVE_KB + bundle_kb)) КиБ RAM или $((DEPENDENCY_RESERVE_KB + bundle_kb)) КиБ на разделе установки"
+exact_ram_need=$RAM_RESERVE_KB
+if [ "$tmp_in_ram" -eq 1 ]; then
+    exact_ram_need=$((RAM_RESERVE_KB + bundle_kb))
 fi
+if [ "$memory_kb" -lt "$exact_ram_need" ] || [ "$(free_kb "$TMP")" -lt "$bundle_kb" ]; then
+    [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ] ||
+        die "не хватает ресурсов для предварительной проверки: нужно $exact_ram_need КиБ RAM или ещё $bundle_kb КиБ на разделе установки"
+    [ -n "$DISK_TMP" ] ||
+        DISK_TMP=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") ||
+        die "не удалось создать staging на $STORAGE_PATH"
+    BUNDLE=$DISK_TMP/bundle
+    exact_ram_need=$RAM_RESERVE_KB
+fi
+[ "$memory_kb" -ge "$exact_ram_need" ] || die "после проверки осталось мало RAM: нужно $exact_ram_need КиБ, доступно $memory_kb КиБ"
 
 mkdir -m 0700 "$BUNDLE" || die 'не удалось создать каталог распаковки'
 if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
@@ -1160,8 +1144,6 @@ if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
         die 'не удалось извлечь файлы предварительной проверки'
 else
     tar -xozf "$ARCHIVE" -C "$BUNDLE" || die 'не удалось распаковать подписанный выпуск'
-    # После полной распаковки скачанный архив больше не нужен.
-    [ -n "$LOCAL_ARCHIVE" ] || rm -f "$ARCHIVE"
 fi
 for required_file in \
     "$BUNDLE/builds/r2o-manager-linux-$ARCH" "$BUNDLE/router/install.sh" \
@@ -1180,7 +1162,7 @@ datapath=$BUNDLE/builds/r2o-datapath-linux-$ARCH
 if [ -f "${R2O_CONFIG:-$ROOT/config}" ] || [ -L "${R2O_CONFIG:-$ROOT/config}" ]; then
     runtime_config "${R2O_CONFIG:-$ROOT/config}"
 else
-    # Для чистой установки используем те же настройки и импорт, что и router/install.sh.
+    # Для чистой установки читаем те же настройки и перенос D2K, что применит router/install.sh.
     set -- --root "$TMP/preflight-config" --defaults "$BUNDLE/router/config.default"
     donor=${R2O_DONOR_CONFIG:-/opt/d2k/config}
     if [ -f "$donor" ]; then set -- "$@" --donor-config "$donor"; fi

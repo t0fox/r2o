@@ -413,11 +413,6 @@ fn recovers_only_exact_supported_keys_from_saved_plan_text() {
     ] {
         let text = candidate_text(key, Some(&ID)).unwrap();
         assert_eq!(candidate_key_from_plan_text(&text).as_deref(), Some(key));
-        assert!(
-            candidate_key_from_plan_text(&text.replace("proto tcp http", "proto tcp tls"))
-                .is_none()
-        );
-        assert!(candidate_key_from_plan_text(&text.replace('\n', "\r\n")).is_none());
     }
     assert!(candidate_key_from_plan_text("r2o-plan 1 11\nid invalid\n").is_none());
     assert!(candidate_key_from_plan_text("r2o-plan 1 11\nid éééééééééééééééé\n").is_none());

@@ -332,11 +332,11 @@ impl<'a> PlanModel<'a> {
 /// Неполное описание из тега истории для диагностики.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct DecodedModel {
+    pub schema: u8,
     pub family: PlanFamily,
     pub flags: u16,
-    pub partial: bool,
-    pub schema: u8,
     pub split_count: u8,
+    pub partial: bool,
 }
 
 pub fn decode_tag(tag: u16) -> Option<DecodedModel> {

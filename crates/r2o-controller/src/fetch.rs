@@ -5,7 +5,6 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::http_search::repeatable_path;
@@ -16,20 +15,12 @@ use rustls::{ProtocolVersion, RootCertStore, StreamOwned};
 const SO_MARK: libc::c_int = 36;
 pub const R2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок сетевой проверки Discovery";
-pub const R2O_FIRST_TLS_RESPONSE_DEFERRED: &str =
-    "первый ответ TLS не получен в короткое окно, нужна полная проверка";
-pub const R2O_FIRST_HTTP_RESPONSE_DEFERRED: &str =
-    "первый ответ HTTP не получен в короткое окно, нужна полная проверка";
-pub const R2O_TLS_HANDSHAKE_NO_RESPONSE: &str =
-    "TLS-рукопожатие не завершилось: сервер не ответил на ClientHello до истечения срока";
 
 #[derive(Clone, Copy)]
 pub struct R2oFetchPhaseBudget {
     pub timeout: Duration,
     pub deadline: Option<Instant>,
     pub rtc_transport: R2oRtcProbe,
-    pub first_tls_response: Option<Duration>,
-    pub first_http_response: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -46,8 +37,6 @@ impl From<Duration> for R2oFetchPhaseBudget {
             timeout,
             deadline: None,
             rtc_transport: R2oRtcProbe::Disabled,
-            first_tls_response: None,
-            first_http_response: None,
         }
     }
 }
@@ -71,7 +60,7 @@ const R2O_VOLUME_TX_READ_MAX: Duration = Duration::from_secs(12);
 const R2O_VOLUME_TX_CHUNK_GAP: Duration = Duration::from_millis(50);
 pub const R2O_VOLUME_RX_TIMEOUT: Duration = Duration::from_secs(6);
 pub const R2O_VOLUME_RX_PROBE_GAP: Duration = Duration::from_millis(500);
-/// Идентификатор учёта выделенного буфера TLS-ответа.
+/// D2O diagnostic site `tcp.tls_rx_buffer`; учитывает реальный Vec ответа.
 const R2O_DIAG_TCP_TLS_RX_BUFFER: usize = 3;
 
 struct R2oRxBufferTracking {
@@ -206,33 +195,6 @@ pub struct FetchOptions {
     pub mark: Option<u32>,
 }
 
-/// Источник корней разрешается только на пути с проверкой доверия.
-#[derive(Clone)]
-enum ProbeRoots {
-    Mozilla,
-    Empty,
-    #[cfg(test)]
-    Custom(Arc<RootCertStore>),
-}
-
-impl ProbeRoots {
-    fn for_verification(self) -> Arc<RootCertStore> {
-        match self {
-            Self::Mozilla => crate::dns_health::dns_roots(),
-            Self::Empty => Arc::new(RootCertStore::empty()),
-            #[cfg(test)]
-            Self::Custom(roots) => roots,
-        }
-    }
-}
-
-#[cfg(test)]
-impl From<RootCertStore> for ProbeRoots {
-    fn from(roots: RootCertStore) -> Self {
-        Self::Custom(Arc::new(roots))
-    }
-}
-
 fn effective_mark(mark: Option<u32>) -> Option<u32> {
     mark.filter(|mark| *mark != 0)
 }
@@ -243,7 +205,7 @@ impl FetchOptions {
             || self.name.bytes().any(|byte| {
                 byte.is_ascii_control() || matches!(byte, b' ' | b'/' | b'\\' | b'@' | b'[' | b']')
             })
-            || ServerName::try_from(self.name.as_str()).is_err()
+            || ServerName::try_from(self.name.clone()).is_err()
         {
             return Err("имя цели недопустимо для SNI и заголовка Host".into());
         }
@@ -251,8 +213,8 @@ impl FetchOptions {
             return Err("порт должен быть в диапазоне 1–65535".into());
         }
         let path_ok = if r2o_fetch_doh_query().is_some() {
-            // DoH разрешает строку запроса. Исключаем управляющие символы,
-            // кавычку и обратную косую черту.
+            // C `d2k_verify_doh_on` разрешает query в request target; запрещены
+            // только управляющие символы, кавычка и обратный слэш.
             let bytes = self.path.as_bytes();
             !bytes.is_empty()
                 && bytes[0] == b'/'
@@ -371,7 +333,7 @@ pub struct R2oHttpReadResponse {
     pub connection_close: bool,
 }
 
-/// Результат проверки страницы с ограниченным бюджетом запросов.
+/// Уровень C `d2k_ver_level`, который выставляет `request_page_budget`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum R2oRequestPageLevel {
@@ -473,8 +435,9 @@ fn r2o_request_page_final(
     })
 }
 
-/// Оценивает разобранный ответ и определяет, завершить ли пробу или
-/// продолжить её по разрешённому перенаправлению на том же сервере.
+/// C `request_page_budget` без IO: принимает уже разобранный ответ и
+/// возвращает ровно те level/status/complete/budget/location/reason, которые
+/// C выставил бы после `read_status_rd`/`budget_tcp`.
 pub fn r2o_request_page_budget_from_state(
     state: &R2oRequestPageBudgetState<'_>,
 ) -> R2oRequestPageDecision {
@@ -547,7 +510,7 @@ pub fn r2o_request_page_budget_from_state(
         {
             return r2o_request_page_final(
                 state,
-                R2oRequestPageLevel::Handshake,
+                R2oRequestPageLevel::Application,
                 format!(
                     "HTTP {}, HTTPS redirect получен полностью ({} байт); цель перехода не проверялась",
                     response.status, response.body_bytes
@@ -582,13 +545,6 @@ pub fn r2o_request_page_budget_from_state(
         && (!state.requested_range || matches!(response.status, 200 | 206))
         && (response.status != 206 || response.range_expected == Some(response.body_bytes))
     {
-        if !r2o_core::http_response::successful_status(response.status) {
-            return r2o_request_page_final(
-                state,
-                R2oRequestPageLevel::Handshake,
-                format!("сервер завершил ответ с кодом HTTP {}", response.status),
-            );
-        }
         return r2o_request_page_final(
             state,
             R2oRequestPageLevel::Application,
@@ -742,13 +698,17 @@ fn r2o_verify_tls_connected_stream_with_alpn_inner(
             options.wire_len,
             alpn_protocols,
         ),
-        None => crate::r2o_tls::r2o_tls_client_connection_with_alpn(
-            &options.name,
-            options.tls12,
-            options.wire_len,
-            RootCertStore::empty(),
-            alpn_protocols,
-        ),
+        None => {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            crate::r2o_tls::r2o_tls_client_connection_with_alpn(
+                &options.name,
+                options.tls12,
+                options.wire_len,
+                roots,
+                alpn_protocols,
+            )
+        }
     }?;
     while connection.is_handshaking() {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -897,7 +857,7 @@ pub fn r2o_verify_tls_replayed_client_hello(
 
 /// Проверяет завершённый HTTP-ответ для прямого RX-результата.
 pub fn r2o_fetch_result_is_direct_complete(result: &FetchResult) -> bool {
-    r2o_core::http_response::successful_status(result.status)
+    (200..300).contains(&result.status)
         && result.complete
         && result.application_verified
         && !result.r2o_volume_observation.resource_mismatch
@@ -905,30 +865,6 @@ pub fn r2o_fetch_result_is_direct_complete(result: &FetchResult) -> bool {
             result.http_outcome,
             R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
         )
-}
-
-/// Полный аутентифицированный ответ показывает, что HTTP-сервер доступен.
-pub fn r2o_fetch_result_origin_responded(result: &FetchResult) -> bool {
-    result.tls.is_some()
-        && result.peer_name_ok == Some(true)
-        && result.ech_accepted != Some(false)
-        && result.dns_probe.is_none()
-        && (200..600).contains(&result.status)
-        && result.status != 451
-        && result.complete
-        && !result.r2o_volume_observation.resource_mismatch
-        && !result.r2o_volume_observation.local_limit
-        && !matches!(
-            result.http_outcome,
-            R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
-        )
-}
-
-/// Полное перенаправление проверяет первый HTTPS-узел без проверки цели перехода.
-pub fn r2o_fetch_result_origin_redirected(result: &FetchResult) -> bool {
-    !result.cloudflare_challenge
-        && r2o_fetch_result_origin_responded(result)
-        && r2o_fetch_external_https_redirect(result.status, result.location.as_bytes())
 }
 
 /// Проверяет, можно ли сохранить ресурсы ответа как подсказки планировщика.
@@ -993,7 +929,9 @@ impl R2oFetchEncoding {
     }
 }
 
-/// Проверка корня принимает gzip и deflate. Проверка ресурса запрашивает identity.
+/// Обычный verifier d2o использует gzip, deflate без выбранного пути.
+/// В discovery отсутствие пути представлено корнем; явный ресурсный путь
+/// проверяется identity, как в `d2k_verify_probe_path_on(..., encoding=0)`.
 pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     if path == "/" {
         R2oFetchEncoding::GzipDeflate
@@ -1002,8 +940,8 @@ pub fn r2o_verification_encoding(path: &str) -> R2oFetchEncoding {
     }
 }
 
-/// Подтверждённый обрыв входящего потока включает проверку с identity.
-/// При обрыве исходящего потока применяется обычная проверка.
+/// Candidate checks after the volume probe use d2o's RX verifier only when
+/// the incoming cut was proved. A TX-only cut keeps the ordinary verifier.
 pub fn r2o_volume_candidate_encoding(path: &str, rx_cut: bool) -> R2oFetchEncoding {
     if rx_cut {
         R2oFetchEncoding::Identity
@@ -1076,10 +1014,12 @@ pub struct R2oQuicFetchResult {
 
 /// Выполнить один GET через QUIC и HTTP/3.
 pub fn r2o_fetch_quic(options: &FetchOptions) -> Result<R2oQuicFetchResult, String> {
-    r2o_fetch_quic_with_roots(options, RootCertStore::empty())
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_quic_with_roots(options, roots)
 }
 
-/// Совместимая точка входа для QUIC-пробы с записью имени сертификата.
+/// Выполнить QUIC GET с явно заданными корнями доверия.
 pub fn r2o_fetch_quic_with_roots(
     options: &FetchOptions,
     roots: RootCertStore,
@@ -1087,15 +1027,17 @@ pub fn r2o_fetch_quic_with_roots(
     r2o_fetch_quic_with_roots_and_budget(options, roots, 0)
 }
 
-/// Выполнить HTTP/3-замер с бюджетом датаграмм.
+/// Выполнить HTTP/3-замер с системными корнями и бюджетом датаграмм.
 pub fn r2o_fetch_quic_with_budget(
     options: &FetchOptions,
     budget_packets: u32,
 ) -> Result<R2oQuicFetchResult, String> {
-    r2o_fetch_quic_with_roots_and_budget(options, RootCertStore::empty(), budget_packets)
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_quic_with_roots_and_budget(options, roots, budget_packets)
 }
 
-/// Выполнить HTTP/3-замер с записью имени сертификата и бюджетом датаграмм.
+/// Выполнить HTTP/3-замер с заданными корнями и бюджетом датаграмм.
 pub fn r2o_fetch_quic_with_roots_and_budget(
     options: &FetchOptions,
     roots: RootCertStore,
@@ -1254,7 +1196,8 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_and_phase_timeout(
 }
 
 /// Выполнить HTTPS-проверку по соединённому потоку с указанным режимом
-/// кодирования. Фазы проверки входящего потока могут явно выбрать identity или gzip.
+/// кодирования. Нужен для специальных d2o RX-фаз, которые выбирают identity
+/// или gzip независимо от стандартного verifier.
 pub fn r2o_fetch_connected_stream_with_packet_budget_phase_timeout_and_encoding(
     options: &FetchOptions,
     stream: TcpStream,
@@ -1294,21 +1237,23 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
             "TCP-сокет подключён к {peer}, ожидался HTTPS-адрес {address}"
         ));
     }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_connected_stream_with_roots_and_encoding(
         options,
         stream,
         address,
         Instant::now(),
         encoding,
-        ProbeRoots::Mozilla,
+        roots,
         None,
         packet_budget,
         phase_budget,
     )
 }
 
-/// Проверяет HTTP по TLS-соединению, воспроизводящему измеренную раскладку.
-/// Ошибка подготовки возвращается до записи в сокет.
+/// Run the same HTTP verifier with a TLS connection that can reproduce the
+/// exact measured layout. A preparation error occurs before any TLS write.
 pub fn fetch_tcp_order(
     options: &FetchOptions,
     stream: TcpStream,
@@ -1329,12 +1274,12 @@ pub fn fetch_tcp_order(
         address,
         Instant::now(),
         encoding,
-        ProbeRoots::Empty,
+        RootCertStore::empty(),
         None,
         None,
         None,
         Some(connection),
-        r2o_tcp_data_packets,
+        |socket| r2o_tcp_counters(socket).data_packets,
     )
 }
 
@@ -1391,13 +1336,15 @@ pub fn r2o_fetch_ech_connected_stream_with_phase_budget(
             "TCP-сокет подключён к {peer}, ожидался HTTPS-адрес {address}"
         ));
     }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_connected_stream_with_roots_and_encoding(
         options,
         stream,
         address,
         Instant::now(),
         encoding,
-        ProbeRoots::Mozilla,
+        roots,
         Some(ech),
         None,
         phase_budget,
@@ -1413,7 +1360,8 @@ const R2O_ECH_PROBE_MARK_REASON: &str = "метка измерительного
 /// TLS/HTTP-фазы.
 const R2O_ECH_PROBE_CONTACT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Результат ECH-пробы со владением открытым сокетом.
+/// C `d2k_ver_result` в объёме ECH-пробы. Сокет остаётся открытым до
+/// `r2o_ech_probe_close`, как у C (комментарий `d2k_verify_close`).
 #[derive(Debug)]
 pub struct R2oEchProbeOutcome {
     pub level: i32,
@@ -1442,7 +1390,7 @@ impl R2oEchProbeOutcome {
         self.stream.as_ref().map_or(-1, TcpStream::as_raw_fd)
     }
 
-    /// Закрыть сокет и сбросить сохранённый номер дескриптора.
+    /// Закрыть сокет; C `d2k_verify_close`.
     pub fn close(&mut self) {
         self.stream.take();
         self.reported_fd = -1;
@@ -1537,16 +1485,26 @@ fn r2o_ech_connect_existing(
     result
 }
 
-/// Ответ ECH-пробы с HTTP 429 учитывается как проверка браузера, если
-/// классификатор ещё не распознал блокировку или юридический отказ.
-fn r2o_ech_fetch_level(fetch: &FetchResult) -> i32 {
+/// C `ech_http_denial` + уровни `request_page_budget`: 429 становится
+/// CHALLENGE только если ответ ещё не DENIED/BLOCKPAGE.
+fn r2o_ech_fetch_level(fetch: &FetchResult, host: &str) -> i32 {
     let base = if fetch.cloudflare_challenge {
         crate::live::R2O_VER_CHALLENGE
     } else if fetch.http_outcome == R2oFetchHttpOutcome::Blocked {
         crate::live::R2O_VER_BLOCKPAGE
     } else if fetch.http_outcome == R2oFetchHttpOutcome::LegalDenial {
         crate::live::R2O_VER_DENIED
-    } else if r2o_fetch_result_is_direct_complete(fetch) {
+    } else if (300..400).contains(&fetch.status) {
+        if fetch.complete
+            && r2o_fetch_external_https_redirect(fetch.status, fetch.location.as_bytes())
+            && r2o_fetch_same_origin_redirect(&fetch.location, host).is_none()
+        {
+            crate::live::R2O_VER_APPLICATION
+        } else {
+            crate::live::R2O_VER_HANDSHAKE
+        }
+    } else if fetch.status != 0 && fetch.complete && !fetch.r2o_volume_observation.resource_mismatch
+    {
         crate::live::R2O_VER_APPLICATION
     } else {
         crate::live::R2O_VER_HANDSHAKE
@@ -1687,7 +1645,7 @@ pub fn r2o_verify_probe_ech_on(
     };
     match r2o_fetch_ech_connected_stream_with_phase_timeout(&options, stream, config, deadline) {
         Ok(fetch) => {
-            outcome.level = r2o_ech_fetch_level(&fetch);
+            outcome.level = r2o_ech_fetch_level(&fetch, origin);
             outcome.name_ok = match fetch.peer_name_ok {
                 Some(true) => 1,
                 Some(false) => 0,
@@ -1708,8 +1666,8 @@ pub fn r2o_verify_probe_ech_on(
     outcome
 }
 
-/// Выполняет ECH-пробу с готовой конфигурацией. Метка DNS применяется при
-/// открытии нового сокета.
+/// C `d2k_verify_probe_ech_origin_on` с уже разрешённой конфигурацией.
+/// `use_fd >= 0` не получает dns_mark (`use_fd < 0 ? dns_mark : 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn r2o_verify_probe_ech_origin_on_with_config(
     use_fd: Option<TcpStream>,
@@ -1800,86 +1758,9 @@ pub fn r2o_fetch_with_encoding(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
-    r2o_fetch_with_roots_and_encoding(options, r2o_encoding, ProbeRoots::Mozilla)
-}
-
-/// Проверка прямого HTTPS с обычной проверкой цепочки сертификатов.
-pub fn verify_direct_https(options: &FetchOptions) -> Result<FetchResult, String> {
-    options.validate()?;
-    let started = Instant::now();
-    let deadline = started
-        .checked_add(options.deadline)
-        .ok_or_else(|| "срок проверки HTTPS слишком велик".to_owned())?;
-    let address = resolve_target(options)?;
-    let socket = connect_target(address, options.mark, remaining(deadline)?)
-        .map_err(|error| error.source.to_string())?;
-    let mut options = options.clone();
-    options.ip = Some(address.ip());
-    options.deadline = remaining(deadline)?;
-    verify_direct_https_stream(&options, socket)
-}
-
-/// Проверяет HTTPS на уже подключённом сокете со сверкой цепочки сертификатов.
-pub fn verify_direct_https_stream(
-    options: &FetchOptions,
-    socket: TcpStream,
-) -> Result<FetchResult, String> {
-    verify_direct_https_stream_with_grease(options, socket, false)
-}
-
-/// Проверяет прямой HTTPS с тем же наличием ECH GREASE, что у клиента.
-pub fn verify_direct_https_stream_with_grease(
-    options: &FetchOptions,
-    socket: TcpStream,
-    ech_grease: bool,
-) -> Result<FetchResult, String> {
-    options.validate()?;
-    let started = Instant::now();
-    let deadline = started
-        .checked_add(options.deadline)
-        .ok_or_else(|| "срок проверки HTTPS слишком велик".to_owned())?;
-    let address = resolve_target(options)?;
-    if socket.peer_addr().map_err(|error| error.to_string())? != address {
-        return Err("сокет проверки HTTPS подключён к другому адресу".into());
-    }
-    let roots = Some(ProbeRoots::Mozilla.for_verification());
-    let connection = if ech_grease {
-        crate::r2o_tls::r2o_tls_ech_mode_connection(
-            &options.name,
-            crate::ech::r2o_ech_grease_mode()?,
-            options.wire_len,
-            roots,
-            None,
-        )?
-    } else {
-        crate::dns_health::trusted_dns_tls_connection(
-            &options.name,
-            options.tls12,
-            None,
-            &[b"http/1.1".to_vec()],
-            roots,
-            None,
-        )?
-    };
-    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
-        options,
-        socket,
-        address,
-        started,
-        r2o_verification_encoding(&options.path),
-        ProbeRoots::Empty,
-        None,
-        None,
-        Some(R2oFetchPhaseBudget {
-            timeout: options.deadline,
-            deadline: Some(deadline),
-            rtc_transport: R2oRtcProbe::Disabled,
-            first_tls_response: None,
-            first_http_response: None,
-        }),
-        Some(connection),
-        r2o_tcp_data_packets,
-    )
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_with_roots_and_encoding(options, r2o_encoding, roots)
 }
 
 /// Проверить двусторонний обмен WebSocket после Hello, сохранив общий срок зонда.
@@ -1890,17 +1771,17 @@ pub fn r2o_fetch_rtc_transport(
     let deadline = Instant::now()
         .checked_add(options.deadline)
         .ok_or_else(|| "срок проверки WebSocket слишком велик".to_owned())?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
         R2oFetchEncoding::Identity,
-        ProbeRoots::Mozilla,
+        roots,
         None,
         Some(R2oFetchPhaseBudget {
             timeout: options.deadline,
             deadline: Some(deadline),
             rtc_transport: probe,
-            first_tls_response: None,
-            first_http_response: None,
         }),
     )
     .map_err(|error| error.message)
@@ -1908,17 +1789,15 @@ pub fn r2o_fetch_rtc_transport(
 
 /// Выполнить HTTPS GET и сохранить признак локального отказа SO_MARK для CLI.
 pub fn r2o_fetch_detailed(options: &FetchOptions) -> Result<FetchResult, R2oFetchError> {
-    r2o_fetch_with_roots_and_encoding_detailed(
-        options,
-        R2oFetchEncoding::Identity,
-        ProbeRoots::Mozilla,
-    )
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_with_roots_and_encoding_detailed(options, R2oFetchEncoding::Identity, roots)
 }
 
 fn r2o_fetch_with_roots_and_encoding(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
 ) -> Result<FetchResult, String> {
     r2o_fetch_with_roots_and_encoding_detailed(options, r2o_encoding, roots)
         .map_err(|error| error.message)
@@ -1927,7 +1806,7 @@ fn r2o_fetch_with_roots_and_encoding(
 fn r2o_fetch_with_roots_and_encoding_detailed(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
 ) -> Result<FetchResult, R2oFetchError> {
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
@@ -2003,10 +1882,12 @@ fn r2o_verify_probe_with_encoding(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
         encoding,
-        ProbeRoots::Mozilla,
+        roots,
         Some(R2O_VERIFY_STEP_TIMEOUT),
         Some(R2O_VERIFY_STEP_TIMEOUT.into()),
     )
@@ -2016,8 +1897,9 @@ fn r2o_verify_probe_with_encoding(
 /// Закрыть fd и обнулить его (−1), идемпотентно.
 pub fn r2o_verify_close(fd: &mut i32) {
     if *fd >= 0 {
-        // Безопасность: вызывающий передал владение дескриптором. После
-        // закрытия сбрасываем номер, чтобы следующий вызов был безопасен.
+        // SAFETY: вызывающий передал владение этим fd и просит его закрыть,
+        // как C `d2k_verify_close`; после close значение становится -1,
+        // поэтому повторный вызов не закрывает чужой дескриптор.
         unsafe {
             libc::close(*fd);
         }
@@ -2059,10 +1941,12 @@ pub fn r2o_fetch_with_phase_timeout(
     if phase_timeout.is_zero() {
         return Err("срок шага должен быть больше нуля".into());
     }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         options,
         r2o_verification_encoding(&options.path),
-        ProbeRoots::Mozilla,
+        roots,
         Some(phase_timeout),
         Some(phase_timeout.into()),
     )
@@ -2072,7 +1956,7 @@ pub fn r2o_fetch_with_phase_timeout(
 fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_budget: Option<R2oFetchPhaseBudget>,
 ) -> Result<FetchResult, R2oFetchError> {
@@ -2113,7 +1997,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
     address: SocketAddr,
     started: Instant,
     r2o_encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     ech: Option<&rustls::client::EchConfig>,
     packet_budget: Option<u32>,
     phase_budget: Option<R2oFetchPhaseBudget>,
@@ -2129,7 +2013,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding(
         packet_budget,
         phase_budget,
         None,
-        r2o_tcp_data_packets,
+        |socket| r2o_tcp_counters(socket).data_packets,
     )
 }
 
@@ -2139,7 +2023,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
     address: SocketAddr,
     started: Instant,
     r2o_encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     ech: Option<&rustls::client::EchConfig>,
     packet_budget: Option<u32>,
     phase_budget: Option<R2oFetchPhaseBudget>,
@@ -2183,7 +2067,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             options.tls12,
             options.wire_len,
             deadline,
-            pin.is_none().then(|| roots.for_verification()),
+            std::sync::Arc::new(roots),
             pin,
         )
         .map_err(|(_, reason)| reason)?;
@@ -2270,7 +2154,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &options.name,
                 ech.clone(),
                 options.wire_len,
-                (dns_probe && pin.is_none()).then(|| roots.for_verification()),
+                dns_probe.then_some(roots),
                 pin,
             )?
         } else if dot_query.is_some() {
@@ -2279,7 +2163,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 options.tls12,
                 options.wire_len,
                 &[b"dot".to_vec()],
-                pin.is_none().then(|| roots.for_verification()),
+                std::sync::Arc::new(roots),
                 pin,
             )?
         } else if phase_budget.is_some_and(|budget| budget.rtc_transport == R2oRtcProbe::EchGrease)
@@ -2288,7 +2172,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &options.name,
                 crate::ech::r2o_ech_grease_mode()?,
                 options.wire_len,
-                Some(roots.for_verification()),
+                Some(roots),
                 None,
             )?
         } else {
@@ -2296,43 +2180,18 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 &options.name,
                 options.tls12,
                 options.wire_len,
-                RootCertStore::empty(),
+                roots,
             )?
         };
         (connection, socket)
     };
     let mut r2o_socket = R2oTlsTcpStream::new(socket);
-    if let Some(window) = phase_budget.and_then(|budget| budget.first_tls_response)
-        && !tcp_order
-        && ech.is_none()
-        && !dns_probe
-    {
-        r2o_socket.first_response = Some(R2oFirstTlsRead {
-            window,
-            until: None,
-            handshake_end: deadline,
-        });
-    }
     while connection.is_handshaking() {
-        if !tcp_order
-            && r2o_socket.read_timed_out
-            && r2o_socket.r2o_wire_bytes == 0
-            && Instant::now() >= deadline
-        {
-            return Err(R2O_TLS_HANDSHAKE_NO_RESPONSE.into());
-        }
         set_deadline(&r2o_socket.socket, deadline)?;
         match connection.complete_io(&mut r2o_socket) {
             Ok(_) => {}
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|error| error.is::<R2oDeferredTlsRead>()) =>
-            {
-                return Err(R2O_FIRST_TLS_RESPONSE_DEFERRED.into());
-            }
-            // После промежуточного таймаута сокета продолжаем рукопожатие
-            // до крайнего срока фазы.
+            // EAGAIN/TimedOut от SO_RCVTIMEO — не отказ сервера. D2O ждёт
+            // полный фазовый таймаут, а не первый истёкший квант.
             Err(error)
                 if matches!(
                     error.kind(),
@@ -2344,9 +2203,6 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 if Instant::now() >= deadline {
                     if tcp_order {
                         return Err(format!("{TCP_ORDER_PEER_FAILURE}: {error}"));
-                    }
-                    if r2o_socket.read_timed_out && r2o_socket.r2o_wire_bytes == 0 {
-                        return Err(R2O_TLS_HANDSHAKE_NO_RESPONSE.into());
                     }
                     return Err(format!("TLS-рукопожатие не завершилось: {error}"));
                 }
@@ -2514,7 +2370,11 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         .transpose()?;
     let root_probe = options.path == "/";
     let mut redirects = 0;
-    // Gateway и голосовой WebSocket проверяем при запросе корня вне DNS-пробы.
+    // DoH-запрос того же потока. Обычный GET его не
+    // несёт; запрос ставится вызывающим до `fetch`.
+    // D2O различает корневой verifier-зонд (initial_path == NULL) и явный
+    // ресурсный путь. В R2O корневой зонд представлен как "/", поэтому
+    // Gateway-протокол проверяется для этого же пути.
     let voice_websocket = r2o_is_discord_voice_websocket(&options.name, options.port);
     if !dns_probe
         && root_probe
@@ -2616,14 +2476,6 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             write_result?;
             None
         };
-        let mut first_http_deadline = if !dns_probe && redirects == 0 {
-            phase_budget
-                .and_then(|budget| budget.first_http_response)
-                .and_then(|window| Instant::now().checked_add(window))
-                .filter(|&end| end < response_deadline)
-        } else {
-            None
-        };
 
         let mut parser = HttpResponseParser::with_verify_header_capacity(false, 65_536);
         let _r2o_http_buffer = R2oHttpResponseBufferTracking::new();
@@ -2642,23 +2494,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             if parser.is_complete() || parser.is_invalid() || parser.is_halted() {
                 break;
             }
-            if first_http_deadline.is_some_and(|end| Instant::now() >= end) {
-                first_http_deadline = None;
-                let records = &stream.sock.r2o_records;
-                // Если TLS-запись уже началась, дочитываем её с обычным сроком.
-                if Instant::now() < response_deadline
-                    && records.valid
-                    && records.header_len == 0
-                    && records.body_remaining == 0
-                {
-                    reason = Some(R2O_FIRST_HTTP_RESPONSE_DEFERRED.into());
-                    break;
-                }
-            }
-            if let Err(error) = set_deadline(
-                &stream.sock.socket,
-                first_http_deadline.unwrap_or(response_deadline),
-            ) {
+            if let Err(error) = set_deadline(&stream.sock.socket, response_deadline) {
                 reason = Some(error);
                 break;
             }
@@ -2675,7 +2511,6 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     break;
                 }
                 Ok(length) => {
-                    first_http_deadline = None;
                     let r2o_bytes = &buffer[..length];
                     if parser.headers_complete() {
                         if let Some(tap) = &mut r2o_resource_tap {
@@ -2761,10 +2596,6 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
                 {
-                    // Сокет может вернуть таймаут раньше абсолютного срока чтения.
-                    if Instant::now() < response_deadline {
-                        continue;
-                    }
                     reason = Some("срок ожидания HTTP-ответа истёк".into());
                     break;
                 }
@@ -2885,10 +2716,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 && parser.headers_complete()
                 && (!matches!(parser.status(), 200 | 206) || !css_content_type));
         let mut request_page_response = None;
-        if doh_query.is_none()
-            && !response_late
-            && reason.as_deref() != Some(R2O_FIRST_HTTP_RESPONSE_DEFERRED)
-        {
+        if doh_query.is_none() && !response_late {
             // C `request_page_budget`: уже разобранный ответ решает
             // level/complete/reason; IO-повторы бюджета добавляются ниже.
             let read_error = reason.as_deref().map_or_else(String::new, |text| {
@@ -2988,8 +2816,10 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             Vec::new()
         };
         let (r2o_packet_budget, r2o_budget_note) = if let Some(need) = packet_budget {
-            // Повторные запросы для измерения бюджета допустимы только
-            // после полного прикладного ответа.
+            // C `request_page_budget` вызывает `budget_tcp` только после
+            // успешной/подтверждённой страницы; challenge, BLOCKED/LEGAL_DENIAL
+            // и неподтверждённый redirect выходят раньше, оставляя
+            // NOT_CHECKED (0), а не NOT_APPLICABLE.
             if complete
                 && parser.status() >= 100
                 && parser.headers_complete()
@@ -3002,8 +2832,6 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         timeout: options.deadline,
                         deadline: overall_deadline,
                         rtc_transport: R2oRtcProbe::Disabled,
-                        first_tls_response: None,
-                        first_http_response: None,
                     },
                     need,
                     r2o_http_connection_closes(parser.headers()),
@@ -3269,18 +3097,18 @@ fn r2o_fetch_chunked(headers: &[u8]) -> bool {
 
 /// Выполнить отдельную RX-проверку identity/gzip с донорскими повторами.
 pub fn r2o_fetch_measure_rx_volume(options: &FetchOptions) -> R2oFetchVolumeRxResult {
-    r2o_fetch_measure_rx_volume_with_roots(options, ProbeRoots::Mozilla)
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_measure_rx_volume_with_roots(options, roots)
 }
 
 pub fn r2o_fetch_measure_rx_volume_with_fallback_path(
     options: &FetchOptions,
     fallback_path: Option<&str>,
 ) -> R2oFetchVolumeRxResult {
-    r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
-        options,
-        fallback_path,
-        ProbeRoots::Mozilla,
-    )
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(options, fallback_path, roots)
 }
 
 /// Выполнить RX-проверку с донорским сроком на TCP, TLS и HTTP шаги.
@@ -3289,10 +3117,12 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_phase_timeout(
     fallback_path: Option<&str>,
     phase_timeout: Duration,
 ) -> R2oFetchVolumeRxResult {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         options,
         fallback_path,
-        ProbeRoots::Mozilla,
+        roots,
         Some(phase_timeout),
         Some(phase_timeout),
     )
@@ -3305,10 +3135,12 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_timeouts(
     connect_timeout: Duration,
     phase_timeout: Duration,
 ) -> R2oFetchVolumeRxResult {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         options,
         fallback_path,
-        ProbeRoots::Mozilla,
+        roots,
         Some(connect_timeout),
         Some(phase_timeout),
     )
@@ -3317,7 +3149,7 @@ pub fn r2o_fetch_measure_rx_volume_with_fallback_path_and_timeouts(
 fn r2o_fetch_rx_probe(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> Result<FetchResult, String> {
@@ -3346,7 +3178,7 @@ fn r2o_fetch_rx_probe(
 fn r2o_fetch_with_roots_and_encoding_with_timeouts(
     options: &FetchOptions,
     encoding: R2oFetchEncoding,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> Result<FetchResult, String> {
@@ -3384,7 +3216,7 @@ fn r2o_fetch_rx_probe_is_unmeasured(result: &FetchResult) -> bool {
 fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
     options: &FetchOptions,
     fallback_path: Option<&str>,
-    roots: ProbeRoots,
+    roots: RootCertStore,
 ) -> R2oFetchVolumeRxResult {
     r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
         options,
@@ -3398,7 +3230,7 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
 fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
     options: &FetchOptions,
     fallback_path: Option<&str>,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> R2oFetchVolumeRxResult {
@@ -3429,7 +3261,8 @@ fn r2o_fetch_measure_rx_volume_with_fallback_path_and_roots_and_timeouts(
     r2o_fetch_rx_fallback_result(primary, fallback, path, short_bytes)
 }
 
-/// Допускает корректный путь, отличный от текущего и первого пути повтора.
+/// C `resource_retry_path`: путь не равен текущему, не повторяет уже
+/// выбранный retry и проходит `d2k_resource_path_ok`.
 fn r2o_fallback_path_allowed(current: &str, primary_retry: Option<&str>, candidate: &str) -> bool {
     candidate != current
         && primary_retry != Some(candidate)
@@ -3464,7 +3297,7 @@ fn r2o_fetch_rx_fallback_result(
 
 fn r2o_fetch_measure_rx_volume_with_roots(
     options: &FetchOptions,
-    roots: ProbeRoots,
+    roots: RootCertStore,
 ) -> R2oFetchVolumeRxResult {
     r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(options, roots, None, None)
 }
@@ -3480,7 +3313,7 @@ fn r2o_volume_retry_keeps_short(retry: &R2oFetchVolumeRxResult) -> bool {
 
 fn r2o_fetch_measure_rx_volume_with_roots_and_phase_timeout(
     options: &FetchOptions,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> R2oFetchVolumeRxResult {
@@ -3564,7 +3397,7 @@ fn r2o_volume_error_is_tls_unavailable(error: &str) -> bool {
 
 fn r2o_fetch_measure_rx_volume_once(
     options: &FetchOptions,
-    roots: ProbeRoots,
+    roots: RootCertStore,
     connect_timeout: Option<Duration>,
     phase_timeout: Option<Duration>,
 ) -> R2oFetchVolumeRxResult {
@@ -3717,6 +3550,15 @@ fn r2o_fetch_measure_rx_volume_once(
 pub fn r2o_fetch_measure_tx_volume(
     options: &FetchOptions,
 ) -> Result<R2oFetchVolumeTxResult, String> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    r2o_fetch_measure_tx_volume_with_roots(options, roots)
+}
+
+fn r2o_fetch_measure_tx_volume_with_roots(
+    options: &FetchOptions,
+    roots: RootCertStore,
+) -> Result<R2oFetchVolumeTxResult, String> {
     options.validate()?;
     let r2o_started = Instant::now();
     let r2o_address = resolve_target(options)?;
@@ -3751,7 +3593,7 @@ pub fn r2o_fetch_measure_tx_volume(
             &options.name,
             options.tls12,
             options.wire_len,
-            RootCertStore::empty(),
+            roots,
         ) {
             Ok(connection) => connection,
             Err(error) => {
@@ -3887,7 +3729,9 @@ pub fn r2o_fetch_measure_tx_volume(
     })
 }
 
-/// Запрос WebSocket с версией Gateway и параметром кодирования ответа.
+/// Запрос Gateway-проверки байт в байт как `request_gateway_websocket` из
+/// D2O: обычный GET корня для `gateway.discord.gg` отвечает 404 и ничего не
+/// говорит о том, что кандидат несёт протокол Gateway.
 const R2O_GATEWAY_REQUEST: &[u8] = b"GET /?v=10&encoding=json HTTP/1.1\r\n\
 Host: gateway.discord.gg\r\n\
 User-Agent: Mozilla/5.0\r\n\
@@ -4534,26 +4378,7 @@ struct R2oTlsTcpStream {
     socket: TcpStream,
     r2o_wire_bytes: u64,
     r2o_records: R2oTlsRecordTracker,
-    first_response: Option<R2oFirstTlsRead>,
-    read_timed_out: bool,
 }
-
-struct R2oFirstTlsRead {
-    window: Duration,
-    until: Option<Instant>,
-    handshake_end: Instant,
-}
-
-#[derive(Debug)]
-struct R2oDeferredTlsRead;
-
-impl std::fmt::Display for R2oDeferredTlsRead {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(R2O_FIRST_TLS_RESPONSE_DEFERRED)
-    }
-}
-
-impl std::error::Error for R2oDeferredTlsRead {}
 
 impl R2oTlsTcpStream {
     fn new(socket: TcpStream) -> Self {
@@ -4561,71 +4386,22 @@ impl R2oTlsTcpStream {
             socket,
             r2o_wire_bytes: 0,
             r2o_records: R2oTlsRecordTracker::default(),
-            first_response: None,
-            read_timed_out: false,
         }
     }
 
     fn r2o_reset_after_handshake(&mut self) {
         self.r2o_wire_bytes = 0;
         self.r2o_records = R2oTlsRecordTracker::default();
-        self.first_response = None;
     }
 
     fn r2o_record_missing(&self) -> u32 {
         self.r2o_records.body_missing_bytes()
     }
-
-    fn read_first_response(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let Some(window) = self.first_response.as_mut() else {
-            return self.socket.read(buffer);
-        };
-        // Пока ClientHello не принят сокетом к отправке целиком, rustls не читает TLS.
-        let now = Instant::now();
-        let until = if self.r2o_wire_bytes == 0 {
-            *window.until.get_or_insert_with(|| {
-                now.checked_add(window.window)
-                    .unwrap_or(window.handshake_end)
-                    .min(window.handshake_end)
-            })
-        } else {
-            // После первого байта каждое чтение учитывает остаток штатного срока фазы.
-            window.handshake_end
-        };
-        let deferred_at = |now| (until..window.handshake_end).contains(&now);
-        let wait = until.saturating_duration_since(now);
-        if wait.is_zero() {
-            return Err(if deferred_at(now) {
-                io::Error::other(R2oDeferredTlsRead)
-            } else {
-                io::ErrorKind::TimedOut.into()
-            });
-        }
-        self.socket.set_read_timeout(Some(wait))?;
-        match self.socket.read(buffer) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) && deferred_at(Instant::now()) =>
-            {
-                Err(io::Error::other(R2oDeferredTlsRead))
-            }
-            result => result,
-        }
-    }
 }
 
 impl Read for R2oTlsTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let result = self.read_first_response(buffer);
-        self.read_timed_out = result.as_ref().is_err_and(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            )
-        });
-        let length = result?;
+        let length = self.socket.read(buffer)?;
         if length != 0 {
             self.r2o_wire_bytes = self.r2o_wire_bytes.saturating_add(length as u64);
             self.r2o_records.observe(&buffer[..length]);
@@ -4636,15 +4412,6 @@ impl Read for R2oTlsTcpStream {
 
 impl Write for R2oTlsTcpStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if let Some(window) = self.first_response.as_ref() {
-            let wait = window
-                .handshake_end
-                .saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.socket.set_write_timeout(Some(wait))?;
-        }
         self.socket.write(buffer)
     }
 
@@ -4861,14 +4628,10 @@ fn r2o_tcp_counters(stream: &TcpStream) -> R2oTcpCounters {
 
 #[cfg(target_os = "linux")]
 pub fn r2o_verify_tcp_data_packets(stream: &TcpStream) -> i64 {
-    r2o_tcp_data_packets(stream).map_or(-1, i64::from)
+    r2o_tcp_counters(stream).data_packets.map_or(-1, i64::from)
 }
 
-fn r2o_tcp_data_packets(stream: &TcpStream) -> Option<u32> {
-    r2o_tcp_counters(stream).data_packets
-}
-
-/// Число пакетов с данными из `TCP_INFO`, либо −1 при отсутствии счётчиков.
+/// C `fd_packets`/`d2k_verify_packets_hook`: пакеты с данными или -1.
 #[cfg(target_os = "linux")]
 pub fn r2o_fd_packets(fd: std::os::fd::RawFd) -> i64 {
     r2o_tcp_info_data_packets(fd).map_or(-1, i64::from)
@@ -5833,24 +5596,6 @@ mod tests {
     }
 
     #[test]
-    fn полный_редирект_подтверждает_исходный_https_узел() {
-        let mut result =
-            response_for_classification(302, R2oFetchHttpOutcome::Neutral, true, false);
-        result.peer_name_ok = Some(true);
-        result.location = "https://next.example.com/".into();
-        assert!(r2o_fetch_result_origin_redirected(&result));
-        assert!(!r2o_fetch_result_is_direct_complete(&result));
-        result.complete = false;
-        assert!(!r2o_fetch_result_origin_redirected(&result));
-        result.complete = true;
-        result.http_outcome = R2oFetchHttpOutcome::Blocked;
-        assert!(!r2o_fetch_result_origin_redirected(&result));
-        result.http_outcome = R2oFetchHttpOutcome::Neutral;
-        result.peer_name_ok = Some(false);
-        assert!(!r2o_fetch_result_origin_redirected(&result));
-    }
-
-    #[test]
     fn rx_probe_повторяет_только_рукопожатие_как_c() {
         let mut result = response_for_classification(0, R2oFetchHttpOutcome::Neutral, false, false);
         result.handshake_verified = false;
@@ -6161,8 +5906,7 @@ mod tests {
             Some(crate::dns_health::DohQuery::Message(query.clone())),
             None,
         );
-        let result =
-            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into());
+        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots);
         r2o_fetch_doh_query_set(None, None);
         let request = request_receiver.recv().expect("получить DoH-запрос");
         server.join().unwrap();
@@ -6212,11 +5956,8 @@ mod tests {
             mark: None,
         };
         r2o_fetch_doh_query_set(Some(crate::dns_health::DohQuery::Message(query)), None);
-        let result = r2o_fetch_with_roots_and_encoding(
-            &options,
-            R2oFetchEncoding::Identity,
-            roots_invalid.into(),
-        );
+        let result =
+            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots_invalid);
         r2o_fetch_doh_query_set(None, None);
         server.join().unwrap();
         let result = result.expect("DoH fetch с невалидным телом завершается");
@@ -6429,7 +6170,7 @@ mod tests {
                 address,
                 Instant::now(),
                 R2oFetchEncoding::Identity,
-                RootCertStore::empty().into(),
+                RootCertStore::empty(),
                 None,
                 None,
                 None,
@@ -6452,7 +6193,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots.into(),
+            roots,
             None,
             None,
             None,
@@ -6529,8 +6270,7 @@ mod tests {
             frame
         };
         r2o_fetch_dot_query_set(Some(frame.clone()), None);
-        let result =
-            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into());
+        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots);
         r2o_fetch_dot_query_set(None, None);
         let received = frame_receiver.recv().expect("получить DoT-кадр");
         server.join().unwrap();
@@ -6613,7 +6353,7 @@ mod tests {
         );
 
         let encodings = (0..3)
-            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("известная фаза RX"))
+            .map(|phase| r2o_layered_rx_candidate_encoding(phase).expect("d2o layered RX phase"))
             .map(|encoding| match encoding {
                 R2oFetchEncoding::Identity => "identity",
                 R2oFetchEncoding::Gzip => "gzip",
@@ -7032,9 +6772,8 @@ mod tests {
         };
         for (range, _, status, verified, mismatch) in cases {
             let encoding = R2oFetchEncoding::Identity.with_range(range);
-            let result =
-                r2o_fetch_with_roots_and_encoding(&options, encoding, roots.clone().into())
-                    .expect("прочитать ответ локального HTTPS-сервера");
+            let result = r2o_fetch_with_roots_and_encoding(&options, encoding, roots.clone())
+                .expect("прочитать ответ локального HTTPS-сервера");
             assert_eq!(result.status, status);
             assert_eq!(result.application_verified, verified, "{result:?}");
             assert_eq!(result.r2o_volume_observation.resource_mismatch, mismatch);
@@ -7103,9 +6842,8 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result =
-            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into())
-                .expect("завершить HTTPS-замер с redirect");
+        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots)
+            .expect("завершить HTTPS-замер с redirect");
         let requests = request_receiver.recv().expect("получить оба HTTP-запроса");
         server.join().unwrap();
 
@@ -7116,344 +6854,6 @@ mod tests {
         assert_eq!(result.http_outcome, R2oFetchHttpOutcome::Positive);
         assert!(result.complete);
         assert!(result.application_verified);
-    }
-
-    #[test]
-    fn first_http_response_window_defers_only_silence_after_handshake() {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        use rustls::{ServerConfig, ServerConnection};
-        use std::{net::TcpListener, thread};
-
-        const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
-        const DELAY: Duration = Duration::from_millis(220);
-        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let der = CertificateDer::from(certificate.serialize_der().unwrap());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certificate.serialize_private_key_der(),
-        ));
-        let config = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![der.clone()], key)
-                .unwrap(),
-        );
-        let mut roots = RootCertStore::empty();
-        roots.add(der).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            for attempt in 0..7 {
-                let (socket, _) = listener.accept().unwrap();
-                socket.set_nodelay(true).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let connection = ServerConnection::new(Arc::clone(&config)).unwrap();
-                let mut tls = StreamOwned::new(connection, socket);
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    tls.read_exact(&mut byte).unwrap();
-                    request.push(byte[0]);
-                }
-                assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
-                match attempt {
-                    0 | 2 => {
-                        assert_eq!(tls.sock.read(&mut [0]).unwrap(), 0);
-                        continue;
-                    }
-                    4 => {
-                        let midpoint = PAGE.len() - 2;
-                        tls.write_all(&PAGE[..midpoint]).unwrap();
-                        tls.flush().unwrap();
-                        thread::sleep(DELAY);
-                        tls.write_all(&PAGE[midpoint..]).unwrap();
-                    }
-                    5 => {
-                        tls.conn.writer().write_all(PAGE).unwrap();
-                        let mut record = Vec::new();
-                        tls.conn.write_tls(&mut record).unwrap();
-                        tls.sock.write_all(&record[..2]).unwrap();
-                        thread::sleep(DELAY);
-                        tls.sock.write_all(&record[2..]).unwrap();
-                    }
-                    6 => {
-                        thread::sleep(DELAY);
-                        tls.write_all(PAGE).unwrap();
-                    }
-                    _ => tls.write_all(PAGE).unwrap(),
-                }
-                tls.flush().unwrap();
-            }
-        });
-        let options = FetchOptions {
-            name: "localhost".into(),
-            ip: Some(address.ip()),
-            port: address.port(),
-            path: "/".into(),
-            deadline: Duration::from_millis(850),
-            tls12: false,
-            wire_len: None,
-            mark: None,
-        };
-        let fetch = |short: bool| {
-            let started = Instant::now();
-            r2o_fetch_connected_stream_with_roots_and_encoding(
-                &options,
-                TcpStream::connect(address).unwrap(),
-                address,
-                started,
-                R2oFetchEncoding::Identity,
-                roots.clone().into(),
-                None,
-                None,
-                short.then_some(R2oFetchPhaseBudget {
-                    deadline: Some(started + options.deadline),
-                    first_http_response: Some(Duration::from_millis(50)),
-                    ..options.deadline.into()
-                }),
-            )
-            .unwrap()
-        };
-        let complete = |result: FetchResult| {
-            assert_eq!(result.status, 200);
-            assert_eq!(result.peer_name_ok, Some(true));
-            assert_eq!(result.body_bytes, 4);
-            assert!(result.complete && result.application_verified);
-        };
-        let started = Instant::now();
-        assert_eq!(fetch(false).status, 0);
-        complete(fetch(false));
-        let normal = started.elapsed();
-        let started = Instant::now();
-        let deferred = fetch(true);
-        assert_eq!(deferred.tls, Some("1.3"));
-        assert_eq!(
-            deferred.reason.as_deref(),
-            Some(R2O_FIRST_HTTP_RESPONSE_DEFERRED)
-        );
-        assert!(!deferred.application_verified);
-        complete(fetch(true));
-        let short = started.elapsed();
-        complete(fetch(true));
-        complete(fetch(true));
-        complete(fetch(false));
-        server.join().unwrap();
-        println!(
-            "R2O_FIRST_HTTP_RESPONSE baseline_us={} deferred_us={}",
-            normal.as_micros(),
-            short.as_micros()
-        );
-        assert!(normal > short * 2);
-    }
-
-    #[test]
-    fn first_tls_response_window_defers_silence_and_preserves_partial_handshake() {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        use rustls::{ServerConfig, ServerConnection};
-        use std::{net::TcpListener, thread};
-
-        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let certificate_der = CertificateDer::from(certificate.serialize_der().unwrap());
-        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certificate.serialize_private_key_der(),
-        ));
-        let config = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![certificate_der.clone()], private_key)
-                .unwrap(),
-        );
-        let mut roots = RootCertStore::empty();
-        roots.add(certificate_der).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            'connections: for attempt in 0..10 {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket.set_nodelay(true).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(8)))
-                    .unwrap();
-                let mut connection = ServerConnection::new(Arc::clone(&config)).unwrap();
-                while !connection.wants_write() {
-                    assert_ne!(connection.read_tls(&mut socket).unwrap(), 0);
-                    connection.process_new_packets().unwrap();
-                }
-                if matches!(attempt, 0 | 1 | 3 | 4 | 7) {
-                    // Приёмник получил ClientHello и оставляет соединение открытым без ответа.
-                    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
-                    continue;
-                }
-                if matches!(attempt, 6 | 9) {
-                    let mut flight = Vec::new();
-                    while connection.wants_write() {
-                        connection.write_tls(&mut flight).unwrap();
-                    }
-                    socket.write_all(&flight[..1]).unwrap();
-                    if attempt == 9 {
-                        thread::sleep(Duration::from_millis(70));
-                        socket.write_all(&flight[1..2]).unwrap();
-                        thread::sleep(Duration::from_millis(70));
-                        if socket.write_all(&flight[2..]).is_err() {
-                            continue;
-                        }
-                    } else {
-                        thread::sleep(Duration::from_millis(170));
-                        socket.write_all(&flight[1..]).unwrap();
-                    }
-                } else if attempt == 8 {
-                    thread::sleep(Duration::from_millis(170));
-                }
-                let mut tls = StreamOwned::new(connection, socket);
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    if let Err(error) = tls.read_exact(&mut byte) {
-                        assert_eq!(attempt, 9, "{error}");
-                        continue 'connections;
-                    }
-                    request.push(byte[0]);
-                }
-                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
-                    .unwrap();
-                tls.flush().unwrap();
-            }
-        });
-        let options = FetchOptions {
-            name: "localhost".into(),
-            ip: Some(address.ip()),
-            port: address.port(),
-            path: "/".into(),
-            deadline: R2O_VERIFY_STEP_TIMEOUT,
-            tls12: false,
-            wire_len: None,
-            mark: None,
-        };
-        let fetch = |short: bool, phase_timeout: Option<Duration>| {
-            let budget = R2oFetchPhaseBudget {
-                first_tls_response: short.then_some(Duration::from_millis(40)),
-                ..phase_timeout.unwrap_or(options.deadline).into()
-            };
-            r2o_fetch_connected_stream_with_roots_and_encoding(
-                &options,
-                TcpStream::connect(address).unwrap(),
-                address,
-                Instant::now(),
-                R2oFetchEncoding::Identity,
-                roots.clone().into(),
-                None,
-                None,
-                Some(budget),
-            )
-        };
-        let started = Instant::now();
-        for _ in 0..2 {
-            assert_ne!(
-                fetch(false, None).unwrap_err(),
-                R2O_FIRST_TLS_RESPONSE_DEFERRED
-            );
-        }
-        assert!(fetch(false, None).unwrap().application_verified);
-        let baseline = started.elapsed();
-        let started = Instant::now();
-        for _ in 0..2 {
-            assert_eq!(
-                fetch(true, None).unwrap_err(),
-                R2O_FIRST_TLS_RESPONSE_DEFERRED
-            );
-        }
-        assert!(fetch(true, None).unwrap().application_verified);
-        let short = started.elapsed();
-        // Первый байт пришёл вовремя, оставшаяся часть ServerHello позже короткого окна.
-        assert!(fetch(true, None).unwrap().application_verified);
-        assert_eq!(
-            fetch(true, None).unwrap_err(),
-            R2O_FIRST_TLS_RESPONSE_DEFERRED
-        );
-        // Полная проверка отложенной цели допускает поздний первый байт.
-        assert!(fetch(false, None).unwrap().application_verified);
-        let expired = fetch(true, Some(Duration::from_millis(110))).unwrap_err();
-        assert!(
-            expired == "срок ожидания TLS/HTTP-запроса истёк"
-                || expired.starts_with("TLS-рукопожатие не завершилось:"),
-            "{expired}"
-        );
-        server.join().unwrap();
-        println!(
-            "R2O_FIRST_TLS_RESPONSE baseline_us={} deferred_us={}",
-            baseline.as_micros(),
-            short.as_micros()
-        );
-        assert!(baseline > short * 10);
-    }
-
-    #[test]
-    fn https_полный_ответ_401_403_404_подтверждает_доступность_сервера() {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        use std::{net::TcpListener, sync::Arc, thread};
-
-        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let der = CertificateDer::from(certificate.serialize_der().unwrap());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certificate.serialize_private_key_der(),
-        ));
-        let mut roots = RootCertStore::empty();
-        roots.add(der.clone()).unwrap();
-        let config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![der], key)
-                .unwrap(),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            for status in [401, 403, 404, 200] {
-                let (socket, _) = listener.accept().unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let connection = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
-                let mut stream = StreamOwned::new(connection, socket);
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).unwrap();
-                    request.push(byte[0]);
-                }
-                assert!(request.starts_with(b"GET /resource HTTP/1.1\r\n"));
-                write!(
-                    stream,
-                    "HTTP/1.1 {status} Status\r\nContent-Length: 4\r\n\r\nbody"
-                )
-                .unwrap();
-                stream.flush().unwrap();
-            }
-        });
-        let options = FetchOptions {
-            name: "localhost".into(),
-            ip: Some(endpoint.ip()),
-            port: endpoint.port(),
-            path: "/resource".into(),
-            deadline: Duration::from_secs(3),
-            tls12: false,
-            wire_len: None,
-            mark: None,
-        };
-        for status in [401, 403, 404, 200] {
-            let result = r2o_fetch_with_roots_and_encoding(
-                &options,
-                R2oFetchEncoding::Identity,
-                roots.clone().into(),
-            )
-            .unwrap();
-            assert_eq!(result.address, endpoint);
-            assert_eq!(result.status, status);
-            assert!(r2o_fetch_result_origin_responded(&result));
-            assert_eq!(r2o_fetch_result_is_direct_complete(&result), status == 200);
-        }
-        server.join().unwrap();
     }
 
     #[test]
@@ -7545,15 +6945,13 @@ mod tests {
                 address,
                 started,
                 R2oFetchEncoding::Identity,
-                roots.clone().into(),
+                roots.clone(),
                 None,
                 repeat.then_some(5),
                 Some(R2oFetchPhaseBudget {
                     timeout: Duration::from_secs(2),
                     deadline: limited.then(|| started + options.deadline),
                     rtc_transport: R2oRtcProbe::Disabled,
-                    first_tls_response: None,
-                    first_http_response: None,
                 }),
                 None,
                 |_| {
@@ -7618,7 +7016,7 @@ mod tests {
             let mut stream = StreamOwned::new(connection, socket);
             let large_body = vec![b'x'; 256 * 1024];
             let mut requests = 0;
-            for body in [&b"first"[..], &b"second"[..], large_body.as_slice()] {
+            for body in [&b"denied"[..], &b"denied-again"[..], large_body.as_slice()] {
                 let mut request = Vec::new();
                 let mut byte = [0_u8; 1];
                 while !request.ends_with(b"\r\n\r\n") {
@@ -7629,7 +7027,7 @@ mod tests {
                 }
                 requests += 1;
                 let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(headers.as_bytes()).unwrap();
@@ -7645,7 +7043,7 @@ mod tests {
             name: "localhost".into(),
             port: address.port(),
             ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            path: "/resource".into(),
+            path: "/denied".into(),
             deadline: Duration::from_secs(5),
             tls12: false,
             wire_len: None,
@@ -7659,7 +7057,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots.into(),
+            roots,
             None,
             Some(50),
             None,
@@ -7667,7 +7065,7 @@ mod tests {
             |_| packet_counts.next(),
         )
         .expect("завершить HTTP-проверку бюджета TCP");
-        assert_eq!(result.status, 200);
+        assert_eq!(result.status, 403);
         assert!(result.complete);
         assert!(result.application_verified);
         assert_eq!(
@@ -7753,7 +7151,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots.into(),
+            roots,
             None,
             Some(5),
             None,
@@ -7906,7 +7304,7 @@ mod tests {
                 address,
                 Instant::now(),
                 R2oFetchEncoding::Identity,
-                roots.into(),
+                roots,
                 None,
                 Some(5),
                 None,
@@ -8010,9 +7408,8 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result =
-            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Gzip, roots.into())
-                .expect("завершить HTTPS-замер");
+        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Gzip, roots)
+            .expect("завершить HTTPS-замер");
         let request = request_receiver.recv().expect("получить HTTP-запрос");
         server.join().unwrap();
 
@@ -8103,9 +7500,8 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result =
-            r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots.into())
-                .expect("завершить HTTPS-замер");
+        let result = r2o_fetch_with_roots_and_encoding(&options, R2oFetchEncoding::Identity, roots)
+            .expect("завершить HTTPS-замер");
         server.join().unwrap();
 
         assert_eq!(result.status, 0);
@@ -8180,7 +7576,7 @@ mod tests {
             address,
             Instant::now(),
             R2oFetchEncoding::Identity,
-            roots.into(),
+            roots,
             None,
             None,
             None,
@@ -8275,14 +7671,8 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_rx_probe(
-            &options,
-            R2oFetchEncoding::Identity,
-            roots.into(),
-            None,
-            None,
-        )
-        .expect("завершить повторный RX-запрос");
+        let result = r2o_fetch_rx_probe(&options, R2oFetchEncoding::Identity, roots, None, None)
+            .expect("завершить повторный RX-запрос");
         let requests = request_receiver.try_iter().collect::<Vec<_>>();
         server.join().unwrap();
 
@@ -8365,7 +7755,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
         let requests = request_receiver
             .try_iter()
             .map(|request| String::from_utf8_lossy(&request).to_ascii_lowercase())
@@ -8491,7 +7881,7 @@ mod tests {
                 mark: None,
             };
             let started = Instant::now();
-            let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
+            let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
             let elapsed = started.elapsed();
             finished.send(()).unwrap();
             (server.join().unwrap(), result, elapsed)
@@ -8615,7 +8005,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
         let requests = request_receiver.try_iter().collect::<Vec<_>>();
         server.join().unwrap();
 
@@ -8739,7 +8129,7 @@ mod tests {
         let result = r2o_fetch_measure_rx_volume_with_fallback_path_and_roots(
             &options,
             Some("/css/known.css"),
-            roots.into(),
+            roots,
         );
         let requests = request_receiver
             .try_iter()
@@ -8827,7 +8217,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots.into());
+        let result = r2o_fetch_measure_rx_volume_with_roots(&options, roots);
         server.join().unwrap();
 
         assert_eq!(result.retry_path.as_deref(), Some("/css/site.css"));
@@ -8865,6 +8255,8 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("открыть HTTPS-приёмник");
         let address = listener.local_addr().unwrap();
@@ -8897,7 +8289,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_tx_volume(&options).unwrap();
+        let result = r2o_fetch_measure_tx_volume_with_roots(&options, roots).unwrap();
         let requests = request_receiver
             .try_iter()
             .map(|request| String::from_utf8_lossy(&request).into_owned())
@@ -8945,6 +8337,8 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate_der).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("открыть HTTPS-приёмник");
         let address = listener.local_addr().unwrap();
@@ -8989,7 +8383,7 @@ mod tests {
             wire_len: None,
             mark: None,
         };
-        let result = r2o_fetch_measure_tx_volume(&options).unwrap();
+        let result = r2o_fetch_measure_tx_volume_with_roots(&options, roots).unwrap();
         server.join().unwrap();
         (result, request_receiver.try_iter().collect())
     }
@@ -9285,39 +8679,66 @@ mod tests {
         };
 
         let mut fetch = response_for_classification(200, R2oFetchHttpOutcome::Neutral, true, true);
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_APPLICATION);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_APPLICATION
+        );
 
         fetch.complete = false;
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_HANDSHAKE);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_HANDSHAKE
+        );
 
         fetch.status = 403;
         fetch.complete = true;
         fetch.http_outcome = R2oFetchHttpOutcome::Blocked;
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_BLOCKPAGE);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_BLOCKPAGE
+        );
 
         fetch.http_outcome = R2oFetchHttpOutcome::LegalDenial;
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_DENIED);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_DENIED
+        );
 
         fetch.status = 429;
         fetch.http_outcome = R2oFetchHttpOutcome::Neutral;
         fetch.complete = true;
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_CHALLENGE);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_CHALLENGE
+        );
         assert_eq!(
             r2o_ech_probe_reason(&fetch, R2O_VER_CHALLENGE),
             "ECH origin ответил HTTP 429; подбор не должен усиливать отказ сервера"
         );
 
         fetch.http_outcome = R2oFetchHttpOutcome::Blocked;
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_BLOCKPAGE);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_BLOCKPAGE
+        );
         fetch.http_outcome = R2oFetchHttpOutcome::LegalDenial;
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_DENIED);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_DENIED
+        );
 
         fetch.status = 302;
         fetch.http_outcome = R2oFetchHttpOutcome::Neutral;
         fetch.location = "https://other.example/next".into();
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_HANDSHAKE);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_APPLICATION
+        );
         fetch.location = "/next".into();
-        assert_eq!(r2o_ech_fetch_level(&fetch), R2O_VER_HANDSHAKE);
+        assert_eq!(
+            r2o_ech_fetch_level(&fetch, "origin.example"),
+            R2O_VER_HANDSHAKE
+        );
     }
 
     #[test]
@@ -9597,15 +9018,13 @@ mod tests {
                 address,
                 Instant::now(),
                 R2oFetchEncoding::Identity,
-                roots.clone().into(),
+                roots.clone(),
                 None,
                 None,
                 (measurement != NotMeasured).then_some(R2oFetchPhaseBudget {
                     timeout: options.deadline,
                     deadline: Some(Instant::now() + options.deadline),
                     rtc_transport: probe,
-                    first_tls_response: None,
-                    first_http_response: None,
                 }),
             )
             .unwrap();

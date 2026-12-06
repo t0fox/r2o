@@ -135,22 +135,14 @@ fn splitter_ignores_empty_reads() {
 #[test]
 fn splitter_handles_the_four_byte_abridged_header() {
     let payload = vec![3u8; 4 * 0x80];
-    for marker in [0x7f, 0xff] {
-        let mut plain_packet = vec![marker];
-        plain_packet.extend_from_slice(&((payload.len() / 4) as u32).to_le_bytes()[..3]);
-        plain_packet.extend_from_slice(&payload);
+    let mut plain_packet = vec![0x7f];
+    plain_packet.extend_from_slice(&((payload.len() / 4) as u32).to_le_bytes()[..3]);
+    plain_packet.extend_from_slice(&payload);
+    let (mut splitter, mut enc, mut expected_enc) = harness(ProtoTag::Abridged);
+    let expected = encrypt(&mut expected_enc, &plain_packet);
 
-        for split_at in 0..=4 {
-            let (mut splitter, mut enc, mut expected_enc) = harness(ProtoTag::Abridged);
-            let expected = encrypt(&mut expected_enc, &plain_packet);
-            assert!(feed(&mut splitter, &mut enc, &plain_packet[..split_at]).is_empty());
-            assert_eq!(
-                feed(&mut splitter, &mut enc, &plain_packet[split_at..]),
-                vec![expected]
-            );
-            assert!(splitter.flush().is_empty());
-        }
-    }
+    assert_eq!(feed(&mut splitter, &mut enc, &plain_packet), vec![expected]);
+    assert!(splitter.flush().is_empty());
 }
 
 fn harness(proto: ProtoTag) -> (MsgSplitter, AesCtr256, AesCtr256) {

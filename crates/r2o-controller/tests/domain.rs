@@ -1,5 +1,4 @@
 use r2o_controller::domain::{is_member, normalize, registrable_domain};
-use std::collections::HashSet;
 
 #[test]
 fn normalizes_ascii_dns_names_and_rejects_invalid_hostnames() {
@@ -101,48 +100,4 @@ fn membership_matches_c_on_psl_edges() {
         "us-east-1.cs.amazonlightsail.com"
     ));
     assert!(!is_member("localhost", "localhost"));
-}
-
-#[test]
-fn generated_index_matches_every_rule_in_the_snapshot() {
-    let rules: HashSet<_> = include_str!("../data/psl_rules.txt")
-        .lines()
-        .filter(|rule| !rule.is_empty() && !rule.starts_with('#'))
-        .collect();
-    for rule in &rules {
-        let suffix = rule
-            .strip_prefix("*.")
-            .or_else(|| rule.strip_prefix('!'))
-            .unwrap_or(rule);
-        for name in [
-            suffix.to_owned(),
-            format!("r2o-test.{suffix}"),
-            format!("a.r2o-test.{suffix}"),
-            format!("r2o-test.{}.", suffix.to_ascii_uppercase()),
-        ] {
-            let expected = normalize(&name)
-                .ok()
-                .and_then(|name| registrable_from_rule_set(&name, &rules));
-            assert_eq!(registrable_domain(&name), expected, "{rule}: {name}");
-        }
-    }
-}
-
-fn registrable_from_rule_set(name: &str, rules: &HashSet<&str>) -> Option<String> {
-    let labels: Vec<_> = name.split('.').collect();
-    let mut matched = 0;
-    for len in (1..=labels.len()).rev() {
-        let suffix = labels[labels.len() - len..].join(".");
-        if rules.contains(format!("!{suffix}").as_str()) {
-            matched = len.checked_sub(1)?;
-            break;
-        }
-        if rules.contains(suffix.as_str()) {
-            matched = matched.max(len);
-        }
-        if len < labels.len() && rules.contains(format!("*.{suffix}").as_str()) {
-            matched = matched.max(len + 1);
-        }
-    }
-    (matched > 0 && matched < labels.len()).then(|| labels[labels.len() - matched - 1..].join("."))
 }

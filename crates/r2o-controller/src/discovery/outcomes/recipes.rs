@@ -137,11 +137,11 @@ pub struct RecipeDiagnostics {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct RejectionCounts {
     pub empty: u32,
-    pub inapplicable: u32,
-    pub incompatible_scope: u32,
-    pub negative_evidence: u32,
-    pub no_fresh_success: u32,
     pub unknown_route: u32,
+    pub incompatible_scope: u32,
+    pub no_fresh_success: u32,
+    pub negative_evidence: u32,
+    pub inapplicable: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -241,32 +241,6 @@ impl Outcomes {
             (scope.port, scope.family, scope.shape, scope.profile)
                 == (endpoint.port(), target.family, target.shape, profile)
         })
-    }
-
-    /// Совпадение программы разрешает только свежую проверку на новой цели.
-    pub fn can_recheck_initial_program(
-        &self,
-        scope: ProbeScope,
-        target: u64,
-        program: u64,
-        recipe: PlanParameters,
-        now: u64,
-    ) -> bool {
-        let mut witnessed = false;
-        for entry in self.entries.iter().filter(|entry| entry.scope == scope) {
-            let same_program = entry.program == program;
-            if !same_program && entry.recipe.get() != Some(recipe) {
-                continue;
-            }
-            if entry.rejected_here(target, now)
-                || entry.recipe.is_veto()
-                || entry.recipe == Slot::INVALID
-            {
-                return false;
-            }
-            witnessed |= same_program && entry.recipe.empty() && entry.fresh_success(now);
-        }
-        witnessed
     }
 
     /// Чтение измеренного рецепта без увеличения счётчика назначенных проб.

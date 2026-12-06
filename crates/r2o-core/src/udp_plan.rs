@@ -8,7 +8,7 @@
 use crate::plan::{
     Emission, EmitKind, OriginalFate, POISON_IPID_ZERO, PacketInput, Plan, WIRE_BATCH_MAX,
 };
-use crate::wire::{build_udp_fragments, build_udp_packet, internet_checksum};
+use crate::wire::{build_udp_fragments, build_udp_packet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 #[cfg(unix)]
@@ -435,6 +435,20 @@ fn r2o_patch_fragment_id(fragment: &mut [u8], id: u32) {
         }
         _ => {}
     }
+}
+
+fn internet_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0_u32;
+    for chunk in bytes.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    if let Some(&last) = bytes.chunks_exact(2).remainder().first() {
+        sum += u32::from(last) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 #[cfg(unix)]

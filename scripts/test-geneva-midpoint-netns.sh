@@ -35,19 +35,8 @@ load_host=load.discovery-bench.com
 load_rate=${R2O_DISCOVERY_HTTPS_RATE:-0}
 trace_script=${R2O_DISCOVERY_HTTPS_TRACE:-}
 trace_resources=${R2O_DISCOVERY_RESOURCE_TRACE:-0}
-process_thp_disabled=${R2O_DISCOVERY_PROCESS_THP_DISABLED:-}
 cpu_profile=${R2O_DISCOVERY_CPU_PROFILE:-}
 cpu_load_script=${R2O_DISCOVERY_CPU_LOAD_SCRIPT:-}
-case "$process_thp_disabled" in
-  '') ;;
-  0|1)
-    if [ "$discovery" != --lan-discovery ]; then
-      echo 'R2O_DISCOVERY_PROCESS_THP_DISABLED применяется с --lan-discovery' >&2
-      exit 2
-    fi
-    ;;
-  *) echo 'R2O_DISCOVERY_PROCESS_THP_DISABLED принимает 0 или 1' >&2; exit 2 ;;
-esac
 if [ -n "$cpu_profile" ] && { [ -z "$measure" ] || [ ! -r "$cpu_load_script" ]; }; then
   echo 'Профиль CPU требует R2O_DISCOVERY_MEASURE и R2O_DISCOVERY_CPU_LOAD_SCRIPT' >&2
   exit 2
@@ -243,30 +232,8 @@ if [ -z "$lan" ]; then
 fi
 client blocked || true
 if grep -q 'CONNECTION ESTABLISHED' "$lab/blocked.log"; then echo 'Контрольная блокировка не сработала'; exit 1; fi
-start_discovery_daemon() {
-  if [ -z "$process_thp_disabled" ]; then
-    exec "$@"
-  fi
-  # Linux сохраняет настройку THP при exec и наследует её в дочерних процессах.
-  exec python3 -c '
-import ctypes
-import os
-import sys
-
-PR_SET_THP_DISABLE = 41
-PR_GET_THP_DISABLE = 42
-prctl = ctypes.CDLL(None, use_errno=True).prctl
-prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
-setting = int(sys.argv[1])
-if prctl(PR_SET_THP_DISABLE, setting, 0, 0, 0) < 0:
-    raise OSError(ctypes.get_errno(), "PR_SET_THP_DISABLE")
-if prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != setting:
-    raise RuntimeError("PR_GET_THP_DISABLE returned a different policy")
-os.execvp(sys.argv[2], sys.argv[2:])
-' "$process_thp_disabled" "$@"
-}
 if [ -n "$discovery" ]; then
-  start_discovery_daemon "$dp" --mode apply --queue 52692 --family ipv4 --mark 45 --probe-mark 46 --controller-only --control "$lab/dp.sock" >"$lab/datapath.log" 2>&1 &
+  "$dp" --mode apply --queue 52692 --family ipv4 --mark 45 --probe-mark 46 --controller-only --control "$lab/dp.sock" >"$lab/datapath.log" 2>&1 &
   daemon=$!
   sleep .3
   if [ -n "$lan" ]; then
@@ -279,7 +246,7 @@ if [ -n "$discovery" ]; then
     (umask 077; touch "$lab/diagnostics/enabled")
     diag_args=()
   fi
-  start_discovery_daemon "$controller" --serve "$lab/dp.sock" "$lab/catalog.json" --discover --mark 46 --measure-mark 46 \
+  "$controller" --serve "$lab/dp.sock" "$lab/catalog.json" --discover --mark 46 --measure-mark 46 \
     --live "$lab/discovery.json" "${diag_args[@]}" >"$lab/controller.log" 2>&1 &
   watcher=$!
   sleep 1
@@ -295,9 +262,6 @@ if [ -n "$discovery" ]; then
       for pid in "$watcher" "$daemon"; do
         cat "/proc/$pid/stat" || return
         awk '/^(VmRSS|VmHWM|Threads):/ { print }' "/proc/$pid/status" || return
-        if [ -r "/proc/$pid/smaps_rollup" ]; then
-          awk '/^(Pss|Pss_Anon|AnonHugePages):/ { print }' "/proc/$pid/smaps_rollup" || return
-        fi
       done
     }
     if [ -n "$cpu_profile" ]; then

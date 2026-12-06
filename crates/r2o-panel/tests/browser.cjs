@@ -26,7 +26,7 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function verifyUpdatePollingIdleCadence() {
+async function verifyUpdatePollingMatchesD2oIdleCadence() {
   const realNow = Date.now;
   let clock = 100000;
   let calls = 0;
@@ -51,7 +51,7 @@ async function verifyUpdatePollingIdleCadence() {
       clock += 2000;
       await app.pollUpdates(true);
     }
-    assert.equal(calls, 1, "плановый опрос в простое ждёт одну минуту");
+    assert.equal(calls, 1, "idle scheduled polling waits one minute, as in d2o");
     clock += 2000;
     await app.pollUpdates(true);
     assert.equal(calls, 2, "idle polling refreshes at one minute");
@@ -101,26 +101,7 @@ async function waitFor(read, description, attempts = 200) {
 }
 
 async function main() {
-  await verifyUpdatePollingIdleCadence();
-  {
-    const nodes = new Map();
-    const app = new panelUi.App({ getElementById(id) {
-      if (!nodes.has(id)) nodes.set(id, {});
-      return nodes.get(id);
-    } }, {});
-    let renders = 0;
-    app.renderFamilies = () => {};
-    app.renderBoxes = () => { renders += 1; };
-    app.status = { catalog_revision: "one", snapshot: { catalog_available: true } };
-    app.m = { linked: true, k: {}, groups: [],
-      boxes: [{ id: "box", toJSON() { throw new Error("повторное кодирование коробки"); } }] };
-    app.renderCatalog(false);
-    app.renderCatalog(false);
-    assert.equal(renders, 1, "опрос с прежней ревизией сохраняет отображение коробок");
-    app.status.catalog_revision = "two";
-    app.renderCatalog(false);
-    assert.equal(renders, 2, "новая ревизия обновляет отображение коробок");
-  }
+  await verifyUpdatePollingMatchesD2oIdleCadence();
   const voiceStages = [
     ["измеряем живой голосовой поток", 0],
     ["приём голоса стоит, ждём разговора", 1],
@@ -128,12 +109,12 @@ async function main() {
   ];
   for (const [phase, at] of voiceStages) {
     const track = panelUi.trackFor(phase);
-    assert.equal(track?.voice, true, `голосовой статус «${phase}» использует дорожку голоса`);
-    assert.equal(track?.at, at, `голосовой статус «${phase}» отмечает соответствующий этап`);
+    assert.equal(track?.voice, true, `голосовой статус «${phase}» использует дорожку d2o`);
+    assert.equal(track?.at, at, `голосовой статус «${phase}» отмечает правильный этап d2o`);
     assert.deepEqual(track?.steps.map((step) => step.label), ["Замер голоса", "Приём стоит", "Ждём ответа"]);
   }
   const ownPlanTrack = panelUi.trackFor("проверяем свои планы");
-  assert.equal(ownPlanTrack?.at, 5, "проверка своего плана отмечена на этапе проверки");
+  assert.equal(ownPlanTrack?.at, 5, "фаза проверки своего плана остаётся на дорожке d2o");
   assert.deepEqual(ownPlanTrack?.steps.map((step) => step.label), ["Очередь", "Форма", "Распознаём", "Свойства", "Планы", "Проверка", "Подтверждено"]);
   assert.equal(panelUi.trackFor("неизвестная фаза новой сборки"), null, "неизвестная фаза не выдумывает этап");
   assert.equal(diagnosticsUi.summary({ samples: [{ at: 1, processes: [], bindings: 0, plans: 0 }], events: [{ outcome: "failed" }, { outcome: "queue-expired" }, { outcome: "plan-found" }] }).includes("без подтверждённого результата: 2"), true, "диагностика считает отказ и истёкшую очередь неподтверждёнными исходами");
@@ -196,9 +177,8 @@ async function main() {
     boxes: [],
     groups: [],
     recipes: { schema: 2, state: "empty", rows: [], history: [], families: [
-      { family: "composite", plans: 1, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
-        saved_bindings: 2, initial_bindings: 2, initial_checks: 4, regular_enabled_bindings: 0,
-        history_source: "scoped_tcp", history_ranking: true, outcomes: { events: 1, probes: 3, applied: 1, application: 1 } },
+      { family: "composite", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
+        history_source: "scoped_tcp", history_ranking: true, outcomes: { events: 1, probes: 3, application: 1 } },
       { family: "tcp_order", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: true,
         history_source: "scoped_tcp", history_ranking: false, outcomes: null },
       { family: "dns", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
@@ -508,48 +488,13 @@ esac
   const familyCells = await evaluate(`[...document.querySelectorAll('.experience-family-table tbody tr')]
     .map(row => [...row.cells].map(cell => cell.textContent))`);
   assert.equal(familyCells[0][0], "composite");
-  assert.match(familyCells[0][1], /1 план · 2 сохранённые привязки/);
-  assert.match(familyCells[0][1], /0 включённых обычных привязок/);
-  assert.match(familyCells[0][1], /Из них 2 начальные HTTPS-привязки · 4 проверки HTTPS/);
-  assert.match(familyCells[1][1], /0 активных привязок/);
-  assert.doesNotMatch(familyCells[1][1], /начальн/);
   assert.match(familyCells[0][2], /История TCP влияет на порядок проб/);
-  assert.match(familyCells[0][3], /план исполнился в пробе 1/);
-  assert.match(familyCells[0][3], /полный обмен в пробе 1/);
+  assert.match(familyCells[0][3], /полный обмен 1/);
   assert.match(familyCells[1][2], /Поддерживает параметры/);
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#experience-tabs [role=tab] span')].map(tab => tab.textContent)"),
     ["Планы", "История", "Привязки"]);
   assert.match(familyCells[1][3], /Проб пока нет/);
   assert.match(familyCells[2][2], /Отдельный учёт протокола/);
-  const confirmed = new Date().toISOString();
-  liveState.boxes.push({
-    id: "initial-https",
-    updated: confirmed,
-    signals: [],
-    plans: [{ id: "initial-plan", proto: "tls", enabled: true }],
-    bindings: [false, true].map((recheck) => ({
-      kind: "initial", target: recheck ? "recheck.example" : "initial.example",
-      plan_id: "initial-plan", family: 4, transport: 6, shape: 1, tcp_profile: 2,
-      port: 443, confirmed, successes: 2, verified_by: 1, enabled: false, recheck,
-    })),
-  });
-  liveState.recipes.active_bindings = 0;
-  fs.writeFileSync(livePath, JSON.stringify(liveState));
-  await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
-  await waitFor(() => evaluate("document.querySelector('#experience-count-bindings').textContent === '2'"),
-    "проверенные начальные привязки входят в итог вкладки");
-  const initialPlan = await evaluate(`[...document.querySelectorAll('#experience-panel-plans .experience-plans tbody tr')]
-    .find(row => row.textContent.includes('initial-plan'))?.querySelector('.c-bindings').textContent`);
-  assert.match(initialPlan, /2 начальные HTTPS-привязки/);
-  await evaluate("document.querySelector('#experience-tab-bindings').click()");
-  const initialBindingRow = await evaluate("document.querySelector('.experience-bindings tbody tr').textContent");
-  assert.match(initialBindingRow, /initial-plan.*2 начальные HTTPS.*Ждут перепроверки — 1/);
-  liveState.boxes.pop();
-  delete liveState.recipes.active_bindings;
-  fs.writeFileSync(livePath, JSON.stringify(liveState));
-  await evaluate("document.querySelector('#experience-tab-plans').click(); document.dispatchEvent(new Event('visibilitychange'))");
-  await waitFor(() => evaluate("document.querySelector('#experience-count-bindings').textContent === '0'"),
-    "после обновления счётчик отражает текущий каталог");
   await evaluate("document.querySelector('#recipes-heading').focus()");
   await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", text: "\r", windowsVirtualKeyCode: 13 });
   await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
@@ -698,17 +643,6 @@ esac
   await evaluate("document.querySelector('#dns-protection-more summary').click()");
   assert.equal(await evaluate("document.querySelector('#dns-protection-more').open && document.querySelector('#dns-protection-extra .meta-chip').textContent === 'Недоступен'"), true);
   const dot = liveState.dns_services[0];
-  const counted = [[dot, 42], [liveState.dns_services[1], 17], [liveState.dns_services[3], 8]];
-  for (const [service, sent] of counted) {
-    service.requests_sent = sent;
-    service.usage_observed = true;
-  }
-  fs.writeFileSync(livePath, JSON.stringify(liveState));
-  await waitFor(() => evaluate(`[42, 17, 8].every(sent =>
-    [...document.querySelectorAll('#dns-protection .dns-service-diagnostics')]
-      .some(card => card.textContent.includes('ЗапросыОтправлено ' + sent)))`),
-  "счётчики запросов отображаются в карточках DoT, DoQ и DoH");
-  for (const [service] of counted) delete service.requests_sent;
   const dotV4 = dot.connections[0];
   const refusedResolver = liveState.dns_services[3];
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('#dns-protection-list > li')].slice(0, 2).map(card =>
@@ -1076,7 +1010,7 @@ esac
   await evaluate("location.hash = '#now'");
   await waitFor(() => evaluate("!document.querySelector('#now').hidden"), "возврат к обзору");
   assert.equal(await evaluate("document.title.includes('R2O')"), true, "заголовок страницы панели");
-  assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "навигация панели не содержит отдельного раздела настроек");
+  assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "в панели нет отдельного раздела настроек, которого нет в d2o");
   assert.equal(await evaluate("document.querySelectorAll('#app > section').length"), 5, "карточки DNS остаются внутри обзора");
   assert.equal(await evaluate("[...document.querySelectorAll('#app > section')].filter((section) => !section.hidden).length"), 1, "одновременно открыт ровно один экран");
   assert.equal(await evaluate("document.querySelector('#now').hidden === false"), true, "панель открывается на обзоре");
@@ -1097,7 +1031,7 @@ esac
     document.querySelector("#discovery-cpu-reserve").textContent
   ]`), ["Общая нагрузка CPU", "48%", "scaleX(0.48)", "100%", "7%"], "общая загрузка, ядро и резерв отображаются раздельно");
   await waitFor(() => evaluate("document.querySelector('.bindings tr[data-enabled] .t')?.textContent === 'Голос Discord'"), "голосовая привязка в коробке");
-  assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка показывает только подтверждённые в снимке данные");
+  assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка не добавляет заметку о RTP, которой нет в d2o");
   assert.equal(await evaluate("[...document.querySelectorAll('.search-plan-details')].some(plan => !plan.hidden)"), true, "карточка Discovery раскрывает сведения о плане");
   await waitFor(() => evaluate("[...document.querySelectorAll('.search-call .search-question')].some((row) => !row.hidden && row.textContent.includes('Что проверяем: whole'))"), "текущий вопрос классификатора в карточке Discovery");
   assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 4, "активные стадии представлены карточками, очередь выделена отдельно");
@@ -1113,7 +1047,7 @@ esac
       && !!row.querySelector('.status-mark') && !details.open
       && details.querySelector('.search-findings').textContent.includes('Resource temporarily unavailable');
   })()`), true, "ошибка отдельной пробы остаётся в подробностях активного поиска");
-  assert.equal(await evaluate("[...document.querySelectorAll('.search .track')].every((track) => track.querySelectorAll('.track-step').length === 7 && track.querySelector('.track-step:last-child').textContent === 'Подтверждено')"), true, "карточка показывает семь этапов до подтверждения");
+  assert.equal(await evaluate("[...document.querySelectorAll('.search .track')].every((track) => track.querySelectorAll('.track-step').length === 7 && track.querySelector('.track-step:last-child').textContent === 'Подтверждено')"), true, "карточка использует исходные семь этапов d2o");
   const liveSearch = liveState.searches.find((search) => search.target === "classifying.example");
   liveSearch.probes = 2;
   liveSearch.question = "split";
@@ -1140,7 +1074,6 @@ esac
   Object.assign(closed, {
     phase: "подбор завершился без сохранения плана", outcome: "closed", completed_at: new Date().toISOString(),
     candidate: "", plan: "", probe_applied: false,
-    completion_reason: "Исчерпан срок поиска",
     last_result: "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)"
   });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
@@ -1151,13 +1084,11 @@ esac
     const details = row.querySelector('.search-plan-details');
     const closed = !details.open && !details.hidden;
     details.querySelector('summary').click();
-    const proof = Object.fromEntries([...details.querySelectorAll('.search-findings dt')].map(term =>
-      [term.textContent, term.nextElementSibling.textContent]));
+    const proof = details.querySelector('.search-findings');
     return [closed, row.dataset.stage, details.open, row.querySelector('.search-phase').textContent,
-      proof['Применение'], proof['Подробности зонда'], proof['Итог поиска']];
-  })()`), [true, "5", true, "Обход не подтверждён", "Не подтверждено",
-    "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)", "Исчерпан срок поиска"],
-  "итог поиска показан отдельно от применения и ошибки последнего зонда");
+      proof.textContent.includes('Не подтверждено'), proof.textContent.includes('Connection reset by peer (os error 104)')];
+  })()`), [true, "5", true, "Обход не подтверждён", true, true],
+  "в раскрытых деталях сохранены данные о применении и полная ошибка зонда");
   const resolved = liveState.searches.shift();
   liveState.searches.push(resolved);
   fs.writeFileSync(livePath, JSON.stringify(liveState));
@@ -1244,7 +1175,7 @@ esac
   await waitFor(() => evaluate("document.querySelector('#searches .quiet') !== null"), "после ухода последней карточки появляется пустой список");
   assert.equal(await evaluate("document.querySelector('#searches .quiet').textContent"), "Результаты для сайтов сохраняются в каталоге, для DNS отображаются в карточке сервера.", "пустой список показывает, где появятся результаты, независимо от счётчика замеров");
   await waitFor(() => evaluate("!!document.querySelector('#telegram-body')?.dataset.state"), "обновление статуса Telegram");
-  assert.equal(await evaluate("document.querySelector('#telegram-body').dataset.state"), "stopped", "при неизвестном статусе Telegram панель показывает остановку");
+  assert.equal(await evaluate("document.querySelector('#telegram-body').dataset.state"), "stopped", "неизвестный Telegram status использует fallback d2o");
 
   await evaluate(`document.querySelector('a[href="#telegram"]').click()`);
   assert.equal(await evaluate("location.hash"), "#telegram", "ссылка навигации открывает раздел Telegram");
@@ -1798,46 +1729,6 @@ esac
   await evaluate("document.querySelector('#supporter-gallery .supporter-back').click()");
   await waitFor(() => evaluate("!document.querySelector('#supporter-gallery')"), "мобильная кнопка возвращает в панель");
   assert.equal(await evaluate("document.activeElement.matches('.mast-brand')"), true, "фокус возвращается на мобильный логотип");
-
-  const pagedStamp = new Date().toISOString();
-  function writePagedSnapshot(prefix, revision, location = "catalog.json") {
-    const stamp = pagedStamp;
-    const bindings = Array.from({length: 5000}, (_, index) => ({
-      kind: "name", target: `${prefix}-${String(index).padStart(4, "0")}.sample.test`,
-      plan_id: "paged-plan", level: 4, confirmed: stamp, enabled: true, successes: 1,
-      transport: 6, family: 4, shape: 0, tcp_profile: 0, verified_by: 0,
-      level_name: "application", recheck: false,
-    }));
-    const snapshot = {
-      linked: true, catalog_at: location,
-      boxes: [{ id: "paged-box", created: stamp, updated: stamp, signals: [], plans: [], bindings }],
-      groups: [], searches: [], targets: bindings.length,
-    };
-    const raw = Buffer.from(JSON.stringify(snapshot));
-    assert.ok(raw.length > 1024 * 1024);
-    const hex = (n) => n.toString(16).padStart(16, "0");
-    const index = hex(raw.indexOf(',"boxes":[')) + hex(raw.indexOf(',"groups":[')) + hex(revision);
-    const staged = livePath + ".page";
-    fs.writeFileSync(staged, Buffer.concat([
-      raw.subarray(0, -1), Buffer.from(`,"_r2o_live_v1":"${index}"}`)
-    ]));
-    fs.renameSync(staged, livePath);
-  }
-  writePagedSnapshot("old", 41);
-  await call("Page.navigate", { url: `http://localhost:${port}/#boxes` });
-  const firstBinding = (prefix) => evaluate(`document.querySelector('#boxes-body')?.textContent.includes('${prefix}-0000.sample.test')`);
-  const nextPage = () => evaluate("document.querySelector('#boxes-pages [data-page-next]').click()");
-  await waitFor(() => firstBinding("old"), "первая страница большого каталога");
-  assert.equal(await evaluate("document.querySelector('#filter').placeholder"), "Поиск на странице");
-  assert.ok(await evaluate("document.querySelectorAll('#boxes-body .bindings tbody tr').length <= 64"));
-  writePagedSnapshot("old", 41, "catalog-backup.json");
-  await nextPage();
-  await waitFor(() => evaluate("!document.querySelector('#boxes-pages [data-page-next]').disabled && !document.querySelector('#boxes-body').textContent.includes('old-0000.sample.test')"), "следующая страница привязок");
-  await evaluate("document.querySelector('#boxes-pages [data-page-back]').click()");
-  await waitFor(() => firstBinding("old"), "возврат на предыдущую страницу");
-  writePagedSnapshot("new", 42);
-  await evaluate("if (document.querySelector('#boxes-body').textContent.includes('old-0000.sample.test')) document.querySelector('#boxes-pages [data-page-next]').click()");
-  await waitFor(() => firstBinding("new"), "переход на первую страницу новой ревизии");
   assert.deepEqual(runtimeErrors, [], `ошибки JavaScript в браузере: ${runtimeErrors.join("; ")}`);
   console.log("Проверка Chrome-панели R2O: ПРОЙДЕНА");
 }

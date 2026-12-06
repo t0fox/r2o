@@ -2,11 +2,6 @@
 pub const MAX_HTTP_RESPONSE_HEADER_BYTES: usize = 8191;
 const LINE_CAPACITY: usize = 512; // C `char line[512]`.
 
-/// Успешный код запроса. Для прикладного доказательства также нужна проверка ответа.
-pub const fn successful_status(status: u16) -> bool {
-    matches!(status, 200..=299)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     Header,

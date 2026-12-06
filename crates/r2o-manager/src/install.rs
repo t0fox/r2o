@@ -1,9 +1,9 @@
 mod abi;
 mod rollback_archive;
 
-use super::{VerifyError, space, to_hex, validate_token, verify_release_archive};
+use super::{VerifyError, space, validate_token, verify_release_archive};
 use flate2::read::GzDecoder;
-use ring::digest::{Context, SHA256};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -23,7 +23,6 @@ const MANAGER_COMPONENTS: [&str; 6] = [
 /// Необязательный диагностический CLI. Новый менеджер не требует его от
 /// старых выпусков, но активирует и отдаёт, если файл есть в архиве.
 const AUXILIARY_COMPONENTS: [&str; 1] = ["r2o-detect"];
-const COMPACT_APPLETS: [&str; 4] = ["r2o-panel", "r2o-telegram", "r2o-fetch", "r2o-detect"];
 const ARCHIVE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const ARCHIVE_MAX_ENTRIES: usize = 4096;
 const ARCHIVE_MAX_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
@@ -55,7 +54,6 @@ pub enum InstallError {
     ArchiveTooLarge,
     ArchiveEntryLimit,
     ArchiveExpandedTooLarge,
-    CompactAppletLink(io::Error),
 }
 
 impl fmt::Display for InstallError {
@@ -86,12 +84,6 @@ impl fmt::Display for InstallError {
             Self::ArchiveExpandedTooLarge => {
                 write!(f, "expanded release archive exceeds the size limit")
             }
-            Self::CompactAppletLink(error) => {
-                write!(
-                    f,
-                    "не удалось создать жёсткую ссылку на компонент контроллера: {error}"
-                )
-            }
         }
     }
 }
@@ -99,7 +91,7 @@ impl fmt::Display for InstallError {
 impl std::error::Error for InstallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) | Self::CompactAppletLink(error) => Some(error),
+            Self::Io(error) => Some(error),
             Self::Verification(error) => Some(error),
             _ => None,
         }
@@ -196,7 +188,7 @@ fn prepare_archive_locked(
         signature,
         public_key,
         architecture,
-        ArchiveOrigin::External,
+        true,
     )
 }
 
@@ -207,62 +199,9 @@ pub(crate) fn prepare_download(
     signature: &[u8],
     key: &[u8],
     architecture: &str,
-    asset_key: &str,
 ) -> Result<PreparedRelease, InstallError> {
     let _lock = ManagerLock::acquire(root)?;
-    prepare_archive_inner(
-        root,
-        path,
-        manifest,
-        signature,
-        key,
-        architecture,
-        ArchiveOrigin::Download(asset_key),
-    )
-}
-
-enum ArchiveOrigin<'a> {
-    External,
-    Download(&'a str),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ReleaseAssetKind {
-    Full,
-    Compact,
-    CompactWithManager,
-}
-
-impl ReleaseAssetKind {
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Full => "",
-            Self::Compact => "-compact",
-            Self::CompactWithManager => "-compact-v2",
-        }
-    }
-
-    pub(crate) fn key(self, architecture: &str) -> String {
-        format!("{architecture}{}", self.suffix())
-    }
-
-    pub(crate) fn from_key(architecture: &str, key: &str) -> Option<Self> {
-        let suffix = key.strip_prefix(architecture)?;
-        [Self::Full, Self::Compact, Self::CompactWithManager]
-            .into_iter()
-            .find(|kind| kind.suffix() == suffix)
-    }
-
-    fn omitted_applets(self) -> impl Iterator<Item = &'static str> + Clone {
-        let applets = match self {
-            Self::Full => &[][..],
-            Self::Compact | Self::CompactWithManager => COMPACT_APPLETS.as_slice(),
-        };
-        applets
-            .iter()
-            .copied()
-            .chain(matches!(self, Self::CompactWithManager).then_some("r2o-manager"))
-    }
+    prepare_archive_inner(root, path, manifest, signature, key, architecture, false)
 }
 
 fn prepare_archive_inner(
@@ -272,14 +211,8 @@ fn prepare_archive_inner(
     signature: &[u8],
     public_key: &[u8],
     architecture: &str,
-    origin: ArchiveOrigin<'_>,
+    external: bool,
 ) -> Result<PreparedRelease, InstallError> {
-    let (asset_key, external) = match origin {
-        ArchiveOrigin::External => (architecture, true),
-        ArchiveOrigin::Download(asset_key) => (asset_key, false),
-    };
-    let asset_kind = ReleaseAssetKind::from_key(architecture, asset_key)
-        .ok_or(InstallError::InvalidArchitecture)?;
     cleanup_stale_install_artifacts(root);
     let work = create_work_dir(root)?;
     let result = (|| {
@@ -288,11 +221,12 @@ fn prepare_archive_inner(
             manifest_bytes,
             signature,
             public_key,
-            asset_key,
+            architecture,
             &mut archive_file,
         )?;
-        let asset = &manifest.assets[asset_key];
-        let max_expanded = asset.expanded.unwrap_or(ARCHIVE_MAX_EXPANDED_BYTES);
+        let max_expanded = manifest.assets[architecture]
+            .expanded
+            .unwrap_or(ARCHIVE_MAX_EXPANDED_BYTES);
         archive_file.seek(SeekFrom::Start(0))?;
         let bundle = work.join("bundle");
         fs::create_dir(&bundle)?;
@@ -331,10 +265,9 @@ fn prepare_archive_inner(
                 "слишком длинный хвост tar".into(),
             ));
         }
-        decoder.into_inner().finish(&asset.sha256)?;
-        if !matches!(asset_kind, ReleaseAssetKind::Full) {
-            link_compact_applets(&bundle, architecture, asset_kind)?;
-        }
+        decoder
+            .into_inner()
+            .finish(&manifest.assets[architecture].sha256)?;
         validate_bundle(&bundle, architecture)?;
         if manifest.metadata.is_some() {
             abi::validate_bundle_abi(&bundle, architecture)?;
@@ -736,7 +669,7 @@ fn open_release_archive(path: &Path) -> Result<File, InstallError> {
 
 struct CheckedArchive<R> {
     reader: R,
-    digest: Option<Context>,
+    digest: Option<Sha256>,
     bytes: u64,
 }
 
@@ -744,7 +677,7 @@ impl<R: Read> CheckedArchive<R> {
     fn new(reader: R, recheck: bool) -> Self {
         Self {
             reader,
-            digest: recheck.then(|| Context::new(&SHA256)),
+            digest: recheck.then(Sha256::new),
             bytes: 0,
         }
     }
@@ -754,7 +687,7 @@ impl<R: Read> CheckedArchive<R> {
             return Ok(());
         }
         io::copy(&mut self, &mut io::sink())?;
-        let actual = to_hex(self.digest.expect("внешний архив").finish().as_ref());
+        let actual = format!("{:x}", self.digest.expect("внешний архив").finalize());
         if actual != expected {
             return Err(VerifyError::ArchiveDigestMismatch {
                 expected: expected.to_owned(),
@@ -1328,41 +1261,6 @@ fn is_controller_applet(applets: &[&str], component: &str, architecture: &str) -
         && (component != "r2o-datapath" || matches!(architecture, "mipsel" | "mipsel-openwrt-musl"))
 }
 
-fn link_compact_applets(
-    bundle: &Path,
-    architecture: &str,
-    asset_kind: ReleaseAssetKind,
-) -> Result<(), InstallError> {
-    let applets = controller_applets(bundle)?;
-    let omitted = asset_kind.omitted_applets();
-    if !omitted.clone().all(|applet| applets.contains(&applet)) {
-        return Err(InstallError::InvalidArchive(
-            "компактный архив требует маркер компонентов контроллера".into(),
-        ));
-    }
-    let builds = bundle.join("builds");
-    let controller = builds.join(format!("r2o-controller-linux-{architecture}"));
-    if !fs::symlink_metadata(&controller).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
-        return Err(InstallError::MissingComponent(format!(
-            "r2o-controller-linux-{architecture}"
-        )));
-    }
-    for applet in omitted {
-        let path = builds.join(format!("{applet}-linux-{architecture}"));
-        fs::hard_link(&controller, &path).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                InstallError::InvalidArchive(format!(
-                    "лишний файл в компактном архиве: {}",
-                    path.display()
-                ))
-            } else {
-                InstallError::CompactAppletLink(error)
-            }
-        })?;
-    }
-    Ok(())
-}
-
 fn link_controller_applets(staging: &Path, architecture: &str) -> io::Result<()> {
     let applets = controller_applets(staging)?;
     if applets.is_empty() {
@@ -1891,18 +1789,11 @@ mod tests {
     }
 
     fn sign_archive(archive: Vec<u8>) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        sign_archive_asset(archive, "mipsel")
-    }
-
-    fn sign_archive_asset(
-        archive: Vec<u8>,
-        asset_key: &str,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
         let digest = crate::to_hex(&Sha256::digest(&archive));
         let manifest = format!(
-            r#"{{"release_id":"r2o-archive-1","version":"0.1.0","notes":"test","assets":{{"{asset_key}":{{"sha256":"{digest}"}}}}}}"#
+            r#"{{"release_id":"r2o-archive-1","version":"0.1.0","notes":"test","assets":{{"mipsel":{{"sha256":"{digest}"}}}}}}"#
         )
         .into_bytes();
         let signature = key_pair.sign(&manifest).as_ref().to_vec();
@@ -1952,10 +1843,8 @@ mod tests {
             sign_archive(tar.into_inner().unwrap().finish().unwrap());
         let download = temp.0.join("download.tar.gz");
         fs::write(&download, archive).unwrap();
-        let prepared = prepare_download(
-            &root, &download, &manifest, &signature, &key, "mipsel", "mipsel",
-        )
-        .unwrap();
+        let prepared =
+            prepare_download(&root, &download, &manifest, &signature, &key, "mipsel").unwrap();
         activate_download(&root, &prepared).unwrap();
         let controller =
             fs::metadata(active_component_path(&root, "r2o-controller").unwrap()).unwrap();
@@ -1965,94 +1854,6 @@ mod tests {
                 (applet.dev(), applet.ino()),
                 (controller.dev(), controller.ino())
             );
-        }
-    }
-
-    #[test]
-    fn compact_download_restores_applets_and_can_roll_back() {
-        let variant = [
-            (
-                ReleaseAssetKind::Compact,
-                "mipsel-compact",
-                "R2O-CONTROLLER-APPLETS-3\n",
-                true,
-            ),
-            (
-                ReleaseAssetKind::CompactWithManager,
-                "mipsel-compact-v2",
-                "R2O-CONTROLLER-APPLETS-5\n",
-                true,
-            ),
-            (
-                ReleaseAssetKind::CompactWithManager,
-                "mipsel-compact-v2",
-                "R2O-CONTROLLER-APPLETS-3\n",
-                false,
-            ),
-        ];
-        for (kind, asset_key, marker, valid) in variant {
-            let temp = TestDir::new();
-            let root = temp.0.join("install");
-            let legacy = bundle(&temp.0, "legacy", "mipsel");
-            activate_bundle(&root, &legacy, "r2o-legacy", "mipsel").unwrap();
-            let config = root.join("config");
-            fs::write(&config, b"MODE=observe\n").unwrap();
-            let incoming = bundle(&temp.0, "incoming", "mipsel");
-            fs::create_dir(incoming.join("router")).unwrap();
-            for applet in kind.omitted_applets() {
-                let path = incoming
-                    .join("builds")
-                    .join(format!("{applet}-linux-mipsel"));
-                if path.exists() {
-                    fs::remove_file(path).unwrap();
-                }
-            }
-            let download = temp.0.join("compact.tar.gz");
-            fs::write(incoming.join("router/controller-applets"), marker).unwrap();
-            let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
-            tar.append_dir_all("builds", incoming.join("builds"))
-                .unwrap();
-            tar.append_dir_all("router", incoming.join("router"))
-                .unwrap();
-            let (archive, manifest, signature, key) =
-                sign_archive_asset(tar.into_inner().unwrap().finish().unwrap(), asset_key);
-            fs::write(&download, archive).unwrap();
-            let result = prepare_download(
-                &root, &download, &manifest, &signature, &key, "mipsel", asset_key,
-            );
-            if !valid {
-                assert!(matches!(result, Err(InstallError::InvalidArchive(_))));
-                assert_eq!(
-                    read_install_slots(&root).unwrap().unwrap().current,
-                    "r2o-legacy"
-                );
-                continue;
-            }
-            let prepared = result.unwrap();
-            let slots = activate_download(&root, &prepared).unwrap();
-            assert_eq!(slots.current, "r2o-archive-1");
-            assert_eq!(slots.previous.as_deref(), Some("r2o-legacy"));
-            let controller_path = active_component_path(&root, "r2o-controller").unwrap();
-            let controller = fs::read(&controller_path).unwrap();
-            for applet in kind.omitted_applets() {
-                let path = active_component_path(&root, applet).unwrap();
-                assert_eq!(fs::read(path).unwrap(), controller);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let controller = fs::metadata(controller_path).unwrap();
-                for applet in kind.omitted_applets() {
-                    let applet =
-                        fs::metadata(active_component_path(&root, applet).unwrap()).unwrap();
-                    assert_eq!(
-                        (applet.dev(), applet.ino()),
-                        (controller.dev(), controller.ino())
-                    );
-                }
-            }
-            assert_eq!(rollback(&root).unwrap().current, "r2o-legacy");
-            assert_eq!(fs::read(&config).unwrap(), b"MODE=observe\n");
         }
     }
 

@@ -3,13 +3,10 @@ use r2o_core::packet::PacketView;
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_FLOW_IDLE: Duration = Duration::from_secs(120);
 pub const MAX_SCHEDULED_PACKETS: usize = 128;
-static NEXT_QUEUE: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Endpoint {
@@ -25,9 +22,9 @@ struct FlowKey {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FlowTicket {
-    generation: NonZeroU64,
-    slot: u32,
-    queue: u32,
+    key: FlowKey,
+    direction: u8,
+    batch: u64,
 }
 
 struct FlowState {
@@ -47,6 +44,7 @@ pub enum ScheduledOwner {
 
 struct ScheduledPacket {
     due: Instant,
+    order: u64,
     owner: ScheduledOwner,
     packet: WirePacket,
 }
@@ -65,98 +63,21 @@ pub enum ScheduledPop {
     Empty,
 }
 
-struct Batch {
-    generation: NonZeroU64,
-    flow: usize,
-    pending: usize,
-    unqueued: usize,
-    direction: u8,
-}
-
-enum Slot<T> {
-    Live(T),
-    Free(usize),
-}
-
-struct Slots<T> {
-    values: Vec<Slot<T>>,
-    first_free: usize,
-}
-
-impl<T> Slots<T> {
-    const END: usize = usize::MAX;
-
-    fn new() -> Self {
-        Self {
-            values: Vec::new(),
-            first_free: Self::END,
-        }
-    }
-
-    fn reserve_one(&mut self) -> bool {
-        self.first_free != Self::END || self.values.try_reserve(1).is_ok()
-    }
-
-    fn next_slot(&self) -> usize {
-        if self.first_free == Self::END {
-            self.values.len()
-        } else {
-            self.first_free
-        }
-    }
-
-    fn insert(&mut self, value: T) -> usize {
-        let index = self.next_slot();
-        if self.first_free == Self::END {
-            self.values.push(Slot::Live(value));
-        } else {
-            let slot = &mut self.values[index];
-            let Slot::Free(next) = std::mem::replace(slot, Slot::Live(value)) else {
-                unreachable!("свободная ячейка занята");
-            };
-            self.first_free = next;
-        }
-        index
-    }
-
-    fn get(&self, index: usize) -> Option<&T> {
-        match self.values.get(index)? {
-            Slot::Live(value) => Some(value),
-            Slot::Free(_) => None,
-        }
-    }
-
-    fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        match self.values.get_mut(index)? {
-            Slot::Live(value) => Some(value),
-            Slot::Free(_) => None,
-        }
-    }
-
-    fn remove(&mut self, index: usize) -> T {
-        let old = std::mem::replace(&mut self.values[index], Slot::Free(self.first_free));
-        let Slot::Live(value) = old else {
-            unreachable!("освобождаемая ячейка пуста");
-        };
-        self.first_free = index;
-        value
-    }
+struct Reservation {
+    ticket: FlowTicket,
+    remaining: usize,
 }
 
 pub struct ScheduledQueue {
     capacity: usize,
     slot_size: usize,
     entries: Vec<ScheduledPacket>,
-    flows: HashMap<FlowKey, usize>,
-    flow_states: Slots<FlowState>,
-    // Нижняя граница last_seen. При пустой таблице определяет срок освобождения резерва.
-    oldest_flow_seen: Option<Instant>,
-    batches: Slots<Batch>,
+    flows: HashMap<FlowKey, FlowState>,
+    reservations: HashMap<u64, Reservation>,
     reserved_packets: usize,
-    next_batch: NonZeroU64,
-    cancel_revision: u64,
+    next_order: u64,
+    next_batch: u64,
     refusals: u64,
-    queue: u32,
 }
 
 impl ScheduledQueue {
@@ -172,22 +93,16 @@ impl ScheduledQueue {
                 "scheduler должен иметь ненулевую вместимость и слот",
             ));
         }
-        let queue = NEXT_QUEUE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| io::Error::other("исчерпаны идентификаторы очередей"))?;
         Ok(Self {
             capacity,
             slot_size,
             entries: Vec::new(),
             flows: HashMap::new(),
-            flow_states: Slots::new(),
-            oldest_flow_seen: None,
-            batches: Slots::new(),
+            reservations: HashMap::new(),
             reserved_packets: 0,
-            next_batch: NonZeroU64::MIN,
-            cancel_revision: 0,
+            next_order: 0,
+            next_batch: 1,
             refusals: 0,
-            queue,
         })
     }
 
@@ -199,7 +114,7 @@ impl ScheduledQueue {
             return None;
         }
         if flags & 0x02 != 0 && flags & 0x10 == 0 {
-            self.cancel_flow(key, now);
+            self.cancel_flow(key);
         }
         let used = self.entries.len().checked_add(self.reserved_packets)?;
         if count == 0 {
@@ -212,57 +127,41 @@ impl ScheduledQueue {
                 .saturating_add(count.saturating_sub(available) as u64);
             return None;
         }
-        let existing = self.flows.get(&key).copied();
-        if existing
-            .and_then(|id| self.flow_states.get(id))
+        if self
+            .flows
+            .get(&key)
             .is_some_and(|flow| flow.fin_mask & direction != 0)
         {
             return None;
         }
-        let generation = self.next_batch;
-        let next_batch = generation.checked_add(1)?;
-        let slot = u32::try_from(self.batches.next_slot()).ok()?;
-        if (existing.is_none()
-            && (self.flows.len() >= self.capacity
-                || self.flows.try_reserve(1).is_err()
-                || !self.flow_states.reserve_one()))
-            || self
-                .entries
-                .try_reserve(self.reserved_packets + count)
-                .is_err()
-            || !self.batches.reserve_one()
+        if (!self.flows.contains_key(&key) && self.flows.len() >= self.capacity)
+            || self.entries.try_reserve(count).is_err()
+            || self.reservations.try_reserve(1).is_err()
+            || (!self.flows.contains_key(&key) && self.flows.try_reserve(1).is_err())
         {
             return None;
         }
-        let flow = if let Some(id) = existing {
-            self.flow_states
-                .get_mut(id)
-                .expect("поток найден")
-                .last_seen = now;
-            id
-        } else {
-            let id = self.flow_states.insert(FlowState {
-                last_seen: now,
-                fin_mask: 0,
-            });
-            self.flows.insert(key, id);
-            id
-        };
-        self.note_flow_seen(now);
-        self.next_batch = next_batch;
-        self.reserved_packets += count;
-        self.batches.insert(Batch {
-            generation,
-            flow,
-            pending: count,
-            unqueued: count,
-            direction,
+        let flow = self.flows.entry(key).or_insert(FlowState {
+            last_seen: now,
+            fin_mask: 0,
         });
-        Some(FlowTicket {
-            generation,
-            slot,
-            queue: self.queue,
-        })
+        flow.last_seen = now;
+        let batch = self.next_batch;
+        self.next_batch = self.next_batch.wrapping_add(1).max(1);
+        let ticket = FlowTicket {
+            key,
+            direction,
+            batch,
+        };
+        self.reserved_packets += count;
+        self.reservations.insert(
+            batch,
+            Reservation {
+                ticket,
+                remaining: count,
+            },
+        );
+        Some(ticket)
     }
 
     pub fn push_reserved(
@@ -271,18 +170,38 @@ impl ScheduledQueue {
         due: Instant,
         packet: WirePacket,
     ) -> Result<(), WirePacket> {
-        if ticket.queue != self.queue {
-            return Err(packet);
-        }
-        let Some(batch) = self.batches.get_mut(ticket.slot as usize) else {
+        let Some(reservation) = self.reservations.get(&ticket.batch) else {
             return Err(packet);
         };
-        if batch.generation != ticket.generation || batch.unqueued == 0 {
+        if reservation.ticket != ticket || reservation.remaining == 0 {
             return Err(packet);
         }
-        batch.unqueued -= 1;
+        let remaining = reservation.remaining - 1;
         self.reserved_packets -= 1;
-        self.insert(due, packet, ScheduledOwner::Flow(ticket));
+        if remaining == 0 {
+            self.reservations.remove(&ticket.batch);
+        } else if let Some(reservation) = self.reservations.get_mut(&ticket.batch) {
+            reservation.remaining = remaining;
+        }
+        let now = Instant::now();
+        self.flows.entry(ticket.key).or_insert(FlowState {
+            last_seen: now,
+            fin_mask: 0,
+        });
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        let index = self
+            .entries
+            .partition_point(|entry| (entry.due, entry.order) <= (due, order));
+        self.entries.insert(
+            index,
+            ScheduledPacket {
+                due,
+                order,
+                owner: ScheduledOwner::Flow(ticket),
+                packet,
+            },
+        );
         Ok(())
     }
 
@@ -316,21 +235,25 @@ impl ScheduledQueue {
             self.refusals = self.refusals.saturating_add(1);
             return Err(packet);
         }
-        if self.entries.len().saturating_add(self.reserved_packets) >= self.capacity
-            || self.entries.try_reserve(self.reserved_packets + 1).is_err()
-        {
+        if self.entries.len() >= self.capacity {
             self.refusals = self.refusals.saturating_add(1);
             return Err(packet);
         }
-        self.insert(due, packet, owner);
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        let index = self
+            .entries
+            .partition_point(|entry| (entry.due, entry.order) <= (due, order));
+        self.entries.insert(
+            index,
+            ScheduledPacket {
+                due,
+                order,
+                owner,
+                packet,
+            },
+        );
         Ok(())
-    }
-
-    fn insert(&mut self, due: Instant, packet: WirePacket, owner: ScheduledOwner) {
-        // Пакет с равным сроком встаёт после всех уже принятых пакетов.
-        let index = self.entries.partition_point(|entry| entry.due <= due);
-        self.entries
-            .insert(index, ScheduledPacket { due, owner, packet });
     }
 
     /// Увеличить предельный размер слота; коды как `d2k_sched_grow_slot_size`.
@@ -357,15 +280,15 @@ impl ScheduledQueue {
         if entry.due > now {
             return ScheduledPop::Empty;
         }
-        let oversized = entry.packet.packet.len() > outcap;
-        let removed = self.pop_first();
-        if oversized {
+        if entry.packet.packet.len() > outcap {
             self.refusals = self.refusals.saturating_add(1);
+            let removed = self.entries.remove(0);
             return match removed.owner {
                 ScheduledOwner::Owned(owner_id) => ScheduledPop::OversizedOwned { owner_id },
                 _ => ScheduledPop::Dropped,
             };
         }
+        let removed = self.entries.remove(0);
         ScheduledPop::Emitted {
             packet: removed.packet,
             owner: removed.owner,
@@ -378,30 +301,29 @@ impl ScheduledQueue {
 
     pub fn observe(&mut self, packet: &[u8], now: Instant) {
         self.expire(now);
-        if self.flows.is_empty() {
-            return;
-        }
         let Some((key, direction, flags)) = flow_identity(packet) else {
             return;
         };
-        let Some(&flow_id) = self.flows.get(&key) else {
+        if !self.flows.contains_key(&key) {
             return;
-        };
+        }
         if flags & 0x04 != 0 || flags & 0x02 != 0 && flags & 0x10 == 0 {
-            self.cancel_flow(key, now);
+            self.cancel_flow(key);
             return;
         }
-        let flow = self.flow_states.get_mut(flow_id).expect("поток найден");
-        flow.last_seen = now;
+        let mut close_flow = false;
         if flags & 0x01 != 0 {
+            let flow = self.flows.get_mut(&key).expect("flow checked above");
+            flow.last_seen = now;
             flow.fin_mask |= direction;
-            if flow.fin_mask == 0x03 {
-                self.cancel_flow(key, now);
-                return;
-            }
-            self.discard_cancelled_batches();
+            close_flow = flow.fin_mask == 0x03;
+            self.cancel_direction(key, direction);
+        } else if let Some(flow) = self.flows.get_mut(&key) {
+            flow.last_seen = now;
         }
-        self.note_flow_seen(now);
+        if close_flow {
+            self.cancel_flow(key);
+        }
     }
 
     pub fn pop_due(&mut self, now: Instant) -> Option<(WirePacket, FlowTicket)> {
@@ -410,7 +332,7 @@ impl ScheduledQueue {
         if entry.due > now || !matches!(entry.owner, ScheduledOwner::Flow(_)) {
             return None;
         }
-        let scheduled = self.pop_first();
+        let scheduled = self.entries.remove(0);
         match scheduled.owner {
             ScheduledOwner::Flow(ticket) => Some((scheduled.packet, ticket)),
             _ => None,
@@ -418,21 +340,17 @@ impl ScheduledQueue {
     }
 
     pub fn has_pending(&self, ticket: FlowTicket) -> bool {
-        ticket.queue == self.queue
-            && self
-                .batches
-                .get(ticket.slot as usize)
-                .is_some_and(|batch| batch.generation == ticket.generation)
-    }
-
-    /// Проверить, отменялись ли пачки с последней сверки вызывающего кода.
-    /// Обычная отправка обрабатывается отдельно при извлечении пакета.
-    pub fn cancellations_changed(&self, checked: &mut u64) -> bool {
-        std::mem::replace(checked, self.cancel_revision) != self.cancel_revision
+        self.reservations
+            .get(&ticket.batch)
+            .is_some_and(|reservation| reservation.ticket == ticket)
+            || self
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.owner, ScheduledOwner::Flow(owner) if owner == ticket))
     }
 
     pub fn timeout_ms(&self, now: Instant, max_ms: i32) -> i32 {
-        let Some(next) = self.next_due() else {
+        let Some(next) = self.entries.first().map(|entry| entry.due) else {
             return max_ms.max(0);
         };
         if next <= now || max_ms <= 0 {
@@ -444,16 +362,12 @@ impl ScheduledQueue {
     }
 
     pub fn cancel(&mut self, ticket: FlowTicket) {
-        if !self.has_pending(ticket) {
-            return;
+        self.entries.retain(|entry| {
+            !matches!(entry.owner, ScheduledOwner::Flow(owner) if owner.batch == ticket.batch)
+        });
+        if let Some(reservation) = self.reservations.remove(&ticket.batch) {
+            self.reserved_packets -= reservation.remaining;
         }
-        let batch = self.batches.remove(ticket.slot as usize);
-        if batch.pending != batch.unqueued {
-            self.entries
-                .retain(|entry| entry.owner != ScheduledOwner::Flow(ticket));
-        }
-        self.reserved_packets -= batch.unqueued;
-        self.cancel_revision = self.cancel_revision.wrapping_add(1);
     }
 
     pub fn len(&self) -> usize {
@@ -468,92 +382,58 @@ impl ScheduledQueue {
         self.entries.is_empty()
     }
 
-    fn pop_first(&mut self) -> ScheduledPacket {
-        let removed = self.entries.remove(0);
-        if let ScheduledOwner::Flow(ticket) = removed.owner {
-            let slot = ticket.slot as usize;
-            let batch = self.batches.get_mut(slot).expect("пачка есть в очереди");
-            batch.pending -= 1;
-            if batch.pending == 0 {
-                self.batches.remove(slot);
+    fn cancel_flow(&mut self, key: FlowKey) {
+        self.entries.retain(
+            |entry| !matches!(entry.owner, ScheduledOwner::Flow(owner) if owner.key == key),
+        );
+        let mut released = 0;
+        self.reservations.retain(|_, reservation| {
+            if reservation.ticket.key == key {
+                released += reservation.remaining;
+                false
+            } else {
+                true
             }
-        }
-        removed
+        });
+        self.reserved_packets -= released;
+        self.flows.remove(&key);
     }
 
-    fn cancel_flow(&mut self, key: FlowKey, now: Instant) {
-        let Some(flow) = self.flows.remove(&key) else {
-            return;
-        };
-        self.flow_states.remove(flow);
-        self.discard_cancelled_batches();
-        if self.flows.is_empty() {
-            self.oldest_flow_seen = Some(now);
-        }
-    }
-
-    fn discard_cancelled_batches(&mut self) {
-        let mut cancelled = false;
-        let mut remove_packets = false;
-        for index in 0..self.batches.values.len() {
-            if self.batches.get(index).is_some_and(|batch| {
-                self.flow_states
-                    .get(batch.flow)
-                    .is_none_or(|flow| flow.fin_mask & batch.direction != 0)
-            }) {
-                let batch = self.batches.remove(index);
-                self.reserved_packets -= batch.unqueued;
-                remove_packets |= batch.pending != batch.unqueued;
-                cancelled = true;
+    fn cancel_direction(&mut self, key: FlowKey, direction: u8) {
+        self.entries.retain(|entry| {
+            !matches!(entry.owner, ScheduledOwner::Flow(owner)
+                if owner.key == key && owner.direction == direction)
+        });
+        let mut released = 0;
+        self.reservations.retain(|_, reservation| {
+            if reservation.ticket.key == key && reservation.ticket.direction == direction {
+                released += reservation.remaining;
+                false
+            } else {
+                true
             }
-        }
-        if remove_packets {
-            let batches = &self.batches;
-            self.entries.retain(|entry| {
-                !matches!(entry.owner, ScheduledOwner::Flow(ticket)
-                    if batches.get(ticket.slot as usize).is_none())
-            });
-        }
-        if cancelled {
-            self.cancel_revision = self.cancel_revision.wrapping_add(1);
-        }
-    }
-
-    fn note_flow_seen(&mut self, now: Instant) {
-        self.oldest_flow_seen = Some(self.oldest_flow_seen.map_or(now, |oldest| oldest.min(now)));
+        });
+        self.reserved_packets -= released;
     }
 
     fn expire(&mut self, now: Instant) {
-        if self
-            .oldest_flow_seen
-            .is_none_or(|oldest| now.saturating_duration_since(oldest) < MAX_FLOW_IDLE)
-        {
-            return;
-        }
-        let previous_count = self.flows.len();
-        let mut oldest: Option<Instant> = None;
-        let states = &mut self.flow_states;
-        self.flows.retain(|_, id| {
-            let flow = states.get(*id).expect("поток найден");
-            if now.saturating_duration_since(flow.last_seen) >= MAX_FLOW_IDLE {
-                states.remove(*id);
-                return false;
-            }
-            oldest = Some(oldest.map_or(flow.last_seen, |time| time.min(flow.last_seen)));
-            true
+        self.flows
+            .retain(|_, flow| now.saturating_duration_since(flow.last_seen) < MAX_FLOW_IDLE);
+        let flows = &self.flows;
+        self.entries.retain(|entry| match entry.owner {
+            ScheduledOwner::Flow(owner) => flows.contains_key(&owner.key),
+            _ => true,
         });
-        self.oldest_flow_seen = oldest;
-        if self.flows.len() != previous_count {
-            self.discard_cancelled_batches();
-        }
-        if self.flows.is_empty() {
-            self.flows = HashMap::new();
-            self.flow_states = Slots::new();
-            self.batches = Slots::new();
-            if self.entries.is_empty() {
-                self.entries = Vec::new();
+        let mut released = 0;
+        self.reservations.retain(|_, reservation| {
+            if flows.contains_key(&reservation.ticket.key) {
+                true
+            } else {
+                released += reservation.remaining;
+                false
             }
-        }
+        });
+        self.reserved_packets -= released;
     }
 }
 
@@ -614,7 +494,7 @@ fn flow_identity(packet: &[u8]) -> Option<(FlowKey, u8, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScheduledOwner, ScheduledPop, ScheduledQueue};
+    use super::ScheduledQueue;
     use crate::engine::WirePacket;
     use r2o_core::plan::EmitKind;
     use std::time::{Duration, Instant};
@@ -641,36 +521,6 @@ mod tests {
         packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
         packet[24..26].copy_from_slice(&8_u16.to_be_bytes());
         packet
-    }
-
-    #[test]
-    fn idle_cleanup_releases_flow_slots_without_discarding_an_owned_packet() {
-        let now = Instant::now();
-        let request = udp_packet(40156, 50005, false);
-        let mut scheduled = ScheduledQueue::default();
-        let ticket = scheduled.reserve(&request, 1).unwrap();
-        let packet = WirePacket {
-            packet: request.clone(),
-            kind: EmitKind::Payload,
-            delay_us: 0,
-        };
-        let later = now + Duration::from_secs(130);
-        scheduled.push_owned(later, packet, 99).unwrap();
-        scheduled.expire(now + Duration::from_secs(121));
-        assert_eq!(scheduled.flows.capacity(), 0);
-        assert_eq!(scheduled.flow_states.values.capacity(), 0);
-        assert_eq!(scheduled.batches.values.capacity(), 0);
-        assert!(!scheduled.has_pending(ticket));
-        assert!(matches!(
-            scheduled.pop_due_ex(later, 64),
-            ScheduledPop::Emitted {
-                owner: ScheduledOwner::Owned(99),
-                ..
-            }
-        ));
-        let next = scheduled.reserve(&request, 1).unwrap();
-        assert!(scheduled.has_pending(next));
-        assert!(!scheduled.has_pending(ticket));
     }
 
     #[test]

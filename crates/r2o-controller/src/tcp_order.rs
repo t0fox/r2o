@@ -320,7 +320,7 @@ pub(crate) fn save(
         .map_err(|error| error.to_string())?;
     let binding = Binding {
         kind: "tcpord".into(),
-        target: (&target.host).into(),
+        target: target.host.clone(),
         port: endpoint.port(),
         family: target.family,
         shape,

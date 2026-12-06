@@ -14,20 +14,18 @@ use r2o_core::control::{
     r2o_link_shape_tcp_context,
 };
 use r2o_core::dns_config::DNS_SERVICE_MAX;
-use r2o_core::packet::{PacketView, TcpSegmentView};
+use r2o_core::packet::PacketView;
 #[cfg(test)]
 use r2o_core::plan::PLAN_MAGIC;
 use r2o_core::plan::{PROTO_HTTP, PROTO_VOICE, Plan};
-use r2o_core::tls::TlsInfo;
 use std::cell::Cell;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Ровно 65536 байт.
@@ -39,56 +37,20 @@ pub enum QuicSocketOwner<'a> {
 }
 
 pub const MAX_NAME_PLANS: usize = 2048;
-/// Общий предел временных проб разных транспортов,
-/// привязанных к отдельным потокам.
+/// C `probes[cap]` создаётся на `d2k_plantab_new(d2k_track_capacity(flows))`,
+/// где `--flows` по умолчанию 2048 (`d2kd.c:1141`, `session.c:334`).
 const MAX_FLOW_PROBES: usize = 2048;
 const MAX_HTTPS_NAMES: usize = 256;
 const MAX_VOICE_ADDR_PLANS: usize = 128;
 
 const MAX_SUFFIX_PLANS: usize = 64;
 const MAX_DOMAIN_BYPASSES: usize = 256;
-const MAX_PLAN_NAME_BYTES: usize = 253;
-const MAX_CACHED_PLAN_WIRE: usize = 2048;
-const SMALL_CANDIDATE_TABLE: usize = 8;
-const SMALL_PROBE_TABLE: usize = 2;
-const SCOPED_TLS_SHAPES: [u8; 4] = [
-    SHAPE_MODERN_NO_TS,
-    control::SHAPE_LEGACY_NO_TS,
-    SHAPE_MODERN_TS,
-    control::SHAPE_LEGACY_TS,
-];
-
-#[derive(Clone, Copy, Default)]
-struct CandidateFlags {
-    known: u8,
-    present: u8,
-}
-
-impl CandidateFlags {
-    const TLS: u8 = 1 << 0;
-    const HTTP: u8 = 1 << 2;
-    const QUIC: u8 = 1 << 4;
-}
-
-fn candidate_family(family: u8) -> Option<usize> {
-    match family {
-        4 => Some(0),
-        6 => Some(1),
-        _ => None,
-    }
-}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct NamePlanKey {
     host: String,
     family: u8,
     shape: u8,
-}
-
-impl NamePlanKey {
-    fn scope(&self) -> NamePlanScope {
-        NamePlanScope::new(self.family, self.shape)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -98,250 +60,10 @@ struct AddrPlanKey {
     port: u16,
 }
 
-#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
-struct AddrPlanScope {
-    shape: u8,
-    port: u16,
-}
-
-impl AddrPlanKey {
-    fn scope(self) -> AddrPlanScope {
-        AddrPlanScope {
-            shape: self.shape,
-            port: self.port,
-        }
-    }
-}
-
-#[derive(Default)]
-struct AddrPlanMeta {
-    port: u16,
-    shape: u8,
-    // Длины DNS-зонда занимают 256 последовательных значений для каждого транспорта.
-    dns_length_offset: u8,
-}
-
-impl AddrPlanMeta {
-    fn new(key: AddrPlanKey, dns_wire_len: u16) -> Option<Self> {
-        let dns_length_offset = if dns_wire_len == 0 {
-            0
-        } else {
-            let transport = control::dns_endpoint_transport(key.shape)?;
-            let offset = usize::from(dns_wire_len).checked_sub(Self::dns_wire_min(transport))?;
-            u8::try_from(offset).ok()?
-        };
-        Some(Self {
-            port: key.port,
-            shape: key.shape,
-            dns_length_offset,
-        })
-    }
-
-    fn key(&self) -> AddrPlanScope {
-        AddrPlanScope {
-            shape: self.shape,
-            port: self.port,
-        }
-    }
-
-    fn dns_wire_min(transport: u8) -> usize {
-        r2o_core::dns_probe::DNS_PROBE_QUERY_MIN + usize::from(transport == 6) * 2
-    }
-
-    fn dns_wire_len(&self, transport: u8) -> usize {
-        if self.port == 0 {
-            return 0;
-        }
-        Self::dns_wire_min(transport) + usize::from(self.dns_length_offset)
-    }
-}
-
-const _: () = assert!(
-    r2o_core::dns_probe::DNS_PROBE_QUERY_MAX - r2o_core::dns_probe::DNS_PROBE_QUERY_MIN
-        <= u8::MAX as usize
-);
-
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct NameProbeKey {
     name: NamePlanKey,
     source_port: u16,
-}
-
-impl NameProbeKey {
-    fn port_scope(&self) -> u32 {
-        probe_port_scope(self.name.family, self.source_port)
-    }
-}
-
-fn probe_port_scope(family: u8, source_port: u16) -> u32 {
-    u32::from(source_port) << 8 | u32::from(family)
-}
-
-struct NameProbe {
-    key: NameProbeKey,
-    probe: ProbePlan,
-    next: Option<u32>,
-}
-
-/// Пробы хранятся плотно. У каждого порта и семейства свой список слотов.
-#[derive(Default)]
-struct NameProbes {
-    entries: Vec<NameProbe>,
-    heads: HashMap<u32, u32>,
-}
-
-impl NameProbes {
-    fn slots(&self, scope: u32) -> impl Iterator<Item = u32> {
-        let mut next = self.heads.get(&scope).copied();
-        std::iter::from_fn(move || {
-            let slot = next?;
-            next = self.entries[slot as usize].next;
-            Some(slot)
-        })
-    }
-
-    fn index(&self, key: &NameProbeKey) -> Option<u32> {
-        if self.entries.len() <= SMALL_PROBE_TABLE {
-            return self
-                .entries
-                .iter()
-                .position(|entry| {
-                    entry.key.source_port == key.source_port && entry.key.name == key.name
-                })
-                .map(|slot| slot as u32);
-        }
-        self.slots(key.port_scope())
-            .find(|&slot| self.entries[slot as usize].key == *key)
-    }
-
-    fn for_port(
-        &self,
-        family: u8,
-        source_port: u16,
-    ) -> impl Iterator<Item = (&NameProbeKey, &ProbePlan)> {
-        let scope = probe_port_scope(family, source_port);
-        let scan = self.entries.len() <= SMALL_PROBE_TABLE;
-        let mut entries = self.entries.iter();
-        let mut next = if scan {
-            None
-        } else {
-            self.heads.get(&scope).copied()
-        };
-        std::iter::from_fn(move || {
-            let entry = if scan {
-                entries.find(|entry| entry.key.port_scope() == scope)?
-            } else {
-                let entry = &self.entries[next? as usize];
-                next = entry.next;
-                entry
-            };
-            Some((&entry.key, &entry.probe))
-        })
-    }
-
-    fn get_key_value(&self, key: &NameProbeKey) -> Option<(&NameProbeKey, &ProbePlan)> {
-        let entry = &self.entries[self.index(key)? as usize];
-        Some((&entry.key, &entry.probe))
-    }
-
-    fn get(&self, key: &NameProbeKey) -> Option<&ProbePlan> {
-        self.get_key_value(key).map(|(_, probe)| probe)
-    }
-
-    fn find(&self, host: &str, family: u8, source_port: u16, shape: u8) -> Option<&ProbePlan> {
-        self.for_port(family, source_port).find_map(|(key, probe)| {
-            (key.name.shape == shape && key.name.host == host).then_some(probe)
-        })
-    }
-
-    fn contains_key(&self, key: &NameProbeKey) -> bool {
-        self.index(key).is_some()
-    }
-
-    fn reserve_entry(&mut self, key: &NameProbeKey) -> bool {
-        if self.contains_key(key) {
-            return true;
-        }
-        let entry_space = if self.entries.capacity() == 0 {
-            self.entries.try_reserve_exact(2)
-        } else {
-            self.entries.try_reserve(1)
-        };
-        u32::try_from(self.entries.len()).is_ok()
-            && entry_space.is_ok()
-            && (self.heads.contains_key(&key.port_scope()) || self.heads.try_reserve(1).is_ok())
-    }
-
-    fn insert(&mut self, key: NameProbeKey, probe: ProbePlan) {
-        if let Some(slot) = self.index(&key) {
-            self.entries[slot as usize].probe = probe;
-            return;
-        }
-        let slot = u32::try_from(self.entries.len()).expect("номер слота пробы");
-        let next = self.heads.insert(key.port_scope(), slot);
-        self.entries.push(NameProbe { key, probe, next });
-    }
-
-    fn remove(&mut self, key: &NameProbeKey, used: Option<u64>) -> bool {
-        let scope = key.port_scope();
-        let mut previous = None;
-        let Some(slot) = self.slots(scope).find(|&slot| {
-            if self.entries[slot as usize].key == *key {
-                return true;
-            }
-            previous = Some(slot);
-            false
-        }) else {
-            return false;
-        };
-        let entry = &self.entries[slot as usize];
-        if used.is_some_and(|used| entry.probe.last_used.get() != used) {
-            return false;
-        }
-        let next = entry.next;
-        if let Some(previous) = previous {
-            self.entries[previous as usize].next = next;
-        } else if let Some(next) = next {
-            self.heads.insert(scope, next);
-        } else {
-            self.heads.remove(&scope);
-        }
-
-        // Последняя запись переезжает в освобождённый слот. У списка меняется
-        // ровно одна ссылка: либо его начало, либо ссылка соседней записи.
-        let last = (self.entries.len() - 1) as u32;
-        if slot != last {
-            let scope = self.entries[last as usize].key.port_scope();
-            if self.heads[&scope] == last {
-                self.heads.insert(scope, slot);
-            } else {
-                let previous = self
-                    .slots(scope)
-                    .find(|&entry| self.entries[entry as usize].next == Some(last))
-                    .expect("ссылка на последнюю пробу");
-                self.entries[previous as usize].next = Some(slot);
-            }
-        }
-        self.entries.swap_remove(slot as usize);
-        true
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn clear(&mut self) {
-        if self.entries.capacity() > 64 || self.heads.capacity() > 64 {
-            *self = Self::default();
-        } else {
-            self.entries.clear();
-            self.heads.clear();
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -351,110 +73,37 @@ struct VoiceProbeKey {
     server_port: u16,
 }
 
-struct DomainAreaKey {
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SuffixPlanKey {
+    suffix: String,
+    transport: u8,
+    family: u8,
+    shape: u8,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DomainBypassKey {
     name: String,
     transport: u8,
     family: u8,
     shape: u8,
 }
 
-impl DomainAreaKey {
-    fn order(&self) -> (&str, u8, u8, u8) {
-        (&self.name, self.transport, self.family, self.shape)
-    }
-}
-
-enum DomainSlot {
-    Replace(usize),
-    Add(usize),
-}
-
-/// Упорядоченные записи по имени и области применения.
-struct DomainTable<T>(Vec<(DomainAreaKey, T)>);
-
-impl<T> DomainTable<T> {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn position(&self, key: (&str, u8, u8, u8)) -> Result<usize, usize> {
-        self.0.binary_search_by(|(row, _)| row.order().cmp(&key))
-    }
-
-    fn reserve_slot(&mut self, key: &DomainAreaKey, limit: usize) -> Option<DomainSlot> {
-        match self.position(key.order()) {
-            Ok(index) => Some(DomainSlot::Replace(index)),
-            Err(index) if self.0.len() < limit => {
-                self.0.try_reserve(1).ok()?;
-                Some(DomainSlot::Add(index))
-            }
-            Err(_) => None,
-        }
-    }
-
-    fn put(&mut self, slot: DomainSlot, key: DomainAreaKey, value: T) {
-        match slot {
-            DomainSlot::Replace(index) => self.0[index].1 = value,
-            DomainSlot::Add(index) => self.0.insert(index, (key, value)),
-        }
-    }
-
-    fn remove(&mut self, key: (&str, u8, u8, u8)) {
-        if let Ok(index) = self.position(key) {
-            self.0.remove(index);
-        }
-    }
-
-    fn matching_suffixes<'table>(
-        &'table self,
-        host: &str,
-    ) -> impl Iterator<Item = &'table (DomainAreaKey, T)> {
-        std::iter::once(host)
-            .chain(host.match_indices('.').map(|(dot, _)| &host[dot + 1..]))
-            .flat_map(move |suffix| {
-                let start = self
-                    .0
-                    .partition_point(|(key, _)| key.name.as_str() < suffix);
-                self.0[start..]
-                    .iter()
-                    .take_while(move |(key, _)| key.name == suffix)
-            })
-    }
-
-    fn any_suffix(&self, host: &str, mut applies: impl FnMut(&(DomainAreaKey, T)) -> bool) -> bool {
-        if self.0.len() <= SMALL_CANDIDATE_TABLE {
-            self.0
-                .iter()
-                .any(|row| domain_suffix_member(host, &row.0.name) && applies(row))
-        } else {
-            self.matching_suffixes(host).any(applies)
-        }
-    }
-}
-
 pub struct NamePlans {
-    plans: NamePlanIndex,
-    recent_plans: [Weak<Plan>; 32],
-    recent_wire_plans: [RecentWirePlan; 2],
+    plans: HashMap<NamePlanKey, InstalledPlan>,
     has_tcp_order: bool,
-    has_initial_tcp: bool,
     tls_record_available: bool,
     dns_plans: HashMap<NamePlanKey, DnsBoundPlan>,
-    addr_plans: AddrPlans,
-    suffix_plans: DomainTable<InstalledPlan>,
-    domain_bypasses: DomainTable<()>,
-    direct_initial: DomainTable<Instant>,
-    probes: NameProbes,
+    addr_plans: HashMap<AddrPlanKey, InstalledPlan>,
+    suffix_plans: HashMap<SuffixPlanKey, InstalledPlan>,
+    domain_bypasses: HashSet<DomainBypassKey>,
+    probes: HashMap<NameProbeKey, ProbePlan>,
     voice_addr_plans: HashMap<Ipv4Addr, InstalledPlan>,
     voice_addr_probes: HashMap<VoiceProbeKey, VoiceProbePlan>,
-    voice_probe_expiry: Option<Instant>,
     addr_probes: HashMap<[u8; control::KEY_LEN], AddrProbePlan>,
-    addr_probe_expiry: Option<Instant>,
-    candidate_flags: Cell<CandidateFlags>,
-    https_names: HttpsNames,
+    https_names: Vec<HttpsNameSlot>,
     exact_capacity: usize,
     plan_clock: Cell<u64>,
-    exact_evictions: ExactEvictions,
     /// C `next_binding`: монотонный номер привязки, не зависящий от revision.
     binding_generation: Cell<u64>,
     shape_misses: Cell<u64>,
@@ -463,449 +112,11 @@ pub struct NamePlans {
     epoch: [u8; 16],
 }
 
-#[derive(Default)]
-struct RecentWirePlan {
-    wire: Vec<u8>,
-    plan: Weak<Plan>,
-    max_emit: usize,
-}
-
-impl RecentWirePlan {
-    fn matches(&self, wire: &[u8]) -> bool {
-        if self.wire.len() != wire.len() {
-            return false;
-        }
-        // Сравниваем блоками фиксированной длины: memcmp для переменной
-        // длины на части целевых платформ сравнивает байты по одному.
-        let (stored, stored_tail) = self.wire.as_chunks::<16>();
-        let (incoming, incoming_tail) = wire.as_chunks::<16>();
-        stored.iter().zip(incoming).all(|(a, b)| a == b) && stored_tail == incoming_tail
-    }
-}
-
-#[expect(clippy::large_enum_variant, reason = "План хранится на стеке")]
-enum CatalogPlan<'wire> {
-    Cached { plan: Arc<Plan>, max_emit: usize },
-    Parsed { plan: Plan, wire: &'wire [u8] },
-}
-
-impl CatalogPlan<'_> {
-    fn plan(&self) -> &Plan {
-        match self {
-            Self::Cached { plan, .. } => plan,
-            Self::Parsed { plan, .. } => plan,
-        }
-    }
-
-    fn matches(&self, installed: &Plan) -> bool {
-        let plan = self.plan();
-        std::ptr::eq(installed, plan) || installed == plan
-    }
-}
-
-// Ограничения хранятся в записи той таблицы, которая их использует.
-struct InstalledPlan<Scope = ()> {
-    scope: Scope,
-    plan: Arc<Plan>,
+struct InstalledPlan {
+    dns_query_len: u16,
+    plan: Plan,
     generation: u64,
     last_used: Cell<u64>,
-}
-
-enum PlanGroup<T> {
-    One(T),
-    Several(Vec<T>),
-}
-
-impl<T> PlanGroup<T> {
-    fn entries(&self) -> &[T] {
-        match self {
-            Self::One(plan) => std::slice::from_ref(plan),
-            Self::Several(plans) => plans,
-        }
-    }
-
-    fn insert<S: Ord>(
-        &mut self,
-        plan: T,
-        scope: impl Fn(&T) -> S,
-    ) -> Result<bool, std::collections::TryReserveError> {
-        let new_scope = scope(&plan);
-        match self {
-            Self::One(current) if scope(current) == new_scope => {
-                *current = plan;
-                Ok(false)
-            }
-            Self::Several(plans) => match plans.binary_search_by_key(&new_scope, &scope) {
-                Ok(index) => {
-                    plans[index] = plan;
-                    Ok(false)
-                }
-                Err(index) => {
-                    plans.try_reserve(1)?;
-                    plans.insert(index, plan);
-                    Ok(true)
-                }
-            },
-            Self::One(_) => {
-                let mut plans = Vec::new();
-                plans.try_reserve_exact(2)?;
-                let Self::One(current) = std::mem::replace(self, Self::Several(Vec::new())) else {
-                    unreachable!();
-                };
-                if scope(&current) < new_scope {
-                    plans.extend([current, plan]);
-                } else {
-                    plans.extend([plan, current]);
-                }
-                *self = Self::Several(plans);
-                Ok(true)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-// Старший байт задаёт семейство, младший — форму.
-struct NamePlanScope(u16);
-
-impl NamePlanScope {
-    fn new(family: u8, shape: u8) -> Self {
-        Self(u16::from_be_bytes([family, shape]))
-    }
-
-    fn family(self) -> u8 {
-        self.0.to_be_bytes()[0]
-    }
-
-    fn shape(self) -> u8 {
-        self.0.to_be_bytes()[1]
-    }
-}
-
-type NamedPlan = InstalledPlan<NamePlanScope>;
-
-/// Постоянные привязки одного имени используют общий ключ. Лимит каталога
-/// учитывает каждую форму и семейство отдельно.
-#[derive(Default)]
-struct NamePlanIndex {
-    by_name: HashMap<Box<str>, PlanGroup<NamedPlan>>,
-    len: usize,
-}
-
-impl NamePlanIndex {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn for_name(&self, host: &str) -> &[NamedPlan] {
-        let group = if self.by_name.capacity() <= SMALL_CANDIDATE_TABLE {
-            self.by_name
-                .iter()
-                .find_map(|(name, group)| (name.as_ref() == host).then_some(group))
-        } else {
-            self.by_name.get(host)
-        };
-        group.map_or(&[], PlanGroup::entries)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&str, &NamedPlan)> {
-        self.by_name.iter().flat_map(|(host, group)| {
-            group
-                .entries()
-                .iter()
-                .map(move |plan| (host.as_ref(), plan))
-        })
-    }
-
-    fn values(&self) -> impl Iterator<Item = &NamedPlan> {
-        self.iter().map(|(_, entry)| entry)
-    }
-
-    fn get(&self, key: &NamePlanKey) -> Option<&NamedPlan> {
-        let entries = self.for_name(&key.host);
-        let index = entries
-            .binary_search_by_key(&key.scope(), |entry| entry.scope)
-            .ok()?;
-        Some(&entries[index])
-    }
-
-    fn get_mut(&mut self, key: &NamePlanKey) -> Option<&mut NamedPlan> {
-        match self.by_name.get_mut(key.host.as_str())? {
-            PlanGroup::One(entry) => (entry.scope == key.scope()).then_some(entry),
-            PlanGroup::Several(entries) => {
-                let index = entries
-                    .binary_search_by_key(&key.scope(), |entry| entry.scope)
-                    .ok()?;
-                Some(&mut entries[index])
-            }
-        }
-    }
-
-    fn contains_key(&self, key: &NamePlanKey) -> bool {
-        self.get(key).is_some()
-    }
-
-    fn try_insert(
-        &mut self,
-        key: NamePlanKey,
-        installed: InstalledPlan,
-    ) -> Result<(), std::collections::TryReserveError> {
-        let plan = NamedPlan {
-            scope: key.scope(),
-            plan: installed.plan,
-            generation: installed.generation,
-            last_used: installed.last_used,
-        };
-        if let Some(group) = self.by_name.get_mut(key.host.as_str()) {
-            self.len += usize::from(group.insert(plan, |entry| entry.scope)?);
-        } else {
-            self.by_name.try_reserve(1)?;
-            self.by_name
-                .insert(key.host.into_boxed_str(), PlanGroup::One(plan));
-            self.len += 1;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn insert(&mut self, key: NamePlanKey, installed: InstalledPlan) {
-        self.try_insert(key, installed).unwrap();
-    }
-
-    fn remove(&mut self, key: &NamePlanKey, used: Option<u64>) -> Option<NamedPlan> {
-        let group = self.by_name.get_mut(key.host.as_str())?;
-        let scope = key.scope();
-        let removed = match group {
-            PlanGroup::One(plan)
-                if plan.scope == scope && used.is_none_or(|used| plan.last_used.get() == used) =>
-            {
-                let PlanGroup::One(plan) = self.by_name.remove(key.host.as_str())? else {
-                    unreachable!();
-                };
-                plan
-            }
-            PlanGroup::One(_) => return None,
-            PlanGroup::Several(plans) => {
-                let index = plans
-                    .binary_search_by_key(&scope, |entry| entry.scope)
-                    .ok()?;
-                if used.is_some_and(|used| plans[index].last_used.get() != used) {
-                    return None;
-                }
-                let removed = plans.remove(index);
-                if plans.len() == 1 {
-                    *group = PlanGroup::One(plans.pop().unwrap());
-                }
-                removed
-            }
-        };
-        self.len -= 1;
-        self.release_empty();
-        Some(removed)
-    }
-
-    fn remove_family(&mut self, host: &str, family: u8) -> usize {
-        let Some(group) = self.by_name.get_mut(host) else {
-            return 0;
-        };
-        let (retain, removed) = Self::retain_group(group, |plan| plan.scope.family() != family);
-        if !retain {
-            self.by_name.remove(host);
-        }
-        self.len -= removed;
-        self.release_empty();
-        removed
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&NamedPlan) -> bool) {
-        let len = &mut self.len;
-        self.by_name.retain(|_, group| {
-            let (retain, removed) = Self::retain_group(group, &mut keep);
-            *len -= removed;
-            retain
-        });
-        self.release_empty();
-    }
-
-    fn retain_group(
-        group: &mut PlanGroup<NamedPlan>,
-        mut keep: impl FnMut(&NamedPlan) -> bool,
-    ) -> (bool, usize) {
-        match group {
-            PlanGroup::One(plan) => {
-                let retain = keep(plan);
-                (retain, usize::from(!retain))
-            }
-            PlanGroup::Several(plans) => {
-                let before = plans.len();
-                plans.retain(keep);
-                let remaining = plans.len();
-                if remaining == 1 {
-                    *group = PlanGroup::One(plans.pop().unwrap());
-                }
-                (remaining > 0, before - remaining)
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.by_name.clear();
-        self.len = 0;
-        self.release_empty();
-    }
-
-    fn release_empty(&mut self) {
-        if self.is_empty() && self.by_name.capacity() > 64 {
-            self.by_name = HashMap::new();
-        }
-    }
-}
-
-type AddrInstalledPlan = InstalledPlan<AddrPlanMeta>;
-type AddrPlanGroup = PlanGroup<AddrInstalledPlan>;
-
-/// Одна запись хранится в таблице IP. Для нескольких привязок одного IP
-/// формы и порты упорядочены внутри адресной группы.
-#[derive(Default)]
-struct AddrPlans {
-    by_address: HashMap<Address, AddrPlanGroup>,
-    len: usize,
-}
-
-impl AddrPlans {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn contains_address(&self, address: Address) -> bool {
-        !self.for_address(address).is_empty()
-    }
-
-    fn for_address(&self, address: Address) -> &[AddrInstalledPlan] {
-        let group = if self.by_address.capacity() <= SMALL_CANDIDATE_TABLE {
-            self.by_address
-                .iter()
-                .find_map(|(&candidate, group)| (candidate == address).then_some(group))
-        } else {
-            self.by_address.get(&address)
-        };
-        group.map_or(&[], AddrPlanGroup::entries)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (Address, &AddrInstalledPlan)> {
-        self.by_address
-            .iter()
-            .flat_map(|(&address, group)| group.entries().iter().map(move |plan| (address, plan)))
-    }
-
-    fn get(&self, key: &AddrPlanKey) -> Option<&AddrInstalledPlan> {
-        find_addr_scope(self.for_address(key.address), key.scope())
-    }
-
-    fn contains_key(&self, key: &AddrPlanKey) -> bool {
-        self.get(key).is_some()
-    }
-
-    fn try_insert(
-        &mut self,
-        address: Address,
-        plan: AddrInstalledPlan,
-    ) -> Result<(), std::collections::TryReserveError> {
-        if let Some(group) = self.by_address.get_mut(&address) {
-            self.len += usize::from(group.insert(plan, |entry| entry.scope.key())?);
-        } else {
-            self.by_address.try_reserve(1)?;
-            self.by_address.insert(address, AddrPlanGroup::One(plan));
-            self.len += 1;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn insert(&mut self, key: AddrPlanKey, plan: InstalledPlan) {
-        let plan = AddrInstalledPlan {
-            scope: AddrPlanMeta::new(key, 0).unwrap(),
-            plan: plan.plan,
-            generation: plan.generation,
-            last_used: plan.last_used,
-        };
-        self.try_insert(key.address, plan).unwrap();
-    }
-
-    fn remove(&mut self, key: &AddrPlanKey, used: Option<u64>) -> bool {
-        let Some(group) = self.by_address.get_mut(&key.address) else {
-            return false;
-        };
-        let scope = key.scope();
-        match group {
-            AddrPlanGroup::One(plan)
-                if plan.scope.key() == scope
-                    && used.is_none_or(|used| plan.last_used.get() == used) =>
-            {
-                self.by_address.remove(&key.address);
-            }
-            AddrPlanGroup::One(_) => return false,
-            AddrPlanGroup::Several(plans) => {
-                let Ok(index) = plans.binary_search_by_key(&scope, |entry| entry.scope.key())
-                else {
-                    return false;
-                };
-                if used.is_some_and(|used| plans[index].last_used.get() != used) {
-                    return false;
-                }
-                plans.remove(index);
-                if plans.len() == 1 {
-                    *group = AddrPlanGroup::One(plans.pop().unwrap());
-                }
-            }
-        }
-        self.len -= 1;
-        self.release_empty();
-        true
-    }
-
-    fn remove_address(&mut self, address: Address) -> usize {
-        let Some(group) = self.by_address.remove(&address) else {
-            return 0;
-        };
-        let removed = group.entries().len();
-        self.len -= removed;
-        self.release_empty();
-        removed
-    }
-
-    fn clear(&mut self) {
-        self.by_address.clear();
-        self.len = 0;
-        self.release_empty();
-    }
-
-    fn release_empty(&mut self) {
-        if self.is_empty() && self.by_address.capacity() > 64 {
-            self.by_address = HashMap::new();
-        }
-    }
-}
-
-fn find_addr_scope(
-    plans: &[AddrInstalledPlan],
-    scope: AddrPlanScope,
-) -> Option<&AddrInstalledPlan> {
-    if let [plan] = plans {
-        return (plan.scope.key() == scope).then_some(plan);
-    }
-    let index = plans
-        .binary_search_by_key(&scope, |entry| entry.scope.key())
-        .ok()?;
-    plans.get(index)
 }
 
 struct DnsBoundPlan {
@@ -914,21 +125,21 @@ struct DnsBoundPlan {
 }
 
 struct ProbePlan {
-    plan: Arc<Plan>,
+    plan: Plan,
     trial_id: [u8; 16],
     generation: u64,
     last_used: Cell<u64>,
 }
 
 struct VoiceProbePlan {
-    plan: Arc<Plan>,
+    plan: Plan,
     trial_id: [u8; 16],
     generation: u64,
     expires: Instant,
 }
 
 struct AddrProbePlan {
-    plan: Arc<Plan>,
+    plan: Plan,
     trial_id: [u8; 16],
     generation: u64,
     expires: Instant,
@@ -939,187 +150,53 @@ struct AddrProbePlan {
 pub enum DnsProbeSelection<'a> {
     Unreserved,
     DifferentQuestion,
-    Matched(SelectedPlan<'a>),
+    Matched(&'a Plan),
 }
+
+/// C `char name[254]` + `uint64_t expires` (`datapath/http80.c:23-27`):
+/// фиксированные 256 слотов, вытеснение по минимальному `expires` с выбором
+/// первого слота при равенстве — порядок слотов наблюдаем.
+const HTTPS_NAME_BYTES: usize = 254;
 
 #[derive(Clone, Copy)]
-pub struct SelectedPlan<'a> {
-    source: PlanSource<'a>,
-    epoch: &'a [u8; 16],
-}
-
-#[derive(Clone, Copy)]
-enum PlanSource<'a> {
-    Installed(&'a InstalledPlan, u8),
-    Named(&'a NamedPlan),
-    Initial(&'a NamedPlan),
-    Address(&'a AddrInstalledPlan),
-    NameProbe(&'a ProbePlan, u8),
-    VoiceProbe(&'a VoiceProbePlan),
-    AddrProbe(&'a AddrProbePlan),
-}
-
-impl<'a> SelectedPlan<'a> {
-    pub fn plan(self) -> &'a Plan {
-        self.source.plan()
-    }
-
-    pub fn is_initial(self) -> bool {
-        matches!(self.source, PlanSource::Initial(_))
-    }
-}
-
-impl<'a> PlanSource<'a> {
-    fn plan(self) -> &'a Plan {
-        match self {
-            PlanSource::Installed(entry, _) => entry.plan.as_ref(),
-            PlanSource::Named(entry) | PlanSource::Initial(entry) => &entry.plan,
-            PlanSource::Address(entry) => &entry.plan,
-            PlanSource::NameProbe(entry, _) => &entry.plan,
-            PlanSource::VoiceProbe(entry) => &entry.plan,
-            PlanSource::AddrProbe(entry) => &entry.plan,
-        }
-    }
-
-    fn binding(self) -> Option<PlanBinding> {
-        let (generation, shape, trial_id) = match self {
-            PlanSource::Installed(entry, shape) => (entry.generation, shape, None),
-            PlanSource::Named(entry) | PlanSource::Initial(entry) => {
-                (entry.generation, entry.scope.shape(), None)
-            }
-            PlanSource::Address(entry) => (entry.generation, entry.scope.shape, None),
-            PlanSource::NameProbe(entry, shape) => (entry.generation, shape, Some(entry.trial_id)),
-            PlanSource::VoiceProbe(entry) if entry.expires > Instant::now() => (
-                entry.generation,
-                flow_probe_shape(&entry.plan),
-                Some(entry.trial_id),
-            ),
-            PlanSource::AddrProbe(entry) if entry.expires > Instant::now() => (
-                entry.generation,
-                if entry.dns.is_some() {
-                    control::SHAPE_DNS_PROBE
-                } else {
-                    flow_probe_shape(&entry.plan)
-                },
-                Some(entry.trial_id),
-            ),
-            PlanSource::VoiceProbe(_) | PlanSource::AddrProbe(_) => return None,
-        };
-        Some(PlanBinding {
-            trial_id: trial_id.unwrap_or([0; 16]),
-            generation,
-            shape,
-            temporary: trial_id.is_some(),
-        })
-    }
-}
-
-const MAX_HTTPS_NAME_BYTES: usize = 253;
-
-#[derive(Default)]
-struct HttpsNames {
-    slots: Vec<HttpsNameSlot>,
-    len: usize,
-}
-
 struct HttpsNameSlot {
-    name: [u8; MAX_HTTPS_NAME_BYTES],
-    len: u8,
-    // В первых `HttpsNames::len` слотах это индекс записи в порядке имён.
-    // Само имя хранится по физическому индексу, который задаёт приоритет вытеснения.
-    sorted: u8,
+    name: [u8; HTTPS_NAME_BYTES],
+    len: u16,
     expires: Option<Instant>,
 }
 
-impl HttpsNameSlot {
-    fn new() -> Self {
+impl Default for HttpsNameSlot {
+    fn default() -> Self {
         Self {
-            name: [0; MAX_HTTPS_NAME_BYTES],
+            name: [0; HTTPS_NAME_BYTES],
             len: 0,
-            sorted: 0,
             expires: None,
         }
     }
-
-    fn host(&self) -> &[u8] {
-        &self.name[..usize::from(self.len)]
-    }
 }
 
-impl HttpsNames {
-    fn find(&self, host: &[u8]) -> Result<usize, usize> {
-        self.slots[..self.len]
-            .binary_search_by(|index| self.slots[usize::from(index.sorted)].host().cmp(host))
+impl HttpsNameSlot {
+    fn matches(&self, host: &[u8]) -> bool {
+        let len = usize::from(self.len);
+        len != 0 && &self.name[..len] == host
     }
 
-    fn contains(&self, host: &[u8], now: Instant) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        let mut lowercase = [0; MAX_HTTPS_NAME_BYTES];
-        canonical_https_name(host, &mut lowercase)
-            .and_then(|host| self.find(host).ok())
-            .and_then(|index| self.slots[usize::from(self.slots[index].sorted)].expires)
-            .is_some_and(|expires| expires > now)
+    fn is_free(&self) -> bool {
+        self.len == 0
     }
 
-    fn remove_index(&mut self, index: usize) {
-        self.len -= 1;
-        for i in index..self.len {
-            self.slots[i].sorted = self.slots[i + 1].sorted;
-        }
+    fn assign(&mut self, host: &[u8], expires: Instant) {
+        self.name = [0; HTTPS_NAME_BYTES];
+        let len = host.len().min(HTTPS_NAME_BYTES - 1);
+        self.name[..len].copy_from_slice(&host[..len]);
+        self.len = len as u16;
+        self.expires = Some(expires);
     }
 
-    fn set(&mut self, host: &[u8], expires: Option<Instant>) {
-        let mut index = match self.find(host) {
-            Ok(index) => {
-                let slot = usize::from(self.slots[index].sorted);
-                self.slots[slot].expires = expires;
-                if expires.is_none() {
-                    self.remove_index(index);
-                    if self.len == 0 {
-                        self.slots = Vec::new();
-                    }
-                }
-                return;
-            }
-            Err(index) => index,
-        };
-        let Some(expires) = expires else { return };
-        let slot = if self.len == MAX_HTTPS_NAMES {
-            let (slot, entry) = self
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.expires)
-                .expect("filled HTTPS table");
-            let victim = self.find(entry.host()).expect("indexed HTTPS slot");
-            self.remove_index(victim);
-            index -= usize::from(victim < index);
-            slot
-        } else if self.len == self.slots.len() {
-            let slot = self.slots.len();
-            if slot == 0 {
-                self.slots = vec![HttpsNameSlot::new()];
-            } else {
-                self.slots.push(HttpsNameSlot::new());
-            }
-            slot
-        } else {
-            self.slots
-                .iter()
-                .position(|slot| slot.expires.is_none())
-                .expect("free HTTPS slot")
-        };
-        let entry = &mut self.slots[slot];
-        entry.name[..host.len()].copy_from_slice(host);
-        entry.len = host.len() as u8;
-        entry.expires = Some(expires);
-        for i in (index..self.len).rev() {
-            self.slots[i + 1].sorted = self.slots[i].sorted;
-        }
-        self.slots[index].sorted = slot as u8;
-        self.len += 1;
+    fn clear(&mut self) {
+        self.name = [0; HTTPS_NAME_BYTES];
+        self.len = 0;
+        self.expires = None;
     }
 }
 
@@ -1131,135 +208,10 @@ struct PlanBinding {
     temporary: bool,
 }
 
-fn note_probe_expiry(next: &mut Option<Instant>, expires: Instant) {
-    *next = Some(next.map_or(expires, |at| at.min(expires)));
-}
-
-fn release_empty_probe_table<K, V>(probes: &mut HashMap<K, V>, next: &mut Option<Instant>) {
-    if probes.is_empty() {
-        *next = None;
-        if probes.capacity() > 64 {
-            *probes = HashMap::new();
-        }
-    }
-}
-
-fn prune_probe_table<K, V>(
-    probes: &mut HashMap<K, V>,
-    next: &mut Option<Instant>,
-    now: Instant,
-    expiry: impl Fn(&V) -> Instant,
-) -> bool {
-    if next.is_none_or(|expires| expires > now) {
-        return false;
-    }
-    // Удаление или продление записи оставляет нижнюю границу срока.
-    // Пересчитываем её при первом обходе после этого срока.
-    *next = None;
-    let before = probes.len();
-    probes.retain(|_, probe| {
-        let expires = expiry(probe);
-        if expires <= now {
-            return false;
-        }
-        note_probe_expiry(next, expires);
-        true
-    });
-    release_empty_probe_table(probes, next);
-    probes.len() != before
-}
-
 enum ExactVictim {
     Name(NamePlanKey),
     Addr(AddrPlanKey),
     Probe(NameProbeKey),
-}
-
-impl ExactVictim {
-    fn take_name_buffer(&mut self) -> String {
-        match self {
-            Self::Name(key) => std::mem::take(&mut key.host),
-            Self::Probe(key) => std::mem::take(&mut key.name.host),
-            Self::Addr(_) => String::new(),
-        }
-    }
-}
-
-const EXACT_EVICTION_BATCH: usize = 64;
-
-#[derive(Default)]
-struct ExactEvictions {
-    snapshot: u64,
-    active: std::ops::Range<usize>,
-    entries: Vec<(u64, ExactVictim)>,
-}
-
-impl ExactEvictions {
-    fn next(&mut self) -> Option<(u64, &ExactVictim)> {
-        let (used, key) = &self.entries[self.active.next()?];
-        Some((*used, key))
-    }
-}
-
-enum ExactVictimRef<'a> {
-    Name(&'a str, u8, u8),
-    Addr(AddrPlanKey),
-    Probe(&'a NameProbeKey),
-}
-
-impl ExactVictimRef<'_> {
-    fn try_into_owned(self) -> Option<ExactVictim> {
-        self.try_into_owned_with(String::new())
-    }
-
-    fn try_into_owned_with(self, name: String) -> Option<ExactVictim> {
-        fn copy_name(mut name: String, host: &str, family: u8, shape: u8) -> Option<NamePlanKey> {
-            name.clear();
-            name.try_reserve_exact(host.len()).ok()?;
-            name.push_str(host);
-            Some(NamePlanKey {
-                host: name,
-                family,
-                shape,
-            })
-        }
-
-        Some(match self {
-            Self::Name(host, family, shape) => {
-                ExactVictim::Name(copy_name(name, host, family, shape)?)
-            }
-            Self::Addr(key) => ExactVictim::Addr(key),
-            Self::Probe(key) => ExactVictim::Probe(NameProbeKey {
-                name: copy_name(name, &key.name.host, key.name.family, key.name.shape)?,
-                source_port: key.source_port,
-            }),
-        })
-    }
-}
-
-struct EvictionCandidate<'a> {
-    rank: (u64, usize),
-    key: ExactVictimRef<'a>,
-}
-
-impl Ord for EvictionCandidate<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.rank.cmp(&other.rank)
-    }
-}
-
-impl PartialOrd for EvictionCandidate<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Eq for EvictionCandidate<'_> {}
-
-impl PartialEq for EvictionCandidate<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.rank == other.rank
-    }
 }
 
 impl Default for NamePlans {
@@ -1281,28 +233,20 @@ impl NamePlans {
             epoch = [0; 16];
         }
         Self {
-            plans: NamePlanIndex::default(),
-            recent_plans: [const { Weak::new() }; 32],
-            recent_wire_plans: Default::default(),
+            plans: HashMap::new(),
             has_tcp_order: false,
-            has_initial_tcp: false,
             tls_record_available: false,
             dns_plans: HashMap::new(),
-            addr_plans: AddrPlans::default(),
-            suffix_plans: DomainTable(Vec::new()),
-            domain_bypasses: DomainTable(Vec::new()),
-            direct_initial: DomainTable(Vec::new()),
-            probes: NameProbes::default(),
+            addr_plans: HashMap::new(),
+            suffix_plans: HashMap::new(),
+            domain_bypasses: HashSet::new(),
+            probes: HashMap::new(),
             voice_addr_plans: HashMap::new(),
             voice_addr_probes: HashMap::new(),
-            voice_probe_expiry: None,
             addr_probes: HashMap::new(),
-            addr_probe_expiry: None,
-            candidate_flags: Cell::new(CandidateFlags::default()),
-            https_names: HttpsNames::default(),
+            https_names: vec![HttpsNameSlot::default(); MAX_HTTPS_NAMES],
             exact_capacity: exact_capacity.max(1),
             plan_clock: Cell::new(0),
-            exact_evictions: ExactEvictions::default(),
             binding_generation: Cell::new(0),
             shape_misses: Cell::new(0),
             send_maxlen: 0,
@@ -1345,49 +289,13 @@ impl NamePlans {
     /// Ленивое удаление истёкших flow-проб, как C `probe_drop` внутри
     /// `find_probe`/`set_addr_probe` (`plans.c:985-987,931-934`).
     pub fn prune_expired_probes(&mut self, now: Instant) {
-        if self.addr_probe_expiry.is_none() && self.voice_probe_expiry.is_none() {
-            return;
-        }
-        let addr_expired = self.prune_addr_probes(now);
-        let voice_expired = self.prune_voice_addr_probes(now);
-        if addr_expired || voice_expired {
+        let before = self.flow_probe_count();
+        self.addr_probes.retain(|_, probe| probe.expires > now);
+        self.voice_addr_probes
+            .retain(|_, probe| probe.expires > now);
+        if self.flow_probe_count() != before {
             self.revision = self.revision.wrapping_add(1);
         }
-    }
-
-    fn prune_addr_probes(&mut self, now: Instant) -> bool {
-        prune_probe_table(
-            &mut self.addr_probes,
-            &mut self.addr_probe_expiry,
-            now,
-            |probe| probe.expires,
-        )
-    }
-
-    fn prune_voice_addr_probes(&mut self, now: Instant) -> bool {
-        prune_probe_table(
-            &mut self.voice_addr_probes,
-            &mut self.voice_probe_expiry,
-            now,
-            |probe| probe.expires,
-        )
-    }
-
-    fn insert_addr_probe(&mut self, key: [u8; control::KEY_LEN], probe: AddrProbePlan) {
-        note_probe_expiry(&mut self.addr_probe_expiry, probe.expires);
-        self.addr_probes.insert(key, probe);
-    }
-
-    fn insert_voice_addr_probe(&mut self, key: VoiceProbeKey, probe: VoiceProbePlan) {
-        note_probe_expiry(&mut self.voice_probe_expiry, probe.expires);
-        self.voice_addr_probes.insert(key, probe);
-    }
-
-    fn clear_flow_probes(&mut self) {
-        self.addr_probes = HashMap::new();
-        self.addr_probe_expiry = None;
-        self.voice_addr_probes = HashMap::new();
-        self.voice_probe_expiry = None;
     }
 
     pub fn r2o_shape_misses(&self) -> u64 {
@@ -1400,7 +308,7 @@ impl NamePlans {
         next
     }
 
-    fn touch<Scope>(entry: &InstalledPlan<Scope>, clock: u64) {
+    fn touch(entry: &InstalledPlan, clock: u64) {
         entry.last_used.set(clock);
     }
 
@@ -1408,269 +316,66 @@ impl NamePlans {
         entry.last_used.set(clock);
     }
 
-    fn share_plan(&mut self, plan: Plan) -> Arc<Plan> {
-        self.share_plan_wire(plan, &[])
-    }
-
-    fn share_plan_wire(&mut self, plan: Plan, wire: &[u8]) -> Arc<Plan> {
-        // Идентификатор выбирает слот кеша. Совместное хранение требует равенства всех полей.
-        let id = plan.id;
-        let hash = id[0] ^ id[3] ^ id[7] ^ id[11] ^ id[15];
-        let index = usize::from(hash) % self.recent_plans.len();
-        let recent = &mut self.recent_plans[index];
-        if let Some(shared) = recent.upgrade()
-            && *shared == plan
-        {
-            self.remember_plan_wire(wire, &shared);
-            return shared;
-        }
-        let shared = Arc::new(plan);
-        *recent = Arc::downgrade(&shared);
-        shared
-    }
-
-    fn cached_plan_wire(&self, wire: &[u8]) -> Option<(Arc<Plan>, usize)> {
-        if self.recent_wire_plans[0].wire.is_empty() {
-            return None;
-        }
-        self.recent_wire_plans.iter().find_map(|entry| {
-            if entry.matches(wire) {
-                entry.plan.upgrade().map(|plan| (plan, entry.max_emit))
-            } else {
-                None
-            }
-        })
-    }
-
-    fn decode_catalog_plan<'wire>(&self, wire: &'wire [u8]) -> Option<CatalogPlan<'wire>> {
-        if let Some((plan, max_emit)) = self.cached_plan_wire(wire) {
-            return Some(CatalogPlan::Cached { plan, max_emit });
-        }
-        let plan = Plan::parse_wire(wire).ok()?;
-        Some(CatalogPlan::Parsed { plan, wire })
-    }
-
-    fn remember_plan_wire(&mut self, wire: &[u8], plan: &Arc<Plan>) {
-        if wire.is_empty() || wire.len() > MAX_CACHED_PLAN_WIRE {
-            return;
-        }
-        // Запоминаем байты только после повторного использования или обновления плана.
-        // Слабая ссылка позволяет освободить план после удаления последней привязки.
-        let entry = &mut self.recent_wire_plans[1];
-        if entry
-            .wire
-            .try_reserve_exact(wire.len().saturating_sub(entry.wire.len()))
-            .is_err()
-        {
-            return;
-        }
-        entry.wire.clear();
-        entry.wire.extend_from_slice(wire);
-        entry.plan = Arc::downgrade(plan);
-        entry.max_emit = plan.max_emit();
-        self.recent_wire_plans.swap(0, 1);
-    }
-
-    fn share_catalog_plan(&mut self, plan: CatalogPlan<'_>) -> Arc<Plan> {
-        match plan {
-            CatalogPlan::Cached { plan, .. } => plan,
-            CatalogPlan::Parsed { plan, wire } => self.share_plan_wire(plan, wire),
-        }
-    }
-
-    fn exact_entries(&self) -> impl Iterator<Item = (u64, ExactVictimRef<'_>)> {
-        self.plans
-            .iter()
-            .map(|(host, entry)| {
-                (
-                    entry.last_used.get(),
-                    ExactVictimRef::Name(host, entry.scope.family(), entry.scope.shape()),
-                )
-            })
-            .chain(self.addr_plans.iter().map(|(address, entry)| {
-                (
-                    entry.last_used.get(),
-                    ExactVictimRef::Addr(AddrPlanKey {
-                        address,
-                        shape: entry.scope.shape,
-                        port: entry.scope.port,
-                    }),
-                )
-            }))
-            .chain(self.probes.entries.iter().map(|entry| {
-                (
-                    entry.probe.last_used.get(),
-                    ExactVictimRef::Probe(&entry.key),
-                )
-            }))
-    }
-
-    fn evict_cached_exact(&mut self) -> bool {
-        while let Some((used, key)) = self.exact_evictions.next() {
-            let removed = match key {
-                ExactVictim::Name(key) => Self::remove_exact_name(
-                    &mut self.plans,
-                    &mut self.has_tcp_order,
-                    &mut self.has_initial_tcp,
-                    key,
-                    Some(used),
-                ),
-                ExactVictim::Addr(key) => self.addr_plans.remove(key, Some(used)),
-                ExactVictim::Probe(key) => self.probes.remove(key, Some(used)),
-            };
-            if removed {
-                return true;
+    fn exact_victim(&self) -> Option<ExactVictim> {
+        let mut oldest: Option<(u64, ExactVictim)> = None;
+        for (key, entry) in &self.plans {
+            let used = entry.last_used.get();
+            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
+                oldest = Some((used, ExactVictim::Name(key.clone())));
             }
         }
-        false
-    }
-
-    fn fill_exact_evictions(&self, batch: &mut ExactEvictions) {
-        let mut oldest = BinaryHeap::new();
-        if batch
-            .entries
-            .try_reserve_exact(EXACT_EVICTION_BATCH.saturating_sub(batch.entries.len()))
-            .is_err()
-            || oldest.try_reserve_exact(EXACT_EVICTION_BATCH + 1).is_err()
-        {
-            return;
-        }
-        let mut entries = self.exact_entries().enumerate();
-        for (ordinal, (used, key)) in entries.by_ref().take(EXACT_EVICTION_BATCH + 1) {
-            oldest.push(EvictionCandidate {
-                rank: (used, ordinal),
-                key,
-            });
-        }
-        if let Some(mut latest) = oldest.peek().map(|candidate| candidate.rank.0) {
-            for (ordinal, (used, key)) in entries {
-                // При равенстве отметок приоритет имеет запись, встреченная раньше.
-                if used < latest {
-                    *oldest.peek_mut().expect("куча кандидатов заполнена") = EvictionCandidate {
-                        rank: (used, ordinal),
-                        key,
-                    };
-                    latest = oldest.peek().expect("куча кандидатов заполнена").rank.0;
-                }
+        for (key, entry) in &self.addr_plans {
+            let used = entry.last_used.get();
+            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
+                oldest = Some((used, ExactVictim::Addr(*key)));
             }
         }
-        let mut oldest = oldest.into_sorted_vec();
-        // При равных отметках порядок обхода таблиц мог измениться между вытеснениями.
-        let count = if oldest
-            .windows(2)
-            .any(|pair| pair[0].rank.0 == pair[1].rank.0)
-        {
-            1
-        } else {
-            EXACT_EVICTION_BATCH
-        };
-        oldest.truncate(count);
-        batch.active = 0..0;
-        // Буферы имён остаются в слотах после вытеснения и заполняются при следующем обходе.
-        for (index, entry) in oldest.into_iter().enumerate() {
-            let mut slot = batch.entries.get_mut(index);
-            let name = slot
-                .as_mut()
-                .map_or_else(String::new, |(_, key)| key.take_name_buffer());
-            let Some(key) = entry.key.try_into_owned_with(name) else {
-                let keep = usize::from(index != 0);
-                batch.entries.truncate(keep);
-                batch.active.end = keep;
-                break;
-            };
-            let value = (entry.rank.0, key);
-            if let Some(slot) = slot {
-                *slot = value;
-            } else {
-                batch.entries.push(value);
+        for (key, entry) in &self.probes {
+            let used = entry.last_used.get();
+            if oldest.as_ref().is_none_or(|(oldest, _)| used < *oldest) {
+                oldest = Some((used, ExactVictim::Probe(key.clone())));
             }
-            batch.active.end += 1;
         }
-    }
-
-    fn evict_exact_scan(&mut self) -> bool {
-        let key = self
-            .exact_entries()
-            .min_by_key(|(used, _)| *used)
-            .and_then(|(_, key)| key.try_into_owned());
-        let Some(key) = key else {
-            return false;
-        };
-        match &key {
-            ExactVictim::Name(key) => Self::remove_exact_name(
-                &mut self.plans,
-                &mut self.has_tcp_order,
-                &mut self.has_initial_tcp,
-                key,
-                None,
-            ),
-            ExactVictim::Addr(key) => self.addr_plans.remove(key, None),
-            ExactVictim::Probe(key) => self.probes.remove(key, None),
-        }
+        oldest.map(|(_, victim)| victim)
     }
 
     fn make_room_exact(&mut self) -> bool {
         if self.exact_usage() < self.exact_capacity {
             return true;
         }
-        if self.exact_capacity <= EXACT_EVICTION_BATCH {
-            return self.evict_exact_scan();
+        match self.exact_victim() {
+            Some(ExactVictim::Name(key)) => {
+                self.remove_exact_name(&key);
+                true
+            }
+            Some(ExactVictim::Addr(key)) => {
+                self.addr_plans.remove(&key);
+                true
+            }
+            Some(ExactVictim::Probe(key)) => {
+                self.probes.remove(&key);
+                true
+            }
+            None => false,
         }
-        // Новые и использованные записи получают более поздние отметки. Неизменившиеся
-        // кандидаты остаются старше остальных, пока не переполнится счётчик.
-        let clock = self.plan_clock.get();
-        if clock < self.exact_evictions.snapshot {
-            self.exact_evictions.active = 0..0;
-        }
-        if self.evict_cached_exact() {
-            return true;
-        }
-        let mut batch = std::mem::take(&mut self.exact_evictions);
-        batch.snapshot = clock;
-        self.fill_exact_evictions(&mut batch);
-        self.exact_evictions = batch;
-        if self.evict_cached_exact() {
-            return true;
-        }
-        self.exact_evictions = ExactEvictions::default();
-        self.evict_exact_scan()
     }
 
-    fn remove_exact_name(
-        plans: &mut NamePlanIndex,
-        has_tcp_order: &mut bool,
-        has_initial_tcp: &mut bool,
-        key: &NamePlanKey,
-        used: Option<u64>,
-    ) -> bool {
-        let Some(removed) = plans.remove(key, used) else {
-            return false;
-        };
-        if removed.plan.scoped_tls_target().is_some() {
-            *has_tcp_order = plans
+    fn remove_exact_name(&mut self, key: &NamePlanKey) {
+        if self
+            .plans
+            .remove(key)
+            .is_some_and(|entry| entry.plan.scoped_tls_target().is_some())
+        {
+            self.has_tcp_order = self
+                .plans
                 .values()
                 .any(|entry| entry.plan.scoped_tls_target().is_some());
         }
-        if control::initial_tcp_plan_endpoint(key.host.as_bytes()).is_some() {
-            *has_initial_tcp = plans
-                .iter()
-                .any(|(host, _)| control::initial_tcp_plan_endpoint(host.as_bytes()).is_some());
-        }
-        true
     }
 
     fn r2o_plan_valid(&self, plan: &Plan) -> bool {
         validate_runtime_plan(plan).is_ok()
             && (self.send_maxlen == 0 || plan.max_emit() <= self.send_maxlen)
-    }
-
-    fn catalog_plan_valid(&self, plan: &CatalogPlan<'_>) -> bool {
-        match plan {
-            CatalogPlan::Cached { max_emit, .. } => {
-                self.send_maxlen == 0 || *max_emit <= self.send_maxlen
-            }
-            CatalogPlan::Parsed { plan, .. } => self.r2o_plan_valid(plan),
-        }
     }
 
     pub fn set_tls_record_available(&mut self, enabled: bool) {
@@ -1687,13 +392,13 @@ impl NamePlans {
             return false;
         }
         if probe {
-            let family = if endpoint.is_ipv4() { 4 } else { 6 };
-            return self.probes.for_port(family, source_port).any(|(_, entry)| {
-                entry
-                    .plan
-                    .tls_record_split
-                    .as_ref()
-                    .is_some_and(|record| record.endpoint == endpoint)
+            return self.probes.iter().any(|(key, entry)| {
+                key.source_port == source_port
+                    && entry
+                        .plan
+                        .tls_record_split
+                        .as_ref()
+                        .is_some_and(|record| record.endpoint == endpoint)
             });
         }
         self.has_tcp_order
@@ -1707,28 +412,6 @@ impl NamePlans {
     }
 
     pub fn handle(&mut self, frame: &Frame) -> Ack {
-        if matches!(
-            frame.kind,
-            control::COMMAND_INSTALL_CATALOG_BINDING
-                | COMMAND_SET_NAME
-                | COMMAND_SET_NAME_BOUND
-                | COMMAND_SET_ADDR
-                | control::COMMAND_SET_ENDPOINT
-                | control::COMMAND_SET_ENDPOINT_BOUND
-                | control::COMMAND_SET_DNS_ENDPOINT
-                | COMMAND_SET_SUFFIX
-                | COMMAND_SET_NAME_PROBE
-                | COMMAND_DEL_NAME
-                | COMMAND_DEL_NAME_BOUND
-                | COMMAND_DEL_ADDR
-                | control::COMMAND_DEL_ENDPOINT
-                | COMMAND_DEL_SUFFIX
-                | COMMAND_DEL_NAME_PROBE
-                | COMMAND_CLEAR
-        ) {
-            // Сначала установка может вытеснить запись, затем выделить память.
-            self.candidate_flags.set(CandidateFlags::default());
-        }
         if frame.kind == control::COMMAND_INSTALL_CATALOG_BINDING {
             return self.install_catalog_binding(&frame.body);
         }
@@ -1819,19 +502,18 @@ impl NamePlans {
                 COMMAND_SET_HTTPS => self.set_https(body),
                 COMMAND_CLEAR if frame.body.is_empty() => {
                     self.plans.clear();
-                    self.recent_wire_plans = Default::default();
-                    self.exact_evictions = ExactEvictions::default();
                     self.has_tcp_order = false;
-                    self.has_initial_tcp = false;
                     self.dns_plans.clear();
                     self.addr_plans.clear();
-                    self.suffix_plans.0.clear();
-                    self.domain_bypasses.0.clear();
-                    self.direct_initial.0.clear();
+                    self.suffix_plans.clear();
+                    self.domain_bypasses.clear();
                     self.probes.clear();
                     self.voice_addr_plans.clear();
-                    self.clear_flow_probes();
-                    self.https_names = HttpsNames::default();
+                    self.voice_addr_probes.clear();
+                    self.addr_probes.clear();
+                    for slot in &mut self.https_names {
+                        slot.clear();
+                    }
                     (true, control::ACK_OK)
                 }
                 COMMAND_CLEAR => (false, control::ACK_BAD_ARGS),
@@ -1921,28 +603,22 @@ impl NamePlans {
         } else {
             dns_bound_name(name, family, shape)?
         };
-        let wire = &body[fields_end..];
-        let plan_id = match self.cached_plan_wire(wire) {
-            Some((plan, _)) => plan.id,
-            None => Plan::parse_wire(wire).ok()?.id,
-        };
+        let plan = Plan::parse_wire(&body[fields_end..]).ok()?;
         let key = NamePlanKey {
             host,
             family,
             shape,
         };
-        let (id, generation) = if shape == SHAPE_HTTP {
-            let installed = self.plans.get(&key)?;
-            (installed.plan.id, installed.generation)
+        let installed = if shape == SHAPE_HTTP {
+            self.plans.get(&key)?
         } else {
-            let installed = &self.dns_plans.get(&key)?.installed;
-            (installed.plan.id, installed.generation)
+            &self.dns_plans.get(&key)?.installed
         };
-        if id != plan_id {
+        if installed.plan.id != plan.id {
             return None;
         }
         Some(BindingContext {
-            generation,
+            generation: installed.generation,
             kind: if shape == SHAPE_QUIC { 2 } else { 1 },
             family,
             shape,
@@ -1979,7 +655,8 @@ impl NamePlans {
         self.select_with_quic_host_at_hook_probe(packet, quic_host, hook, false)
     }
 
-    /// Наблюдённая форма TCP ClientHello для выбора плана и журнала отказа.
+    /// Наблюдённая форма TCP ClientHello — ровно та же, что C кладёт в
+    /// `fl->client_shape` (`session.c:2306-2357`) и передаёт в выбор плана.
     pub fn r2o_observed_tcp_shape(&self, packet: &[u8], controller_probe: bool) -> Option<u8> {
         let view = PacketView::parse(packet)?;
         if view.protocol != 6 {
@@ -1988,27 +665,14 @@ impl NamePlans {
         let tcp = view.tcp_segment(packet)?;
         let payload = packet.get(tcp.payload.clone())?;
         let tls = r2o_core::tls::parse(payload);
-        let sni = tls
-            .sni_range
-            .clone()
-            .filter(|range| range.end <= payload.len())
-            .and_then(|range| payload.get(range));
-        let probe_port = if controller_probe { tcp.source_port } else { 0 };
-        self.observed_tcp_shape(packet, &view, &tcp, &tls, sni, probe_port)
-    }
-
-    fn observed_tcp_shape(
-        &self,
-        packet: &[u8],
-        view: &PacketView,
-        tcp: &TcpSegmentView,
-        tls: &TlsInfo,
-        sni: Option<&[u8]>,
-        probe_port: u16,
-    ) -> Option<u8> {
         if !tls.is_client_hello {
             return None;
         }
+        let sni = tls
+            .sni_range
+            .filter(|range| range.end <= payload.len())
+            .and_then(|range| payload.get(range));
+        let probe_port = if controller_probe { tcp.source_port } else { 0 };
         let base_shape = if tls.ech_offer {
             SHAPE_ECH_TCP
         } else if tls.is_tls13 {
@@ -2025,7 +689,8 @@ impl NamePlans {
         } else {
             SHAPE_LEGACY
         };
-        // Профиль TCP из пакета с ClientHello уточняет форму до контекста 8–13.
+        // D2O берёт TCP-профиль из самого ClientHello: при известном профиле
+        // форма переходит в контекст 8–13.
         let tcp_profile = packet.get(tcp.options.clone()).map_or(
             TCP_PROFILE_UNKNOWN,
             PacketView::tcp_options_timestamp_profile,
@@ -2033,7 +698,8 @@ impl NamePlans {
         Some(r2o_link_shape_tcp_context(base_shape, tcp_profile))
     }
 
-    /// При управляющей пробе учитывается порт источника при поиске ECH-плана.
+    /// То же, но с признаком управляющей пробы: C передаёт `probe_port` в
+    /// `d2k_plantab_has_ech_target` только для `controller_probe`.
     pub fn select_with_quic_host_at_hook_probe(
         &self,
         packet: &[u8],
@@ -2041,17 +707,6 @@ impl NamePlans {
         hook: Option<u8>,
         controller_probe: bool,
     ) -> Option<&Plan> {
-        self.select_bound_plan_at_hook_probe(packet, quic_host, hook, controller_probe)
-            .map(SelectedPlan::plan)
-    }
-
-    pub fn select_bound_plan_at_hook_probe(
-        &self,
-        packet: &[u8],
-        quic_host: Option<&[u8]>,
-        hook: Option<u8>,
-        controller_probe: bool,
-    ) -> Option<SelectedPlan<'_>> {
         self.select_with_quic_snapshot_at_hook_probe(
             packet,
             quic_host,
@@ -2072,73 +727,11 @@ impl NamePlans {
         local_output: bool,
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
-    ) -> Option<SelectedPlan<'_>> {
-        self.select_with_flow_context(
-            packet,
-            quic_host,
-            hook,
-            controller_probe,
-            local_output,
-            snapshot,
-            socket_owner,
-            None,
-        )
-    }
-
-    pub fn select_with_flow_context(
-        &self,
-        packet: &[u8],
-        quic_host: Option<&[u8]>,
-        hook: Option<u8>,
-        controller_probe: bool,
-        local_output: bool,
-        snapshot: Option<&[u8]>,
-        socket_owner: Option<QuicSocketOwner<'_>>,
-        tcp_syn_has_timestamp: Option<bool>,
-    ) -> Option<SelectedPlan<'_>> {
-        let source = self.select_plan_source(
-            packet,
-            quic_host,
-            hook,
-            controller_probe,
-            local_output,
-            snapshot,
-            socket_owner,
-            tcp_syn_has_timestamp,
-        )?;
-        Some(self.selected(source))
-    }
-
-    fn selected<'a>(&'a self, source: PlanSource<'a>) -> SelectedPlan<'a> {
-        SelectedPlan {
-            source,
-            epoch: &self.epoch,
-        }
-    }
-
-    fn select_plan_source(
-        &self,
-        packet: &[u8],
-        quic_host: Option<&[u8]>,
-        hook: Option<u8>,
-        controller_probe: bool,
-        local_output: bool,
-        snapshot: Option<&[u8]>,
-        socket_owner: Option<QuicSocketOwner<'_>>,
-        tcp_syn_has_timestamp: Option<bool>,
-    ) -> Option<PlanSource<'_>> {
-        if !self.has_name_or_addr_plans()
-            && self.dns_plans.is_empty()
-            && self.voice_addr_plans.is_empty()
-            && self.voice_addr_probes.is_empty()
-            && self.addr_probes.is_empty()
-        {
-            return None;
-        }
+    ) -> Option<&Plan> {
         let view = PacketView::parse(packet)?;
         if view.protocol == 17 {
             if let Some(probe) = self.addr_probe_binding_at_hook(packet, hook) {
-                return Some(PlanSource::AddrProbe(probe));
+                return Some(&probe.plan);
             }
             let payload = packet.get(view.udp_payload_range(packet)?)?;
             let destination_port = packet
@@ -2147,12 +740,12 @@ impl NamePlans {
                 .map(u16::from_be_bytes)?;
             if r2o_core::stun::is_binding_request(payload)
                 && let Some(plan) = self.find_endpoint(view.dst, SHAPE_VOICE, destination_port)
-                && !plan.plan().r2o_is_discord_discovery_only()
+                && !plan.r2o_is_discord_discovery_only()
             {
                 return Some(plan);
             }
             if r2o_core::stun::is_discord_voice_request(payload, destination_port) {
-                if let Some(r2o_plan) = self.voice_address_binding(packet) {
+                if let Some((r2o_plan, _, _, _)) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
                 let plan = self
@@ -2177,7 +770,7 @@ impl NamePlans {
                 return plan;
             }
             if r2o_core::stun::is_binding_request(payload) {
-                if let Some(r2o_plan) = self.voice_address_binding(packet) {
+                if let Some((r2o_plan, _, _, _)) = self.voice_address_binding(packet) {
                     return Some(r2o_plan);
                 }
                 let plan = self.find_addr(view.dst, SHAPE_VOICE);
@@ -2250,7 +843,7 @@ impl NamePlans {
             return None;
         }
         let tcp = view.tcp_segment(packet)?;
-        let payload = packet.get(tcp.payload.clone())?;
+        let payload = packet.get(tcp.payload)?;
         if let Some(host_range) = r2o_core::httpup::request_host_range(payload) {
             if tcp.destination_port == 80
                 && let Some(probe) = self.probes.get(&NameProbeKey {
@@ -2263,21 +856,29 @@ impl NamePlans {
                 })
             {
                 Self::touch_probe(probe, self.next_plan_clock());
-                return Some(PlanSource::NameProbe(probe, SHAPE_HTTP));
+                return Some(&probe.plan);
             }
             return self.find_exact(payload.get(host_range)?, view.family, SHAPE_HTTP);
         }
         let tls = r2o_core::tls::parse(payload);
         let sni = tls
             .sni_range
-            .clone()
             .filter(|range| range.end <= payload.len())
             .and_then(|range| payload.get(range));
         let probe_port = if controller_probe { tcp.source_port } else { 0 };
-        let shape = self.observed_tcp_shape(packet, &view, &tcp, &tls, sni, probe_port)?;
-        // Точный TCP-профиль имеет приоритет над уже установленным планом базовой формы.
+        // Та же форма, что C сохраняет в `fl->client_shape` и отдаёт в
+        // журнале отказа: считается одним методом с выбором плана.
+        let shape = self.r2o_observed_tcp_shape(packet, controller_probe)?;
+        // R2O-контроллер пока ставит планы в базовой форме 1/2/6, а D2O —
+        // в контексте 8–13. Точный контекст имеет приоритет; базовая форма
+        // остаётся совместимым мостом для уже установленных R2O-планов.
         let bridge_shape = r2o_link_shape_tcp_base(shape);
-        let fallback_shape = ech_compatible_modern(shape);
+        let fallback_shape = match shape {
+            SHAPE_ECH_TCP => Some(SHAPE_MODERN),
+            SHAPE_ECH_NO_TS => Some(SHAPE_MODERN_NO_TS),
+            SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
+            _ => None,
+        };
         // На дополнительных портах форма ANY относится только к
         // распознанному RTC ClientHello с предложением ECH.
         let allow_syn_probe = controller_probe
@@ -2315,39 +916,28 @@ impl NamePlans {
             if !tls.is_client_hello || tls.extensions_truncated {
                 return None;
             }
-            let plans = self.addr_plans.for_address(view.dst);
-            if plans.is_empty() {
-                return None;
+            let exact = tls
+                .record_end
+                .filter(|&end| control::valid_no_sni_client_hello(&payload[..end]))
+                .and_then(|_| {
+                    self.find_endpoint(view.dst, shape, tcp.destination_port)
+                        .or_else(|| {
+                            self.find_endpoint(view.dst, bridge_shape, tcp.destination_port)
+                        })
+                });
+            let plan = exact
+                .or_else(|| self.find_addr(view.dst, shape))
+                .or_else(|| self.find_addr(view.dst, bridge_shape))
+                .or_else(|| self.find_addr_shape_fits(view.dst, shape));
+            if plan.is_none() {
+                self.note_shape_miss(None, view.dst, view.family, shape);
             }
-            let port = tcp.destination_port;
-            let entry = find_addr_scope(plans, AddrPlanScope { shape, port })
-                .or_else(|| {
-                    find_addr_scope(
-                        plans,
-                        AddrPlanScope {
-                            shape: bridge_shape,
-                            port,
-                        },
-                    )
-                })
-                .filter(|_| {
-                    tls.record_end
-                        .is_some_and(|end| control::valid_no_sni_client_hello(&payload[..end]))
-                })
-                .or_else(|| Self::addr_candidate(plans, shape))
-                .or_else(|| Self::addr_candidate(plans, bridge_shape))
-                .or_else(|| Self::compatible_addr_candidate(plans, shape));
-            if let Some(entry) = entry {
-                return Some(self.select_addr_entry(entry));
-            }
-            self.increment_shape_misses();
-            return None;
+            return plan;
         };
         // C `find_target` с формой ANY: точная портовая проба без сверки
         // формы, затем записи ANY/GRANDFATHER и адресная совместимость.
         if shape == 0 {
-            let plan =
-                self.find_bound_target(Some(sni), Some(view.dst), view.family, 0, probe_port);
+            let plan = self.find_target(Some(sni), Some(view.dst), view.family, 0, probe_port);
             if let Some(plan) = plan {
                 return Some(plan);
             }
@@ -2366,49 +956,48 @@ impl NamePlans {
             self.note_shape_miss(Some(sni), view.dst, view.family, 0);
             return None;
         }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host = canonical_plan_name_view(sni, shape, &mut lowercase)?;
-        if control::initial_tcp_plan_endpoint(sni).is_some() {
-            return None;
-        }
-        let ordinary_name = !host.starts_with('@');
-        let bridge = (ordinary_name && bridge_shape != shape).then_some(bridge_shape);
-        let probe = |shape| {
-            self.probes
-                .find(host, view.family, tcp.source_port, shape)
-                .map(|probe| (shape, probe))
-        };
-        if !self.probes.is_empty()
-            && let Some((shape, probe)) = probe(shape).or_else(|| bridge.and_then(probe))
+        if let Some(probe) = self
+            .probes
+            .get(&NameProbeKey {
+                name: NamePlanKey {
+                    host: canonical_plan_name(sni, shape)?,
+                    family: view.family,
+                    shape,
+                },
+                source_port: tcp.source_port,
+            })
+            .or_else(|| {
+                self.probes.get(&NameProbeKey {
+                    name: NamePlanKey {
+                        host: canonical_plan_name(sni, bridge_shape)?,
+                        family: view.family,
+                        shape: bridge_shape,
+                    },
+                    source_port: tcp.source_port,
+                })
+            })
         {
             Self::touch_probe(probe, self.next_plan_clock());
-            return Some(PlanSource::NameProbe(probe, shape));
+            return Some(&probe.plan);
         }
         if let Some(endpoint) = scoped_dns_endpoint
             && let Some(plan) = self.find_dns_tcp_plan(endpoint, sni, shape)
         {
             return Some(plan);
         }
-        let named = self.plans.for_name(host);
-        let exact = |shape| self.find_named_entry(named, view.family, shape);
-        let suffix = |shape| self.find_in_domain_host(host, view.family, shape, 6);
-        let plan = exact(shape)
-            .or_else(|| bridge.and_then(exact))
-            .or_else(|| fallback_shape.filter(|_| ordinary_name).and_then(exact))
+        let plan = self
+            .find_exact(sni, view.family, shape)
+            .or_else(|| self.find_exact(sni, view.family, bridge_shape))
             .or_else(|| {
-                if ordinary_name {
-                    exact(SHAPE_GRANDFATHER)
-                } else {
-                    None
-                }
+                fallback_shape.and_then(|fallback| self.find_exact(sni, view.family, fallback))
             })
+            .or_else(|| self.find_exact(sni, view.family, SHAPE_GRANDFATHER))
+            .or_else(|| self.find_shape_fits(sni, view.family, shape))
+            .or_else(|| self.find_in_domain(sni, view.family, shape, 6))
+            .or_else(|| self.find_in_domain(sni, view.family, bridge_shape, 6))
             .or_else(|| {
-                if !ordinary_name || self.suffix_plans.is_empty() {
-                    return None;
-                }
-                suffix(shape)
-                    .or_else(|| bridge.and_then(suffix))
-                    .or_else(|| fallback_shape.and_then(suffix))
+                fallback_shape
+                    .and_then(|fallback| self.find_in_domain(sni, view.family, fallback, 6))
             })
             .or_else(|| self.find_addr_fallback(view.dst, Some(sni), view.family, shape, 6))
             .or_else(|| self.find_addr_fallback(view.dst, Some(sni), view.family, bridge_shape, 6))
@@ -2421,43 +1010,10 @@ impl NamePlans {
                     SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port),
                     sni,
                 )?;
-                self.find_named_entry(self.plans.for_name(&host), view.family, shape)
+                self.find_exact(host.as_bytes(), view.family, shape)
             });
         if let Some(plan) = plan {
             return Some(plan);
-        }
-        if ordinary_name
-            && !controller_probe
-            && hook != Some(crate::netlink::R2O_NF_INET_LOCAL_OUT)
-            && self.has_tcp_initial_scope()
-            && control::is_tcp_context_shape(shape)
-            && !tls.extensions_truncated
-        {
-            // Область начального плана измерена по SYN. В ClientHello
-            // timestamps присутствуют только после согласования с сервером.
-            let initial_shape = tcp_syn_has_timestamp.map_or(shape, |has_timestamp| {
-                r2o_link_shape_tcp_context(
-                    bridge_shape,
-                    control::tcp_profile_from_has_timestamp(Some(has_timestamp)),
-                )
-            });
-            let endpoint = SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port);
-            if let Some(key) = control::initial_tcp_plan_key(endpoint, sni) {
-                if let Ok(position) =
-                    self.direct_initial
-                        .position((&key, 6, view.family, initial_shape))
-                    && self.direct_initial.0[position].1 > Instant::now()
-                {
-                    return None;
-                }
-                if self.has_initial_tcp
-                    && initial_tcp_shape(initial_shape)
-                    && let Some(PlanSource::Named(plan)) =
-                        self.find_named_entry(self.plans.for_name(&key), view.family, initial_shape)
-                {
-                    return Some(PlanSource::Initial(plan));
-                }
-            }
         }
         // Именованного плана нет: первый ClientHello защищает временная
         // endpoint-проба, поставленная по SYN до раскрытия SNI.
@@ -2495,7 +1051,7 @@ impl NamePlans {
                 return;
             }
         }
-        if self.addr_plans.contains_address(address) {
+        if self.addr_plans.keys().any(|key| key.address == address) {
             self.shape_misses
                 .set(self.shape_misses.get().saturating_add(1));
         }
@@ -2504,15 +1060,14 @@ impl NamePlans {
     /// Есть ли у имени своя UDP-запись (QUIC/VOICE) или ANY, не подошедшая
     /// по форме. TCP-запись сюда не входит: для UDP она уступает адресу.
     fn name_has_udp_binding(&self, bytes: &[u8], family: u8) -> bool {
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        canonical_name_view(bytes, &mut lowercase)
-            .is_some_and(|host| self.host_has_udp_binding(host, family))
-    }
-
-    fn host_has_udp_binding(&self, host: &str, family: u8) -> bool {
-        self.any_named_plan(host, family, |entry| {
-            let shape = entry.scope.shape();
-            r2o_shape_is_udp(shape) || shape == 0
+        let Some(host) = canonical_name(bytes) else {
+            return false;
+        };
+        self.plans.keys().any(|key| {
+            key.host == host
+                && key.family == family
+                && key.shape != SHAPE_HTTP
+                && (r2o_shape_is_udp(key.shape) || key.shape == 0)
         })
     }
 
@@ -2521,18 +1076,23 @@ impl NamePlans {
     }
 
     pub fn has_verified_https(&self, host: &[u8], now: Instant) -> bool {
-        self.https_names.contains(host, now)
+        let Some(host) = canonical_https_name(host) else {
+            return false;
+        };
+        self.https_names.iter().any(|slot| {
+            slot.matches(host.as_bytes()) && slot.expires.is_some_and(|expires| expires > now)
+        })
     }
 
-    /// Удаляет временные испытания и именные DNS-привязки после отключения контроллера.
+    /// Удаляет временные испытания и адресные DNS-планы после отключения контроллера.
     ///
-    /// Удаляет также именные правила с `qdeny`. Временный запрет QUIC
-    /// должен закончиться при разрыве связи, поскольку контроллер
-    /// больше не сможет снять его отдельной командой.
+    /// C `d2k_plantab_clear_probes` снимает ещё и постоянные name-записи с
+    /// `qdeny`: запрет QUIC — не знание каталога, и без контроллера снимать
+    /// его некому (`plans.c:897-910`).
     pub fn clear_probes(&mut self) {
         let mut cleared = !self.dns_plans.is_empty();
         self.dns_plans.clear();
-        self.plans.retain(|entry| {
+        self.plans.retain(|_, entry| {
             if entry.plan.quic_deny() {
                 cleared = true;
                 false
@@ -2545,21 +1105,23 @@ impl NamePlans {
             || !self.addr_probes.is_empty()
         {
             self.probes.clear();
-            self.clear_flow_probes();
+            self.voice_addr_probes.clear();
+            self.addr_probes.clear();
             cleared = true;
         }
         if cleared {
-            self.candidate_flags.set(CandidateFlags::default());
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
     pub fn has_tls_probe_on_port(&self, family: u8, source_port: u16) -> bool {
         source_port != 0
-            && self
-                .probes
-                .for_port(family, source_port)
-                .any(|(key, probe)| key.name.shape != SHAPE_HTTP && probe.plan.stream_input())
+            && self.probes.iter().any(|(key, probe)| {
+                key.source_port == source_port
+                    && key.name.family == family
+                    && key.name.shape != SHAPE_HTTP
+                    && probe.plan.stream_input()
+            })
     }
 
     /// Портовые пробы имени сохраняют прежний префильтр; служебный ключ
@@ -2573,22 +1135,21 @@ impl NamePlans {
     ) -> bool {
         source_port != 0
             && address.family() == family
-            && self
-                .probes
-                .for_port(family, source_port)
-                .any(|(key, probe)| {
-                    key.name.shape != SHAPE_HTTP
-                        && probe.plan.stream_input()
-                        && key
-                            .name
-                            .host
-                            .parse::<SocketAddr>()
-                            .ok()
-                            .is_none_or(|endpoint| {
-                                endpoint.ip() == address.as_ip_addr()
-                                    && endpoint.port() == destination_port
-                            })
-                })
+            && self.probes.iter().any(|(key, probe)| {
+                key.source_port == source_port
+                    && key.name.family == family
+                    && key.name.shape != SHAPE_HTTP
+                    && probe.plan.stream_input()
+                    && key
+                        .name
+                        .host
+                        .parse::<SocketAddr>()
+                        .ok()
+                        .is_none_or(|endpoint| {
+                            endpoint.ip() == address.as_ip_addr()
+                                && endpoint.port() == destination_port
+                        })
+            })
     }
 
     pub fn has_syn_endpoint_probe(&self, endpoint: SocketAddr, source_port: u16) -> bool {
@@ -2608,39 +1169,21 @@ impl NamePlans {
     }
 
     pub fn has_tls_candidate(&self, family: u8) -> bool {
-        self.cached_candidate(family, CandidateFlags::TLS, || {
-            self.plans.iter().any(|(host, entry)| {
-                entry.scope.family() == family
-                    && entry.scope.shape() != SHAPE_HTTP
-                    && !host.starts_with('@')
-                    && entry.plan.stream_input()
-            }) || self.suffix_plans.0.iter().any(|(key, entry)| {
-                key.transport == 6 && key.family == family && entry.plan.stream_input()
-            }) || self.addr_plans.iter().any(|(address, entry)| {
-                address.family() == family
-                    && matches!(
-                        r2o_link_shape_tcp_base(entry.scope.shape),
-                        SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
-                    )
-                    && entry.plan.stream_input()
-            })
+        self.plans.iter().any(|(key, entry)| {
+            key.family == family
+                && key.shape != SHAPE_HTTP
+                && !key.host.starts_with('@')
+                && entry.plan.stream_input()
+        }) || self.suffix_plans.iter().any(|(key, entry)| {
+            key.transport == 6 && key.family == family && entry.plan.stream_input()
+        }) || self.addr_plans.iter().any(|(key, entry)| {
+            key.address.family() == family
+                && matches!(
+                    r2o_link_shape_tcp_base(key.shape),
+                    SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
+                )
+                && entry.plan.stream_input()
         })
-    }
-
-    fn cached_candidate(&self, family: u8, flag: u8, search: impl FnOnce() -> bool) -> bool {
-        let Some(family) = candidate_family(family) else {
-            return false;
-        };
-        let flag = flag << family;
-        let mut flags = self.candidate_flags.get();
-        if flags.known & flag == 0 {
-            flags.known |= flag;
-            if search() {
-                flags.present |= flag;
-            }
-            self.candidate_flags.set(flags);
-        }
-        flags.present & flag != 0
     }
 
     pub fn has_dns_tcp_candidate(&self, address: Address, port: u16) -> bool {
@@ -2668,17 +1211,6 @@ impl NamePlans {
         self.has_tls_candidate_target_endpoint(name, address, family, source_port, 0)
     }
 
-    fn has_name_or_addr_plans(&self) -> bool {
-        !self.plans.is_empty()
-            || !self.probes.is_empty()
-            || !self.suffix_plans.is_empty()
-            || !self.addr_plans.is_empty()
-    }
-
-    pub fn has_tcp_initial_scope(&self) -> bool {
-        self.has_initial_tcp || !self.direct_initial.is_empty()
-    }
-
     /// Для адресной пробы недостаточно одного локального порта: до сборки
     /// SNI удерживаем только сегменты её точного сервера и порта.
     pub fn has_tls_candidate_target_endpoint(
@@ -2689,98 +1221,73 @@ impl NamePlans {
         source_port: u16,
         destination_port: u16,
     ) -> bool {
-        if !self.has_name_or_addr_plans() {
-            return false;
-        }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host =
-            if let Some(host) = name.and_then(|name| canonical_name_view(name, &mut lowercase)) {
-                if self.any_named_plan(host, family, |entry| {
-                    entry.scope.shape() != SHAPE_HTTP && entry.plan.stream_input()
-                }) || self.has_stream_probe(host, family, source_port)
-                {
-                    return true;
-                }
-                Some(host)
-            } else {
-                if source_port != 0
-                    && !self.probes.is_empty()
-                    && name.is_none_or(|name| name.is_empty())
-                    && destination_port != 0
-                    && let Some(address) = address.filter(|address| address.family() == family)
-                    && self.has_stream_probe(
-                        &SocketAddr::new(address.as_ip_addr(), destination_port).to_string(),
-                        family,
-                        source_port,
-                    )
-                {
-                    return true;
-                }
-                None
-            };
-        if (self.has_tcp_order || self.has_initial_tcp || !self.direct_initial.is_empty())
+        let host = name.and_then(canonical_name);
+        let scoped = self.has_tcp_order
             && address.zip(name).is_some_and(|(address, name)| {
-                let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
-                let streams = |host: String| {
-                    self.any_named_plan(&host, family, |entry| {
-                        SCOPED_TLS_SHAPES.contains(&entry.scope.shape())
-                    })
-                };
-                self.has_tcp_order
-                    && control::tcp_order_plan_key(endpoint, name).is_some_and(streams)
-                    || (self.has_initial_tcp || !self.direct_initial.is_empty())
-                        && control::initial_tcp_plan_key(endpoint, name).is_some_and(|key| {
-                            SCOPED_TLS_SHAPES
-                                .into_iter()
-                                .chain([control::SHAPE_ECH_NO_TS, control::SHAPE_ECH_TS])
-                                .any(|shape| {
-                                    self.direct_initial
-                                        .position((&key, 6, family, shape))
-                                        .is_ok_and(|index| {
-                                            self.direct_initial.0[index].1 > Instant::now()
-                                        })
-                                })
-                                || (self.has_initial_tcp
-                                    && self.any_named_plan(&key, family, |entry| {
-                                        initial_tcp_shape(entry.scope.shape())
-                                    }))
-                        })
+                control::tcp_order_plan_key(
+                    SocketAddr::new(address.as_ip_addr(), destination_port),
+                    name,
+                )
+                .is_some_and(|host| {
+                    self.plans
+                        .keys()
+                        .any(|key| key.family == family && key.host == host)
+                })
+            });
+        let exact = host.as_ref().is_some_and(|host| {
+            self.plans.iter().any(|(key, entry)| {
+                key.family == family
+                    && key.shape != SHAPE_HTTP
+                    && key.host == *host
+                    && entry.plan.stream_input()
             })
+        });
+        let endpoint_host = if source_port != 0
+            && !self.probes.is_empty()
+            && name.is_none_or(|name| name.is_empty())
+            && destination_port != 0
         {
-            return true;
-        }
-        host.as_ref().is_some_and(|host| {
-            self.suffix_plans.any_suffix(host, |(key, entry)| {
+            address
+                .filter(|address| address.family() == family)
+                .map(|address| SocketAddr::new(address.as_ip_addr(), destination_port).to_string())
+        } else {
+            None
+        };
+        let probe_host = host.as_ref().or(endpoint_host.as_ref());
+        let probes = source_port != 0
+            && probe_host.is_some_and(|host| {
+                self.probes.iter().any(|(key, probe)| {
+                    key.name.family == family
+                        && key.name.shape != SHAPE_HTTP
+                        && key.name.host == *host
+                        && key.source_port == source_port
+                        && probe.plan.stream_input()
+                })
+            });
+        let suffix = host.as_ref().is_some_and(|host| {
+            self.suffix_plans.iter().any(|(key, entry)| {
                 key.transport == 6
                     && key.family == family
                     && entry.plan.stream_input()
-                    && !self.host_is_bypassed(host, family, key.shape, 6)
+                    && domain_suffix_member(host, &key.suffix)
+                    && !self.name_is_bypassed(host.as_bytes(), family, key.shape, 6)
             })
-        }) || address.is_some_and(|address| {
-            address.family() == family
-                && self.addr_plans.for_address(address).iter().any(|entry| {
-                    let shape = entry.scope.shape;
-                    matches!(
-                        r2o_link_shape_tcp_base(shape),
+        });
+        let addr = address.is_some_and(|address| {
+            self.addr_plans.iter().any(|(key, entry)| {
+                key.address == address
+                    && key.address.family() == family
+                    && matches!(
+                        r2o_link_shape_tcp_base(key.shape),
                         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
-                    ) && entry.plan.stream_input()
-                        && host.as_ref().is_none_or(|host| {
-                            !self.name_is_bypassed(host.as_bytes(), family, shape, 6)
-                        })
-                })
-        })
-    }
-
-    fn has_stream_probe(&self, host: &str, family: u8, source_port: u16) -> bool {
-        source_port != 0
-            && self
-                .probes
-                .for_port(family, source_port)
-                .any(|(candidate, probe)| {
-                    candidate.name.shape != SHAPE_HTTP
-                        && candidate.name.host == host
-                        && probe.plan.stream_input()
-                })
+                    )
+                    && entry.plan.stream_input()
+                    && host.as_ref().is_none_or(|host| {
+                        !self.name_is_bypassed(host.as_bytes(), family, key.shape, 6)
+                    })
+            })
+        });
+        exact || probes || suffix || addr || scoped
     }
 
     /// При `sport==0` подходит постоянная
@@ -2788,30 +1295,30 @@ impl NamePlans {
     /// (`plans.c:414-422`; `session.c:2821-2822`).
     pub fn has_http_candidate(&self, family: u8, source_port: u16) -> bool {
         if source_port == 0 {
-            self.cached_candidate(family, CandidateFlags::HTTP, || {
-                self.plans
-                    .iter()
-                    .any(|(_, entry)| entry.scope == NamePlanScope::new(family, SHAPE_HTTP))
-            })
+            self.plans
+                .keys()
+                .any(|key| key.family == family && key.shape == SHAPE_HTTP)
         } else {
-            self.probes
-                .for_port(family, source_port)
-                .any(|(key, _)| key.name.shape == SHAPE_HTTP)
+            self.probes.keys().any(|key| {
+                key.name.family == family
+                    && key.name.shape == SHAPE_HTTP
+                    && key.source_port == source_port
+            })
         }
     }
 
     pub fn has_quic_candidate(&self, family: u8) -> bool {
-        self.cached_candidate(family, CandidateFlags::QUIC, || {
-            self.plans
-                .iter()
-                .any(|(_, entry)| entry.scope == NamePlanScope::new(family, SHAPE_QUIC))
-                || self.suffix_plans.0.iter().any(|(key, _)| {
-                    key.transport == 17 && key.family == family && key.shape == SHAPE_QUIC
-                })
-                || self.addr_plans.iter().any(|(address, entry)| {
-                    address.family() == family && entry.scope.shape == SHAPE_QUIC
-                })
-        })
+        self.plans
+            .keys()
+            .any(|key| key.family == family && key.shape == SHAPE_QUIC)
+            || self
+                .suffix_plans
+                .keys()
+                .any(|key| key.transport == 17 && key.family == family && key.shape == SHAPE_QUIC)
+            || self
+                .addr_plans
+                .keys()
+                .any(|key| key.address.family() == family && key.shape == SHAPE_QUIC)
     }
 
     pub fn applied_event_for_packet(
@@ -2842,7 +1349,7 @@ impl NamePlans {
             DnsProbeSelection::Matched(plan) => plan,
             DnsProbeSelection::DifferentQuestion => return None,
             DnsProbeSelection::Unreserved => {
-                self.select_bound_plan_at_hook_probe(packet, None, hook, false)?
+                self.select_with_quic_host_at_hook(packet, None, hook)?
             }
         };
         self.applied_event_for_plan(packet, execution_id, plan)
@@ -2852,9 +1359,9 @@ impl NamePlans {
         &self,
         packet: &[u8],
         execution_id: u64,
-        plan: SelectedPlan<'_>,
+        plan: &Plan,
     ) -> Option<AppliedEvent> {
-        if execution_id == 0 || !std::ptr::eq(plan.epoch, &self.epoch) {
+        if execution_id == 0 {
             return None;
         }
         let view = PacketView::parse(packet)?;
@@ -2863,7 +1370,7 @@ impl NamePlans {
             17 => 2,
             _ => return None,
         };
-        let binding = plan.source.binding()?;
+        let binding = self.binding_for_plan(plan)?;
         let key = if view.protocol == 6 {
             crate::capture::TcpFlowKey::from_packet(packet)?.wire_key()
         } else {
@@ -2871,7 +1378,7 @@ impl NamePlans {
         };
         Some(AppliedEvent {
             key,
-            plan_id: plan.plan().id,
+            plan_id: plan.id,
             trial_id: binding.trial_id,
             execution_id,
             binding: BindingContext {
@@ -2885,7 +1392,89 @@ impl NamePlans {
         })
     }
 
-    fn voice_address_binding(&self, packet: &[u8]) -> Option<PlanSource<'_>> {
+    fn binding_for_plan(&self, plan: &Plan) -> Option<PlanBinding> {
+        for (key, installed) in self.plans.iter().chain(
+            self.dns_plans
+                .iter()
+                .map(|(key, entry)| (key, &entry.installed)),
+        ) {
+            if std::ptr::eq(&installed.plan, plan) {
+                return Some(PlanBinding {
+                    trial_id: [0; 16],
+                    generation: installed.generation,
+                    shape: key.shape,
+                    temporary: false,
+                });
+            }
+        }
+        for (key, installed) in &self.addr_plans {
+            if std::ptr::eq(&installed.plan, plan) {
+                return Some(PlanBinding {
+                    trial_id: [0; 16],
+                    generation: installed.generation,
+                    shape: key.shape,
+                    temporary: false,
+                });
+            }
+        }
+        for (key, installed) in &self.suffix_plans {
+            if std::ptr::eq(&installed.plan, plan) {
+                return Some(PlanBinding {
+                    trial_id: [0; 16],
+                    generation: installed.generation,
+                    shape: key.shape,
+                    temporary: false,
+                });
+            }
+        }
+        for (key, probe) in &self.probes {
+            if std::ptr::eq(&probe.plan, plan) {
+                return Some(PlanBinding {
+                    trial_id: probe.trial_id,
+                    generation: probe.generation,
+                    shape: key.name.shape,
+                    temporary: true,
+                });
+            }
+        }
+        for probe in self.voice_addr_probes.values() {
+            if std::ptr::eq(&probe.plan, plan) && probe.expires > Instant::now() {
+                return Some(PlanBinding {
+                    trial_id: probe.trial_id,
+                    generation: probe.generation,
+                    shape: flow_probe_shape(&probe.plan),
+                    temporary: true,
+                });
+            }
+        }
+        for installed in self.voice_addr_plans.values() {
+            if std::ptr::eq(&installed.plan, plan) {
+                return Some(PlanBinding {
+                    trial_id: [0; 16],
+                    generation: installed.generation,
+                    shape: SHAPE_VOICE,
+                    temporary: false,
+                });
+            }
+        }
+        for probe in self.addr_probes.values() {
+            if std::ptr::eq(&probe.plan, plan) && probe.expires > Instant::now() {
+                return Some(PlanBinding {
+                    trial_id: probe.trial_id,
+                    generation: probe.generation,
+                    shape: if probe.dns.is_some() {
+                        control::SHAPE_DNS_PROBE
+                    } else {
+                        flow_probe_shape(&probe.plan)
+                    },
+                    temporary: true,
+                });
+            }
+        }
+        None
+    }
+
+    fn voice_address_binding(&self, packet: &[u8]) -> Option<(&Plan, [u8; 16], u64, bool)> {
         let view = PacketView::parse(packet)?;
         if view.family != 4 || view.protocol != 17 || view.fragment & 0x3fff != 0 {
             return None;
@@ -2918,7 +1507,12 @@ impl NamePlans {
             && r2o_probe.dns.is_none()
             && !(r2o_probe.plan.proto == PROTO_VOICE && r2o_probe.plan.ipfrag != 0)
         {
-            return Some(PlanSource::AddrProbe(r2o_probe));
+            return Some((
+                &r2o_probe.plan,
+                r2o_probe.trial_id,
+                r2o_probe.generation,
+                true,
+            ));
         }
         if let Some(r2o_probe) = self.voice_addr_probes.get(&r2o_key)
             && r2o_probe.expires > r2o_now
@@ -2926,7 +1520,12 @@ impl NamePlans {
             && (!r2o_probe.plan.r2o_is_discord_discovery_only()
                 || r2o_core::stun::is_discord_ip_discovery_request(r2o_payload))
         {
-            return Some(PlanSource::VoiceProbe(r2o_probe));
+            return Some((
+                &r2o_probe.plan,
+                r2o_probe.trial_id,
+                r2o_probe.generation,
+                true,
+            ));
         }
         // Постоянный план Discovery относится к точному серверному порту.
         // Фрагментация STUN остаётся в ветке обычного Binding Request.
@@ -2935,10 +1534,11 @@ impl NamePlans {
             && let Some(entry) = self.endpoint_entry(view.dst, SHAPE_VOICE, r2o_destination_port)
             && entry.plan.ipfrag == 0
         {
-            return Some(self.select_addr_entry(entry));
+            Self::touch(entry, self.next_plan_clock());
+            return Some((&entry.plan, [0; 16], entry.generation, false));
         }
         let r2o_plan = self.voice_addr_plans.get(&r2o_server)?;
-        Some(PlanSource::Installed(r2o_plan, SHAPE_VOICE))
+        Some((&r2o_plan.plan, [0; 16], r2o_plan.generation, false))
     }
 
     fn addr_probe_binding_at_hook(
@@ -3010,7 +1610,7 @@ impl NamePlans {
             .and_then(|probe| probe.dns.map(|guard| (probe, guard)))
         {
             return if payload.is_some_and(|payload| guard.matches_wire(payload, view.protocol)) {
-                DnsProbeSelection::Matched(self.selected(PlanSource::AddrProbe(probe)))
+                DnsProbeSelection::Matched(&probe.plan)
             } else {
                 DnsProbeSelection::DifferentQuestion
             };
@@ -3029,10 +1629,11 @@ impl NamePlans {
             return DnsProbeSelection::Unreserved;
         };
         if payload.is_some_and(|payload| {
-            payload.len() == entry.scope.dns_wire_len(view.protocol)
+            payload.len() == usize::from(entry.dns_query_len)
                 && r2o_core::dns_probe::is_dns_probe_wire(payload, view.protocol)
         }) {
-            DnsProbeSelection::Matched(self.selected(self.select_addr_entry(entry)))
+            Self::touch(entry, self.next_plan_clock());
+            DnsProbeSelection::Matched(&entry.plan)
         } else {
             DnsProbeSelection::Unreserved
         }
@@ -3067,26 +1668,11 @@ impl NamePlans {
             family,
             shape,
         };
-        let Some(decoded) = self.decode_catalog_plan(&body[fields_end..]) else {
-            return (false, control::ACK_BAD_PLAN);
+        let plan = match Plan::parse_wire(&body[fields_end..]) {
+            Ok(plan) => plan,
+            Err(_) => return (false, control::ACK_BAD_PLAN),
         };
-        let plan = decoded.plan();
-        let scoped = if name.starts_with(b"@") {
-            control::tcp_order_plan_endpoint(name)
-        } else {
-            None
-        };
-        let initial = control::initial_tcp_plan_endpoint(name);
-        if initial.is_some_and(|endpoint| {
-            dns_scope
-                || !initial_tcp_shape(shape)
-                || endpoint.is_ipv4() != (family == 4)
-                || plan.transport != 6
-                || plan.proto != 1
-                || plan.scoped_tls_target().is_some()
-        }) {
-            return (false, control::ACK_BAD_PLAN);
-        }
+        let scoped = control::tcp_order_plan_endpoint(name);
         match (scoped, plan.scoped_tls_target()) {
             (None, None) => {}
             (Some(endpoint), Some((plan_endpoint, host)))
@@ -3105,11 +1691,11 @@ impl NamePlans {
                 plan.transport == 6 && plan.proto == 1
             }
             _ if is_tcp_context_shape(shape) => plan.transport == 6 && plan.proto == 1,
-            SHAPE_QUIC => valid_quic_plan(plan),
+            SHAPE_QUIC => valid_quic_plan(&plan),
             SHAPE_VOICE => plan.transport == 17 && plan.proto == PROTO_VOICE,
             _ => false,
         };
-        if !compatible || !self.catalog_plan_valid(&decoded) {
+        if !compatible || !self.r2o_plan_valid(&plan) {
             return (false, control::ACK_BAD_PLAN);
         }
         if dns_scope {
@@ -3122,7 +1708,6 @@ impl NamePlans {
                 return (false, control::ACK_NO_ROOM);
             }
             let generation = self.next_generation();
-            let plan = self.share_catalog_plan(decoded);
             self.dns_plans.insert(
                 key,
                 DnsBoundPlan {
@@ -3130,22 +1715,21 @@ impl NamePlans {
                         plan,
                         generation,
                         last_used: Cell::new(0),
-                        scope: (),
+                        dns_query_len: 0,
                     },
                     expires: now + control::DNS_PLAN_LEASE,
                 },
             );
             return (true, control::ACK_OK);
         }
-        // Запись grandfather обновляет существующую измеренную форму имени,
-        // если найдена форма, отличная от HTTP и grandfather.
+        // C `set_name_family` для grandfather не заводит отдельную форму:
+        // обновляет уже измеренную запись имени (HTTP и grandfather не в счёт).
         if shape == SHAPE_GRANDFATHER
             && let Some(existing) = self.find_name_skip(&key.host, key.family, true)
             && existing.shape != SHAPE_GRANDFATHER
         {
             let clock = self.next_plan_clock();
             let generation = self.next_generation();
-            let plan = self.share_catalog_plan(decoded);
             if let Some(installed) = self.plans.get_mut(&existing) {
                 installed.plan = plan;
                 installed.last_used.set(clock);
@@ -3154,45 +1738,24 @@ impl NamePlans {
             self.revision = self.revision.wrapping_add(1);
             return (true, control::ACK_OK);
         }
-        if self.exact_usage() >= self.exact_capacity
-            && !self.plans.contains_key(&key)
-            && !self.make_room_exact()
-        {
+        if !self.plans.contains_key(&key) && !self.make_room_exact() {
+            return (false, control::ACK_NO_ROOM);
+        }
+        if self.plans.try_reserve(1).is_err() {
             return (false, control::ACK_NO_ROOM);
         }
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
-        if let Some(installed) = self.plans.get_mut(&key)
-            && decoded.matches(&installed.plan)
-        {
-            installed.generation = generation;
-            installed.last_used = last_used;
-            if let CatalogPlan::Parsed { wire, .. } = decoded {
-                let plan = Arc::clone(&installed.plan);
-                self.remember_plan_wire(wire, &plan);
-            }
-            self.has_tcp_order |= scoped.is_some();
-            self.has_initial_tcp |= initial.is_some();
-            return (true, control::ACK_OK);
-        }
-        let plan = self.share_catalog_plan(decoded);
-        if self
-            .plans
-            .try_insert(
-                key,
-                InstalledPlan {
-                    scope: (),
-                    plan,
-                    generation,
-                    last_used,
-                },
-            )
-            .is_err()
-        {
-            return (false, control::ACK_NO_ROOM);
-        }
         self.has_tcp_order |= scoped.is_some();
-        self.has_initial_tcp |= initial.is_some();
+        self.plans.insert(
+            key,
+            InstalledPlan {
+                dns_query_len: 0,
+                plan,
+                generation,
+                last_used,
+            },
+        );
         (true, control::ACK_OK)
     }
 
@@ -3206,10 +1769,11 @@ impl NamePlans {
         if !valid_addr_shape(shape) {
             return (false, control::ACK_BAD_ARGS);
         }
-        let Some(plan) = self.decode_catalog_plan(&body[18..]) else {
-            return (false, control::ACK_BAD_PLAN);
+        let plan = match Plan::parse_wire(&body[18..]) {
+            Ok(plan) => plan,
+            Err(_) => return (false, control::ACK_BAD_PLAN),
         };
-        if !addr_plan_matches_shape(shape, plan.plan()) || !self.catalog_plan_valid(&plan) {
+        if !addr_plan_matches_shape(shape, &plan) || !self.r2o_plan_valid(&plan) {
             return (false, control::ACK_BAD_PLAN);
         }
         self.install_addr(
@@ -3253,16 +1817,15 @@ impl NamePlans {
         } else {
             (0, records)
         };
-        let Some(decoded) = self.decode_catalog_plan(records) else {
+        let Ok(plan) = Plan::parse_wire(records) else {
             return (false, control::ACK_BAD_PLAN);
         };
-        let plan = decoded.plan();
         let shape_matches = match dns_transport {
-            Some(6) => crate::engine::is_dns_tcp_split_plan(plan, usize::from(dns_query_len)),
-            Some(_) => crate::engine::is_dns_udp_fragment_plan(plan),
-            None => addr_plan_matches_shape(shape, plan),
+            Some(6) => crate::engine::is_dns_tcp_split_plan(&plan, usize::from(dns_query_len)),
+            Some(_) => crate::engine::is_dns_udp_fragment_plan(&plan),
+            None => addr_plan_matches_shape(shape, &plan),
         };
-        if plan.transport != transport || !shape_matches || !self.catalog_plan_valid(&decoded) {
+        if plan.transport != transport || !shape_matches || !self.r2o_plan_valid(&plan) {
             return (false, control::ACK_BAD_PLAN);
         }
         self.install_addr(
@@ -3271,7 +1834,7 @@ impl NamePlans {
                 shape,
                 port: endpoint.port(),
             },
-            decoded,
+            plan,
             dns_query_len,
         )
     }
@@ -3303,47 +1866,32 @@ impl NamePlans {
         let Some((endpoint, shape)) = control::decode_endpoint_key(body) else {
             return (false, control::ACK_BAD_ARGS);
         };
-        self.addr_plans.remove(
-            &AddrPlanKey {
-                address: endpoint.ip().into(),
-                shape,
-                port: endpoint.port(),
-            },
-            None,
-        );
+        self.addr_plans.remove(&AddrPlanKey {
+            address: endpoint.ip().into(),
+            shape,
+            port: endpoint.port(),
+        });
         (true, control::ACK_OK)
     }
 
-    fn install_addr(
-        &mut self,
-        key: AddrPlanKey,
-        plan: CatalogPlan<'_>,
-        dns_query_len: u16,
-    ) -> (bool, u8) {
-        let Some(scope) = AddrPlanMeta::new(key, dns_query_len) else {
-            return (false, control::ACK_BAD_ARGS);
-        };
+    fn install_addr(&mut self, key: AddrPlanKey, plan: Plan, dns_query_len: u16) -> (bool, u8) {
         if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
+            return (false, control::ACK_NO_ROOM);
+        }
+        if self.addr_plans.try_reserve(1).is_err() {
             return (false, control::ACK_NO_ROOM);
         }
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
-        let plan = self.share_catalog_plan(plan);
-        if self
-            .addr_plans
-            .try_insert(
-                key.address,
-                InstalledPlan {
-                    scope,
-                    plan,
-                    generation,
-                    last_used,
-                },
-            )
-            .is_err()
-        {
-            return (false, control::ACK_NO_ROOM);
-        }
+        self.addr_plans.insert(
+            key,
+            InstalledPlan {
+                dns_query_len,
+                plan,
+                generation,
+                last_used,
+            },
+        );
         (true, control::ACK_OK)
     }
 
@@ -3370,35 +1918,36 @@ impl NamePlans {
         {
             return (false, control::ACK_BAD_ARGS);
         }
-        let Some(decoded) = self.decode_catalog_plan(&body[fields_end..]) else {
-            return (false, control::ACK_BAD_PLAN);
+        let plan = match Plan::parse_wire(&body[fields_end..]) {
+            Ok(plan) => plan,
+            Err(_) => return (false, control::ACK_BAD_PLAN),
         };
-        let plan = decoded.plan();
         let compatible = match shape {
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.transport == 6 && plan.proto == 1,
             _ if is_tcp_context_shape(shape) => plan.transport == 6 && plan.proto == 1,
-            SHAPE_QUIC => valid_quic_plan(plan),
+            SHAPE_QUIC => valid_quic_plan(&plan),
             _ => false,
         };
-        if !compatible || !self.catalog_plan_valid(&decoded) {
+        if !compatible || !self.r2o_plan_valid(&plan) {
             return (false, control::ACK_BAD_PLAN);
         }
-        let key = DomainAreaKey {
-            name: suffix,
+        let key = SuffixPlanKey {
+            suffix,
             transport: plan.transport,
             family,
             shape,
         };
-        let Some(slot) = self.suffix_plans.reserve_slot(&key, MAX_SUFFIX_PLANS) else {
+        if !self.suffix_plans.contains_key(&key) && self.suffix_plans.len() >= MAX_SUFFIX_PLANS {
             return (false, control::ACK_NO_ROOM);
-        };
+        }
+        if self.suffix_plans.try_reserve(1).is_err() {
+            return (false, control::ACK_NO_ROOM);
+        }
         let generation = self.next_generation();
-        let plan = self.share_catalog_plan(decoded);
-        self.suffix_plans.put(
-            slot,
+        self.suffix_plans.insert(
             key,
             InstalledPlan {
-                scope: (),
+                dns_query_len: 0,
                 plan,
                 generation,
                 last_used: Cell::new(0),
@@ -3411,61 +1960,32 @@ impl NamePlans {
         let Some(name_len) = body.first().copied().map(usize::from) else {
             return (false, control::ACK_BAD_ARGS);
         };
-        let context_end = name_len + 4;
-        if name_len == 0
-            || name_len > control::MAX_DNS_NAME_LEN
-            || !matches!(body.len().checked_sub(context_end), Some(0 | 2))
-        {
+        if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != name_len + 4 {
             return (false, control::ACK_BAD_ARGS);
         }
+        let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
         let transport = body[1 + name_len];
         let shape = body[2 + name_len];
         let family = body[3 + name_len];
-        let bytes = &body[1..1 + name_len];
-        if let Some(name) = direct_initial_area_name(bytes, transport, shape, family) {
-            let now = Instant::now();
-            let maximum = control::direct_initial_lease(shape);
-            let lease = body
-                .get(context_end..)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map_or(maximum, |bytes| {
-                    Duration::from_secs(u64::from(u16::from_be_bytes(bytes))).min(maximum)
-                });
-            if lease.is_zero() {
-                return (false, control::ACK_BAD_ARGS);
-            }
-            self.direct_initial.0.retain(|(_, expires)| *expires > now);
-            let key = DomainAreaKey {
-                name,
-                transport,
-                family,
-                shape,
-            };
-            let Some(slot) = self.direct_initial.reserve_slot(&key, 256) else {
-                return (false, control::ACK_NO_ROOM);
-            };
-            self.direct_initial.put(slot, key, now + lease);
-            return (true, control::ACK_OK);
-        }
-        if body.len() != context_end {
-            return (false, control::ACK_BAD_ARGS);
-        }
-        let Some(name) = canonical_area_name(bytes) else {
-            return (false, control::ACK_BAD_ARGS);
-        };
         if !valid_domain_area_context(transport, shape, family) {
             return (false, control::ACK_BAD_ARGS);
         }
-        let key = DomainAreaKey {
+        let key = DomainBypassKey {
             name,
             transport,
             family,
             shape,
         };
-        let Some(slot) = self.domain_bypasses.reserve_slot(&key, MAX_DOMAIN_BYPASSES) else {
+        if !self.domain_bypasses.contains(&key) && self.domain_bypasses.len() >= MAX_DOMAIN_BYPASSES
+        {
             return (false, control::ACK_NO_ROOM);
-        };
-        self.domain_bypasses.put(slot, key, ());
+        }
+        if self.domain_bypasses.try_reserve(1).is_err() {
+            return (false, control::ACK_NO_ROOM);
+        }
+        self.domain_bypasses.insert(key);
         (true, control::ACK_OK)
     }
 
@@ -3476,26 +1996,29 @@ impl NamePlans {
         if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != name_len + 4 {
             return (false, control::ACK_BAD_ARGS);
         }
+        let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
         let transport = body[1 + name_len];
         let shape = body[2 + name_len];
         let family = body[3 + name_len];
-        let bytes = &body[1..1 + name_len];
-        if !suffix && let Some(name) = direct_initial_area_name(bytes, transport, shape, family) {
-            self.direct_initial
-                .remove((name.as_str(), transport, family, shape));
-            return (true, control::ACK_OK);
-        }
-        let Some(name) = canonical_area_name(bytes) else {
-            return (false, control::ACK_BAD_ARGS);
-        };
         if !valid_domain_area_context(transport, shape, family) {
             return (false, control::ACK_BAD_ARGS);
         }
-        let key = (name.as_str(), transport, family, shape);
         if suffix {
-            self.suffix_plans.remove(key);
+            self.suffix_plans.remove(&SuffixPlanKey {
+                suffix: name,
+                transport,
+                family,
+                shape,
+            });
         } else {
-            self.domain_bypasses.remove(key);
+            self.domain_bypasses.remove(&DomainBypassKey {
+                name,
+                transport,
+                family,
+                shape,
+            });
         }
         (true, control::ACK_OK)
     }
@@ -3511,8 +2034,7 @@ impl NamePlans {
         if name_len == 0 || body.len() != name_len + 5 {
             return (false, control::ACK_BAD_ARGS);
         }
-        let mut lowercase = [0; MAX_HTTPS_NAME_BYTES];
-        let Some(host) = canonical_https_name(&body[1..1 + name_len], &mut lowercase) else {
+        let Some(host) = canonical_https_name(&body[1..1 + name_len]) else {
             return (false, control::ACK_BAD_ARGS);
         };
         let ttl = u32::from_be_bytes(
@@ -3524,10 +2046,37 @@ impl NamePlans {
         // суток (`ctlsrv.c:446`): иначе команда, которую C принял бы,
         // возвращала бы ACK_BAD_ARGS.
         let ttl = ttl.min(MAX_HTTPS_TTL_SECONDS);
-        self.https_names.set(
-            host,
-            (ttl != 0).then(|| now + Duration::from_secs(u64::from(ttl))),
-        );
+        let existing = self
+            .https_names
+            .iter()
+            .position(|slot| slot.matches(host.as_bytes()));
+        if ttl == 0 {
+            if let Some(index) = existing {
+                self.https_names[index].clear();
+            }
+            return (true, control::ACK_OK);
+        }
+        let expires = now + Duration::from_secs(u64::from(ttl));
+        if let Some(index) = existing {
+            self.https_names[index].expires = Some(expires);
+            return (true, control::ACK_OK);
+        }
+        // Первый свободный слот, иначе слот с
+        // минимальным `expires`; при равенстве — первый по порядку слотов.
+        let pick = self
+            .https_names
+            .iter()
+            .position(HttpsNameSlot::is_free)
+            .or_else(|| {
+                self.https_names
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.expires)
+                    .map(|(index, _)| index)
+            });
+        if let Some(index) = pick {
+            self.https_names[index].assign(host.as_bytes(), expires);
+        }
         (true, control::ACK_OK)
     }
 
@@ -3591,25 +2140,24 @@ impl NamePlans {
         {
             return (false, control::ACK_NO_ROOM);
         }
-        // Снимаем прежнюю пробу, если совпадают ключ и транспорт.
-        // Новая запись проходит обычные проверки лимита и резерва таблицы.
+        // D2O `set_name_trial` снимает прежнюю пробную запись того же
+        // (name, family, port) и того же транспорта (`probe_transport`).
         let transport = r2o_probe_transport(&plan, shape);
-        if self
-            .probes
-            .get(&key)
-            .is_some_and(|probe| r2o_probe_transport(&probe.plan, key.name.shape) == transport)
-        {
-            self.probes.remove(&key, None);
-        }
+        self.probes.retain(|old, probe| {
+            old.name.host != key.name.host
+                || old.name.family != key.name.family
+                || old.source_port != key.source_port
+                || old.name.shape != key.name.shape
+                || r2o_probe_transport(&probe.plan, old.name.shape) != transport
+        });
         if !self.probes.contains_key(&key) && !self.make_room_exact() {
             return (false, control::ACK_NO_ROOM);
         }
-        if !self.probes.reserve_entry(&key) {
+        if self.probes.try_reserve(1).is_err() {
             return (false, control::ACK_NO_ROOM);
         }
         let generation = self.next_generation();
         let last_used = Cell::new(self.next_plan_clock());
-        let plan = self.share_plan(plan);
         self.probes.insert(
             key,
             ProbePlan {
@@ -3649,12 +2197,11 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         }
         let r2o_generation = self.next_generation();
-        let plan = self.share_plan(r2o_plan);
         self.voice_addr_plans.insert(
             r2o_server,
             InstalledPlan {
-                scope: (),
-                plan,
+                dns_query_len: 0,
+                plan: r2o_plan,
                 generation: r2o_generation,
                 last_used: Cell::new(0),
             },
@@ -3687,7 +2234,8 @@ impl NamePlans {
             return (false, control::ACK_BAD_ARGS);
         }
         let r2o_now = Instant::now();
-        self.prune_voice_addr_probes(r2o_now);
+        self.voice_addr_probes
+            .retain(|_, r2o_probe| r2o_probe.expires > r2o_now);
         if let Some(r2o_existing) = self.voice_addr_probes.get(&r2o_key)
             && r2o_existing.trial_id != trial_id.unwrap()
         {
@@ -3712,11 +2260,10 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         }
         let r2o_generation = self.next_generation();
-        let plan = self.share_plan(r2o_plan);
-        self.insert_voice_addr_probe(
+        self.voice_addr_probes.insert(
             r2o_key,
             VoiceProbePlan {
-                plan,
+                plan: r2o_plan,
                 trial_id: trial_id.unwrap(),
                 generation: r2o_generation,
                 expires: r2o_now + Duration::from_millis(u64::from(r2o_lease_ms)),
@@ -3806,7 +2353,8 @@ impl NamePlans {
                 server_port: u16::from_be_bytes([key[35], key[36]]),
             };
             let now = Instant::now();
-            self.prune_voice_addr_probes(now);
+            self.voice_addr_probes
+                .retain(|_, probe| probe.expires > now);
             if self
                 .voice_addr_probes
                 .get(&voice_key)
@@ -3823,8 +2371,7 @@ impl NamePlans {
                 return (false, control::ACK_NO_ROOM);
             }
             let generation = self.next_generation();
-            let plan = self.share_plan(plan);
-            self.insert_voice_addr_probe(
+            self.voice_addr_probes.insert(
                 voice_key,
                 VoiceProbePlan {
                     plan,
@@ -3840,7 +2387,7 @@ impl NamePlans {
         }
         // C не требует QUIC-плана: shape ANY допустим, прочие proto тоже.
         let now = Instant::now();
-        self.prune_addr_probes(now);
+        self.addr_probes.retain(|_, probe| probe.expires > now);
         if self.addr_probes.get(&key).is_some_and(|existing| {
             existing.trial_id != trial_id || existing.dns.is_some() || dns.is_some()
         }) {
@@ -3853,8 +2400,7 @@ impl NamePlans {
             return (false, control::ACK_NO_ROOM);
         }
         let generation = self.next_generation();
-        let plan = self.share_plan(plan);
-        self.insert_addr_probe(
+        self.addr_probes.insert(
             key,
             AddrProbePlan {
                 plan,
@@ -3905,10 +2451,6 @@ impl NamePlans {
                 .is_some_and(|probe| probe.trial_id == body_trial_id)
             {
                 self.voice_addr_probes.remove(&voice_key);
-                release_empty_probe_table(
-                    &mut self.voice_addr_probes,
-                    &mut self.voice_probe_expiry,
-                );
             }
             return (true, control::ACK_OK);
         }
@@ -3921,7 +2463,6 @@ impl NamePlans {
             .is_some_and(|probe| probe.trial_id == body_trial_id)
         {
             self.addr_probes.remove(&key);
-            release_empty_probe_table(&mut self.addr_probes, &mut self.addr_probe_expiry);
         }
         (true, control::ACK_OK)
     }
@@ -3940,7 +2481,6 @@ impl NamePlans {
                 return (false, control::ACK_BAD_ARGS);
             }
             self.voice_addr_probes.remove(&r2o_key);
-            release_empty_probe_table(&mut self.voice_addr_probes, &mut self.voice_probe_expiry);
         }
         (true, control::ACK_OK)
     }
@@ -3972,10 +2512,7 @@ impl NamePlans {
             source_port,
         };
         if trial_id.is_none_or(|trial| self.probes.get(&key).is_some_and(|p| p.trial_id == trial)) {
-            self.probes.remove(&key, None);
-            if self.probes.is_empty() {
-                self.probes.clear();
-            }
+            self.probes.remove(&key);
         }
         (true, control::ACK_OK)
     }
@@ -3999,17 +2536,11 @@ impl NamePlans {
         {
             return (false, control::ACK_BAD_ARGS);
         }
-        Self::remove_exact_name(
-            &mut self.plans,
-            &mut self.has_tcp_order,
-            &mut self.has_initial_tcp,
-            &NamePlanKey {
-                host,
-                family,
-                shape,
-            },
-            None,
-        );
+        self.remove_exact_name(&NamePlanKey {
+            host,
+            family,
+            shape,
+        });
         (true, control::ACK_OK)
     }
 
@@ -4060,38 +2591,24 @@ impl NamePlans {
         let installed = self
             .plans
             .get(&key)
-            .map(|entry| (entry.generation, entry.plan.transport))
-            .or_else(|| {
-                self.dns_plans.get(&key).map(|entry| {
-                    let plan = &entry.installed;
-                    (plan.generation, plan.plan.transport)
-                })
-            });
+            .or_else(|| self.dns_plans.get(&key).map(|entry| &entry.installed));
         if self.epoch == binding.epoch
-            && installed.is_some_and(|(generation, current_transport)| {
+            && installed.is_some_and(|installed| {
                 let current = BindingContext {
-                    generation,
+                    generation: installed.generation,
                     kind,
                     family: binding.family,
                     shape: binding.shape,
                     temporary: false,
                     epoch: self.epoch,
                 };
-                control::r2o_binding_equal(&current, &binding) && current_transport == transport
+                control::r2o_binding_equal(&current, &binding)
+                    && installed.plan.transport == transport
             })
         {
-            Self::remove_exact_name(
-                &mut self.plans,
-                &mut self.has_tcp_order,
-                &mut self.has_initial_tcp,
-                &key,
-                None,
-            );
+            self.plans.remove(&key);
             self.dns_plans.remove(&key);
             self.revision = self.revision.wrapping_add(1);
-        } else if control::initial_tcp_plan_endpoint(key.host.as_bytes()).is_some() {
-            // Иначе контроллер принял бы устаревшее поколение за снятый резерв.
-            return (false, control::ACK_BAD_ARGS);
         }
         (true, control::ACK_OK)
     }
@@ -4106,14 +2623,11 @@ impl NamePlans {
         if !valid_addr_shape(shape) {
             return (false, control::ACK_BAD_ARGS);
         }
-        self.addr_plans.remove(
-            &AddrPlanKey {
-                address,
-                shape,
-                port: 0,
-            },
-            None,
-        );
+        self.addr_plans.remove(&AddrPlanKey {
+            address,
+            shape,
+            port: 0,
+        });
         (true, control::ACK_OK)
     }
 
@@ -4133,39 +2647,45 @@ impl NamePlans {
         if !matches!(family, 4 | 6) {
             return false;
         }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host = name.and_then(|name| canonical_name_view(name, &mut lowercase));
-        if host.is_some_and(|host| {
-            self.any_named_plan(host, family, |entry| {
-                Self::is_ech_shape(entry.scope.shape())
-            })
-        }) {
-            return true;
+        let host = name.and_then(canonical_name);
+        for key in self.plans.keys() {
+            if key.family == family
+                && Self::is_ech_shape(key.shape)
+                && host.as_ref().is_some_and(|host| key.host == *host)
+            {
+                return true;
+            }
         }
-        if addr.is_some_and(|address| {
-            address.family() == family
-                && self.addr_plans.for_address(address).iter().any(|entry| {
-                    let shape = entry.scope.shape;
-                    Self::is_ech_shape(shape)
-                        && host.as_ref().is_none_or(|host| {
-                            !self.name_is_bypassed(host.as_bytes(), family, shape, 6)
-                        })
+        for key in self.addr_plans.keys() {
+            if key.address.family() != family || !Self::is_ech_shape(key.shape) {
+                continue;
+            }
+            if addr.is_some_and(|addr| key.address == addr)
+                && host.as_ref().is_none_or(|host| {
+                    !self.name_is_bypassed(host.as_bytes(), family, key.shape, 6)
                 })
-        }) {
-            return true;
+            {
+                return true;
+            }
         }
-        if sport_be != 0
-            && let Some(host) = host
-            && self
-                .probes
-                .for_port(family, sport_be)
-                .any(|(key, _)| Self::is_ech_shape(key.name.shape) && key.name.host == host)
-        {
-            return true;
+        if sport_be != 0 {
+            for key in self.probes.keys() {
+                if key.name.family == family
+                    && key.source_port == sport_be
+                    && Self::is_ech_shape(key.name.shape)
+                    && host.as_ref().is_some_and(|host| key.name.host == *host)
+                {
+                    return true;
+                }
+            }
         }
         if let Some(host) = host {
             for shape in [SHAPE_ECH_TCP, SHAPE_ECH_NO_TS, SHAPE_ECH_TS] {
-                if self.find_in_domain_host(host, family, shape, 6).is_some() {
+                if !self.name_is_bypassed(host.as_bytes(), family, shape, 6)
+                    && self
+                        .find_in_domain(host.as_bytes(), family, shape, 6)
+                        .is_some()
+                {
                     return true;
                 }
             }
@@ -4173,77 +2693,71 @@ impl NamePlans {
         false
     }
 
-    /// Первая постоянная привязка имени в семействе по порядку формы.
+    /// C `find_name_skip`: первая постоянная запись имени любой формы;
+    /// `skip_http` исключает HTTP-запись.
     fn find_name_skip(&self, host: &str, family: u8, skip_http: bool) -> Option<NamePlanKey> {
-        let entry = self.plans.for_name(host).iter().find(|entry| {
-            entry.scope.family() == family && !(skip_http && entry.scope.shape() == SHAPE_HTTP)
-        })?;
-        Some(NamePlanKey {
-            host: host.to_owned(),
-            family,
-            shape: entry.scope.shape(),
-        })
+        self.plans
+            .keys()
+            .find(|key| {
+                key.host == host && key.family == family && !(skip_http && key.shape == SHAPE_HTTP)
+            })
+            .cloned()
     }
 
     /// C `scan_name.h.any`: первая не-HTTP запись имени любой формы.
     #[cfg(test)]
     fn find_any_name(&self, bytes: &[u8], family: u8) -> Option<&Plan> {
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host = canonical_name_view(bytes, &mut lowercase)?;
+        let host = canonical_name(bytes)?;
         self.plans
-            .for_name(host)
             .iter()
-            .find(|entry| entry.scope.family() == family && entry.scope.shape() != SHAPE_HTTP)
-            .map(|entry| entry.plan.as_ref())
+            .find(|(key, _)| key.host == host && key.family == family && key.shape != SHAPE_HTTP)
+            .map(|(_, entry)| &entry.plan)
     }
 
-    /// Совместимая привязка без ограничения серверного порта.
-    fn find_addr_shape_fits(&self, address: Address, seen_shape: u8) -> Option<PlanSource<'_>> {
-        let entry =
-            Self::compatible_addr_candidate(self.addr_plans.for_address(address), seen_shape)?;
-        Some(self.select_addr_entry(entry))
-    }
-
-    fn compatible_addr_candidate(
-        plans: &[AddrInstalledPlan],
-        seen_shape: u8,
-    ) -> Option<&AddrInstalledPlan> {
-        plans
+    /// C `scan_addr` + `shape_fits`: адресная запись, совместимая с
+    /// наблюдённой формой (grandfather/ECH-перенос/точное равенство).
+    fn find_addr_shape_fits(&self, address: Address, seen_shape: u8) -> Option<&Plan> {
+        let entry = self
+            .addr_plans
             .iter()
-            .find(|entry| entry.scope.port == 0 && r2o_shape_fits(entry.scope.shape, seen_shape))
-    }
-
-    fn find_exact(&self, bytes: &[u8], family: u8, shape: u8) -> Option<PlanSource<'_>> {
-        if self.plans.is_empty() {
-            return None;
-        }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host = canonical_plan_name_view(bytes, shape, &mut lowercase)?;
-        self.find_named_entry(self.plans.for_name(host), family, shape)
-    }
-
-    fn find_named_entry<'a>(
-        &self,
-        entries: &'a [NamedPlan],
-        family: u8,
-        shape: u8,
-    ) -> Option<PlanSource<'a>> {
-        let scope = NamePlanScope::new(family, shape);
-        let entry = if let [entry] = entries {
-            (entry.scope == scope).then_some(entry)
-        } else {
-            entries.iter().find(|entry| entry.scope == scope)
-        }?;
+            .find(|(key, _)| {
+                key.address == address && key.port == 0 && r2o_shape_fits(key.shape, seen_shape)
+            })
+            .map(|(_, entry)| entry)?;
         Self::touch(entry, self.next_plan_clock());
-        Some(PlanSource::Named(entry))
+        Some(&entry.plan)
     }
 
-    fn find_dns_tcp_plan(
-        &self,
-        endpoint: SocketAddr,
-        sni: &[u8],
-        shape: u8,
-    ) -> Option<PlanSource<'_>> {
+    /// C `scan_name` + `shape_fits`: любая именная запись, совместимая с
+    /// наблюдённой формой (grandfather/ECH-перенос/точное равенство).
+    fn find_shape_fits(&self, bytes: &[u8], family: u8, seen_shape: u8) -> Option<&Plan> {
+        let host = canonical_name(bytes)?;
+        let entry = self
+            .plans
+            .iter()
+            .find(|(key, _)| {
+                key.host == host
+                    && key.family == family
+                    && key.shape != SHAPE_HTTP
+                    && r2o_shape_fits(key.shape, seen_shape)
+            })
+            .map(|(_, entry)| entry)?;
+        Self::touch(entry, self.next_plan_clock());
+        Some(&entry.plan)
+    }
+
+    fn find_exact(&self, bytes: &[u8], family: u8, shape: u8) -> Option<&Plan> {
+        let host = canonical_plan_name(bytes, shape)?;
+        let entry = self.plans.get(&NamePlanKey {
+            host,
+            family,
+            shape,
+        })?;
+        Self::touch(entry, self.next_plan_clock());
+        Some(&entry.plan)
+    }
+
+    fn find_dns_tcp_plan(&self, endpoint: SocketAddr, sni: &[u8], shape: u8) -> Option<&Plan> {
         if self.dns_plans.is_empty() {
             return None;
         }
@@ -4261,7 +2775,7 @@ impl NamePlans {
                 key.shape = r2o_link_shape_tcp_base(shape);
                 self.dns_plans.get(&key).filter(|entry| entry.expires > now)
             })?;
-        Some(PlanSource::Installed(&entry.installed, key.shape))
+        Some(&entry.installed.plan)
     }
 
     fn find_dns_quic_plan(
@@ -4270,7 +2784,7 @@ impl NamePlans {
         payload: &[u8],
         snapshot: Option<&[u8]>,
         socket_owner: Option<QuicSocketOwner<'_>>,
-    ) -> Option<PlanSource<'_>> {
+    ) -> Option<&Plan> {
         if self.dns_plans.is_empty() {
             return None;
         }
@@ -4330,7 +2844,7 @@ impl NamePlans {
             .dns_plans
             .get(&key)
             .filter(|entry| entry.expires > now)?;
-        Some(PlanSource::Installed(&entry.installed, key.shape))
+        Some(&entry.installed.plan)
     }
 
     fn find_tcp_endpoint_probe(
@@ -4341,7 +2855,7 @@ impl NamePlans {
         source_port: u16,
         destination_port: u16,
         allow_syn_probe: bool,
-    ) -> Option<PlanSource<'_>> {
+    ) -> Option<&Plan> {
         // Как у именных проб, порт выделяет локальный сокет контроллера.
         // Адрес клиента и метка не входят в этот ключ; это не полная пятёрка потока.
         if self.probes.is_empty()
@@ -4351,55 +2865,29 @@ impl NamePlans {
         {
             return None;
         }
-        let endpoint = SocketAddr::new(address.as_ip_addr(), destination_port);
+        let host = SocketAddr::new(address.as_ip_addr(), destination_port).to_string();
         let bridge_shape = r2o_link_shape_tcp_base(seen_shape);
-        let mut matching = self
-            .probes
-            .for_port(family, source_port)
-            .filter(|(key, _)| {
-                let shape = key.name.shape;
-                shape != SHAPE_HTTP
-                    && (shape != 0 || allow_syn_probe)
-                    && (seen_shape == 0
-                        || shape == 0
-                        || shape == seen_shape
-                        || shape == bridge_shape)
-                    && key.name.host.parse::<SocketAddr>().ok() == Some(endpoint)
-            });
-        let (key, probe) = matching.next()?;
-        if matching.next().is_some() {
-            return None;
+        let mut found = None;
+        for (key, probe) in &self.probes {
+            if key.name.host == host
+                && key.name.family == family
+                && key.source_port == source_port
+                && key.name.shape != SHAPE_HTTP
+                && (key.name.shape != 0 || allow_syn_probe)
+                && (seen_shape == 0
+                    || key.name.shape == 0
+                    || key.name.shape == seen_shape
+                    || key.name.shape == bridge_shape)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(probe);
+            }
         }
+        let probe = found?;
         Self::touch_probe(probe, self.next_plan_clock());
-        Some(PlanSource::NameProbe(probe, key.name.shape))
-    }
-
-    fn find_named_probe(
-        &self,
-        host: &str,
-        family: u8,
-        source_port: u16,
-        seen_shape: u8,
-    ) -> Option<(u8, &ProbePlan)> {
-        let find = |shape| self.probes.find(host, family, source_port, shape);
-        if let Some(probe) = find(seen_shape) {
-            return Some((seen_shape, probe));
-        }
-        if seen_shape == SHAPE_ECH_TCP
-            && let Some(probe) = find(SHAPE_MODERN)
-        {
-            return Some((SHAPE_MODERN, probe));
-        }
-        // Если форма неизвестна, подойдёт первая проба этого имени и порта.
-        if seen_shape == 0 {
-            return self
-                .probes
-                .for_port(family, source_port)
-                .find_map(|(candidate, probe)| {
-                    (candidate.name.host == host).then_some((candidate.name.shape, probe))
-                });
-        }
-        find(SHAPE_GRANDFATHER).map(|probe| (SHAPE_GRANDFATHER, probe))
+        Some(&probe.plan)
     }
 
     /// IPv4, без порта.
@@ -4448,90 +2936,120 @@ impl NamePlans {
         seen_shape: u8,
         source_port: u16,
     ) -> Option<&Plan> {
-        self.find_bound_target(name, address, family, seen_shape, source_port)
-            .map(PlanSource::plan)
-    }
-
-    fn find_bound_target(
-        &self,
-        name: Option<&[u8]>,
-        address: Option<Address>,
-        family: u8,
-        seen_shape: u8,
-        source_port: u16,
-    ) -> Option<PlanSource<'_>> {
         if !matches!(family, 4 | 6) {
             return None;
         }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host = name.and_then(|name| canonical_name_view(name, &mut lowercase));
+        let host = name.and_then(canonical_name);
         let no_name = name.is_none_or(|value| value.is_empty());
 
         // C: пустое имя + порт — уникальная портовая проба подходящей формы.
         if no_name && source_port != 0 {
-            let mut found = None;
-            for (key, probe) in self.probes.for_port(family, source_port) {
-                // Без порта сервера нельзя доказать адресную пробу.
-                if key.name.host.parse::<SocketAddr>().is_err()
+            let mut found: Option<&ProbePlan> = None;
+            for (key, probe) in &self.probes {
+                if key.name.family == family
+                    && key.source_port == source_port
+                    // Без порта сервера нельзя доказать адресную пробу.
+                    && key.name.host.parse::<SocketAddr>().is_err()
                     && r2o_shape_fits(key.name.shape, seen_shape)
                 {
                     if found.is_some() {
                         return None;
                     }
-                    found = Some((key, probe));
+                    found = Some(probe);
                 }
             }
-            if let Some((key, probe)) = found {
+            if let Some(probe) = found {
                 Self::touch_probe(probe, self.next_plan_clock());
-                return Some(PlanSource::NameProbe(probe, key.name.shape));
+                return Some(&probe.plan);
             }
         }
 
-        if let Some(host) = host {
-            if source_port != 0
-                && !self.probes.is_empty()
-                && let Some((shape, value)) =
-                    self.find_named_probe(host, family, source_port, seen_shape)
-            {
-                Self::touch_probe(value, self.next_plan_clock());
-                if seen_shape == 0 || r2o_shape_fits(shape, seen_shape) {
-                    return Some(PlanSource::NameProbe(value, shape));
+        if let Some(host) = host.as_deref() {
+            if source_port != 0 {
+                let mut probe: Option<(&NameProbeKey, &ProbePlan)> = None;
+                // Точная форма, затем ECH→MODERN, ANY→любая, grandfather.
+                for (key, value) in &self.probes {
+                    if key.name.host == host
+                        && key.name.family == family
+                        && key.source_port == source_port
+                        && key.name.shape == seen_shape
+                    {
+                        probe = Some((key, value));
+                        break;
+                    }
                 }
-                // Проба другого транспорта не закрывает адресную привязку UDP.
-                if !r2o_shape_is_udp(seen_shape) || r2o_shape_is_udp(shape) {
-                    self.increment_shape_misses();
-                    return None;
+                if probe.is_none() && seen_shape == SHAPE_ECH_TCP {
+                    for (key, value) in &self.probes {
+                        if key.name.host == host
+                            && key.name.family == family
+                            && key.source_port == source_port
+                            && key.name.shape == SHAPE_MODERN
+                        {
+                            probe = Some((key, value));
+                            break;
+                        }
+                    }
+                }
+                if probe.is_none() && seen_shape == 0 {
+                    for (key, value) in &self.probes {
+                        if key.name.host == host
+                            && key.name.family == family
+                            && key.source_port == source_port
+                        {
+                            probe = Some((key, value));
+                            break;
+                        }
+                    }
+                }
+                if probe.is_none() {
+                    for (key, value) in &self.probes {
+                        if key.name.host == host
+                            && key.name.family == family
+                            && key.source_port == source_port
+                            && key.name.shape == SHAPE_GRANDFATHER
+                        {
+                            probe = Some((key, value));
+                            break;
+                        }
+                    }
+                }
+                if let Some((key, value)) = probe {
+                    Self::touch_probe(value, self.next_plan_clock());
+                    if (seen_shape == 0 && key.source_port == source_port)
+                        || r2o_shape_fits(key.name.shape, seen_shape)
+                    {
+                        return Some(&value.plan);
+                    }
+                    if r2o_shape_is_udp(seen_shape) && !r2o_shape_is_udp(key.name.shape) {
+                        // C: goto check_addr — имя другого транспорта уступает адресу.
+                    } else {
+                        self.increment_shape_misses();
+                        return None;
+                    }
                 }
             }
 
             let transport = if r2o_shape_is_udp(seen_shape) { 17 } else { 6 };
-            let entries = self.plans.for_name(host);
-            let exact = |shape| self.find_named_entry(entries, family, shape);
-            let plan = exact(seen_shape)
+            let plan = self
+                .find_exact(host.as_bytes(), family, seen_shape)
                 .or_else(|| {
-                    if seen_shape == SHAPE_ECH_TCP {
-                        exact(SHAPE_MODERN)
-                    } else {
-                        None
-                    }
+                    (seen_shape == SHAPE_ECH_TCP)
+                        .then(|| self.find_exact(host.as_bytes(), family, SHAPE_MODERN))
+                        .flatten()
                 })
-                .or_else(|| exact(SHAPE_GRANDFATHER))
-                .or_else(|| {
-                    ech_compatible_modern(seen_shape)
-                        .filter(|_| seen_shape != SHAPE_ECH_TCP)
-                        .and_then(exact)
-                })
-                .or_else(|| self.find_in_domain_host(host, family, seen_shape, transport));
+                .or_else(|| self.find_exact(host.as_bytes(), family, SHAPE_GRANDFATHER))
+                .or_else(|| self.find_shape_fits(host.as_bytes(), family, seen_shape))
+                .or_else(|| self.find_in_domain(host.as_bytes(), family, seen_shape, transport));
             if let Some(plan) = plan {
                 return Some(plan);
             }
             if !r2o_shape_is_udp(seen_shape) {
-                if self.host_has_any_binding(host, family) {
+                if self.name_has_any_binding(host.as_bytes(), family) {
                     self.increment_shape_misses();
                 }
                 return None;
             }
-            if self.host_has_udp_binding(host, family) {
+            if self.name_has_udp_binding(host.as_bytes(), family) {
                 self.increment_shape_misses();
                 return None;
             }
@@ -4540,16 +3058,13 @@ impl NamePlans {
         let Some(address) = address else {
             return None;
         };
-        let plans = self.addr_plans.for_address(address);
-        if let Some(entry) = Self::addr_candidate(plans, seen_shape)
-            .or_else(|| Self::compatible_addr_candidate(plans, seen_shape))
-        {
-            return Some(self.select_addr_entry(entry));
-        }
-        if !plans.is_empty() {
+        let plan = self
+            .find_addr(address, seen_shape)
+            .or_else(|| self.find_addr_shape_fits(address, seen_shape));
+        if plan.is_none() && self.addr_plans.keys().any(|key| key.address == address) {
             self.increment_shape_misses();
         }
-        None
+        plan
     }
 
     fn increment_shape_misses(&self) {
@@ -4560,13 +3075,14 @@ impl NamePlans {
     /// Снять все постоянные записи имени
     /// в семействе, не трогая пробы (`only_sport != 0`).
     pub fn delete_name_family_all(&mut self, host: &str, family: u8) -> bool {
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let Some(host) = canonical_name_view(host.as_bytes(), &mut lowercase) else {
+        let Some(host) = canonical_name(host.as_bytes()) else {
             return false;
         };
-        let removed = self.plans.remove_family(host, family);
+        let before = self.plans.len();
+        self.plans
+            .retain(|key, _| !(key.host == host && key.family == family));
+        let removed = before - self.plans.len();
         if removed != 0 {
-            self.candidate_flags.set(CandidateFlags::default());
             self.revision = self.revision.wrapping_add(removed as u64);
         }
         removed != 0
@@ -4579,9 +3095,10 @@ impl NamePlans {
 
     /// Снять адрес целиком, все формы.
     pub fn delete_addr_family_all(&mut self, address: Address) -> bool {
-        let removed = self.addr_plans.remove_address(address);
+        let before = self.addr_plans.len();
+        self.addr_plans.retain(|key, _| key.address != address);
+        let removed = before - self.addr_plans.len();
         if removed != 0 {
-            self.candidate_flags.set(CandidateFlags::default());
             self.revision = self.revision.wrapping_add(removed as u64);
         }
         removed != 0
@@ -4595,10 +3112,9 @@ impl NamePlans {
     /// C `find_addr(..., any_shape=1, 0)`: любая форма адреса.
     pub fn find_addr_any(&self, address: Address) -> Option<&Plan> {
         self.addr_plans
-            .for_address(address)
             .iter()
-            .find(|entry| entry.scope.port == 0)
-            .map(|entry| entry.plan.as_ref())
+            .find(|(key, _)| key.address == address && key.port == 0)
+            .map(|(_, entry)| &entry.plan)
     }
 
     /// IPv4-адрес как grandfather-запись.
@@ -4634,20 +3150,34 @@ impl NamePlans {
             shape,
             port: 0,
         };
-        self.candidate_flags.set(CandidateFlags::default());
-        let (ok, _) = self.install_addr(key, CatalogPlan::Parsed { plan, wire: &[] }, 0);
-        if ok {
-            self.revision = self.revision.wrapping_add(1);
+        if !self.addr_plans.contains_key(&key) && !self.make_room_exact() {
+            return false;
         }
-        ok
+        if self.addr_plans.try_reserve(1).is_err() {
+            return false;
+        }
+        let generation = self.next_generation();
+        let last_used = Cell::new(self.next_plan_clock());
+        self.addr_plans.insert(
+            key,
+            InstalledPlan {
+                dns_query_len: 0,
+                plan,
+                generation,
+                last_used,
+            },
+        );
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
-    fn find_endpoint(&self, address: Address, shape: u8, port: u16) -> Option<PlanSource<'_>> {
+    fn find_endpoint(&self, address: Address, shape: u8, port: u16) -> Option<&Plan> {
         let entry = self.endpoint_entry(address, shape, port)?;
-        Some(self.select_addr_entry(entry))
+        Self::touch(entry, self.next_plan_clock());
+        Some(&entry.plan)
     }
 
-    fn endpoint_entry(&self, address: Address, shape: u8, port: u16) -> Option<&AddrInstalledPlan> {
+    fn endpoint_entry(&self, address: Address, shape: u8, port: u16) -> Option<&InstalledPlan> {
         self.addr_plans.get(&AddrPlanKey {
             address,
             shape,
@@ -4655,21 +3185,31 @@ impl NamePlans {
         })
     }
 
-    fn find_addr(&self, address: Address, shape: u8) -> Option<PlanSource<'_>> {
-        let entry = Self::addr_candidate(self.addr_plans.for_address(address), shape)?;
-        Some(self.select_addr_entry(entry))
-    }
-
-    fn select_addr_entry<'a>(&self, entry: &'a AddrInstalledPlan) -> PlanSource<'a> {
+    fn find_addr(&self, address: Address, shape: u8) -> Option<&Plan> {
+        let entry = self
+            .addr_plans
+            .get(&AddrPlanKey {
+                address,
+                shape,
+                port: 0,
+            })
+            .or_else(|| {
+                // C `modern_shape_for_ech`: ECH_TCP→MODERN,
+                // ECH_NO_TS→MODERN_NO_TS, ECH_TS→MODERN_TS.
+                let fallback = match shape {
+                    SHAPE_ECH_TCP => SHAPE_MODERN,
+                    SHAPE_ECH_NO_TS => SHAPE_MODERN_NO_TS,
+                    SHAPE_ECH_TS => SHAPE_MODERN_TS,
+                    _ => return None,
+                };
+                self.addr_plans.get(&AddrPlanKey {
+                    address,
+                    shape: fallback,
+                    port: 0,
+                })
+            })?;
         Self::touch(entry, self.next_plan_clock());
-        PlanSource::Address(entry)
-    }
-
-    fn addr_candidate(plans: &[AddrInstalledPlan], shape: u8) -> Option<&AddrInstalledPlan> {
-        find_addr_scope(plans, AddrPlanScope { shape, port: 0 }).or_else(|| {
-            let shape = ech_compatible_modern(shape)?;
-            find_addr_scope(plans, AddrPlanScope { shape, port: 0 })
-        })
+        Some(&entry.plan)
     }
 
     fn find_addr_fallback(
@@ -4679,8 +3219,7 @@ impl NamePlans {
         family: u8,
         shape: u8,
         transport: u8,
-    ) -> Option<PlanSource<'_>> {
-        let entry = Self::addr_candidate(self.addr_plans.for_address(address), shape)?;
+    ) -> Option<&Plan> {
         if let Some(name) = name {
             if self.name_has_transport_binding(name, family, shape, transport)
                 || self.name_is_bypassed(name, family, shape, transport)
@@ -4696,24 +3235,22 @@ impl NamePlans {
                 return None;
             }
         }
-        Some(self.select_addr_entry(entry))
+        self.find_addr(address, shape)
     }
 
     /// Есть ли у имени любая запись/суффикс в семействе (не только тот же
     /// транспорт). Нужно для одностороннего правила addr-fallback.
     fn name_has_any_binding(&self, bytes: &[u8], family: u8) -> bool {
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let Some(host) = canonical_name_view(bytes, &mut lowercase) else {
+        let Some(host) = canonical_name(bytes) else {
             return false;
         };
-        self.host_has_any_binding(host, family)
-    }
-
-    fn host_has_any_binding(&self, host: &str, family: u8) -> bool {
-        self.any_named_plan(host, family, |entry| entry.scope.shape() != SHAPE_HTTP)
+        self.plans
+            .keys()
+            .any(|key| key.host == host && key.family == family && key.shape != SHAPE_HTTP)
             || self
                 .suffix_plans
-                .any_suffix(host, |(key, _)| key.family == family)
+                .keys()
+                .any(|key| key.family == family && domain_suffix_member(&host, &key.suffix))
     }
 
     fn name_has_transport_binding(
@@ -4723,78 +3260,47 @@ impl NamePlans {
         shape: u8,
         transport: u8,
     ) -> bool {
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let Some(host) = canonical_plan_name_view(bytes, shape, &mut lowercase) else {
+        let Some(host) = canonical_plan_name(bytes, shape) else {
             return false;
         };
-        self.any_named_plan(host, family, |entry| entry.plan.transport == transport)
-    }
-
-    fn any_named_plan(&self, host: &str, family: u8, matches: impl Fn(&NamedPlan) -> bool) -> bool {
-        self.plans
-            .for_name(host)
-            .iter()
-            .any(|entry| entry.scope.family() == family && matches(entry))
+        self.plans.iter().any(|(key, entry)| {
+            key.host == host && key.family == family && entry.plan.transport == transport
+        })
     }
 
     fn name_is_bypassed(&self, bytes: &[u8], family: u8, shape: u8, transport: u8) -> bool {
-        if self.domain_bypasses.is_empty() {
-            return false;
-        }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let Some(host) = canonical_name_view(bytes, &mut lowercase) else {
+        let Some(name) = canonical_name(bytes) else {
             return false;
         };
-        self.host_is_bypassed(host, family, shape, transport)
+        self.domain_bypasses.contains(&DomainBypassKey {
+            name,
+            transport,
+            family,
+            shape,
+        })
     }
 
-    fn host_is_bypassed(&self, host: &str, family: u8, shape: u8, transport: u8) -> bool {
-        self.domain_bypasses
-            .position((host, transport, family, shape))
-            .is_ok()
-    }
-
-    fn find_in_domain(
-        &self,
-        bytes: &[u8],
-        family: u8,
-        shape: u8,
-        transport: u8,
-    ) -> Option<PlanSource<'_>> {
-        if self.suffix_plans.is_empty() {
+    fn find_in_domain(&self, bytes: &[u8], family: u8, shape: u8, transport: u8) -> Option<&Plan> {
+        let host = canonical_name(bytes)?;
+        let bypass = DomainBypassKey {
+            name: host.clone(),
+            transport,
+            family,
+            shape,
+        };
+        if self.domain_bypasses.contains(&bypass) {
             return None;
         }
-        let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-        let host = canonical_name_view(bytes, &mut lowercase)?;
-        self.find_in_domain_host(host, family, shape, transport)
-    }
-
-    fn find_in_domain_host(
-        &self,
-        host: &str,
-        family: u8,
-        shape: u8,
-        transport: u8,
-    ) -> Option<PlanSource<'_>> {
-        if self.suffix_plans.is_empty() || self.host_is_bypassed(host, family, shape, transport) {
-            return None;
-        }
-        let scope = |key: &DomainAreaKey| {
-            key.transport == transport && key.family == family && key.shape == shape
-        };
-        let selected = if self.suffix_plans.0.len() <= SMALL_CANDIDATE_TABLE {
-            self.suffix_plans
-                .0
-                .iter()
-                .filter(|(key, _)| scope(key) && domain_suffix_member(host, &key.name))
-                .max_by_key(|(key, _)| key.name.len())
-        } else {
-            // Сначала проверяем полное имя, затем последовательно убираем метки слева.
-            self.suffix_plans
-                .matching_suffixes(host)
-                .find(|(key, _)| scope(key))
-        };
-        selected.map(|(_, entry)| PlanSource::Installed(entry, shape))
+        self.suffix_plans
+            .iter()
+            .filter(|(key, _)| {
+                key.transport == transport
+                    && key.family == family
+                    && key.shape == shape
+                    && domain_suffix_member(&host, &key.suffix)
+            })
+            .max_by_key(|(key, _)| key.suffix.len())
+            .map(|(_, entry)| &entry.plan)
     }
 
     fn next_generation(&self) -> u64 {
@@ -4884,15 +3390,6 @@ fn r2o_shape_fits(entry_shape: u8, seen_shape: u8) -> bool {
         return true;
     }
     entry_shape != 0 && entry_shape == seen_shape
-}
-
-fn ech_compatible_modern(shape: u8) -> Option<u8> {
-    match shape {
-        SHAPE_ECH_TCP => Some(SHAPE_MODERN),
-        SHAPE_ECH_NO_TS => Some(SHAPE_MODERN_NO_TS),
-        SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
-        _ => None,
-    }
 }
 
 fn r2o_shape_transport(shape: u8) -> u8 {
@@ -5036,36 +3533,18 @@ fn r2o_addr_probe_packet_flow(
 }
 
 fn canonical_plan_name(bytes: &[u8], shape: u8) -> Option<String> {
-    let mut lowercase = [0; MAX_PLAN_NAME_BYTES];
-    Some(canonical_plan_name_view(bytes, shape, &mut lowercase)?.to_owned())
-}
-
-fn canonical_plan_name_view<'a>(
-    bytes: &'a [u8],
-    shape: u8,
-    lowercase: &'a mut [u8; MAX_PLAN_NAME_BYTES],
-) -> Option<&'a str> {
-    if bytes.starts_with(b"@") {
-        if (shape == SHAPE_VOICE && bytes == b"@discord-voice")
-            || (tcp_order_shape(shape) && control::tcp_order_plan_endpoint(bytes).is_some())
-            || (initial_tcp_shape(shape) && control::initial_tcp_plan_endpoint(bytes).is_some())
-        {
-            std::str::from_utf8(bytes).ok()
-        } else {
-            None
-        }
+    if shape == SHAPE_VOICE && bytes == b"@discord-voice" {
+        Some("@discord-voice".to_owned())
+    } else if tcp_order_shape(shape) && control::tcp_order_plan_endpoint(bytes).is_some() {
+        Some(std::str::from_utf8(bytes).ok()?.to_owned())
     } else {
-        canonical_name_view(bytes, lowercase)
+        canonical_name(bytes)
     }
 }
 
 fn tcp_order_shape(shape: u8) -> bool {
     is_tcp_context_shape(shape)
         && matches!(r2o_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
-}
-
-fn initial_tcp_shape(shape: u8) -> bool {
-    tcp_order_shape(shape) || matches!(shape, control::SHAPE_ECH_NO_TS | control::SHAPE_ECH_TS)
 }
 
 fn dns_bound_name(name: &[u8], family: u8, shape: u8) -> Option<String> {
@@ -5178,15 +3657,15 @@ pub struct ControlServer {
     discovery_events: u64,
     /// C `disconnect_hook`: вызывается при разрыве живого пира.
     disconnect_hook: Option<Box<dyn FnMut() + Send>>,
-    // Кэш хранит снимки нескольких целей каждого семейства. Запрос ARM_SHAPE
-    // получает снимок нужной цели, даже если позже пришло приветствие
-    // другого клиента.
+    // D2O хранит снимки нескольких целей. Один последний снимок на семейство
+    // терялся на занятом роутере: ARM_SHAPE приходил уже после того, как его
+    // вытеснило приветствие другого клиента, и Discovery шёл без ClientHello.
     last_client_shapes: VecDeque<CachedClientShape>,
     /// C `shape_armed[shape_slot(transport, family)]`: 4 слота
     /// TCP/UDP × IPv4/IPv6.
     armed_shapes: [Option<Vec<u8>>; 4],
-    /// Кэш QUIC-снимков для запрошенных целей и семейств. В профиле v22
-    /// снимок передаётся как событие `EV_SHAPE`.
+    /// QUIC-снимки C `last_hello[shape_slot(17, family)]`: QSN-пачка
+    /// совместима с `d2k_qsnap_pack`, а событие для v22 — `EV_SHAPE`.
     last_quic_shapes: VecDeque<CachedQuicShape>,
     /// C `shape_opts[shape_slot(6,family)]`: TCP-опции клиента для формы TCP.
     shape_tcp_options: [Option<Vec<u8>>; 4],
@@ -5199,12 +3678,8 @@ struct CachedClientShape {
     host: Vec<u8>,
     family: u8,
     key: [u8; control::KEY_LEN],
-    shape: u8,
     tcp_client_is_low: Option<bool>,
     event_body: Vec<u8>,
-    generation: Option<u64>,
-    observed_at: Instant,
-    offered_to: Option<u64>,
 }
 
 impl CachedClientShape {
@@ -5238,15 +3713,14 @@ fn take_cached_client_shape(
     cache: &mut VecDeque<CachedClientShape>,
     family: u8,
     name: &[u8],
-    by_flow: bool,
 ) -> Option<Vec<u8>> {
     let matches =
         |cached: &CachedClientShape| cached.family == family && cached.matches_request(name);
     let by_endpoint = std::str::from_utf8(name)
         .ok()
         .is_some_and(|name| name.parse::<SocketAddr>().is_ok());
-    let position = if by_endpoint || (by_flow && !name.is_empty()) {
-        // У цели могут быть снимки разных соединений и профилей клиента.
+    let position = if by_endpoint {
+        // У адреса могут быть снимки разных соединений и профилей клиента.
         cache.iter().rposition(matches)
     } else {
         cache.iter().position(matches)
@@ -5262,33 +3736,23 @@ fn remember_client_shape(
     armed: &mut Option<Vec<u8>>,
     event: &control::ClientShapeEvent,
     body: &[u8],
-    by_flow: bool,
-    generation: Option<u64>,
 ) -> Option<Vec<u8>> {
-    let replaced = cache
-        .iter()
-        .position(|cached| {
-            cached.family == event.key[0]
-                && if by_flow || event.host.is_empty() {
-                    cached.key == event.key && r2o_name_same(&cached.host, &event.host)
-                } else {
-                    r2o_name_same(&cached.host, &event.host)
-                }
-        })
-        .and_then(|position| cache.remove(position));
-    let repeated = replaced.as_ref().filter(|old| {
-        generation.is_some() && old.generation == generation && old.event_body == body
-    });
+    if let Some(position) = cache.iter().position(|cached| {
+        cached.family == event.key[0]
+            && if event.host.is_empty() {
+                cached.host.is_empty() && cached.key == event.key
+            } else {
+                r2o_name_same(&cached.host, &event.host)
+            }
+    }) {
+        cache.remove(position);
+    }
     let cached = CachedClientShape {
         host: event.host.clone(),
         family: event.key[0],
         key: event.key,
-        shape: event.shape,
         tcp_client_is_low: event.tcp_client_is_low,
         event_body: body.to_vec(),
-        generation,
-        observed_at: repeated.map_or_else(Instant::now, |old| old.observed_at),
-        offered_to: repeated.and_then(|old| old.offered_to),
     };
     let matches = armed
         .as_ref()
@@ -5518,51 +3982,6 @@ impl ControlServer {
         self.flush()
     }
 
-    pub fn send_tcp_discovery_event(
-        &mut self,
-        kind: u16,
-        body: &[u8],
-        generation: u64,
-    ) -> io::Result<()> {
-        let Some(key) = body.get(..control::KEY_LEN) else {
-            return self.send_event(kind, body);
-        };
-        if self.wire_profile != control::WireProfile::V48
-            || self.peer.is_none()
-            || self.output_bytes > MAX_CONTROL_OUTPUT / 2
-        {
-            return self.send_event(kind, body);
-        }
-        let connection = self.connection_generation;
-        let Some(index) = self.last_client_shapes.iter().rposition(|cached| {
-            cached.key == key
-                && cached.generation == Some(generation)
-                && !cached.host.is_empty()
-                && matches!(cached.shape, control::SHAPE_MODERN | control::SHAPE_LEGACY)
-                && cached.offered_to != Some(connection)
-                && cached.observed_at.elapsed() <= Duration::from_secs(60)
-        }) else {
-            return self.send_event(kind, body);
-        };
-        let encode_error = |error| io::Error::new(io::ErrorKind::InvalidInput, error);
-        let signal = control::encode_frame(kind, body).map_err(encode_error)?;
-        let mut bytes = control::encode_frame(
-            control::EVENT_R2O_TCP_SUSPECT_SHAPE,
-            &self.last_client_shapes[index].event_body,
-        )
-        .map_err(encode_error)?;
-        if self.output_bytes + bytes.len() + signal.len() > MAX_CONTROL_OUTPUT {
-            return self.send_event(kind, body);
-        }
-        // Снимок и подозрение идут подряд, без перестановки и потери одного кадра в очереди.
-        bytes.extend_from_slice(&signal);
-        self.note_discovery_event(kind);
-        if self.enqueue(bytes) {
-            self.last_client_shapes[index].offered_to = Some(connection);
-        }
-        self.flush()
-    }
-
     /// Queue an event only when it can be retained for the connected controller.
     pub fn try_send_event(&mut self, kind: u16, body: &[u8]) -> io::Result<bool> {
         self.note_discovery_event(kind);
@@ -5710,7 +4129,6 @@ impl ControlServer {
                     &mut self.last_client_shapes,
                     command.family,
                     &command.name,
-                    self.wire_profile == control::WireProfile::V48,
                 ) {
                     return (
                         Self::arm_ack(true, control::ACK_OK),
@@ -5755,11 +4173,7 @@ impl ControlServer {
     }
 
     /// Retain the latest TCP ClientHello per family and satisfy a matching one-shot arm.
-    pub fn observe_client_shape(
-        &mut self,
-        body: &[u8],
-        generation: Option<u64>,
-    ) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn observe_client_shape(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         let event = decode_client_shape(&Frame {
             kind: control::EVENT_CLIENT_SHAPE,
             body: body.to_vec(),
@@ -5771,17 +4185,15 @@ impl ControlServer {
             &mut self.armed_shapes[slot],
             &event,
             body,
-            self.wire_profile == control::WireProfile::V48,
-            generation,
         ))
     }
 
-    /// Сохраняет QUIC-снимок и при необходимости возвращает событие.
+    /// Сохранить QUIC-снимок и, если он ждали, отдать событие немедленно.
     ///
-    /// Ожидание снимается, когда совпали семейство и имя либо задано
-    /// любое имя. В профиле V22 функция возвращает отдельное событие формы.
-    /// В новых профилях вызывающий код уже передаёт снимок
-    /// в составе `EVENT_HELLO`.
+    /// C `d2k_session_shape_family` возвращает QSN-пачку в `EV_SHAPE`
+    /// (`session.c:2966-2980`); R2O `QSN`-формат побайтно совпадает с
+    /// `d2k_qsnap_pack`. В v48 обычный `EVENT_HELLO` уже уходит вызывающим,
+    /// поэтому дополнительное событие не дублируется.
     pub fn observe_quic_hello(
         &mut self,
         hello: &crate::capture::QuicHello,
@@ -5855,29 +4267,19 @@ impl ControlServer {
     fn read_peer(&mut self, frames: &mut Vec<Frame>) -> bool {
         let mut buffer = [0; 8192];
         loop {
-            let available = (control::FRAME_MAX + 4 - self.input.len()).min(buffer.len());
             let result = match self.peer.as_mut() {
-                Some(peer) => peer.read(&mut buffer[..available]),
+                Some(peer) => peer.read(&mut buffer),
                 None => return true,
             };
             match result {
                 Ok(0) => return false,
                 Ok(length) => {
-                    // Сохраняем между чтениями только хвост незавершённого кадра.
-                    let bytes = &buffer[..length];
-                    if self.input.is_empty() {
-                        let Some(consumed) = Self::take_complete_frames(bytes, frames) else {
-                            return false;
-                        };
-                        self.input.extend_from_slice(&bytes[consumed..]);
-                    } else {
-                        self.input.extend_from_slice(bytes);
-                        let Some(consumed) = Self::take_complete_frames(&self.input, frames) else {
-                            return false;
-                        };
-                        if consumed != 0 {
-                            drop(self.input.drain(..consumed));
-                        }
+                    if self.input.len().saturating_add(length) > control::FRAME_MAX + 4 {
+                        return false;
+                    }
+                    self.input.extend_from_slice(&buffer[..length]);
+                    if !self.take_complete_frames(frames) {
+                        return false;
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
@@ -5887,29 +4289,33 @@ impl ControlServer {
         }
     }
 
-    fn take_complete_frames(mut bytes: &[u8], frames: &mut Vec<Frame>) -> Option<usize> {
-        let total = bytes.len();
-        while let Some(header) = bytes.first_chunk::<4>() {
-            let length = u32::from_be_bytes(*header) as usize;
-            if !(2..=control::FRAME_MAX).contains(&length) {
-                return None;
+    fn take_complete_frames(&mut self, frames: &mut Vec<Frame>) -> bool {
+        loop {
+            if self.input.len() < 4 {
+                return true;
             }
-            let Some((frame, remaining)) = bytes.split_at_checked(length + 4) else {
-                break;
-            };
+            let length =
+                u32::from_be_bytes(self.input[..4].try_into().expect("four byte prefix")) as usize;
+            if !(2..=control::FRAME_MAX).contains(&length) {
+                return false;
+            }
+            let frame_len = length + 4;
+            if self.input.len() < frame_len {
+                return true;
+            }
+            let kind = u16::from_be_bytes([self.input[4], self.input[5]]);
             frames.push(Frame {
-                kind: u16::from_be_bytes([frame[4], frame[5]]),
-                body: frame[6..].to_vec(),
+                kind,
+                body: self.input[6..frame_len].to_vec(),
             });
-            bytes = remaining;
+            self.input.drain(..frame_len);
         }
-        Some(total - bytes.len())
     }
 
     /// Поставить кадр в кольцо целиком. `false` — кадр потерян.
     ///
-    /// Счётчик отправленных событий увеличивается при успешной постановке
-    /// полного кадра в кольцо.
+    /// C `d2k_ctl_event` считает `sent++` только после успешной записи
+    /// заголовка и тела в кольцо (`ctl.c:244-253`).
     fn enqueue(&mut self, bytes: Vec<u8>) -> bool {
         if self.peer.is_none() {
             return false;
@@ -5975,7 +4381,7 @@ impl ControlServer {
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        // При уничтожении сервера обработчик потери связи отключён.
+        // C `d2k_ctl_close` закрывает pfd напрямую, без disconnect_hook.
         self.disconnect_hook = None;
         self.disconnect();
         if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
@@ -5992,12 +4398,9 @@ impl Drop for ControlServer {
 /// только `A-Za-z0-9-.`, один хвостовой точка снимается, длина до 253.
 /// Это НЕ строгий валидатор планов: C допускает односложные, чисто цифровые
 /// имена и пустые метки (`localhost`, `1.2.3.4`, `a..b`).
-fn canonical_https_name<'a>(
-    bytes: &'a [u8],
-    lowercase: &'a mut [u8; MAX_HTTPS_NAME_BYTES],
-) -> Option<&'a [u8]> {
+fn canonical_https_name(bytes: &[u8]) -> Option<String> {
     let bytes = bytes.strip_suffix(b".").unwrap_or(bytes);
-    if bytes.is_empty() || bytes.len() > MAX_HTTPS_NAME_BYTES {
+    if bytes.is_empty() || bytes.len() >= HTTPS_NAME_BYTES || !bytes.is_ascii() {
         return None;
     }
     if !bytes
@@ -6006,72 +4409,41 @@ fn canonical_https_name<'a>(
     {
         return None;
     }
-    if !bytes.iter().any(u8::is_ascii_uppercase) {
-        return Some(bytes);
-    }
-    let lowercase = &mut lowercase[..bytes.len()];
-    lowercase.copy_from_slice(bytes);
-    lowercase.make_ascii_lowercase();
-    Some(lowercase)
+    String::from_utf8(bytes.to_ascii_lowercase()).ok()
 }
 
-fn canonical_name_view<'a>(
-    bytes: &'a [u8],
-    lowercase: &'a mut [u8; MAX_PLAN_NAME_BYTES],
-) -> Option<&'a str> {
-    if bytes.is_empty() || bytes.len() > MAX_PLAN_NAME_BYTES {
+fn canonical_name(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 253 || !bytes.is_ascii() {
         return None;
     }
-    let bytes = bytes.strip_suffix(b".").unwrap_or(bytes);
-    let mut label_len = 0;
-    let mut has_dot = false;
-    let mut has_letter_or_hyphen = false;
-    let mut has_upper = false;
-    let mut last = b'.';
-    for &byte in bytes {
-        match byte {
-            b'.' if label_len > 0 && last != b'-' => {
-                label_len = 0;
-                has_dot = true;
-            }
-            b'A'..=b'Z' => {
-                has_upper = true;
-                has_letter_or_hyphen = true;
-                label_len += 1;
-            }
-            b'a'..=b'z' => {
-                has_letter_or_hyphen = true;
-                label_len += 1;
-            }
-            b'-' if label_len > 0 => {
-                has_letter_or_hyphen = true;
-                label_len += 1;
-            }
-            b'0'..=b'9' => label_len += 1,
-            _ => return None,
-        }
-        if label_len > 63 {
+    let value = std::str::from_utf8(bytes).ok()?;
+    let value = value.strip_suffix('.').unwrap_or(value);
+    let mut has_non_digit = false;
+    let labels: Vec<_> = value.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
             return None;
         }
-        last = byte;
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return None;
+        }
+        has_non_digit |= label.bytes().any(|byte| !byte.is_ascii_digit());
     }
-    if label_len == 0 || last == b'-' || !has_dot || !has_letter_or_hyphen {
+    if !has_non_digit {
         return None;
     }
-    let normalized = if has_upper {
-        let lowercase = &mut lowercase[..bytes.len()];
-        lowercase.copy_from_slice(bytes);
-        lowercase.make_ascii_lowercase();
-        lowercase
-    } else {
-        bytes
-    };
-    std::str::from_utf8(normalized).ok()
+    Some(value.to_ascii_lowercase())
 }
 
 /// C `area_name_valid` (`plans.c:177-191`): суффикс/исключение допускает
 /// односложные и чисто цифровые имена, но не пустые метки, крайние дефисы и
-/// метки длиннее 63 байт. Точные имена проверяет `canonical_name_view`.
+/// метки длиннее 63 байт. Точные имена проверяются отдельно `canonical_name`.
 fn canonical_area_name(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > 253 || !bytes.is_ascii() {
         return None;
@@ -6100,18 +4472,6 @@ fn canonical_area_name(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(std::str::from_utf8(bytes).ok()?.to_ascii_lowercase())
-}
-
-fn direct_initial_area_name(bytes: &[u8], transport: u8, shape: u8, family: u8) -> Option<String> {
-    let endpoint = control::initial_tcp_plan_endpoint(bytes)?;
-    if transport != 6
-        || !control::is_tcp_context_shape(shape)
-        || !matches!(family, 4 | 6)
-        || endpoint.is_ipv4() != (family == 4)
-    {
-        return None;
-    }
-    Some(std::str::from_utf8(bytes).ok()?.to_owned())
 }
 
 #[cfg(test)]
@@ -6298,8 +4658,8 @@ mod tests {
             .unwrap()
             .shape_event_body()
             .unwrap();
-        server.observe_client_shape(&first, None).unwrap();
-        server.observe_client_shape(&second, None).unwrap();
+        server.observe_client_shape(&first).unwrap();
+        server.observe_client_shape(&second).unwrap();
 
         let name = b"first.example";
         let mut body = vec![name.len() as u8];
@@ -6318,93 +4678,6 @@ mod tests {
 
         drop(server);
         std::fs::remove_dir(&directory).unwrap();
-    }
-
-    #[test]
-    fn tcp_discovery_sends_the_exact_snapshot_once_before_the_signal() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "r2o-control-suspect-shape-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("control.sock");
-        let mut server = ControlServer::open(&path, u16::MAX as u32).unwrap();
-        let mut client = UnixStream::connect(&path).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        assert!(server.poll().unwrap().is_empty());
-        assert_eq!(
-            control::read_frame(&mut client).unwrap().kind,
-            control::EVENT_PROTOCOL
-        );
-
-        let mut packet = tcp_tls_packet("shared.example");
-        let first = crate::capture::tcp_hello_from_packet(&packet).unwrap();
-        packet[19] += 1;
-        let second = crate::capture::tcp_hello_from_packet(&packet).unwrap();
-        for (hello, generation) in [(&first, 1), (&second, 2)] {
-            assert!(
-                server
-                    .observe_client_shape(&hello.shape_event_body().unwrap(), Some(generation))
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        let signal_kind = control::EVENT_R2O_TCP_REPEAT;
-        let signal = |hello: &crate::capture::TcpHello| {
-            control::R2oTcpRepeatEvent {
-                key: hello.key.wire_key(),
-                client_is_low: true,
-                planned: false,
-            }
-            .event_body()
-            .unwrap()
-        };
-        let first_signal = signal(&first);
-        server
-            .send_tcp_discovery_event(signal_kind, &first_signal, 3)
-            .unwrap();
-        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
-        server
-            .send_tcp_discovery_event(signal_kind, &first_signal, 1)
-            .unwrap();
-        let snapshot = control::read_frame(&mut client).unwrap();
-        assert_eq!(snapshot.kind, control::EVENT_R2O_TCP_SUSPECT_SHAPE);
-        assert_eq!(snapshot.body, first.shape_event_body().unwrap());
-        assert_eq!(control::read_frame(&mut client).unwrap().body, first_signal);
-
-        server
-            .observe_client_shape(&first.shape_event_body().unwrap(), Some(1))
-            .unwrap();
-        server
-            .send_tcp_discovery_event(signal_kind, &first_signal, 1)
-            .unwrap();
-        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
-
-        let second_signal = signal(&second);
-        server.output_bytes = super::MAX_CONTROL_OUTPUT - 100;
-        let drops = server.dropped_events();
-        server
-            .send_tcp_discovery_event(signal_kind, &second_signal, 2)
-            .unwrap();
-        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
-        assert_eq!(server.dropped_events(), drops);
-        server.output_bytes = 0;
-        server
-            .send_tcp_discovery_event(signal_kind, &second_signal, 2)
-            .unwrap();
-        let snapshot = control::read_frame(&mut client).unwrap();
-        assert_eq!(snapshot.kind, control::EVENT_R2O_TCP_SUSPECT_SHAPE);
-        assert_eq!(snapshot.body, second.shape_event_body().unwrap());
-        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
-
-        drop(server);
-        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -6437,27 +4710,13 @@ mod tests {
             let mut cache = std::collections::VecDeque::new();
             let mut armed = Some(request.clone());
             assert!(
-                super::remember_client_shape(
-                    &mut cache,
-                    &mut armed,
-                    &foreign,
-                    &foreign_body,
-                    false,
-                    None
-                )
-                .is_none()
+                super::remember_client_shape(&mut cache, &mut armed, &foreign, &foreign_body)
+                    .is_none()
             );
             assert_eq!(armed.as_ref(), Some(&request));
-            assert!(super::take_cached_client_shape(&mut cache, family, &request, false).is_none());
+            assert!(super::take_cached_client_shape(&mut cache, family, &request).is_none());
             assert_eq!(
-                super::remember_client_shape(
-                    &mut cache,
-                    &mut armed,
-                    &wanted,
-                    &wanted_body,
-                    false,
-                    None
-                ),
+                super::remember_client_shape(&mut cache, &mut armed, &wanted, &wanted_body),
                 Some(wanted_body.clone())
             );
             assert!(armed.is_none());
@@ -6468,8 +4727,7 @@ mod tests {
             )
             .to_string();
             assert!(
-                super::take_cached_client_shape(&mut cache, family, client.as_bytes(), false)
-                    .is_none()
+                super::take_cached_client_shape(&mut cache, family, client.as_bytes()).is_none()
             );
             assert_eq!(
                 cache.len(),
@@ -6477,30 +4735,23 @@ mod tests {
                 "снимки без SNI разных серверных портов независимы"
             );
             assert_eq!(
-                super::take_cached_client_shape(&mut cache, family, &request, false),
+                super::take_cached_client_shape(&mut cache, family, &request),
                 Some(wanted_body)
             );
             assert_eq!(
-                super::take_cached_client_shape(
-                    &mut cache,
-                    family,
-                    other.to_string().as_bytes(),
-                    false
-                ),
+                super::take_cached_client_shape(&mut cache, family, other.to_string().as_bytes()),
                 Some(foreign_body)
             );
             assert!(
                 super::take_cached_client_shape(
                     &mut cache,
                     if family == 4 { 6 } else { 4 },
-                    &request,
-                    false
+                    &request
                 )
                 .is_none()
             );
             assert!(
-                super::take_cached_client_shape(&mut cache, family, b"other.example", false)
-                    .is_none()
+                super::take_cached_client_shape(&mut cache, family, b"other.example").is_none()
             );
             let other_address = if family == 4 {
                 "198.51.100.3"
@@ -6514,8 +4765,7 @@ mod tests {
                 super::take_cached_client_shape(
                     &mut cache,
                     family,
-                    other_server.to_string().as_bytes(),
-                    false
+                    other_server.to_string().as_bytes()
                 )
                 .is_none()
             );
@@ -6531,18 +4781,10 @@ mod tests {
             newer.tcp_has_timestamp = Some(true);
             let newer_body = newer.event_body().unwrap();
             assert!(
-                super::remember_client_shape(
-                    &mut cache,
-                    &mut armed,
-                    &newer,
-                    &newer_body,
-                    false,
-                    None
-                )
-                .is_none()
+                super::remember_client_shape(&mut cache, &mut armed, &newer, &newer_body).is_none()
             );
             assert_eq!(
-                super::take_cached_client_shape(&mut cache, family, &request, false),
+                super::take_cached_client_shape(&mut cache, family, &request),
                 Some(newer_body),
                 "адресный запрос получает свежий снимок другого соединения"
             );
@@ -6559,16 +4801,11 @@ mod tests {
         .unwrap();
         let mut cache = std::collections::VecDeque::new();
         let mut armed = Some(b"198.51.100.2:443".to_vec());
-        assert!(
-            super::remember_client_shape(&mut cache, &mut armed, &named, &body, false, None)
-                .is_none()
-        );
+        assert!(super::remember_client_shape(&mut cache, &mut armed, &named, &body).is_none());
         assert!(armed.is_some());
-        assert!(
-            super::take_cached_client_shape(&mut cache, 4, b"198.51.100.2:443", false).is_none()
-        );
+        assert!(super::take_cached_client_shape(&mut cache, 4, b"198.51.100.2:443").is_none());
         assert_eq!(
-            super::take_cached_client_shape(&mut cache, 4, b"NAMED.example", false),
+            super::take_cached_client_shape(&mut cache, 4, b"NAMED.example"),
             Some(body)
         );
     }
@@ -6937,31 +5174,6 @@ mod tests {
     }
 
     #[test]
-    fn кадр_предельной_длины_принимается_перед_следующей_командой() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("r2o-max-control-{nonce}.sock"));
-        let mut server = super::ControlServer::open(&path, 65535).unwrap();
-        let mut client = UnixStream::connect(&path).unwrap();
-        let body = vec![0x31; control::FRAME_MAX - 2];
-        let mut wire = control::encode_frame(COMMAND_SET_NAME, &body).unwrap();
-        wire.extend(control::encode_frame(COMMAND_DEL_NAME, &[0x32; 5]).unwrap());
-
-        client.write_all(&wire[..3]).unwrap();
-        assert!(server.poll().unwrap().is_empty());
-        client.write_all(&wire[3..]).unwrap();
-        let frames = server.poll().unwrap();
-
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].kind, COMMAND_SET_NAME);
-        assert_eq!(frames[0].body, body);
-        assert_eq!(frames[1].kind, COMMAND_DEL_NAME);
-        assert_eq!(frames[1].body, [0x32; 5]);
-    }
-
-    #[test]
     fn control_server_announces_updated_send_limit_to_connected_controller() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7068,7 +5280,7 @@ mod tests {
                     443,
                     true,
                 )
-                .map(|source| source.plan().id),
+                .map(|plan| plan.id),
             Some([1; 16])
         );
     }
@@ -7108,105 +5320,6 @@ mod tests {
                 })
                 .ok
         );
-    }
-
-    #[test]
-    fn пакет_вытеснения_учитывает_доступ_и_переустановку() {
-        let capacity = super::EXACT_EVICTION_BATCH + 2;
-        let mut plans = NamePlans::with_capacity(capacity);
-        let address: IpAddr = "192.0.2.1".parse().unwrap();
-        let reused_address: IpAddr = "192.0.2.2".parse().unwrap();
-        for address in [address, reused_address] {
-            let command =
-                encode_set_addr(address, SHAPE_MODERN, &tls_plan_records([7; 16])).unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut command.as_slice()).unwrap())
-                    .ok
-            );
-        }
-        for i in 0..capacity - 2 {
-            assert!(plans.handle(&set_name(&format!("host-{i}.example"))).ok);
-        }
-
-        assert!(plans.handle(&set_name("extra-1.example")).ok);
-        assert!(
-            plans
-                .find_target(
-                    None,
-                    Some(r2o_core::addr::Address::new(address)),
-                    4,
-                    SHAPE_MODERN,
-                    0
-                )
-                .is_none()
-        );
-        assert!(!plans.exact_evictions.active.is_empty());
-
-        let has_reused_address = |plans: &NamePlans| {
-            plans
-                .find_target(None, Some(reused_address.into()), 4, SHAPE_MODERN, 0)
-                .is_some()
-        };
-        assert!(has_reused_address(&plans));
-        assert!(plans.select(&tcp_tls_packet("host-0.example")).is_some());
-        let delete = control::encode_delete_name("host-1.example", 6, SHAPE_MODERN, 4).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut delete.as_slice()).unwrap())
-                .ok
-        );
-        assert!(plans.handle(&set_name("host-1.example")).ok);
-
-        assert!(plans.handle(&set_name("extra-2.example")).ok);
-        assert_eq!(plans.r2o_plan_count(), capacity);
-        assert!(has_reused_address(&plans));
-        assert!(plans.select(&tcp_tls_packet("host-0.example")).is_some());
-        assert!(plans.select(&tcp_tls_packet("host-1.example")).is_some());
-        assert!(plans.select(&tcp_tls_packet("host-2.example")).is_none());
-        assert!(plans.select(&tcp_tls_packet("host-3.example")).is_some());
-    }
-
-    #[test]
-    fn пакеты_вытеснения_переиспользуют_буферы_имён() {
-        let batch_size = super::EXACT_EVICTION_BATCH;
-        let capacity = batch_size + 2;
-        let mut plans = NamePlans::with_capacity(capacity);
-        for i in 0..=capacity {
-            assert!(plans.handle(&set_name(&format!("host-{i:04}.test"))).ok);
-        }
-
-        fn buffers(plans: &NamePlans) -> Vec<*const u8> {
-            plans
-                .exact_evictions
-                .entries
-                .iter()
-                .map(|(_, key)| {
-                    let super::ExactVictim::Name(key) = key else {
-                        panic!("ожидалась именная привязка");
-                    };
-                    key.host.as_ptr()
-                })
-                .collect()
-        }
-        let first = buffers(&plans);
-        assert_eq!(first.len(), batch_size);
-        for i in capacity + 1..=capacity + batch_size {
-            assert!(plans.handle(&set_name(&format!("host-{i:04}.test"))).ok);
-        }
-        assert_eq!(buffers(&plans), first);
-        assert_eq!(plans.r2o_plan_count(), capacity);
-        assert!(plans.select(&tcp_tls_packet("host-0000.test")).is_none());
-        assert!(plans.select(&tcp_tls_packet("host-0065.test")).is_some());
-        assert!(
-            plans
-                .handle(&Frame {
-                    kind: COMMAND_CLEAR,
-                    body: Vec::new()
-                })
-                .ok
-        );
-        assert_eq!(plans.exact_evictions.entries.capacity(), 0);
     }
 
     #[test]
@@ -7300,35 +5413,6 @@ mod tests {
         plans.r2o_set_send_maxlen(1500);
         let ack = plans.handle(&frame);
         assert!(ack.ok, "reason={} max_emit={}", ack.reason, plan.max_emit());
-        assert!(plans.handle(&frame).ok);
-        assert!(plans.cached_plan_wire(&frame.body[prefix_len..]).is_some());
-
-        plans.r2o_set_send_maxlen(1);
-        let ack = plans.handle(&frame);
-        assert!(!ack.ok);
-        assert_eq!(ack.reason, control::ACK_BAD_PLAN);
-        plans.r2o_set_send_maxlen(1500);
-
-        // Тот же план не подходит для другой формы.
-        frame.body[prefix_len - 2] = SHAPE_QUIC;
-        let ack = plans.handle(&frame);
-        assert!(!ack.ok);
-        assert_eq!(ack.reason, control::ACK_BAD_PLAN);
-        assert_eq!(plans.r2o_plan_count(), 1);
-        assert!(
-            plans
-                .handle(&Frame {
-                    kind: COMMAND_CLEAR,
-                    body: Vec::new()
-                })
-                .ok
-        );
-        assert!(
-            plans
-                .recent_wire_plans
-                .iter()
-                .all(|entry| entry.wire.capacity() == 0)
-        );
     }
 
     #[test]
@@ -7659,12 +5743,7 @@ mod tests {
         );
 
         let shape_body = hello.shape_event_body().unwrap();
-        assert!(
-            server
-                .observe_client_shape(&shape_body, None)
-                .unwrap()
-                .is_none()
-        );
+        assert!(server.observe_client_shape(&shape_body).unwrap().is_none());
         assert_eq!(server.shape_tcp_options_family(4), Some(&options[..]));
         assert!(server.shape_tcp_options_family(6).is_none());
 
@@ -7804,54 +5883,6 @@ mod tests {
                 .ok
         );
         assert!(plans.select(&tcp_tls_packet(name)).is_none());
-
-        let frame = |bytes: Vec<u8>| {
-            let mut frame = control::read_frame(&mut bytes.as_slice()).unwrap();
-            frame.body.extend_from_slice(&[0xA6; 16]);
-            frame
-        };
-        let install = |suffix: &str, family, id| {
-            frame(
-                control::encode_set_suffix(
-                    suffix,
-                    SHAPE_MODERN,
-                    family,
-                    &tls_plan_records([id; 16]),
-                )
-                .unwrap(),
-            )
-        };
-        assert!(plans.handle(&install("example", 4, 1)).ok);
-        assert!(plans.handle(&install("media.example", 4, 2)).ok);
-        assert!(plans.handle(&install("media.example", 6, 3)).ok);
-        for index in (0..super::MAX_SUFFIX_PLANS - 3).rev() {
-            assert!(
-                plans
-                    .handle(&install(&format!("other-{index}.test"), 4, 4))
-                    .ok
-            );
-        }
-        assert!(!plans.handle(&install("overflow.example", 4, 5)).ok);
-        assert!(plans.handle(&install("media.example", 4, 6)).ok);
-        let lookup = |plans: &NamePlans, host: &str, family| {
-            plans
-                .find_in_domain(host.as_bytes(), family, SHAPE_MODERN, 6)
-                .map(|source| source.plan().id)
-        };
-        assert_eq!(lookup(&plans, "leaf.media.example", 4), Some([6; 16]));
-        assert_eq!(lookup(&plans, "leaf.media.example", 6), Some([3; 16]));
-        assert_eq!(lookup(&plans, "notmedia.example", 4), Some([1; 16]));
-        assert_eq!(lookup(&plans, "example.test", 4), None);
-        let bypass =
-            frame(control::encode_set_bypass("leaf.media.example", 6, SHAPE_MODERN, 4).unwrap());
-        assert!(plans.handle(&bypass).ok);
-        assert_eq!(lookup(&plans, "leaf.media.example", 4), None);
-        assert_eq!(lookup(&plans, "deep.leaf.media.example", 4), Some([6; 16]));
-        let delete =
-            frame(control::encode_delete_suffix("media.example", 6, SHAPE_MODERN, 4).unwrap());
-        assert!(plans.handle(&delete).ok);
-        assert_eq!(lookup(&plans, "other.media.example", 4), Some([1; 16]));
-        assert_eq!(lookup(&plans, "other.media.example", 6), Some([3; 16]));
     }
 
     #[test]
@@ -8687,30 +6718,6 @@ mod tests {
     }
 
     #[test]
-    fn https_confirmation_reuses_deleted_slot_priority_at_equal_expiry() {
-        let mut plans = NamePlans::default();
-        let now = Instant::now();
-        let set = |plans: &mut NamePlans, host: &str, ttl: u32| {
-            let mut body = Vec::with_capacity(host.len() + 5);
-            body.push(host.len() as u8);
-            body.extend_from_slice(host.as_bytes());
-            body.extend_from_slice(&ttl.to_be_bytes());
-            assert!(plans.set_https_at(&body, now).0);
-        };
-        set(&mut plans, "z-first", 100);
-        set(&mut plans, "a-second", 100);
-        for index in 2..super::MAX_HTTPS_NAMES {
-            set(&mut plans, &format!("h{index}"), 100);
-        }
-        set(&mut plans, "Z-FIRST.", 0);
-        set(&mut plans, "y-reused", 100);
-        set(&mut plans, "a-overflow", 100);
-        assert!(plans.has_verified_https(b"a-second", now));
-        assert!(plans.has_verified_https(b"a-overflow", now));
-        assert!(!plans.has_verified_https(b"y-reused", now));
-    }
-
-    #[test]
     fn set_https_command_accepts_an_exact_name_with_a_bounded_ttl() {
         let mut plans = NamePlans::default();
         let mut body = vec![b"example.test".len() as u8];
@@ -8877,14 +6884,7 @@ mod tests {
         packet[20..22].copy_from_slice(&50_000_u16.to_be_bytes());
         let selected = plans.select(&packet).expect("exact voice probe");
         assert_eq!(selected.id, [0x32; 16]);
-        assert_eq!(
-            plans
-                .applied_event_for_packet(&packet, 1)
-                .unwrap()
-                .binding
-                .shape,
-            SHAPE_VOICE
-        );
+        assert_eq!(plans.binding_for_plan(selected).unwrap().shape, SHAPE_VOICE);
 
         let mut other_port = packet.clone();
         other_port[20..22].copy_from_slice(&50_001_u16.to_be_bytes());
@@ -8907,14 +6907,7 @@ mod tests {
         any_packet[20..22].copy_from_slice(&50_002_u16.to_be_bytes());
         let selected = plans.select(&any_packet).expect("ANY exact probe");
         assert_eq!(selected.id, [0x33; 16]);
-        assert_eq!(
-            plans
-                .applied_event_for_packet(&any_packet, 1)
-                .unwrap()
-                .binding
-                .shape,
-            0
-        );
+        assert_eq!(plans.binding_for_plan(selected).unwrap().shape, 0);
         assert_eq!(super::MAX_FLOW_PROBES, 2048);
     }
 
@@ -10406,204 +8399,6 @@ mod tests {
     }
 
     #[test]
-    fn начальный_план_выбирается_только_при_совпадении_имени_и_контекста() {
-        use r2o_core::control::SHAPE_MODERN_TS;
-
-        let host = "example.test";
-        let endpoint = "198.51.100.2:443".parse().unwrap();
-        let key = control::initial_tcp_plan_key(endpoint, host.as_bytes()).unwrap();
-        let mut plans = NamePlans::default();
-        assert!(
-            plans
-                .handle(&set_name_shape(&key, SHAPE_MODERN_TS, [0x61; 16]))
-                .ok
-        );
-        let options = [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0];
-        let packet = tcp_tls_packet_with_options(host, &options);
-        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
-        let without_timestamp = tcp_tls_packet(host);
-        let select_initial = |plans: &NamePlans, packet: &[u8], syn_has_timestamp| {
-            plans
-                .select_with_flow_context(
-                    packet,
-                    None,
-                    None,
-                    false,
-                    false,
-                    None,
-                    None,
-                    Some(syn_has_timestamp),
-                )
-                .map(|selected| selected.plan().id)
-        };
-        assert_eq!(
-            select_initial(&plans, &without_timestamp, true),
-            Some([0x61; 16]),
-        );
-        let executed = plans
-            .select_with_flow_context(
-                &without_timestamp,
-                None,
-                None,
-                false,
-                false,
-                None,
-                None,
-                Some(true),
-            )
-            .unwrap();
-        let applied = plans
-            .applied_event_for_plan(&without_timestamp, 7, executed)
-            .unwrap();
-        assert_eq!(applied.plan_id, [0x61; 16]);
-        assert_eq!(applied.execution_id, 7);
-        assert!(applied.binding.is_known());
-        assert_eq!(applied.binding.shape, SHAPE_MODERN_TS);
-        assert!(!applied.binding.temporary);
-        assert!(
-            plans
-                .applied_event_for_packet(&without_timestamp, 7)
-                .is_none()
-        );
-        assert_eq!(select_initial(&plans, &packet, false), None);
-        let endpoint6: std::net::SocketAddr = "[2001:db8::2]:443".parse().unwrap();
-        let mut ipv6 = vec![0; 40];
-        ipv6[0] = 0x60;
-        ipv6[4..6].copy_from_slice(&((packet.len() - 20) as u16).to_be_bytes());
-        ipv6[6] = 6;
-        ipv6[7] = 64;
-        ipv6[8..24].copy_from_slice(
-            &"2001:db8::1"
-                .parse::<std::net::Ipv6Addr>()
-                .unwrap()
-                .octets(),
-        );
-        let std::net::IpAddr::V6(address6) = endpoint6.ip() else {
-            unreachable!();
-        };
-        ipv6[24..40].copy_from_slice(&address6.octets());
-        ipv6.extend_from_slice(&packet[20..]);
-        assert!(plans.select(&ipv6).is_none());
-        let key6 = control::initial_tcp_plan_key(endpoint6, host.as_bytes()).unwrap();
-        let command =
-            control::encode_set_name(&key6, SHAPE_MODERN_TS, 6, &tls_plan_records([0x63; 16]))
-                .unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut command.as_slice()).unwrap())
-                .ok
-        );
-        assert_eq!(plans.select(&ipv6).map(|plan| plan.id), Some([0x63; 16]));
-        assert!(plans.select(&tcp_tls_packet(host)).is_none());
-        assert!(
-            plans
-                .select(&tcp_tls_packet_with_options("other.test", &options))
-                .is_none()
-        );
-        assert!(
-            plans
-                .select(&tcp_tls_packet_with_options(&key, &options))
-                .is_none()
-        );
-        let mut other = packet.clone();
-        other[19] = 3;
-        assert!(plans.select(&other).is_none());
-        other[19] = 2;
-        other[22..24].copy_from_slice(&8443_u16.to_be_bytes());
-        assert!(plans.select(&other).is_none());
-        assert!(
-            plans
-                .select_with_quic_host_at_hook_probe(&packet, None, None, true)
-                .is_none()
-        );
-        assert!(
-            plans
-                .select_with_quic_host_at_hook_probe(
-                    &packet,
-                    None,
-                    Some(crate::netlink::R2O_NF_INET_LOCAL_OUT),
-                    false,
-                )
-                .is_none()
-        );
-
-        let direct = |shape, identifier| {
-            let bytes =
-                control::encode_set_direct_initial_bypass(&key, shape, 4, Duration::from_secs(30))
-                    .unwrap();
-            let mut frame = control::read_frame(&mut bytes.as_slice()).unwrap();
-            frame.body.extend_from_slice(&[identifier; 16]);
-            frame
-        };
-        assert!(plans.handle(&direct(control::SHAPE_ECH_TS, 1)).ok);
-        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
-        assert!(plans.handle(&direct(SHAPE_MODERN_TS, 2)).ok);
-        assert!(plans.select(&packet).is_none());
-        assert_eq!(select_initial(&plans, &without_timestamp, true), None);
-        assert_eq!(plans.select(&ipv6).map(|plan| plan.id), Some([0x63; 16]));
-        let position = plans
-            .direct_initial
-            .position((&key, 6, 4, SHAPE_MODERN_TS))
-            .unwrap();
-        plans.direct_initial.0[position].1 = Instant::now();
-        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x61; 16]));
-        assert!(plans.handle(&direct(SHAPE_MODERN_TS, 3)).ok);
-
-        assert!(
-            plans
-                .handle(&set_name_shape(host, SHAPE_MODERN_TS, [0x62; 16]))
-                .ok
-        );
-        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some([0x62; 16]));
-        let applied = plans.applied_event_for_packet(&ipv6, 9).unwrap();
-        let delete = control::encode_delete_name_bound(&key6, 6, applied.binding).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut delete.as_slice()).unwrap())
-                .ok
-        );
-        assert!(plans.select(&ipv6).is_none());
-    }
-
-    #[test]
-    fn initial_ech_binding_matches_only_measured_endpoint_and_tcp_profile() {
-        let host = "example.test";
-        let endpoint = "198.51.100.2:443".parse().unwrap();
-        let key = control::initial_tcp_plan_key(endpoint, host.as_bytes()).unwrap();
-        let mut plans = NamePlans::default();
-        let id = [0x67; 16];
-        assert!(
-            plans
-                .handle(&set_name_shape(&key, control::SHAPE_ECH_TS, id))
-                .ok
-        );
-        let packet = tcp_tls_packet_with_ech(host, true);
-        let select = |packet: &[u8], timestamps| {
-            plans
-                .select_with_flow_context(
-                    packet,
-                    None,
-                    None,
-                    false,
-                    false,
-                    None,
-                    None,
-                    Some(timestamps),
-                )
-                .map(|selected| selected.plan().id)
-        };
-        assert_eq!(select(&packet, true), Some(id));
-        assert_eq!(select(&packet, false), None);
-        assert_eq!(select(&tcp_tls_packet(host), true), None);
-        let mut other = packet.clone();
-        other[19] = 3;
-        assert_eq!(select(&other, true), None);
-        other[19] = 2;
-        other[22..24].copy_from_slice(&8443_u16.to_be_bytes());
-        assert_eq!(select(&other, true), None);
-    }
-
-    #[test]
     fn measured_tls_endpoint_is_not_an_address_wide_rule() {
         use std::net::SocketAddr;
 
@@ -10651,19 +8446,6 @@ mod tests {
             let family = address.family();
             let source_port = 40_000;
             let mut plans = NamePlans::default();
-            for port in 41_000..41_000 + super::SMALL_CANDIDATE_TABLE as u16 {
-                assert!(
-                    plans
-                        .handle(&endpoint_tls_probe_frame(
-                            &endpoint.to_string(),
-                            family,
-                            port,
-                            [0x51; 16],
-                            [0x52; 16],
-                        ))
-                        .ok
-                );
-            }
             let ack = plans.handle(&endpoint_tls_probe_frame(
                 &endpoint.to_string(),
                 family,
@@ -10838,168 +8620,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_probe_port_preserves_family_address_and_trial() {
-        let address = super::Address::parse("198.51.100.2").unwrap();
-        let records = stream_input_tls_records();
-        let mut plans = NamePlans::default();
-        for (host, family, source_port, trial) in [
-            ("spare.example.com", 4, 41_997, 6),
-            ("spare.example.com", 4, 41_998, 7),
-            ("a.example.com", 4, 42_000, 3),
-            ("a.example.com", 6, 41_000, 4),
-            ("b.example.com", 4, 41_000, 1),
-            ("198.51.100.2:443", 4, 41_000, 2),
-            ("a.example.com", 4, 41_000, 5),
-        ] {
-            let frame = control::encode_set_name_probe(
-                host,
-                SHAPE_MODERN,
-                family,
-                source_port,
-                &records,
-                [trial; 16],
-            )
-            .unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut frame.as_slice()).unwrap())
-                    .ok
-            );
-        }
-        assert!(
-            plans
-                .find_target(None, None, 4, SHAPE_MODERN, 41_000)
-                .is_none()
-        );
-        assert!(
-            plans
-                .find_target(None, None, 6, SHAPE_MODERN, 41_000)
-                .is_some()
-        );
-        assert!(plans.has_tls_probe_at_endpoint(4, 41_000, address, 8443));
-        for (host, source_port, trial) in [
-            ("spare.example.com", 41_997, 6),
-            ("spare.example.com", 41_998, 7),
-            ("a.example.com", 41_000, 4),
-            ("a.example.com", 41_000, 5),
-            ("b.example.com", 41_000, 1),
-        ] {
-            let frame = control::encode_delete_name_probe_with_trial(
-                host,
-                SHAPE_MODERN,
-                4,
-                source_port,
-                Some([trial; 16]),
-            )
-            .unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut frame.as_slice()).unwrap())
-                    .ok
-            );
-            if host == "a.example.com" {
-                assert_eq!(
-                    plans
-                        .find_target(Some(host.as_bytes()), None, 4, SHAPE_MODERN, 41_000)
-                        .is_some(),
-                    trial != 5
-                );
-            }
-        }
-        assert!(!plans.has_tls_probe_on_port(4, 41_997));
-        assert!(!plans.has_tls_probe_on_port(4, 41_998));
-        assert!(
-            plans
-                .find_target(None, None, 4, SHAPE_MODERN, 41_000)
-                .is_none()
-        );
-        assert!(plans.has_tls_probe_at_endpoint(4, 41_000, address, 443));
-        assert!(!plans.has_tls_probe_at_endpoint(4, 41_000, address, 8443));
-        assert!(
-            plans
-                .find_target(Some(b"a.example.com"), None, 6, SHAPE_MODERN, 41_000)
-                .is_some()
-        );
-        assert!(
-            plans
-                .find_target(Some(b"a.example.com"), None, 4, SHAPE_MODERN, 42_000)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn endpoint_probe_selection_rejects_ambiguous_shapes_with_shared_plans() {
-        let endpoint = "198.51.100.2:443".parse::<std::net::SocketAddr>().unwrap();
-        let address = super::Address::new(endpoint.ip());
-        let records = stream_input_tls_records();
-        let mut plans = NamePlans::default();
-        for port in 41_000..41_128 {
-            let frame = control::encode_set_name_probe(
-                &endpoint.to_string(),
-                SHAPE_MODERN,
-                4,
-                port,
-                &records,
-                [1; 16],
-            )
-            .unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut frame.as_slice()).unwrap())
-                    .ok
-            );
-        }
-        let port = 41_000;
-        assert!(
-            plans
-                .find_tcp_endpoint_probe(address, 4, 0, port, 443, true)
-                .is_some()
-        );
-        let frame =
-            control::encode_set_name_probe(&endpoint.to_string(), 0, 4, port, &records, [2; 16])
-                .unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut frame.as_slice()).unwrap())
-                .ok
-        );
-        assert!(
-            plans
-                .find_tcp_endpoint_probe(address, 4, 0, port, 443, true)
-                .is_none()
-        );
-        let selected = plans
-            .find_tcp_endpoint_probe(address, 4, 0, port, 443, false)
-            .unwrap();
-        let binding = selected.binding().unwrap();
-        assert_eq!(binding.trial_id, [1; 16]);
-        let original = plans
-            .probes
-            .entries
-            .iter()
-            .map(|entry| &entry.probe)
-            .find(|probe| probe.generation == binding.generation)
-            .unwrap();
-        let any = plans
-            .probes
-            .entries
-            .iter()
-            .map(|entry| &entry.probe)
-            .find(|probe| probe.trial_id == [2; 16])
-            .unwrap();
-        assert_ne!(original.generation, any.generation);
-        assert!(std::sync::Arc::ptr_eq(&original.plan, &any.plan));
-
-        assert_eq!(
-            plans.find_target(None, Some(address), 4, SHAPE_MODERN, port),
-            None
-        );
-        assert!(plans.probes.entries.capacity() > 64);
-        plans.clear_probes();
-        assert_eq!(plans.probes.entries.capacity(), 0);
-    }
-
-    #[test]
     fn endpoint_tls_probe_is_fallback_and_name_plan_wins() {
         let mut plans = NamePlans::default();
         for (key, family) in [
@@ -11097,8 +8717,8 @@ mod tests {
                 shape: SHAPE_HTTP,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -11116,7 +8736,7 @@ mod tests {
                 source_port: 40_000,
             },
             ProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x44; 16],
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
@@ -11168,7 +8788,7 @@ mod tests {
         plans.probes.insert(
             key.clone(),
             ProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [2; 16],
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -11187,7 +8807,7 @@ mod tests {
         let old = plans.handle(&command);
         assert_eq!(old.trial_id, Some([1; 16]));
         assert!(old.ok);
-        assert_eq!(plans.probes.get(&key).unwrap().trial_id, [2; 16]);
+        assert_eq!(plans.probes[&key].trial_id, [2; 16]);
 
         let trial_offset = command.body.len() - 16;
         command.body[trial_offset..].fill(2);
@@ -11210,7 +8830,7 @@ mod tests {
                 source_port: 40_000,
             },
             ProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x33; 16],
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
@@ -11224,34 +8844,34 @@ mod tests {
     fn prune_expired_probes_matches_lazy_probe_drop() {
         let now = Instant::now();
         let mut plans = NamePlans::default();
-        plans.insert_addr_probe(
+        plans.addr_probes.insert(
             [0x11; control::KEY_LEN],
             AddrProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x21; 16],
                 generation: 1,
                 expires: now - Duration::from_millis(1),
                 dns: None,
             },
         );
-        plans.insert_addr_probe(
+        plans.addr_probes.insert(
             [0x12; control::KEY_LEN],
             AddrProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x22; 16],
                 generation: 2,
                 expires: now + Duration::from_secs(1),
                 dns: None,
             },
         );
-        plans.insert_voice_addr_probe(
+        plans.voice_addr_probes.insert(
             VoiceProbeKey {
                 client: Ipv4Addr::new(192, 0, 2, 1),
                 server: Ipv4Addr::new(198, 51, 100, 2),
                 server_port: 443,
             },
             VoiceProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x23; 16],
                 generation: 3,
                 expires: now - Duration::from_millis(1),
@@ -11265,75 +8885,27 @@ mod tests {
     }
 
     #[test]
-    fn flow_probe_expiry_respects_refresh_and_releases_storage() {
-        let now = Instant::now();
-        let early = now + Duration::from_secs(1);
-        let late = now + Duration::from_secs(2);
-        let mut plans = NamePlans::default();
-        let plan = plans.share_plan(Plan::default());
-        for i in 0..128u16 {
-            let mut key = [0; control::KEY_LEN];
-            key[..2].copy_from_slice(&i.to_be_bytes());
-            plans.insert_addr_probe(
-                key,
-                AddrProbePlan {
-                    plan: plan.clone(),
-                    trial_id: [1; 16],
-                    generation: u64::from(i) + 1,
-                    expires: early,
-                    dns: None,
-                },
-            );
-        }
-        plans.insert_addr_probe(
-            [0; control::KEY_LEN],
-            AddrProbePlan {
-                plan,
-                trial_id: [1; 16],
-                generation: 129,
-                expires: late,
-                dns: None,
-            },
-        );
-        assert!(plans.addr_probes.capacity() > 64);
-        plans.prune_expired_probes(now);
-        assert_eq!(plans.flow_probe_count(), 128);
-        assert_eq!(plans.revision(), 0);
-        plans.prune_expired_probes(early);
-        assert_eq!(plans.flow_probe_count(), 1);
-        assert_eq!(plans.addr_probe_expiry, Some(late));
-        assert_eq!(plans.revision(), 1);
-        plans.prune_expired_probes(early);
-        assert_eq!(plans.revision(), 1);
-        plans.prune_expired_probes(late);
-        assert_eq!(plans.flow_probe_count(), 0);
-        assert_eq!(plans.addr_probe_expiry, None);
-        assert_eq!(plans.addr_probes.capacity(), 0);
-        assert_eq!(plans.revision(), 2);
-    }
-
-    #[test]
     fn probe_count_counts_addr_and_voice_probes() {
         let now = std::time::Instant::now();
         let mut plans = NamePlans::default();
-        plans.insert_addr_probe(
+        plans.addr_probes.insert(
             [0x11; control::KEY_LEN],
             AddrProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x21; 16],
                 generation: 1,
                 expires: now,
                 dns: None,
             },
         );
-        plans.insert_voice_addr_probe(
+        plans.voice_addr_probes.insert(
             VoiceProbeKey {
                 client: Ipv4Addr::new(192, 0, 2, 1),
                 server: Ipv4Addr::new(198, 51, 100, 2),
                 server_port: 443,
             },
             VoiceProbePlan {
-                plan: Plan::default().into(),
+                plan: Plan::default(),
                 trial_id: [0x22; 16],
                 generation: 2,
                 expires: now,
@@ -11655,8 +9227,8 @@ mod tests {
         assert_eq!(server.sent_events(), 2);
         assert_eq!(control::read_frame(&mut client).unwrap().kind, EVENT_HELLO);
 
-        // При переполнении очереди целый кадр учитывается как потерянный
-        // и не попадает в счётчик отправленных событий.
+        // C `d2k_ctl_event` при нехватке места теряет кадр целиком и
+        // увеличивает dropped, но не sent.
         server.output_bytes = super::MAX_CONTROL_OUTPUT;
         server.send_event(EVENT_HELLO, &[4]).unwrap();
         assert_eq!(server.sent_events(), 2);
@@ -11882,8 +9454,8 @@ mod tests {
                     port: 0,
                 },
                 InstalledPlan {
-                    scope: (),
-                    plan: Plan::default().into(),
+                    dns_query_len: 0,
+                    plan: Plan::default(),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
                 },
@@ -11907,79 +9479,6 @@ mod tests {
     }
 
     #[test]
-    fn applied_events_use_installed_shape_and_generation_for_shared_plan_id() {
-        let mut plans = NamePlans::default();
-        let id = [0x73; 16];
-        assert!(
-            plans
-                .handle(&set_name_shape("a.example", SHAPE_MODERN, id))
-                .ok
-        );
-        assert!(
-            plans
-                .handle(&set_name_shape("b.example", SHAPE_GRANDFATHER, id))
-                .ok
-        );
-        let first = plans
-            .applied_event_for_packet(&tcp_tls_packet("a.example"), 1)
-            .unwrap();
-        let packet = tcp_tls_packet("b.example");
-        let selected = plans
-            .select_bound_plan_at_hook_probe(&packet, None, None, false)
-            .unwrap();
-        assert!(std::ptr::eq(
-            plans.select(&tcp_tls_packet("a.example")).unwrap(),
-            selected.plan(),
-        ));
-        let second = plans.applied_event_for_plan(&packet, 2, selected).unwrap();
-        assert_eq!(second.plan_id, first.plan_id);
-        assert_eq!(first.binding.shape, SHAPE_MODERN);
-        assert_eq!(second.binding.shape, SHAPE_GRANDFATHER);
-        assert_eq!(second.binding.generation, first.binding.generation + 1);
-        assert!(
-            NamePlans::default()
-                .applied_event_for_plan(&packet, 2, selected)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn replacing_an_identical_id_with_a_different_plan_keeps_other_bindings() {
-        let mut plans = NamePlans::default();
-        let set_with_pace = |host, pace| {
-            let mut records = plan_header(0, 3);
-            records.extend_from_slice(&tls_plan_records([0; 16])[12..]);
-            records.extend_from_slice(&[0x01, 0x05, 0, 4, 0, 0, 0, pace]);
-            let command = control::encode_set_name(host, SHAPE_MODERN, 4, &records).unwrap();
-            control::read_frame(&mut std::io::Cursor::new(command)).unwrap()
-        };
-        let a = set_with_pace("a.example", 0);
-        let b = set_with_pace("b.example", 0);
-        assert!(plans.handle(&a).ok);
-        assert!(plans.handle(&b).ok);
-        let records_start = 1 + "a.example".len() + 2;
-        let wire = &a.body[records_start..];
-        assert!(plans.cached_plan_wire(wire).is_some());
-
-        let different = set_with_pace("a.example", 7);
-        assert!(plans.handle(&different).ok);
-
-        let a = plans.select(&tcp_tls_packet("a.example")).unwrap();
-        let b = plans.select(&tcp_tls_packet("b.example")).unwrap();
-        assert_eq!(a.id, b.id);
-        assert_eq!((a.pace_us, b.pace_us), (7, 0));
-        assert!(plans.delete_name_all("a.example"));
-        assert!(plans.delete_name_all("b.example"));
-        assert!(
-            plans
-                .recent_plans
-                .iter()
-                .all(|plan| plan.strong_count() == 0)
-        );
-        assert!(plans.cached_plan_wire(wire).is_none());
-    }
-
-    #[test]
     fn find_addr_modern_shape_for_ech_covers_no_ts_and_ts() {
         let address = super::Address::new(super::IpAddr::V4(super::Ipv4Addr::new(198, 51, 100, 2)));
         let mut plans = NamePlans::default();
@@ -11994,8 +9493,8 @@ mod tests {
                     port: 0,
                 },
                 InstalledPlan {
-                    scope: (),
-                    plan: Plan::default().into(),
+                    dns_query_len: 0,
+                    plan: Plan::default(),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
                 },
@@ -12050,7 +9549,7 @@ mod tests {
         assert!(!ack.ok, "чужой транспорт плана должен быть отвергнут");
     }
 
-    fn stream_input_tls_records() -> Vec<u8> {
+    fn stream_input_tls_plan() -> Plan {
         let mut bytes = plan_header(5, 4);
         bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
         bytes.extend_from_slice(&[0; 16]);
@@ -12059,146 +9558,7 @@ mod tests {
             0x01, 0x09, 0x00, 0x01, 0x01, // wire detect-tcp-v1
             0x01, 0x06, 0x00, 0x0c, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
-        bytes
-    }
-
-    fn stream_input_tls_plan() -> Plan {
-        Plan::parse_wire(&stream_input_tls_records()).unwrap()
-    }
-
-    #[test]
-    fn borrowed_plan_name_preserves_dns_name_validation() {
-        let mut lowercase = [0; super::MAX_PLAN_NAME_BYTES];
-        let host = b"site-1.example.";
-        let normalized = super::canonical_name_view(host, &mut lowercase).unwrap();
-        assert_eq!(normalized, "site-1.example");
-        assert_eq!(normalized.as_ptr(), host.as_ptr());
-        assert_eq!(
-            super::canonical_name_view(b"SiTE-1.Example.", &mut lowercase),
-            Some("site-1.example"),
-        );
-        for invalid in [
-            b"one-label".as_slice(),
-            b"127.0.0.1",
-            b"a..b",
-            b".a.b",
-            b"a.b..",
-            b"a.-b",
-            b"a.b-.",
-            b"a.\xc0",
-        ] {
-            assert_eq!(super::canonical_name_view(invalid, &mut lowercase), None);
-        }
-        let longest = [63, 63, 63, 61].map(|length| "x".repeat(length)).join(".");
-        assert_eq!(
-            super::canonical_name_view(longest.as_bytes(), &mut lowercase),
-            Some(longest.as_str()),
-        );
-        assert_eq!(
-            super::canonical_name_view(format!("{longest}.").as_bytes(), &mut lowercase),
-            None,
-        );
-        assert_eq!(
-            super::canonical_name_view(
-                format!("{}.test", "x".repeat(64)).as_bytes(),
-                &mut lowercase
-            ),
-            None,
-        );
-    }
-
-    #[test]
-    fn named_plan_group_keeps_family_shape_and_releases_secondary_storage() {
-        let mut plans = NamePlans::default();
-        let host = "mixed.example";
-        for (family, shape, id) in [
-            (6, SHAPE_MODERN, 3),
-            (4, control::SHAPE_ECH_TS, 2),
-            (4, SHAPE_MODERN, 1),
-            (4, control::SHAPE_ECH_TS, 4),
-        ] {
-            let request =
-                control::encode_set_name(host, shape, family, &tls_plan_records([id; 16])).unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut request.as_slice()).unwrap())
-                    .ok
-            );
-        }
-
-        assert_eq!(plans.plans.len(), 3);
-        assert_eq!(plans.plans.by_name.len(), 1);
-        assert_eq!(
-            plans
-                .find_target(Some(b"MIXED.EXAMPLE."), None, 4, control::SHAPE_ECH_TS, 0)
-                .map(|plan| plan.id),
-            Some([4; 16]),
-        );
-        assert!(plans.has_ech_target(Some(host.as_bytes()), None, 4, 0));
-        assert!(!plans.has_ech_target(Some(host.as_bytes()), None, 6, 0));
-        assert!(plans.delete_name_family_all("MIXED.EXAMPLE.", 4));
-        assert!(matches!(
-            plans.plans.by_name.get(host),
-            Some(super::PlanGroup::One(_))
-        ));
-        assert_eq!(
-            plans
-                .find_target(Some(host.as_bytes()), None, 6, SHAPE_MODERN, 0)
-                .map(|plan| plan.id),
-            Some([3; 16]),
-        );
-        assert!(
-            plans
-                .find_target(Some(host.as_bytes()), None, 4, SHAPE_MODERN, 0)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn candidate_results_follow_catalog_shape_and_family_changes() {
-        let mut plans = NamePlans::default();
-        let records = stream_input_tls_records();
-        for i in 0..=super::SMALL_CANDIDATE_TABLE {
-            let host = format!("candidate{i}.example");
-            let command = control::encode_set_name(&host, SHAPE_MODERN, 4, &records).unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut command.as_slice()).unwrap())
-                    .ok
-            );
-        }
-        assert!(plans.has_tls_candidate(4));
-        assert!(!plans.has_tls_candidate(6));
-        assert!(!plans.has_http_candidate(4, 0));
-        assert!(!plans.has_quic_candidate(4));
-        assert!(plans.has_tls_candidate_target(Some(b"candidate0.example"), None, 4, 0));
-        assert!(!plans.has_tls_candidate_target(Some(b"candidate0.example"), None, 6, 0));
-
-        let host = "new-shape.example";
-        let command = control::encode_set_name(host, control::SHAPE_ECH_TS, 6, &records).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut command.as_slice()).unwrap())
-                .ok
-        );
-        assert!(plans.has_tls_candidate(6));
-        assert!(plans.has_tls_candidate_target(Some(host.as_bytes()), None, 6, 0));
-        assert!(plans.delete_name_family_all(host, 6));
-        assert!(!plans.has_tls_candidate(6));
-        assert!(!plans.has_tls_candidate_target(Some(host.as_bytes()), None, 6, 0));
-
-        assert!(plans.handle(&set_quic_name("quic.example")).ok);
-        assert!(plans.has_quic_candidate(4));
-        assert!(
-            plans
-                .handle(&Frame {
-                    kind: control::COMMAND_CLEAR,
-                    body: Vec::new()
-                })
-                .ok
-        );
-        assert!(!plans.has_tls_candidate(4));
-        assert!(!plans.has_quic_candidate(4));
+        Plan::parse_wire(&bytes).unwrap()
     }
 
     #[test]
@@ -12212,8 +9572,8 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                scope: (),
-                plan: plan.clone().into(),
+                dns_query_len: 0,
+                plan: plan.clone(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12221,32 +9581,27 @@ mod tests {
         assert!(plans.has_tls_candidate_target(Some(b"hold.example"), None, 4, 0));
         assert!(!plans.has_tls_candidate_target(Some(b"other.example"), None, 4, 0));
 
-        plans.suffix_plans.put(
-            super::DomainSlot::Add(0),
-            super::DomainAreaKey {
-                name: "hold.example".into(),
+        plans.suffix_plans.insert(
+            super::SuffixPlanKey {
+                suffix: "hold.example".into(),
                 transport: 6,
                 family: 4,
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                scope: (),
-                plan: plan.clone().into(),
+                dns_query_len: 0,
+                plan: plan.clone(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },
         );
         assert!(plans.has_tls_candidate_target(Some(b"sub.hold.example"), None, 4, 0));
-        plans.domain_bypasses.put(
-            super::DomainSlot::Add(0),
-            super::DomainAreaKey {
-                name: "sub.hold.example".into(),
-                transport: 6,
-                family: 4,
-                shape: r2o_core::control::SHAPE_MODERN,
-            },
-            (),
-        );
+        plans.domain_bypasses.insert(super::DomainBypassKey {
+            name: "sub.hold.example".into(),
+            transport: 6,
+            family: 4,
+            shape: r2o_core::control::SHAPE_MODERN,
+        });
         assert!(!plans.has_tls_candidate_target(Some(b"sub.hold.example"), None, 4, 0));
 
         let address =
@@ -12258,8 +9613,8 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: plan.into(),
+                dns_query_len: 0,
+                plan,
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12286,8 +9641,8 @@ mod tests {
                     port: 0,
                 },
                 InstalledPlan {
-                    scope: (),
-                    plan: stream_input_tls_plan().into(),
+                    dns_query_len: 0,
+                    plan: stream_input_tls_plan(),
                     generation: 1,
                     last_used: std::cell::Cell::new(0),
                 },
@@ -12339,8 +9694,8 @@ mod tests {
                 shape: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12368,12 +9723,11 @@ mod tests {
                 shape: SHAPE_LEGACY,
             },
             InstalledPlan {
-                scope: (),
+                dns_query_len: 0,
                 plan: Plan {
                     id: [0xE1; 16],
                     ..Plan::default()
-                }
-                .into(),
+                },
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12403,8 +9757,7 @@ mod tests {
                 plan: Plan {
                     id: [0xE2; 16],
                     ..Plan::default()
-                }
-                .into(),
+                },
                 trial_id: [1; 16],
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
@@ -12436,12 +9789,11 @@ mod tests {
                 shape: SHAPE_QUIC,
             },
             InstalledPlan {
-                scope: (),
+                dns_query_len: 0,
                 plan: Plan {
                     id: [0xE3; 16],
                     ..Plan::default()
-                }
-                .into(),
+                },
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12463,12 +9815,11 @@ mod tests {
                 shape: SHAPE_MODERN,
             },
             InstalledPlan {
-                scope: (),
+                dns_query_len: 0,
                 plan: Plan {
                     id: [0xE4; 16],
                     ..Plan::default()
-                }
-                .into(),
+                },
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12480,12 +9831,11 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
+                dns_query_len: 0,
                 plan: Plan {
                     id: [0xE5; 16],
                     ..Plan::default()
-                }
-                .into(),
+                },
                 generation: 5,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12521,8 +9871,8 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12544,8 +9894,8 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12567,8 +9917,8 @@ mod tests {
                 shape: r2o_core::control::SHAPE_VOICE,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12590,8 +9940,8 @@ mod tests {
                 shape: r2o_core::control::SHAPE_LEGACY,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12613,163 +9963,14 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 5,
                 last_used: std::cell::Cell::new(0),
             },
         );
         addr_only.note_shape_miss(None, address, 4, r2o_core::control::SHAPE_VOICE);
         assert_eq!(addr_only.shape_misses.get(), 1);
-    }
-
-    #[test]
-    fn address_groups_preserve_exact_port_shape_and_family() {
-        let address = super::Address::parse("198.51.100.2").unwrap();
-        let ipv6 = super::Address::parse("::ffff:198.51.100.2").unwrap();
-        let tcp = stream_input_tls_records();
-        let mut plans = NamePlans::with_capacity(4);
-        for (addr, shape, port) in [
-            (address, SHAPE_MODERN, 0),
-            (address, control::SHAPE_ECH_TS, 8443),
-            (ipv6, SHAPE_MODERN, 443),
-            (address, SHAPE_MODERN, 443),
-        ] {
-            let frame = if port == 0 {
-                control::encode_set_addr(addr.as_ip_addr(), shape, &tcp)
-            } else {
-                control::encode_set_endpoint(
-                    std::net::SocketAddr::new(addr.as_ip_addr(), port),
-                    shape,
-                    &tcp,
-                )
-            }
-            .unwrap();
-            assert!(
-                plans
-                    .handle(&control::read_frame(&mut frame.as_slice()).unwrap())
-                    .ok
-            );
-        }
-        assert_eq!(plans.addr_plans.len(), 4);
-        assert_eq!(plans.addr_plans.for_address(address).len(), 3);
-        assert!(plans.endpoint_entry(address, SHAPE_MODERN, 8443).is_none());
-        assert!(plans.has_tls_candidate_target_endpoint(None, Some(address), 4, 0, 6443));
-        assert!(!plans.has_tls_candidate_target_endpoint(None, Some(ipv6), 4, 0, 443));
-        let before = plans
-            .endpoint_entry(address, SHAPE_MODERN, 443)
-            .unwrap()
-            .generation;
-        let ipv6_generation = plans
-            .endpoint_entry(ipv6, SHAPE_MODERN, 443)
-            .unwrap()
-            .generation;
-
-        let endpoint = std::net::SocketAddr::new(address.as_ip_addr(), 443);
-        let frame = control::encode_set_endpoint(endpoint, SHAPE_MODERN, &tcp).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut frame.as_slice()).unwrap())
-                .ok
-        );
-        assert_eq!(plans.addr_plans.len(), 4);
-        assert!(
-            plans
-                .endpoint_entry(address, SHAPE_MODERN, 443)
-                .unwrap()
-                .generation
-                > before
-        );
-
-        let delete = control::encode_delete_endpoint(endpoint, SHAPE_MODERN).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut delete.as_slice()).unwrap())
-                .ok
-        );
-        let delete = control::encode_delete_addr(address.as_ip_addr(), SHAPE_MODERN).unwrap();
-        assert!(
-            plans
-                .handle(&control::read_frame(&mut delete.as_slice()).unwrap())
-                .ok
-        );
-        assert!(matches!(
-            plans.addr_plans.by_address.get(&address),
-            Some(super::AddrPlanGroup::One(_))
-        ));
-        assert!(plans.find_addr_any(address).is_none());
-        let missed = plans.r2o_shape_misses();
-        assert!(
-            plans
-                .find_target(None, Some(address), 4, SHAPE_MODERN, 0)
-                .is_none()
-        );
-        assert_eq!(plans.r2o_shape_misses(), missed + 1);
-        assert!(plans.delete_addr_family_all(address));
-        assert!(
-            plans
-                .find_target(None, Some(address), 4, SHAPE_MODERN, 0)
-                .is_none()
-        );
-        assert_eq!(plans.r2o_shape_misses(), missed + 1);
-        assert_eq!(plans.addr_plans.len(), 1);
-        assert_eq!(
-            plans
-                .endpoint_entry(ipv6, SHAPE_MODERN, 443)
-                .unwrap()
-                .generation,
-            ipv6_generation
-        );
-    }
-
-    #[test]
-    fn installed_plan_metadata_fits_the_catalog_tables() {
-        use std::{cell::Cell, mem::size_of, sync::Arc};
-
-        #[allow(dead_code)]
-        struct PreviousInstalledPlan {
-            dns_query_len: u16,
-            plan: Arc<Plan>,
-            generation: u64,
-            last_used: Cell<u64>,
-        }
-        #[allow(dead_code)]
-        struct PreviousNamedPlan {
-            family: u8,
-            shape: u8,
-            installed: super::AddrInstalledPlan,
-        }
-        assert!(size_of::<super::NamedPlan>() < size_of::<PreviousNamedPlan>());
-        assert_eq!(
-            size_of::<super::AddrInstalledPlan>(),
-            size_of::<PreviousInstalledPlan>()
-        );
-        assert!(size_of::<InstalledPlan>() <= size_of::<super::AddrInstalledPlan>());
-        assert!(
-            size_of::<(super::Address, super::AddrPlanGroup)>()
-                <= size_of::<(super::AddrPlanKey, PreviousInstalledPlan)>()
-        );
-        for transport in [6, 17] {
-            let shape = control::dns_endpoint_shape(transport).unwrap();
-            let key = super::AddrPlanKey {
-                address: super::Address::parse("198.51.100.2").unwrap(),
-                shape,
-                port: 53,
-            };
-            let minimum = super::AddrPlanMeta::dns_wire_min(transport);
-            let legacy =
-                super::AddrPlanMeta::new(super::AddrPlanKey { port: 0, ..key }, 0).unwrap();
-            assert_eq!(legacy.dns_wire_len(transport), 0);
-            assert!(super::AddrPlanMeta::new(key, (minimum - 1) as u16).is_none());
-            assert!(super::AddrPlanMeta::new(key, (minimum + 256) as u16).is_none());
-            for len in minimum..=minimum + 255 {
-                assert!(r2o_core::dns_probe::is_dns_probe_wire_length(
-                    len, transport
-                ));
-                let metadata = super::AddrPlanMeta::new(key, len as u16).unwrap();
-                assert_eq!(metadata.dns_wire_len(transport), len);
-            }
-        }
     }
 
     #[test]
@@ -12784,8 +9985,8 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12807,8 +10008,8 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12841,32 +10042,27 @@ mod tests {
         assert!(plans.set_addr_shaped_legacy(address, 4, r2o_core::control::SHAPE_ECH_NO_TS, tcp,));
         assert!(plans.has_ech_target(None, Some(address), 4, 0));
 
-        plans.suffix_plans.put(
-            super::DomainSlot::Add(0),
-            super::DomainAreaKey {
-                name: "bypass.example".into(),
+        plans.suffix_plans.insert(
+            super::SuffixPlanKey {
+                suffix: "bypass.example".into(),
                 transport: 6,
                 family: 4,
                 shape: r2o_core::control::SHAPE_ECH_TS,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 4,
                 last_used: std::cell::Cell::new(0),
             },
         );
         assert!(plans.has_ech_target(Some(b"bypass.example"), None, 4, 0));
-        plans.domain_bypasses.put(
-            super::DomainSlot::Add(0),
-            super::DomainAreaKey {
-                name: "bypass.example".into(),
-                transport: 6,
-                family: 4,
-                shape: r2o_core::control::SHAPE_ECH_TS,
-            },
-            (),
-        );
+        plans.domain_bypasses.insert(super::DomainBypassKey {
+            name: "bypass.example".into(),
+            transport: 6,
+            family: 4,
+            shape: r2o_core::control::SHAPE_ECH_TS,
+        });
         assert!(!plans.has_ech_target(Some(b"bypass.example"), None, 4, 0));
     }
 
@@ -12893,14 +10089,11 @@ mod tests {
         );
         assert_eq!(plans.plans.len(), 1);
         assert_eq!(
-            plans
-                .plans
-                .get(&NamePlanKey {
-                    host: "grand.example".into(),
-                    family: 4,
-                    shape: r2o_core::control::SHAPE_MODERN,
-                })
-                .unwrap()
+            plans.plans[&NamePlanKey {
+                host: "grand.example".into(),
+                family: 4,
+                shape: r2o_core::control::SHAPE_MODERN,
+            }]
                 .plan
                 .id,
             [0x82; 16]
@@ -12918,8 +10111,8 @@ mod tests {
                 shape: r2o_core::control::SHAPE_HTTP,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 3,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12982,8 +10175,8 @@ mod tests {
                 port: 0,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 1,
                 last_used: std::cell::Cell::new(0),
             },
@@ -12995,8 +10188,8 @@ mod tests {
                 shape: r2o_core::control::SHAPE_MODERN,
             },
             InstalledPlan {
-                scope: (),
-                plan: Plan::default().into(),
+                dns_query_len: 0,
+                plan: Plan::default(),
                 generation: 2,
                 last_used: std::cell::Cell::new(0),
             },

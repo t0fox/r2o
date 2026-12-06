@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/r2o-telegram", "crates/r2o-core", "crates/r2o-http2", "crates/r2o-datapath", "crates/r2o-controller", "crates/r2o-panel", "crates/r2o-manager"]
+members = ["crates/r2o-telegram", "crates/r2o-core", "crates/r2o-datapath", "crates/r2o-controller", "crates/r2o-panel", "crates/r2o-manager"]
 resolver = "3"
 
 [workspace.package]
@@ -17,14 +17,12 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# Обработка пакетов и общие парсеры остаются оптимизированы на скорость.
 [profile.release.package.r2o-datapath]
-opt-level = 2
+opt-level = 3
 
 [profile.release.package.r2o-core]
 opt-level = 3
-
-[profile.dev.package.ring]
-opt-level = 2
 
 [profile.dev.package.zopfli]
 opt-level = 3
@@ -35,6 +33,3 @@ opt-level = 3
 [profile.panel-compact]
 inherits = "release"
 opt-level = "s"
-
-[profile.panel-compact.package.r2o-core]
-opt-level = "z"

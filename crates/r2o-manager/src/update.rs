@@ -6,7 +6,7 @@ mod scheduler;
 pub use lifecycle::{
     compact_install_rollback, recover_router_update, run_router_update, watch_router_update,
 };
-pub use scheduler::{run_update_schedule, run_update_schedule_command};
+pub use scheduler::run_update_schedule;
 
 use crate::install::activate_previous_release;
 use crate::{
@@ -339,7 +339,6 @@ fn stage_update_in(
         state["current"] = json!(slots.current);
         state["previous"] = json!(slots.previous);
     }
-    let mut compact_available = true;
     if let Some(cached) = resume::complete(root, architecture, release) {
         state["last_release"] = json!(cached.manifest.release_id);
         if read_cancel(root)? {
@@ -365,13 +364,7 @@ fn stage_update_in(
         if !slots.as_ref().is_some_and(|installed| {
             installed.previous.as_deref() == Some(cached.manifest.release_id.as_str())
         }) {
-            match stage_verified_download(root, architecture, state, &cached) {
-                Ok(()) => return Ok(StagedOutcome::Staged(cached.manifest)),
-                Err(UpdateError::Install(crate::InstallError::CompactAppletLink(_))) => {
-                    compact_available = false;
-                }
-                Err(error) => return Err(error),
-            }
+            return stage_verified_download(root, architecture, state, cached);
         }
     }
     let catalog = catalog::fetch(work, root, architecture, source)?;
@@ -430,91 +423,17 @@ fn stage_update_in(
         )?;
         return Ok(StagedOutcome::Staged(manifest));
     }
-    use crate::install::ReleaseAssetKind;
-    let asset_key = [
-        ReleaseAssetKind::CompactWithManager,
-        ReleaseAssetKind::Compact,
-    ]
-    .into_iter()
-    .filter(|_| compact_available)
-    .map(|kind| kind.key(architecture))
-    .find(|key| manifest.assets.contains_key(key))
-    .filter(|_| supports_hard_links(work))
-    .unwrap_or_else(|| architecture.to_owned());
-    resume::save(root, &asset_key, &manifest_bytes, &signature)?;
-    let archive_path =
-        download_release_archive(root, state, &routes, metadata_source, &manifest, &asset_key)?;
-    let mut download = resume::VerifiedDownload {
-        manifest,
-        manifest_bytes,
-        signature,
-        archive_path,
-        asset_key,
-    };
-    match stage_verified_download(root, architecture, state, &download) {
-        Err(UpdateError::Install(crate::InstallError::CompactAppletLink(_))) => {
-            if read_cancel(root)? {
-                return Err(cancelled());
-            }
-            download.asset_key = architecture.to_owned();
-            resume::save(
-                root,
-                architecture,
-                &download.manifest_bytes,
-                &download.signature,
-            )?;
-            download.archive_path = download_release_archive(
-                root,
-                state,
-                &routes,
-                metadata_source,
-                &download.manifest,
-                architecture,
-            )?;
-            stage_verified_download(root, architecture, state, &download)?;
-        }
-        result => result?,
-    }
-    Ok(StagedOutcome::Staged(download.manifest))
-}
-
-fn supports_hard_links(work: &Path) -> bool {
-    let source = work.join("link-probe");
-    let link = work.join("link-probe-target");
-    if OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&source)
-        .is_err()
-    {
-        return false;
-    }
-    let linked = fs::hard_link(&source, &link).is_ok();
-    let _ = fs::remove_file(source);
-    if linked {
-        let _ = fs::remove_file(link);
-    }
-    linked
-}
-
-fn download_release_archive(
-    root: &Path,
-    state: &mut Value,
-    routes: &[mirrors::Route],
-    metadata_source: &mirrors::Route,
-    manifest: &crate::ReleaseManifest,
-    asset_key: &str,
-) -> Result<PathBuf, UpdateError> {
     let url = format!(
-        "{DOWNLOAD_URL}/{}/r2o-{asset_key}.tar.gz",
+        "{DOWNLOAD_URL}/{}/r2o-{architecture}.tar.gz",
         manifest.release_id
     );
-    let asset = &manifest.assets[asset_key];
+    let asset = &manifest.assets[architecture];
     let mut archive_path = mirrors::cache_path(root, asset)?;
+    resume::save(root, architecture, &manifest_bytes, &signature)?;
     state["phase"] = json!("download");
     write_state(root, state)?;
     if let Err(error) = mirrors::archive(
-        routes,
+        &routes,
         &url,
         &archive_path,
         asset,
@@ -535,7 +454,7 @@ fn download_release_archive(
         }
         archive_path = disk;
         mirrors::archive(
-            routes,
+            &routes,
             &url,
             &archive_path,
             asset,
@@ -544,25 +463,34 @@ fn download_release_archive(
             metadata_source,
         )?;
     }
-    Ok(archive_path)
+    stage_verified_download(
+        root,
+        architecture,
+        state,
+        resume::VerifiedDownload {
+            manifest,
+            manifest_bytes,
+            signature,
+            archive_path,
+        },
+    )
 }
 
 fn stage_verified_download(
     root: &Path,
     architecture: &str,
     state: &mut Value,
-    download: &resume::VerifiedDownload,
-) -> Result<(), UpdateError> {
+    download: resume::VerifiedDownload,
+) -> Result<StagedOutcome, UpdateError> {
     let resume::VerifiedDownload {
         manifest,
         manifest_bytes,
         signature,
         archive_path,
-        asset_key,
     } = download;
     let public_key = decode_public_key(PUBLIC_KEY)?;
     state["phase"] = json!("verify");
-    if mirrors::is_ram_cache(root, archive_path) {
+    if mirrors::is_ram_cache(root, &archive_path) {
         let memory = crate::space::memory();
         if !memory.is_some_and(|memory| memory.archive_fits(0)) {
             let available = memory.map(|memory| memory.available);
@@ -581,12 +509,11 @@ fn stage_verified_download(
     write_state(root, state)?;
     let prepared = crate::install::prepare_download(
         root,
-        archive_path,
-        manifest_bytes,
-        signature,
+        &archive_path,
+        &manifest_bytes,
+        &signature,
         &public_key,
         architecture,
-        asset_key,
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -596,7 +523,6 @@ fn stage_verified_download(
                 crate::InstallError::Verification(_)
                     | crate::InstallError::InvalidArchive(_)
                     | crate::InstallError::InvalidArchitecture
-                    | crate::InstallError::CompactAppletLink(_)
             ) {
                 resume::discard(root, &manifest.release_id);
             }
@@ -640,7 +566,7 @@ fn stage_verified_download(
         prepared.discard();
         return Err(error);
     }
-    Ok(())
+    Ok(StagedOutcome::Staged(manifest))
 }
 
 /// Активировать подготовленный выпуск после остановки runtime.

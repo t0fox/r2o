@@ -270,7 +270,7 @@ impl Outcomes {
             if !box_record.bindings.iter().any(|binding| {
                 binding.enabled
                     && binding.level >= 3
-                    && binding.recheck.since().is_none()
+                    && binding.recheck_since.is_none()
                     && binding.kind == "name"
                     && binding.target == target.host
                     && binding.family == target.family
@@ -403,14 +403,14 @@ mod tests {
         let catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![Plan {
-                    id: id.clone().into(),
+                    id: id.clone(),
                     text: TEXT.into(),
                     enabled: true,
                     ..Default::default()
                 }],
                 bindings: vec![Binding {
-                    target: (&target.host).into(),
-                    plan_id: id.clone().into(),
+                    target: target.host.clone(),
+                    plan_id: id.clone(),
                     kind: "name".into(),
                     enabled: true,
                     level: 3,
@@ -420,8 +420,7 @@ mod tests {
                     transport: 6,
                     port: 443,
                     ..Default::default()
-                }]
-                .into(),
+                }],
                 ..Default::default()
             }],
             ..Default::default()

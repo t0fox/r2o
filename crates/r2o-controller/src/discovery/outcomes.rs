@@ -27,7 +27,7 @@ pub(super) const REPEATED_EVIDENCE_RANK: u32 = 1 << 17;
 /// Форма TLS 1.3 GREASE только в истории, без изменений форм на проводе.
 pub const GREASE_HISTORY_SHAPE: u8 = 254;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ProbeScope {
     pub path: [u8; 16],
     pub port: u16,
@@ -231,19 +231,19 @@ pub enum RecipeSkip {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct FamilyOutcomes {
-    pub application: u32,
-    pub applied: u32,
-    pub cancelled: u32,
     pub events: u32,
-    pub handshake: u32,
-    pub local_error: u32,
-    pub probes: u32,
-    pub protocol_response: u32,
-    pub rejected: u32,
-    pub transport_ack: u32,
+    pub applied: u32,
     pub transport_established: u32,
+    pub application: u32,
+    pub handshake: u32,
+    pub transport_ack: u32,
+    pub protocol_response: u32,
     pub transport_rejected: u32,
+    pub rejected: u32,
     pub unknown: u32,
+    pub local_error: u32,
+    pub cancelled: u32,
+    pub probes: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -294,12 +294,12 @@ impl Serialize for PlanFamilyCounts {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct RecipeSkipCounts {
-    pub inapplicable_scope: u64,
-    pub insufficient_evidence: u64,
-    pub invalid_descriptor: u64,
-    pub missing_client_hello: u64,
     pub unsupported_family: u64,
+    pub missing_client_hello: u64,
+    pub invalid_descriptor: u64,
+    pub inapplicable_scope: u64,
     pub unsupported_tls_mode: u64,
+    pub insufficient_evidence: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,9 +317,9 @@ pub struct TlsProofCounts {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct TlsEvidenceCounts {
-    ech: TlsProofCounts,
-    grease: TlsProofCounts,
     plain: TlsProofCounts,
+    grease: TlsProofCounts,
+    ech: TlsProofCounts,
 }
 
 impl TlsEvidenceCounts {
@@ -1962,34 +1962,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_program_hint_requires_same_route_and_respects_rejection_under_another_id() {
-        let mut outcomes = Outcomes::default();
-        let app = observation(ResultKind::Application);
-        let recipe = PlanParameters::from_generated(
-            super::super::generated_recipe::GeneratedRecipe::tcp_queue(7, PlanFamily::Fake)
-                .unwrap(),
-        );
-        Completion::new(app).commit(&mut outcomes, 50);
-        assert!(outcomes.can_recheck_initial_program(SCOPE, 2, app.program, recipe, 51));
-        let other_route = ProbeScope {
-            path: [8; 16],
-            ..SCOPE
-        };
-        assert!(!outcomes.can_recheck_initial_program(other_route, 2, app.program, recipe, 51));
-        assert!(!outcomes.can_recheck_initial_program(SCOPE, 2, app.program, recipe, 51 + MAX_AGE));
-        Completion::new(Observation {
-            plan: plan_key("same program as a different plan"),
-            target: 2,
-            evidence: Evidence::new(ResultKind::Rejected, true, true),
-            ..app
-        })
-        .commit(&mut outcomes, 52);
-        assert!(!outcomes.can_recheck_initial_program(SCOPE, 2, app.program, recipe, 53));
-        assert!(outcomes.can_recheck_initial_program(SCOPE, 3, app.program, recipe, 53));
-        assert!(!outcomes.has_recipes());
-    }
-
-    #[test]
     fn snapshot_decoder_stops_at_first_extra_row_and_requires_complete_json() {
         let mut outcomes = Outcomes::default();
         Completion::new(observation(ResultKind::Application)).commit(&mut outcomes, 50);
@@ -2204,8 +2176,7 @@ mod tests {
                 tcp_profile: profile,
                 successes,
                 ..Binding::default()
-            }]
-            .into(),
+            }],
             ..BoxRecord::default()
         };
         let catalog = Catalog {

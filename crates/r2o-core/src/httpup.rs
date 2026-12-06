@@ -23,7 +23,8 @@ pub struct R2oHttpPlanRequest {
     pub end_offset: Option<usize>,
 }
 
-/// Инкрементальный разбор заголовка HTTP-запроса без хранения значений.
+/// C `d2k_http_request_stream` (`datapath/include/d2k_http_request_stream.h`):
+/// инкрементальный разбор заголовка запроса без хранения значений.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct R2oHttpRequestStream {
     pub start: u32,
@@ -494,22 +495,22 @@ fn parse_plan_request(input: &[u8]) -> Option<Request<'_>> {
     if input.len() < 16 {
         return None;
     }
-    // У HTTP-метода до 20 заглавных букв. Проверяем префикс до поиска CRLF.
-    let method_len = input[..input.len().min(21)]
-        .iter()
-        .position(|byte| !byte.is_ascii_uppercase())?;
-    if method_len == 0 || !input[method_len..].starts_with(b" /") {
+    let first_end = find_crlf(input, 0)?;
+    let first = &input[..first_end];
+    let first_space = first.iter().position(|&byte| byte == b' ')?;
+    let method = &first[..first_space];
+    if method.is_empty() || method.len() > 20 || !method.iter().all(u8::is_ascii_uppercase) {
         return None;
     }
-    let target_start = method_len + 1;
-    let first_end = find_crlf(input, target_start)?;
-    let first = &input[..first_end];
-    let method = &first[..method_len];
+    let target_start = first_space + 1;
     let second_space = first[target_start..]
         .iter()
         .position(|&byte| byte == b' ')?
         + target_start;
     let target = &first[target_start..second_space];
+    if target.first() != Some(&b'/') {
+        return None;
+    }
     if !matches!(&first[second_space + 1..], b"HTTP/1.0" | b"HTTP/1.1")
         || target.iter().any(|&byte| byte <= 0x20 || byte == 0x7f)
     {

@@ -1,12 +1,7 @@
-mod activity;
-#[cfg(target_os = "linux")]
-mod loopback;
-
 use r2o_core::dns_config::{self, DNS_SERVICE_MAX, DnsService, dns_uri_parse};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,10 +11,8 @@ pub(super) struct Snapshot {
     pub services: Vec<DnsService>,
     pub active: Vec<Option<bool>>,
     pub journal_available: bool,
-    pub passive_activity_available: bool,
     pub keep_observed: bool,
     pub observed: Vec<bool>,
-    pub requests_sent: Vec<Option<u64>>,
 }
 
 #[derive(Default)]
@@ -27,25 +20,21 @@ pub(super) struct Inventory {
     services: Vec<DnsService>,
     instances: Vec<Instance>,
     cursor: Cursor,
-    #[cfg(target_os = "linux")]
-    loopback: loopback::Observation,
 }
 
 impl Inventory {
     pub fn read(&mut self) -> Option<Snapshot> {
         let openwrt = Path::new("/etc/openwrt_release").exists();
-        let Some((services, active, instances, requests_sent)) = (if openwrt {
+        let Some((services, active, instances)) = (if openwrt {
             openwrt_resolvers()
         } else if r2o_ndmc_path().is_some()
             || std::env::var("R2O_PLATFORM").as_deref() == Ok("keenetic")
         {
             keenetic_resolvers()
         } else {
-            Some((Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+            Some((Vec::new(), Vec::new(), Vec::new()))
         }) else {
             self.cursor = Cursor::default();
-            #[cfg(target_os = "linux")]
-            self.loopback.clear();
             return None;
         };
         let keep_observed = self.services == services && self.instances == instances;
@@ -55,13 +44,6 @@ impl Inventory {
             self.instances = instances;
         }
         let mut observed = vec![false; services.len()];
-        #[cfg(target_os = "linux")]
-        let passive_activity_available = openwrt
-            && self
-                .loopback
-                .sample(&services, &self.instances, keep_observed, &mut observed);
-        #[cfg(not(target_os = "linux"))]
-        let passive_activity_available = false;
         let mut journal_available = true;
         if active.contains(&Some(true)) {
             match read_journal(openwrt) {
@@ -92,20 +74,13 @@ impl Inventory {
             services,
             active,
             journal_available,
-            passive_activity_available,
             keep_observed,
             observed,
-            requests_sent,
         })
     }
 }
 
-type ResolverSnapshot = (
-    Vec<DnsService>,
-    Vec<Option<bool>>,
-    Vec<Instance>,
-    Vec<Option<u64>>,
-);
+type ResolverSnapshot = (Vec<DnsService>, Vec<Option<bool>>, Vec<Instance>);
 
 fn openwrt_resolvers() -> Option<ResolverSnapshot> {
     let https = r2o_read_dns_config_file("/etc/config/https-dns-proxy").ok()?;
@@ -167,7 +142,7 @@ fn openwrt_resolvers() -> Option<ResolverSnapshot> {
             }
         })
         .collect();
-    Some((services, active, instances, Vec::new()))
+    Some((services, active, instances))
 }
 
 fn keenetic_resolvers() -> Option<ResolverSnapshot> {
@@ -198,7 +173,6 @@ fn keenetic_resolvers() -> Option<ResolverSnapshot> {
                 source: "doqd".into(),
                 pid: Some(pid),
                 upstreams: candidates.clone(),
-                listeners: listener.into_iter().collect(),
             });
         }
         services.extend(
@@ -208,20 +182,7 @@ fn keenetic_resolvers() -> Option<ResolverSnapshot> {
         );
         active.resize(services.len(), pid.map(|_| true));
     }
-    let doqd_listener = instances
-        .first()
-        .and_then(|instance| instance.listeners.first())
-        .copied();
-    let mut doh_listeners = None;
-    let counts = activity::keenetic_counts(&status, &services, doqd_listener, |listener| {
-        let mut matches = doh_listeners
-            .get_or_insert_with(keenetic_doh_listeners)
-            .iter()
-            .filter(|(endpoint, _)| *endpoint == listener);
-        let (_, upstream) = matches.next()?;
-        matches.next().is_none().then(|| upstream.clone())
-    });
-    Some((services, active, instances, counts))
+    Some((services, active, instances))
 }
 
 fn keenetic_proxy_running(status: &str) -> Option<bool> {
@@ -280,26 +241,6 @@ fn keenetic_doqd_pid() -> Option<u64> {
                             .eq(["-c", "/opt/etc/doqd.conf"])
                     })
         })
-}
-
-fn keenetic_doh_listeners() -> Vec<(SocketAddr, DnsService)> {
-    let Some(pids) = output("/bin/pidof", &["https_dns_proxy"])
-        .or_else(|| output("pidof", &["https_dns_proxy"]))
-    else {
-        return Vec::new();
-    };
-    pids.split_ascii_whitespace()
-        .filter_map(|pid| pid.parse::<u64>().ok().filter(|pid| *pid > 1))
-        .take(DNS_SERVICE_MAX)
-        .filter_map(|pid| {
-            let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-            if executable != Path::new("/usr/sbin/https_dns_proxy") {
-                return None;
-            }
-            let command = r2o_read_dns_config_file(&format!("/proc/{pid}/cmdline")).ok()??;
-            activity::keenetic_doh_listener(&command)
-        })
-        .collect()
 }
 
 pub(super) fn plain_bootstrap_servers() -> String {
@@ -383,7 +324,6 @@ struct Instance {
     source: String,
     pid: Option<u64>,
     upstreams: Vec<DnsService>,
-    listeners: Vec<SocketAddr>,
 }
 
 impl Instance {
@@ -425,38 +365,21 @@ fn procd_instance(instance: &Value) -> Option<Instance> {
     let command = instance.get("command")?.as_array()?;
     let executable = command.first()?.as_str()?.rsplit('/').next()?;
     let mut upstreams = Vec::new();
-    let mut unrecognized_upstream = false;
-    let mut listen_addresses = Vec::new();
-    let mut listen_address_specified = false;
-    let mut listen_ports = Vec::new();
     for (index, arg) in command.iter().enumerate().skip(1) {
         let arg = arg.as_str()?;
         let (flag, target) = arg.split_once('=').map_or_else(
             || (arg, command.get(index + 1).and_then(Value::as_str)),
             |(flag, value)| (flag, Some(value)),
         );
-        match (executable, flag, target) {
-            ("https-dns-proxy", "-a", Some(value))
-            | ("dnsproxy", "-l" | "--listen", Some(value)) => {
-                listen_address_specified = true;
-                listen_addresses.extend(value.parse::<IpAddr>().ok());
-            }
-            ("https-dns-proxy" | "dnsproxy", "-p" | "--port", Some(value)) => {
-                listen_ports.extend(value.parse::<u16>().ok());
-            }
-            _ => {}
-        }
         let upstream_flag = match executable {
             "https-dns-proxy" => matches!(flag, "-r" | "--resolver-url"),
             "dnsproxy" | "doqd" => matches!(flag, "-u" | "--upstream" | "-f" | "--fallback"),
             _ => flag == "--dns-upstream",
         };
-        if upstream_flag {
-            let Some(upstream) = target.and_then(|target| dns_uri_parse(target, Some(executable)))
-            else {
-                unrecognized_upstream = true;
-                continue;
-            };
+        if upstream_flag
+            && let Some(upstream) =
+                target.and_then(|target| dns_uri_parse(target, Some(executable)))
+        {
             if executable == "dnsproxy"
                 && upstream.protocol == "doh"
                 && command
@@ -477,7 +400,6 @@ fn procd_instance(instance: &Value) -> Option<Instance> {
             .flatten()
             .filter(|path| path.starts_with('/'))
     });
-    let mut listeners = Vec::new();
     if let Some(path) = config
         && matches!(executable, "doqd" | "stubby" | "unbound")
         && let Ok(Some(text)) = r2o_read_dns_config_file(path)
@@ -487,85 +409,16 @@ fn procd_instance(instance: &Value) -> Option<Instance> {
             "unbound" => unbound_upstreams(&text),
             _ => dns_config::parse_doqd(&text, "doqd"),
         });
-        listeners.extend(config_listeners(executable, &text));
-    }
-    if matches!(executable, "https-dns-proxy" | "dnsproxy") {
-        if !listen_address_specified && executable == "https-dns-proxy" {
-            listen_addresses.push(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        }
-        listeners.extend(
-            listen_addresses
-                .iter()
-                .flat_map(|&ip| {
-                    listen_ports
-                        .iter()
-                        .filter_map(move |&port| loopback_listener(ip, port))
-                })
-                .take(DNS_SERVICE_MAX),
-        );
     }
     if upstreams.is_empty() {
         return None;
-    }
-    if unrecognized_upstream || upstreams.len() > DNS_SERVICE_MAX {
-        listeners.clear();
     }
     upstreams.truncate(DNS_SERVICE_MAX);
     Some(Instance {
         source: executable.into(),
         pid: Some(pid),
         upstreams,
-        listeners,
     })
-}
-
-fn loopback_listener(ip: IpAddr, port: u16) -> Option<SocketAddr> {
-    let ip = match ip {
-        IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
-        IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
-        ip => ip,
-    };
-    (ip.is_loopback() && port != 0).then_some(SocketAddr::new(ip, port))
-}
-
-fn config_listeners(executable: &str, text: &str) -> Vec<SocketAddr> {
-    let values = match executable {
-        "doqd" => return doqd_listener(text).into_iter().collect(),
-        "stubby" => config_sections(text).find(|(key, _)| *key == "listen_addresses"),
-        "unbound" => config_sections(text).find(|(key, _)| *key == "server"),
-        _ => None,
-    };
-    let Some((_, section)) = values else {
-        return Vec::new();
-    };
-    let default_port = if executable == "unbound" {
-        section
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("port:")?.trim().parse().ok())
-            .unwrap_or(53)
-    } else {
-        53
-    };
-    section
-        .lines()
-        .filter_map(|line| {
-            let line = line.split('#').next()?.trim();
-            let value = line
-                .strip_prefix(if executable == "stubby" {
-                    "-"
-                } else {
-                    "interface:"
-                })?
-                .trim()
-                .trim_matches(['"', '\'']);
-            let (ip, port) = match value.rsplit_once('@') {
-                Some((ip, port)) => (ip, port.parse().ok()?),
-                None => (value, default_port),
-            };
-            loopback_listener(ip.parse().ok()?, port)
-        })
-        .take(DNS_SERVICE_MAX)
-        .collect()
 }
 
 fn dot_forwarder(value: &str, port: &str, sni: &str, source: &str) -> Option<DnsService> {
@@ -676,8 +529,8 @@ fn unbound_upstreams(text: &str) -> Vec<DnsService> {
         .collect()
 }
 
-// Первый снимок журнала устанавливает курсор. При потере якоря
-// старые записи не считаются новыми запросами.
+// D2K 741e036a/044ea4ef: снимок procd/NDM публикуется атомарно, курсор
+// инициализируется на первом снимке, потерянный якорь никогда не переигрывает журнал.
 #[derive(Default)]
 struct Cursor {
     anchor: Option<(Option<u64>, u64)>,

@@ -134,17 +134,6 @@ fi
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
 printf 'mock 200000 %s %s 1%% /mock\n' "$((200000 - R2O_TEST_FREE_KB))" "$R2O_TEST_FREE_KB"
 EOF
-cat > "$MOCK/awk" <<'EOF'
-#!/bin/sh
-set -eu
-if [ "${TEST_CHARGE_TMPFS:-0}" = 1 ] && [ "$#" -eq 2 ] && [ "$2" = "$R2O_MEMINFO_FILE" ]; then
-    used_kb=$(du -sk "$TMPDIR" | /usr/bin/awk '{ print $1 }')
-    /usr/bin/awk -v used="$used_kb" '/^MemAvailable:/ { $2 -= used } { print }' "$2" |
-        /usr/bin/awk "$1"
-else
-    exec /usr/bin/awk "$@"
-fi
-EOF
 cat > "$MOCK/apk" <<'EOF'
 #!/bin/sh
 set -eu
@@ -777,22 +766,7 @@ ready_kernel
 TEST_TMPFS=1 TEST_FREE_KB=200000 run_install > "$CASE/out" 2>&1 ||
     { cat "$CASE/out" >&2; fail 'low-RAM flash staging did not install'; }
 archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
-case "$archive_output" in
-    "$CASE/opt/r2o"/.r2o-install.??????/*) ;;
-    *) fail 'временный архив в режиме низкой RAM оказался вне каталога R2O' ;;
-esac
-[ -z "$(find "$CASE/opt" -maxdepth 2 -name '.r2o-install.*' -print -quit)" ] ||
-    fail 'успешная установка оставила временную папку на диске'
-
-new_case low-ram-disk-staging-failure
-printf 'MemAvailable: 8192 kB\n' > "$CASE/meminfo"
-ready_kernel
-if TEST_TMPFS=1 TEST_FREE_KB=200000 TEST_DATAPATH_FAIL=7 run_install > "$CASE/out" 2>&1; then
-    fail 'первая установка с неисправным datapath завершилась успешно'
-fi
-grep -Fq "$CASE/opt/r2o/.r2o-install." "$CASE/fetch.log" ||
-    fail 'при проверке ошибки не использовался временный каталог на диске'
-[ ! -e "$CASE/opt/r2o" ] || fail 'неудачная первая установка оставила каталог на диске'
+case "$archive_output" in "$CASE/tmp"/*) fail 'compressed archive was staged in tmpfs without enough available RAM' ;; esac
 
 new_case low-space-single-unpack
 sed 's/^MemAvailable:.*/MemAvailable: 30000 kB/' "$CASE/meminfo" > "$CASE/meminfo.new"
@@ -802,32 +776,6 @@ TEST_FREE_KB=40912 run_install > "$CASE/out" 2>&1 ||
 grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'low-space install copied the unpacked bundle'
 grep -Fq 'на flash будет только одна распакованная копия выпуска' "$CASE/out" ||
     fail 'single-unpack mode was not reported'
-
-for flash_kb in 200000 7200; do
-    new_case "ram-for-runtime-packages-$flash_kb"
-    # Архив и пробные файлы по отдельности помещаются в tmpfs, но при
-    # одновременном размещении оставляют apk меньше 16 МиБ RAM.
-    dd if=/dev/urandom of="$CASE/fixtures/router/preflight-padding" bs=1048576 count=4 2>/dev/null
-    archive=$CASE/fixtures/r2o-mipsel-openwrt-musl.tar.gz
-    tar -czf "$archive" -C "$CASE/fixtures" builds router
-    digest=$(sha256sum "$archive" | awk '{print $1}')
-    bytes=$(wc -c < "$archive" | tr -d ' ')
-    expanded=$(tar -tvzf "$archive" | awk '/^-/ { sum += $3 } END { print sum }')
-    printf '{"release_id":"r2o-bootstrap-test","version":"1","notes":"","assets":{"mipsel-openwrt-musl":{"sha256":"%s","bytes":%s,"expanded":%s}}}\n' \
-        "$digest" "$bytes" "$expanded" > "$CASE/fixtures/latest.json"
-    openssl pkeyutl -sign -inkey "$TEMP/test-key.pem" -rawin -in "$CASE/fixtures/latest.json" \
-        -out "$CASE/fixtures/latest.json.sig"
-    printf 'MemAvailable: 22528 kB\n' > "$CASE/meminfo"
-    TEST_CHARGE_TMPFS=1 TEST_TMPFS=1 TEST_FREE_KB="$flash_kb" run_install > "$CASE/out" 2>&1 ||
-        { cat "$CASE/out" >&2; fail 'временные файлы заняли RAM, необходимую для установки пакетов'; }
-    grep -q 'kmod-nfnetlink-queue' "$CASE/packages.log" || fail 'не установлена зависимость ядра'
-    grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'выпуск распакован дважды'
-    archive_output=$(awk -F '\t' '/r2o-mipsel-openwrt-musl.tar.gz/ { print $2 }' "$CASE/fetch.log")
-    case "$flash_kb:$archive_output" in
-        200000:"$CASE/opt/r2o"/.r2o-install.??????/*|7200:"$CASE/tmp"/*) ;;
-        *) fail 'установщик выбрал неверный раздел для загрузки архива' ;;
-    esac
-done
 
 new_case signed-large-bundle-reinstall
 # Размер подписанного выпуска превышает 24 МиБ. Архив и пробные файлы

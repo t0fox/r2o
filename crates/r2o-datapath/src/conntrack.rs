@@ -40,11 +40,6 @@ const CTA_PROTOINFO_TCP_FLAGS_REPLY: u16 = 5;
 const TCP_FLAG_WINDOW_SCALE: u8 = 1;
 const TCP_CONNTRACK_ESTABLISHED: u8 = 3;
 const NLMSG_HEADER_LEN: usize = 16;
-const NFGENMSG_LEN: usize = 4;
-const GET_PROTOCOL_LEN: usize = NLA_HEADER_LEN + 3 * (NLA_HEADER_LEN + 4);
-const GET_HEADER_LEN: usize = NLMSG_HEADER_LEN + NFGENMSG_LEN;
-const GET_FIXED_LEN: usize = GET_HEADER_LEN + 4 * NLA_HEADER_LEN + GET_PROTOCOL_LEN;
-const GET_MAX_LEN: usize = GET_FIXED_LEN + 2 * 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct R2oConntrackTuple {
@@ -147,76 +142,62 @@ impl R2oConntrackBaseline {
 }
 
 pub fn encode_get(sequence: u32, tuple: &R2oConntrackTuple) -> Option<Vec<u8>> {
-    let mut buffer = [0; GET_MAX_LEN];
-    Some(encode_get_into(&mut buffer, sequence, tuple)?.to_vec())
-}
-
-fn encode_get_into<'a>(
-    buffer: &'a mut [u8; GET_MAX_LEN],
-    sequence: u32,
-    tuple: &R2oConntrackTuple,
-) -> Option<&'a [u8]> {
-    let (family, source_kind, destination_kind, address_len) = match tuple.family {
-        4 => (2, CTA_IP_V4_SRC, CTA_IP_V4_DST, 4),
-        6 => (10, CTA_IP_V6_SRC, CTA_IP_V6_DST, 16),
-        _ => return None,
-    };
-    if !matches!(tuple.protocol, 6 | 17) {
+    if !matches!(tuple.family, 4 | 6) || !matches!(tuple.protocol, 6 | 17) {
         return None;
     }
 
-    let ip_len = NLA_HEADER_LEN + 2 * (NLA_HEADER_LEN + address_len);
-    let message_len = GET_FIXED_LEN + 2 * address_len;
-    let message = &mut buffer[..message_len];
-    message[..4].copy_from_slice(&(message_len as u32).to_ne_bytes());
+    let address_len = if tuple.family == 4 { 4 } else { 16 };
+    let mut ip = Vec::new();
+    push_attribute(
+        &mut ip,
+        if tuple.family == 4 {
+            CTA_IP_V4_SRC
+        } else {
+            CTA_IP_V6_SRC
+        },
+        &tuple.source[..address_len],
+    );
+    push_attribute(
+        &mut ip,
+        if tuple.family == 4 {
+            CTA_IP_V4_DST
+        } else {
+            CTA_IP_V6_DST
+        },
+        &tuple.destination[..address_len],
+    );
+
+    let mut protocol = Vec::new();
+    push_attribute(&mut protocol, CTA_PROTO_NUM, &[tuple.protocol]);
+    push_attribute(
+        &mut protocol,
+        CTA_PROTO_SRC_PORT,
+        &tuple.source_port.to_be_bytes(),
+    );
+    push_attribute(
+        &mut protocol,
+        CTA_PROTO_DST_PORT,
+        &tuple.destination_port.to_be_bytes(),
+    );
+
+    let mut original_tuple = Vec::new();
+    push_attribute(&mut original_tuple, CTA_TUPLE_IP | NLA_F_NESTED, &ip);
+    push_attribute(
+        &mut original_tuple,
+        CTA_TUPLE_PROTO | NLA_F_NESTED,
+        &protocol,
+    );
+
+    let mut message = vec![0; NLMSG_HEADER_LEN];
+    message.extend_from_slice(&[if tuple.family == 4 { 2 } else { 10 }, 0, 0, 0]);
+    push_attribute(&mut message, CTA_TUPLE_ORIG | NLA_F_NESTED, &original_tuple);
+    let message_len = u32::try_from(message.len()).ok()?;
+    message[..4].copy_from_slice(&message_len.to_ne_bytes());
     message[4..6]
         .copy_from_slice(&((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET).to_ne_bytes());
     message[6..8].copy_from_slice(&NLM_F_REQUEST.to_ne_bytes());
     message[8..12].copy_from_slice(&sequence.to_ne_bytes());
-    message[12..GET_HEADER_LEN].copy_from_slice(&[0, 0, 0, 0, family, 0, 0, 0]);
-
-    // Размеры вложенных атрибутов известны заранее, поэтому кортеж пишется прямо в запрос.
-    let attributes = write_attribute_header(
-        &mut message[GET_HEADER_LEN..],
-        CTA_TUPLE_ORIG | NLA_F_NESTED,
-        NLA_HEADER_LEN + ip_len + GET_PROTOCOL_LEN,
-    );
-    let attributes = write_attribute_header(attributes, CTA_TUPLE_IP | NLA_F_NESTED, ip_len);
-    let attributes = write_attribute(attributes, source_kind, &tuple.source[..address_len]);
-    let attributes = write_attribute(
-        attributes,
-        destination_kind,
-        &tuple.destination[..address_len],
-    );
-    let attributes =
-        write_attribute_header(attributes, CTA_TUPLE_PROTO | NLA_F_NESTED, GET_PROTOCOL_LEN);
-    let attributes = write_attribute(attributes, CTA_PROTO_NUM, &[tuple.protocol]);
-    let attributes = write_attribute(
-        attributes,
-        CTA_PROTO_SRC_PORT,
-        &tuple.source_port.to_be_bytes(),
-    );
-    write_attribute(
-        attributes,
-        CTA_PROTO_DST_PORT,
-        &tuple.destination_port.to_be_bytes(),
-    );
     Some(message)
-}
-
-fn write_attribute_header(message: &mut [u8], kind: u16, length: usize) -> &mut [u8] {
-    let (header, remaining) = message.split_at_mut(NLA_HEADER_LEN);
-    header[..2].copy_from_slice(&(length as u16).to_ne_bytes());
-    header[2..].copy_from_slice(&kind.to_ne_bytes());
-    remaining
-}
-
-fn write_attribute<'a>(message: &'a mut [u8], kind: u16, value: &[u8]) -> &'a mut [u8] {
-    let remaining = write_attribute_header(message, kind, NLA_HEADER_LEN + value.len());
-    let (data, remaining) = remaining.split_at_mut((value.len() + 3) & !3);
-    data[..value.len()].copy_from_slice(value);
-    data[value.len()..].fill(0);
-    remaining
 }
 
 /// Коды C
@@ -549,7 +530,6 @@ fn align4(length: usize) -> Option<usize> {
     length.checked_add(3).map(|length| length & !3)
 }
 
-#[cfg(test)]
 fn push_attribute(message: &mut Vec<u8>, kind: u16, value: &[u8]) {
     let length = NLA_HEADER_LEN + value.len();
     message.extend_from_slice(&(length as u16).to_ne_bytes());
@@ -633,11 +613,10 @@ impl R2oConntrackClient {
     pub fn query_info(&mut self, tuple: &R2oConntrackTuple) -> R2oConntrackInfoParse {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let sequence = self.sequence;
-        let mut buffer = [0; GET_MAX_LEN];
-        let Some(request) = encode_get_into(&mut buffer, sequence, tuple) else {
+        let Some(request) = encode_get(sequence, tuple) else {
             return R2oConntrackInfoParse::Error;
         };
-        if self.send(request).is_err() {
+        if self.send(&request).is_err() {
             return R2oConntrackInfoParse::Error;
         }
         let parsed = self.receive_info_parse(sequence);
@@ -695,11 +674,10 @@ impl R2oConntrackClient {
     ) -> io::Result<Option<R2oConntrackEntry>> {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let sequence = self.sequence;
-        let mut buffer = [0; GET_MAX_LEN];
-        let request = encode_get_into(&mut buffer, sequence, tuple).ok_or_else(|| {
+        let request = encode_get(sequence, tuple).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "неподходящий кортеж conntrack")
         })?;
-        self.send(request)?;
+        self.send(&request)?;
         self.receive_entry(sequence)
     }
 
@@ -722,11 +700,10 @@ impl R2oConntrackClient {
         };
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let sequence = self.sequence;
-        let mut buffer = [0; GET_MAX_LEN];
-        let Some(request) = encode_get_into(&mut buffer, sequence, &tuple) else {
+        let Some(request) = encode_get(sequence, &tuple) else {
             return false;
         };
-        if self.send(request).is_err() {
+        if self.send(&request).is_err() {
             return false;
         }
         // До 8 poll/recv;
@@ -762,8 +739,9 @@ impl R2oConntrackClient {
     }
 
     fn send(&self, request: &[u8]) -> io::Result<()> {
-        // Адрес ядра подразумевается для привязанного сокета netlink.
-        // Такой же вызов работает с socketpair в тестах.
+        // C `d2k_ct_query_info_fd`/`d2k_ct_probe_fd` используют `send` на
+        // привязанном netlink-сокете (адрес ядра подразумевается). Тот же
+        // вызов позволяет проверять протокол на socketpair без привилегий.
         let sent = unsafe {
             libc::send(
                 self.fd,
@@ -1446,30 +1424,6 @@ mod tests {
             &443_u16.to_be_bytes()
         );
         assert_eq!(CTA_COUNTERS32_PACKETS, 3);
-    }
-
-    #[test]
-    fn запрос_ipv6_заполняет_буфер_с_выравниванием_атрибутов() {
-        let client: SocketAddr = "[2001:db8::1]:54321".parse().unwrap();
-        let server: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
-        let tuple = super::r2o_conntrack_tuple_from_socket_addrs(client, server, 17).unwrap();
-        let mut buffer = [255; super::GET_MAX_LEN];
-        let request = super::encode_get_into(&mut buffer, u32::MAX, &tuple).unwrap();
-        let mut messages = MessageIter::new(request);
-        let message = messages.next().unwrap();
-        assert_eq!(request.len(), 96);
-        assert_eq!(message.sequence, u32::MAX);
-        assert_eq!(&request[12..20], &[0, 0, 0, 0, 10, 0, 0, 0]);
-        let original = find_attribute(&message.body[4..], CTA_TUPLE_ORIG)
-            .unwrap()
-            .unwrap();
-        let destination = super::parse_reply_nat_source(original).unwrap().unwrap();
-        assert_eq!(super::parse_entry_tuple(original, destination), Some(tuple));
-        let protocol = find_attribute(original, CTA_TUPLE_PROTO).unwrap().unwrap();
-        assert_eq!(protocol[4..8], [17, 0, 0, 0]);
-        assert_eq!(protocol[14..16], [0, 0]);
-        assert_eq!(protocol[22..24], [0, 0]);
-        assert!(messages.next().is_none());
     }
 
     #[test]

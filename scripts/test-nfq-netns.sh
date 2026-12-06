@@ -351,15 +351,6 @@ plan = (
     "input tls-sni\n"
     "split sni_middle 0\n"
 )
-delay_plan = (
-    "r2o-plan 1 11\n"
-    "id 22222222222222222222222222222222\n"
-    "proto tcp tls\n"
-    "input tls-sni\n"
-    "payload 1 46414b45\n"
-    "poison 1 badsum\n"
-    "fake payload=1 poison=1 repeats=2 gap_us=100000 place=before\n"
-)
 http_plan = (
     "r2o-plan 1 11\n"
     "id 11111111111111111111111111111111\n"
@@ -376,17 +367,9 @@ catalog = {
         "updated": now,
         "plans": [
             {
-                "id": "netns-split",
-                "proto": "tls",
-                "text": plan,
-                "added": now,
-                "successes": 1,
-                "enabled": True,
-            },
-            {
                 "id": "netns-delay",
                 "proto": "tls",
-                "text": delay_plan,
+                "text": plan,
                 "added": now,
                 "successes": 1,
                 "enabled": True,
@@ -404,18 +387,6 @@ catalog = {
             {
                 "kind": "name",
                 "target": "example.test",
-                "plan_id": "netns-split",
-                "level": 3,
-                "confirmed": now,
-                "successes": 1,
-                "enabled": True,
-                "transport": 6,
-                "family": 4,
-                "shape": 1,
-            },
-            {
-                "kind": "name",
-                "target": "delay.example.test",
                 "plan_id": "netns-delay",
                 "level": 3,
                 "confirmed": now,
@@ -440,7 +411,7 @@ catalog = {
             {
                 "kind": "name",
                 "target": "example.test",
-                "plan_id": "netns-split",
+                "plan_id": "netns-delay",
                 "level": 3,
                 "confirmed": now,
                 "successes": 1,
@@ -1017,7 +988,7 @@ import struct
 import threading
 import time
 
-host = b"delay.example.test"
+host = b"example.test"
 sni_data = len(host + b"\x00\x00\x00").to_bytes(2, "big") + b"\x00" + len(host).to_bytes(2, "big") + host
 sni = b"\x00\x00" + len(sni_data).to_bytes(2, "big") + sni_data
 versions = b"\x00\x2b\x00\x03\x02\x03\x04"

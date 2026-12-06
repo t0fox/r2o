@@ -8,290 +8,12 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
-fn discord_discovery_обновляет_точную_udp_привязку_в_общей_коробке() {
-    use r2o_controller::voice_discovery::{
-        consolidate_discord_discovery_boxes, r2o_save_confirmed_voice_endpoint_binding,
-        r2o_voice_discovery_only_plan_text,
-    };
-
-    let first = "192.0.2.1:19303".parse().unwrap();
-    let nearby = "192.0.2.1:19304".parse().unwrap();
-    let text = |marker| {
-        let mut prefix = [marker; 20];
-        prefix[..8].copy_from_slice(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
-        r2o_voice_discovery_only_plan_text(&prefix)
-    };
-    let mut legacy = Catalog::default();
-    for (marker, endpoint) in [(1, first), (2, first), (3, nearby)] {
-        let mut single = Catalog::default();
-        let id = r2o_save_confirmed_voice_endpoint_binding(
-            &mut single,
-            endpoint,
-            &text(marker),
-            i64::from(marker),
-            4,
-        )
-        .unwrap();
-        single.boxes[0].id = format!("auto-{id}");
-        legacy.boxes.extend(single.boxes);
-    }
-    let stored = Catalog::parse(legacy.to_json_at(3).unwrap().as_bytes()).unwrap();
-    let mut migrated = stored;
-    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 4);
-    let record = &migrated.boxes[0];
-    assert_eq!(migrated.boxes.len(), 1);
-    assert_eq!(record.bindings.len(), 2);
-    assert_eq!(record.plans.len(), 2);
-    assert!(
-        record
-            .bindings
-            .iter()
-            .any(|binding| binding.port == 19303 && binding.confirmed == 2)
-    );
-    assert!(
-        record
-            .bindings
-            .iter()
-            .any(|binding| binding.port == 19304 && binding.confirmed == 3)
-    );
-    r2o_save_confirmed_voice_endpoint_binding(&mut migrated, first, &text(4), 4, 4).unwrap();
-    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 0);
-    assert_eq!(migrated.boxes[0].plans.len(), 2);
-    assert_eq!(migrated.boxes[0].bindings.len(), 2);
-
-    let record = &mut migrated.boxes[0];
-    let mut duplicate = record
-        .bindings
-        .iter()
-        .find(|binding| binding.port == first.port())
-        .unwrap()
-        .clone();
-    duplicate.confirmed -= 1;
-    duplicate.successes = 3;
-    record.bindings.push(duplicate);
-    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 1);
-    let latest = migrated.boxes[0]
-        .bindings
-        .iter()
-        .find(|binding| binding.port == first.port())
-        .unwrap();
-    assert_eq!((latest.confirmed, latest.successes), (4, 3));
-    assert_eq!(consolidate_discord_discovery_boxes(&mut migrated), 0);
-}
-
-#[test]
-fn проверенный_прямой_маршрут_сохраняет_точную_область_без_правила() {
-    let base = Catalog::default();
-    let mut left = base.clone();
-    let mut right = base.clone();
-    let first = "192.0.2.10:443".parse().unwrap();
-    let second = "192.0.2.11:443".parse().unwrap();
-    let mut recovery = base.clone();
-    let repaired = Binding {
-        target: "video.example".into(),
-        transport: 6,
-        family: 4,
-        shape: r2o_core::control::SHAPE_ECH_TCP,
-        tcp_profile: r2o_core::control::TCP_PROFILE_TS,
-        verified_by: 1,
-        confirmed: 150,
-        ..Binding::default()
-    };
-    recovery.note_verified_direct(repaired, first);
-    let restored = Catalog::parse(recovery.to_json_at(150).unwrap().as_bytes()).unwrap();
-    assert_eq!(
-        restored.boxes[0].bindings[0].tcp_profile,
-        r2o_core::control::TCP_PROFILE_TS
-    );
-    assert_eq!(
-        restored.boxes[0].bindings[0].measured_endpoint.as_deref(),
-        Some(&first)
-    );
-
-    let binding = Binding {
-        target: "video.example".into(),
-        transport: 17,
-        family: 4,
-        shape: r2o_core::control::SHAPE_QUIC,
-        confirmed: 150,
-        ..Binding::default()
-    };
-    left.note_verified_direct(binding.clone(), first);
-    right.note_verified_direct(binding, second);
-
-    let saved = Catalog::merge_concurrent_changes(&base, &left, &right).unwrap();
-    let loaded = Catalog::parse(saved.to_json_at(150).unwrap().as_bytes()).unwrap();
-    assert_eq!(loaded.boxes[0].bindings.len(), 2);
-    assert!(loaded.boxes[0].plans.is_empty());
-    assert!(loaded.domain_state.is_none());
-    for endpoint in [first, second] {
-        assert!(loaded.has_recent_direct_binding(
-            "video.example",
-            endpoint,
-            17,
-            r2o_core::control::SHAPE_QUIC,
-            151,
-        ));
-        assert!(!loaded.has_recent_direct_binding(
-            "video.example",
-            endpoint,
-            6,
-            r2o_core::control::SHAPE_MODERN,
-            151,
-        ));
-    }
-    assert!(
-        loaded.boxes[0]
-            .bindings
-            .iter()
-            .all(|binding| !binding.enabled)
-    );
-}
-
-#[test]
-fn начальный_план_сохраняет_измеренный_адрес_и_tcp_профиль() {
-    use r2o_core::control::{SHAPE_MODERN, TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
-
-    let base = Catalog::default();
-    let mut left = base.clone();
-    let mut right = base.clone();
-    let first = "192.0.2.10:443".parse().unwrap();
-    let second = "192.0.2.11:443".parse().unwrap();
-    let plan = r2o_controller::r2o_fallback::plan(
-        usize::from(r2o_controller::r2o_fallback::COLD_TLS_BURST_ARM),
-        SHAPE_MODERN,
-        0,
-    )
-    .unwrap();
-    let mut binding = Binding {
-        target: "video.example".into(),
-        transport: 6,
-        family: 4,
-        shape: SHAPE_MODERN,
-        tcp_profile: TCP_PROFILE_TS,
-        confirmed: 150,
-        ..Binding::default()
-    };
-    let mut diagnosed = base.clone();
-    let observed = Fingerprint {
-        method: r2o_controller::catalog::FINGERPRINT_METHOD,
-        signals: vec![Signal {
-            kind: "silent".into(),
-            seen: 1,
-            ..Signal::default()
-        }],
-    };
-    diagnosed
-        .note_verified_initial(binding.clone(), first, &plan, Some(&observed))
-        .unwrap();
-    diagnosed
-        .note_verified_initial(binding.clone(), second, &plan, None)
-        .unwrap();
-    let diagnosed = Catalog::parse(diagnosed.to_json_at(150).unwrap().as_bytes()).unwrap();
-    assert_eq!(diagnosed.boxes.len(), 2);
-    assert_eq!(diagnosed.boxes[0].fingerprint, observed);
-    assert!(diagnosed.boxes[1].fingerprint.signals.is_empty());
-
-    left.note_verified_initial(binding.clone(), first, &plan, None)
-        .unwrap();
-    binding.tcp_profile = TCP_PROFILE_NO_TS;
-    right
-        .note_verified_initial(binding.clone(), first, &plan, None)
-        .unwrap();
-    right
-        .note_verified_initial(binding, second, &plan, None)
-        .unwrap();
-
-    let saved = Catalog::merge_concurrent_changes(&base, &left, &right).unwrap();
-    let loaded = Catalog::parse(saved.to_json_at(150).unwrap().as_bytes()).unwrap();
-    assert_eq!(loaded.boxes[0].bindings.len(), 3);
-    assert_eq!(loaded.boxes[0].plans.len(), 1);
-    let plan = &loaded.boxes[0].plans[0];
-    assert_eq!(plan.successes, 0);
-    assert!(loaded.boxes[0].bindings.iter().all(|binding| {
-        binding.kind == "initial"
-            && binding.plan_id == plan.id
-            && binding.level == 3
-            && !binding.enabled
-    }));
-    assert!(loaded.has_recent_initial_binding(
-        "video.example",
-        first,
-        SHAPE_MODERN,
-        TCP_PROFILE_TS,
-        plan.id.as_str(),
-        151
-    ));
-    assert!(loaded.has_recent_initial_binding(
-        "video.example",
-        first,
-        SHAPE_MODERN,
-        TCP_PROFILE_NO_TS,
-        plan.id.as_str(),
-        151
-    ));
-    assert!(loaded.has_recent_initial_binding(
-        "video.example",
-        second,
-        SHAPE_MODERN,
-        TCP_PROFILE_NO_TS,
-        plan.id.as_str(),
-        151
-    ));
-    assert!(!loaded.has_recent_initial_binding(
-        "video.example",
-        second,
-        SHAPE_MODERN,
-        TCP_PROFILE_TS,
-        plan.id.as_str(),
-        151
-    ));
-    assert!(!loaded.has_recent_initial_binding(
-        "video.example",
-        first,
-        SHAPE_MODERN,
-        TCP_PROFILE_TS,
-        "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0",
-        151
-    ));
-    assert!(loaded.domain_state.is_none());
-}
-
-#[test]
-fn каталог_сохраняет_короткие_и_длинные_имена_целей() {
-    let names = [
-        "",
-        "abcdefghij.t",
-        "abcdefghijk.t",
-        "abcdefghijklmnopqrstuv.t",
-        "abcdefghijklmnopqrstuvw.t",
-        "пример.испытание",
-    ];
-    let bindings: Vec<_> = names
-        .iter()
-        .map(|name| serde_json::json!({"kind": "name", "target": name, "family": 4}))
-        .collect();
-    let input = serde_json::json!({"schema": 1, "boxes": [{"bindings": bindings}]});
-    let catalog = Catalog::parse(input.to_string().as_bytes()).unwrap();
-    let encoded = catalog.clone().to_json_at(100).unwrap();
-    let output: Value = serde_json::from_str(&encoded).unwrap();
-    for (index, name) in names.into_iter().enumerate() {
-        assert_eq!(catalog.boxes[0].bindings[index].target.as_str(), name);
-        assert_eq!(output["boxes"][0]["bindings"][index]["target"], name);
-    }
-    assert_eq!(Catalog::parse(encoded.as_bytes()).unwrap(), catalog);
-}
-
-#[test]
 #[cfg(unix)]
 fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     let first = "11111111111111111111111111111111";
     let second = "22222222222222222222222222222222";
     let different = "33333333333333333333333333333333";
     let conflicting = "44444444444444444444444444444444";
-    let competing = "55555555555555555555555555555555";
-    let duplicate = "66666666666666666666666666666666";
-    let reclaiming = "77777777777777777777777777777777";
     let plan = |id: &str, pace, successes| Plan {
         id: id.into(),
         proto: "tls".into(),
@@ -319,21 +41,13 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
                 plan(second, 20, 3),
                 plan(different, 21, 1),
                 plan(conflicting, 20, 1),
-                plan(competing, 20, 1),
-                plan(duplicate, 20, 1),
-                plan(reclaiming, 20, 1),
             ],
             bindings: vec![
                 binding(first, "one.test", 443, 1),
                 binding(second, "two.test", 8443, 2),
                 binding(different, "three.test", 443, 1),
                 binding(conflicting, "one.test", 443, 2),
-                binding(competing, "two.test", 8443, 1),
-                binding(duplicate, "duplicate.test", 443, 1),
-                binding(duplicate, "duplicate.test", 443, 2),
-                binding(reclaiming, "duplicate.test", 443, 2),
-            ]
-            .into(),
+            ],
             ..BoxRecord::default()
         }],
         ..Catalog::default()
@@ -351,15 +65,14 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     base.save_atomic(&path, 100).unwrap();
     let original = fs::read(&path).unwrap();
     let mut migrated = Catalog::load(&path).unwrap();
-    assert_eq!(migrated.fold_equivalent_plans(), 2);
+    assert_eq!(migrated.fold_equivalent_plans(), 1);
     assert_eq!(migrated.fold_equivalent_plans(), 0);
     let record = &migrated.boxes[0];
-    assert_eq!(record.plans.len(), 5);
-    assert_eq!(record.plans[0], plan(first, 20, 6));
-    assert_eq!(record.plans[1..], base.boxes[0].plans[2..6]);
+    assert_eq!(record.plans.len(), 3);
+    assert_eq!(record.plans[0], plan(first, 20, 5));
+    assert_eq!(record.plans[1..], base.boxes[0].plans[2..]);
     let mut expected = base.boxes[0].bindings.clone();
     expected[1].plan_id = first.into();
-    expected.last_mut().unwrap().plan_id = first.into();
     assert_eq!(record.bindings, expected);
 
     assert!(migrated.save_atomic(&path, i64::MAX).is_err());
@@ -368,7 +81,7 @@ fn plan_alias_migration_keeps_binding_context_and_retries_atomic_save() {
     migrated.save_atomic(&path, 101).unwrap();
     assert_eq!(Catalog::load(&path).unwrap(), migrated);
     let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(written["boxes"][0]["plans"].as_array().unwrap().len(), 5);
+    assert_eq!(written["boxes"][0]["plans"].as_array().unwrap().len(), 3);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -390,31 +103,25 @@ fn concurrent_merge_keeps_first_duplicate_and_stable_order() {
         }],
         ..Catalog::default()
     };
-    let base = catalog(vec![binding("delete.test", 1), binding("keep.test", 1)].into());
-    let local = catalog(
-        vec![
-            binding("keep.test", 2),
-            binding("keep.test", 99),
-            binding("local.test", 1),
-        ]
-        .into(),
-    );
-    let latest = catalog(
-        vec![
-            binding("delete.test", 3),
-            binding("keep.test", 1),
-            binding("latest.test", 1),
-        ]
-        .into(),
-    );
+    let base = catalog(vec![binding("delete.test", 1), binding("keep.test", 1)]);
+    let local = catalog(vec![
+        binding("keep.test", 2),
+        binding("keep.test", 99),
+        binding("local.test", 1),
+    ]);
+    let latest = catalog(vec![
+        binding("delete.test", 3),
+        binding("keep.test", 1),
+        binding("latest.test", 1),
+    ]);
     let merged = Catalog::merge_concurrent_changes(&base, &local, &latest).unwrap();
-    assert!(
-        merged.boxes[0].bindings.iter().eq([
+    assert_eq!(
+        merged.boxes[0].bindings,
+        [
             binding("keep.test", 2),
             binding("local.test", 1),
             binding("latest.test", 1),
         ]
-        .iter())
     );
 }
 
@@ -505,7 +212,6 @@ fn catalog_json_output_matches_c_fields() {
                         volume: 16,
                         seen: 2,
                         packets: 45,
-                        rst_peer_mismatch: false,
                     },
                     Signal {
                         kind: "rx-volume-wire".into(),
@@ -516,7 +222,6 @@ fn catalog_json_output_matches_c_fields() {
                         volume: 8,
                         seen: 1,
                         packets: 0,
-                        rst_peer_mismatch: false,
                     },
                 ],
             },
@@ -544,11 +249,10 @@ fn catalog_json_output_matches_c_fields() {
                 input: 1,
                 probe_path: "probe".into(),
                 ech_origin: "ech".into(),
-                recheck: Some(1_788_000_003).into(),
+                recheck_since: Some(1_788_000_003),
                 budget: 5,
                 ..Binding::default()
-            }]
-            .into(),
+            }],
             ..BoxRecord::default()
         }],
         domain_state: Some(DomainState {
@@ -797,23 +501,7 @@ fn catalog_json_input_handlers_match_c_fields_null_and_errors() {
     assert_eq!(binding.shape, 11);
     assert_eq!(binding.tcp_profile, 2);
     assert_eq!(binding.budget, 5);
-    assert!(binding.recheck.since().is_some_and(|value| value > 0));
-    assert!(binding.recheck.monotonic().is_none());
-    for (timestamp, unix_time, written) in [
-        (Value::Null, None, false),
-        ("1970-01-01T00:00:00Z".into(), Some(0), false),
-        ("1969-12-31T23:59:59Z".into(), Some(-1), true),
-    ] {
-        let mut input: Value = serde_json::from_slice(full).unwrap();
-        input["boxes"][0]["bindings"][0]["recheck_since"] = timestamp.clone();
-        let catalog = Catalog::parse(&serde_json::to_vec(&input).unwrap()).unwrap();
-        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), unix_time);
-        let output: Value = serde_json::from_str(&catalog.to_json_at(1).unwrap()).unwrap();
-        assert_eq!(
-            output["boxes"][0]["bindings"][0].get("recheck_since"),
-            written.then_some(&timestamp)
-        );
-    }
+    assert!(binding.recheck_since.is_some_and(|value| value > 0));
     let observation = &catalog.domain_state.as_ref().unwrap().observations[0];
     assert_eq!(observation.key.transport, 6);
     assert_eq!(observation.key.family, 4);
@@ -890,7 +578,7 @@ fn catalog_memory_bytes_matches_c_formula() {
             text: "abc".into(),
             ..Default::default()
         }],
-        bindings: vec![Binding::default()].into(),
+        bindings: vec![Binding::default()],
         ..Default::default()
     });
     let expected = std::mem::size_of::<BoxRecord>() as u64
@@ -970,26 +658,6 @@ fn skips_unknown_fields_and_round_trips_known_measurement_context() {
     assert_eq!(value["boxes"][0]["bindings"][0]["input"], 2);
     assert_eq!(value["boxes"][0]["bindings"][0]["probe_path"], "/main.css");
     assert_eq!(value["boxes"][0]["bindings"][0]["budget"], 3);
-}
-
-#[test]
-fn вид_привязки_сохраняется_до_границы_схемы() {
-    let mut value = serde_json::json!({
-        "boxes": [{
-            "bindings": [{"kind": "абвx"}, {"kind": "tcpord"}, {"kind": ""}, {}]
-        }]
-    });
-    let catalog = Catalog::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-    let serialized = catalog.to_json_at(1_788_765_236).unwrap();
-    let output: Value = serde_json::from_str(&serialized).unwrap();
-    let bindings = output["boxes"][0]["bindings"].as_array().unwrap();
-    let kinds: Vec<_> = bindings.iter().map(|binding| &binding["kind"]).collect();
-    assert_eq!(kinds, ["абвx", "tcpord", "", ""]);
-
-    for kind in ["абвxy", "x\0y"] {
-        value["boxes"][0]["bindings"][0]["kind"] = kind.into();
-        assert!(Catalog::parse(&serde_json::to_vec(&value).unwrap()).is_err());
-    }
 }
 
 #[test]
@@ -1328,7 +996,6 @@ fn fp_add_differential_matches_c_sched() {
             volume,
             seen,
             packets,
-            rst_peer_mismatch: false,
         }
     }
 

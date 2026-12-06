@@ -1,19 +1,11 @@
-use crate::catalog_pages::{self, Cursor, PageError};
-use crate::live_status::IndexedBoxes;
-use memchr::memchr2;
-use r2o_core::live_index::{END_BYTES, KEY as LIVE_INDEX_KEY, LEGACY_STATUS_MAX, LiveIndex};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{DefaultHasher, Hasher};
-use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,13 +13,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const REQUEST_MAX: usize = 32 * 1024;
 const BODY_MAX: usize = 4 * 1024 * 1024;
-const LIVE_STATUS_MAX: usize = LEGACY_STATUS_MAX;
+const LIVE_STATUS_MAX: usize = 1024 * 1024;
 const STATIC_ASSET_MAX: usize = 1024 * 1024;
 const WORKER_CONFIG_MAX: usize = 1024 * 1024;
 const WORKER_BODY_MAX: usize = 4096;
 const WORKER_MAX: usize = 8;
 const TELEGRAM_DIAGNOSTICS_MAX: usize = 256 * 1024;
-// Ответ сокета принимается только при EOF до достижения предела.
+// D2O reserves the last byte of its 131072-byte buffer and requires a separate EOF read.
 const TELEGRAM_STATS_MAX: usize = 131_071;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 // Включает предел фаз диагностики Telegram и передачу отчёта через локальный сокет.
@@ -235,7 +227,7 @@ impl Response {
         let mut parts = [IoSlice::new(&head), IoSlice::new(&self.body)];
         let mut remaining_parts = &mut parts[..];
 
-        // Один абсолютный дедлайн на заголовки и тело,
+        // D2O `response_ex`: один абсолютный дедлайн на заголовки и тело,
         // включая повторные частичные записи.
         while !remaining_parts.is_empty() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -420,9 +412,6 @@ pub fn handle_request(config: &Config, raw: &[u8]) -> Response {
     }
     if request.path == "/api/status" {
         return api_status(config, request.query);
-    }
-    if request.path == "/api/catalog" {
-        return api_catalog(config, request.query);
     }
     if request.path == "/" {
         return static_asset(config, &request, "index.html", "text/html; charset=utf-8");
@@ -807,24 +796,6 @@ fn json_response(status: u16, value: &Value) -> Response {
     )
 }
 
-fn message_response(status: u16, message: &str) -> Response {
-    #[derive(serde::Serialize)]
-    struct Message<'a> {
-        message: &'a str,
-        ok: bool,
-    }
-
-    let message = Message {
-        message,
-        ok: status < 400,
-    };
-    Response::new(
-        status,
-        "application/json; charset=utf-8",
-        serde_json::to_vec(&message).unwrap_or_else(|_| b"{}".to_vec()),
-    )
-}
-
 #[path = "diagnostic_export.rs"]
 mod diagnostic_export;
 
@@ -1026,13 +997,22 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
 }
 
 fn api_status(config: &Config, query: &str) -> Response {
-    let requested = query.strip_prefix("catalog_revision=");
+    let live_bytes = read_regular_file(&config.live_path, LIVE_STATUS_MAX).ok();
+    let live_revision = live_bytes.as_deref().and_then(catalog_revision);
+    let mut live = live_bytes
+        .as_deref()
+        .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
+        .filter(Value::is_object);
+    drop(live_bytes);
     let engine_pid = pid_path_running(&config.engine_pid_path).or_else(|| {
         config
             .engine_pid_fallback
             .as_deref()
             .and_then(pid_path_running)
     });
+    if let Some(snapshot) = &mut live {
+        normalize_dns_profiles(snapshot);
+    }
     let controller_running = pid_path_running(&config.controller_pid_path).is_some()
         || config
             .controller_pid_fallback
@@ -1042,48 +1022,82 @@ fn api_status(config: &Config, query: &str) -> Response {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    let fresh = |modified: Option<u64>| {
-        modified.is_some_and(|modified| {
-            now.saturating_sub(modified) <= 15
-                && modified.saturating_sub(now) <= 5
-                && engine_pid.is_none_or(|(_, started)| modified >= started)
-        })
-    };
-    let mut have_catalog = false;
-    let mut live_fresh = false;
-    let mut linked = false;
-    let mut paged = None;
-    let live = read_live_status(&config.live_path, LIVE_STATUS_MAX, |_| true);
-    let (knowledge, revision, unchanged, boxes) = match live {
-        Some(mut live) => {
-            normalize_dns_profiles(&mut live.value);
-            for path in &config.live_extra_paths {
-                if let Some(mut extra) = read_live_status(path, BODY_MAX, fresh)
-                    && extra.value["linked"].as_bool() == Some(true)
-                {
-                    normalize_dns_profiles(&mut extra.value);
-                    merge_live_snapshot(&mut live, extra);
-                }
+    for path in &config.live_extra_paths {
+        let Some(mut extra) = read_json_object(path, BODY_MAX) else {
+            continue;
+        };
+        let extra_mtime = fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|modified| modified.as_secs());
+        let extra_fresh = extra_mtime.is_some_and(|modified| {
+            let within_window = if modified > now {
+                modified - now <= 5
+            } else {
+                now - modified <= 15
+            };
+            let after_engine = engine_pid.is_none_or(|(_, started)| modified >= started);
+            within_window && after_engine
+        });
+        if extra_fresh && extra.get("linked").and_then(Value::as_bool) == Some(true) {
+            if let Some(live) = &mut live {
+                normalize_dns_profiles(&mut extra);
+                merge_live_snapshot(live, &extra);
             }
-            live_fresh = fresh(live.modified);
-            linked = live.value["linked"].as_bool() == Some(true)
-                && live_fresh
-                && engine_pid.is_some()
-                && controller_running;
-            if let Some(linked_value) = live.value.get_mut("linked") {
-                *linked_value = Value::Bool(linked);
-            }
-            let (revision, unchanged, boxes) = live.fill_catalog(requested);
-            have_catalog = live.catalog_available
-                && live.value["catalog_at"]
-                    .as_str()
-                    .is_some_and(|path| !path.is_empty());
-            if !have_catalog {
-                paged = live.paged;
-            }
-            (live.value, revision, unchanged, boxes)
         }
-        None => (unavailable_knowledge(), None, false, None),
+    }
+    let live_mtime = live
+        .as_ref()
+        .and_then(|_| fs::metadata(&config.live_path).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|modified| modified.as_secs());
+    let live_fresh = live_mtime.is_some_and(|modified| {
+        let within_window = if modified > now {
+            modified - now <= 5
+        } else {
+            now - modified <= 15
+        };
+        let after_engine = engine_pid.is_none_or(|(_, started)| modified >= started);
+        within_window && after_engine
+    });
+    let have_catalog = live
+        .as_ref()
+        .and_then(|v| v.get("catalog_at"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let linked = live
+        .as_ref()
+        .and_then(|v| v.get("linked"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && live_fresh
+        && engine_pid.is_some()
+        && controller_running;
+    let (knowledge, revision, unchanged) = match live {
+        Some(mut value) => {
+            let revision = live_revision;
+            let unchanged = revision
+                .as_ref()
+                .is_some_and(|r| query.strip_prefix("catalog_revision=") == Some(r.as_str()));
+            if let Some(object) = value.as_object_mut() {
+                if object.contains_key("linked") {
+                    object.insert("linked".into(), Value::Bool(linked));
+                }
+                if unchanged {
+                    for key in ["boxes", "groups"] {
+                        if object.contains_key(key) {
+                            object.insert(key.into(), Value::Null);
+                        }
+                    }
+                }
+                (value, revision, unchanged)
+            } else {
+                unavailable_knowledge()
+            }
+        }
+        None => unavailable_knowledge(),
     };
     let mut snapshot = snapshot(
         config,
@@ -1113,126 +1127,15 @@ fn api_status(config: &Config, query: &str) -> Response {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .snapshot(config);
-    let mut result = Value::Object(serde_json::Map::from_iter([
-        ("snapshot".into(), snapshot),
-        ("knowledge".into(), knowledge),
-    ]));
+    let mut result = json!({"snapshot": snapshot, "knowledge": knowledge});
     if let Some(revision) = revision {
         result["catalog_revision"] = Value::String(revision);
         result["catalog_unchanged"] = Value::Bool(unchanged);
     }
-    if let Some(paged) = paged {
-        result["catalog_page_revision"] = Value::String(paged.revision);
-        // Учитываем размер сводки без семейств и запас для состояния панели.
-        if boxes.is_none()
-            && paged.status_bytes >= 64 * 1024
-            && let Ok(body) =
-                crate::live_status::encode_large_status(&result, paged.status_bytes + 4096)
-        {
-            return Response::new(200, "application/json; charset=utf-8", body);
-        }
-    }
-    if let Some(boxes) = boxes {
-        let fields = result.as_object().expect("ответ панели — объект JSON");
-        let body = crate::live_status::encode_status_with_boxes(fields, boxes)
-            .unwrap_or_else(|_| b"{}".to_vec());
-        return Response::new(200, "application/json; charset=utf-8", body);
-    }
     json_response(200, &result)
 }
 
-fn api_catalog(config: &Config, query: &str) -> Response {
-    let mut revision = None;
-    let mut cursor = None;
-    let mut raw_offset = None;
-    let mut groups = false;
-    for pair in query.split('&') {
-        match pair.split_once('=') {
-            Some(("revision", value)) if revision.is_none() => revision = Some(value),
-            Some(("cursor", value)) if cursor.is_none() => {
-                let Some(parsed) = Cursor::parse(value) else {
-                    return text_response(400, "invalid cursor\n");
-                };
-                cursor = Some(parsed);
-            }
-            Some(("section", "groups")) if !groups => groups = true,
-            Some(("raw", value)) if raw_offset.is_none() => {
-                let Ok(offset) = u64::from_str_radix(value, 16) else {
-                    return text_response(400, "invalid catalog offset\n");
-                };
-                raw_offset = Some(offset);
-            }
-            _ => return text_response(400, "invalid catalog query\n"),
-        }
-    }
-    let Some(revision) = revision else {
-        return text_response(400, "missing catalog revision\n");
-    };
-    let Ok((mut file, metadata)) = open_regular_file(&config.live_path) else {
-        return text_response(404, "catalog unavailable\n");
-    };
-    let Some((index, tail_len)) = read_live_layout(&mut file, metadata.len()) else {
-        return text_response(404, "catalog unavailable\n");
-    };
-    let Some((boxes_revision, groups_hash, families_len)) = parse_page_revision(revision) else {
-        return text_response(409, "catalog changed\n");
-    };
-    if boxes_revision != index.boxes_revision {
-        return text_response(409, "catalog changed\n");
-    }
-    match catalog_groups_match(&mut file, index, tail_len, families_len, groups_hash) {
-        Some(true) => {}
-        Some(false) => return text_response(409, "catalog changed\n"),
-        None => return text_response(404, "catalog unavailable\n"),
-    }
-    let groups_len = groups.then_some(families_len);
-    if let Some(offset) = raw_offset {
-        if cursor.is_some() {
-            return text_response(400, "invalid catalog query\n");
-        }
-        return match catalog_pages::read_raw(&mut file, index, offset, groups_len) {
-            Ok((bytes, next)) => {
-                let response = Response::new(200, "application/octet-stream", bytes)
-                    .header("Cache-Control", "no-store")
-                    .header(
-                        "Content-Disposition",
-                        "attachment; filename=\"catalog.part\"",
-                    );
-                match next {
-                    Some(next) => response.header("X-Catalog-Next", format!("{next:x}")),
-                    None => response,
-                }
-            }
-            Err(error) => catalog_page_error(error),
-        };
-    }
-    match catalog_pages::read(&mut file, index, cursor, groups_len) {
-        Ok(page) => Response::new(200, "application/json; charset=utf-8", page),
-        Err(error) => catalog_page_error(error),
-    }
-}
-
-fn catalog_page_error(error: PageError) -> Response {
-    match error {
-        PageError::Cursor => text_response(400, "invalid cursor\n"),
-        PageError::Snapshot => text_response(503, "catalog snapshot invalid\n"),
-    }
-}
-
-fn merge_live_snapshot(primary: &mut LiveStatusRead, extra: LiveStatusRead) {
-    let LiveStatusRead {
-        value: mut owned_extra,
-        catalog: extra_catalog,
-        catalog_available: extra_available,
-        ..
-    } = extra;
-    let LiveStatusRead {
-        value: primary,
-        catalog,
-        catalog_available,
-        ..
-    } = primary;
-    let extra = &owned_extra;
+fn merge_live_snapshot(primary: &mut Value, extra: &Value) {
     let primary_has_searches = primary
         .get("searches")
         .and_then(Value::as_array)
@@ -1389,26 +1292,17 @@ fn merge_live_snapshot(primary: &mut LiveStatusRead, extra: LiveStatusRead) {
     let extra_confirms = extra["confirms"].as_u64().unwrap_or(0);
     let primary_targets = primary["targets"].as_u64().unwrap_or(0);
     let extra_targets = extra["targets"].as_u64().unwrap_or(0);
-    if extra_available && (extra_confirms > primary_confirms || extra_targets > primary_targets) {
-        for ((key, field), replacement) in CATALOG_KEYS.into_iter().zip(catalog).zip(extra_catalog)
-        {
-            if let Some(replacement) = replacement {
-                *field = Some(replacement);
-                primary[key] = Value::Null;
-                *catalog_available = true;
+    if extra_confirms > primary_confirms || extra_targets > primary_targets {
+        for key in ["boxes", "groups", "targets"] {
+            if let Some(value) = extra.get(key) {
+                primary[key] = value.clone();
             }
         }
-        if let Some(targets) = owned_extra
-            .as_object_mut()
-            .and_then(|value| value.remove("targets"))
-        {
-            primary["targets"] = targets;
-        }
     }
-    add_live_counter(primary, &owned_extra, "confirms");
+    add_live_counter(primary, extra, "confirms");
 }
 
-// Во время обновления контроллера панель может читать снимок старого формата.
+// Old live files can still be read while the controller is being updated.
 fn normalize_dns_profiles(snapshot: &mut Value) {
     let Some(rows) = snapshot
         .get_mut("dns_services")
@@ -1446,7 +1340,6 @@ fn normalize_dns_profiles(snapshot: &mut Value) {
                 "configured",
                 "service_active",
                 "usage_observed",
-                "requests_sent",
                 "router_seen_at",
             ] {
                 if let Some(value) = fields.remove(key) {
@@ -1500,17 +1393,8 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
                 && current["service_active"] != false
                 && row["service_active"] != false
             {
-                if current["requests_sent"].as_u64().is_none() {
-                    if let Some(sent) = row["requests_sent"].as_u64() {
-                        current["requests_sent"] = json!(sent);
-                        current["usage_observed"] = json!(
-                            sent > 0
-                                || current["usage_observed"] == true
-                                || row["usage_observed"] == true
-                        );
-                    } else if row["usage_observed"] == true {
-                        current["usage_observed"] = json!(true);
-                    }
+                if row["usage_observed"] == true {
+                    current["usage_observed"] = json!(true);
                 }
                 merge_dns_connections(current, row);
             }
@@ -1711,27 +1595,10 @@ fn merge_recipe_families(
                 .iter_mut()
                 .find(|current| current.get("family").and_then(Value::as_str) == Some(name))
             {
-                for field in [
-                    "plans",
-                    "plans_without_history",
-                    "bindings",
-                    "ech_bindings",
-                    "initial_bindings",
-                    "initial_checks",
-                ] {
+                for field in ["plans", "plans_without_history", "bindings", "ech_bindings"] {
                     let first = existing.get(field).and_then(Value::as_u64).unwrap_or(0);
                     let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
                     existing[field] = Value::from(first.max(second));
-                }
-                for field in ["regular_enabled_bindings", "saved_bindings"] {
-                    if let (Some(first), Some(second)) = (
-                        existing.get(field).and_then(Value::as_u64),
-                        row.get(field).and_then(Value::as_u64),
-                    ) {
-                        existing[field] = Value::from(first.max(second));
-                    } else if let Some(fields) = existing.as_object_mut() {
-                        fields.remove(field);
-                    }
                 }
                 for field in [
                     "history",
@@ -1793,7 +1660,7 @@ fn history_row_key(row: &Value) -> String {
             .and_then(|scope| scope.get(field))
             .map(|value| match value {
                 Value::String(text) => text.clone(),
-                other => serde_json::to_string(other).unwrap_or_default(),
+                other => other.to_string(),
             })
             .unwrap_or_default()
     };
@@ -1961,8 +1828,12 @@ fn merge_live_max(primary: &mut serde_json::Map<String, Value>, extra: &Value, k
     }
 }
 
-fn unavailable_knowledge() -> Value {
-    json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0})
+fn unavailable_knowledge() -> (Value, Option<String>, bool) {
+    (
+        json!({"linked":false,"link_note":"движок не отдаёт состояние","catalog_at":"","boxes":[],"searches":[],"targets":0,"confirms":0,"probes_used":0,"client_unfit":0}),
+        None,
+        false,
+    )
 }
 
 fn snapshot(
@@ -2279,27 +2150,33 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         };
         ("meta-protection-product", label)
     } else {
-        return message_response(404, "Неизвестная операция");
+        return json_response(404, &json!({"ok":false,"message":"Неизвестная операция"}));
     };
     if !config.control_enabled || !same_origin(request) {
-        return message_response(403, "Управление разрешено только с этой панели");
+        return json_response(
+            403,
+            &json!({"ok":false,"message":"Управление разрешено только с этой панели"}),
+        );
     }
     if matches!(command, "engine-start" | "engine-restart") && config.mode == "off" {
-        return message_response(
+        return json_response(
             409,
-            "В config задан MODE=off; сначала измените режим движка",
+            &json!({"ok":false,"message":"В config задан MODE=off; сначала измените режим движка"}),
         );
     }
     let telegram_check = matches!(command, "telegram-check" | "telegram-check-extended");
     if (command == "telegram-enable" || telegram_check)
         && !telegram_config_flags(&config.config_path).1
     {
-        return message_response(409, "Укажите TG_MODE=local в конфигурации Telegram");
+        return json_response(
+            409,
+            &json!({"ok":false,"message":"Укажите TG_MODE=local в конфигурации Telegram"}),
+        );
     }
     if request.header("Transfer-Encoding").is_some()
         || request.header("Content-Length").is_some_and(|v| v != "0")
     {
-        return message_response(400, "Тело запроса запрещено");
+        return json_response(400, &json!({"ok":false,"message":"Тело запроса запрещено"}));
     }
     let manager_present = is_executable_file(&config.manager_path);
     let result = if let Some((product, state)) = meta_product {
@@ -2315,11 +2192,17 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         if matches!(command, "update-install" | "update-rollback")
             && !is_executable_file(&config.service_path)
         {
-            return message_response(409, "Недоступен адаптер роутера");
+            return json_response(
+                409,
+                &json!({"ok":false,"message":"Недоступен адаптер роутера"}),
+            );
         }
         start_update_worker(config, command, selection)
     } else if selection.is_some() || matches!(command, "update-rollback" | "update-cancel") {
-        return message_response(409, "Менеджер обновлений недоступен");
+        return json_response(
+            409,
+            &json!({"ok":false,"message":"Менеджер обновлений недоступен"}),
+        );
     } else {
         start_service_action(config, command, &[])
     };
@@ -2328,10 +2211,18 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
             202,
             &json!({"ok":true,"action":label,"message":"Команда запущена"}),
         ),
-        Err(ActionError::Busy) => message_response(409, "Предыдущая команда ещё выполняется"),
-        Err(ActionError::Start | ActionError::ConfigWrite) => {
-            message_response(500, "Команда службы завершилась ошибкой")
-        }
+        Err(ActionError::Busy) => json_response(
+            409,
+            &json!({"ok":false,"message":"Предыдущая команда ещё выполняется"}),
+        ),
+        Err(ActionError::Start) => json_response(
+            500,
+            &json!({"ok":false,"message":"Команда службы завершилась ошибкой"}),
+        ),
+        Err(ActionError::ConfigWrite) => json_response(
+            500,
+            &json!({"ok":false,"message":"Команда службы завершилась ошибкой"}),
+        ),
     }
 }
 
@@ -2380,7 +2271,7 @@ fn start_service_action(config: &Config, command: &str, args: &[&str]) -> Result
     } else {
         CONTROL_TIMEOUT
     };
-    start_action(config, child_command, timeout, ActionSetup::None)
+    start_action_command(config, child_command, timeout)
 }
 
 fn start_telegram_check(config: &Config, action: &str) -> Result<(), ActionError> {
@@ -2394,14 +2285,13 @@ fn start_telegram_check(config: &Config, action: &str) -> Result<(), ActionError
     {
         return Err(ActionError::Busy);
     }
+    let running = Arc::clone(&config.telegram_check_running);
     let mut command = Command::new(config.service_path.clone());
     command.arg(action);
-    let result = start_action(
-        config,
-        command,
-        TELEGRAM_CHECK_TIMEOUT,
-        ActionSetup::TelegramCheck,
-    );
+    let result =
+        start_action_command_with_completion(config, command, TELEGRAM_CHECK_TIMEOUT, move || {
+            running.store(false, Ordering::Release)
+        });
     if result.is_err() {
         config
             .telegram_check_running
@@ -2500,35 +2390,47 @@ fn start_update_worker(
     Ok(())
 }
 
-enum ActionSetup<'a> {
-    None,
-    TelegramCheck,
-    SaveWorkers(&'a [String]),
+fn start_action_command(
+    config: &Config,
+    child_command: Command,
+    timeout: Duration,
+) -> Result<(), ActionError> {
+    start_action_command_with_completion(config, child_command, timeout, || {})
 }
 
-fn start_action(
+fn start_action_command_with_completion<F>(
+    config: &Config,
+    child_command: Command,
+    timeout: Duration,
+    on_complete: F,
+) -> Result<(), ActionError>
+where
+    F: FnOnce() + Send + 'static,
+{
+    start_action_command_with_setup(config, child_command, timeout, || Ok(()), on_complete)
+}
+
+fn start_action_command_with_setup<F, S>(
     config: &Config,
     mut child_command: Command,
     timeout: Duration,
-    setup: ActionSetup<'_>,
-) -> Result<(), ActionError> {
+    setup: S,
+    on_complete: F,
+) -> Result<(), ActionError>
+where
+    F: FnOnce() + Send + 'static,
+    S: FnOnce() -> Result<(), ActionError>,
+{
     let mut state = config.action.lock().map_err(|_| ActionError::Start)?;
     if *state == "running" {
         return Err(ActionError::Busy);
     }
-    let telegram_check = match setup {
-        ActionSetup::None => None,
-        ActionSetup::TelegramCheck => Some(Arc::clone(&config.telegram_check_running)),
-        ActionSetup::SaveWorkers(domains) => {
-            write_worker_config(&config.config_path, domains)
-                .map_err(|_| ActionError::ConfigWrite)?;
-            if config.service_path.as_os_str().is_empty() {
-                return Err(ActionError::Start);
-            }
-            None
-        }
-    };
+    let previous_state = state.clone();
     *state = "running".into();
+    if let Err(error) = setup() {
+        *state = previous_state;
+        return Err(error);
+    }
     let shared = Arc::clone(&config.action);
     std::thread::Builder::new()
         .name("r2o-panel-action".into())
@@ -2590,9 +2492,7 @@ fn start_action(
             if let Ok(mut state) = shared.lock() {
                 *state = outcome.into();
             }
-            if let Some(running) = telegram_check {
-                running.store(false, Ordering::Release);
-            }
+            on_complete();
         })
         .map_err(|_| {
             *state = "failed".into();
@@ -2605,20 +2505,32 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
     if request.method == "GET" {
         return match worker_domains_from_config(&config.config_path) {
             Ok(domains) => json_response(200, &json!({"domains":domains})),
-            Err(_) => message_response(500, "Не удалось прочитать настройки Workers"),
+            Err(_) => json_response(
+                500,
+                &json!({"ok":false,"message":"Не удалось прочитать настройки Workers"}),
+            ),
         };
     }
     if !config.control_enabled || !same_origin(request) {
-        return message_response(403, "Изменять настройки можно только с этой панели");
+        return json_response(
+            403,
+            &json!({"ok":false,"message":"Изменять настройки можно только с этой панели"}),
+        );
     }
     if !request.header("Content-Type").is_some_and(|s| {
         s.get(..16)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/json"))
     }) {
-        return message_response(415, "Ожидается JSON со списком доменов");
+        return json_response(
+            415,
+            &json!({"ok":false,"message":"Ожидается JSON со списком доменов"}),
+        );
     }
     if request.header("Transfer-Encoding").is_some() {
-        return message_response(400, "Проверьте домены: до 8 имён без URL и пути");
+        return json_response(
+            400,
+            &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
+        );
     }
     let length = request.header("Content-Length").and_then(|s| {
         (!s.is_empty() && s.len() <= 4 && s.bytes().all(|byte| byte.is_ascii_digit()))
@@ -2626,30 +2538,53 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
             .flatten()
     });
     if length.is_none_or(|n| n == 0 || n > WORKER_BODY_MAX) || length != Some(request.body.len()) {
-        return message_response(400, "Проверьте домены: до 8 имён без URL и пути");
+        return json_response(
+            400,
+            &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
+        );
     }
     let domains = match worker_domains_from_json(request.body) {
         Ok(domains) => domains,
         Err(_) => {
-            return message_response(400, "Проверьте домены: до 8 имён без URL и пути");
+            return json_response(
+                400,
+                &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
+            );
         }
     };
+    let config_path = config.config_path.clone();
+    let service_missing = config.service_path.as_os_str().is_empty();
     let mut command = Command::new(config.service_path.clone());
     command.arg("telegram-restart");
-    match start_action(
+    match start_action_command_with_setup(
         config,
         command,
         CONTROL_TIMEOUT,
-        ActionSetup::SaveWorkers(&domains),
+        || {
+            write_worker_config(&config_path, &domains).map_err(|_| ActionError::ConfigWrite)?;
+            if service_missing {
+                return Err(ActionError::Start);
+            }
+            Ok(())
+        },
+        || {},
     ) {
-        Ok(()) => message_response(202, "Настройки сохранены, C11 перезапускается"),
-        Err(ActionError::Busy) => message_response(409, "Дождитесь завершения текущей команды"),
-        Err(ActionError::Start) => {
-            message_response(500, "Настройки сохранены, но C11 не удалось перезапустить")
-        }
-        Err(ActionError::ConfigWrite) => {
-            message_response(500, "Не удалось сохранить настройки Workers")
-        }
+        Ok(()) => json_response(
+            202,
+            &json!({"ok":true,"message":"Настройки сохранены, C11 перезапускается"}),
+        ),
+        Err(ActionError::Busy) => json_response(
+            409,
+            &json!({"ok":false,"message":"Дождитесь завершения текущей команды"}),
+        ),
+        Err(ActionError::Start) => json_response(
+            500,
+            &json!({"ok":false,"message":"Настройки сохранены, но C11 не удалось перезапустить"}),
+        ),
+        Err(ActionError::ConfigWrite) => json_response(
+            500,
+            &json!({"ok":false,"message":"Не удалось сохранить настройки Workers"}),
+        ),
     }
 }
 
@@ -2997,10 +2932,9 @@ struct EmbeddedAsset {
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
 fn embedded_response(request: &Request<'_>, name: &str, content_type: &str) -> Response {
-    let Ok(index) = EMBEDDED_ASSETS.binary_search_by(|(key, _)| key.cmp(&name)) else {
+    let Some(asset) = embedded_asset(name) else {
         return text_response(404, "not found\n");
     };
-    let asset = &EMBEDDED_ASSETS[index].1;
     let gzip = asset.plain.is_some() && accepts_gzip(request);
     let plain = asset.plain.filter(|_| !gzip);
     let etag = plain.map_or(asset.etag, |(tag, _)| tag);
@@ -3085,9 +3019,9 @@ fn read_json_object(path: &Path, limit: usize) -> Option<Value> {
     value.is_object().then_some(value)
 }
 
-/// Читает `state/update.json`, убирает хвостовые CR/LF и проверяет
-/// открывающую и закрывающую фигурные скобки. Порядок ключей, пробелы
-/// и остальные байты файла переходят в ответ.
+/// D2O `api_update` не разбирает `state/update.json`: он обрезает хвостовые
+/// CR/LF и проверяет только первую `{` и последнюю `}`. Тело отдаётся
+/// байт-в-байт, поэтому порядок ключей и пробелы сохраняются.
 fn read_update_state_body(path: &Path) -> Option<Vec<u8>> {
     let bytes = read_regular_file(path, 16 * 1024).ok()?;
     if bytes.len() >= 16 * 1024 {
@@ -3111,12 +3045,6 @@ fn read_regular_file_with_metadata(
     path: &Path,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
-    let (mut file, metadata) = open_regular_file(path)?;
-    let bytes = read_bounded_file(&mut file, metadata.len(), limit)?;
-    Ok((bytes, metadata))
-}
-
-fn open_regular_file(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3126,23 +3054,13 @@ fn open_regular_file(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "not a regular file",
-        ));
-    }
-    Ok((file, metadata))
-}
-
-fn read_bounded_file(file: &mut File, length: u64, limit: usize) -> std::io::Result<Vec<u8>> {
-    if length > limit as u64 {
+    if !metadata.is_file() || metadata.len() as usize > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "not a bounded regular file",
         ));
     }
-    let mut bytes = Vec::with_capacity(length as usize);
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(std::io::Error::new(
@@ -3150,378 +3068,60 @@ fn read_bounded_file(file: &mut File, length: u64, limit: usize) -> std::io::Res
             "file too large",
         ));
     }
-    Ok(bytes)
+    Ok((bytes, metadata))
 }
 
-const CATALOG_KEYS: [&str; 2] = ["boxes", "groups"];
-pub(crate) const BOXES_PREFIX: &[u8] = b",\"boxes\":[";
-pub(crate) const GROUPS_KEY: &[u8] = b",\"groups\":";
-
-enum CatalogField {
-    Buffered(Rc<BufferedCatalog>, usize),
-    Boxes(File, LiveIndex),
-}
-
-enum CatalogData {
-    Parsed(Value),
-    Indexed(IndexedBoxes),
-}
-
-struct BufferedCatalog {
-    raw: Vec<u8>,
-    ranges: OnceCell<[Option<CatalogRange>; 2]>,
-}
-
-struct CatalogRange {
-    revision: u64,
-    bytes: Range<usize>,
-}
-
-impl BufferedCatalog {
-    fn ranges(&self) -> &[Option<CatalogRange>; 2] {
-        // Сканируем только те снимки, из которых слияние выбрало детали каталога.
-        self.ranges.get_or_init(|| {
-            let start = self.raw.as_ptr() as usize;
-            top_level_raw_values(&self.raw, CATALOG_KEYS, true).map(|field| {
-                field.map(|field| {
-                    let offset = field.as_ptr() as usize - start;
-                    let mut hasher = DefaultHasher::new();
-                    hasher.write(field);
-                    CatalogRange {
-                        bytes: offset..offset + field.len(),
-                        revision: hasher.finish(),
-                    }
-                })
-            })
-        })
-    }
-}
-
-impl CatalogField {
-    fn revision(&self) -> Option<u64> {
-        match self {
-            Self::Buffered(input, field) => Some(input.ranges()[*field].as_ref()?.revision),
-            Self::Boxes(_, index) => Some(index.boxes_revision),
-        }
-    }
-
-    fn read(self) -> Option<CatalogData> {
-        match self {
-            Self::Buffered(input, field) => {
-                let bytes = input.ranges()[field].as_ref()?.bytes.clone();
-                serde_json::from_slice(&input.raw[bytes])
-                    .ok()
-                    .map(CatalogData::Parsed)
-            }
-            Self::Boxes(mut file, index) => {
-                let start = index.head_end + BOXES_PREFIX.len() as u64 - 1;
-                let length = usize::try_from(index.tail_start.checked_sub(start)?).ok()?;
-                file.seek(SeekFrom::Start(start)).ok()?;
-                let mut bytes = vec![0; length];
-                file.read_exact(&mut bytes).ok()?;
-                IndexedBoxes::validate(bytes).map(CatalogData::Indexed)
+fn catalog_revision(raw: &[u8]) -> Option<String> {
+    let mut hash = 14_695_981_039_346_656_037u64;
+    let mut found = false;
+    for (index, key) in ["boxes", "groups"].iter().enumerate() {
+        let raw_value = top_level_raw_value(raw, key);
+        hash ^= (index + 1) as u64;
+        hash = hash.wrapping_mul(1_099_511_628_211);
+        hash ^= raw_value.map_or(0, <[u8]>::len) as u64;
+        hash = hash.wrapping_mul(1_099_511_628_211);
+        if let Some(value) = raw_value {
+            found = true;
+            for byte in value {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(1_099_511_628_211);
             }
         }
     }
-}
-
-struct LiveStatusRead {
-    value: Value,
-    modified: Option<u64>,
-    catalog: [Option<CatalogField>; 2],
-    catalog_available: bool,
-    paged: Option<PagedStatus>,
-}
-
-struct PagedStatus {
-    revision: String,
-    status_bytes: usize,
-}
-
-impl LiveStatusRead {
-    fn fill_catalog(
-        &mut self,
-        requested: Option<&str>,
-    ) -> (Option<String>, bool, Option<IndexedBoxes>) {
-        let fields = self.catalog.each_ref().map(|field| {
-            field
-                .as_ref()
-                .map(|field| field.revision().ok_or(()))
-                .transpose()
-        });
-        let [Ok(boxes), Ok(groups)] = fields else {
-            self.catalog_available = false;
-            return (None, false, None);
-        };
-        let revision = catalog_revision([boxes, groups]);
-        let unchanged = revision.is_some() && requested == revision.as_deref();
-        if unchanged {
-            return (revision, true, None);
-        }
-        let fields = std::mem::take(&mut self.catalog).map(|field| match field {
-            Some(field) => field.read().map(Some),
-            None => Some(None),
-        });
-        let [Some(boxes), Some(groups)] = fields else {
-            self.catalog_available = false;
-            return (None, false, None);
-        };
-        let mut indexed = None;
-        for (key, data) in CATALOG_KEYS.into_iter().zip([boxes, groups]) {
-            match data {
-                Some(CatalogData::Parsed(value)) => self.value[key] = value,
-                Some(CatalogData::Indexed(boxes)) => indexed = Some(boxes),
-                None => {}
-            }
-        }
-        (revision, false, indexed)
-    }
-}
-
-fn read_live_status(
-    path: &Path,
-    limit: usize,
-    accept: impl FnOnce(Option<u64>) -> bool,
-) -> Option<LiveStatusRead> {
-    let (mut file, metadata) = open_regular_file(path).ok()?;
-    let modified = modified_seconds(&metadata);
-    if !accept(modified) {
-        return None;
-    }
-    let length = metadata.len();
-    let catalog_available = length <= limit as u64;
-    if let Some((raw, index)) = read_indexed_status(&mut file, length) {
-        let paged = (!catalog_available)
-            .then(|| {
-                indexed_groups(&raw, index).map(|groups| PagedStatus {
-                    revision: page_revision(groups, index),
-                    status_bytes: raw.len() - groups.len(),
-                })
-            })
-            .flatten();
-        let mut value = crate::live_status::parse(&raw, true)?;
-        value["boxes"] = Value::Null;
-        let catalog = if catalog_available {
-            let [_, groups] = buffer_catalog_fields(raw, [false, value.get("groups").is_some()]);
-            let boxes = CatalogField::Boxes(file, index);
-            [Some(boxes), groups]
-        } else {
-            [None, None]
-        };
-        return Some(LiveStatusRead {
-            value,
-            modified,
-            catalog,
-            catalog_available,
-            paged,
-        });
-    }
-
-    file.rewind().ok()?;
-    let raw = read_bounded_file(&mut file, length, limit).ok()?;
-    let mut value = crate::live_status::parse(&raw, true)?;
-    value.as_object_mut()?.remove(LIVE_INDEX_KEY);
-    let present = CATALOG_KEYS.map(|key| value.get(key).is_some());
-    Some(LiveStatusRead {
-        value,
-        catalog_available: true,
-        modified,
-        catalog: buffer_catalog_fields(raw, present),
-        paged: None,
-    })
-}
-
-fn read_live_layout(file: &mut File, length: u64) -> Option<(LiveIndex, usize)> {
-    let end_start = length.checked_sub(END_BYTES as u64)?;
-    let mut end = [0; END_BYTES];
-    file.seek(SeekFrom::Start(end_start)).ok()?;
-    file.read_exact(&mut end).ok()?;
-    let index = LiveIndex::from_end(&end, length)?;
-
-    let tail_bytes = end_start - index.tail_start;
-    let size = usize::try_from(index.head_end.checked_add(tail_bytes)?.checked_add(1)?).ok()?;
-    (size <= LIVE_STATUS_MAX && index.tail_start - index.head_end > BOXES_PREFIX.len() as u64)
-        .then_some((index, tail_bytes as usize))
-}
-
-fn read_indexed_status(file: &mut File, length: u64) -> Option<(Vec<u8>, LiveIndex)> {
-    let (index, tail_len) = read_live_layout(file, length)?;
-    let head_end = index.head_end as usize;
-    let size = head_end + tail_len + 1;
-    let mut raw = vec![0; size];
-    // Читаем заголовок и телеметрию с того же дескриптора, пропуская массив коробок.
-    file.rewind().ok()?;
-    file.read_exact(&mut raw[..head_end]).ok()?;
-    read_boxes_prefix(file)?;
-    file.seek(SeekFrom::Start(index.tail_start)).ok()?;
-    file.read_exact(&mut raw[head_end..size - 1]).ok()?;
-    raw[size - 1] = b'}';
-    if !raw[head_end..].starts_with(GROUPS_KEY) {
-        return None;
-    }
-    Some((raw, index))
-}
-
-fn read_boxes_prefix(file: &mut File) -> Option<()> {
-    let mut prefix = [0; BOXES_PREFIX.len()];
-    file.read_exact(&mut prefix).ok()?;
-    (prefix == BOXES_PREFIX).then_some(())
-}
-
-fn catalog_groups_match(
-    file: &mut File,
-    index: LiveIndex,
-    tail_len: usize,
-    groups_len: usize,
-    groups_hash: u64,
-) -> Option<bool> {
-    let request_len = GROUPS_KEY.len() + groups_len;
-    if groups_len < 2 || request_len > tail_len {
-        return Some(false);
-    }
-    file.seek(SeekFrom::Start(index.head_end)).ok()?;
-    read_boxes_prefix(file)?;
-    file.seek(SeekFrom::Start(index.tail_start)).ok()?;
-
-    // Длина из запроса задаёт предел чтения. Сверяем границу и хеш массива.
-    let mut small = [0; 512];
-    let mut large;
-    let tail = if request_len <= small.len() {
-        &mut small[..request_len]
-    } else {
-        large = vec![0; request_len];
-        &mut large
-    };
-    file.read_exact(tail).ok()?;
-    tail.strip_prefix(GROUPS_KEY)?;
-    Some(
-        groups_from_tail(tail)
-            .is_some_and(|groups| groups.len() == groups_len && hash_groups(groups) == groups_hash),
-    )
-}
-
-fn modified_seconds(metadata: &fs::Metadata) -> Option<u64> {
-    Some(
-        metadata
-            .modified()
-            .ok()?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs(),
-    )
-}
-
-fn buffer_catalog_fields(raw: Vec<u8>, [boxes, groups]: [bool; 2]) -> [Option<CatalogField>; 2] {
-    let input = Rc::new(BufferedCatalog {
-        raw,
-        ranges: OnceCell::new(),
-    });
-    [
-        boxes.then(|| CatalogField::Buffered(Rc::clone(&input), 0)),
-        groups.then(|| CatalogField::Buffered(input, 1)),
-    ]
-}
-
-fn catalog_revision(fields: [Option<u64>; 2]) -> Option<String> {
-    match fields {
-        [Some(boxes), Some(groups)] => Some(format!("{boxes:016x}{groups:016x}")),
-        [Some(boxes), None] => Some(format!("{boxes:016x}-")),
-        [None, Some(groups)] => Some(format!("-{groups:016x}")),
-        [None, None] => None,
-    }
-}
-
-fn indexed_groups(raw: &[u8], index: LiveIndex) -> Option<&[u8]> {
-    groups_from_tail(raw.get(index.head_end as usize..)?)
-}
-
-fn groups_from_tail(tail: &[u8]) -> Option<&[u8]> {
-    let array = tail.strip_prefix(GROUPS_KEY)?;
-    if !array.starts_with(b"[") {
-        return None;
-    }
-    let end = scan_json_value(array, 0)?;
-    (array[end - 1] == b']').then_some(&array[..end])
-}
-
-fn page_revision(groups: &[u8], index: LiveIndex) -> String {
-    format!(
-        "3-{:016x}{:016x}-{:06x}",
-        index.boxes_revision,
-        hash_groups(groups),
-        groups.len()
-    )
-}
-
-fn parse_page_revision(value: &str) -> Option<(u64, u64, usize)> {
-    let (revisions, len) = value.strip_prefix("3-")?.split_once('-')?;
-    if revisions.len() != 32
-        || len.len() != 6
-        || !revisions
-            .bytes()
-            .chain(len.bytes())
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let (boxes, groups) = revisions.split_at(16);
-    Some((
-        u64::from_str_radix(boxes, 16).ok()?,
-        u64::from_str_radix(groups, 16).ok()?,
-        usize::from_str_radix(len, 16).ok()?,
-    ))
-}
-
-fn hash_groups(groups: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(groups);
-    hasher.finish()
+    found.then(|| format!("{hash:016x}"))
 }
 
 fn top_level_raw_value<'a>(raw: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
-    let [value] = top_level_raw_values(raw, [wanted], false);
-    value
-}
-
-fn top_level_raw_values<'a, const N: usize>(
-    raw: &'a [u8],
-    wanted: [&str; N],
-    last: bool,
-) -> [Option<&'a [u8]>; N] {
-    let mut values = [None; N];
-    let _ = (|| {
-        let mut at = skip_ws(raw, 0);
-        if raw.get(at)? != &b'{' {
+    let mut at = skip_ws(raw, 0);
+    if raw.get(at)? != &b'{' {
+        return None;
+    }
+    at += 1;
+    loop {
+        at = skip_ws(raw, at);
+        if raw.get(at)? == &b'}' {
             return None;
         }
-        at += 1;
-        loop {
-            at = skip_ws(raw, at);
-            let key_start = at;
-            at = scan_string(raw, at)?;
-            let key: String = serde_json::from_slice(&raw[key_start..at]).ok()?;
-            at = skip_ws(raw, at);
-            if raw.get(at)? != &b':' {
-                return None;
-            }
-            let value_start = skip_ws(raw, at + 1);
-            at = scan_json_value(raw, value_start)?;
-            if let Some(index) = wanted.iter().position(|name| *name == key) {
-                if last || values[index].is_none() {
-                    values[index] = Some(&raw[value_start..at]);
-                }
-                if !last && values.iter().all(Option::is_some) {
-                    return Some(());
-                }
-            }
-            at = skip_ws(raw, at);
-            if raw.get(at)? != &b',' {
-                return None;
-            }
-            at += 1;
+        let key_start = at;
+        at = scan_string(raw, at)?;
+        let key: String = serde_json::from_slice(&raw[key_start..at]).ok()?;
+        at = skip_ws(raw, at);
+        if raw.get(at)? != &b':' {
+            return None;
         }
-    })();
-    values
+        at = skip_ws(raw, at + 1);
+        let value_start = at;
+        at = scan_json_value(raw, at)?;
+        if key == wanted {
+            return Some(&raw[value_start..at]);
+        }
+        at = skip_ws(raw, at);
+        match raw.get(at)? {
+            b',' => at += 1,
+            b'}' => return None,
+            _ => return None,
+        }
+    }
 }
 
 fn skip_ws(raw: &[u8], mut at: usize) -> usize {
@@ -3535,34 +3135,44 @@ fn scan_string(raw: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let mut at = start + 1;
-    loop {
-        at += memchr2(b'\\', b'"', raw.get(at..)?)?;
-        if raw[at] == b'"' {
-            return Some(at + 1);
+    while at < raw.len() {
+        match raw[at] {
+            b'\\' => at += 2,
+            b'"' => return Some(at + 1),
+            _ => at += 1,
         }
-        at += 2;
     }
+    None
 }
-pub(crate) fn scan_json_value(raw: &[u8], start: usize) -> Option<usize> {
+fn scan_json_value(raw: &[u8], start: usize) -> Option<usize> {
     match *raw.get(start)? {
         b'"' => scan_string(raw, start),
         b'{' | b'[' => {
             let mut at = start;
             let mut depth = 0usize;
+            let mut in_string = false;
             while at < raw.len() {
-                match raw[at] {
-                    b'"' => {
-                        at = scan_string(raw, at)?;
+                let byte = raw[at];
+                if in_string {
+                    if byte == b'\\' {
+                        at += 2;
                         continue;
                     }
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(at + 1);
-                        }
+                    if byte == b'"' {
+                        in_string = false;
                     }
-                    _ => {}
+                } else {
+                    match byte {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(at + 1);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 at += 1;
             }
@@ -3777,25 +3387,6 @@ mod http_tests {
     use std::time::Instant;
 
     #[test]
-    fn ревизия_каталога_берёт_последние_значения_верхнего_уровня() {
-        let revision_of = |raw: &[u8]| {
-            let fields = buffer_catalog_fields(raw.to_vec(), [true, true]);
-            catalog_revision(fields.map(|field| field.and_then(|field| field.revision())))
-        };
-        let revision = revision_of(br#"{"boxes":[9],"groups":[2]}"#);
-        assert!(revision.is_some());
-        assert_eq!(
-            revision_of(br#"{"other":{"boxes":[8]},"groups":[2],"bo\u0078es":[1],"boxes":[9]}"#,),
-            revision
-        );
-        assert_ne!(revision_of(br#"{"boxes":[9],"groups":[3]}"#), revision);
-        assert_eq!(
-            revision_of(br#"{"boxes":[1],"groups":"#),
-            revision_of(br#"{"boxes":[1]}"#)
-        );
-    }
-
-    #[test]
     fn response_send_honors_absolute_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3954,8 +3545,7 @@ mod http_tests {
                     }
                 ],
                 "families": [
-                    {"family": "composite", "plans": 1, "bindings": 2, "saved_bindings": 27, "history": 1, "history_orphan": 0,
-                        "initial_bindings": 25, "initial_checks": 31,
+                    {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
                         "outcomes": {"events": 1, "probes": 4, "application": 1}, "recipe_supported": false},
                     {"family": "quic", "plans": 0, "history": 0, "outcomes": null},
                     {"family": "voice", "plans": 0, "history": 0, "outcomes": null}
@@ -3998,8 +3588,7 @@ mod http_tests {
                     }
                 ],
                 "families": [
-                    {"family": "composite", "plans": 1, "bindings": 2, "saved_bindings": 26, "history": 1, "history_orphan": 0,
-                        "initial_bindings": 24, "initial_checks": 30,
+                    {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
                         "outcomes": {"events": 1, "probes": 2, "local_error": 1}, "recipe_supported": false},
                     {"family": "quic", "plans": 0, "bindings": 0, "history": 1, "history_orphan": 1,
                         "outcomes": {"events": 1, "protocol_response": 1}},
@@ -4029,9 +3618,6 @@ mod http_tests {
             .unwrap();
         assert_eq!(composite["plans"], 1);
         assert_eq!(composite["bindings"], 2);
-        assert_eq!(composite["saved_bindings"], 27);
-        assert_eq!(composite["initial_bindings"], 25);
-        assert_eq!(composite["initial_checks"], 31);
         assert_eq!(composite["history"], 2);
         assert_eq!(composite["recipe_supported"], false);
         assert_eq!(
@@ -4870,8 +4456,8 @@ fn strip_shell_value(raw: &str) -> Option<&str> {
                 .then_some(index)
         });
         let value = raw[..comment.unwrap_or(raw.len())].trim_matches([' ', '\t', '\r', '\n']);
-        // Завершающая кавычка без открывающей делает значение
-        // конфигурации недопустимым.
+        // D2O `normalize_shell_value`: незакрытая кавычка в некавыченном
+        // значении — ошибка конфигурации, а не часть значения.
         if value
             .as_bytes()
             .last()

@@ -10,13 +10,13 @@ use process_memory::{Growth, Measurement, ProcCpuStat, ProcessCpu};
 #[cfg(all(test, target_os = "linux"))]
 use r2o_core::process_diagnostics::proc_field;
 use r2o_core::process_diagnostics::status_number;
-use report::{MemoryRow, Report, Sample};
+use report::{MemoryRow, Report};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_long};
 use std::fs::File;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,7 +213,8 @@ pub fn memory_snapshot() -> [MemorySite; MEMORY_SITE_COUNT] {
     })
 }
 
-/// Учтённая память TCP, TLS и QUIC в байтах.
+/// (tracked_tcp, tracked_tls, tracked_quic) в байтах, как в C
+/// `d2k_diag_memory_counts`.
 pub fn tracked_memory_bytes() -> (u64, u64, u64) {
     let sites = memory_snapshot();
     (
@@ -285,8 +286,6 @@ pub fn madvise_json(stats: &MadviseStats) -> Value {
 }
 
 const EVENT_CAPACITY: usize = 64;
-const EVENT_LIMIT: usize = 16 * 1024;
-const EVENT_BYTES: usize = 80 * 1024;
 const LIMIT_CAPACITY: usize = 32;
 const SAMPLE_CAPACITY: usize = 120;
 const MEMORY_HISTORY_CAPACITY: usize = 1440;
@@ -294,7 +293,8 @@ const ANOMALY_CAPACITY: usize = 8;
 const GROWTH_CAPACITY: usize = 10;
 const CLIENT_HTTP_CAPACITY: usize = 8;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
-// Предел отчёта рассчитан с учётом истории до 1440 строк.
+// D2O: D2K_DIAG_REPORT_MAX (448 КиБ). История 1440 строк не помещается
+// в прежние 256 КиБ и молча перестала бы записываться.
 const REPORT_MAX: usize = 448 * 1024;
 const MEMORY_HISTORY_FIELDS: [&str; 20] = [
     "at_delta_s",
@@ -724,37 +724,6 @@ struct VoiceAdmissionSample {
     reason: VoiceAdmissionRejection,
 }
 
-enum Event {
-    Json(Vec<u8>),
-    Structured { value: Value, bytes: usize },
-}
-
-impl Event {
-    fn len(&self) -> usize {
-        match self {
-            Self::Json(json) => json.len(),
-            Self::Structured { bytes, .. } => *bytes,
-        }
-    }
-}
-
-#[derive(Default)]
-struct EventSize(usize);
-
-impl Write for EventSize {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
-        if self.0 > EVENT_LIMIT {
-            return Err(io::Error::other("превышен размер события"));
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 pub struct Recorder {
     dir: PathBuf,
     run_dir: PathBuf,
@@ -774,7 +743,7 @@ pub struct Recorder {
     sampled: Option<Instant>,
     event_total: u64,
     sample_total: u64,
-    events: VecDeque<Event>,
+    events: VecDeque<Value>,
     event_bytes: usize,
     oversized_events: u64,
     voice_rejection_total: u64,
@@ -962,45 +931,33 @@ impl Recorder {
             ("target", 255),
             ("protocol", 15),
             ("outcome", 31),
+            // C `event.reason[256]`: предел 255 байт, как у остальных строк.
             ("reason", 255),
             ("ip", 47),
             ("path", 15),
             ("kind", 7),
         ] {
-            let field = object.entry(key).or_insert(Value::Null);
-            let text = match std::mem::take(field) {
-                Value::String(text) => text,
-                _ => String::new(),
-            };
-            *field = Value::String(bounded_event_text(text, limit));
+            let value = object
+                .get_mut(key)
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+                .unwrap_or_default();
+            object.insert(key.into(), json!(bounded_event_text(value, limit)));
         }
-        let event = if object
-            .values()
-            .any(|field| field.is_object() || field.is_array())
-        {
-            let mut size = EventSize::default();
-            serde_json::to_writer(&mut size, &event)
-                .ok()
-                .map(|()| Event::Structured {
-                    value: event,
-                    bytes: size.0,
-                })
-        } else {
-            serde_json::to_vec(&event)
-                .ok()
-                .filter(|event| event.len() <= EVENT_LIMIT)
-                .map(Event::Json)
-        };
-        let Some(event) = event else {
+        const EVENT_LIMIT: usize = 16 * 1024;
+        const EVENT_BYTES: usize = 80 * 1024;
+        let length = serde_json::to_vec(&event).map_or(EVENT_LIMIT + 1, |bytes| bytes.len());
+        if length > EVENT_LIMIT {
             self.oversized_events = self.oversized_events.saturating_add(1);
             return;
-        };
-        let length = event.len();
+        }
         while self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES {
             let Some(old) = self.events.pop_front() else {
                 break;
             };
-            self.event_bytes = self.event_bytes.saturating_sub(old.len());
+            self.event_bytes = self
+                .event_bytes
+                .saturating_sub(serde_json::to_vec(&old).map_or(0, |bytes| bytes.len()));
         }
         self.events.push_back(event);
         self.event_bytes += length;
@@ -1114,10 +1071,7 @@ impl Recorder {
         {
             return;
         }
-        self.record_sample(now, collect_counts());
-    }
-
-    fn record_sample(&mut self, now: Instant, counts: Counts) {
+        let counts = collect_counts();
         self.sampled = Some(now);
         self.sample_total = self.sample_total.saturating_add(1);
         let at = unix_seconds();
@@ -1152,7 +1106,7 @@ impl Recorder {
             return;
         }
 
-        // Записываем переход AIMD при изменении лимита или ограничений ресурсов.
+        // D2O пишет переход AIMD только при смене маски/лимита, а не каждый снимок.
         let limit_changed = self.last_counts.is_none_or(|previous| {
             previous.limiter_mask != counts.limiter_mask
                 || previous.measurement_limit != counts.measurement_limit
@@ -1450,24 +1404,80 @@ impl Recorder {
                 .filter(|pid| *pid != 0),
             telegram.and_then(|row| row["start_ticks"].as_u64()),
         );
-        let sample = Sample {
-            at,
-            mono_ms,
-            meminfo: meminfo(&self.proc_dir),
-            conntrack: conntrack_count,
-            datapath_flows,
-            datapath_packets: std::array::from_fn(|index| {
-                let (_, _, value, fresh, _) = &datapath[index];
-                if *fresh && datapath_identity[index] == Some(true) {
-                    value["nfqueue"]["packets"].as_u64()
-                } else {
-                    None
-                }
-            }),
-            counts: &counts,
-            limit_age_ms,
-            processes: &processes,
-        };
+        let [mem_total_kib, mem_available_kib] = meminfo(&self.proc_dir);
+        let sample = json!({
+            "at": at,
+            "mono_ms": mono_ms,
+            "mem_total_kib": mem_total_kib,
+            "mem_available_kib": mem_available_kib,
+            "system_conntrack": conntrack_count,
+            "datapath_flows": datapath_flows,
+            "datapath_packets_v4_v6": datapath.each_ref().into_iter().zip(datapath_identity).map(|((_, _, value, fresh, _), identity)| {
+                (*fresh && identity == Some(true)).then(|| value["nfqueue"]["packets"].as_u64()).flatten()
+            }).collect::<Vec<_>>(),
+            "primary_controller_discovery_signals_received": counts.discovery_signals_received,
+            "charged_probes":counts.charged_probes,
+            "http_records": counts.http_records,
+            "http_queued": counts.http_queued,
+            "boxes": counts.boxes,
+            "bindings": counts.bindings,
+            "plans": counts.plans,
+            "observations": counts.observations,
+            "active": counts.active,
+            "queued": counts.queued,
+            "tasks": counts.tasks,
+            "snapshots": counts.snapshots,
+            "snapshot_bytes": counts.snapshot_bytes,
+            "catalog_bytes": counts.catalog_bytes,
+            "workers_running": counts.workers_running,
+            "workers_live": counts.workers_live,
+            "workers_result_pending": counts.workers_result_pending,
+            "workers_join_pending": counts.workers_join_pending,
+            "worker_oldest_age_ms": counts.worker_oldest_age_ms,
+            "worker_oldest_type": counts.worker_oldest_type,
+            "last_measurement_age_ms": counts.last_measurement_age_ms,
+            "workers_started": counts.workers_started,
+            "workers_joined": counts.workers_joined,
+            "worker_start_failures": counts.worker_start_failures,
+            "worker_join_failures": counts.worker_join_failures,
+            "http_failures": counts.http_failures,
+            "http_bytes": counts.http_bytes,
+            "http_records_bytes": counts.http_records_bytes,
+            "http_queue_bytes": counts.http_queue_bytes,
+            "http_failure_bytes": counts.http_failure_bytes,
+            "http_failure_limit_hits": counts.http_failure_limit_hits,
+            "http_failure_record_limit_hits": counts.http_failure_record_limit_hits,
+            "http_failure_alloc_failures": counts.http_failure_alloc_failures,
+            "http_record_limit_hits": counts.http_record_limit_hits,
+            "http_record_alloc_failures": counts.http_record_alloc_failures,
+            "http_queue_limit_hits": counts.http_queue_limit_hits,
+            "http_queue_alloc_failures": counts.http_queue_alloc_failures,
+            "measurement_limit": counts.measurement_limit,
+            "measurement_slots": counts.measurement_slots,
+            "resources_valid": counts.resources_valid,
+            "cpu_valid": counts.cpu_valid,
+            "cpu_free_pct": counts.cpu_free_pct,
+            "cpu_usage_pct": counts.cpu_usage_pct,
+            "busiest_core_usage_pct": counts.busiest_core_usage_pct,
+            "scheduler_cpu_reserve_pct": counts.cpu_free_pct,
+            "scheduler_cpu_available_millicores": counts.scheduler_cpu_available_millicores,
+            "discovery_queued": counts.discovery_queued,
+            "mem_valid": counts.mem_valid,
+            "scheduler_mem_avail_kib": counts.mem_valid.then_some(counts.mem_avail_kb),
+            "scheduler_mem_total_kib": counts.mem_valid.then_some(counts.mem_total_kb),
+            "scheduler_mem_reserve_kib": counts.mem_valid.then_some(counts.mem_reserve_kb),
+            "conntrack_valid": counts.conntrack_valid,
+            "conntrack_count": counts.conntrack_valid.then_some(counts.conntrack_count),
+            "conntrack_max": counts.conntrack_valid.then_some(counts.conntrack_max),
+            "limiter_mask": counts.limiter_mask,
+            "grow_pending": counts.grow_pending,
+            "resource_sequence": counts.resource_sequence,
+            "limit_sequence": counts.limit_sequence,
+            "limit_age_ms": limit_age_ms,
+            "task_states": task_states_json(&counts),
+            "limit_reason": limit_reason_values(&counts),
+            "processes": processes,
+        });
         let Ok(sample) = serde_json::value::to_raw_value(&sample) else {
             self.record_write_error("serialize", 0);
             return;
@@ -1828,9 +1838,8 @@ fn truncate_utf8(mut value: String, max_bytes: usize) -> String {
 }
 
 fn bounded_event_text(value: String, max_bytes: usize) -> String {
-    let end = value.find('\0').unwrap_or(value.len()).min(max_bytes);
-    let value = truncate_utf8(value, end);
-    if value.bytes().any(|byte| byte < b' ' && byte != b'\n') {
+    let value = value.split('\0').next().unwrap_or_default();
+    truncate_utf8(
         value
             .chars()
             .map(|character| {
@@ -1840,10 +1849,9 @@ fn bounded_event_text(value: String, max_bytes: usize) -> String {
                     character
                 }
             })
-            .collect()
-    } else {
-        value
-    }
+            .collect(),
+        max_bytes,
+    )
 }
 
 fn ensure_diagnostics_dir(dir: &Path, create: bool) -> bool {
@@ -2044,7 +2052,8 @@ fn process_detail(
 ) -> Value {
     let field = |key| status_number(status, key);
     let fd_count = read_fd_count(&base.join("fd"));
-    // Для отчёта достаточно сводки smaps_rollup.
+    // D2O читает только smaps_rollup; полный smaps не обходит даже как
+    // fallback, потому что это дорого и не требуется для отчёта.
     let (rollup_status, rollup_source, rollup_errno, rollup) = read_smaps_rollup(base);
     json!({
         "pid":process["pid"],"at":at,"mono_ms":mono_ms,"rss_kib":process["rss_kib"],
@@ -2060,8 +2069,9 @@ fn process_detail(
     })
 }
 
-/// Если каталог процесса доступен, отсутствие smaps_rollup означает
-/// статус unsupported без кода ошибки.
+/// Повторяет семантику D2O `read_detail`: отсутствие smaps_rollup при
+/// существующем каталоге процесса — ожидаемое ограничение ядра
+/// (unsupported без errno), а не ошибка чтения.
 const ROLLUP_UNAVAILABLE: u8 = 1;
 const ROLLUP_OK: u8 = 2;
 const ROLLUP_PARSE_ERROR: u8 = 3;
@@ -2165,13 +2175,12 @@ fn read_fd_count(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Counts, EVENT_BYTES, EVENT_CAPACITY, EVENT_LIMIT, MADVISE_ERRNO_SLOTS, MEMORY_SITE_COUNT,
-        MadviseErrno, MadviseStats, Recorder, bounded_event_text, compact_bytes, compact_bytes_kib,
-        compact_count, compact_kib, diagnostic_ring_bytes, limit_event_json, limit_reason_values,
-        madvise_json, memory_acquire, memory_active, memory_alloc_failure, memory_enable,
-        memory_release, memory_snapshot, memory_tracking_json, optional_proc_status, proc_field,
-        proc_pid_dir_present, read_smaps_rollup, rollup_status_text, tracked_memory_bytes,
-        truncate_utf8,
+        Counts, EVENT_CAPACITY, MADVISE_ERRNO_SLOTS, MEMORY_SITE_COUNT, MadviseErrno, MadviseStats,
+        Recorder, bounded_event_text, compact_bytes, compact_bytes_kib, compact_count, compact_kib,
+        diagnostic_ring_bytes, limit_event_json, limit_reason_values, madvise_json, memory_acquire,
+        memory_active, memory_alloc_failure, memory_enable, memory_release, memory_snapshot,
+        memory_tracking_json, optional_proc_status, proc_field, proc_pid_dir_present,
+        read_smaps_rollup, rollup_status_text, tracked_memory_bytes, truncate_utf8,
     };
     use serde_json::json;
     use std::fs::{self, OpenOptions};
@@ -2179,10 +2188,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     static MEMORY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn event_json(event: &super::Event) -> serde_json::Value {
-        serde_json::from_slice(&serde_json::to_vec(event).unwrap()).unwrap()
-    }
 
     #[cfg(unix)]
     #[test]
@@ -2420,6 +2425,7 @@ mod tests {
         let anomaly = recorder.anomalies.back().unwrap();
         assert_eq!(anomaly["kind"], "diagnostic-json-write-error");
         assert_eq!(anomaly["stage"], "open-temp");
+        // C `d2k_diag_record_write_error` сохраняет error в anomaly.code.
         assert_eq!(anomaly["error_code"], json!(libc::EACCES));
         assert!(anomaly["rss_delta_kib"].is_null());
         assert!(anomaly["accounted_delta_kib"].is_null());
@@ -2452,10 +2458,11 @@ mod tests {
         }
         assert_eq!(recorder.event_total, 70);
         assert_eq!(recorder.events.len(), EVENT_CAPACITY);
-        assert_eq!(event_json(recorder.events.front().unwrap())["id"], json!(7));
-        assert_eq!(event_json(recorder.events.back().unwrap())["id"], json!(70));
+        assert_eq!(recorder.events.front().unwrap()["id"], json!(7));
+        assert_eq!(recorder.events.back().unwrap()["id"], json!(70));
 
-        let last = event_json(recorder.events.back().unwrap());
+        // C `copy` режет строки по размерам полей event (cap-1 байт).
+        let last = recorder.events.back().unwrap();
         assert_eq!(last["target"].as_str().unwrap().len(), 255);
         assert_eq!(last["protocol"].as_str().unwrap().len(), 15);
         assert_eq!(last["outcome"].as_str().unwrap().len(), 31);
@@ -2468,29 +2475,7 @@ mod tests {
         // Событие без id получает event_total; не-объект и выключенный
         // сбор игнорируются.
         recorder.record(json!({"target": "x"}));
-        assert_eq!(event_json(recorder.events.back().unwrap())["id"], json!(71));
-        for id in 72..90 {
-            recorder.record(json!({"id": id, "evidence": {"trace": "x".repeat(12 * 1024)}}));
-        }
-        assert_eq!(recorder.events.len(), 6);
-        assert_eq!(
-            event_json(recorder.events.front().unwrap())["id"],
-            json!(84)
-        );
-        assert_eq!(
-            recorder.event_bytes,
-            recorder
-                .events
-                .iter()
-                .map(|event| serde_json::to_vec(event).unwrap().len())
-                .sum::<usize>()
-        );
-        assert!(recorder.event_bytes <= EVENT_BYTES);
-        let bytes = recorder.event_bytes;
-        recorder.record(json!({"evidence": {"trace": "ы".repeat(EVENT_LIMIT)}}));
-        assert_eq!(recorder.oversized_events, 1);
-        assert_eq!(recorder.event_bytes, bytes);
-        assert_eq!(event_json(recorder.events.back().unwrap())["id"], json!(89));
+        assert_eq!(recorder.events.back().unwrap()["id"], json!(71));
         let total = recorder.event_total;
         recorder.record(json!(1));
         assert_eq!(recorder.event_total, total);
@@ -2826,7 +2811,7 @@ mod tests {
         assert_eq!(recorder.voice_rejection_total, 13);
         assert_eq!(recorder.voice_rejections.len(), VOICE_REJECTION_CAPACITY);
         assert_eq!(recorder.events.len(), 1);
-        assert_eq!(event_json(&recorder.events[0])["outcome"], "confirmed");
+        assert_eq!(recorder.events[0]["outcome"], "confirmed");
         let first = serde_json::to_value(recorder.voice_rejections.front().unwrap()).unwrap();
         let last = serde_json::to_value(recorder.voice_rejections.back().unwrap()).unwrap();
         assert_eq!(first["client_port"], 40_015);

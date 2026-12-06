@@ -1,7 +1,6 @@
 //! Кортежи, NAT и счётчики из текстовой таблицы conntrack.
 
 use crate::conntrack::{R2oConntrackInfo, R2oConntrackNatSource, R2oConntrackTuple};
-use memchr::memchr;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -46,20 +45,6 @@ pub struct R2oProcSnapshot {
     table_error: Option<R2oProcMatch>,
 }
 
-enum Matches<'a> {
-    Batch(&'a mut HashMap<R2oConntrackTuple, R2oProcMatch>),
-    Single(&'a R2oConntrackTuple, &'a mut R2oProcMatch),
-}
-
-impl Matches<'_> {
-    fn get_mut(&mut self, tuple: &R2oConntrackTuple) -> Option<&mut R2oProcMatch> {
-        match self {
-            Self::Batch(entries) => entries.get_mut(tuple),
-            Self::Single(target, result) => (*target == tuple).then_some(&mut **result),
-        }
-    }
-}
-
 impl R2oProcSnapshot {
     pub fn read(path: &Path, tuples: impl IntoIterator<Item = R2oConntrackTuple>) -> Self {
         Self::read_with_limits(path, tuples, MAX_TABLE_BYTES, Some(MAX_TABLE_TIME))
@@ -81,12 +66,17 @@ impl R2oProcSnapshot {
                 table_error: None,
             };
         }
-        let file = match open_table(path) {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) => {
+                let table_error = if error.kind() == io::ErrorKind::NotFound {
+                    R2oProcMatch::TableMissing
+                } else {
+                    R2oProcMatch::Unavailable
+                };
                 return Self {
                     entries,
-                    table_error: Some(error),
+                    table_error: Some(table_error),
                 };
             }
         };
@@ -99,12 +89,42 @@ impl R2oProcSnapshot {
     }
 
     fn scan(
-        reader: impl BufRead,
+        mut reader: impl BufRead,
         mut entries: HashMap<R2oConntrackTuple, R2oProcMatch>,
         byte_limit: usize,
         deadline: Option<Instant>,
     ) -> Self {
-        let table_error = scan_lines(reader, Matches::Batch(&mut entries), byte_limit, deadline);
+        let mut line = Vec::new();
+        let mut read = 0;
+        let table_error = loop {
+            if deadline.is_some_and(|time| Instant::now() >= time) {
+                break Some(R2oProcMatch::Incomplete);
+            }
+            line.clear();
+            let limit = (byte_limit - read).min(MAX_LINE_BYTES) + 1;
+            let len = match reader
+                .by_ref()
+                .take(limit as u64)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(len) => len,
+                Err(_) => break Some(R2oProcMatch::Incomplete),
+            };
+            if deadline.is_some_and(|time| Instant::now() >= time) {
+                break Some(R2oProcMatch::Incomplete);
+            }
+            if len == 0 {
+                break None;
+            }
+            read += len;
+            if read > byte_limit || len > MAX_LINE_BYTES || line.last() != Some(&b'\n') {
+                break Some(R2oProcMatch::Incomplete);
+            }
+            match visit_line(&line, &mut entries) {
+                Ok(()) => {}
+                Err(()) => break Some(R2oProcMatch::Incomplete),
+            }
+        };
         Self {
             entries,
             table_error,
@@ -118,86 +138,9 @@ impl R2oProcSnapshot {
     }
 }
 
-fn open_table(path: &Path) -> Result<File, R2oProcMatch> {
-    File::open(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            R2oProcMatch::TableMissing
-        } else {
-            R2oProcMatch::Unavailable
-        }
-    })
-}
-
-fn scan_lines(
-    mut reader: impl BufRead,
-    mut entries: Matches<'_>,
-    byte_limit: usize,
-    deadline: Option<Instant>,
-) -> Option<R2oProcMatch> {
-    let mut partial = Vec::new();
-    let mut remaining = byte_limit;
-    loop {
-        if deadline.is_some_and(|time| Instant::now() >= time) {
-            return Some(R2oProcMatch::Incomplete);
-        }
-        let buffer = match reader.fill_buf() {
-            Ok(buffer) => buffer,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Some(R2oProcMatch::Incomplete),
-        };
-        let limit = remaining.min(MAX_LINE_BYTES) + 1;
-        let peek = &buffer[..buffer.len().min(limit)];
-        let (line, consume) = match memchr(b'\n', peek) {
-            Some(end) => (&peek[..=end], end + 1),
-            None if peek.is_empty() => (&[][..], 0),
-            None => {
-                // Только строку на границе буфера собираем в отдельный буфер.
-                partial.clear();
-                if reader
-                    .by_ref()
-                    .take(limit as u64)
-                    .read_until(b'\n', &mut partial)
-                    .is_err()
-                {
-                    return Some(R2oProcMatch::Incomplete);
-                }
-                (partial.as_slice(), 0)
-            }
-        };
-        if deadline.is_some_and(|time| Instant::now() >= time) {
-            return Some(R2oProcMatch::Incomplete);
-        }
-        if line.is_empty() {
-            return None;
-        }
-        if line.len() > remaining
-            || line.len() > MAX_LINE_BYTES
-            || line.last() != Some(&b'\n')
-            || visit_line(line, &mut entries).is_err()
-        {
-            return Some(R2oProcMatch::Incomplete);
-        }
-        remaining -= line.len();
-        reader.consume(consume);
-    }
-}
-
 pub fn lookup(path: &Path, tuple: &R2oConntrackTuple) -> R2oProcNatLookup {
     // NAT подтверждает уникальность по всей таблице. Бюджет применяется к периодическому наблюдению.
-    let found = match open_table(path) {
-        Ok(file) => {
-            let mut found = R2oProcMatch::Missing;
-            scan_lines(
-                BufReader::new(file),
-                Matches::Single(tuple, &mut found),
-                usize::MAX,
-                None,
-            )
-            .unwrap_or(found)
-        }
-        Err(error) => error,
-    };
-    match found {
+    match R2oProcSnapshot::read_with_limits(path, [*tuple], usize::MAX, None).get(tuple) {
         R2oProcMatch::TableMissing => R2oProcNatLookup::TableMissing,
         R2oProcMatch::Unavailable => R2oProcNatLookup::Unavailable,
         R2oProcMatch::Incomplete => R2oProcNatLookup::Incomplete,
@@ -211,7 +154,10 @@ pub fn lookup(path: &Path, tuple: &R2oConntrackTuple) -> R2oProcNatLookup {
     }
 }
 
-fn visit_line(line: &[u8], entries: &mut Matches<'_>) -> Result<(), ()> {
+fn visit_line(
+    line: &[u8],
+    entries: &mut HashMap<R2oConntrackTuple, R2oProcMatch>,
+) -> Result<(), ()> {
     let mut fields = line
         .split(|byte| byte.is_ascii_whitespace())
         .filter(|field| !field.is_empty());
@@ -339,38 +285,26 @@ fn parse_tuple<'a>(
     })
 }
 
-fn decimal<T: TryFrom<u32> + std::str::FromStr>(field: &[u8]) -> Option<T> {
-    if field.is_empty() {
-        return None;
-    }
-    // Девять десятичных цифр помещаются в u32. Длинные значения проверяет FromStr.
-    if field.len() <= 9 {
-        let value = field.iter().try_fold(0u32, |value, &byte| {
-            let digit = byte.wrapping_sub(b'0');
-            (digit <= 9).then_some(value * 10 + u32::from(digit))
-        })?;
-        return T::try_from(value).ok();
-    }
-    if !field.iter().all(u8::is_ascii_digit) {
+fn decimal<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
         return None;
     }
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
 fn parse_address(text: &[u8], family: u8) -> Option<[u8; 16]> {
+    let text = std::str::from_utf8(text).ok()?;
     match family {
         4 => {
             let mut address = [0; 16];
-            let mut parts = text.split(|&byte| byte == b'.');
+            let mut parts = text.split('.');
             for octet in &mut address[..4] {
-                *octet = decimal(parts.next()?)?;
+                *octet = decimal(parts.next()?.as_bytes())?;
             }
             parts.next().is_none().then_some(address)
         }
-        6 => parse_kernel_ipv6(text).or_else(|| {
-            std::str::from_utf8(text)
-                .ok()?
-                .parse::<Ipv6Addr>()
+        6 => parse_kernel_ipv6(text.as_bytes()).or_else(|| {
+            text.parse::<Ipv6Addr>()
                 .ok()
                 .map(|address| address.octets())
         }),
@@ -427,6 +361,37 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[test]
+    fn полный_формат_ipv6_совпадает_со_стандартным_разбором() {
+        let standard = |text: &[u8]| {
+            std::str::from_utf8(text)
+                .ok()?
+                .parse::<Ipv6Addr>()
+                .ok()
+                .map(|address| address.octets())
+        };
+        let sample = *b"2001:0db8:fedc:ABCD:9876:AaBb:cCdD:EeFf";
+        assert_eq!(parse_kernel_ipv6(&sample), standard(&sample));
+        for index in 0..sample.len() {
+            for byte in u8::MIN..=u8::MAX {
+                let mut changed = sample;
+                changed[index] = byte;
+                assert_eq!(
+                    parse_address(&changed, 6),
+                    standard(&changed),
+                    "{changed:?}"
+                );
+            }
+        }
+        for text in [
+            "::",
+            "::ffff:192.0.2.1",
+            "2001:db8:abcd:9876:aaaa:bbbb:192.0.2.100",
+        ] {
+            assert_eq!(parse_address(text.as_bytes(), 6), standard(text.as_bytes()));
+        }
+    }
+
     const TCP4: &[u8] = b"ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 packets=4 bytes=280 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 packets=2 bytes=120 [ASSURED] mark=0 zone=5 use=2\n";
     const UDP6: &[u8] = b"ipv6 10 udp 17 20 src=2001:db8::1 dst=2001:db8::2 sport=53000 dport=443 zone-orig=7 packets=1 bytes=68 [UNREPLIED] src=2001:db8::2 dst=2001:db8:1::1 sport=443 dport=38000 packets=0 bytes=0 use=2\n";
     const WITHOUT_COUNTERS: &[u8] = b"ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 mark=0 use=2\n";
@@ -470,37 +435,6 @@ mod tests {
             test_scan(Cursor::new(b""), &[tcp4()], 0).get(&tcp4()),
             R2oProcMatch::Missing
         );
-    }
-
-    #[test]
-    fn полный_формат_ipv6_совпадает_со_стандартным_разбором() {
-        let standard = |text: &[u8]| {
-            std::str::from_utf8(text)
-                .ok()?
-                .parse::<Ipv6Addr>()
-                .ok()
-                .map(|address| address.octets())
-        };
-        let sample = *b"2001:0db8:fedc:ABCD:9876:AaBb:cCdD:EeFf";
-        assert_eq!(parse_kernel_ipv6(&sample), standard(&sample));
-        for index in 0..sample.len() {
-            for byte in u8::MIN..=u8::MAX {
-                let mut changed = sample;
-                changed[index] = byte;
-                assert_eq!(
-                    parse_address(&changed, 6),
-                    standard(&changed),
-                    "{changed:?}"
-                );
-            }
-        }
-        for text in [
-            "::",
-            "::ffff:192.0.2.1",
-            "2001:db8:abcd:9876:aaaa:bbbb:192.0.2.100",
-        ] {
-            assert_eq!(parse_address(text.as_bytes(), 6), standard(text.as_bytes()));
-        }
     }
 
     #[test]
@@ -632,25 +566,6 @@ mod tests {
         assert_eq!(expired.get(&tcp4()), R2oProcMatch::Incomplete);
     }
 
-    #[test]
-    fn граница_буфера_сохраняет_неоднозначность_и_признак_неполной_строки() {
-        let rows = [TCP4, UDP6, TCP4].concat();
-        let complete = rows.as_slice();
-        let truncated = &complete[..complete.len() - 1];
-        for capacity in [1, 7, TCP4.len() - 1, TCP4.len(), TCP4.len() + 1, 4096] {
-            for (input, expected) in [
-                (complete, R2oProcMatch::Ambiguous),
-                (truncated, R2oProcMatch::Incomplete),
-            ] {
-                let reader = BufReader::with_capacity(capacity, Cursor::new(input));
-                assert_eq!(
-                    test_scan(reader, &[tcp4()], rows.len()).get(&tcp4()),
-                    expected
-                );
-            }
-        }
-    }
-
     struct BrokenRead;
 
     impl Read for BrokenRead {
@@ -685,14 +600,9 @@ mod tests {
             b"256.1.1.1",
             b"1.2.3.4.5",
             b"1.2.3.4 ",
-            b"1.2.3.\xff",
         ] {
             assert_eq!(parse_address(invalid, 4), None);
         }
         assert_eq!(parse_address(b"fe80::1%eth0", 6), None);
-        assert_eq!(decimal::<u16>(b"00000065535"), Some(u16::MAX));
-        assert_eq!(decimal::<u16>(b"00000065536"), None);
-        assert_eq!(decimal::<u64>(b"18446744073709551615"), Some(u64::MAX));
-        assert_eq!(decimal::<u64>(b"18446744073709551616"), None);
     }
 }

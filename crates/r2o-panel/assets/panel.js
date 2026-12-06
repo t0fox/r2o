@@ -265,10 +265,6 @@
 
   var DISCOVERY_QUEUED = "ожидает безопасного слота замера";
 
-  function displayBoxes(boxes) {
-    return list(boxes).filter(function (box) { return box.id !== "direct"; });
-  }
-
   function model(status, received, now) {
     var snap = (status && status.snapshot) || {};
     var k = (status && status.knowledge) || {};
@@ -282,7 +278,7 @@
       searches: searches, hunting: active.length,
       running: searches.filter(function (s) { return s.phase !== DISCOVERY_QUEUED; }),
       queued: searches.filter(function (s) { return s.phase === DISCOVERY_QUEUED; }),
-      groups: list(k.groups), boxes: displayBoxes(k.boxes),
+      groups: list(k.groups), boxes: list(k.boxes),
       mode: str(snap.mode) || "observe"
     };
 
@@ -462,7 +458,6 @@
     this.win = win;
     this.status = null;
     this.catalogRevision = null;
-    this.pagedCatalog = null;
     this.lastPoll = 0;
     this.lastUpdatePoll = null;
     this.received = 0;
@@ -597,7 +592,6 @@
       }
       if (this.m) this.renderTelegram(this.m, true);
     }
-    if (id === "boxes" && this.m) this.renderCatalog(false);
     if (global.R2oPanelMotion && previous !== id) global.R2oPanelMotion.enter(screen);
     if (Motion.on() && !options.instant) {
       var g = Motion.g;
@@ -712,10 +706,12 @@
       });
     });
     m.boxes.forEach(function (box, index) {
+      var sigs = list(box.signals);
+      var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
       out.push({
         kind: "box", route: "boxes", boxId: str(box.id),
         title: "Коробка " + (index + 1) + " · " + str(box.id),
-        meta: boxEvidenceLabel(box) + " · " + count(list(box.bindings).length, "цель", "цели", "целей"),
+        meta: first + " · " + count(list(box.bindings).length, "цель", "цели", "целей"),
         icon: "i-boxes"
       });
     });
@@ -2843,9 +2839,6 @@
     var shape = num(binding && binding.shape);
     return !!str(binding && binding.ech_origin) || shape === 6 || shape === 10 || shape === 13;
   }
-  function bindingIsOff(binding) {
-    return binding.enabled === false && binding.kind !== "initial";
-  }
   var PROOF_ORIGINS = {
     1: "Зонд Discovery", 2: "Клиентское соединение", 3: "STUN",
     4: "Проверка голосового транспорта", 5: "Рукопожатие зонда", 6: "Рукопожатие при повторе"
@@ -2856,12 +2849,10 @@
     var plans = [];
     var planById = new Map();
     var bindingCount = 0;
-    var initialCount = 0;
-    var enabledInitialCount = 0;
     list(m && m.boxes).forEach(function (box) {
       var bindings = new Map();
       list(box && box.bindings).forEach(function (binding) {
-        if (!binding || bindingIsOff(binding)) return;
+        if (!binding || binding.enabled === false) return;
         var id = str(binding.plan_id);
         if (!bindings.has(id)) bindings.set(id, []);
         bindings.get(id).push(binding);
@@ -2871,15 +2862,9 @@
         var name = str(model && model.family) || str(plan && plan.family) || "unknown";
         var id = str(plan && plan.id);
         var own = bindings.get(id) || [];
-        var ech = 0, lastConfirmedAt = 0, initialBindings = 0, initialChecks = 0, initialRechecks = 0;
+        var ech = 0, lastConfirmedAt = 0;
         var compatibility = new Set(), origins = new Set();
         own.forEach(function (bd) {
-          if (bd.kind === "initial") {
-            initialBindings++;
-            initialChecks += num(bd.successes) || 0;
-            if (bd.recheck) initialRechecks++;
-            if (bd.enabled === true) enabledInitialCount++;
-          }
           if (isEchBinding(bd)) ech++;
           var confirmed = parseTime(bd.confirmed);
           if (confirmed && confirmed > lastConfirmedAt) lastConfirmedAt = confirmed;
@@ -2891,11 +2876,9 @@
           compatibility.add(context.filter(Boolean).join(" · "));
           origins.add(PROOF_ORIGINS[bd.verified_by] || "Источник не записан");
         });
-        bindingCount += own.length - initialBindings;
-        initialCount += initialBindings;
+        bindingCount += own.length;
         var entry = {
-          box: box, plan: plan, family: name, bindings: own.length - initialBindings, echBindings: ech,
-          initialBindings: initialBindings, initialChecks: initialChecks, initialRechecks: initialRechecks,
+          box: box, plan: plan, family: name, bindings: own.length, echBindings: ech,
           lastConfirmedAt: lastConfirmedAt, history: 0, lastState: "", lastAt: 0,
           compatibility: Array.from(compatibility), origins: Array.from(origins),
           repeatedChecks: 0, parameterizedChecks: 0
@@ -2917,7 +2900,7 @@
         }
       }
     });
-    return { plans: plans, bindings: bindingCount, initialBindings: initialCount, enabledInitialBindings: enabledInitialCount };
+    return { plans: plans, bindings: bindingCount };
   }
 
   function experienceUsageNode(doc, r) {
@@ -2952,26 +2935,11 @@
   function experienceFamiliesNode(doc, families) {
     var columns = ["c-family", "c-saved", "c-coverage", "c-outcomes"];
     var table = experienceTable(doc, "experience-family-table", columns,
-      ["Семейство", "Каталог и история", "Поддержка опыта", "Замеры за сеанс"]);
+      ["Семейство", "Каталог и история", "Поддержка опыта", "Текущий сеанс"]);
     families.forEach(function (f) {
-      var savedBindings = num(f.saved_bindings);
-      var initialBindings = num(f.initial_bindings) || 0;
       var saved = [count(f.plans, "план", "плана", "планов"),
-        savedBindings !== null
-          ? count(savedBindings, "сохранённая привязка", "сохранённые привязки", "сохранённых привязок")
-          : count(f.bindings, "активная привязка", "активные привязки", "активных привязок"),
+        count(f.bindings, "привязка", "привязки", "привязок"),
         count(f.history, "запись истории", "записи истории", "записей истории")];
-      var catalog = [saved.join(" · ")];
-      var ordinaryBindings = num(f.regular_enabled_bindings);
-      if (savedBindings !== null && initialBindings && ordinaryBindings !== null) {
-        catalog.push(count(ordinaryBindings, "включённая обычная привязка", "включённые обычные привязки", "включённых обычных привязок"));
-      }
-      if (initialBindings) {
-        catalog.push((savedBindings === null ? "" : "Из них ") +
-          count(initialBindings, "начальная HTTPS-привязка", "начальные HTTPS-привязки", "начальных HTTPS-привязок") +
-          " · " + count(f.initial_checks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS"));
-      }
-      catalog.push(count(f.recipe_rows, "исход с параметрами", "исхода с параметрами", "исходов с параметрами"));
       var coverage = {
         scoped_tcp: f.history_ranking ? "История TCP влияет на порядок проб" : "История TCP с точной областью",
         runtime_only: "Исходы текущего сеанса",
@@ -2982,21 +2950,22 @@
       if (observed) {
         result = [count(observed.events, "исход", "исхода", "исходов") + " · " +
           count(observed.probes, "проба", "пробы", "проб")];
-        var labels = { applied: "план исполнился в пробе", transport_established: "транспорт",
+        var labels = { applied: "применение", transport_established: "транспорт",
           transport_ack: "TCP ACK", handshake: "рукопожатие",
           protocol_response: f.family === "quic" ? "QUIC-ответ" : "ответ протокола",
-          application: "полный обмен в пробе", transport_rejected: "отказ транспорта", rejected: "отказ",
+          application: "полный обмен", transport_rejected: "отказ транспорта", rejected: "отказ",
           unknown: "неопределённо", local_error: "локальная ошибка", cancelled: "отменено" };
         var details = Object.keys(labels).filter(function (key) { return labels[key] && observed[key]; })
           .map(function (key) { return labels[key] + " " + observed[key]; });
         if (details.length) result.push(details.join(" · "));
       }
       var row = el(doc, "tr");
-      var cells = [[recipeFamilyLabel(f.family)], catalog,
+      var cells = [[recipeFamilyLabel(f.family)], [saved.join(" · "),
+        count(f.recipe_rows, "исход с параметрами", "исхода с параметрами", "исходов с параметрами")],
         [coverage, f.recipe_supported === true ? "Поддерживает параметры для совместимого плана" : "Параметры для переноса не сохраняются"], result];
       cells.forEach(function (parts, index) {
         var cell = el(doc, "td", columns[index], parts[0]);
-        parts.slice(1).forEach(function (part) { cell.appendChild(el(doc, "small", "", part)); });
+        if (parts[1]) cell.appendChild(el(doc, "small", "", parts[1]));
         row.appendChild(cell);
       });
       table.append(row);
@@ -3090,21 +3059,14 @@
       row.appendChild(model);
 
       var bindings = el(doc, "td", "c-bindings");
-      bindings.appendChild(el(doc, "b", "", String(entry.bindings + entry.initialBindings)));
+      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
       if (entry.echBindings) bindings.appendChild(el(doc, "small", "", "ECH: " + entry.echBindings));
-      if (entry.initialBindings) {
-        bindings.appendChild(el(doc, "small", "", count(entry.initialBindings, "начальная HTTPS-привязка", "начальные HTTPS-привязки", "начальных HTTPS-привязок")));
-      } else if (!entry.bindings) {
-        bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
-      }
+      if (!entry.bindings) bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
       row.appendChild(bindings);
 
       var history = el(doc, "td", "c-history");
       if (num(plan.successes)) {
         history.appendChild(el(doc, "b", "", count(plan.successes, "подтверждение", "подтверждения", "подтверждений")));
-      }
-      if (entry.initialChecks) {
-        history.appendChild(el(doc, "small", "", count(entry.initialChecks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS")));
       }
       if (entry.origins.length) history.appendChild(el(doc, "small", "", entry.origins.join(" · ")));
       if (entry.history) {
@@ -3114,7 +3076,7 @@
         }
         var info = RECIPE_STATES[entry.lastState] || [entry.lastState, ""];
         if (entry.lastState) history.appendChild(tag(doc, info[0], info[1]));
-      } else if (!entry.initialChecks && !num(plan.successes)) {
+      } else {
         history.appendChild(el(doc, "small", "", "Нет результатов"));
       }
       row.appendChild(history);
@@ -3224,11 +3186,11 @@
   }
 
   function experienceBindingsNode(doc, summary, app, withoutPlan) {
-    var plans = summary.plans.filter(function (entry) { return entry.bindings || entry.initialBindings; });
+    var plans = summary.plans.filter(function (entry) { return entry.bindings > 0; });
     if (!plans.length) {
       return experienceReasonNode(doc, withoutPlan
         ? count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") + " не связаны с текущим планом каталога."
-        : "У сохранённых планов пока нет привязок.");
+        : "Сохранённые планы не имеют активных привязок.");
     }
     plans.sort(function (a, b) { return (b.lastConfirmedAt || 0) - (a.lastConfirmedAt || 0); });
     var table = experienceTable(doc, "experience-bindings",
@@ -3244,16 +3206,7 @@
       tr.appendChild(plan);
 
       var bindings = el(doc, "td", "c-bindings");
-      if (entry.bindings) {
-        bindings.appendChild(el(doc, "b", "", count(entry.bindings, "активная", "активные", "активных")));
-      }
-      if (entry.initialBindings) {
-        var initial = count(entry.initialBindings, "начальная HTTPS", "начальные HTTPS", "начальных HTTPS");
-        bindings.appendChild(el(doc, entry.bindings ? "small" : "b", "", initial));
-      }
-      if (entry.initialRechecks) {
-        bindings.appendChild(el(doc, "small", "", "Ждут перепроверки — " + entry.initialRechecks));
-      }
+      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
       tr.appendChild(bindings);
 
       var ech = el(doc, "td", "c-ech", entry.echBindings ? String(entry.echBindings) : "—");
@@ -3422,10 +3375,9 @@
     this.updateClock(li);
 
     var savedResult = s.outcome === "saved", partialResult = s.outcome === "partial", failedResult = s.outcome === "closed";
-    var installUnconfirmed = s.catalog_install && s.catalog_install.state === "unconfirmed";
     var verifiedLevel = s.verified ? num(s.verify_level) : null;
     var phaseText = savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
-      partialResult ? "Проверено частично" : installUnconfirmed ? "Установка плана не подтверждена" : failedResult ? "Обход не подтверждён" :
+      partialResult ? "Проверено частично" : failedResult ? "Обход не подтверждён" :
       phase === "проверяем рецепт синтеза" ? "Проверяем план по сохранённым параметрам" :
       phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
     if (p.phase.textContent !== phaseText) {
@@ -3446,13 +3398,11 @@
     li.dataset.outcome = str(s.outcome);
     var application = searchText(s.application);
     var lastResult = searchText(s.last_result);
-    var completionReason = searchText(s.completion_reason);
     var reportedResult = SEARCH_RESULTS.get(lastResult.replace(/\.$/, ""));
     var checked = ["", "Соединение установлено", "Сервер ответил на проверку", "Сервис ответил на проверку"];
     var findings = [
-      ["Итог поиска", completionReason === lastResult ? "" : completionReason],
       ["Применение", exactApplied ? "Применён для проверки" :
-        s.probe_applied === false && (candidate || application || lastResult) ? "Не подтверждено" : ""],
+        s.probe_applied === false && (s.completed_at || candidate || application) ? "Не подтверждено" : ""],
       ["Результат проверки", reportedResult || checked[verifiedLevel]],
       ["Состояние пробы", application === reportedResult ? "" : application],
       ["Подробности зонда", reportedResult || lastResult === application ? "" : lastResult]
@@ -3597,31 +3547,17 @@
   };
 
   App.prototype.boxMatches = function (box, index) {
-    return this.matches(box.id) || (index !== null && this.matches("Коробка " + (index + 1)));
+    return this.matches(box.id) || this.matches("Коробка " + (index + 1));
   };
 
   App.prototype.bindingMatches = function (binding) {
-    return this.matches(binding.target) || this.matches(targetLabel(binding.target))
-      || (binding.measured_endpoint && this.matches(binding.measured_endpoint));
+    return this.matches(binding.target) || this.matches(targetLabel(binding.target));
   };
 
   App.prototype.renderCatalog = function (force) {
     var m = this.m;
     if (!m) return;
-    var revision = str(this.status.catalog_page_revision);
-    if (revision) {
-      if (this.screen === "boxes") this.renderPagedCatalog(revision);
-      return;
-    }
-    if (this.pagedCatalog) {
-      this.pagedCatalog = null;
-      this.$("filter").placeholder = "Домен, IP-адрес или коробка";
-      this.$("filter").removeAttribute("aria-label");
-      this.$("families-pages").hidden = this.$("boxes-pages").hidden = true;
-      this.catalogKey = null;
-    }
-    var details = this.status.catalog_revision || [m.groups, m.boxes];
-    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, details, this.status.snapshot.catalog_available]);
+    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
     if (!force && key === this.catalogKey) return;
     this.catalogKey = key;
     var self = this;
@@ -3671,112 +3607,6 @@
     if (clear) clear.hidden = !this.filter;
   };
 
-  App.prototype.catalogPageUrl = function (revision, kind) {
-    return "/api/catalog?revision=" + encodeURIComponent(revision) +
-      (kind === "groups" ? "&section=groups" : "");
-  };
-
-  App.prototype.loadCatalogPage = function (catalog, kind, cursor, trail) {
-    var self = this, state = catalog[kind];
-    if (state.loading) return;
-    state.loading = true;
-    state.error = "";
-    state.request = { cursor: cursor, trail: trail };
-    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
-    var timeout = this.win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
-    var url = this.catalogPageUrl(catalog.revision, kind);
-    if (cursor) url += "&cursor=" + encodeURIComponent(cursor);
-    return this.win.fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
-      .then(function (response) {
-        if (response.status === 409) {
-          state.error = "Каталог обновился. Получаем новый снимок.";
-          self.poll();
-          return null;
-        }
-        if (!response.ok) throw new Error("HTTP " + response.status);
-        return response.json();
-      })
-      .then(function (page) {
-        if (!page || self.pagedCatalog !== catalog) return;
-        state.page = page;
-        state.cursor = cursor;
-        state.trail = trail;
-      })
-      .catch(function () { state.error = "Не удалось получить страницу."; })
-      .then(function () {
-        self.win.clearTimeout(timeout);
-        state.loading = false;
-        if (self.pagedCatalog === catalog && self.screen === "boxes") self.renderPagedCatalog(catalog.revision);
-      });
-  };
-
-  App.prototype.renderPagedCatalog = function (revision) {
-    var self = this;
-    if (!this.pagedCatalog || this.pagedCatalog.revision !== revision) {
-      var state = function () { return { page: null, cursor: "", trail: [], loading: false, error: "" }; };
-      this.pagedCatalog = { revision: revision, boxes: state(), groups: state() };
-      this.catalogKey = null;
-      this.$("filter").placeholder = "Поиск на странице";
-      this.$("filter").setAttribute("aria-label", "Поиск на странице каталога");
-    }
-    var catalog = this.pagedCatalog;
-    var pageKey = JSON.stringify([revision, this.filter, this.m.linked,
-      catalog.boxes.page && catalog.boxes.cursor, catalog.groups.page && catalog.groups.cursor]);
-    var changed = pageKey !== this.catalogKey;
-    this.catalogKey = pageKey;
-    var m = Object.assign({}, this.m, {
-      boxes: catalog.boxes.page ? displayBoxes(catalog.boxes.page.boxes) : [],
-      groups: catalog.groups.page ? list(catalog.groups.page.groups) : [],
-      paged: true,
-      groupsComplete: !!catalog.groups.page && !catalog.groups.cursor && !catalog.groups.page.next
-    });
-    this.$("catalog-status").textContent = "Постраничный просмотр";
-    this.$("catalog-box-count").textContent = "—";
-    this.$("catalog-family-count").textContent = "—";
-    this.$("catalog-binding-count").textContent = String(num(m.k.targets) || 0);
-    this.$("filter-count").textContent = this.filter ? "Поиск на открытых страницах" : "";
-    var familiesMeta = this.$("families-meta");
-    if (familiesMeta) familiesMeta.textContent = "";
-    [["groups", "families"], ["boxes", "boxes"]].forEach(function (entry) {
-      var kind = entry[0], state = catalog[kind];
-      if (!state.page && !state.loading && !state.error) self.loadCatalogPage(catalog, kind, "", []);
-      if (changed && state.page) {
-        if (kind === "groups") self.renderFamilies(m, true);
-        else self.renderBoxes(m, true);
-      } else if (changed && !state.page) {
-        var body = self.$(entry[1] + "-body");
-        section(body, "paged:" + revision, function () { return []; });
-      }
-      var nav = self.$(entry[1] + "-pages");
-      nav.hidden = false;
-      var previous = nav.querySelector("[data-page-back]");
-      var next = nav.querySelector("[data-page-next]");
-      var raw = nav.querySelector("[data-page-raw]");
-      var status = nav.querySelector("[data-page-status]");
-      previous.disabled = state.loading || !state.page || !state.cursor;
-      previous.textContent = state.trail.length ? "Назад" : "Сначала";
-      previous.onclick = function () {
-        var trail = state.trail.slice();
-        self.loadCatalogPage(catalog, kind, trail.pop() || "", trail);
-        self.renderPagedCatalog(revision);
-      };
-      next.disabled = state.loading || (!state.error && (!state.page || !state.page.next));
-      next.textContent = state.error ? "Повторить" : "Дальше";
-      next.onclick = function () {
-        var retry = state.error && state.request;
-        var cursor = retry ? retry.cursor : state.page.next;
-        var trail = retry ? retry.trail : state.trail.concat(state.cursor).slice(-32);
-        self.loadCatalogPage(catalog, kind, cursor, trail);
-        self.renderPagedCatalog(revision);
-      };
-      raw.hidden = !state.page || !state.page.raw_cursor;
-      if (!raw.hidden) raw.href = self.catalogPageUrl(revision, kind) + "&raw=" + encodeURIComponent(state.page.raw_cursor);
-      var message = state.loading ? "Загрузка…" : state.error ||
-        (!raw.hidden ? "Длинная запись доступна фрагментами JSON." : "");
-      if (status.textContent !== message) status.textContent = message;
-    });
-  };
-
   App.prototype.familyMatches = function (g) {
     var self = this;
     return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
@@ -3789,8 +3619,7 @@
       var groups = m.groups.filter(function (g) { return self.familyMatches(g); });
       if (!m.groups.length) {
         var e = el(doc, "p", "empty");
-        if (m.paged) e.textContent = "На этой странице нет семейств.";
-        else if (available) add(e, el(doc, "b", "", "Семейств пока нет. "),
+        if (available) add(e, el(doc, "b", "", "Семейств пока нет. "),
           "Семейство появится, когда Discovery подтвердит общий обход на нескольких доменах суффикса.");
         else e.textContent = "Семейства недоступны вместе с каталогом.";
         return [e];
@@ -3997,7 +3826,7 @@
   App.prototype.renderBoxes = function (m, available) {
     var doc = this.doc, self = this;
     var body = this.$("boxes-body");
-    section(body, JSON.stringify([this.filter, m.linked, available, m.paged, m.groupsComplete, m.boxes, m.groups]), function () {
+    section(body, JSON.stringify([this.filter, m.linked, available, m.boxes, m.groups]), function () {
       if (!available) {
         var na = el(doc, "p", "empty");
         add(na, el(doc, "b", "", "Каталог недоступен. "), "Сохранённые коробки и планы появятся после чтения каталога.");
@@ -4005,8 +3834,7 @@
       }
       if (!m.boxes.length) {
         var e = el(doc, "p", "empty");
-        if (m.paged) e.textContent = "На этой странице нет коробок.";
-        else add(e, el(doc, "b", "", "Каталог пуст. "),
+        add(e, el(doc, "b", "", "Каталог пуст. "),
           "Коробка появится, когда R2O подтвердит блокировку, измерит её поведение и найдёт обход. Начальных списков нет — всё узнаётся по живому трафику.");
         return [e];
       }
@@ -4014,15 +3842,14 @@
       m.boxes.forEach(function (b, bi) {
         var binds = list(b.bindings);
         var visible = [], covered = [];
-        var ordinal = m.paged ? null : bi;
-        var match = self.boxMatches(b, ordinal);
+        var match = self.boxMatches(b, bi);
         binds.forEach(function (bd) {
           if (!match && !self.bindingMatches(bd)) return;
-          var g = m.linked && (!m.paged || m.groupsComplete) ? coveredBy(bd, m.groups) : null;
+          var g = m.linked ? coveredBy(bd, m.groups) : null;
           (g ? covered : visible).push({ bd: bd, g: g });
         });
         if (!match && !visible.length && !covered.length) return;
-        out.push(self.boxNode(b, ordinal, visible, covered, binds.length));
+        out.push(self.boxNode(b, bi, visible, covered, binds.length));
       });
       if (!out.length) return [el(doc, "p", "empty", "Коробки и цели по запросу не найдены.")];
       return out;
@@ -4104,10 +3931,9 @@
     var historyTotal = num(r && r.history_records);
     if (historyTotal === null) historyTotal = history.length;
     var savedPlans = summaryData.plans.length;
-    var activeBindings = num(r && r.active_bindings);
-    var bindingsWithoutPlan = activeBindings === null ? 0
-      : Math.max(0, activeBindings - summaryData.bindings - summaryData.enabledInitialBindings);
-    var bindings = summaryData.bindings + summaryData.initialBindings + bindingsWithoutPlan;
+    var bindings = num(r && r.active_bindings);
+    if (bindings === null) bindings = summaryData.bindings;
+    var bindingsWithoutPlan = Math.max(0, bindings - summaryData.bindings);
     var historyTruncated = historyTotal > history.length;
 
     var message = {
@@ -4128,7 +3954,7 @@
     var planKey = summaryData.plans.map(function (entry) {
       return [entry.box.id, entry.plan, entry.family, entry.bindings, entry.echBindings,
         entry.lastConfirmedAt, entry.history, entry.lastState, entry.compatibility, entry.origins,
-        entry.repeatedChecks, entry.parameterizedChecks, entry.initialBindings, entry.initialChecks, entry.initialRechecks];
+        entry.repeatedChecks, entry.parameterizedChecks];
     });
     function pane(name, total, key, build) {
       var value = self.$("experience-count-" + name);
@@ -4151,12 +3977,12 @@
       } else if (historyTotal) {
         content.push(empty("Подробности записей истории сейчас недоступны."));
       } else {
-        content.push(empty("В истории появятся результаты с подтверждённым сетевым контекстом. Уже сохранённые планы и проверки видны во вкладке «Планы»."));
+        content.push(empty("История результатов пока пуста."));
       }
       if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.push(experienceUsageNode(doc, r));
       return content;
     });
-    pane("bindings", bindings, [bindings, bindingsWithoutPlan, planKey, minute], function () {
+    pane("bindings", bindings, [bindings, planKey, minute], function () {
       return [bindings ? experienceBindingsNode(doc, summaryData, self, bindingsWithoutPlan)
         : empty("Подтверждённых привязок пока нет.")];
     });
@@ -4179,7 +4005,7 @@
       return (parseTime(b.completed_at) || 0) - (parseTime(a.completed_at) || 0);
     }).slice(0, 4);
     var eventsKey = events.map(function (s) {
-      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.completion_reason, s.last_result, s.application, s.probe_applied, s.verified, s.catalog_install];
+      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.last_result, s.application, s.probe_applied, s.verified];
     });
     var key = JSON.stringify([d, eventsKey, Math.floor(self.serverNow() / 60000)]);
     node.hidden = false;
@@ -4270,12 +4096,10 @@
           li.appendChild(el(doc, "span", "r-target", targetLabel(s.target)));
           li.appendChild(tag(doc, familyLabel(s.family)));
           li.appendChild(tag(doc, shapeLabel(s.shape, s.transport)));
-          var result = searchText(s.completion_reason) || searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
+          var result = searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
           var outcome = str(s.outcome);
-          var installUnconfirmed = s.catalog_install && s.catalog_install.state === "unconfirmed";
-          var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" :
-            installUnconfirmed ? "установка плана не подтверждена" : outcome === "closed" ? "без сохранения" : result;
-          li.appendChild(el(doc, "span", "", outcome === "closed" && result !== label ? label + " · " + result : label));
+          var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" : outcome === "closed" ? "без сохранения" : result;
+          li.appendChild(el(doc, "span", "", label));
           var at = parseTime(s.completed_at);
           var time = el(doc, "span", "r-time", at ? ago(self.serverNow() - at) : "");
           if (at) time.title = localTime(at);
@@ -4302,14 +4126,9 @@
       protos[shapeLabel(bd.shape, bd.transport)] = true;
       if (bd.family === 6) v6 = true;
       if (bd.recheck) recheck++;
-      if (bindingIsOff(bd)) off++;
+      if (bd.enabled === false) off++;
     });
     return { protos: Object.keys(protos), v6: v6, recheck: recheck, off: off };
-  }
-
-  function boxEvidenceLabel(box) {
-    var signals = list(box.signals);
-    return signals.length ? (str(signals[0].human) || str(signals[0].kind)) : "приметы не записаны";
   }
 
   function catalogGlyph(doc, className, symbol) {
@@ -4328,15 +4147,14 @@
     card.setAttribute("data-flip-id", "box:" + str(b.id));
     if (this.filter) card.open = true;
     var sigs = list(b.signals);
-    var first = boxEvidenceLabel(b);
-    var allBindings = list(b.bindings);
-    var facts = boxFacts(allBindings);
+    var first = sigs.length ? (str(sigs[0].human) || str(sigs[0].kind)) : "приметы не записаны";
+    var facts = boxFacts(list(b.bindings));
     var nPlans = list(b.plans).length;
 
     var summary = el(doc, "summary", "box-summary");
     var glyph = catalogGlyph(doc, "box-number", "i-boxes");
     var main = el(doc, "div", "box-main");
-    var name = el(doc, "div", "box-name", bi === null ? "Коробка" : "Коробка " + (bi + 1));
+    var name = el(doc, "div", "box-name", "Коробка " + (bi + 1));
     name.appendChild(el(doc, "code", "", str(b.id)));
     add(main, name, el(doc, "p", "box-signal", first + (sigs.length > 1 ? " · ещё " + (sigs.length - 1) : "")));
 
@@ -4385,14 +4203,6 @@
     plansWrap.appendChild(el(doc, "h4", "", "Планы"));
     var plans = el(doc, "div", "plans");
     list(b.plans).forEach(function (p, pi) {
-      var confirmed = allBindings.filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
-      var initialChecks = confirmed.reduce(function (checks, bd) {
-        return checks + (bd.kind === "initial" ? num(bd.successes) || 0 : 0);
-      }, 0);
-      var successes = num(p.successes) || 0;
-      var confirmationLabel = !successes && initialChecks
-        ? count(initialChecks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS")
-        : count(successes, "успех", "успеха", "успехов");
       var d = el(doc, "details", "plan panel-disclosure");
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
@@ -4404,12 +4214,13 @@
       add(sum,
         tag(doc, str(p.proto).toUpperCase() || "—"),
         el(doc, "span", "plan-gist", gist),
-        el(doc, "span", "plan-wins", confirmationLabel));
+        el(doc, "span", "plan-wins", count(num(p.successes) || 0, "успех", "успеха", "успехов")));
       var planText = str(p.text).replace(/d2k-plan/g, "r2o-plan");
       var pre = el(doc, "pre", "", (p.id ? "# " + p.id + (p.enabled === false ? " (выключен)" : "") + "\n" : "") + planText);
       pre.tabIndex = 0;
       pre.setAttribute("aria-label", "Текст плана " + (str(p.id) || String(pi + 1)));
       var explanation = planExplanation(doc, p.text);
+      var confirmed = list(b.bindings).filter(function (bd) { return p.id && bd.plan_id === p.id && parseTime(bd.confirmed); });
       if (explanation && confirmed.length) {
         explanation.appendChild(el(doc, "p", "plan-proof", "Цели с подтверждением: " + confirmed.length));
       }
@@ -4443,18 +4254,14 @@
         var bd = v.bd;
         var tr = el(doc, "tr");
         tr.setAttribute("role", "row");
-        var off = bindingIsOff(bd);
-        tr.setAttribute("data-enabled", String(!off));
+        tr.setAttribute("data-enabled", String(bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
-        if (bd.kind === "initial" && bd.measured_endpoint) {
-          t.appendChild(el(doc, "small", "", str(bd.measured_endpoint)));
-        }
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
         if (bd.recheck) add(lv, " ", tag(doc, "перепроверяется", "live"));
-        if (off) add(lv, " ", tag(doc, "выключено", "mute"));
+        if (bd.enabled === false) add(lv, " ", tag(doc, "выключено", "mute"));
         var nw = num(bd.successes) || 0;
         var wins = el(doc, "td", "n c-wins", String(nw));
         var c = parseTime(bd.confirmed);
@@ -5111,10 +4918,9 @@
         paths.appendChild(path);
       });
       var usage = inventory ? row.usage_observed : null;
-      var sent = inventory && typeof row.requests_sent === "number" ? row.requests_sent : 0;
       add(body, paths, details([
         ["Настройка", inventory && row.configured === true ? "Настроен" : "Неизвестно"],
-        ["Запросы", sent > 0 ? "Отправлено " + str(sent) : usage === true ? "Подтверждены" : usage === false ? "Не замечены" : "Неизвестно"]
+        ["Запросы", usage === true ? "Подтверждены" : usage === false ? "Не замечены" : "Неизвестно"]
       ]));
       disclosure.appendChild(body);
       item.appendChild(disclosure);

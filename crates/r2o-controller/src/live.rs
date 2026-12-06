@@ -1,24 +1,15 @@
-use crate::catalog::{
-    Binding, BoxRecord, Catalog, CatalogError, DomainGroup, DomainObservation, DomainState, Plan,
-    Signal, format_timestamp,
-};
-use crate::discovery::generated_recipe::GeneratedRecipe;
-use crate::discovery::outcomes::{
-    Diagnostics, FamilyHistory, FamilyOutcomes, GREASE_HISTORY_SHAPE, HistorySnapshot, Outcomes,
-    PlanFamily, ProbeScope, plan_key, program_key,
-};
-use crate::discovery::plan_model::{DecodedModel, PlanModel, decode_tag};
-use r2o_core::live_index::{END_BYTES, LEGACY_STATUS_MAX, LiveIndex};
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use crate::catalog::{Binding, Catalog, CatalogError, DomainGroup, DomainObservation};
+use crate::discovery::outcomes::{Diagnostics, Outcomes, PlanFamily, plan_key, program_key};
+use crate::discovery::plan_model::{PlanModel, decode_tag};
 use serde_json::{Value, json};
-use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet, hash_map::RandomState};
-use std::fmt;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::hash::BuildHasher;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 const DOMAIN_BLOCKED: u8 = 1;
 const DOMAIN_DIRECT_CLEAR: u8 = 2;
@@ -65,7 +56,7 @@ pub const R2O_VER_CHALLENGE: i32 = 4;
 pub const R2O_VER_BLOCKPAGE: i32 = 5;
 pub const R2O_VER_DENIED: i32 = 6;
 
-/// Результаты прямой проверки сервиса DNS для снимка панели.
+/// C `d2k_ver_result` в объёме, который читает `write_live_dns_services`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DnsTaskVerify {
     pub level: i32,
@@ -186,8 +177,6 @@ pub struct DnsServiceLive {
     pub reason: String,
     /// Стенные секунды последнего подтверждённого обращения DNS-службы.
     pub router_seen_at: Option<i64>,
-    /// Накопленные отправки через маршрутизируемый слушатель DNS-прокси.
-    pub requests_sent: Option<u64>,
     pub upstream_active: Option<bool>,
     pub activity_tracked: bool,
     pub inventory_current: bool,
@@ -243,7 +232,6 @@ impl Default for DnsServiceLive {
             plan_applied_at: None,
             reason: String::new(),
             router_seen_at: None,
-            requests_sent: None,
             upstream_active: None,
             activity_tracked: false,
             inventory_current: false,
@@ -343,71 +331,32 @@ fn group_plan_available(catalog: &Catalog, group: &DomainGroup) -> bool {
     })
 }
 
-struct GroupException<'a> {
-    observation: &'a DomainObservation,
-    required: bool,
-    covered_by_binding: bool,
-}
-
-fn group_exceptions<'a>(catalog: &Catalog, state: &'a DomainState) -> Vec<GroupException<'a>> {
-    let mut exceptions = Vec::new();
-    let mut failed = Vec::new();
-    for observation in &state.observations {
-        let direct = observation.evidence & DOMAIN_DIRECT_CLEAR != 0;
-        if !direct && observation.evidence & DOMAIN_PLAN_FAILED == 0 {
-            continue;
-        }
-        let mut groups = state
-            .groups
-            .iter()
-            .filter(|group| group_contains(group, observation));
-        let Some(first) = groups.next() else {
-            continue;
-        };
-        let required = direct
-            || first.plan_id == observation.plan_id
-            || groups.any(|group| group.plan_id == observation.plan_id);
-        if !direct {
-            failed.push((observation.name.as_str(), exceptions.len()));
-        }
-        exceptions.push(GroupException {
-            observation,
-            required,
-            covered_by_binding: false,
-        });
-    }
-
-    // Проверяем подтверждения за один проход по каталогу. Порядок
-    // наблюдений и область привязки остаются такими же, как при одиночном поиске.
-    if let [(_, index)] = failed.as_slice() {
-        let candidate = &mut exceptions[*index];
-        candidate.covered_by_binding =
-            crate::discovery::has_confirmed_exact_binding(catalog, candidate.observation);
-    } else if !failed.is_empty() {
-        failed.sort_unstable_by_key(|&(name, _)| name);
-        for binding in catalog.boxes.iter().flat_map(|record| &record.bindings) {
-            let target = binding.target.as_str();
-            let start = failed.partition_point(|&(name, _)| name < target);
-            for &(name, index) in &failed[start..] {
-                if name != target {
-                    break;
-                }
-                let candidate = &mut exceptions[index];
-                candidate.covered_by_binding = candidate.covered_by_binding
-                    || crate::discovery::matches_confirmed_exact_binding(
-                        binding,
-                        candidate.observation,
-                    );
-            }
-        }
-    }
-    exceptions.retain(|candidate| !candidate.covered_by_binding);
-    exceptions
-}
-
-fn group_exception_status<'a>(
+fn desired_exception(
+    catalog: &Catalog,
     group: &DomainGroup,
-    required: impl Iterator<Item = &'a DomainObservation>,
+    groups: &[DomainGroup],
+    observation: &DomainObservation,
+) -> bool {
+    if !group_exception(catalog, group, observation) {
+        return false;
+    }
+    if observation.evidence & DOMAIN_DIRECT_CLEAR != 0 {
+        return true;
+    }
+    observation.evidence & DOMAIN_PLAN_FAILED != 0
+        && !has_confirmed_exact_binding(catalog, observation)
+        && groups.iter().any(|candidate| {
+            candidate.key == observation.key
+                && candidate.plan_id == observation.plan_id
+                && domain_member(&observation.name, &candidate.suffix)
+        })
+}
+
+fn group_exception_status(
+    catalog: &Catalog,
+    group: &DomainGroup,
+    groups: &[DomainGroup],
+    observations: &[DomainObservation],
     areas: &[LiveAreaState],
 ) -> (String, String, u32, String) {
     let mut found = false;
@@ -416,7 +365,10 @@ fn group_exception_status<'a>(
     let mut reason = String::new();
     let mut reason_code = 0;
     let mut detail = String::new();
-    for observation in required {
+    for observation in observations
+        .iter()
+        .filter(|observation| desired_exception(catalog, group, groups, observation))
+    {
         found = true;
         let installed = areas.iter().find(|area| {
             area.kind == 2
@@ -500,268 +452,22 @@ pub fn snapshot_with_areas(
     )
 }
 
-struct LiveTimestamp(i64);
-
-impl Serialize for LiveTimestamp {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut buffer = [0; 20];
-        let value = format_timestamp(self.0, &mut buffer).map_err(serde::ser::Error::custom)?;
-        // Панель читает неположительное время как нулевое время Go.
-        serializer.serialize_str(if self.0 <= 0 {
-            "0001-01-01T00:00:00Z"
-        } else {
-            value
-        })
+/// C `json_time`: любое неположительное время пишется как нулевое время Go.
+/// Каталог для этого использует отдельный `format_rfc3339`, где эпоха 0 —
+/// обычная дата, поэтому переводим только live-поля.
+fn c_live_time(value: &Value) -> Value {
+    let unix = value
+        .as_str()
+        .and_then(|text| OffsetDateTime::parse(text, &Rfc3339).ok())
+        .map_or(0, |time| time.unix_timestamp());
+    if unix <= 0 {
+        json!("0001-01-01T00:00:00Z")
+    } else {
+        value.clone()
     }
 }
 
-struct LiveRows<'a, T, R, S: ?Sized = [T]> {
-    rows: &'a S,
-    project: fn(&'a T) -> R,
-}
-
-impl<'a, T, R, S: ?Sized> LiveRows<'a, T, R, S> {
-    fn new(rows: &'a S, project: fn(&'a T) -> R) -> Self {
-        Self { rows, project }
-    }
-}
-
-impl<'a, T: 'a, R: Serialize, S: ?Sized> Serialize for LiveRows<'a, T, R, S>
-where
-    &'a S: IntoIterator<Item = &'a T>,
-{
-    fn serialize<W: Serializer>(&self, serializer: W) -> Result<W::Ok, W::Error> {
-        serializer.collect_seq(self.rows.into_iter().map(self.project))
-    }
-}
-
-#[derive(Serialize)]
-struct LiveBoxHeader<'a> {
-    id: &'a str,
-    created: LiveTimestamp,
-    updated: LiveTimestamp,
-}
-
-#[derive(Serialize)]
-struct LiveBox<'a> {
-    #[serde(flatten)]
-    header: LiveBoxHeader<'a>,
-    signals: LiveRows<'a, Signal, LiveSignal<'a>>,
-    plans: LiveRows<'a, Plan, LivePlan<'a>>,
-    bindings: LiveRows<'a, Binding, LiveBinding<'a>, crate::catalog::CatalogBindings>,
-}
-
-impl<'a> From<&'a BoxRecord> for LiveBox<'a> {
-    fn from(record: &'a BoxRecord) -> Self {
-        Self {
-            header: LiveBoxHeader {
-                id: &record.id,
-                created: LiveTimestamp(record.created),
-                updated: LiveTimestamp(record.updated),
-            },
-            signals: LiveRows::new(&record.fingerprint.signals, |signal| LiveSignal {
-                kind: &signal.kind,
-                seen: signal.seen,
-                human: signal_human(signal),
-            }),
-            plans: LiveRows::new(&record.plans, |plan| LivePlan {
-                id: &plan.id,
-                proto: &plan.proto,
-                text: &plan.text,
-                successes: plan.successes,
-                enabled: plan.enabled,
-                model: PlanModel::from_catalog_text(&plan.text, &plan.proto),
-                human: "",
-            }),
-            bindings: LiveRows::new(&record.bindings, LiveBinding::from),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct LiveSignal<'a> {
-    kind: &'a str,
-    seen: i32,
-    human: String,
-}
-
-#[derive(Serialize)]
-struct LivePlan<'a> {
-    id: &'a str,
-    proto: &'a str,
-    text: &'a str,
-    successes: i32,
-    enabled: bool,
-    model: PlanModel<'a>,
-    human: &'static str,
-}
-
-#[derive(Serialize)]
-struct LiveBinding<'a> {
-    kind: &'a str,
-    target: &'a str,
-    plan_id: &'a str,
-    level: i32,
-    confirmed: LiveTimestamp,
-    successes: i32,
-    enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    measured_endpoint: Option<&'a std::net::SocketAddr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dns_query_bytes: Option<u16>,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    raw_profile: &'a str,
-    transport: u8,
-    family: u8,
-    shape: u8,
-    tcp_profile: u8,
-    verified_by: u8,
-    level_name: &'static str,
-    recheck: bool,
-}
-
-impl<'a> From<&'a Binding> for LiveBinding<'a> {
-    fn from(binding: &'a Binding) -> Self {
-        Self {
-            kind: &binding.kind,
-            target: &binding.target,
-            plan_id: &binding.plan_id,
-            level: binding.level,
-            confirmed: LiveTimestamp(binding.confirmed),
-            successes: binding.successes,
-            enabled: binding.enabled,
-            port: (binding.port != 0).then_some(binding.port),
-            measured_endpoint: binding.measured_endpoint.as_deref(),
-            dns_query_bytes: (binding.dns_query_bytes != 0).then_some(binding.dns_query_bytes),
-            raw_profile: &binding.raw_profile,
-            transport: if binding.transport == 0 {
-                6
-            } else {
-                binding.transport
-            },
-            family: if binding.family == 0 {
-                4
-            } else {
-                binding.family
-            },
-            shape: binding.shape,
-            tcp_profile: binding.tcp_profile,
-            verified_by: binding.verified_by,
-            level_name: match binding.kind.as_str() {
-                "direct" => "Прямой HTTPS проверен",
-                "initial" => "Начальный план проверен",
-                _ => level_name(binding.level),
-            },
-            recheck: binding
-                .recheck
-                .since()
-                .is_some_and(|timestamp| timestamp != 0),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct LiveHeader {
-    linked: bool,
-    link_note: &'static str,
-    catalog_at: String,
-}
-
-#[derive(Serialize)]
-struct LiveStatus {
-    groups: Vec<Value>,
-    searches: Vec<Value>,
-    measurements: Value,
-    autopick: Value,
-    targets: u64,
-    confirms: u64,
-    probes_used: u64,
-    client_unfit: u64,
-    dns_services: Vec<Value>,
-}
-
-#[derive(Serialize)]
-#[serde(bound(serialize = "C: Borrow<Catalog>"))]
-pub struct LiveSnapshot<C> {
-    #[serde(flatten)]
-    header: LiveHeader,
-    #[serde(rename = "boxes", serialize_with = "serialize_live_boxes")]
-    catalog: C,
-    #[serde(flatten)]
-    status: LiveStatus,
-}
-
-fn serialize_live_boxes<C: Borrow<Catalog>, S: Serializer>(
-    catalog: &C,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    LiveRows::new(&catalog.borrow().boxes, LiveBox::from).serialize(serializer)
-}
-
-#[derive(Serialize)]
-#[serde(bound(serialize = "C: Borrow<Catalog>, R: Serialize"))]
-struct LiveSnapshotWithRecipes<'a, C, R> {
-    #[serde(flatten)]
-    snapshot: &'a LiveSnapshot<C>,
-    recipes: R,
-    dns_source_status: Value,
-}
-
-#[derive(Serialize)]
-struct LiveSnapshotTail<'a, R> {
-    #[serde(flatten)]
-    status: &'a LiveStatus,
-    recipes: R,
-    dns_source_status: Value,
-}
-
-impl<C: Borrow<Catalog>> LiveSnapshot<C> {
-    pub fn encode(self, recipes: Value, dns_source_status: Value) -> Result<Vec<u8>, CatalogError> {
-        self.encode_rows(recipes, dns_source_status)
-    }
-
-    pub fn encode_experience(
-        self,
-        experience: ExperienceSnapshot,
-        catalog: &Catalog,
-        dns_source_status: Value,
-    ) -> Result<Vec<u8>, CatalogError> {
-        self.encode_rows(
-            prepare_recipes(catalog, &experience, &mut RecipeCatalogCache::default()),
-            dns_source_status,
-        )
-    }
-
-    fn encode_rows(
-        self,
-        recipes: impl Serialize,
-        dns_source_status: Value,
-    ) -> Result<Vec<u8>, CatalogError> {
-        let mut bytes = Vec::with_capacity(128);
-        self.write_rows(&mut bytes, recipes, dns_source_status)?;
-        Ok(bytes)
-    }
-
-    fn write_rows(
-        &self,
-        writer: impl Write,
-        recipes: impl Serialize,
-        dns_source_status: Value,
-    ) -> Result<(), CatalogError> {
-        serde_json::to_writer(
-            writer,
-            &LiveSnapshotWithRecipes {
-                snapshot: self,
-                recipes,
-                dns_source_status,
-            },
-        )
-        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))
-    }
-}
-
+/// Полный снимок live.json с секцией `dns_services` (D2O current main).
 pub fn snapshot_with_areas_and_dns(
     catalog: &Catalog,
     catalog_path: &Path,
@@ -774,49 +480,140 @@ pub fn snapshot_with_areas_and_dns(
     dns_live: &[DnsServiceLive],
     dns_tasks: &[DnsTask],
 ) -> Result<Value, CatalogError> {
-    serde_json::to_value(prepare_snapshot(
-        catalog,
-        catalog_path,
-        active_groups,
-        searches,
-        measurements,
-        discovery_status,
-        areas,
-        dns_services,
-        dns_live,
-        dns_tasks,
-    ))
-    .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))
-}
+    let mut boxes = Vec::with_capacity(catalog.boxes.len());
+    let mut targets = 0_u64;
+    for record in &catalog.boxes {
+        let mut value = serde_json::to_value(record)
+            .map_err(|error| CatalogError::new(format!("serialize live box: {error}")))?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| CatalogError::new("serialized live box is not an object"))?;
+        for key in ["created", "updated"] {
+            if let Some(timestamp) = object.get(key) {
+                let timestamp = c_live_time(timestamp);
+                object.insert(key.into(), timestamp);
+            }
+        }
+        let fingerprint = object
+            .remove("fingerprint")
+            .unwrap_or_else(|| json!({"signals": []}));
+        let mut signals = fingerprint
+            .get("signals")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for signal in &mut signals {
+            if let Some(signal_object) = signal.as_object_mut() {
+                let kind = signal_object
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let volume = signal_object
+                    .get("volume")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32;
+                let ttl = signal_object
+                    .get("ttl")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8;
+                let ttl_delta = signal_object
+                    .get("ttl_delta")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32;
+                let tos = signal_object
+                    .get("tos")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8;
+                let ipid = signal_object
+                    .get("ipid")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u16;
+                // C `write_live` отдаёт сигнал только как kind/human/seen.
+                for key in ["volume", "packets", "ttl", "ttl_delta", "tos", "ipid"] {
+                    signal_object.remove(key);
+                }
+                signal_object.insert(
+                    "human".into(),
+                    Value::String(signal_human(&kind, volume, ttl, ttl_delta, tos, ipid)),
+                );
+            }
+        }
+        for plan in object
+            .get_mut("plans")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(plan) = plan.as_object_mut() {
+                // C `write_live` не пишет added/внутренние поля.
+                plan.remove("added");
+                let model = PlanModel::from_catalog_text(
+                    plan.get("text").and_then(Value::as_str).unwrap_or_default(),
+                    plan.get("proto")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
+                let model = serde_json::to_value(model).unwrap_or(Value::Null);
+                plan.insert("model".into(), model);
+                plan.insert("human".into(), Value::String(String::new()));
+            }
+        }
+        for binding in object
+            .get_mut("bindings")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(binding) = binding.as_object_mut() {
+                let level = binding.get("level").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let recheck = binding
+                    .get("recheck_since")
+                    .is_some_and(|value| !value.is_null());
+                // Профиль TCP и источник подтверждения нужны для карточки плана.
+                // Остальные служебные поля привязки в панель не передаём.
+                for key in [
+                    "input",
+                    "probe_path",
+                    "ech_origin",
+                    "recheck_since",
+                    "budget",
+                ] {
+                    binding.remove(key);
+                }
+                if let Some(timestamp) = binding.get("confirmed") {
+                    let timestamp = c_live_time(timestamp);
+                    binding.insert("confirmed".into(), timestamp);
+                }
+                // C `write_live`: старый файл с transport 0 панель видит
+                // как TCP 6; family 0 уже нормализован сериализатором в 4.
+                if binding.get("transport").and_then(Value::as_u64) == Some(0) {
+                    binding.insert("transport".into(), json!(6));
+                }
+                binding.insert("level_name".into(), Value::String(level_name(level).into()));
+                binding.insert("recheck".into(), Value::Bool(recheck));
+            }
+        }
+        targets += record.bindings.len() as u64;
+        object.insert("signals".into(), Value::Array(signals));
+        boxes.push(value);
+    }
 
-pub fn prepare_snapshot<C: Borrow<Catalog>>(
-    catalog: C,
-    catalog_path: &Path,
-    active_groups: &HashSet<LiveGroupKey>,
-    searches: Vec<Value>,
-    measurements: Value,
-    discovery_status: DiscoveryStatus,
-    areas: &[LiveAreaState],
-    dns_services: &[r2o_core::dns_config::DnsService],
-    dns_live: &[DnsServiceLive],
-    dns_tasks: &[DnsTask],
-) -> LiveSnapshot<C> {
-    let catalog_view = catalog.borrow();
-    let groups = catalog_view.domain_state.as_ref().filter(|state| !state.groups.is_empty()).map(|state| {
-        let group_exceptions = group_exceptions(catalog_view, state);
+    let groups = catalog.domain_state.as_ref().map(|state| {
         state.groups.iter().map(|group| {
             let evidence = state.observations.iter().filter(|observation| group_evidence(group, observation))
                 .map(|observation| Value::String(observation.name.clone())).collect::<Vec<_>>();
-            let matching = group_exceptions.iter().filter(|candidate| group_contains(group, candidate.observation));
-            let exceptions = matching.clone().map(|candidate| candidate.observation)
+            let exceptions = state.observations.iter().filter(|observation| group_exception(catalog, group, observation))
                 .map(|observation| json!({
                     "name": observation.name,
                     "reason": if observation.evidence & DOMAIN_DIRECT_CLEAR != 0 { "Напрямую работает" } else { "Общий план не подошёл" }
                 })).collect::<Vec<_>>();
             let (exception_state, exception_reason, exception_reason_code, exception_detail) =
                 group_exception_status(
+                    catalog,
                     group,
-                    matching.filter(|candidate| candidate.required).map(|candidate| candidate.observation),
+                    &state.groups,
+                    &state.observations,
                     areas,
                 );
             let exceptions_ready = matches!(exception_state.as_str(), "none" | "active");
@@ -827,7 +624,7 @@ pub fn prepare_snapshot<C: Borrow<Catalog>>(
             let mut active = false;
             let mut possibly_active = false;
             let mut remove_pending = false;
-            if !group_plan_available(catalog_view, group) {
+            if !group_plan_available(catalog, group) {
                 install_state = "rejected";
                 install_reason = "plan_unavailable".into();
             } else if let Some(area) = areas.iter().find(|area| {
@@ -886,161 +683,51 @@ pub fn prepare_snapshot<C: Borrow<Catalog>>(
         }).collect::<Vec<_>>()
     }).unwrap_or_default();
 
-    LiveSnapshot {
-        header: LiveHeader {
-            linked: true,
-            link_note: "",
-            catalog_at: catalog_path.to_string_lossy().into_owned(),
-        },
-        status: LiveStatus {
-            groups,
-            searches,
-            measurements,
-            autopick: discovery_status.autopick,
-            targets: catalog_view
-                .boxes
-                .iter()
-                .map(|record| record.bindings.len() as u64)
-                .sum(),
-            confirms: discovery_status.confirms,
-            probes_used: discovery_status.probes_used,
-            client_unfit: discovery_status.client_unfit,
-            dns_services: r2o_live_dns_services(catalog_view, dns_services, dns_live, dns_tasks),
-        },
-        catalog,
+    let dns_services = r2o_live_dns_services(catalog, dns_services, dns_live, dns_tasks);
+    Ok(json!({
+        "linked": true,
+        "link_note": "",
+        "catalog_at": catalog_path.to_string_lossy(),
+        "boxes": boxes,
+        "groups": groups,
+        "searches": searches,
+        "measurements": measurements,
+        "autopick": discovery_status.autopick,
+        "targets": targets,
+        "confirms": discovery_status.confirms,
+        "probes_used": discovery_status.probes_used,
+        "client_unfit": discovery_status.client_unfit,
+        "dns_services": dns_services,
+    }))
+}
+
+struct PanelPlan<'a> {
+    id: &'a str,
+    text: &'a str,
+    proto: &'a str,
+    enabled: bool,
+    family: PlanFamily,
+    active_bindings: usize,
+    has_history: bool,
+}
+
+impl PanelPlan<'_> {
+    fn matches_program(&self, program: u64) -> bool {
+        program_key(self.text) == program || plan_key(self.text) == program
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct RecipePlanPosition {
-    box_index: usize,
-    plan_index: usize,
-}
-
-impl RecipePlanPosition {
-    fn get(self, catalog: &Catalog) -> &Plan {
-        &catalog.boxes[self.box_index].plans[self.plan_index]
-    }
-}
-
-struct PanelPlan {
-    position: RecipePlanPosition,
-    canonical_program: Option<u64>,
-    family: PlanFamily,
-    active_bindings: usize,
-}
-
-struct RecipeHistoryPlan {
-    position: RecipePlanPosition,
-    family: PlanFamily,
-    active_bindings: usize,
-    program_match: bool,
-}
-
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct RecipeFamilyStats {
     plans: usize,
     plans_without_history: usize,
-    saved_bindings: usize,
     bindings: usize,
-    regular_enabled_bindings: usize,
-    initial_bindings: usize,
-    initial_checks: usize,
     ech_bindings: usize,
     history: usize,
     history_known: usize,
     history_orphan: usize,
     history_modeled: usize,
     recipe_rows: usize,
-}
-
-#[derive(Clone, Copy, Default)]
-struct RecipeCatalogTotals {
-    // Индекс 0 отведён истории с неопределённым семейством.
-    families: [RecipeFamilyStats; PlanFamily::ALL.len() + 1],
-    saved_plans: usize,
-    saved_bindings: usize,
-    active_bindings: usize,
-    ech_bindings: usize,
-}
-
-struct RecipeCatalog {
-    totals: RecipeCatalogTotals,
-    plans: HashMap<u64, PanelPlan>,
-    by_program: HashMap<u64, Option<u64>>,
-}
-
-type HistoryPlanKey = (u64, u64);
-
-#[derive(Default)]
-struct RecipeCatalogCache {
-    totals: Option<RecipeCatalogTotals>,
-    history_plans: Vec<(HistoryPlanKey, Option<RecipeHistoryPlan>)>,
-}
-
-impl RecipeCatalogCache {
-    fn lookup(&self, key: HistoryPlanKey) -> Option<&Option<RecipeHistoryPlan>> {
-        let index = self
-            .history_plans
-            .binary_search_by_key(&key, |row| row.0)
-            .ok()?;
-        Some(&self.history_plans[index].1)
-    }
-
-    fn prepare(&mut self, catalog: &Catalog, history: &[HistorySnapshot]) -> RecipeCatalogTotals {
-        if history.is_empty() {
-            self.history_plans = Vec::new();
-        }
-        if let Some(totals) = self.totals
-            && history
-                .iter()
-                .all(|row| self.lookup((row.plan, row.program)).is_some())
-        {
-            return totals;
-        }
-
-        let prepared = prepare_recipe_catalog(catalog, !history.is_empty());
-        // Размер списка ограничен числом записей опыта. Полные индексы
-        // планов нужны только для разрешения новых записей.
-        self.history_plans = history
-            .iter()
-            .map(|row| {
-                let key = (row.plan, row.program);
-                (key, prepared.history_plan(catalog, key))
-            })
-            .collect();
-        self.history_plans.sort_unstable_by_key(|row| row.0);
-        self.history_plans.dedup_by_key(|row| row.0);
-        self.totals = Some(prepared.totals);
-        prepared.totals
-    }
-}
-
-impl RecipeCatalog {
-    fn history_plan(
-        &self,
-        catalog: &Catalog,
-        (key, program): HistoryPlanKey,
-    ) -> Option<RecipeHistoryPlan> {
-        // После объединения в истории может остаться прежний ID. По
-        // программе выбираем план только при однозначном совпадении.
-        let plan = self.plans.get(&key).or_else(|| {
-            self.by_program
-                .get(&program)
-                .copied()
-                .flatten()
-                .and_then(|owner| self.plans.get(&owner))
-        })?;
-        let program_match = plan.canonical_program.is_some_and(|canonical| {
-            canonical == program || plan_key(&plan.position.get(catalog).text) == program
-        });
-        Some(RecipeHistoryPlan {
-            position: plan.position,
-            family: plan.family,
-            active_bindings: plan.active_bindings,
-            program_match,
-        })
-    }
 }
 
 /// Компактная сводка существующих планов, семейств и ограниченной истории.
@@ -1050,8 +737,8 @@ impl RecipeCatalog {
 /// выводится из `Plan.text` только для чтения; исполняемый текст и payload в
 /// JSON не копируются.
 pub struct ExperienceSnapshot {
-    history: Vec<HistorySnapshot>,
-    diagnostics: Diagnostics,
+    history: Vec<crate::discovery::outcomes::HistorySnapshot>,
+    diagnostics: crate::discovery::outcomes::Diagnostics,
 }
 
 impl ExperienceSnapshot {
@@ -1063,190 +750,26 @@ impl ExperienceSnapshot {
     }
 
     pub fn into_json(self, catalog: &Catalog) -> Value {
-        serde_json::to_value(prepare_recipes(
-            catalog,
-            &self,
-            &mut RecipeCatalogCache::default(),
-        ))
-        .expect("serializable panel experience")
+        recipes_json(catalog, self)
     }
 }
 
-// Сохраняем прежний порядок полей в JSON панели.
-#[derive(Serialize)]
-struct PreparedRecipes<'a> {
-    active_bindings: usize,
-    diagnostics: PanelDiagnostics<'a>,
-    ech_bindings: usize,
-    families: Vec<RecipeFamilyRow<'a>>,
-    fresh_recipes: usize,
-    history: Vec<HistoryRow<'a>>,
-    history_records: usize,
-    known_plan_records: usize,
-    modeled_records: usize,
-    orphan_records: usize,
-    recipe_rows: usize,
-    recipe_state: &'static str,
-    represented_families: usize,
-    rows: Vec<RecipeRow<'a>>,
-    saved_bindings: usize,
-    saved_plans: usize,
-    schema: u8,
-    state: &'static str,
-    supported_history: usize,
-    supported_plans: usize,
-    unique_recipes: usize,
-}
-
-#[derive(Serialize)]
-struct RecipeFamilyRow<'a> {
-    bindings: usize,
-    ech_bindings: usize,
-    family: &'static str,
-    history: usize,
-    history_known: usize,
-    history_modeled: usize,
-    history_orphan: usize,
-    history_ranking: Option<bool>,
-    history_source: Option<FamilyHistory>,
-    initial_bindings: usize,
-    initial_checks: usize,
-    outcomes: Option<&'a FamilyOutcomes>,
-    plans: usize,
-    plans_without_history: usize,
-    recipe_rows: usize,
-    recipe_supported: Option<bool>,
-    regular_enabled_bindings: usize,
-    saved_bindings: usize,
-}
-
-#[derive(Serialize)]
-struct HistoryRow<'a> {
-    average_ms: u16,
-    average_probes: u8,
-    bindings: usize,
-    confirmed_at: Option<u64>,
-    family: Option<&'static str>,
-    family_source: Option<&'static str>,
-    last_reject_at: Option<u64>,
-    model: Option<DecodedModel>,
-    plan_enabled: Option<bool>,
-    plan_family: Option<PlanFamily>,
-    plan_hash: HexId,
-    plan_id: Option<&'a str>,
-    plan_model: u16,
-    plan_proto: Option<&'a str>,
-    plan_state: &'static str,
-    program_hash: HexId,
-    program_match: bool,
-    recipe: Option<HexId>,
-    recipe_vetoed: bool,
-    scope: PanelScope,
-    state: &'static str,
-    successes: u16,
-}
-
-#[derive(Serialize)]
-struct RecipeRow<'a> {
-    anchor: Option<&'static str>,
-    automatic_reuse: bool,
-    average_ms: u16,
-    average_probes: u8,
-    confirmed_at: Option<u64>,
-    descriptor_version: u8,
-    family: Option<&'static str>,
-    id: HexId,
-    last_reject_at: Option<u64>,
-    measured_overlap_bytes: Option<u16>,
-    offset: Option<i16>,
-    order: Option<&'static str>,
-    pace_us: Option<u16>,
-    plan_enabled: Option<bool>,
-    plan_family: Option<PlanFamily>,
-    plan_hash: HexId,
-    plan_id: Option<&'a str>,
-    plan_proto: Option<&'a str>,
-    program_hash: HexId,
-    program_match: bool,
-    queue_variant: Option<u8>,
-    scope: PanelScope,
-    state: &'static str,
-    successes: u16,
-}
-
-#[derive(Clone, Copy)]
-struct HexId(u64);
-
-impl Serialize for HexId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("{:016x}", self.0))
-    }
-}
-
-#[derive(Clone, Copy, Serialize)]
-struct PanelScope {
-    family: u8,
-    port: u16,
-    profile: u8,
-    route: RoutePath,
-    shape: u8,
-    tls_mode: &'static str,
-}
-
-impl From<ProbeScope> for PanelScope {
-    fn from(scope: ProbeScope) -> Self {
-        let tls_mode = if scope.shape == GREASE_HISTORY_SHAPE {
-            "grease"
-        } else if crate::discovery::is_ech_shape(scope.shape) {
-            "ech"
-        } else {
-            "plain"
-        };
-        Self {
-            family: scope.family,
-            port: scope.port,
-            profile: scope.profile,
-            route: RoutePath(scope.path),
-            shape: scope.shape,
-            tls_mode,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RoutePath([u8; 16]);
-
-impl fmt::Display for RoutePath {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(out, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
-impl Serialize for RoutePath {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalog {
-    let saved_plans = catalog.boxes.iter().map(|record| record.plans.len()).sum();
-    let mut plans = HashMap::with_capacity(saved_plans);
-    let mut totals = RecipeCatalogTotals {
-        saved_plans,
-        ..RecipeCatalogTotals::default()
-    };
+fn recipes_json(catalog: &Catalog, snapshot: ExperienceSnapshot) -> Value {
+    let ExperienceSnapshot {
+        history: history_snapshots,
+        diagnostics,
+    } = snapshot;
+    let mut plans =
+        HashMap::with_capacity(catalog.boxes.iter().map(|record| record.plans.len()).sum());
     let mut by_program = HashMap::<u64, Option<u64>>::new();
-    for (box_index, record) in catalog.boxes.iter().enumerate() {
-        for (plan_index, plan) in record.plans.iter().enumerate() {
+    let mut families = BTreeMap::<&'static str, RecipeFamilyStats>::new();
+    for record in &catalog.boxes {
+        for plan in &record.plans {
             let family = PlanModel::catalog_family(&plan.text, &plan.proto);
             let key = plan_key(&plan.id);
-            let canonical_program = with_history.then(|| program_key(&plan.text));
-            if let Some(program) = canonical_program {
+            if !history_snapshots.is_empty() {
                 by_program
-                    .entry(program)
+                    .entry(program_key(&plan.text))
                     .and_modify(|candidate| {
                         if *candidate != Some(key) {
                             *candidate = None;
@@ -1257,261 +780,254 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
             plans.insert(
                 key,
                 PanelPlan {
-                    position: RecipePlanPosition {
-                        box_index,
-                        plan_index,
-                    },
-                    canonical_program,
+                    id: &plan.id,
+                    text: &plan.text,
+                    proto: &plan.proto,
+                    enabled: plan.enabled,
                     family,
                     active_bindings: 0,
+                    has_history: false,
                 },
             );
-            let stats = &mut totals.families[family as usize];
+            let stats = families.entry(family.name()).or_default();
             stats.plans = stats.plans.saturating_add(1);
         }
     }
 
+    let mut total_bindings = 0_usize;
+    let mut active_bindings = 0_usize;
+    let mut ech_bindings = 0_usize;
     for record in &catalog.boxes {
-        totals.saved_bindings = totals.saved_bindings.saturating_add(record.bindings.len());
         for binding in &record.bindings {
-            let initial = binding.kind == "initial";
-            let ech = binding.enabled && is_ech_binding(binding);
-            if binding.enabled {
-                totals.active_bindings = totals.active_bindings.saturating_add(1);
-                if ech {
-                    totals.ech_bindings = totals.ech_bindings.saturating_add(1);
-                }
+            total_bindings = total_bindings.saturating_add(1);
+            if !binding.enabled {
+                continue;
+            }
+            active_bindings = active_bindings.saturating_add(1);
+            let ech = is_ech_binding(binding);
+            if ech {
+                ech_bindings = ech_bindings.saturating_add(1);
             }
             let key = plan_key(&binding.plan_id);
             let Some(plan) = plans.get_mut(&key) else {
                 continue;
             };
-            let stats = &mut totals.families[plan.family as usize];
-            stats.saved_bindings = stats.saved_bindings.saturating_add(1);
-            if initial {
-                stats.initial_bindings = stats.initial_bindings.saturating_add(1);
-                stats.initial_checks = stats
-                    .initial_checks
-                    .saturating_add(binding.successes.max(0) as usize);
-            }
-            if binding.enabled {
-                plan.active_bindings += 1;
-                stats.bindings = stats.bindings.saturating_add(1);
-                if !initial {
-                    stats.regular_enabled_bindings =
-                        stats.regular_enabled_bindings.saturating_add(1);
-                }
-                if ech {
-                    stats.ech_bindings = stats.ech_bindings.saturating_add(1);
-                }
+            plan.active_bindings += 1;
+            let stats = families.entry(plan.family.name()).or_default();
+            stats.bindings = stats.bindings.saturating_add(1);
+            if ech {
+                stats.ech_bindings = stats.ech_bindings.saturating_add(1);
             }
         }
     }
-    for plan in plans.values() {
-        let stats = &mut totals.families[plan.family as usize];
-        stats.plans_without_history = stats.plans_without_history.saturating_add(1);
-    }
 
-    RecipeCatalog {
-        totals,
-        plans,
-        by_program,
-    }
-}
-
-fn prepare_recipes<'a>(
-    catalog: &'a Catalog,
-    snapshot: &'a ExperienceSnapshot,
-    cache: &mut RecipeCatalogCache,
-) -> PreparedRecipes<'a> {
-    let ExperienceSnapshot {
-        history: history_snapshots,
-        diagnostics,
-    } = snapshot;
-    let mut totals = cache.prepare(catalog, history_snapshots);
-    let families = &mut totals.families;
-
-    let mut plans_with_history = HashSet::new();
+    // У старой строки после объединения может остаться прежний ID. Программу
+    // связываем с каталогом только при однозначном совпадении.
+    let owner_key = |plan, program| by_program.get(&program).copied().flatten().unwrap_or(plan);
     let mut unique = HashSet::new();
     let mut fresh = HashSet::new();
-    let mut rows = Vec::new();
-    let mut history = Vec::with_capacity(history_snapshots.len());
+    let rows = history_snapshots
+        .iter()
+        .filter_map(|snapshot| {
+            let parameters = snapshot.recipe?;
+            let plan = plans
+                .get(&snapshot.plan)
+                .or_else(|| plans.get(&owner_key(snapshot.plan, snapshot.program)));
+            let matching_plan = plan.filter(|plan| plan.matches_program(snapshot.program));
+            let family = matching_plan
+                .map(|plan| plan.family)
+                .or_else(|| decode_tag(snapshot.plan_model).map(|model| model.family));
+            let family_name = family.map(PlanFamily::name);
+            families
+                .entry(family_name.unwrap_or("unknown"))
+                .or_default()
+                .recipe_rows += 1;
+            let state = match plan {
+                None => "plan_missing",
+                Some(_) if matching_plan.is_none() => "plan_changed",
+                Some(plan) if !plan.enabled => "disabled",
+                Some(_) if snapshot.vetoed => "vetoed",
+                Some(_) if !snapshot.fresh => "stale",
+                Some(_) => "confirmed",
+            };
+            let id = format!("{:016x}", parameters.id());
+            unique.insert(id.clone());
+            if state == "confirmed" {
+                fresh.insert(id.clone());
+            }
+            Some(json!({
+                "id": id,
+                "plan_hash": format!("{:016x}", snapshot.plan),
+                "program_hash": format!("{:016x}", snapshot.program),
+                "plan_id": plan.map(|plan| plan.id),
+                "plan_proto": plan.map(|plan| plan.proto),
+                "plan_family": family,
+                "family": family_name,
+                "plan_enabled": plan.map(|plan| plan.enabled),
+                "program_match": matching_plan.is_some(),
+                "scope": history_scope_json(&snapshot.scope),
+                "confirmed_at": (snapshot.success_at != 0).then_some(snapshot.success_at),
+                "last_reject_at": (snapshot.rejected_at != 0).then_some(snapshot.rejected_at),
+                "successes": snapshot.successes,
+                "average_ms": snapshot.average_ms,
+                "average_probes": snapshot.average_probes,
+                "anchor": parameters.anchor_name(),
+                "offset": parameters.offset(),
+                "order": parameters.order_name(),
+                "pace_us": parameters.pace_us(),
+                "descriptor_version": (parameters.id() >> 56) as u8,
+                "queue_variant": match parameters.generated() {
+                    Some(crate::discovery::generated_recipe::GeneratedRecipe::TcpQueue { index, .. }) => Some(index),
+                    _ => None,
+                },
+                "automatic_reuse": snapshot.scope.shape != crate::discovery::outcomes::GREASE_HISTORY_SHAPE,
+                "measured_overlap_bytes": match parameters.generated() {
+                    Some(crate::discovery::generated_recipe::GeneratedRecipe::MeasuredOverlap(length)) => Some(length),
+                    _ => None,
+                },
+                "state": state,
+            }))
+        })
+        .collect::<Vec<_>>();
+
     let mut orphan_records = 0_usize;
     let mut known_plan_records = 0_usize;
     let mut modeled_records = 0_usize;
-    for snapshot in history_snapshots {
-        let plan = cache
-            .lookup((snapshot.plan, snapshot.program))
-            .and_then(Option::as_ref);
-        let known = plan.is_some();
-        let matching_plan = plan.filter(|plan| plan.program_match);
-        let program_match = matching_plan.is_some();
-        if let Some(plan) = matching_plan
-            && plans_with_history.insert(plan.position)
-        {
-            families[plan.family as usize].plans_without_history -= 1;
-        }
-        let stored = plan.map(|plan| plan.position.get(catalog));
-        let decoded = decode_tag(snapshot.plan_model);
-        let family = matching_plan
-            .map(|plan| plan.family)
-            .or_else(|| decoded.map(|model| model.family));
-        let family_name = family.map(PlanFamily::name);
-        let stats = &mut families[family.map_or(0, |family| family as usize)];
-        stats.history = stats.history.saturating_add(1);
-        if known {
-            known_plan_records = known_plan_records.saturating_add(1);
-            stats.history_known = stats.history_known.saturating_add(1);
-        } else {
-            orphan_records = orphan_records.saturating_add(1);
-            stats.history_orphan = stats.history_orphan.saturating_add(1);
-        }
-        if snapshot.plan_model != 0 {
-            modeled_records = modeled_records.saturating_add(1);
-            stats.history_modeled = stats.history_modeled.saturating_add(1);
-        }
-        let state = match stored {
-            None => "plan_missing",
-            Some(_) if !program_match => "plan_changed",
-            Some(plan) if !plan.enabled => "disabled",
-            Some(_) if snapshot.rejected_at > snapshot.success_at && snapshot.rejection_fresh => {
-                "rejected"
-            }
-            Some(_) if snapshot.fresh => "confirmed",
-            Some(_) => "stale",
-        };
-        let scope = PanelScope::from(snapshot.scope);
-        let confirmed_at = (snapshot.success_at != 0).then_some(snapshot.success_at);
-        let last_reject_at = (snapshot.rejected_at != 0).then_some(snapshot.rejected_at);
-        let plan_id = stored.map(|plan| plan.id.as_str());
-        let plan_proto = stored.map(|plan| plan.proto.as_str());
-        let plan_enabled = stored.map(|plan| plan.enabled);
-        let plan_hash = HexId(snapshot.plan);
-        let program_hash = HexId(snapshot.program);
-        let recipe = snapshot.recipe.map(|parameters| HexId(parameters.id()));
-        history.push(HistoryRow {
-            average_ms: snapshot.average_ms,
-            average_probes: snapshot.average_probes,
-            bindings: matching_plan.map_or(0, |plan| plan.active_bindings),
-            confirmed_at,
-            family: family_name,
-            family_source: if program_match {
-                Some("plan")
-            } else if decoded.is_some() {
-                Some("tag")
+    let history = history_snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let key = if plans.contains_key(&snapshot.plan) {
+                snapshot.plan
             } else {
-                None
-            },
-            last_reject_at,
-            model: decoded,
-            plan_enabled,
-            plan_family: family,
-            plan_hash,
-            plan_id,
-            plan_model: snapshot.plan_model,
-            plan_proto,
-            plan_state: if known { "known" } else { "missing" },
-            program_hash,
-            program_match,
-            recipe,
-            recipe_vetoed: snapshot.vetoed,
-            scope,
-            state,
-            successes: snapshot.successes,
-        });
-        let Some(parameters) = snapshot.recipe else {
-            continue;
-        };
-        stats.recipe_rows += 1;
-        let state = match stored {
-            None => "plan_missing",
-            Some(_) if !program_match => "plan_changed",
-            Some(plan) if !plan.enabled => "disabled",
-            Some(_) if snapshot.vetoed => "vetoed",
-            Some(_) if !snapshot.fresh => "stale",
-            Some(_) => "confirmed",
-        };
-        let id = parameters.id();
-        let generated = parameters.generated();
-        unique.insert(id);
-        if state == "confirmed" {
-            fresh.insert(id);
+                owner_key(snapshot.plan, snapshot.program)
+            };
+            let mut plan = plans.get_mut(&key);
+            let known = plan.is_some();
+            let program_match = plan.as_deref_mut().is_some_and(|plan| {
+                let matches = plan.matches_program(snapshot.program);
+                plan.has_history |= matches;
+                matches
+            });
+            let plan = plan.as_deref();
+            let matching_plan = plan.filter(|_| program_match);
+            if known {
+                known_plan_records = known_plan_records.saturating_add(1);
+            } else {
+                orphan_records = orphan_records.saturating_add(1);
+            }
+            if snapshot.plan_model != 0 {
+                modeled_records = modeled_records.saturating_add(1);
+            }
+            let decoded = decode_tag(snapshot.plan_model);
+            let family = matching_plan
+                .map(|plan| plan.family)
+                .or_else(|| decoded.map(|model| model.family));
+            let family_name = family.map(PlanFamily::name);
+            let stats = families
+                .entry(family_name.unwrap_or("unknown"))
+                .or_default();
+            stats.history = stats.history.saturating_add(1);
+            if known {
+                stats.history_known = stats.history_known.saturating_add(1);
+            } else {
+                stats.history_orphan = stats.history_orphan.saturating_add(1);
+            }
+            if snapshot.plan_model != 0 {
+                stats.history_modeled = stats.history_modeled.saturating_add(1);
+            }
+            let state = if !known {
+                "plan_missing"
+            } else if !program_match {
+                "plan_changed"
+            } else if plan.is_some_and(|plan| !plan.enabled) {
+                "disabled"
+            } else if snapshot.rejected_at > snapshot.success_at && snapshot.rejection_fresh {
+                "rejected"
+            } else if snapshot.fresh {
+                "confirmed"
+            } else {
+                "stale"
+            };
+            let partial_model = decoded.and_then(|model| serde_json::to_value(model).ok());
+            let recipe = snapshot
+                .recipe
+                .map(|recipe| format!("{:016x}", recipe.id()));
+            json!({
+                "plan_hash": format!("{:016x}", snapshot.plan),
+                "program_hash": format!("{:016x}", snapshot.program),
+                "plan_id": plan.map(|plan| plan.id),
+                "plan_proto": plan.map(|plan| plan.proto),
+                "plan_family": family,
+                "family": family_name,
+                "family_source": if program_match {
+                    Some("plan")
+                } else if decoded.is_some() {
+                    Some("tag")
+                } else {
+                    None
+                },
+                "plan_enabled": plan.map(|plan| plan.enabled),
+                "program_match": program_match,
+                "bindings": matching_plan.map_or(0, |plan| plan.active_bindings),
+                "plan_state": if known { "known" } else { "missing" },
+                "plan_model": snapshot.plan_model,
+                "model": partial_model,
+                "scope": history_scope_json(&snapshot.scope),
+                "successes": snapshot.successes,
+                "confirmed_at": (snapshot.success_at != 0).then_some(snapshot.success_at),
+                "last_reject_at": (snapshot.rejected_at != 0).then_some(snapshot.rejected_at),
+                "average_ms": snapshot.average_ms,
+                "average_probes": snapshot.average_probes,
+                "recipe": recipe,
+                "recipe_vetoed": snapshot.vetoed,
+                "state": state,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for plan in plans.values() {
+        if !plan.has_history {
+            let stats = families.entry(plan.family.name()).or_default();
+            stats.plans_without_history = stats.plans_without_history.saturating_add(1);
         }
-        rows.push(RecipeRow {
-            anchor: parameters.anchor_name(),
-            automatic_reuse: snapshot.scope.shape != GREASE_HISTORY_SHAPE,
-            average_ms: snapshot.average_ms,
-            average_probes: snapshot.average_probes,
-            confirmed_at,
-            descriptor_version: (id >> 56) as u8,
-            family: family_name,
-            id: HexId(id),
-            last_reject_at,
-            measured_overlap_bytes: match generated {
-                Some(GeneratedRecipe::MeasuredOverlap(length)) => Some(length),
-                _ => None,
-            },
-            offset: parameters.offset(),
-            order: parameters.order_name(),
-            pace_us: parameters.pace_us(),
-            plan_enabled,
-            plan_family: family,
-            plan_hash,
-            plan_id,
-            plan_proto,
-            program_hash,
-            program_match,
-            queue_variant: match generated {
-                Some(GeneratedRecipe::TcpQueue { index, .. }) => Some(index),
-                _ => None,
-            },
-            scope,
-            state,
-            successes: snapshot.successes,
-        });
     }
 
-    let represented_families = families[1..]
-        .iter()
-        .filter(|stats| stats.plans != 0 || stats.history != 0)
-        .count();
+    let saved_plans = families.values().map(|stats| stats.plans).sum::<usize>();
+    let represented_families = families.keys().filter(|name| **name != "unknown").count();
     let (supported_plans, supported_history) = PlanFamily::ALL
         .into_iter()
         .filter(|family| family.supports_recipe())
-        .map(|family| &families[family as usize])
+        .filter_map(|family| families.get(family.name()))
         .fold((0, 0), |(plans, history), stats| {
             (plans + stats.plans, history + stats.history)
         });
+    let empty_family = RecipeFamilyStats::default();
     let family_rows = PlanFamily::ALL
         .into_iter()
         .map(Some)
-        .chain((families[0].history != 0).then_some(None))
+        .chain(families.contains_key("unknown").then_some(None))
         .map(|family| {
             let name = family.map_or("unknown", PlanFamily::name);
-            let stats = &families[family.map_or(0, |family| family as usize)];
+            let stats = families.get(name).unwrap_or(&empty_family);
             let observed = family
                 .map(|family| diagnostics.families.get(family))
                 .filter(|counts| counts.events != 0);
-            RecipeFamilyRow {
-                bindings: stats.bindings,
-                ech_bindings: stats.ech_bindings,
-                family: name,
-                history: stats.history,
-                history_known: stats.history_known,
-                history_modeled: stats.history_modeled,
-                history_orphan: stats.history_orphan,
-                history_ranking: family.map(PlanFamily::history_ranks_plans),
-                history_source: family.map(PlanFamily::history),
-                initial_bindings: stats.initial_bindings,
-                initial_checks: stats.initial_checks,
-                outcomes: observed,
-                plans: stats.plans,
-                plans_without_history: stats.plans_without_history,
-                recipe_rows: stats.recipe_rows,
-                recipe_supported: family.map(PlanFamily::supports_recipe),
-                regular_enabled_bindings: stats.regular_enabled_bindings,
-                saved_bindings: stats.saved_bindings,
-            }
+            json!({
+                "family": name,
+                "history_source": family.map(PlanFamily::history),
+                "history_ranking": family.map(PlanFamily::history_ranks_plans),
+                "recipe_supported": family.map(PlanFamily::supports_recipe),
+                "outcomes": observed,
+                "plans": stats.plans,
+                "plans_without_history": stats.plans_without_history,
+                "bindings": stats.bindings,
+                "ech_bindings": stats.ech_bindings,
+                "history": stats.history,
+                "history_known": stats.history_known,
+                "history_orphan": stats.history_orphan,
+                "history_modeled": stats.history_modeled,
+                "recipe_rows": stats.recipe_rows,
+            })
         })
         .collect::<Vec<_>>();
     let recipe_state = if !rows.is_empty() {
@@ -1541,38 +1057,56 @@ fn prepare_recipes<'a>(
     } else {
         "waiting_for_success"
     };
-    let state = if history.is_empty() && totals.saved_plans == 0 {
+    let state = if history.is_empty() && rows.is_empty() && plans.is_empty() {
         "empty"
     } else {
         "ok"
     };
-    PreparedRecipes {
-        active_bindings: totals.active_bindings,
-        diagnostics: PanelDiagnostics(diagnostics),
-        ech_bindings: totals.ech_bindings,
-        families: family_rows,
-        fresh_recipes: fresh.len(),
-        history,
-        history_records: diagnostics.records,
-        known_plan_records,
-        modeled_records,
-        orphan_records,
-        recipe_rows: rows.len(),
-        recipe_state,
-        represented_families,
-        rows,
-        saved_bindings: totals.saved_bindings,
-        saved_plans: totals.saved_plans,
-        schema: 2,
-        state,
-        supported_history,
-        supported_plans,
-        unique_recipes: unique.len(),
-    }
+    json!({
+        "schema": 2,
+        "state": state,
+        "history_records": diagnostics.records,
+        "known_plan_records": known_plan_records,
+        "orphan_records": orphan_records,
+        "modeled_records": modeled_records,
+        "saved_plans": saved_plans,
+        "saved_bindings": total_bindings,
+        "active_bindings": active_bindings,
+        "ech_bindings": ech_bindings,
+        "represented_families": represented_families,
+        "supported_plans": supported_plans,
+        "supported_history": supported_history,
+        "recipe_state": recipe_state,
+        "recipe_rows": rows.len(),
+        "unique_recipes": unique.len(),
+        "fresh_recipes": fresh.len(),
+        "families": family_rows,
+        "rows": rows,
+        "history": history,
+        "diagnostics": panel_diagnostics(&diagnostics),
+    })
 }
 
 fn is_ech_binding(binding: &Binding) -> bool {
     !binding.ech_origin.is_empty() || crate::discovery::is_ech_shape(binding.shape)
+}
+
+fn history_scope_json(scope: &crate::discovery::outcomes::ProbeScope) -> Value {
+    let tls_mode = if scope.shape == crate::discovery::outcomes::GREASE_HISTORY_SHAPE {
+        "grease"
+    } else if crate::discovery::is_ech_shape(scope.shape) {
+        "ech"
+    } else {
+        "plain"
+    };
+    json!({
+        "route": route_hex(&scope.path),
+        "port": scope.port,
+        "family": scope.family,
+        "shape": scope.shape,
+        "profile": scope.profile,
+        "tls_mode": tls_mode,
+    })
 }
 
 /// Discovery отключён в этом процессе: истории нет, но это не ошибка панели.
@@ -1606,64 +1140,78 @@ fn recipes_without_rows(state: &str) -> Value {
     })
 }
 
-struct PanelDiagnostics<'a>(&'a Diagnostics);
+fn route_hex(path: &[u8; 16]) -> String {
+    let mut text = String::with_capacity(path.len() * 2);
+    for byte in path {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
 
-impl Serialize for PanelDiagnostics<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let d = self.0;
-        let events = [
-            d.application,
-            d.handshake,
-            d.transport_ack,
-            d.protocol_response,
-            d.transport_rejected,
-            d.rejected,
-            d.unknown,
-            d.local_error,
-            d.cancelled,
-        ]
-        .into_iter()
-        .fold(0_u64, u64::saturating_add);
-        let recipe_load_errors = u64::from(d.recipe.invalid_snapshots)
+fn panel_diagnostics(d: &Diagnostics) -> Value {
+    let events = [
+        d.application,
+        d.handshake,
+        d.transport_ack,
+        d.protocol_response,
+        d.transport_rejected,
+        d.rejected,
+        d.unknown,
+        d.local_error,
+        d.cancelled,
+    ]
+    .into_iter()
+    .fold(0_u64, |sum, value| sum.saturating_add(value));
+    json!({
+        "events": events,
+        "application": d.application,
+        "handshake": d.handshake,
+        "transport_ack": d.transport_ack,
+        "protocol_response": d.protocol_response,
+        "transport_rejected": d.transport_rejected,
+        "rejected": d.rejected,
+        "unknown": d.unknown,
+        "local_error": d.local_error,
+        "cancelled": d.cancelled,
+        "applied": d.applied,
+        "transport_established": d.transport_established,
+        "probes": d.charged_probes,
+        "ranked_searches": d.ranked_searches,
+        "changed_first": d.changed_first,
+        "last_result": d.last_result,
+        "last_family": d.last_family,
+        "last_found_family": d.last_found_family,
+        "recipe_lookups": d.recipe.lookups,
+        "recipe_selected": d.recipe.selected,
+        "recipe_load_errors": u64::from(d.recipe.invalid_snapshots)
             + u64::from(d.recipe.invalid_descriptors)
             + u64::from(d.recipe.excess_snapshots)
-            + u64::from(d.recipe.duplicate_snapshots);
-
-        // Порядок совпадает с прежним объектом serde_json::Value.
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("application", &d.application)?;
-        map.serialize_entry("applied", &d.applied)?;
-        map.serialize_entry("cancelled", &d.cancelled)?;
-        map.serialize_entry("changed_first", &d.changed_first)?;
-        map.serialize_entry("events", &events)?;
-        map.serialize_entry("handshake", &d.handshake)?;
-        map.serialize_entry("history_save_errors", &d.save_errors)?;
-        map.serialize_entry("history_saves", &d.saves)?;
-        map.serialize_entry("last_family", &d.last_family)?;
-        map.serialize_entry("last_found_family", &d.last_found_family)?;
-        map.serialize_entry("last_recipe_skip", &d.last_recipe_skip)?;
-        map.serialize_entry("last_result", &d.last_result)?;
-        map.serialize_entry("local_error", &d.local_error)?;
-        map.serialize_entry("probes", &d.charged_probes)?;
-        map.serialize_entry("protocol_response", &d.protocol_response)?;
-        map.serialize_entry("ranked_searches", &d.ranked_searches)?;
-        map.serialize_entry("recipe_last_applicable", &d.recipe.last_applicable)?;
-        map.serialize_entry("recipe_last_candidates", &d.recipe.last_candidates)?;
-        map.serialize_entry("recipe_last_rejection", &d.recipe.last_rejection)?;
-        map.serialize_entry("recipe_last_rows", &d.recipe.last_rows)?;
-        map.serialize_entry("recipe_load_errors", &recipe_load_errors)?;
-        map.serialize_entry("recipe_lookups", &d.recipe.lookups)?;
-        map.serialize_entry("recipe_rejections", &d.recipe.rejections)?;
-        map.serialize_entry("recipe_selected", &d.recipe.selected)?;
-        map.serialize_entry("recipe_skipped", &d.recipe_skipped)?;
-        map.serialize_entry("rejected", &d.rejected)?;
-        map.serialize_entry("tls_evidence", &d.tls_evidence)?;
-        map.serialize_entry("transport_ack", &d.transport_ack)?;
-        map.serialize_entry("transport_established", &d.transport_established)?;
-        map.serialize_entry("transport_rejected", &d.transport_rejected)?;
-        map.serialize_entry("unknown", &d.unknown)?;
-        map.end()
-    }
+            + u64::from(d.recipe.duplicate_snapshots),
+        "history_saves": d.saves,
+        "history_save_errors": d.save_errors,
+        "recipe_last_rows": d.recipe.last_rows,
+        "recipe_last_candidates": d.recipe.last_candidates,
+        "recipe_last_applicable": d.recipe.last_applicable,
+        "recipe_last_rejection": d.recipe.last_rejection,
+        "recipe_rejections": {
+            "empty": d.recipe.rejections.empty,
+            "unknown_route": d.recipe.rejections.unknown_route,
+            "incompatible_scope": d.recipe.rejections.incompatible_scope,
+            "no_fresh_success": d.recipe.rejections.no_fresh_success,
+            "negative_evidence": d.recipe.rejections.negative_evidence,
+            "inapplicable": d.recipe.rejections.inapplicable,
+        },
+        "recipe_skipped": {
+            "unsupported_family": d.recipe_skipped.unsupported_family,
+            "missing_client_hello": d.recipe_skipped.missing_client_hello,
+            "invalid_descriptor": d.recipe_skipped.invalid_descriptor,
+            "inapplicable_scope": d.recipe_skipped.inapplicable_scope,
+            "unsupported_tls_mode": d.recipe_skipped.unsupported_tls_mode,
+            "insufficient_evidence": d.recipe_skipped.insufficient_evidence,
+        },
+        "tls_evidence": d.tls_evidence,
+        "last_recipe_skip": d.last_recipe_skip,
+    })
 }
 
 /// C `write_live_dns_services` (`core/sched.c:6652-6745`). Task-ячейка имеет
@@ -1703,7 +1251,7 @@ fn r2o_live_dns_services(
                 .flat_map(|box_record| &box_record.bindings)
                 .find(|binding| {
                     binding.enabled
-                        && binding.recheck.since().is_none()
+                        && binding.recheck_since.is_none()
                         && binding.target == *target
                         && (if binding.transport == 0 {
                             6
@@ -1874,15 +1422,11 @@ fn r2o_live_dns_services(
                 row["scope"] = json!("router");
                 row["configured"] = json!(state.inventory_current.then_some(true));
                 row["service_active"] = json!(state.upstream_active);
-                let observed = state.router_seen_at.is_some()
-                    || state.requests_sent.is_some_and(|count| count > 0);
                 row["usage_observed"] = json!(
-                    observed.then_some(true).or_else(|| state.requests_sent.map(|_| false))
+                    state.router_seen_at.is_some().then_some(true)
+                        .or_else(|| state.journal_current.then_some(false))
                 );
-                if let Some(sent) = state.requests_sent {
-                    row["requests_sent"] = json!(sent);
-                }
-                row["activity"] = json!(if observed {
+                row["activity"] = json!(if state.router_seen_at.is_some() {
                     "observed"
                 } else if state.upstream_active == Some(true) {
                     "active"
@@ -1942,7 +1486,7 @@ fn r2o_live_dns_services(
                 let fields = row.as_object_mut().expect("DNS connection object");
                 for key in [
                     "protocol", "host", "port", "sni", "path", "source", "scope",
-                    "configured", "service_active", "usage_observed", "requests_sent", "router_seen_at",
+                    "configured", "service_active", "usage_observed", "router_seen_at",
                 ] {
                     if let Some(value) = fields.remove(key) {
                         profile[key] = value;
@@ -1983,316 +1527,8 @@ fn r2o_live_optional_time(seconds: Option<i64>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-struct PendingLiveSnapshot {
-    snapshot: LiveSnapshot<Arc<Catalog>>,
-    experience: Option<ExperienceSnapshot>,
-    dns_source_status: Value,
-}
-
-impl PendingLiveSnapshot {
-    fn write(
-        self,
-        path: &Path,
-        boxes_revision: u64,
-        published: Option<&PublishedBoxes>,
-        recipe_catalog: &mut RecipeCatalogCache,
-    ) -> Result<Option<PublishedBoxes>, CatalogError> {
-        let source = published.and_then(|boxes| boxes.open(path).map(|file| (file, boxes)));
-        let (index, file) = write_atomic_snapshot(path, |file| match self.experience {
-            Some(experience) => write_live_document(
-                file,
-                &self.snapshot,
-                prepare_recipes(&self.snapshot.catalog, &experience, recipe_catalog),
-                self.dns_source_status,
-                boxes_revision,
-                source,
-            ),
-            None => write_live_document(
-                file,
-                &self.snapshot,
-                recipes_disabled(),
-                self.dns_source_status,
-                boxes_revision,
-                source,
-            ),
-        })?;
-        Ok(file.and_then(|file| PublishedBoxes::capture(index, &file)))
-    }
-}
-
-const LIVE_BUFFER_BYTES: usize = 32 * 1024;
-const LIVE_REUSE_MIN_BYTES: u64 = 64 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LiveFileStamp {
-    device: u64,
-    inode: u64,
-    len: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl LiveFileStamp {
-    #[cfg(unix)]
-    fn read(file: &fs::File) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata().ok()?;
-        metadata.is_file().then(|| Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            len: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn read(_file: &fs::File) -> Option<Self> {
-        None
-    }
-}
-
-struct PublishedBoxes {
-    index: LiveIndex,
-    stamp: LiveFileStamp,
-}
-
-impl PublishedBoxes {
-    fn capture(index: LiveIndex, file: &fs::File) -> Option<Self> {
-        if index.tail_start - index.head_end < LIVE_REUSE_MIN_BYTES {
-            return None;
-        }
-        Some(Self {
-            index,
-            stamp: LiveFileStamp::read(file)?,
-        })
-    }
-
-    fn open(&self, path: &Path) -> Option<fs::File> {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let mut source = options.open(path).ok()?;
-        if LiveFileStamp::read(&source)? != self.stamp {
-            return None;
-        }
-        source.seek(SeekFrom::Start(self.index.head_end)).ok()?;
-        Some(source)
-    }
-
-    fn copy_to(&self, source: fs::File, dest: &mut fs::File) -> bool {
-        let length = self.index.tail_start - self.index.head_end;
-        let mut reader = source.take(length);
-        io::copy(&mut reader, dest).is_ok_and(|written| written == length)
-            && LiveFileStamp::read(reader.get_ref()) == Some(self.stamp)
-    }
-}
-
-fn write_live_document(
-    file: &mut fs::File,
-    snapshot: &LiveSnapshot<Arc<Catalog>>,
-    recipes: impl Serialize,
-    dns_source_status: Value,
-    boxes_revision: u64,
-    source: Option<(fs::File, &PublishedBoxes)>,
-) -> Result<LiveIndex, CatalogError> {
-    let mut buffer = Vec::with_capacity(LIVE_BUFFER_BYTES);
-    // Заголовки и строки кодируются теми же структурами, что и снимок в памяти.
-    // Между строками сбрасываем готовые байты и продолжаем тот же JSON-документ.
-    append_live_json(&mut buffer, &snapshot.header)?;
-    buffer.pop();
-    let head_end = buffer.len() as u64;
-    let reused = if let Some((source, boxes)) = source {
-        flush_live_buffer(file, &mut buffer, 1)?;
-        let copied = boxes.copy_to(source, file);
-        if !copied {
-            // Сбой копирования оставляет только заголовок во временном файле.
-            file.set_len(head_end).map_err(snapshot_write_error)?;
-            file.seek(SeekFrom::Start(head_end))
-                .map_err(snapshot_write_error)?;
-        }
-        copied
-    } else {
-        false
-    };
-    if !reused {
-        write_live_boxes(file, &mut buffer, &snapshot.catalog)?;
-    }
-    let tail_start = file.stream_position().map_err(snapshot_write_error)?;
-    drop(buffer);
-    {
-        let mut tail = io::BufWriter::with_capacity(LIVE_BUFFER_BYTES, &mut *file);
-        serde_json::to_writer(
-            &mut tail,
-            &LiveSnapshotTail {
-                status: &snapshot.status,
-                recipes,
-                dns_source_status,
-            },
-        )
-        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
-        tail.flush().map_err(snapshot_write_error)?;
-    }
-    let legacy_bytes = file.stream_position().map_err(snapshot_write_error)?;
-    // Перед публикацией заменяем начальную скобку хвоста на запятую,
-    // чтобы объединить его поля с заголовком и каталогом.
-    file.seek(SeekFrom::Start(tail_start))
-        .map_err(snapshot_write_error)?;
-    file.write_all(b",").map_err(snapshot_write_error)?;
-    let limit = LEGACY_STATUS_MAX as u64;
-    let index = LiveIndex {
-        head_end,
-        tail_start,
-        boxes_revision,
-    };
-    // Снимок на границе прежнего лимита остаётся доступен старой панели.
-    if legacy_bytes > limit || legacy_bytes + END_BYTES as u64 - 1 <= limit {
-        let mut footer = [0; END_BYTES];
-        index
-            .write_end(&mut footer.as_mut_slice())
-            .map_err(snapshot_write_error)?;
-        file.seek(SeekFrom::Start(legacy_bytes - 1))
-            .map_err(snapshot_write_error)?;
-        file.write_all(&footer).map_err(snapshot_write_error)?;
-    }
-    Ok(index)
-}
-
-fn write_live_boxes(
-    file: &mut fs::File,
-    buffer: &mut Vec<u8>,
-    catalog: &Catalog,
-) -> Result<(), CatalogError> {
-    buffer.extend_from_slice(b",\"boxes\":[");
-    for (index, record) in catalog.boxes.iter().enumerate() {
-        if index != 0 {
-            buffer.push(b',');
-        }
-        let row = LiveBox::from(record);
-        append_live_json(buffer, &row.header)?;
-        buffer.pop();
-        write_live_items(
-            file,
-            buffer,
-            b",\"signals\":[",
-            std::iter::once(row.signals.rows),
-            row.signals.project,
-        )?;
-        write_live_items(
-            file,
-            buffer,
-            b",\"plans\":[",
-            std::iter::once(row.plans.rows),
-            row.plans.project,
-        )?;
-        write_live_items(
-            file,
-            buffer,
-            b",\"bindings\":[",
-            row.bindings.rows.chunks(),
-            row.bindings.project,
-        )?;
-        buffer.push(b'}');
-        flush_live_buffer(file, buffer, LIVE_BUFFER_BYTES)?;
-    }
-    buffer.push(b']');
-    flush_live_buffer(file, buffer, 1)
-}
-
-fn write_live_items<'a, T: 'a, R: Serialize>(
-    file: &mut fs::File,
-    buffer: &mut Vec<u8>,
-    prefix: &[u8],
-    chunks: impl Iterator<Item = &'a [T]>,
-    project: fn(&'a T) -> R,
-) -> Result<(), CatalogError> {
-    buffer.extend_from_slice(prefix);
-    let mut first = true;
-    for chunk in chunks {
-        for row in chunk {
-            if !first {
-                buffer.push(b',');
-            }
-            first = false;
-            append_live_json(buffer, &project(row))?;
-            flush_live_buffer(file, buffer, LIVE_BUFFER_BYTES)?;
-        }
-    }
-    buffer.push(b']');
-    Ok(())
-}
-
-fn append_live_json(bytes: &mut Vec<u8>, value: &impl Serialize) -> Result<(), CatalogError> {
-    serde_json::to_writer(bytes, value)
-        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))
-}
-
-fn flush_live_buffer(
-    file: &mut fs::File,
-    bytes: &mut Vec<u8>,
-    threshold: usize,
-) -> Result<(), CatalogError> {
-    if bytes.len() >= threshold {
-        file.write_all(bytes).map_err(snapshot_write_error)?;
-        bytes.clear();
-    }
-    Ok(())
-}
-
-enum PendingSnapshot {
-    Encoded(Vec<u8>),
-    Live(Box<PendingLiveSnapshot>),
-}
-
-impl PendingSnapshot {
-    fn write(self, path: &Path, revision: &mut BoxesRevision) -> Result<(), CatalogError> {
-        revision.published = match self {
-            Self::Encoded(bytes) => {
-                write_snapshot_bytes(path, &bytes)?;
-                None
-            }
-            Self::Live(snapshot) => {
-                let value = revision.for_catalog(&snapshot.snapshot.catalog);
-                snapshot.write(
-                    path,
-                    value,
-                    revision.published.as_ref(),
-                    &mut revision.recipe_catalog,
-                )?
-            }
-        };
-        Ok(())
-    }
-}
-
-struct BoxesRevision {
-    catalog: Weak<Catalog>,
-    value: u64,
-    published: Option<PublishedBoxes>,
-    recipe_catalog: RecipeCatalogCache,
-}
-
-impl BoxesRevision {
-    fn for_catalog(&mut self, snapshot: &Arc<Catalog>) -> u64 {
-        // Слабая ссылка отличает поколения без удержания прежнего каталога в памяти.
-        // При изменении через Arc::make_mut следующее поколение получает новый адрес.
-        let catalog = Arc::downgrade(snapshot);
-        if !self.catalog.ptr_eq(&catalog) {
-            self.catalog = catalog;
-            self.value = self.value.wrapping_add(1);
-            self.published = None;
-            self.recipe_catalog = RecipeCatalogCache::default();
-        }
-        self.value
-    }
-}
-
 pub struct SnapshotWriter {
-    pending: Arc<Mutex<Option<PendingSnapshot>>>,
+    pending: Arc<Mutex<Option<Value>>>,
     wake: Option<mpsc::SyncSender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -2300,21 +1536,15 @@ pub struct SnapshotWriter {
 impl SnapshotWriter {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let (wake, receiver) = mpsc::sync_channel(1);
-        let pending = Arc::new(Mutex::new(None::<PendingSnapshot>));
+        let pending = Arc::new(Mutex::new(None));
         let queue = Arc::clone(&pending);
         let worker = std::thread::Builder::new()
             .name("r2o-live".into())
             .spawn(move || {
-                let mut revision = BoxesRevision {
-                    catalog: Weak::new(),
-                    value: RandomState::new().hash_one(()),
-                    published: None,
-                    recipe_catalog: RecipeCatalogCache::default(),
-                };
                 while receiver.recv().is_ok() {
                     let snapshot = queue.lock().unwrap().take();
-                    if let Some(snapshot) = snapshot
-                        && let Err(error) = snapshot.write(&path, &mut revision)
+                    if let Some(value) = snapshot
+                        && let Err(error) = write_snapshot(&path, &value)
                     {
                         eprintln!("живое состояние панели не записано: {error}");
                     }
@@ -2328,30 +1558,7 @@ impl SnapshotWriter {
     }
 
     pub fn publish(&self, value: Value) -> Result<(), CatalogError> {
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
-        self.publish_encoded(bytes)
-    }
-
-    pub fn publish_encoded(&self, bytes: Vec<u8>) -> Result<(), CatalogError> {
-        self.enqueue(PendingSnapshot::Encoded(bytes))
-    }
-
-    pub fn publish_live(
-        &self,
-        snapshot: LiveSnapshot<Arc<Catalog>>,
-        experience: Option<ExperienceSnapshot>,
-        dns_source_status: Value,
-    ) -> Result<(), CatalogError> {
-        self.enqueue(PendingSnapshot::Live(Box::new(PendingLiveSnapshot {
-            snapshot,
-            experience,
-            dns_source_status,
-        })))
-    }
-
-    fn enqueue(&self, snapshot: PendingSnapshot) -> Result<(), CatalogError> {
-        *self.pending.lock().unwrap() = Some(snapshot);
+        *self.pending.lock().unwrap() = Some(value);
         match self
             .wake
             .as_ref()
@@ -2376,26 +1583,6 @@ impl Drop for SnapshotWriter {
 }
 
 pub fn write_snapshot(path: &Path, value: &Value) -> Result<(), CatalogError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
-    write_snapshot_bytes(path, &bytes)
-}
-
-fn write_snapshot_bytes(path: &Path, bytes: &[u8]) -> Result<(), CatalogError> {
-    write_atomic_snapshot(path, |file| {
-        file.write_all(bytes).map_err(snapshot_write_error)
-    })
-    .map(|_| ())
-}
-
-fn snapshot_write_error(error: std::io::Error) -> CatalogError {
-    CatalogError::new(format!("ошибка записи состояния панели: {error}"))
-}
-
-fn write_atomic_snapshot<T>(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> Result<T, CatalogError>,
-) -> Result<(T, Option<fs::File>), CatalogError> {
     let file_name = path
         .file_name()
         .ok_or_else(|| CatalogError::new("live path has no file name"))?;
@@ -2406,23 +1593,20 @@ fn write_atomic_snapshot<T>(
     let mut temporary_name = file_name.to_os_string();
     temporary_name.push(format!(".new.{}.{}", std::process::id(), nonce));
     let temporary_path: PathBuf = path.with_file_name(temporary_name);
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| CatalogError::new(format!("serialize live snapshot: {error}")))?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary_path)
         .map_err(|error| CatalogError::new(format!("{}: {error}", temporary_path.display())))?;
     let result = (|| {
-        let value = write(&mut file)?;
-        // На Unix после переименования читаем метаданные с того же дескриптора.
-        let file = if cfg!(unix) {
-            Some(file)
-        } else {
-            drop(file);
-            None
-        };
+        file.write_all(&bytes)
+            .map_err(|error| CatalogError::new(format!("write live snapshot: {error}")))?;
+        drop(file);
         fs::rename(&temporary_path, path)
             .map_err(|error| CatalogError::new(format!("replace live snapshot: {error}")))?;
-        Ok((value, file))
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary_path);
@@ -2439,8 +1623,24 @@ fn group_evidence(group: &DomainGroup, observation: &DomainObservation) -> bool 
         && domain_member(&observation.name, &group.suffix)
 }
 
-fn group_contains(group: &DomainGroup, observation: &DomainObservation) -> bool {
-    observation.key == group.key && domain_member(&observation.name, &group.suffix)
+fn group_exception(
+    catalog: &Catalog,
+    group: &DomainGroup,
+    observation: &DomainObservation,
+) -> bool {
+    let direct_clear = observation.evidence & DOMAIN_DIRECT_CLEAR != 0;
+    let failed_group_plan = observation.evidence & DOMAIN_PLAN_FAILED != 0
+        && !has_confirmed_exact_binding(catalog, observation);
+    (direct_clear || failed_group_plan)
+        && observation.key == group.key
+        && domain_member(&observation.name, &group.suffix)
+}
+
+/// Единая реализация C `own_exact_confirmed` (`sched.c:6278-6293`):
+/// точное имя, транспорт/семейство и `tcp_context(shape, tcp_profile)`
+/// для TCP. Дубль в live.rs раньше расходился с main.rs; оставлен один.
+fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObservation) -> bool {
+    crate::discovery::has_confirmed_exact_binding(catalog, observation)
 }
 
 fn domain_member(name: &str, suffix: &str) -> bool {
@@ -2461,55 +1661,19 @@ fn level_name(level: i32) -> &'static str {
     }
 }
 
-fn signal_human(signal: &Signal) -> String {
-    let Signal {
-        kind,
-        volume,
-        ttl,
-        ttl_delta,
-        tos,
-        ipid,
-        packets,
-        ..
-    } = signal;
-    match kind.as_str() {
-        "rst" => {
-            let diagnosis = if signal.rst_peer_mismatch {
-                "TCP RST до ServerHello. Защита отметила подозрительный TTL"
-            } else {
-                "TCP RST до ServerHello. Источник сброса не установлен"
-            };
-            if *ttl == 0 {
-                diagnosis.into()
-            } else if *ttl_delta != 0 && *ttl_delta != i32::from(*ttl) {
-                format!(
-                    "{diagnosis}. TTL {ttl}, разность с сервером {ttl_delta:+}, ToS 0x{tos:02x}, IP ID {ipid}"
-                )
-            } else {
-                format!("{diagnosis}. TTL {ttl}, ToS 0x{tos:02x}, IP ID {ipid}")
-            }
-        }
-        "tls-before-response" => {
-            "TCP устанавливается. В повторных прямых пробах TLS-ответ на ClientHello отсутствовал или был некорректен".into()
-        }
-        "volume" => format!("передача к серверу обрывается около {volume} КБ"),
-        "rx-volume" => {
-            if *packets > 0 {
-                format!("несжатый ответ сервера повторно обрывается около {volume} КБ. Измерено {packets} пакетов ответа")
-            } else {
-                format!("несжатый ответ сервера повторно обрывается около {volume} КБ")
-            }
-        }
+fn signal_human(kind: &str, volume: i32, ttl: u8, ttl_delta: i32, tos: u8, ipid: u16) -> String {
+    match kind {
+        "rst" => format!(
+            "подделанный сброс, TTL {ttl} (на {ttl_delta} от сервера), ToS 0x{tos:02x}, ip id {ipid}"
+        ),
+        "volume" => format!("обрыв по объёму около {volume} КБ"),
+        "rx-volume" => format!("identity-ответ стабильно оборвался около {volume} КБ"),
         "rx-volume-wire" => {
-            format!("ответ сервера дважды остановился внутри TLS-записи около {volume} КБ. Меньший ответ со сжатием дошёл целиком")
+            format!("TLS-запись дважды оборвалась около {volume} КБ RX; меньший gzip дошёл")
         }
-        "silent" => "после ClientHello не видно ответа сервера".into(),
-        "repeat" => "клиент повторил ClientHello, ответа сервера ещё не было видно".into(),
-        "код-5" => "TCP RST после начала обмена прикладными данными".into(),
-        "код-6" => "после обмена клиент повторял TCP FIN без видимого ответа".into(),
-        "код-7" => "QUIC-сервер сначала ответил, затем обратный поток остановился".into(),
-        "код-8" => "TCP-обмен начался, затем передача данных остановилась".into(),
-        _ => kind.clone(),
+        "silent" => "ответа на приветствие не было".into(),
+        "repeat" => "приветствие повторено".into(),
+        _ => kind.to_owned(),
     }
 }
 
@@ -2520,23 +1684,6 @@ mod tests {
 
     fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
         ExperienceSnapshot::capture(outcomes, now).into_json(catalog)
-    }
-
-    #[test]
-    fn диагноз_rst_различает_событие_и_чужого_отправителя() {
-        let mut signal = Signal {
-            kind: "rst".into(),
-            ttl: 127,
-            ttl_delta: 52,
-            ..Signal::default()
-        };
-        assert!(signal_human(&signal).contains("Источник сброса не установлен"));
-        assert!(signal_human(&signal).contains("до ServerHello"));
-        signal.rst_peer_mismatch = true;
-        assert!(signal_human(&signal).contains("Защита отметила подозрительный TTL"));
-        assert!(signal_human(&signal).contains("разность с сервером +52"));
-        signal.ttl_delta = i32::from(signal.ttl);
-        assert!(!signal_human(&signal).contains("разность с сервером"));
     }
 
     #[test]
@@ -2681,23 +1828,7 @@ mod tests {
                         ech_origin: "witness.example".into(),
                         ..Binding::default()
                     },
-                    Binding {
-                        kind: "initial".into(),
-                        target: "c.example.com".into(),
-                        plan_id: "plan-1".into(),
-                        level: 3,
-                        successes: 2,
-                        port: 443,
-                        transport: 6,
-                        family: 4,
-                        shape: 1,
-                        tcp_profile: 2,
-                        measured_endpoint: Some(Box::new("192.0.2.3:443".parse().unwrap())),
-                        verified_by: 1,
-                        ..Binding::default()
-                    },
-                ]
-                .into(),
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -2728,34 +1859,11 @@ mod tests {
         .commit(&mut outcomes, now);
 
         let live = recipes_snapshot(&catalog, &outcomes, now + 1);
-        let prepare = || {
-            prepare_snapshot(
-                &catalog,
-                Path::new("/state/catalog.json"),
-                &HashSet::new(),
-                vec![],
-                json!({}),
-                DiscoveryStatus::default(),
-                &[],
-                &[],
-                &[],
-                &[],
-            )
-        };
-        let json = prepare().encode(live.clone(), Value::Null).unwrap();
-        let streamed = prepare()
-            .encode_experience(
-                ExperienceSnapshot::capture(&outcomes, now + 1),
-                &catalog,
-                Value::Null,
-            )
-            .unwrap();
-        assert_eq!(json, streamed);
         assert_eq!(live["schema"], 2);
         assert_eq!(live["state"], "ok");
         assert_eq!(live["history_records"], 1);
         assert_eq!(live["saved_plans"], 1);
-        assert_eq!(live["saved_bindings"], 3);
+        assert_eq!(live["saved_bindings"], 2);
         assert_eq!(live["active_bindings"], 2);
         assert_eq!(live["ech_bindings"], 1);
         assert_eq!(live["represented_families"], 1);
@@ -2769,11 +1877,7 @@ mod tests {
         let family = |name: &str| families.iter().find(|row| row["family"] == name).unwrap();
         let split = family("measured_split");
         assert_eq!(split["plans"], 1);
-        assert_eq!(split["saved_bindings"], 3);
         assert_eq!(split["bindings"], 2);
-        assert_eq!(split["regular_enabled_bindings"], 2);
-        assert_eq!(split["initial_bindings"], 1);
-        assert_eq!(split["initial_checks"], 2);
         assert_eq!(split["ech_bindings"], 1);
         assert_eq!(split["history"], 1);
         assert_eq!(split["history_modeled"], 1);
@@ -2833,77 +1937,6 @@ mod tests {
         assert_eq!(no_history["supported_plans"], 1);
         assert_eq!(no_history["supported_history"], 0);
         assert_eq!(no_history["recipe_state"], "no_supported_history");
-
-        let mut catalog = Arc::new(catalog);
-        let mut revision = BoxesRevision {
-            catalog: Weak::new(),
-            value: 0,
-            published: None,
-            recipe_catalog: RecipeCatalogCache::default(),
-        };
-        let render = |revision: &mut BoxesRevision, catalog: &Arc<Catalog>, outcomes: &Outcomes| {
-            revision.for_catalog(catalog);
-            serde_json::to_value(prepare_recipes(
-                catalog,
-                &ExperienceSnapshot::capture(outcomes, now + 1),
-                &mut revision.recipe_catalog,
-            ))
-            .unwrap()
-        };
-        let mut empty = Outcomes::default();
-        assert_eq!(render(&mut revision, &catalog, &empty), no_history);
-        assert!(revision.recipe_catalog.totals.is_some());
-        empty.record_session(
-            PlanFamily::MeasuredSplit,
-            Evidence::new(ResultKind::Cancelled, false, false),
-            1,
-        );
-        assert_eq!(
-            render(&mut revision, &catalog, &empty)["diagnostics"]["cancelled"],
-            1
-        );
-        assert_eq!(render(&mut revision, &catalog, &outcomes), live);
-        assert_eq!(render(&mut revision, &catalog, &outcomes), live);
-
-        let mut aliased = ExperienceSnapshot::capture(&outcomes, now + 1);
-        let mut legacy = aliased.history[0];
-        legacy.plan = plan_key("previous-plan-id");
-        aliased.history.push(legacy);
-        let aliased = serde_json::to_value(prepare_recipes(
-            &catalog,
-            &aliased,
-            &mut revision.recipe_catalog,
-        ))
-        .unwrap();
-        assert_eq!(aliased["history"][1]["plan_id"], "plan-1");
-        assert_eq!(aliased["known_plan_records"], 2);
-        assert_eq!(
-            aliased["families"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["family"] == "measured_split")
-                .unwrap()["plans_without_history"],
-            0
-        );
-        assert_eq!(render(&mut revision, &catalog, &outcomes), live);
-
-        Arc::make_mut(&mut catalog).boxes[0].bindings[1].enabled = false;
-        let updated = render(&mut revision, &catalog, &outcomes);
-        assert_eq!(updated["history"][0]["bindings"], 1);
-        assert_eq!(updated["ech_bindings"], 0);
-        assert_eq!(updated, recipes_snapshot(&catalog, &outcomes, now + 1));
-
-        let no_history = recipes_snapshot(&catalog, &Outcomes::default(), now + 1);
-        assert_eq!(
-            render(&mut revision, &catalog, &Outcomes::default()),
-            no_history
-        );
-        assert!(revision.recipe_catalog.history_plans.is_empty());
-        let updated = render(&mut revision, &catalog, &empty);
-        assert_eq!(updated["active_bindings"], 1);
-        assert_eq!(updated["ech_bindings"], 0);
-        assert_eq!(updated, recipes_snapshot(&catalog, &empty, now + 1));
     }
 
     #[test]
@@ -2935,8 +1968,7 @@ mod tests {
                     family: 4,
                     shape: 1,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3013,74 +2045,6 @@ mod tests {
     }
 
     #[test]
-    fn encoded_panel_snapshot_keeps_legacy_and_optional_binding_fields() {
-        let binding = Binding {
-            kind: "name".into(),
-            target: "legacy.example".into(),
-            plan_id: "plan".into(),
-            confirmed: 1,
-            input: 1,
-            recheck: Some(0).into(),
-            ..Binding::default()
-        };
-        let catalog = Catalog {
-            boxes: vec![BoxRecord {
-                updated: -1,
-                bindings: vec![
-                    binding.clone(),
-                    Binding {
-                        port: 853,
-                        dns_query_bytes: 45,
-                        raw_profile: "probe".into(),
-                        recheck: Some(1).into(),
-                        ..binding
-                    },
-                ]
-                .into(),
-                ..BoxRecord::default()
-            }],
-            ..Catalog::default()
-        };
-        let bytes = prepare_snapshot(
-            &catalog,
-            Path::new("/state/catalog.json"),
-            &HashSet::new(),
-            vec![],
-            json!({}),
-            DiscoveryStatus::default(),
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .encode(recipes_disabled(), json!({"configured": 0}))
-        .unwrap();
-        let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
-        let box_state = &snapshot["boxes"][0];
-        assert_eq!(box_state["updated"], "0001-01-01T00:00:00Z");
-        let legacy = &box_state["bindings"][0];
-        assert_eq!(legacy["confirmed"], "1970-01-01T00:00:01Z");
-        assert_eq!(legacy["transport"], 6);
-        assert_eq!(legacy["family"], 4);
-        assert_eq!(legacy["recheck"], false);
-        for field in [
-            "port",
-            "dns_query_bytes",
-            "raw_profile",
-            "input",
-            "recheck_since",
-        ] {
-            assert!(legacy.get(field).is_none());
-        }
-        let optional = &box_state["bindings"][1];
-        assert_eq!(optional["port"], 853);
-        assert_eq!(optional["dns_query_bytes"], 45);
-        assert_eq!(optional["raw_profile"], "probe");
-        assert_eq!(optional["recheck"], true);
-        assert_eq!(snapshot["dns_source_status"]["configured"], 0);
-    }
-
-    #[test]
     fn snapshot_projects_saved_catalog_and_exact_group_install_status() {
         let key = crate::catalog::GroupKey {
             transport: 6,
@@ -3121,8 +2085,7 @@ mod tests {
                     level: 3,
                     enabled: true,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             domain_state: Some(DomainState {
@@ -3190,7 +2153,7 @@ mod tests {
         assert_eq!(live["confirms"], 1);
         assert_eq!(
             live["boxes"][0]["signals"][0]["human"],
-            "передача к серверу обрывается около 40 КБ"
+            "обрыв по объёму около 40 КБ"
         );
         assert_eq!(
             live["boxes"][0]["bindings"][0]["level_name"],
@@ -3390,98 +2353,6 @@ mod tests {
         assert_eq!(
             unavailable["groups"][0]["install_reason"],
             "plan_unavailable"
-        );
-    }
-
-    #[test]
-    fn исключения_групп_учитывают_точную_область_привязки_и_порядок() {
-        let tcp = crate::catalog::GroupKey {
-            transport: 6,
-            family: 4,
-            shape: 1,
-            ..Default::default()
-        };
-        let quic = crate::catalog::GroupKey {
-            transport: 17,
-            ..tcp.clone()
-        };
-        let observation = |name: &str, key, evidence| DomainObservation {
-            name: name.into(),
-            plan_id: "plan".into(),
-            key,
-            evidence,
-            ..DomainObservation::default()
-        };
-        let mut catalog = Catalog {
-            boxes: vec![BoxRecord {
-                bindings: vec![Binding {
-                    kind: "name".into(),
-                    target: "check.example.com".into(),
-                    level: 3,
-                    enabled: true,
-                    // Старая привязка без транспортных полей относится к TCP IPv4.
-                    ..Binding::default()
-                }]
-                .into(),
-                ..BoxRecord::default()
-            }],
-            domain_state: Some(DomainState {
-                groups: [tcp.clone(), quic.clone()]
-                    .into_iter()
-                    .map(|key| DomainGroup {
-                        suffix: "example.com".into(),
-                        plan_id: "plan".into(),
-                        key,
-                        ..DomainGroup::default()
-                    })
-                    .collect(),
-                observations: vec![
-                    observation("check.example.com", tcp.clone(), DOMAIN_PLAN_FAILED),
-                    observation("check.example.com", quic, DOMAIN_PLAN_FAILED),
-                    observation("earlier.example.com", tcp.clone(), DOMAIN_DIRECT_CLEAR),
-                    observation("later.example.com", tcp, DOMAIN_PLAN_FAILED),
-                ],
-                ..DomainState::default()
-            }),
-            ..Catalog::default()
-        };
-        let names = |catalog: &Catalog| {
-            let live = snapshot(
-                catalog,
-                Path::new("/state/catalog.json"),
-                &HashSet::new(),
-                Vec::new(),
-                Value::Null,
-                DiscoveryStatus::default(),
-            )
-            .unwrap();
-            [0, 1].map(|group| {
-                live["groups"][group]["exceptions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|observation| observation["name"].as_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            })
-        };
-        assert_eq!(
-            names(&catalog),
-            [
-                vec!["earlier.example.com", "later.example.com"],
-                vec!["check.example.com"]
-            ]
-        );
-        catalog.boxes[0].bindings[0].recheck.set_since(Some(1));
-        assert_eq!(
-            names(&catalog),
-            [
-                vec![
-                    "check.example.com",
-                    "earlier.example.com",
-                    "later.example.com"
-                ],
-                vec!["check.example.com"]
-            ]
         );
     }
 
@@ -3888,8 +2759,7 @@ mod tests {
                     binding("dns.example", "plan-dns", 6, 4),
                     binding("1.1.1.1", "plan-dot", 6, 4),
                     binding("2001:db8::1", "plan-doq", 17, 6),
-                ]
-                .into(),
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4108,8 +2978,7 @@ mod tests {
                     transport: 6,
                     family: 4,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4364,8 +3233,7 @@ mod tests {
                         shape: 1,
                         ..Binding::default()
                     },
-                ]
-                .into(),
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4474,11 +3342,10 @@ mod tests {
                             transport: 6,
                             family: 6,
                             shape: 0,
-                            recheck: Some(1700).into(),
+                            recheck_since: Some(1700),
                             ..Binding::default()
                         },
-                    ]
-                    .into(),
+                    ],
                     ..BoxRecord::default()
                 },
                 BoxRecord {
@@ -4514,8 +3381,7 @@ mod tests {
                         family: 4,
                         shape: 1,
                         ..Binding::default()
-                    }]
-                    .into(),
+                    }],
                     ..BoxRecord::default()
                 },
             ],
@@ -4802,7 +3668,7 @@ mod tests {
                     transport: 6,
                     family: 4,
                     shape: 1,
-                    recheck: Some(1700).into(),
+                    recheck_since: Some(1700),
                     ..Binding::default()
                 },
                 Binding {
@@ -4874,8 +3740,7 @@ mod tests {
                     shape: 1,
                     ..Binding::default()
                 },
-            ]
-            .into();
+            ];
             catalog
         };
         let groups_catalog = || {
@@ -4892,8 +3757,7 @@ mod tests {
                 family: 4,
                 shape: 1,
                 ..Binding::default()
-            }]
-            .into();
+            }];
             let key = GroupKey {
                 transport: 6,
                 family: 4,
@@ -5114,8 +3978,7 @@ mod tests {
                         shape: 3,
                         ..Binding::default()
                     },
-                ]
-                .into(),
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5331,8 +4194,7 @@ mod tests {
                 ech_origin: "edge.example".into(),
                 budget: 3,
                 ..Binding::default()
-            }]
-            .into();
+            }];
             catalog
         };
         let watch_status = || {
@@ -5498,220 +4360,8 @@ mod tests {
         drop(writer);
         let latest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(latest["sequence"], 99);
-
-        let mut catalog = Arc::new(Catalog {
-            boxes: vec![BoxRecord {
-                id: "route".into(),
-                created: 1_767_250_800,
-                ..BoxRecord::default()
-            }],
-            ..Catalog::default()
-        });
-        let snapshot = |catalog: &Arc<Catalog>| {
-            prepare_snapshot(
-                Arc::clone(catalog),
-                Path::new("catalog.json"),
-                &HashSet::new(),
-                Vec::new(),
-                Value::Null,
-                DiscoveryStatus::default(),
-                &[],
-                &[],
-                &[],
-                &[],
-            )
-        };
-        let experience = || ExperienceSnapshot::capture(&Outcomes::default(), 1_767_250_800);
-        let dns_status = json!({"active": true});
-        let expected = snapshot(&catalog)
-            .encode_experience(experience(), &catalog, dns_status.clone())
-            .unwrap();
-        let read_indexed = || {
-            let mut raw = std::fs::read(&path).unwrap();
-            let end = raw.len() - END_BYTES;
-            let index = LiveIndex::from_end(&raw[end..], raw.len() as u64).unwrap();
-            assert!(raw[index.head_end as usize..].starts_with(b",\"boxes\":["));
-            assert!(raw[index.tail_start as usize..].starts_with(b",\"groups\":"));
-            raw.truncate(end);
-            raw.push(b'}');
-            (raw, index.boxes_revision)
-        };
-        let writer = super::SnapshotWriter::new(path.clone()).unwrap();
-        writer
-            .publish_live(snapshot(&catalog), Some(experience()), dns_status)
-            .unwrap();
-        Arc::make_mut(&mut catalog).boxes[0].updated = i64::MAX;
-        drop(writer);
-        assert_eq!(read_indexed().0, expected);
-
-        let writer = super::SnapshotWriter::new(path.clone()).unwrap();
-        writer
-            .publish_live(snapshot(&catalog), None, Value::Null)
-            .unwrap();
-        drop(writer);
-        assert_eq!(read_indexed().0, expected);
-        let mut revision = BoxesRevision {
-            catalog: Weak::new(),
-            value: 0,
-            published: None,
-            recipe_catalog: RecipeCatalogCache::default(),
-        };
-        assert_eq!(revision.for_catalog(&catalog), 1);
-        assert_eq!(revision.for_catalog(&catalog), 1);
-        Arc::make_mut(&mut catalog).boxes[0].updated = 42;
-        assert_eq!(revision.for_catalog(&catalog), 2);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn повторная_запись_использует_только_проверенный_снимок() {
-        let directory = std::env::temp_dir().join(format!(
-            "r2o-live-reuse-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let path = directory.join("live.json");
-        let mut catalog = Arc::new(Catalog {
-            boxes: vec![BoxRecord {
-                id: "route".into(),
-                bindings: (0..512)
-                    .map(|index| Binding {
-                        target: format!("host-{index}.example.test").into(),
-                        ..Binding::default()
-                    })
-                    .collect(),
-                ..BoxRecord::default()
-            }],
-            ..Catalog::default()
-        });
-        let snapshot = |catalog: &Arc<Catalog>, name: &str| {
-            prepare_snapshot(
-                Arc::clone(catalog),
-                Path::new(name),
-                &HashSet::new(),
-                Vec::new(),
-                Value::Null,
-                DiscoveryStatus::default(),
-                &[],
-                &[],
-                &[],
-                &[],
-            )
-        };
-        let write_pending = |catalog: &Arc<Catalog>, name: &str, state: &mut BoxesRevision| {
-            PendingSnapshot::Live(Box::new(PendingLiveSnapshot {
-                snapshot: snapshot(catalog, name),
-                experience: None,
-                dns_source_status: json!({"active": true}),
-            }))
-            .write(&path, state)
-            .unwrap();
-        };
-        let read = |f: &Path| {
-            let mut raw = fs::read(f).unwrap();
-            let end = raw.len() - END_BYTES;
-            let index = LiveIndex::from_end(&raw[end..], raw.len() as u64).unwrap();
-            raw.truncate(end);
-            raw.push(b'}');
-            (raw, index)
-        };
-        let expected = |catalog: &Arc<Catalog>, name: &str| {
-            snapshot(catalog, name)
-                .encode(recipes_disabled(), json!({"active": true}))
-                .unwrap()
-        };
-        let mut state = BoxesRevision {
-            catalog: Weak::new(),
-            value: 0,
-            published: None,
-            recipe_catalog: RecipeCatalogCache::default(),
-        };
-        write_pending(&catalog, "catalog.json", &mut state);
-        assert_eq!(read(&path).0, expected(&catalog, "catalog.json"));
-        let published = state.published.as_ref().unwrap();
-        let first = published.index;
-        assert!(published.open(&path).is_some());
-
-        write_pending(&catalog, "longer-catalog-name.json", &mut state);
-        let (raw, index) = read(&path);
-        assert_eq!(raw, expected(&catalog, "longer-catalog-name.json"));
-        assert_eq!(index.boxes_revision, first.boxes_revision);
-        assert!(index.head_end > first.head_end);
-
-        let published = state.published.as_ref().unwrap();
-        let source = published.open(&path).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(index.head_end + 1024)
-            .unwrap();
-        assert!(published.open(&path).is_none());
-        let check = directory.join("recovered.json");
-        let mut check_file = fs::File::create(&check).unwrap();
-        write_live_document(
-            &mut check_file,
-            &snapshot(&catalog, "catalog.json"),
-            recipes_disabled(),
-            json!({"active": true}),
-            index.boxes_revision,
-            Some((source, published)),
-        )
-        .unwrap();
-        drop(check_file);
-        assert_eq!(read(&check).0, expected(&catalog, "catalog.json"));
-        write_pending(&catalog, "catalog.json", &mut state);
-        assert_eq!(read(&path).0, expected(&catalog, "catalog.json"));
-
-        Arc::make_mut(&mut catalog).boxes[0].bindings[0].successes = 3;
-        write_pending(&catalog, "catalog.json", &mut state);
-        assert_ne!(read(&path).1.boxes_revision, first.boxes_revision);
-        assert_eq!(read(&path).0, expected(&catalog, "catalog.json"));
-
-        let empty_status = json!({"active": true, "detail": ""});
-        let base_len = snapshot(&catalog, "catalog.json")
-            .encode(recipes_disabled(), empty_status)
-            .unwrap()
-            .len();
-        let revision = state.value;
-        for (legacy_len, indexed) in [
-            (LEGACY_STATUS_MAX - END_BYTES + 1, true),
-            (LEGACY_STATUS_MAX - END_BYTES + 2, false),
-            (LEGACY_STATUS_MAX, false),
-            (LEGACY_STATUS_MAX + 1, true),
-        ] {
-            let dns_status = json!({"active": true, "detail": "x".repeat(legacy_len - base_len)});
-            let expected = snapshot(&catalog, "catalog.json")
-                .encode(recipes_disabled(), dns_status.clone())
-                .unwrap();
-            PendingSnapshot::Live(Box::new(PendingLiveSnapshot {
-                snapshot: snapshot(&catalog, "catalog.json"),
-                experience: None,
-                dns_source_status: dns_status,
-            }))
-            .write(&path, &mut state)
-            .unwrap();
-            let raw = fs::read(&path).unwrap();
-            if indexed {
-                assert_eq!(raw.len(), legacy_len + END_BYTES - 1);
-                let (document, index) = read(&path);
-                assert_eq!(document, expected);
-                assert_eq!(index.boxes_revision, revision);
-            } else {
-                assert_eq!(raw.len(), legacy_len);
-                assert_eq!(raw, expected);
-            }
-            assert!(state.published.as_ref().unwrap().open(&path).is_some());
-        }
-        fs::remove_file(path).unwrap();
-        fs::remove_file(check).unwrap();
-        fs::remove_dir(directory).unwrap();
     }
 }

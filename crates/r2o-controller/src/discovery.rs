@@ -12,7 +12,7 @@ use r2o_core::control::{
 };
 use r2o_core::plan::Plan as RuntimePlan;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU64;
 
 use crate::catalog::{
@@ -41,7 +41,6 @@ pub fn regrade_ech_grease(target: &mut DiscoveryTarget) -> bool {
     if !is_ech_shape(target.shape) {
         return false;
     }
-    target.tcp_profile = target.tcp_profile();
     target.shape = SHAPE_MODERN;
     true
 }
@@ -120,7 +119,7 @@ fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Op
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
-                || binding.recheck.since().is_some_and(|since| since != 0)
+                || binding.recheck_since.is_some_and(|since| since != 0)
                 || binding.level > 0 && binding.level < 3
                 || binding.kind != target_kind
                 || binding.target != target.host
@@ -149,7 +148,7 @@ fn find_bound_plan(catalog: &Catalog, target: &DiscoveryTarget, shape: u8) -> Op
     exact
         .filter(|binding| can_select(binding))
         .or_else(|| legacy.filter(|binding| can_select(binding)))
-        .map(|binding| binding.plan_id.as_str().to_owned())
+        .map(|binding| binding.plan_id.clone())
 }
 
 fn normalized_transport(transport: u8) -> u8 {
@@ -162,8 +161,8 @@ fn normalized_family(family: u8) -> u8 {
 
 fn binding_budget_rank(budget: u8) -> u8 {
     match budget {
-        1 => 2, // Объёмная проверка пройдена.
-        3 => 0, // Объёмная проверка выявила обрыв.
+        1 => 2, // D2K_CAT_BUDGET_PASSED
+        3 => 0, // D2K_CAT_BUDGET_CUT
         _ => 1,
     }
 }
@@ -173,7 +172,6 @@ struct RankedOwnPlan {
     plan_successes: i32,
     lead: bool,
     tier: u8,
-    observed_box: bool,
     experience: u32,
     compatible_successes: i32,
     confirmed: i64,
@@ -256,7 +254,7 @@ pub fn own_first_plans(
     if limit == 0 {
         return Vec::new();
     }
-    let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, None, None);
+    let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, None);
     ranked.sort_by_key(RankedOwnPlan::rank);
     let mut programs = previously_offered_programs(
         ranked
@@ -272,7 +270,7 @@ pub fn own_first_plans(
         .take(limit)
         .map(|(box_id, plan)| OwnPlanCandidate {
             box_id: box_id.to_owned(),
-            plan_id: plan.id.as_str().to_owned(),
+            plan_id: plan.id.clone(),
             text: plan.text.clone(),
         })
         .collect()
@@ -284,7 +282,6 @@ fn collect_own_plans(
     ech_replay: bool,
     bound_plan_id: Option<&str>,
     experience: Option<&outcomes::Ranking>,
-    observed: Option<&Fingerprint>,
 ) -> Vec<RankedOwnPlan> {
     let target_shape = r2o_link_shape_tcp_base(target.shape);
     if target_shape == SHAPE_ECH_TCP && !ech_replay
@@ -317,7 +314,6 @@ fn collect_own_plans(
     let target_transport = if quic { 17 } else { 6 };
     let target_profile = target.tcp_profile();
     let address_target = std::cell::OnceCell::new();
-    let target_endpoint = std::cell::OnceCell::new();
     let mut ranked = Vec::<RankedOwnPlan>::new();
     let mut ranked_by_text = HashMap::new();
     let mut best_by_plan = HashMap::<&str, (u8, i32, i64)>::new();
@@ -344,41 +340,20 @@ fn collect_own_plans(
                 (binding_shape == want || Some(binding_shape) == cross)
                     && binding.ech_origin.is_empty()
             };
-            if binding.level < 3
-                || binding.recheck.since().is_some()
+            if !binding.enabled
+                || binding.level < 3
+                || binding.recheck_since.is_some()
                 || transport != target_transport
                 || family != target.family
                 || (!quic && !binding_matches_tcp_profile(binding, target_profile))
                 || (quic && binding.verified_by != 1)
                 || !shape_matches
+                || (binding.kind != "name"
+                    && !(binding.kind == "addr"
+                        && binding.verified_by == 5
+                        && *address_target.get_or_init(|| target.address_key().is_some())
+                        && binding.target.parse::<IpAddr>().is_ok()))
             {
-                continue;
-            }
-            let eligible = if binding.kind == "initial" {
-                // Начальный план участвует в повторной проверке только в своей измеренной области.
-                !quic
-                    && !ech_replay
-                    && binding_shape == want
-                    && binding.verified_by == 1
-                    && target_profile != 0
-                    && binding.tcp_profile == target_profile
-                    && binding.target.as_str() == target.host
-                    && target_endpoint
-                        .get_or_init(|| target.endpoint.parse::<SocketAddr>().ok())
-                        .as_ref()
-                        .is_some_and(|endpoint| {
-                            binding.measured_endpoint.as_deref() == Some(endpoint)
-                                && binding.port == endpoint.port()
-                        })
-            } else {
-                binding.enabled
-                    && (binding.kind == "name"
-                        || binding.kind == "addr"
-                            && binding.verified_by == 5
-                            && *address_target.get_or_init(|| target.address_key().is_some())
-                            && binding.target.parse::<IpAddr>().is_ok())
-            };
-            if !eligible {
                 continue;
             }
             let tier = u8::from(binding_shape != want);
@@ -398,8 +373,6 @@ fn collect_own_plans(
         if best_by_plan.is_empty() {
             continue;
         }
-        let observed_box =
-            observed.is_some_and(|signature| box_record.fingerprint.is_compatible_with(signature));
         for (plan_index, plan) in box_record.plans.iter().enumerate() {
             if !plan.enabled || plan.proto != plan_proto || plan.text.len() >= 4096 {
                 continue;
@@ -413,7 +386,6 @@ fn collect_own_plans(
                 plan_successes: plan.successes,
                 lead: bound_plan_id == Some(plan.id.as_str()),
                 tier,
-                observed_box,
                 experience: experience.map_or(0, |ranks| ranks.for_plan(&plan.id, &plan.text)),
                 compatible_successes,
                 confirmed,
@@ -509,40 +481,11 @@ impl<'a> OwnFirstBatches<'a> {
         seen: &[u64],
         experience: Option<&outcomes::Ranking>,
     ) -> Self {
-        Self::with_observed_box(
-            catalog,
-            target,
-            ech_replay,
-            bound_plan_id,
-            tried,
-            seen,
-            experience,
-            None,
-        )
-    }
-
-    pub fn with_observed_box(
-        catalog: &'a Catalog,
-        target: &DiscoveryTarget,
-        ech_replay: bool,
-        bound_plan_id: Option<&str>,
-        tried: &[u64],
-        seen: &[u64],
-        experience: Option<&outcomes::Ranking>,
-        observed: Option<&Fingerprint>,
-    ) -> Self {
         let limit = OWN_PLAN_SEEN_CAP.saturating_sub(seen.len());
         if limit == 0 {
             return Self::default();
         }
-        let mut ranked = collect_own_plans(
-            catalog,
-            target,
-            ech_replay,
-            bound_plan_id,
-            experience,
-            observed,
-        );
+        let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, experience);
         let mut programs = HashSet::new();
         if !tried.is_empty() || !seen.is_empty() {
             ranked.retain(|entry| {
@@ -766,11 +709,7 @@ pub fn known_plans(
     observed: &crate::catalog::Fingerprint,
     tried: &[u64],
 ) -> Vec<KnownPlanCandidate> {
-    if !observed
-        .signals
-        .iter()
-        .any(crate::catalog::Signal::identifies_box)
-    {
+    if observed.signals.is_empty() {
         return Vec::new();
     }
     let proto = if target.shape == SHAPE_QUIC {
@@ -851,19 +790,7 @@ pub(crate) fn r2o_box_id_for(
     let Some(observed) = observed else {
         return "box-без-приметы".to_owned();
     };
-    if !observed
-        .signals
-        .iter()
-        .any(crate::catalog::Signal::identifies_box)
-    {
-        // Стадия обрыва описывает пройденный замер, но не распознаёт фильтр.
-        if observed
-            .signals
-            .iter()
-            .any(|signal| signal.kind == "tls-before-response")
-        {
-            return "box-tls-before-response".to_owned();
-        }
+    if observed.signals.is_empty() {
         return "box-без-приметы".to_owned();
     }
     let mut matches = catalog
@@ -877,11 +804,7 @@ pub(crate) fn r2o_box_id_for(
     }
 
     let mut hash = 1_469_598_103_934_665_603_u64;
-    for signal in observed
-        .signals
-        .iter()
-        .filter(|signal| signal.identifies_box())
-    {
+    for signal in &observed.signals {
         let evidence = if r2o_is_volume_signal(&signal.kind) {
             format!(
                 "{}/{}/{}/{}/b{}",
@@ -921,7 +844,6 @@ impl RankedOwnPlan {
         (
             Reverse(self.lead),
             self.tier,
-            Reverse(self.observed_box),
             Reverse(self.compatible_successes),
             Reverse(self.plan_successes),
             Reverse(self.confirmed),
@@ -938,7 +860,6 @@ impl RankedOwnPlan {
         (
             Reverse(self.lead),
             self.tier,
-            Reverse(self.observed_box),
             Reverse(repeated),
             self.base_rank(),
             Reverse(self.experience),
@@ -1148,7 +1069,7 @@ impl DiscoveryTarget {
         let high_port = u16::from_be_bytes([event.key[35], event.key[36]]);
         let low_ip: [u8; 16] = event.key[1..17].try_into().ok()?;
         let high_ip: [u8; 16] = event.key[17..33].try_into().ok()?;
-        // В событиях без направления сервер определяется по портам потока.
+        // Старые события без направления используют эвристику портов D2K.
         let (address, port) = match event.tcp_client_is_low {
             Some(true) => (ip_from_flow_key(family, high_ip)?, high_port),
             Some(false) => (ip_from_flow_key(family, low_ip)?, low_port),
@@ -1420,7 +1341,7 @@ pub fn matches_confirmed_http_catalog_owner(
             .any(|plan| plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id))
             && box_record.bindings.iter().any(|binding| {
                 binding.enabled
-                    && binding.recheck.since().is_none()
+                    && binding.recheck_since.is_none()
                     && binding.level >= 3
                     && binding.kind == "name"
                     && crate::domain::normalize(&binding.target).is_ok_and(|target| target == host)
@@ -1498,23 +1419,22 @@ pub fn revoke_http_response_binding(
         {
             continue;
         }
-        revoked |= box_record.bindings.update_where(
-            |binding| {
-                binding.enabled
-                    && binding.kind == "name"
-                    && binding.target == target.host
-                    && binding.plan_id.eq_ignore_ascii_case(&plan_id)
-                    && binding.transport == 6
-                    && binding.family == target.family
-                    && binding.shape == SHAPE_HTTP
-                    && binding.verified_by == 1
-                    && binding.input == 2
-            },
-            |binding| {
+        for binding in &mut box_record.bindings {
+            if binding.enabled
+                && binding.kind == "name"
+                && binding.target == target.host
+                && binding.plan_id.eq_ignore_ascii_case(&plan_id)
+                && binding.transport == 6
+                && binding.family == target.family
+                && binding.shape == SHAPE_HTTP
+                && binding.verified_by == 1
+                && binding.input == 2
+            {
                 binding.enabled = false;
-                binding.recheck.set_since(Some(now));
-            },
-        ) != 0;
+                binding.recheck_since = Some(now);
+                revoked = true;
+            }
+        }
     }
     revoked
 }
@@ -1549,7 +1469,7 @@ pub fn revoke_http_search_binding(
         let previous_len = box_record.bindings.len();
         box_record.bindings.retain(|binding| {
             let owned = binding.enabled
-                && binding.recheck.since().is_none()
+                && binding.recheck_since.is_none()
                 && binding.kind == "name"
                 && binding.target == host
                 && binding.plan_id.eq_ignore_ascii_case(&plan_id)
@@ -1612,7 +1532,7 @@ pub fn has_covering_binding_for_shape(
             let binding_shape = r2o_link_shape_tcp_base(binding.shape);
             binding.enabled
                 && binding.level >= 3
-                && binding.recheck.since().is_none()
+                && binding.recheck_since.is_none()
                 && binding.kind == target.binding_kind()
                 && binding.target == target.host
                 && target.matches_binding_port(binding)
@@ -1637,41 +1557,32 @@ pub fn binding_matches_tcp_profile(binding: &Binding, tcp_profile: u8) -> bool {
     }
 }
 
-/// Проверяет подтверждение точного имени в транспортной области наблюдения.
+/// C `own_exact_confirmed` (`sched.c:6278-6293`): точное имя, транспорт и
+/// семейство; для TCP — `!shape || tcp_context(shape, tcp_profile)==key.shape`.
 pub fn has_confirmed_exact_binding(catalog: &Catalog, observation: &DomainObservation) -> bool {
-    catalog
-        .boxes
-        .iter()
-        .flat_map(|record| &record.bindings)
-        .any(|binding| matches_confirmed_exact_binding(binding, observation))
-}
-
-pub(crate) fn matches_confirmed_exact_binding(
-    binding: &Binding,
-    observation: &DomainObservation,
-) -> bool {
-    if binding.target != observation.name
-        || !binding.enabled
-        || binding.level < 3
-        || binding.recheck.since().is_some()
-        || binding.kind != "name"
-    {
-        return false;
-    }
-    let transport = normalized_transport(binding.transport);
-    if transport != observation.key.transport
-        || normalized_family(binding.family) != observation.key.family
-    {
-        return false;
-    }
-    if transport == 6 {
-        // Форма 0 подходит любому TCP-контексту сохранённой привязки.
-        binding.shape == 0
-            || r2o_core::control::r2o_link_shape_tcp_context(binding.shape, binding.tcp_profile)
-                == observation.key.shape
-    } else {
-        binding.shape == observation.key.shape
-    }
+    catalog.boxes.iter().any(|box_record| {
+        box_record.bindings.iter().any(|binding| {
+            let transport = normalized_transport(binding.transport);
+            let family = normalized_family(binding.family);
+            let shape_matches = if transport == 6 {
+                binding.shape == 0
+                    || r2o_core::control::r2o_link_shape_tcp_context(
+                        binding.shape,
+                        binding.tcp_profile,
+                    ) == observation.key.shape
+            } else {
+                binding.shape == observation.key.shape
+            };
+            binding.enabled
+                && binding.level >= 3
+                && binding.recheck_since.is_none()
+                && binding.kind == "name"
+                && binding.target == observation.name
+                && transport == observation.key.transport
+                && family == observation.key.family
+                && shape_matches
+        })
+    })
 }
 
 fn has_usable_binding_with_input(
@@ -1687,8 +1598,7 @@ fn has_usable_binding_with_input(
             // если при её сохранении TCP-профиль ещё не записывался.
             let legacy_remeasure = input == Some(2) && binding_matches_tcp_profile(binding, 0);
             if !binding.enabled
-                || (1..3).contains(&binding.level)
-                || binding.recheck.since().is_some()
+                || binding.recheck_since.is_some()
                 || binding.kind != target.binding_kind()
                 || binding.target != target.host
                 || !target.matches_binding_port(binding)
@@ -1718,10 +1628,10 @@ fn has_usable_binding_with_input(
     })
 }
 
-/// Проверить, относится ли привязка к прямому проходу этой цели.
-/// Ноль в транспорте или семействе обозначает значение по умолчанию.
-/// Нулевая форма обозначает отсутствие замера и подходит к любой форме.
-/// Для измеренных форм MODERN и ECH проверяются отдельно.
+/// C `clear_binding_matches` (`core/sched.c:5253-5260`): привязка относится к
+/// прямому проходу этой цели. Ноль в транспорте/семействе — старое значение
+/// по умолчанию; форма сравнивается через `d2k_cat_shape_fits` (ноль с любой
+/// стороны — «не измерено»); MODERN не покрывает ECH в этой проверке.
 pub(crate) fn r2o_clear_binding_matches(
     kind: &str,
     binding_target: &str,
@@ -1831,13 +1741,10 @@ pub fn update_direct_clear_bindings(
                 continue;
             }
 
-            if let Some(since) = binding.recheck.since() {
-                let independent = match binding.recheck.monotonic() {
-                    Some(started) => {
-                        monotonic_now.saturating_duration_since(started) >= RECHECK_GAP
-                    }
-                    None => now.saturating_sub(since) >= RECHECK_GAP.as_secs() as i64,
-                };
+            if binding.recheck_since.is_some() {
+                let independent = binding.recheck_mono.is_none_or(|started| {
+                    monotonic_now.saturating_duration_since(started) >= RECHECK_GAP
+                });
                 if independent {
                     box_record.bindings.remove(index);
                     update.removed += 1;
@@ -1849,7 +1756,8 @@ pub fn update_direct_clear_bindings(
                 continue;
             }
 
-            binding.recheck.set(Some(now.max(1)), Some(monotonic_now));
+            binding.recheck_since = Some(now.max(1));
+            binding.recheck_mono = Some(monotonic_now);
             update.marked += 1;
             changed = true;
             // C снимает с провода ровно форму привязки, а не форму цели:
@@ -1939,15 +1847,12 @@ pub fn bind_confirmed(
     if selected.created == 0 {
         selected.created = at;
     }
-    // Успех переиспользованного плана подтверждает новую привязку.
-    // Приметы исходной коробки меняются только по её собственному замеру.
-    if let Some(observed) = fingerprint.filter(|_| input != R2O_INPUT_TRANSFER) {
+    if let Some(observed) = fingerprint {
         if selected.fingerprint.signals.is_empty() {
             if !observed.signals.is_empty() {
                 selected.fingerprint = observed.clone();
             }
         } else {
-            selected.fingerprint.merge_verified_diagnosis(observed);
             // C обновляет только бюджет пакетов RX-объёма и не переписывает
             // identity-приметы; `seen` здесь не растёт.
             for signal in &observed.signals {
@@ -1969,22 +1874,19 @@ pub fn bind_confirmed(
         }
     }
     selected.updated = at;
-    let shared_id = if let Some(saved) = selected.plans.iter_mut().find(|plan| plan.id == plan_id) {
+    if let Some(saved) = selected.plans.iter_mut().find(|plan| plan.id == plan_id) {
         saved.successes = saved.successes.saturating_add(1);
-        saved.id.clone()
     } else {
-        let id = crate::catalog::CatalogPlanId::from(plan_id);
         selected.plans.push(Plan {
-            id: id.clone(),
+            id: plan_id.to_owned(),
             proto: proto.to_owned(),
             text: plan_text.to_owned(),
             added: at,
             successes: 1,
             enabled: true,
         });
-        id
-    };
-    if let Some(index) = selected.bindings.iter().position(|binding| {
+    }
+    if let Some(saved) = selected.bindings.iter_mut().find(|binding| {
         binding.transport == transport
             && binding.port == port
             && binding.target == target
@@ -1997,15 +1899,14 @@ pub fn bind_confirmed(
             && binding.tcp_profile == tcp_profile
             && crate::catalog::binding_shape_fits(binding.shape, shape)
     }) {
-        let saved = &mut selected.bindings[index];
         saved.successes = saved.successes.saturating_add(1);
         saved.confirmed = at;
-        saved.level = saved.level.max(3);
-        saved.recheck.set(None, None);
+        saved.recheck_since = None;
+        saved.recheck_mono = None;
         if saved.plan_id != plan_id {
             saved.budget = 0;
         }
-        saved.plan_id = shared_id;
+        saved.plan_id = plan_id.to_owned();
         if shape != 0 {
             saved.shape = shape;
         }
@@ -2021,9 +1922,9 @@ pub fn bind_confirmed(
         return Ok(());
     }
     selected.bindings.push(Binding {
-        kind: kind.into(),
-        target: target.into(),
-        plan_id: shared_id,
+        kind: kind.to_owned(),
+        target: target.to_owned(),
+        plan_id: plan_id.to_owned(),
         level: 3,
         confirmed: at,
         successes: 1,
@@ -2101,7 +2002,6 @@ pub fn add_measured_binding_with_fingerprint_in_box(
         preferred_box_id,
         true,
     )
-    .map(|(plan, _)| plan)
 }
 
 /// Как `add_measured_binding_with_fingerprint_in_box`, но без неявной записи
@@ -2116,28 +2016,6 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
     observed_fingerprint: Option<&crate::catalog::Fingerprint>,
     preferred_box_id: Option<&str>,
 ) -> Result<String, String> {
-    add_measured_binding_and_box(
-        catalog,
-        target,
-        source_text,
-        now,
-        input,
-        observed_fingerprint,
-        preferred_box_id,
-    )
-    .map(|(plan, _)| plan)
-}
-
-/// Вернуть владельца только что записанной привязки вместе с планом.
-pub fn add_measured_binding_and_box(
-    catalog: &mut Catalog,
-    target: &DiscoveryTarget,
-    source_text: &str,
-    now: i64,
-    input: u8,
-    observed_fingerprint: Option<&crate::catalog::Fingerprint>,
-    preferred_box_id: Option<&str>,
-) -> Result<(String, Option<String>), String> {
     add_measured_binding_with_fingerprint_in_box_learn(
         catalog,
         target,
@@ -2150,7 +2028,8 @@ pub fn add_measured_binding_and_box(
     )
 }
 
-/// Полнота входных данных, на которых подтверждена привязка.
+/// C `D2K_INPUT_CLIENT/PROFILE/TRANSFER` (`core/include/d2k_catalog.h:250-256`):
+/// полнота входа, которой добыта привязка.
 pub const R2O_INPUT_CLIENT: u8 = 1;
 pub const R2O_INPUT_PROFILE: u8 = 2;
 pub const R2O_INPUT_TRANSFER: u8 = 3;
@@ -2164,7 +2043,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     observed_fingerprint: Option<&crate::catalog::Fingerprint>,
     preferred_box_id: Option<&str>,
     learn_group: bool,
-) -> Result<(String, Option<String>), String> {
+) -> Result<String, String> {
     if !matches!(target.family, 4 | 6)
         || !(matches!(
             target.shape,
@@ -2203,8 +2082,9 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .endpoint
         .parse()
         .map_err(|_| "discovery endpoint must be an IP socket address")?;
-    // Здесь проверяются семейство IP и ненулевой порт.
-    // Порт по умолчанию для HTTP задаёт `from_http_portal`.
+    // C `bind_confirmed` принимает любой серверный порт: d2k охватывает весь
+    // IP-трафик, а не только 443/80. Порт 80 для HTTP задаёт
+    // `from_http_portal`, здесь проверяется лишь семейство и ненулевой порт.
     if endpoint.port() == 0 || endpoint.is_ipv4() != (target.family == 4) {
         return Err("discovery endpoint disagrees with its target family or port".into());
     }
@@ -2216,8 +2096,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .lines()
         .any(|line| line.starts_with("scope "))
     {
-        return crate::tcp_order::save(catalog, target, &canonical_text, now, input)
-            .map(|plan| (plan, None));
+        return crate::tcp_order::save(catalog, target, &canonical_text, now, input);
     }
     let compatible_boxes: Vec<usize> = observed_fingerprint
         .map(|observed| {
@@ -2288,7 +2167,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             })
         })
         .map(|plan| plan.id.clone())
-        .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text).into());
+        .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text));
     let mut plan_text = text_with_id(&canonical_text, &plan_id)?;
     let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, preferred_box_id);
     // У программы может быть несколько независимо подтверждённых контекстов
@@ -2360,7 +2239,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         state
             .learn(DomainObservation {
                 name: target.host.clone(),
-                plan_id: plan_id.as_str().to_owned(),
+                plan_id: plan_id.clone(),
                 key: GroupKey {
                     transport: 6,
                     family: target.family,
@@ -2373,7 +2252,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             .map_err(|error| format!("catalog domain observation: {error}"))?;
     }
 
-    Ok((plan_id.as_str().to_owned(), Some(box_id)))
+    Ok(plan_id)
 }
 
 /// Сохранить QUIC-адрес только после подтверждённого повтора рукопожатия.
@@ -2492,7 +2371,7 @@ pub(crate) fn has_confirmed_voice_endpoint_matching(
                 && binding.level >= 3
                 && matches!(binding.verified_by, 3 | 4)
                 && matches_source(binding)
-                && binding.recheck.since().unwrap_or(0) == 0
+                && binding.recheck_since.unwrap_or(0) == 0
                 && record
                     .plans
                     .iter()
@@ -2526,7 +2405,7 @@ pub fn confirmed_dns_endpoint(
                 && binding.enabled
                 && binding.level >= 3
                 && binding.verified_by == 1
-                && binding.recheck.since().unwrap_or(0) == 0
+                && binding.recheck_since.unwrap_or(0) == 0
                 && r2o_core::dns_probe::is_dns_probe_wire_length(
                     usize::from(binding.dns_query_bytes),
                     endpoint.transport,
@@ -2596,11 +2475,10 @@ pub fn add_confirmed_dns_endpoint(
         .iter_mut()
         .find(|record| record.id == box_id)
         .and_then(|record| {
-            let position = record
+            record
                 .bindings
-                .iter()
-                .position(|binding| dns_endpoint_binding(binding, endpoint))?;
-            Some(&mut record.bindings[position])
+                .iter_mut()
+                .find(|binding| dns_endpoint_binding(binding, endpoint))
         })
         .ok_or("сохранённая привязка DNS отсутствует")?;
     binding.dns_query_bytes = query_len;
@@ -2678,29 +2556,42 @@ fn add_confirmed_quic_binding(
         catalog, &box_id, &plan_id, &plan_text, "quic", target, kind, 17, family, SHAPE_QUIC, 0, 6,
         1, now, port, None,
     )?;
-    // Переносим измеренный путь и отмечаем непроверенный бюджет только на пустой отметке.
+    // C `verify_confirm` (`sched.c:9475-9489`) переносит измеренный путь в
+    // подтверждённую привязку уже после `bind_confirmed`; пустой путь
+    // прежнюю отметку не стирает.
+    if !probe_path.is_empty()
+        && let Some(record) = catalog.boxes.iter_mut().find(|record| record.id == box_id)
+    {
+        for binding in &mut record.bindings {
+            if binding.kind == kind
+                && binding.target == target
+                && binding.plan_id == plan_id
+                && binding.transport == 17
+                && binding.family == family
+                && binding.port == port
+                && binding.shape == SHAPE_QUIC
+            {
+                binding.probe_path = probe_path.to_owned();
+            }
+        }
+    }
+    // C `verify_confirm` для QUIC/ECH с replay-proof: бюджет потока не
+    // применим, привязка помечается «бюджет не проверен» только на пустую
+    // отметку.
     if let Some(record) = catalog.boxes.iter_mut().find(|record| record.id == box_id) {
-        record.bindings.update_where(
-            |binding| {
-                binding.kind == kind
-                    && binding.target == target
-                    && binding.plan_id == plan_id
-                    && binding.transport == 17
-                    && binding.family == family
-                    && binding.port == port
-                    && binding.shape == SHAPE_QUIC
-                    && (binding.budget == 0
-                        || (!probe_path.is_empty() && binding.probe_path.as_ref() != probe_path))
-            },
-            |binding| {
-                if !probe_path.is_empty() {
-                    binding.probe_path = probe_path.into();
-                }
-                if binding.budget == 0 {
-                    binding.budget = 2;
-                }
-            },
-        );
+        for binding in &mut record.bindings {
+            if binding.kind == kind
+                && binding.target == target
+                && binding.plan_id == plan_id
+                && binding.transport == 17
+                && binding.family == family
+                && binding.port == port
+                && binding.shape == SHAPE_QUIC
+                && binding.budget == 0
+            {
+                binding.budget = 2;
+            }
+        }
     }
     Ok(plan_id)
 }
@@ -2723,7 +2614,7 @@ fn has_usable_quic_binding(catalog: &Catalog, endpoint: std::net::SocketAddr) ->
             quic_binding_key(binding, &target, family)
                 && binding.port == endpoint.port()
                 && binding.enabled
-                && binding.recheck.since().unwrap_or(0) == 0
+                && binding.recheck_since.unwrap_or(0) == 0
                 && binding.verified_by == 6
                 && binding.input == 1
                 && record
@@ -2762,7 +2653,8 @@ fn usable_runtime_plan(plan: &RuntimePlan, shape: u8) -> bool {
     plan.transport == 6
         && match shape {
             SHAPE_HTTP => plan.proto == r2o_core::plan::PROTO_HTTP,
-            // Для ECH по TCP подходят TLS-планы, привязка хранит отдельную форму ECH.
+            // ECH-предложение — тоже TLS 1.3 по TCP: C-оракул пишет привязку
+            // формой D2K_LINK_SHAPE_ECH_TCP и принимает те же TLS-планы.
             SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP => plan.proto == 1,
             _ if r2o_core::control::is_tcp_context_shape(shape) => plan.proto == 1,
             _ => false,
@@ -2773,29 +2665,6 @@ const ZERO_ID_DIRECTIVE: &str = "id 00000000000000000000000000000000";
 
 pub(crate) fn valid_plan_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// Возвращает включённый план, если пересборка даёт ту же программу начального подключения.
-pub fn enabled_initial_program<'a>(
-    catalog: &'a Catalog,
-    target: &DiscoveryTarget,
-    initial: &str,
-    rebuilt: &str,
-) -> Option<&'a Plan> {
-    let program = canonical_plan_text(initial).ok()?;
-    if canonical_plan_text(rebuilt).ok()? != program {
-        return None;
-    }
-    let id = stable_plan_id(target.family, target.shape, &program);
-    catalog
-        .boxes
-        .iter()
-        .flat_map(|record| &record.plans)
-        .find(|plan| {
-            plan.enabled
-                && plan.id == id
-                && canonical_plan_text(&plan.text).is_ok_and(|stored| stored == program)
-        })
 }
 
 pub(crate) fn canonical_plan_text(text: &str) -> Result<String, String> {
@@ -2963,62 +2832,6 @@ mod tests {
         BindingContext, HttpResponseEvent, KEY_LEN, SHAPE_ECH_TCP, SHAPE_HTTP, SHAPE_MODERN,
     };
     use std::net::{IpAddr, Ipv4Addr};
-
-    #[test]
-    fn own_first_перепроверяет_начальный_план_в_измеренной_области() {
-        use r2o_core::control::{TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
-
-        let endpoint: std::net::SocketAddr = "192.0.2.10:443".parse().unwrap();
-        let mut catalog = Catalog::default();
-        let target = DiscoveryTarget {
-            host: "video.example".into(),
-            endpoint: endpoint.to_string(),
-            family: 4,
-            shape: SHAPE_MODERN,
-            tcp_profile: TCP_PROFILE_TS,
-        };
-        catalog
-            .note_verified_initial(
-                Binding {
-                    target: target.host.as_str().into(),
-                    family: 4,
-                    transport: 6,
-                    shape: SHAPE_MODERN,
-                    tcp_profile: TCP_PROFILE_TS,
-                    confirmed: 150,
-                    verified_by: 1,
-                    ..Binding::default()
-                },
-                endpoint,
-                "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +1\n",
-                None,
-            )
-            .unwrap();
-        let candidates =
-            |target: &DiscoveryTarget| own_first_plans(&catalog, target, false, None, &[], &[]);
-        assert_eq!(candidates(&target).len(), 1);
-        assert!(
-            candidates(&DiscoveryTarget {
-                host: "other.example".into(),
-                ..target.clone()
-            })
-            .is_empty()
-        );
-        assert!(
-            candidates(&DiscoveryTarget {
-                endpoint: "192.0.2.10:8443".into(),
-                ..target.clone()
-            })
-            .is_empty()
-        );
-        assert!(
-            candidates(&DiscoveryTarget {
-                tcp_profile: TCP_PROFILE_NO_TS,
-                ..target
-            })
-            .is_empty()
-        );
-    }
 
     fn hello_key(
         family: u8,
@@ -3205,7 +3018,7 @@ mod tests {
 
         // Другая цель с теми же байтами плана не принадлежит этой перепроверке.
         let mut neighbor = catalog.boxes[0].bindings[0].clone();
-        neighbor.target = peer.host.into();
+        neighbor.target = peer.host;
         catalog.boxes[0].bindings.push(neighbor);
         let mut other_port = catalog.boxes[0].bindings[0].clone();
         other_port.port = 8443;
@@ -3218,8 +3031,8 @@ mod tests {
             update.delete_endpoint_shapes().collect::<Vec<_>>(),
             vec![r2o_core::control::SHAPE_MODERN_TS]
         );
-        assert!(catalog.boxes[0].bindings[1].recheck.since().is_none());
-        assert!(catalog.boxes[0].bindings[2].recheck.since().is_none());
+        assert!(catalog.boxes[0].bindings[1].recheck_since.is_none());
+        assert!(catalog.boxes[0].bindings[2].recheck_since.is_none());
         let update = super::update_direct_clear_bindings(
             &mut catalog,
             &target,
@@ -3407,15 +3220,14 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     enabled: true,
                     level: 3,
                     transport: 17,
                     family: 4,
                     shape: SHAPE_QUIC,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -3424,7 +3236,7 @@ mod tests {
         let first = update_direct_clear_bindings(&mut catalog, &target, 100, mono);
         assert_eq!(first.marked, 1);
         assert!(first.delete_runtime);
-        assert!(catalog.boxes[0].bindings[0].recheck.since().is_some());
+        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
         let waiting = update_direct_clear_bindings(&mut catalog, &target, 101, mono);
         assert_eq!(waiting.waiting, 1);
         let removed = update_direct_clear_bindings(
@@ -3503,7 +3315,7 @@ mod tests {
             let plan_id = columns[1].to_owned();
             let text = columns[2].to_owned();
             catalog.boxes[box_index].plans.push(Plan {
-                id: plan_id.clone().into(),
+                id: plan_id.clone(),
                 proto: "tls".into(),
                 text: text.clone(),
                 successes: number(3) as i32,
@@ -3513,14 +3325,14 @@ mod tests {
             catalog.boxes[box_index].bindings.push(Binding {
                 kind: "name".into(),
                 target: "other.example".into(),
-                plan_id: plan_id.into(),
+                plan_id,
                 level: number(6) as i32,
                 confirmed: number(12),
                 enabled: number(5) != 0,
                 transport: number(7) as u8,
                 family: number(8) as u8,
                 shape: number(9) as u8,
-                recheck: (number(10) != 0).then_some(100).into(),
+                recheck_since: (number(10) != 0).then_some(100),
                 ech_origin: columns[11].into(),
                 ..Binding::default()
             });
@@ -3570,7 +3382,7 @@ mod tests {
     fn save_own_candidate(record: &mut BoxRecord, text: String, successes: i32) -> &mut Binding {
         let id = format!("plan-{}", record.plans.len());
         record.plans.push(Plan {
-            id: id.clone().into(),
+            id: id.clone(),
             proto: "tls".into(),
             text,
             enabled: true,
@@ -3579,7 +3391,7 @@ mod tests {
         record.bindings.push(Binding {
             kind: "name".into(),
             target: "saved.example".into(),
-            plan_id: id.into(),
+            plan_id: id,
             level: 3,
             enabled: true,
             transport: 6,
@@ -3776,7 +3588,7 @@ mod tests {
                 1 => binding.kind = "raw".into(),
                 2 => binding.family = 4,
                 3 => binding.tcp_profile = 1,
-                4 => binding.recheck.set_since(Some(0)),
+                4 => binding.recheck_since = Some(0),
                 _ => {}
             }
         }
@@ -4049,8 +3861,7 @@ mod tests {
                     binding("other-target.example", "third-witness.example", 6, 30),
                     binding("new-target.example", "", 4, 200),
                     binding("old-target.example", "", 6, 100),
-                ]
-                .into(),
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4081,7 +3892,7 @@ mod tests {
         };
         let binding = Binding {
             kind: "name".into(),
-            target: (&target.host).into(),
+            target: target.host.clone(),
             level: 3,
             enabled: true,
             transport: 6,
@@ -4091,7 +3902,7 @@ mod tests {
         };
         let catalog = Catalog {
             boxes: vec![BoxRecord {
-                bindings: vec![binding.clone()].into(),
+                bindings: vec![binding.clone()],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4099,10 +3910,10 @@ mod tests {
         assert!(super::has_covering_binding(&catalog, &target));
 
         let mut recheck = binding;
-        recheck.recheck.set_since(Some(1));
+        recheck.recheck_since = Some(1);
         let recheck_catalog = Catalog {
             boxes: vec![BoxRecord {
-                bindings: vec![recheck].into(),
+                bindings: vec![recheck],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4127,15 +3938,14 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     level: 3,
                     enabled: true,
                     transport: 6,
                     family: 4,
                     shape: SHAPE_MODERN,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4166,7 +3976,7 @@ mod tests {
                 boxes: vec![BoxRecord {
                     bindings: vec![Binding {
                         kind: "name".into(),
-                        target: (&target.host).into(),
+                        target: target.host.clone(),
                         level: 3,
                         enabled: true,
                         transport: 6,
@@ -4174,8 +3984,7 @@ mod tests {
                         shape: SHAPE_MODERN_TS,
                         tcp_profile: stored_profile,
                         ..Binding::default()
-                    }]
-                    .into(),
+                    }],
                     ..BoxRecord::default()
                 }],
                 ..Catalog::default()
@@ -4233,15 +4042,14 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     level: 3,
                     enabled: true,
                     transport: 6,
                     family: 4,
                     shape: SHAPE_MODERN,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4256,7 +4064,7 @@ mod tests {
         );
         assert_eq!(update.marked, 0);
         assert!(!update.delete_runtime);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), None);
+        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, None);
     }
 
     #[test]
@@ -4293,8 +4101,7 @@ mod tests {
                     confirmed: 100,
                     enabled: true,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4424,7 +4231,9 @@ mod tests {
 
     #[test]
     fn ech_предложение_сохраняет_подтверждённый_tls_план_формой_ech() {
-        // Цель с предложением ECH сохраняет подтверждённую привязку с формой ECH.
+        // C-оракул: record_shape ECH-задачи — D2K_LINK_SHAPE_ECH_TCP,
+        // bind_confirmed пишет привязку этой формой. Сохранение не должно
+        // отвергать цель только за то, что клиент предложил ECH.
         let target = DiscoveryTarget {
             tcp_profile: 0,
             host: "gateway.discord.gg".into(),
@@ -4555,14 +4364,13 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     enabled: true,
                     transport: 6,
                     family: 4,
                     shape: SHAPE_ECH_TCP,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -4574,7 +4382,7 @@ mod tests {
         assert_eq!(result.marked, 1);
         assert_eq!(result.removed, 0);
         assert!(result.delete_runtime);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(100));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(100));
     }
 
     #[test]
@@ -4673,63 +4481,6 @@ mod tests {
     }
 
     #[test]
-    fn transferred_plan_does_not_assign_the_new_targets_fingerprint_to_its_box() {
-        use crate::catalog::{BoxRecord, Fingerprint, Plan, Signal};
-
-        let target = DiscoveryTarget {
-            host: "other.example.com".into(),
-            endpoint: "192.0.2.10:443".into(),
-            family: 4,
-            shape: r2o_core::control::SHAPE_MODERN,
-            tcp_profile: 0,
-        };
-        let observed = Fingerprint {
-            method: 2,
-            signals: vec![Signal {
-                kind: "rst".into(),
-                ttl: 59,
-                seen: 1,
-                ..Signal::default()
-            }],
-        };
-        let plan_id = "aa".repeat(16);
-        let plan_text =
-            format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +8\n");
-        let mut catalog = crate::catalog::Catalog {
-            boxes: vec![BoxRecord {
-                id: "box-old".into(),
-                plans: vec![Plan {
-                    id: plan_id.clone().into(),
-                    proto: "tls".into(),
-                    text: plan_text.clone(),
-                    enabled: true,
-                    ..Plan::default()
-                }],
-                ..BoxRecord::default()
-            }],
-            ..crate::catalog::Catalog::default()
-        };
-        let saved = super::add_measured_binding_with_fingerprint_in_box_without_group(
-            &mut catalog,
-            &target,
-            &plan_text,
-            100,
-            super::R2O_INPUT_TRANSFER,
-            Some(&observed),
-            Some("box-old"),
-        )
-        .unwrap();
-        assert_eq!(saved, plan_id);
-        assert_eq!(catalog.boxes.len(), 1);
-        let record = &catalog.boxes[0];
-        assert!(record.fingerprint.signals.is_empty());
-        assert_eq!(record.plans[0].successes, 1);
-        let binding = record.bindings.iter().next().unwrap();
-        assert_eq!(binding.target, target.host.as_str());
-        assert_eq!(binding.input, super::R2O_INPUT_TRANSFER);
-    }
-
-    #[test]
     fn measured_known_plan_keeps_the_box_that_supplied_it() {
         use crate::catalog::{BoxRecord, Fingerprint, Plan, Signal};
 
@@ -4768,7 +4519,7 @@ mod tests {
                         }],
                     },
                     plans: vec![Plan {
-                        id: plan_a_id.clone().into(),
+                        id: plan_a_id.clone(),
                         proto: "tls".into(),
                         text: plan_text(&plan_a_id),
                         enabled: true,
@@ -4788,7 +4539,7 @@ mod tests {
                         }],
                     },
                     plans: vec![Plan {
-                        id: plan_b_id.clone().into(),
+                        id: plan_b_id.clone(),
                         proto: "tls".into(),
                         text: plan_text(&plan_b_id),
                         enabled: true,
@@ -4853,11 +4604,10 @@ mod tests {
                     input: 1,
                     probe_path: "/main.css".into(),
                     ech_origin: "edge.example".into(),
-                    recheck: Some(30).into(),
+                    recheck_since: Some(30),
                     budget: 3,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..crate::catalog::Catalog::default()
@@ -4902,9 +4652,9 @@ mod tests {
         assert_eq!(binding.verified_by, 1);
         // Вход не откатывается с клиентского на профильный.
         assert_eq!(binding.input, 1);
-        assert_eq!(binding.probe_path.as_ref(), "/main.css");
-        assert_eq!(binding.ech_origin.as_ref(), "edge.example");
-        assert_eq!(binding.recheck.since(), None);
+        assert_eq!(binding.probe_path, "/main.css");
+        assert_eq!(binding.ech_origin, "edge.example");
+        assert_eq!(binding.recheck_since, None);
         assert_eq!(binding.budget, 3);
 
         // Смена плана снимает отметку бюджета и добавляет новый план, не
@@ -4955,8 +4705,7 @@ mod tests {
                     family: 4,
                     shape: 1,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..crate::catalog::Catalog::default()
@@ -5058,7 +4807,7 @@ mod tests {
                         "input": binding.input,
                         "probe_path": binding.probe_path,
                         "ech_origin": binding.ech_origin,
-                        "recheck_since": binding.recheck.since().unwrap_or(0),
+                        "recheck_since": binding.recheck_since.unwrap_or(0),
                         "budget": binding.budget,
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
@@ -5118,7 +4867,7 @@ mod tests {
             binding.level = 5;
             binding.enabled = false;
             binding.budget = 3;
-            binding.recheck.set_since(Some(30));
+            binding.recheck_since = Some(30);
             binding.probe_path = "/main.css".into();
             binding.ech_origin = "edge.example".into();
         }
@@ -5356,7 +5105,7 @@ mod tests {
         assert_eq!(binding.target, "media.example.net");
         assert_eq!(binding.transport, 17);
         assert_eq!(binding.shape, r2o_core::control::SHAPE_QUIC);
-        assert_eq!(binding.probe_path.as_ref(), "/static/app.css");
+        assert_eq!(binding.probe_path, "/static/app.css");
         assert_eq!(binding.plan_id, plan_id);
     }
 
@@ -5412,7 +5161,7 @@ mod tests {
         let binding = Binding {
             kind: "name".into(),
             target: "example.com".into(),
-            plan_id: "11".repeat(16).into(),
+            plan_id: "11".repeat(16),
             enabled: true,
             transport: 6,
             family: 4,
@@ -5424,12 +5173,12 @@ mod tests {
         let mut catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![Plan {
-                    id: "11".repeat(16).into(),
+                    id: "11".repeat(16),
                     proto: "http".into(),
                     enabled: true,
                     ..Plan::default()
                 }],
-                bindings: vec![binding].into(),
+                bindings: vec![binding],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5442,7 +5191,7 @@ mod tests {
             100
         ));
         assert!(!catalog.boxes[0].bindings[0].enabled);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(100));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(100));
 
         let mut unrelated = catalog.clone();
         unrelated.boxes[0].bindings[0].enabled = true;
@@ -5479,7 +5228,7 @@ mod tests {
         let mut catalog = Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![Plan {
-                    id: "11".repeat(16).into(),
+                    id: "11".repeat(16),
                     proto: "http".into(),
                     enabled: true,
                     ..Plan::default()
@@ -5487,15 +5236,14 @@ mod tests {
                 bindings: vec![Binding {
                     kind: "name".into(),
                     target: "example.com".into(),
-                    plan_id: "11".repeat(16).into(),
+                    plan_id: "11".repeat(16),
                     level: 3,
                     enabled: true,
                     transport: 6,
                     family: 4,
                     shape: SHAPE_HTTP,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5547,7 +5295,7 @@ mod tests {
             acknowledged_binding
         ));
 
-        catalog.boxes[0].bindings[0].recheck.set_since(Some(100));
+        catalog.boxes[0].bindings[0].recheck_since = Some(100);
         assert!(!matches_confirmed_http_catalog_owner(
             &catalog,
             &event,
@@ -5587,8 +5335,7 @@ mod tests {
                     binding("example.com", 4, SHAPE_QUIC),
                     binding("example.com", 6, SHAPE_MODERN),
                     binding("other.example", 4, SHAPE_MODERN),
-                ]
-                .into(),
+                ],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5601,17 +5348,12 @@ mod tests {
         assert_eq!(first.removed, 0);
         assert_eq!(first.waiting, 0);
         assert!(first.delete_runtime);
-        assert_eq!(catalog.boxes[0].bindings[0].recheck.since(), Some(100));
-        assert_eq!(
-            catalog.boxes[0].bindings[0].recheck.monotonic(),
-            Some(started)
-        );
+        assert_eq!(catalog.boxes[0].bindings[0].recheck_since, Some(100));
+        assert_eq!(catalog.boxes[0].bindings[0].recheck_mono, Some(started));
         assert!(
-            catalog.boxes[0]
-                .bindings
+            catalog.boxes[0].bindings[1..]
                 .iter()
-                .skip(1)
-                .all(|binding| binding.recheck.since().is_none())
+                .all(|binding| binding.recheck_since.is_none())
         );
 
         let same_measurement = update_direct_clear_bindings(
@@ -5649,7 +5391,7 @@ mod tests {
     }
 
     #[test]
-    fn перезапуск_не_сокращает_интервал_независимой_перепроверки() {
+    fn метка_перепроверки_после_перезапуска_считается_отдельным_замером() {
         use super::{DiscoveryTarget, update_direct_clear_bindings};
         use crate::catalog::{Binding, BoxRecord, Catalog};
         use r2o_core::control::SHAPE_MODERN;
@@ -5665,15 +5407,14 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     enabled: true,
                     transport: 6,
                     family: 4,
                     shape: SHAPE_MODERN,
-                    recheck: Some(99).into(),
+                    recheck_since: Some(99),
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5681,11 +5422,6 @@ mod tests {
 
         let result =
             update_direct_clear_bindings(&mut catalog, &target, 100, std::time::Instant::now());
-        assert_eq!(result.removed, 0);
-        assert_eq!(result.waiting, 1);
-
-        let result =
-            update_direct_clear_bindings(&mut catalog, &target, 159, std::time::Instant::now());
 
         assert_eq!(result.removed, 1);
         assert_eq!(result.marked, 0);
@@ -5721,7 +5457,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -5729,8 +5465,7 @@ mod tests {
                     shape: SHAPE_MODERN,
                     tcp_profile: TCP_PROFILE_TS,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5760,7 +5495,7 @@ mod tests {
             boxes: vec![BoxRecord {
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     level: 3,
                     enabled: true,
                     transport: 6,
@@ -5768,8 +5503,7 @@ mod tests {
                     shape: SHAPE_MODERN,
                     tcp_profile: 1,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5796,7 +5530,7 @@ mod tests {
         };
         let binding = Binding {
             kind: "name".into(),
-            target: (&target.host).into(),
+            target: target.host.clone(),
             family: 4,
             transport: 6,
             shape: 8,
@@ -5816,8 +5550,7 @@ mod tests {
                     enabled: true,
                     level: 3,
                     ..binding
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5841,7 +5574,7 @@ mod tests {
         };
         let binding = Binding {
             kind: "name".into(),
-            target: (&target.host).into(),
+            target: target.host.clone(),
             plan_id: "old".into(),
             level: 3,
             enabled: true,
@@ -5868,7 +5601,7 @@ mod tests {
                         ..Plan::default()
                     })
                     .collect(),
-                bindings: vec![binding, newer].into(),
+                bindings: vec![binding, newer],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5908,7 +5641,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     plan_id: "plan".into(),
                     level: 3,
                     enabled: true,
@@ -5917,8 +5650,7 @@ mod tests {
                     shape: SHAPE_QUIC,
                     verified_by: 1,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -5964,12 +5696,12 @@ mod tests {
             boxes: vec![
                 BoxRecord {
                     id: "box-a".into(),
-                    bindings: vec![binding("plan-a", 0, 0, 2, 8)].into(),
+                    bindings: vec![binding("plan-a", 0, 0, 2, 8)],
                     ..BoxRecord::default()
                 },
                 BoxRecord {
                     id: "box-b".into(),
-                    bindings: vec![binding("plan-b", 6, 4, 1, 1)].into(),
+                    bindings: vec![binding("plan-b", 6, 4, 1, 1)],
                     ..BoxRecord::default()
                 },
             ],
@@ -6005,7 +5737,6 @@ mod tests {
                 plan_successes: plan.successes,
                 lead,
                 tier,
-                observed_box: false,
                 experience: 0,
                 compatible_successes: 0,
                 confirmed,
@@ -6182,7 +5913,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     plan_id: "plan-quic".into(),
                     level: 3,
                     enabled: true,
@@ -6191,8 +5922,7 @@ mod tests {
                     shape: SHAPE_QUIC,
                     verified_by: 1,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -6239,7 +5969,7 @@ mod tests {
                 }],
                 bindings: vec![Binding {
                     kind: "name".into(),
-                    target: (&target.host).into(),
+                    target: target.host.clone(),
                     plan_id: "plan".into(),
                     level: 3,
                     enabled: true,
@@ -6248,8 +5978,7 @@ mod tests {
                     shape: 8,
                     tcp_profile: 1,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -6274,95 +6003,6 @@ mod tests {
         assert_eq!(
             own_first_plans(&catalog, &base_target, false, None, &[], &[]).len(),
             1
-        );
-    }
-
-    #[test]
-    fn own_first_проверяет_узнанную_коробку_раньше_популярной() {
-        use crate::catalog::Fingerprint;
-
-        let target = DiscoveryTarget {
-            host: "next.example".into(),
-            endpoint: "192.0.2.7:443".into(),
-            family: 4,
-            shape: SHAPE_MODERN,
-            tcp_profile: 0,
-        };
-        let observed = Fingerprint {
-            method: crate::catalog::FINGERPRINT_METHOD,
-            signals: vec![crate::catalog::Signal {
-                kind: "rst".into(),
-                ttl: 62,
-                seen: 1,
-                ..crate::catalog::Signal::default()
-            }],
-        };
-        let record = |id: &str, successes, ttl, cut| BoxRecord {
-            id: id.into(),
-            fingerprint: Fingerprint {
-                signals: vec![crate::catalog::Signal {
-                    ttl,
-                    ..observed.signals[0].clone()
-                }],
-                ..observed.clone()
-            },
-            plans: vec![Plan {
-                id: id.into(),
-                proto: "tls".into(),
-                text: format!("r2o-plan 1 11\nproto tcp tls\nsplit hello_middle +{cut}\n"),
-                enabled: true,
-                successes,
-                ..Plan::default()
-            }],
-            bindings: vec![Binding {
-                kind: "name".into(),
-                target: "previous.example".into(),
-                plan_id: id.into(),
-                level: 3,
-                enabled: true,
-                transport: 6,
-                family: 4,
-                shape: SHAPE_MODERN,
-                successes,
-                ..Binding::default()
-            }]
-            .into(),
-            ..BoxRecord::default()
-        };
-        let catalog = Catalog {
-            boxes: vec![record("popular", 50, 127, 0), record("observed", 1, 62, 1)],
-            ..Catalog::default()
-        };
-        let early = |observed| {
-            super::OwnFirstBatches::with_observed_box(
-                &catalog,
-                &target,
-                false,
-                None,
-                &[],
-                &[],
-                None,
-                observed,
-            )
-            .next_batch()[0]
-                .box_id
-        };
-        assert_eq!(early(None), "popular");
-        assert_eq!(early(Some(&observed)), "observed");
-        assert_eq!(
-            super::OwnFirstBatches::with_observed_box(
-                &catalog,
-                &target,
-                false,
-                Some("popular"),
-                &[],
-                &[],
-                None,
-                Some(&observed),
-            )
-            .next_batch()[0]
-                .box_id,
-            "popular"
         );
     }
 
@@ -6393,8 +6033,7 @@ mod tests {
                     shape: SHAPE_LEGACY_NO_TS,
                     tcp_profile: TCP_PROFILE_NO_TS,
                     ..Binding::default()
-                }]
-                .into(),
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
@@ -6461,12 +6100,6 @@ mod tests {
 
         let case1 = id_for(&Catalog::default(), Some(&Fingerprint::default()), None);
         writeln!(output, "case1_no_fp={case1}").unwrap();
-        let tls_stage = fp("tls-before-response", 0, 0, 0, 0);
-        assert_eq!(
-            id_for(&Catalog::default(), Some(&tls_stage), None),
-            "box-tls-before-response"
-        );
-        assert!(!tls_stage.is_compatible_with(&tls_stage));
 
         let one = Catalog {
             boxes: vec![boxrec("box-existing", volume.clone())],

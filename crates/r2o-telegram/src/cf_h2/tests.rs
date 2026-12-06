@@ -271,91 +271,24 @@ async fn читает_и_восстанавливает_кадрирование
     ] {
         let key = [0x55; 32];
         let iv = [0x23; 16];
-        let sizes = if proto == ProtoTag::PaddedIntermediate {
-            [24, 504, 520, 600]
-        } else {
-            [24, 504, 508, 600]
-        };
-        for size in sizes {
-            let body = vec![0x55; size];
-            let (header, header_len) = response_header(body.len(), proto);
-            let mut input = header[..header_len].to_vec();
-            input.extend_from_slice(&body);
-            crate::crypto::make_cipher(&key, &iv).apply_keystream(&mut input);
-            let mut cipher = crate::crypto::make_cipher(&key, &iv);
-            let budget = Arc::new(MemoryBudget::new(1024));
-            let (payload, memory) = read_packet(
-                &mut input.as_slice(),
-                &mut cipher,
-                proto,
-                &Some(Arc::clone(&budget)),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(payload.as_ref(), body);
-            assert_eq!(budget.used(), size);
-            drop(memory);
-            assert_eq!(budget.used(), 0);
-        }
+        let mut body = vec![0x55; 600];
+        let mut input = response_header(body.len(), proto);
+        input.append(&mut body);
+        crate::crypto::make_cipher(&key, &iv).apply_keystream(&mut input);
+        let mut cipher = crate::crypto::make_cipher(&key, &iv);
+        let budget = Arc::new(MemoryBudget::new(1024));
+        let (payload, memory) = read_packet(
+            &mut input.as_slice(),
+            &mut cipher,
+            proto,
+            &Some(Arc::clone(&budget)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(payload.as_ref(), &[0x55; 600]);
+        assert_eq!(budget.used(), 600);
+        drop(memory);
+        assert_eq!(budget.used(), 0);
     }
-}
-
-#[test]
-fn media_укладывает_три_ответа_неизвестной_длины_в_общий_бюджет() {
-    const SIZE: usize = 2 * 1024 * 1024 + LARGE_RESPONSE_GROWTH;
-    let budget = Arc::new(MemoryBudget::new(SIZE * MAX_REQUESTS));
-    let mut replies = std::array::from_fn::<_, MAX_REQUESTS, _>(|_| {
-        (Vec::new(), BudgetReservation::acquire(&budget, 0).unwrap())
-    });
-    let data = [0x7d; CHUNK];
-    for _ in 0..SIZE / CHUNK {
-        for (bytes, memory) in &mut replies {
-            reserve_response(bytes, Some(memory), CHUNK, MAX_PACKET, true).unwrap();
-            bytes.extend_from_slice(&data);
-        }
-    }
-    assert_eq!(budget.used(), SIZE * MAX_REQUESTS);
-    for (bytes, _) in &replies {
-        assert_eq!(bytes.len(), SIZE);
-        assert!(bytes.iter().all(|byte| *byte == 0x7d));
-    }
-    drop(replies);
-    assert_eq!(budget.used(), 0);
-}
-
-#[test]
-fn media_резервирует_только_нужные_байты_при_нехватке_места() {
-    let budget = Arc::new(MemoryBudget::new(60));
-    let mut memory = BudgetReservation::acquire(&budget, 0).unwrap();
-    let mut bytes = Vec::new();
-    reserve_response(&mut bytes, Some(&mut memory), 50, 1024, true).unwrap();
-    bytes.resize(50, 0xf1);
-    assert_eq!(budget.used(), 50);
-    let overflow = reserve_response(&mut bytes, Some(&mut memory), 11, 1024, true);
-    assert_eq!(overflow.err().unwrap().stage, "memory");
-    let too_large = reserve_response(&mut bytes, Some(&mut memory), 975, 1024, true);
-    assert_eq!(too_large.err().unwrap().stage, "http");
-    assert_eq!(budget.used(), 50);
-    assert_eq!(bytes, [0xf1; 50]);
-    drop(memory);
-    assert_eq!(budget.used(), 0);
-}
-
-#[tokio::test]
-async fn media_пишет_заголовок_и_пакет_через_медленного_читателя() {
-    let (mut client, mut peer) = tokio::io::duplex(3);
-    let ((), data) = tokio::join!(
-        async {
-            write_response(&mut client, &[1, 2, 3, 4], &[5, 6, 7, 8, 9])
-                .await
-                .unwrap();
-        },
-        async {
-            let mut data = [0; 9];
-            peer.read_exact(&mut data).await.unwrap();
-            data
-        },
-    );
-    assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
 }

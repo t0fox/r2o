@@ -1,7 +1,7 @@
 use super::tests::{SCOPE, observation};
 use super::*;
 use crate::catalog::{BoxRecord, Catalog};
-use std::{fs, io::Write as _, sync::Mutex};
+use std::{fs, sync::Mutex};
 
 fn recipe(pace: u16) -> PlanParameters {
     serde_json::from_str(&format!(

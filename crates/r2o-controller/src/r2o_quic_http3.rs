@@ -24,8 +24,8 @@ pub(crate) const R2O_QUIC_TP_INITIAL_MAX_DATA: u64 = 1024 * 1024;
 pub(crate) const R2O_QUIC_TP_STREAM_WINDOW: u64 = 256 * 1024;
 pub(crate) const R2O_QUIC_TP_STREAMS: u64 = 16;
 
-/// Настроить параметры, которые R2O объявляет в QUIC-рукопожатии.
-/// Отображение полей на параметры QUIC в Quinn:
+/// Собрать `TransportConfig` со значениями C `tp_build`. Отображение на
+/// параметры QUIC (quinn `TransportParameters::new`):
 /// `receive_window` → initial_max_data, `stream_receive_window` → три
 /// initial_max_stream_data, `max_concurrent_*` → initial_max_streams_*,
 /// `max_idle_timeout` → max_idle_timeout.
@@ -62,7 +62,8 @@ struct R2oQuicHttp3AppState {
     total: u64,
 }
 
-/// Отрезки текущего потока и сумма уникальных байтов всех запросов.
+/// Учёт app-байт ответа: текущий поток — C `d2k_qw_ranges`, сумма — как
+/// раньше (уникальные байты всех запросов).
 type R2oQuicHttp3AppCounter = Mutex<R2oQuicHttp3AppState>;
 
 fn r2o_quic_http3_app_reset(app: &R2oQuicHttp3AppCounter) {
@@ -137,7 +138,7 @@ pub fn r2o_quic_http3_udp_socket_detailed(
 }
 
 /// Создать новый raw-сокет QUIC, не используя порт из окна остаточной блокировки.
-/// Возвращает сокет и признак успешной установки SO_MARK.
+/// Ошибка SO_MARK сохраняется в `marked`, но, как в d2o, сама отправка продолжается.
 pub fn r2o_quic_http3_udp_socket_fresh(
     server: SocketAddr,
     mark: Option<u32>,
@@ -365,8 +366,6 @@ pub struct R2oQuicHttp3Result {
     /// Уникальные байты ТЕКУЩЕГО потока.
     pub current_app_bytes: u64,
     pub complete: bool,
-    /// Хотя бы один успешный HTTP-ответ дочитан до конца в рамках замера.
-    pub completed_successful_response: bool,
     pub requests: u32,
     pub datagrams: u64,
     pub budget_required: bool,
@@ -391,7 +390,6 @@ impl Default for R2oQuicHttp3Result {
             app_bytes: 0,
             current_app_bytes: 0,
             complete: false,
-            completed_successful_response: false,
             requests: 0,
             datagrams: 0,
             budget_required: false,
@@ -401,7 +399,7 @@ impl Default for R2oQuicHttp3Result {
             r2o_quic_one_way: false,
             r2o_ping_probes: 0,
             r2o_ping_acks: 0,
-            // Сверка имени ещё не выполнена.
+            // C `d2k_qc_connect` инициализирует peer_name = -1.
             peer_name: -1,
             error: None,
         }
@@ -409,43 +407,14 @@ impl Default for R2oQuicHttp3Result {
 }
 
 impl R2oQuicHttp3Result {
-    /// Результат сверки имени сертификата.
+    /// C `peer_name_status`: результат сверки имени сертификата.
     pub fn peer_name_status(&self) -> i8 {
         self.peer_name
     }
-
-    /// Распознан ответ исходного сервера, в том числе по заголовкам.
-    pub fn origin_responded(&self) -> bool {
-        !self.local_refusal
-            && self.handshake_confirmed
-            && self.peer_name_status() == 1
-            && (self.completed_successful_response
-                || (300..600).contains(&self.status) && self.status != 451)
-    }
-
-    /// Прямой контроль дошёл полностью. Для успешного ответа учитываем заданный объём проверки.
-    pub fn direct_response_complete(&self) -> bool {
-        self.complete
-            && !self.r2o_quic_stalled
-            && self.origin_responded()
-            && (!self.budget_required
-                || !r2o_http3_success_status(self.status)
-                || self.budget_passed)
-    }
-
-    pub fn verified_application_response(&self) -> bool {
-        self.handshake_confirmed
-            && !self.local_refusal
-            && !self.r2o_quic_stalled
-            && r2o_http3_success_status(self.status)
-            && self.completed_successful_response
-    }
 }
 
-use r2o_core::http_response::successful_status as r2o_http3_success_status;
-
 /// Сверка имени листового сертификата.
-/// Значение -1 означает, что сертификат не разобран или SAN отсутствует.
+/// `None` (C -1) — сертификат не разобран или SAN не найден.
 pub fn r2o_quic_peer_name(der: &[u8], host: &str) -> i8 {
     match crate::response::https_certificate_name_matches(der, host) {
         Some(true) => 1,
@@ -454,8 +423,9 @@ pub fn r2o_quic_peer_name(der: &[u8], host: &str) -> i8 {
     }
 }
 
-/// Верификатор измерительного соединения записывает результат сверки имени
-/// сертификата и проверяет подпись рукопожатия.
+/// C `d2k_qc_connect` продолжает рукопожатие даже при чужом имени:
+/// `peer_name` — наблюдение, а не условие допуска. Поэтому verifier
+/// записывает результат и принимает сертификат.
 #[derive(Debug)]
 struct R2oQuicNameRecordingVerifier {
     host: String,
@@ -582,7 +552,8 @@ impl h3::quic::RecvStream for R2oQuicHttp3CountedRecvStream {
                     self.last_seen = received;
                 }
             }
-            // FIN сохраняет конечное смещение потока без добавления байтов.
+            // Конец тела — это FIN потока: C `d2k_qw_ranges_add(off,0,fin)`
+            // запоминает fin_off, не добавляя байт.
             if let Poll::Ready(Ok(None)) = &result {
                 r2o_quic_http3_app_add(&self.app_bytes, self.last_seen, 0, true);
             }
@@ -613,7 +584,7 @@ impl R2oQuicHttp3CountedBidiStream {
         let tracked = !count || connection.r2o_track_recv_stream_bytes(stream_id);
         debug_assert!(tracked, "opened HTTP/3 request stream must be tracked");
         if count && tracked {
-            // Новый поток ведёт собственный учёт принятых отрезков.
+            // C `d2k_qw_ranges_reset(&c->app_rx)` при новом клиентском потоке.
             r2o_quic_http3_app_reset(&app_bytes);
         }
         let (send, recv) = h3::quic::BidiStream::<Bytes>::split(inner);
@@ -813,7 +784,9 @@ enum R2oQuicHttp3StallEnd {
     OneWay,
 }
 
-/// Проверяет в тестах рост числа байтов после достижения порога пакетов.
+/// Хранит порог пакетов и рост байтов целевого QUIC-потока для freshness
+/// проверки `d2k_qbudget_ok`. Production budget_quic использует
+/// `R2oQuicBudgetDriver`; этот helper оставлен только для unit-тестов.
 #[cfg(test)]
 struct R2oQuicHttp3Budget {
     need: u64,
@@ -1273,17 +1246,16 @@ pub async fn r2o_quic_http3_measure_with_max_duration(
     budget_packets: u32,
     max_duration: Duration,
 ) -> R2oQuicHttp3Result {
-    drop(roots);
     r2o_quic_http3_measure_with_wire_len_and_max_duration(
         socket,
         server,
         server_name,
         path,
         timeout,
+        roots,
         budget_packets,
         None,
         Some(max_duration),
-        false,
         false,
     )
     .await
@@ -1312,29 +1284,6 @@ pub async fn r2o_quic_http3_get_with_max_duration(
     .await
 }
 
-/// Установить новый HTTP/3 сеанс с проверкой доверия к сертификату сервера.
-pub async fn verify_direct_http3(
-    socket: UdpSocket,
-    server: SocketAddr,
-    server_name: &str,
-    path: &str,
-    timeout: Duration,
-) -> R2oQuicHttp3Result {
-    r2o_quic_http3_measure_with_wire_len_and_max_duration(
-        socket,
-        server,
-        server_name,
-        path,
-        timeout,
-        0,
-        None,
-        Some(timeout),
-        false,
-        true,
-    )
-    .await
-}
-
 /// Выполнить короткий контрольный GET с бюджетом коробки, не повторяя запрос.
 pub async fn r2o_quic_http3_short_control_get_with_max_duration(
     socket: UdpSocket,
@@ -1345,18 +1294,17 @@ pub async fn r2o_quic_http3_short_control_get_with_max_duration(
     roots: RootCertStore,
     max_duration: Duration,
 ) -> R2oQuicHttp3Result {
-    drop(roots);
     r2o_quic_http3_measure_with_wire_len_and_max_duration(
         socket,
         server,
         server_name,
         path,
         timeout,
+        roots,
         0,
         None,
         Some(max_duration),
         true,
-        false,
     )
     .await
 }
@@ -1372,17 +1320,16 @@ pub async fn r2o_quic_http3_measure_with_wire_len(
     budget_packets: u32,
     wire_len: Option<usize>,
 ) -> R2oQuicHttp3Result {
-    drop(roots);
     r2o_quic_http3_measure_with_wire_len_and_max_duration(
         socket,
         server,
         server_name,
         path,
         timeout,
+        roots,
         budget_packets,
         wire_len,
         None,
-        false,
         false,
     )
     .await
@@ -1394,11 +1341,11 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     server_name: &str,
     path: &str,
     timeout: Duration,
+    roots: RootCertStore,
     budget_packets: u32,
     wire_len: Option<usize>,
     max_duration: Option<Duration>,
     track_one_shot_budget: bool,
-    require_trusted_certificate: bool,
 ) -> R2oQuicHttp3Result {
     let deadline = max_duration.map(|duration| tokio::time::Instant::now() + duration);
     let repeated = budget_packets > 0;
@@ -1424,7 +1371,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         state.error = Some("путь HTTP/3 должен быть абсолютным".into());
         return state.clone();
     }
-    if rustls::pki_types::ServerName::try_from(server_name).is_err() {
+    if rustls::pki_types::ServerName::try_from(server_name.to_owned()).is_err() {
         let mut state = result.lock().unwrap();
         state.error = Some("имя HTTP/3-узла недопустимо для TLS".into());
         return state.clone();
@@ -1445,14 +1392,13 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             return result.lock().unwrap().clone();
         }
     };
-    let builder = if require_trusted_certificate {
-        builder.with_root_certificates(crate::dns_health::dns_roots())
-    } else {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-    };
-    let mut tls = builder.with_no_client_auth();
+    let mut tls = builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    // C `d2k_qc_connect` не рвёт рукопожатие при чужом имени сертификата:
+    // webpki-цепочка здесь не проверяется, `peer_name` — наблюдение зонда.
+    let _ = roots;
     tls.alpn_protocols = vec![b"h3".to_vec()];
     tls.r2o_client_hello_wire_len = wire_len;
     let crypto = match quinn::crypto::rustls::QuicClientConfig::try_from(tls) {
@@ -1513,13 +1459,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             return result.lock().unwrap().clone();
         }
     };
-    {
-        let mut state = result.lock().unwrap();
-        state.handshake_confirmed = true;
-        if require_trusted_certificate {
-            state.peer_name = 1;
-        }
-    }
+    result.lock().unwrap().handshake_confirmed = true;
 
     let app_bytes = Arc::new(Mutex::new(R2oQuicHttp3AppState::default()));
     let h3_connection = R2oQuicHttp3CountedConnection {
@@ -1543,7 +1483,8 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         Err(_) => {
             let mut state = result.lock().unwrap();
             state.error = Some("истёк срок настройки HTTP/3".into());
-            // Считаем первую попытку HTTP/3, если QUIC-соединение ещё открыто.
+            // D2O counts the first GET attempt after QUIC connects even when
+            // H3 setup cannot obtain its control stream; keep Quinn's stream limit.
             if connection.close_reason().is_none() {
                 state.requests = 1;
             }
@@ -1578,15 +1519,16 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     let mut total_body_bytes = 0_u64;
     let mut status = 0_u16;
     let mut requests = 0_u32;
-    let mut completed_successful_response = false;
     let mut last_response_complete = false;
     let mut last_complete_response_app_bytes = 0_u64;
     let mut failed_repeat_app_bytes = 0_u64;
-    // У короткой контрольной пробы свой бюджет без повторного запроса.
+    let mut last_progress_at = tokio::time::Instant::now();
+    let mut last_app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
+    // A one-shot default-budget check is reserved for the short-control probe.
     let mut budget_driver = R2oQuicBudgetDriver::r2o_new(budget_packets);
     let mut stall = R2oQuicHttp3Stall::r2o_initialize(
         connection.rtt(),
-        r2o_quic_http3_app_bytes_load(&app_bytes),
+        last_app_progress,
         r2o_quic_http3_wire_bytes(&connection),
     );
     let mut stall_end = None;
@@ -1621,7 +1563,6 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         }
         let requests_before_attempt = requests;
         let request_app_bytes_start = r2o_quic_http3_app_bytes_load(&app_bytes);
-        let request_body_bytes_start = total_body_bytes;
         let request_result = tokio::time::timeout(request_timeout, async {
             status = 0;
             result.lock().unwrap().status = status;
@@ -1658,8 +1599,8 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                 datagrams_before = r2o_quic_http3_datagrams(&connection);
             }
 
-            let expected_body_bytes = loop {
-                let response = r2o_quic_http3_wait_with_stall(
+            loop {
+                let response_status = r2o_quic_http3_wait_with_stall(
                     &connection,
                     &mut stall,
                     &app_bytes,
@@ -1678,14 +1619,14 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         }
                     }
                 })?
-                .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?;
-                let response_status = response.status().as_u16();
-                if (100..200).contains(&response_status) && response_status != 101 {
-                    continue;
+                .map_err(|error| format!("заголовки HTTP/3-ответа не получены: {error}"))?
+                .status()
+                .as_u16();
+                if status == 0 {
+                    status = response_status;
+                    result.lock().unwrap().status = status;
                 }
-                status = response_status;
-                result.lock().unwrap().status = status;
-                if status == 451 || repeated && !r2o_http3_success_status(status) {
+                if status == 451 {
                     return Ok::<bool, String>(false);
                 }
                 if budget_active {
@@ -1713,10 +1654,15 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         _ => {}
                     }
                 }
+                let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
+                let now = tokio::time::Instant::now();
+                if app_progress > last_app_progress {
+                    last_app_progress = app_progress;
+                    last_progress_at = now;
+                }
                 if budget_active {
                     let packets =
                         r2o_quic_http3_datagrams(&connection).saturating_sub(datagrams_before);
-                    let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
                     let decision = {
                         let mut state = result.lock().unwrap();
                         r2o_quic_budget_observe(
@@ -1740,17 +1686,10 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         _ => {}
                     }
                 }
-                let expected = response
-                    .headers()
-                    .get(http::header::CONTENT_LENGTH)
-                    .map(|value| {
-                        value
-                            .to_str()
-                            .ok()
-                            .and_then(|value| value.parse::<u64>().ok())
-                    });
-                break expected;
-            };
+                if response_status == 101 || !(100..200).contains(&response_status) {
+                    break;
+                }
+            }
             loop {
                 let received = r2o_quic_http3_wait_with_stall(
                     &connection,
@@ -1773,12 +1712,18 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                 })?;
                 match received {
                     Ok(Some(chunk)) => {
-                        total_body_bytes =
-                            total_body_bytes.saturating_add(chunk.remaining() as u64);
+                        let length = chunk.remaining() as u64;
+                        total_body_bytes = total_body_bytes.saturating_add(length);
+
+                        let now = tokio::time::Instant::now();
+                        let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
+                        let packets =
+                            r2o_quic_http3_datagrams(&connection).saturating_sub(datagrams_before);
+                        if app_progress > last_app_progress {
+                            last_app_progress = app_progress;
+                            last_progress_at = now;
+                        }
                         if budget_active {
-                            let packets = r2o_quic_http3_datagrams(&connection)
-                                .saturating_sub(datagrams_before);
-                            let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
                             let decision = {
                                 let mut state = result.lock().unwrap();
                                 r2o_quic_budget_observe(
@@ -1790,7 +1735,15 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                                 )
                             };
                             match decision {
-                                R2oQuicBudgetDecision::Passed => return Ok(false),
+                                R2oQuicBudgetDecision::Passed => {
+                                    let mut state = result.lock().unwrap();
+                                    state.body_bytes = total_body_bytes;
+                                    state.app_bytes = app_progress;
+                                    state.current_app_bytes =
+                                        r2o_quic_http3_app_current_bytes(&app_bytes);
+                                    state.datagrams = packets;
+                                    return Ok(false);
+                                }
                                 R2oQuicBudgetDecision::Cut => {
                                     return Err("сервер замолчал посреди тела HTTP/3".to_owned());
                                 }
@@ -1803,6 +1756,13 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                                 _ => {}
                             }
                         }
+                        let mut state = result.lock().unwrap();
+                        state.body_bytes = total_body_bytes;
+                        state.app_bytes = app_progress;
+                        state.current_app_bytes = r2o_quic_http3_app_current_bytes(&app_bytes);
+                        state.datagrams = packets;
+                        state.budget_passed =
+                            budget_driver.r2o_result().budget == R2oQuicBudgetOutcome::Passed;
                     }
                     Ok(None) => {
                         if stream
@@ -1813,19 +1773,15 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                         {
                             continue;
                         }
-                        let body_bytes = total_body_bytes.saturating_sub(request_body_bytes_start);
-                        // FIN завершает поток. Для прикладного подтверждения
-                        // тело также должно совпасть с заявленной длиной.
-                        if r2o_http3_success_status(status)
-                            && expected_body_bytes
-                                .is_none_or(|expected| expected == Some(body_bytes))
-                        {
-                            completed_successful_response = true;
+                        let now = tokio::time::Instant::now();
+                        let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
+                        if app_progress > last_app_progress {
+                            last_app_progress = app_progress;
+                            last_progress_at = now;
                         }
                         if budget_active {
                             let packets = r2o_quic_http3_datagrams(&connection)
                                 .saturating_sub(datagrams_before);
-                            let app_progress = r2o_quic_http3_app_bytes_load(&app_bytes);
                             let decision = {
                                 let mut state = result.lock().unwrap();
                                 r2o_quic_budget_observe(
@@ -1837,7 +1793,15 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
                                 )
                             };
                             match decision {
-                                R2oQuicBudgetDecision::Passed => return Ok(false),
+                                R2oQuicBudgetDecision::Passed => {
+                                    let mut state = result.lock().unwrap();
+                                    state.body_bytes = total_body_bytes;
+                                    state.app_bytes = app_progress;
+                                    state.current_app_bytes =
+                                        r2o_quic_http3_app_current_bytes(&app_bytes);
+                                    state.datagrams = packets;
+                                    return Ok(false);
+                                }
                                 R2oQuicBudgetDecision::Cut => {
                                     return Err(
                                         "сервер замолчал на завершении тела HTTP/3".to_owned()
@@ -1938,7 +1902,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
 
         if !repeated
             || budget_driver.r2o_result().budget == R2oQuicBudgetOutcome::Passed
-            || !r2o_http3_success_status(status)
+            || status == 451
             || !last_response_complete
         {
             break;
@@ -1953,7 +1917,6 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     {
         let mut state = result.lock().unwrap();
         state.requests = requests;
-        state.body_bytes = total_body_bytes;
         state.app_bytes =
             r2o_quic_http3_app_bytes_load(&app_bytes).saturating_add(failed_repeat_app_bytes);
         state.current_app_bytes = r2o_quic_http3_app_current_bytes(&app_bytes);
@@ -1962,7 +1925,6 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         state.budget = budget_result.budget;
         state.complete =
             !repeated && last_response_complete && app_complete && !state.r2o_quic_stalled;
-        state.completed_successful_response = completed_successful_response;
         state.r2o_ping_probes = stall.probes_sent;
         state.r2o_ping_acks = stall.probes_acked;
     }
@@ -2022,45 +1984,39 @@ async fn r2o_quic_http3_wait_with_stall<F: Future>(
     future: F,
 ) -> Result<F::Output, R2oQuicHttp3StallEnd> {
     tokio::pin!(future);
-    let mut interval = None;
-    poll_fn(|cx| {
-        loop {
-            if let Poll::Ready(output) = future.as_mut().poll(cx) {
-                return Poll::Ready(Ok(output));
-            }
-            let tick = interval.get_or_insert_with(|| {
-                let period = Duration::from_millis(200);
-                let mut tick =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                tick
-            });
-            if tick.poll_tick(cx).is_pending() {
-                return Poll::Pending;
-            }
-            let action = stall.r2o_step(
-                tokio::time::Instant::now(),
-                r2o_quic_http3_app_bytes_load(app_bytes),
-                r2o_quic_http3_wire_bytes(connection),
-                connection.r2o_largest_acked_packet_number(),
-            );
-            match action {
-                R2oQuicHttp3StallAction::Continue => {}
-                R2oQuicHttp3StallAction::Probe => {
-                    if let Some(packet_number) = connection.r2o_ping() {
-                        stall.r2o_sent(packet_number);
+    let period = Duration::from_millis(200);
+    // Уже готовые данные можно прочитать до первой проверки зависания.
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            output = &mut future => return Ok(output),
+            _ = interval.tick() => {
+                let now = tokio::time::Instant::now();
+                let progress = r2o_quic_http3_app_bytes_load(app_bytes);
+                let action = stall.r2o_step(
+                    now,
+                    progress,
+                    r2o_quic_http3_wire_bytes(connection),
+                    connection.r2o_largest_acked_packet_number(),
+                );
+                match action {
+                    R2oQuicHttp3StallAction::Continue => {}
+                    R2oQuicHttp3StallAction::Probe => {
+                        if let Some(packet_number) = connection.r2o_ping() {
+                            stall.r2o_sent(packet_number);
+                        }
                     }
-                }
-                R2oQuicHttp3StallAction::Stalled => {
-                    return Poll::Ready(Err(R2oQuicHttp3StallEnd::Stalled));
-                }
-                R2oQuicHttp3StallAction::OneWay => {
-                    return Poll::Ready(Err(R2oQuicHttp3StallEnd::OneWay));
+                    R2oQuicHttp3StallAction::Stalled => {
+                        return Err(R2oQuicHttp3StallEnd::Stalled);
+                    }
+                    R2oQuicHttp3StallAction::OneWay => {
+                        return Err(R2oQuicHttp3StallEnd::OneWay);
+                    }
                 }
             }
         }
-    })
-    .await
+    }
 }
 
 #[cfg(test)]
@@ -2079,8 +2035,8 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
-    /// Выгружает байты и признак полноты текущего потока после сброса.
-    /// Кумулятивный счётчик сохраняет данные предыдущих потоков.
+    /// C/Rust differential: `d2k_qc_app_progress` — байты и complete
+    /// ТЕКУЩЕГО потока после reset, при сохранении кумулятивного total.
     #[test]
     fn qc_app_progress_matches_c() {
         let Some(path) = std::env::var_os("R2O_QC_APP_PROGRESS_OUTPUT") else {
@@ -2185,7 +2141,8 @@ mod tests {
         r2o_quic_http3_app_add(&app_bytes, 10, 5, true);
         assert_eq!(r2o_quic_http3_app_bytes_load(&app_bytes), 15);
         assert!(r2o_quic_http3_app_complete(&app_bytes));
-        // Новый поток сбрасывает отрезки, сохраняя общую сумму байтов.
+        // Новый клиентский поток: C `d2k_qw_ranges_reset`, сумма прежних
+        // потоков остаётся в total.
         r2o_quic_http3_app_reset(&app_bytes);
         assert_eq!(r2o_quic_http3_app_bytes_load(&app_bytes), 15);
         assert!(!r2o_quic_http3_app_complete(&app_bytes));
@@ -2784,7 +2741,7 @@ mod tests {
     }
 
     #[test]
-    fn r2o_quic_бюджет_может_пройти_по_заголовкам_следующего_потока() {
+    fn r2o_quic_бюджет_может_пройти_по_заголовкам_следующего_потока_как_d2o() {
         let start = Instant::now() + Duration::from_millis(10);
         let mut budget = R2oQuicHttp3Budget::r2o_initialize(1);
 

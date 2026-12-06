@@ -1,4 +1,4 @@
-use crate::flow_capacity::{R2oFlowCapacity, push_flow_event};
+use crate::flow_capacity::R2oFlowCapacity;
 use crate::netlink::{
     R2O_NF_INET_LOCAL_IN, R2O_NF_INET_LOCAL_OUT, R2O_NF_INET_POST_ROUTING, R2O_NF_INET_PRE_ROUTING,
 };
@@ -63,7 +63,8 @@ impl R2oUdpFlowKey {
 }
 
 struct StunFlow {
-    client_is_low: bool,
+    client: Endpoint,
+    server: Endpoint,
     transaction_id: [u8; STUN_TRANSACTION_ID_LEN],
     exchange_told: bool,
     proof_told: bool,
@@ -119,18 +120,8 @@ struct FlowState {
 }
 
 fn flow_endpoints_from_packet(packet: &[u8]) -> Option<(Endpoint, Endpoint)> {
-    let (source, destination, _) =
-        flow_endpoints_with_fragment(packet, PacketView::parse(packet)?)?;
-    Some((source, destination))
-}
-
-fn flow_endpoints_with_fragment(
-    packet: &[u8],
-    view: PacketView,
-) -> Option<(Endpoint, Endpoint, bool)> {
-    if view.protocol != 17 || view.fragment & 0x1fff != 0 {
-        return None;
-    }
+    let view = PacketView::parse(packet)
+        .filter(|view| view.protocol == 17 && view.fragment & 0x1fff == 0)?;
     let udp = packet.get(view.l4_offset..view.total_len)?;
     if udp.len() < 8 {
         return None;
@@ -144,7 +135,6 @@ fn flow_endpoints_with_fragment(
             address: view.dst,
             port: u16::from_be_bytes([udp[2], udp[3]]),
         },
-        view.fragment & 0x3fff != 0,
     ))
 }
 
@@ -163,7 +153,6 @@ pub struct R2oUdpTableStats {
 /// Ограниченное состояние всех корректных UDP-кортежей datapath.
 pub struct R2oUdpSessions {
     flows: HashMap<R2oUdpFlowKey, FlowState>,
-
     raw_generation: u64,
     udp_exchange_events: VecDeque<R2oUdpExchangeEvent>,
     flow_capacity: R2oFlowCapacity,
@@ -193,14 +182,13 @@ impl R2oUdpSessions {
     /// Создать таблицу UDP-потоков заданного размера с проверкой выделения памяти.
     pub fn with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
         let mut flows = HashMap::new();
-        flows.try_reserve(crate::flow_capacity::initial_flow_reservation(
-            flow_capacity.limit(),
-        ))?;
+        flows.try_reserve(flow_capacity.slots())?;
+        let mut udp_exchange_events = VecDeque::new();
+        udp_exchange_events.try_reserve(flow_capacity.limit())?;
         Ok(Self {
             flows,
-
             raw_generation: 0,
-            udp_exchange_events: VecDeque::new(),
+            udp_exchange_events,
             flow_capacity,
             refusals: 0,
             applied: 0,
@@ -228,8 +216,7 @@ impl R2oUdpSessions {
         now: Instant,
         hook: Option<u8>,
     ) -> bool {
-        self.r2o_observe_udp_at_hook(packet, now, hook, false)
-            .unwrap_or(false)
+        self.r2o_observe_packet_mode(packet, now, hook, false)
     }
 
     /// Обновить поток зонда без учёта в пользовательской статистике UDP.
@@ -239,53 +226,42 @@ impl R2oUdpSessions {
         now: Instant,
         hook: Option<u8>,
     ) -> bool {
-        self.r2o_observe_udp_at_hook(packet, now, hook, true)
-            .unwrap_or(false)
+        self.r2o_observe_packet_mode(packet, now, hook, true)
     }
 
-    /// Для распознанного UDP вернуть результат допуска. Пакеты вне UDP
-    /// и пакеты без разбираемого IP-заголовка возвращают `None`.
-    pub fn r2o_observe_udp_at_hook(
+    fn r2o_observe_packet_mode(
         &mut self,
         packet: &[u8],
         now: Instant,
         hook: Option<u8>,
         controller_probe: bool,
-    ) -> Option<bool> {
-        let view = PacketView::parse(packet).filter(|view| view.protocol == 17)?;
-        let Some((source, destination, fragmented)) = flow_endpoints_with_fragment(packet, view)
-        else {
-            return Some(false);
+    ) -> bool {
+        let Some(key) = flow_key_from_packet(packet) else {
+            return false;
         };
-        let key = R2oUdpFlowKey::new(source, destination);
-        let direction = |known| {
-            if fragmented {
-                (false, known)
-            } else {
-                udp_direction(source, destination, source == key.low, hook, known)
-            }
-        };
+        let r2o_known_client_is_low = self
+            .flows
+            .get(&key)
+            .and_then(|r2o_flow| r2o_flow.r2o_client_is_low);
+        let (r2o_client_packet, r2o_client_is_low) =
+            r2o_udp_packet_direction(packet, key, hook, r2o_known_client_is_low)
+                .unwrap_or((false, r2o_known_client_is_low));
 
         if let Some(flow) = self.flows.get_mut(&key) {
-            let (r2o_client_packet, r2o_client_is_low) = direction(flow.r2o_client_is_low);
             flow.last_seen = now;
             flow.controller_probe |= controller_probe;
             flow.r2o_client_is_low = r2o_client_is_low;
             if r2o_client_packet {
                 flow.r2o_client_packets_seen = flow.r2o_client_packets_seen.saturating_add(1);
             }
-            return Some(true);
+            return true;
         }
-        let limit = self.flow_capacity.limit();
-        if self.flows.len() >= limit
-            || !crate::flow_capacity::try_grow_flow_table(&mut self.flows, limit)
-        {
+        if self.flows.len() >= self.flow_capacity.limit() {
             if !controller_probe {
                 self.refusals = self.refusals.saturating_add(1);
             }
-            return Some(false);
+            return false;
         }
-        let (r2o_client_packet, r2o_client_is_low) = direction(None);
         self.raw_generation = self.raw_generation.wrapping_add(1).max(1);
         self.flows.insert(
             key,
@@ -306,7 +282,7 @@ impl R2oUdpSessions {
                 stun: None,
             },
         );
-        Some(true)
+        true
     }
 
     pub fn raw_context(&self, packet: &[u8]) -> Option<crate::raw_discovery::RawUdpContext> {
@@ -350,6 +326,16 @@ impl R2oUdpSessions {
         let Some(payload) = packet.get(payload_range) else {
             return;
         };
+        let key = R2oUdpFlowKey::new(
+            Endpoint {
+                address: view.src,
+                port: u16::from_be_bytes([udp[0], udp[1]]),
+            },
+            Endpoint {
+                address: view.dst,
+                port: u16::from_be_bytes([udp[2], udp[3]]),
+            },
+        );
         let source = Endpoint {
             address: view.src,
             port: u16::from_be_bytes([udp[0], udp[1]]),
@@ -358,23 +344,14 @@ impl R2oUdpSessions {
             address: view.dst,
             port: u16::from_be_bytes([udp[2], udp[3]]),
         };
-        let key = R2oUdpFlowKey::new(source, destination);
-        let source_is_low = source == key.low;
         // C `handle_udp` доказывает клиентскую сторону крючком ЛИБО уже
         // известным направлением потока (`fl->dir_known`), а не только
         // OUTPUT/POSTROUTING. На FORWARD запрос голоса приходит после того,
         // как направление установлено другим пакетом, и STUN-транзакция
         // обязана сохраниться так же, как на POSTROUTING.
         let known_client_is_low = self.flows.get(&key).and_then(|flow| flow.r2o_client_is_low);
-        let client_packet = view.fragment & 0x3fff == 0
-            && udp_direction(
-                source,
-                destination,
-                source_is_low,
-                hook,
-                known_client_is_low,
-            )
-            .0;
+        let (client_packet, _) = r2o_udp_packet_direction(packet, key, hook, known_client_is_low)
+            .unwrap_or((false, known_client_is_low));
 
         let Some(flow) = self.flows.get_mut(&key) else {
             return;
@@ -387,13 +364,15 @@ impl R2oUdpSessions {
                 return;
             };
             let stun = flow.stun.get_or_insert_with(|| StunFlow {
-                client_is_low: source_is_low,
+                client: source,
+                server: destination,
                 transaction_id,
                 exchange_told: false,
                 proof_told: false,
                 address_attempts: None,
             });
-            if source_is_low != stun.client_is_low
+            if source != stun.client
+                || destination != stun.server
                 || (view.family == 4
                     && r2o_core::stun::is_discord_voice_request(payload, destination.port))
             {
@@ -427,7 +406,10 @@ impl R2oUdpSessions {
         let Some(stun) = flow.stun.as_mut() else {
             return;
         };
-        if source_is_low == stun.client_is_low {
+        if source == stun.client && destination == stun.server {
+            return;
+        }
+        if source != stun.server || destination != stun.client {
             return;
         }
 
@@ -445,37 +427,33 @@ impl R2oUdpSessions {
         }
 
         let proof_matches = r2o_core::stun::is_binding_response_for(payload, &stun.transaction_id);
-        let code = if proof_matches && !stun.proof_told {
+        if proof_matches && !stun.proof_told {
             stun.proof_told = true;
-            R2O_UDP_PROOF_STUN
+            stun.exchange_told = true;
+            self.exchanges = self.exchanges.saturating_add(1);
+            if self.udp_exchange_events.len() < self.flow_capacity.limit() {
+                self.udp_exchange_events.push_back(R2oUdpExchangeEvent {
+                    key: key.wire_key(),
+                    code: R2O_UDP_PROOF_STUN,
+                    num: payload.len().min(u32::MAX as usize) as u32,
+                });
+            }
         } else if !stun.exchange_told {
-            R2O_UDP_PROOF_NONE
-        } else {
-            return;
-        };
-        stun.exchange_told = true;
-        self.exchanges = self.exchanges.saturating_add(1);
-        push_flow_event(
-            &mut self.udp_exchange_events,
-            R2oUdpExchangeEvent {
-                key: key.wire_key(),
-                code,
-                num: payload.len().min(u32::MAX as usize) as u32,
-                direct_quic_client_is_low: None,
-            },
-            self.flow_capacity.limit(),
-        );
+            stun.exchange_told = true;
+            self.exchanges = self.exchanges.saturating_add(1);
+            if self.udp_exchange_events.len() < self.flow_capacity.limit() {
+                self.udp_exchange_events.push_back(R2oUdpExchangeEvent {
+                    key: key.wire_key(),
+                    code: R2O_UDP_PROOF_NONE,
+                    num: payload.len().min(u32::MAX as usize) as u32,
+                });
+            }
+        }
     }
 
     /// Забрать накопленные события UDP-обмена и STUN-подтверждения.
     pub fn r2o_take_udp_exchange_events(&mut self) -> Vec<R2oUdpExchangeEvent> {
-        self.drain_udp_exchange_events().collect()
-    }
-
-    pub fn drain_udp_exchange_events(
-        &mut self,
-    ) -> impl ExactSizeIterator<Item = R2oUdpExchangeEvent> + '_ {
-        self.udp_exchange_events.drain(..)
+        self.udp_exchange_events.drain(..).collect()
     }
 
     fn address_stun_attempt(&self, packet: &[u8]) -> Option<&StunAttempt> {
@@ -546,7 +524,7 @@ impl R2oUdpSessions {
                 .any(|attempt| attempt.needs_measurement(now))
                 && send(&R2oUdpSuspectEvent {
                     key: key.wire_key(),
-                    client_is_low: stun.client_is_low,
+                    client_is_low: stun.client == key.low,
                     planned: flow.plan_applied,
                 })
             {
@@ -865,7 +843,6 @@ impl R2oUdpSessions {
         self.flows.retain(|_, flow| {
             !(now >= flow.last_seen && now.duration_since(flow.last_seen) >= idle_timeout)
         });
-        crate::flow_capacity::release_sparse_flow_table(&mut self.flows);
         before - self.flows.len()
     }
 
@@ -892,37 +869,43 @@ fn r2o_udp_packet_direction(
     hook: Option<u8>,
     r2o_known_client_is_low: Option<bool>,
 ) -> Option<(bool, Option<bool>)> {
-    let (source, destination, fragmented) =
-        flow_endpoints_with_fragment(packet, PacketView::parse(packet)?)?;
-    (!fragmented).then(|| {
-        udp_direction(
-            source,
-            destination,
-            source == key.low,
-            hook,
-            r2o_known_client_is_low,
-        )
-    })
-}
-
-fn udp_direction(
-    source: Endpoint,
-    destination: Endpoint,
-    source_is_low: bool,
-    hook: Option<u8>,
-    known_client_is_low: Option<bool>,
-) -> (bool, Option<bool>) {
+    let Some(view) =
+        PacketView::parse(packet).filter(|view| view.protocol == 17 && view.fragment & 0x3fff == 0)
+    else {
+        return None;
+    };
+    let Some(udp) = packet.get(view.l4_offset..view.total_len) else {
+        return None;
+    };
+    if udp.len() < 8 {
+        return None;
+    }
+    let r2o_source = Endpoint {
+        address: view.src,
+        port: u16::from_be_bytes([udp[0], udp[1]]),
+    };
+    let r2o_source_is_low = r2o_source == key.low;
+    let source_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
     match hook {
-        Some(R2O_NF_INET_LOCAL_OUT | R2O_NF_INET_POST_ROUTING) => (true, Some(source_is_low)),
-        Some(R2O_NF_INET_LOCAL_IN | R2O_NF_INET_PRE_ROUTING) => (false, known_client_is_low),
-        _ if let Some(client_is_low) = known_client_is_low => {
-            (source_is_low == client_is_low, Some(client_is_low))
+        Some(R2O_NF_INET_LOCAL_OUT | R2O_NF_INET_POST_ROUTING) => {
+            Some((true, Some(r2o_source_is_low)))
         }
+        Some(R2O_NF_INET_LOCAL_IN | R2O_NF_INET_PRE_ROUTING) => {
+            Some((false, r2o_known_client_is_low))
+        }
+        _ if let Some(r2o_client_is_low) = r2o_known_client_is_low => Some((
+            r2o_source_is_low == r2o_client_is_low,
+            Some(r2o_client_is_low),
+        )),
         // FORWARD видит обе стороны транзитного потока; без сохранённого
         // направления QUIC-клиента используем донорский резерв по порту 443.
         _ => {
-            let from_client = destination.port == 443 && source.port != 443;
-            (from_client, from_client.then_some(source_is_low))
+            let r2o_from_client = destination_port == 443 && source_port != 443;
+            Some((
+                r2o_from_client,
+                r2o_from_client.then_some(r2o_source_is_low),
+            ))
         }
     }
 }
@@ -948,23 +931,6 @@ mod tests {
         packet[22..24].copy_from_slice(&443_u16.to_be_bytes());
         packet[24..26].copy_from_slice(&8_u16.to_be_bytes());
         packet
-    }
-
-    #[test]
-    fn first_ip_fragment_preserves_udp_flow_without_learning_direction() {
-        let mut packet = r2o_udp_packet(40_000);
-        packet[6] = 0x20;
-        let key = super::flow_key_from_packet(&packet).unwrap();
-        let now = Instant::now();
-        let mut sessions = R2oUdpSessions::new().unwrap();
-        assert!(sessions.r2o_observe_packet_at_hook(&packet, now, Some(R2O_NF_INET_LOCAL_OUT)));
-        assert_eq!(sessions.flows[&key].r2o_client_is_low, None);
-        assert_eq!(sessions.flows[&key].r2o_client_packets_seen, 0);
-
-        packet[6] = 0;
-        assert!(sessions.r2o_observe_packet_at_hook(&packet, now, Some(R2O_NF_INET_LOCAL_OUT)));
-        assert!(sessions.flows[&key].r2o_client_is_low.is_some());
-        assert_eq!(sessions.flows[&key].r2o_client_packets_seen, 1);
     }
 
     fn r2o_stun_packet(

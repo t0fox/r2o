@@ -1,6 +1,5 @@
 //! Сопоставление меток маршрутизации и выходных интерфейсов для потоков R2O.
 
-use crate::flow_capacity::release_sparse_flow_table;
 use r2o_core::addr::Address;
 use std::collections::HashMap;
 use std::convert::TryInto;
@@ -61,7 +60,7 @@ const R2O_LOOKUP_BUFFER: usize = 8192;
 const R2O_DUMP_ROUNDS: usize = 4096;
 const R2O_DUMP_BUFFER: usize = 32768;
 
-/// Состояние чтения правил или маршрутов IPv4 либо IPv6.
+/// C `routes_refresh` (`d2kd.c:302-370`): состояние одной из четырёх частей.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum R2oRoutePartStatus {
     /// Часть не прочитана; прежнее значение сохраняется.
@@ -85,7 +84,7 @@ pub struct R2oRouteRefreshStatus {
     /// 2 — маршрут без интерфейса (только проверка метки).
     pub v4_route: R2oRoutePartStatus,
     pub v6_route: R2oRoutePartStatus,
-    /// Первая ошибка чтения при обновлении.
+    /// Первый текст ошибки, как C `d2k_routemark_load`.
     pub first_error: Option<String>,
     /// Все четыре части (правила/маршруты v4/v6) упали.
     pub all_failed: bool,
@@ -100,7 +99,7 @@ pub enum R2oRoutesPart {
     RouteV6,
 }
 
-/// Изменения, обнаруженные при обновлении правил и маршрутов.
+/// События C `routes_refresh`; текст с префиксом `d2kd:` формирует `main.rs`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum R2oRoutesChange {
     RefreshFailed {
@@ -228,7 +227,7 @@ impl R2oRoutesRefreshLog {
     }
 }
 
-/// Краткое описание выходных интерфейсов сырой посылки.
+/// C `describe_oifs` (`d2kd.c:282-294`): точный текст выхода сырой посылки.
 pub fn r2o_describe_oifs(oifs: &[u32], read: bool, cap: usize) -> String {
     if cap == 0 {
         return String::new();
@@ -263,7 +262,7 @@ fn r2o_interface_name(ifindex: u32) -> Option<String> {
     )
 }
 
-/// Текст события обновления маршрутов без префикса журнала.
+/// C-текст события `routes_refresh` без префикса `d2kd:`/`r2o-datapath:`.
 ///
 /// `Changed` возвращает `None`: его строку собирает `r2o_routes_quiet_line`
 /// после `describe_oifs`/`r2o_describe_rules`.
@@ -496,9 +495,10 @@ impl R2oRouteGate {
     }
     /// Сохраняет успешно прочитанный набор правил конкретного семейства.
     ///
-    /// Возвращает `true`, если изменилось число правил или хотя бы одна
-    /// тройка метки, маски и семейства. При отсутствии чтения (`None`)
-    /// правила этого семейства сравниваются как пустой список.
+    /// Возвращает C `d2k_routemark_set.changed`: изменились ли длина или
+    /// тройки mark/mask/family. Отсутствие чтения (`None`) не считается
+    /// изменением само по себе — как и в C, где `changed` сравнивает только
+    /// `n` и содержимое.
     pub fn r2o_set_rules(&mut self, family: R2oRouteFamily, mut rules: Vec<R2oFwSelector>) -> bool {
         rules.retain(|rule| rule.family == family);
         for rule in &mut rules {
@@ -526,8 +526,9 @@ impl R2oRouteGate {
 
     /// Задаёт устройства маршрута по умолчанию; `None` означает, что чтение неизвестно.
     ///
-    /// Для `None` сообщает, были ли интерфейсы прочитаны ранее. Для `Some`
-    /// сравнивает новый список после удаления повторов с прежним.
+    /// Возвращает C `d2k_routemark_set_oifs/clear_oifs.changed`: для `None`
+    /// это факт наличия прежнего чтения, для `Some` — отличие после
+    /// дедупликации от прежнего списка.
     pub fn r2o_set_default_ifindices(
         &mut self,
         family: R2oRouteFamily,
@@ -1138,7 +1139,7 @@ impl R2oRouteMonitor {
     ) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
-        // После ошибки закрываем сокет вместе с непрочитанным остатком дампа.
+        // Как d2k_routemark_load: после ошибки закрываем сокет вместе с хвостом дампа.
         let fd = match self.request_socket.take() {
             Some(fd) => fd,
             None => Self::r2o_open_request_socket()?,
@@ -1259,13 +1260,17 @@ impl R2oRouteFlowKey {
 pub struct R2oRoutedFlows {
     flows: HashMap<R2oRouteFlowKey, Instant>,
     next_expire: Instant,
-    /// Кумулятивное число впервые помеченных потоков.
+    /// C `s->routed_flows`: кумулятивное число впервые помеченных потоков.
     routed_flows: u64,
 }
 
 impl Default for R2oRoutedFlows {
     fn default() -> Self {
-        Self::new_passive()
+        Self {
+            flows: HashMap::with_capacity(R2O_ROUTE_FLOW_CAPACITY),
+            next_expire: Instant::now(),
+            routed_flows: 0,
+        }
     }
 }
 
@@ -1292,10 +1297,6 @@ impl R2oRoutedFlows {
 
     pub fn capacity(&self) -> usize {
         self.flows.capacity()
-    }
-
-    pub fn diagnostic_slot_bytes(&self) -> usize {
-        crate::diagnostic_map_slot_bytes(&self.flows)
     }
 
     pub fn r2o_forget_packet(&mut self, packet: &[u8]) {
@@ -1328,11 +1329,10 @@ impl R2oRoutedFlows {
     /// Возвращает `true`, если пакет нужно оставить ядру без обработки датапатом.
     pub fn r2o_skip_packet(&mut self, packet: &[u8], route_mark: u32, now: Instant) -> bool {
         self.r2o_expire(now);
-        if route_mark == 0 && self.flows.is_empty() {
-            return false;
-        }
-        // Для записи потока нужны TCP или UDP и порты в начале заголовка.
-        // Проверяем фрагментацию IP до разбора полного пакета.
+        // C `routed_flow`: только целый не-фрагмент TCP/UDP с 4 байтами L4.
+        // Иначе метка не делает пакет «нашим» — он идёт обычным путём.
+        // `PacketView::parse` сам отвергает фрагменты, поэтому проверяем
+        // заголовок до него.
         match packet.first().map(|first| first >> 4) {
             Some(4) if packet.len() >= 20 => {
                 if !matches!(packet[9], 6 | 17)
@@ -1390,7 +1390,6 @@ impl R2oRoutedFlows {
         self.flows.retain(|_, last_seen| {
             now.saturating_duration_since(*last_seen) <= R2O_ROUTE_FLOW_IDLE
         });
-        release_sparse_flow_table(&mut self.flows);
         self.next_expire = now + Duration::from_secs(1);
     }
 
@@ -1500,7 +1499,8 @@ fn r2o_marked_route_lookup_request(family: R2oRouteFamily, sequence: u32, mark: 
     message
 }
 
-/// Эти ответы ядра означают, что для семейства нет доступных правил.
+/// Найденное сверх `D2K_ROUTEMARK_MAX=32`
+/// усекается, а не превращается в ошибку (`routemark.c:246-261`).
 fn r2o_rules_error_is_empty_success(code: i32) -> bool {
     [-libc::EAFNOSUPPORT, -libc::EOPNOTSUPP].contains(&code)
 }
@@ -1864,7 +1864,9 @@ fn r2o_route_parse_multipath(
 }
 
 fn r2o_route_add_ifindex(ifindices: &mut Vec<u32>, ifindex: u32) {
-    // Сохраняем до 16 различных ненулевых индексов интерфейсов.
+    // C `add_oif`: ноль пропускается, дубли не хранятся, а всё сверх
+    // D2K_ROUTEMARK_OIF_MAX отбрасывается (счётчик C растёт, но копируется
+    // только 16 значений). Ошибкой это не считается.
     if ifindex != 0 && ifindices.len() < R2O_ROUTEMARK_OIF_MAX && !ifindices.contains(&ifindex) {
         ifindices.push(ifindex);
     }
@@ -2904,36 +2906,6 @@ mod tests {
             0,
             now + R2O_ROUTE_FLOW_IDLE + Duration::from_secs(1)
         ));
-    }
-
-    #[test]
-    fn r2o_таблица_маршрутов_возвращает_резерв_после_простоя() {
-        let mut flows = R2oRoutedFlows::default();
-        assert_eq!(flows.capacity(), 0);
-        let now = Instant::now();
-        let client = [192, 0, 2, 10];
-        let server = [198, 51, 100, 20];
-        for port in 50_000..50_768 {
-            let packet = r2o_test_udp(client, server, port, 443, b"q");
-            assert!(flows.r2o_skip_packet(&packet, R2O_ROUTE_OTHER_DEV, now));
-        }
-        let full = flows.capacity();
-        assert_eq!(flows.len(), 1536);
-        let reverse = r2o_test_udp(server, client, 443, 50_000, b"r");
-        assert!(flows.r2o_skip_packet(&reverse, 0, now + Duration::from_secs(8)));
-
-        let after_burst = now + R2O_ROUTE_FLOW_IDLE + Duration::from_secs(1);
-        flows.r2o_expire(after_burst);
-        assert_eq!(flows.len(), 2);
-        assert!(flows.capacity() < full);
-        let forward = r2o_test_udp(client, server, 50_000, 443, b"q");
-        assert!(flows.r2o_skip_packet(&forward, 0, after_burst));
-
-        let idle = after_burst + R2O_ROUTE_FLOW_IDLE + Duration::from_secs(1);
-        flows.r2o_expire(idle);
-        assert_eq!(flows.len(), 0);
-        assert!(!flows.r2o_skip_packet(&reverse, 0, idle));
-        assert_eq!(flows.routed_flows(), 768);
     }
 
     #[test]

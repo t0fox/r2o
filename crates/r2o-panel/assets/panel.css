@@ -1492,14 +1492,6 @@ main { min-width: 0; }
 .catalog-overview-metrics dd { grid-row: 1; font: 600 clamp(1.05rem, 2vw, 1.5rem)/1.15 var(--mono); font-variant-numeric: tabular-nums; }
 .catalog-section { margin-top: 14px; padding: 14px; }
 .catalog-section-head { align-items: baseline; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 12px; }
-.catalog-pages {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-.catalog-pages .btn { min-height: 44px; text-decoration: none; }
 .catalog-section-head [tabindex], #recipes-heading, #boxes :is(.family-card, .box-card) {
   scroll-margin-block-start: calc(var(--mast-offset) + 106px);
 }

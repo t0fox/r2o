@@ -7,7 +7,6 @@ pub mod error_text;
 pub mod h3;
 pub mod http_response;
 pub mod httpup;
-pub mod live_index;
 pub mod packet;
 pub mod plan;
 pub mod quic;

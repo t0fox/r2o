@@ -83,34 +83,6 @@ confirm_uninstall() {
     case "$answer" in y|Y|yes|YES) ;; *) echo 'удаление отменено' >&2; exit 1 ;; esac
 }
 
-abandoned_bootstrap_stage() (
-    integration_directory "$1" && integration_regular "$1/.owner" || exit 1
-    IFS=' ' read -r stage_version stage_pid stage_extra < "$1/.owner" || exit 1
-    [ "$stage_version" = R2O-INSTALL-STAGING-1 ] && [ -z "$stage_extra" ] || exit 1
-    case "$stage_pid" in ''|0*|*[!0-9]*) exit 1 ;; esac
-    ! kill -0 "$stage_pid" 2>/dev/null
-)
-
-remove_abandoned_bootstrap() (
-    # Без активного слота удаляем только каталог с подтверждёнными
-    # временными файлами прерванной первой установки.
-    set --
-    for stage_item in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
-        integration_exists "$stage_item" || continue
-        case "$stage_item" in "$ROOT"/.r2o-install.??????) ;; *) return 1 ;; esac
-        abandoned_bootstrap_stage "$stage_item" || return 1
-        set -- "$@" "$stage_item"
-    done
-    [ "$#" -gt 0 ] || return 1
-    confirm_uninstall
-    for stage_item in "$@"; do
-        abandoned_bootstrap_stage "$stage_item" && rm -rf "$stage_item" ||
-            fail 'не удалось удалить временный каталог прерванной установки'
-    done
-    rmdir "$ROOT" || fail 'в каталоге установки остались файлы'
-    echo "Временные файлы прерванной установки R2O удалены из $ROOT"
-)
-
 remove_integration_files() {
     for name in openwrt-init 001-r2o.sh r2o-firewall-fw3-include.sh S99r2o.shim; do
         destination=$(integration_destination "$name")
@@ -163,7 +135,6 @@ if integration_exists "$ROOT/release-slots"; then
     ACTIVE=$(sed -n '2p' "$ROOT/release-slots")
     case "$ACTIVE" in ''|.|..|*[!A-Za-z0-9._-]*) fail 'идентификатор активного выпуска повреждён' ;; esac
 elif ! integration_regular "$ROOT/.integration/uninstall.sh"; then
-    remove_abandoned_bootstrap && exit 0
     fail 'нет подтверждения принадлежности каталога R2O'
 fi
 

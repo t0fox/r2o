@@ -1,7 +1,7 @@
 //! HTTP/2 /api для Telegram media. По одному POST на MTProto-пакет.
 
 use std::future::poll_fn;
-use std::io::{self, IoSlice};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +23,6 @@ use crate::stats::ConnectionTelemetry;
 use crate::ws_client::{CooldownMap, race_ws_candidates, verifying_rustls_config};
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
-const LARGE_RESPONSE_GROWTH: usize = 256 * 1024;
 const CHUNK: usize = 16 * 1024;
 const MAX_REQUESTS: usize = 3;
 const MEDIA_STREAM_WINDOW: usize = 128 * 1024;
@@ -318,7 +317,6 @@ async fn open(
         .await
         .map_err(|_| MediaError::new("http", "тайм-аут установки HTTP/2"))?
         .map_err(|error| MediaError::new("http", error))?;
-    let connection = r2o_http2::ClientConnection::from(connection);
     let driver = tokio::spawn(async move {
         let _permit = permit;
         let _window = reservation;
@@ -446,18 +444,25 @@ impl MediaClient {
             if !chunk.is_empty() {
                 deadline = tokio::time::Instant::now() + RESPONSE_IDLE_TIMEOUT;
             }
-            reserve_response(
-                &mut bytes,
-                memory.as_mut(),
-                chunk.len(),
-                capacity,
-                declared.is_none(),
-            )?;
+            if chunk.len() > capacity - bytes.len() {
+                return Err(MediaError::new(
+                    "http",
+                    "ответ /api превышает объявленный размер",
+                ));
+            }
+            let len = bytes.len() + chunk.len();
+            if len > bytes.capacity() {
+                let next_capacity = len.next_power_of_two().min(capacity);
+                if let Some(memory) = memory.as_mut()
+                    && !memory.grow(next_capacity - bytes.capacity())
+                {
+                    return Err(MediaError::new("memory", "исчерпан бюджет ответа /api"));
+                }
+                bytes.reserve_exact(next_capacity - bytes.len());
+            }
             bytes.extend_from_slice(&chunk);
-            let consumed = chunk.len();
-            drop(chunk);
             body.flow_control()
-                .release_capacity(consumed)
+                .release_capacity(chunk.len())
                 .map_err(http_error)?;
         }
         if declared.is_some_and(|n| n != bytes.len()) {
@@ -551,12 +556,11 @@ impl MediaClient {
                         if !reply.bytes.len().is_multiple_of(4) {
                             return Err(MediaError::new("mtproto", "неверное выравнивание ответа /api"));
                         }
-                        let (mut header, header_len) = response_header(reply.bytes.len(), proto);
-                        let header = &mut header[..header_len];
-                        encrypt.apply_keystream(header);
+                        let mut header = response_header(reply.bytes.len(), proto);
+                        encrypt.apply_keystream(&mut header);
                         encrypt.apply_keystream(&mut reply.bytes);
                         if !confirmed {
-                            let observed = observer.observe(header).and_then(|_| observer.observe(&reply.bytes));
+                            let observed = observer.observe(&header).and_then(|_| observer.observe(&reply.bytes));
                             if observed == Ok(true) {
                                 confirmed = true;
                                 let latency = first.expect("ответ следует за запросом").elapsed();
@@ -568,8 +572,8 @@ impl MediaClient {
                         }
                         telemetry.record_upstream_bytes((header.len() + reply.bytes.len()) as u64);
                         activity.touch();
-                        write_response(&mut writer, header, &reply.bytes)
-                            .await.map_err(|e| MediaError::new("client", e))?;
+                        writer.write_all(&header).await.map_err(|e| MediaError::new("client", e))?;
+                        writer.write_all(&reply.bytes).await.map_err(|e| MediaError::new("client", e))?;
                         if confirmed {
                             route.confirmed();
                         }
@@ -593,62 +597,6 @@ impl MediaClient {
             _ = activity.idle_reached(SESSION_IDLE_TIMEOUT) => Ok(()),
         }
     }
-}
-
-fn reserve_response(
-    bytes: &mut Vec<u8>,
-    memory: Option<&mut BudgetReservation>,
-    incoming: usize,
-    limit: usize,
-    unknown_length: bool,
-) -> Result<(), MediaError> {
-    if incoming > limit - bytes.len() {
-        return Err(MediaError::new(
-            "http",
-            "ответ /api превышает объявленный размер",
-        ));
-    }
-    let len = bytes.len() + incoming;
-    let current = bytes.capacity();
-    if len <= current {
-        return Ok(());
-    }
-    // У больших ответов без Content-Length удвоение могло заранее занять
-    // почти два мегабайта из общего бюджета параллельных загрузок.
-    let mut next = if unknown_length && len > MAX_PACKET / 2 {
-        len.next_multiple_of(LARGE_RESPONSE_GROWTH)
-    } else {
-        len.next_power_of_two()
-    }
-    .min(limit);
-    if let Some(memory) = memory
-        && !memory.grow(next - current)
-    {
-        if next == len || !memory.grow(len - current) {
-            return Err(MediaError::new("memory", "исчерпан бюджет ответа /api"));
-        }
-        next = len;
-    }
-    bytes
-        .try_reserve_exact(next - bytes.len())
-        .map_err(|error| MediaError::new("memory", error))
-}
-
-async fn write_response(
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    header: &[u8],
-    packet: &[u8],
-) -> io::Result<()> {
-    let mut parts = [IoSlice::new(header), IoSlice::new(packet)];
-    let mut remaining = parts.as_mut_slice();
-    while !remaining.is_empty() {
-        let written = writer.write_vectored(remaining).await?;
-        if written == 0 {
-            return Err(io::Error::from(io::ErrorKind::WriteZero));
-        }
-        IoSlice::advance_slices(&mut remaining, written);
-    }
-    Ok(())
 }
 
 fn no_first_response() -> MediaError {
@@ -708,16 +656,16 @@ async fn read_packet(
     Ok(Some((Bytes::from(body), memory)))
 }
 
-fn response_header(len: usize, proto: ProtoTag) -> ([u8; 4], usize) {
+fn response_header(len: usize, proto: ProtoTag) -> Vec<u8> {
     if proto == ProtoTag::Abridged {
         let words = (len / 4) as u32;
         if words < 127 {
-            (words.to_le_bytes(), 1)
+            vec![words as u8]
         } else {
-            (((words << 8) | 0x7f).to_le_bytes(), 4)
+            ((words << 8) | 0x7f).to_le_bytes().to_vec()
         }
     } else {
-        ((len as u32).to_le_bytes(), 4)
+        (len as u32).to_le_bytes().to_vec()
     }
 }
 

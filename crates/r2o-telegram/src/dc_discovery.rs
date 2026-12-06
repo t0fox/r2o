@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cipher::StreamCipher;
 use futures_util::{SinkExt, StreamExt};
 use grammers_crypto::DequeBuffer;
 use grammers_mtproto::authentication;
@@ -21,7 +22,8 @@ use crate::crypto::ProtoTag;
 use crate::dc_map::{DcEndpoint, DcSnapshot, write_endpoint_manifest};
 use crate::routing::{RouteFeedback, confirm_route, reject_route};
 use crate::runtime::Runtime;
-use crate::splitter::ObfuscatedSplitter;
+use crate::splitter::MsgSplitter;
+use crate::transparent::direct_stream_ciphers;
 use crate::ws_client::{
     CfDialOpts, TgWsStream, cf_pool_tls_name, connect_cf_worker_ws_for_dc_with_outbound_opts,
     connect_cf_ws_for_dc_with_outbound_opts,
@@ -318,7 +320,8 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
             .await
             .map_err(|error| format!("не удалось передать bootstrap по WSS: {error}"))?;
 
-        let mut splitter = ObfuscatedSplitter::new(ProtoTag::Intermediate, &init);
+        let (mut decrypt, mut encrypt) = direct_stream_ciphers(&init);
+        let mut splitter = MsgSplitter::new(ProtoTag::Intermediate);
         let mut buffer = vec![0u8; 16 * 1024];
         loop {
             let length = reader
@@ -337,7 +340,8 @@ async fn bridge_ws_byte_stream(stream: DuplexStream, ws: TgWsStream, framed: boo
                     .map_err(|error| format!("ошибка передачи в TCP-туннель Worker: {error}"))?;
                 continue;
             }
-            let packets = splitter.split(&buffer[..length]);
+            decrypt.apply_keystream(&mut buffer[..length]);
+            let packets = splitter.split_and_encrypt(&mut buffer[..length], &mut encrypt);
             if let Some(error) = splitter.error() {
                 return Err(format!("некорректный пакет help.getConfig: {error}"));
             }

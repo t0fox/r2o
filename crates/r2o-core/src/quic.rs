@@ -15,7 +15,6 @@ const MAX_DATAGRAM: usize = 65_535;
 const MAX_CRYPTO_FRAMES: usize = 64;
 const MAX_INITIAL_DATAGRAMS: usize = 4;
 const MAX_CLIENT_HELLO: usize = 8192;
-const COVERAGE_BITS: usize = usize::BITS as usize;
 const R2O_QUIC_RTT_WAIT_FLOOR_MS: u32 = 1_500;
 const R2O_QUIC_RTT_WAIT_CEIL_MS: u32 = 6_000;
 const R2O_QUIC_DATA_BYTES: u64 = 32_768;
@@ -45,14 +44,10 @@ pub fn r2o_quic_data_judge(
     if status == 451 {
         return R2oQuicDataVerdict::Cut;
     }
-    let successful = crate::http_response::successful_status(status);
-    if status != 0 && !successful {
-        return R2oQuicDataVerdict::NotRun;
-    }
-    if successful && complete {
+    if status > 0 && complete {
         return R2oQuicDataVerdict::Pass;
     }
-    if successful && budget_ok && !stalled {
+    if status > 0 && budget_ok && !stalled {
         return R2oQuicDataVerdict::Pass;
     }
     if stalled {
@@ -61,13 +56,15 @@ pub fn r2o_quic_data_judge(
     if status == 0 && headers_too_long {
         return R2oQuicDataVerdict::NotRun;
     }
-    if !need_complete && successful && app_bytes >= R2O_QUIC_DATA_BYTES {
+    if !need_complete && status > 0 && app_bytes >= R2O_QUIC_DATA_BYTES {
         return R2oQuicDataVerdict::Pass;
     }
     R2oQuicDataVerdict::NotRun
 }
 
-/// Прикладной результат QUIC-пробы с проверкой кода и передачи данных.
+/// C `d2k_quic_arm_data_judge` (`core/include/d2k_quicprobe.h:454-461`):
+/// без рукопожатия — NO_HANDSHAKE; нет кода или 451 — CUT; полный ответ или
+/// порог байт — PASS; иначе CUT.
 pub fn r2o_quic_arm_data_judge(
     handshake: bool,
     status: i32,
@@ -79,9 +76,6 @@ pub fn r2o_quic_arm_data_judge(
     }
     if status <= 0 || status == 451 {
         return R2oQuicDataVerdict::Cut;
-    }
-    if !u16::try_from(status).is_ok_and(crate::http_response::successful_status) {
-        return R2oQuicDataVerdict::NotRun;
     }
     if complete || app_bytes >= R2O_QUIC_DATA_BYTES {
         return R2oQuicDataVerdict::Pass;
@@ -924,18 +918,21 @@ pub(crate) fn r2o_quic_initial_reseal_for_dcid(input: &[u8], new_dcid: &[u8]) ->
     Some(sealed)
 }
 
-/// Раскрыть Initial-датаграммы одного полёта и вернуть непрерывный префикс CRYPTO.
-fn initial_crypto_prefix<'a>(
+/// Раскрыть Initial-датаграммы одного полёта в общий поток CRYPTO.
+/// Возвращает поток и карту заполненных байт; `None` — любая датаграмма
+/// не раскрылась или относится к другому полёту. C
+/// `d2k_quic_assembly_feed` в этом случае не меняет состояние сборки.
+fn r2o_quic_initial_crypto_stream(
     datagrams: &[&[u8]],
-    stream: &'a mut [u8; MAX_CLIENT_HELLO],
-) -> Option<&'a [u8]> {
+    stream: &mut [u8],
+    seen: &mut [bool],
+) -> Option<()> {
     if datagrams.is_empty() || datagrams.len() > MAX_INITIAL_DATAGRAMS {
         return None;
     }
     let first = parse_initial_header(datagrams[0])?;
     let dcid = datagrams[0].get(first.dcid_offset..first.dcid_offset + first.dcid_len)?;
     let keys = derive_initial_keys(first.version, dcid).ok()?;
-    let mut seen = [0; MAX_CLIENT_HELLO.div_ceil(COVERAGE_BITS)];
 
     for datagram in datagrams {
         if datagram.len() > MAX_PACKET {
@@ -949,16 +946,9 @@ fn initial_crypto_prefix<'a>(
             return None;
         }
         let (plain, _, _) = open_initial(datagram, header, keys).ok()?;
-        collect_initial_crypto_frames(&plain, stream, &mut seen);
+        collect_initial_crypto_frames(&plain, stream, seen);
     }
-    let filled = seen
-        .iter()
-        .enumerate()
-        .find(|&(_, word)| *word != usize::MAX)
-        .map_or(stream.len(), |(index, word)| {
-            index * COVERAGE_BITS + word.trailing_ones() as usize
-        });
-    Some(&stream[..filled])
+    Some(())
 }
 
 pub const R2O_QUIC_ASSEMBLY_MAX: usize = 2048;
@@ -1185,44 +1175,33 @@ fn r2o_quic_collect_crypto_frames_into(
 /// ошибка разбора — «не обрезан» (0), как у C.
 pub fn r2o_quic_hello_incomplete(input: &[u8]) -> bool {
     let mut stream = [0u8; MAX_CLIENT_HELLO];
-    let Some(prefix) = initial_crypto_prefix(&[input], &mut stream) else {
+    let mut seen = [false; MAX_CLIENT_HELLO];
+    if r2o_quic_initial_crypto_stream(&[input], &mut stream, &mut seen).is_none() {
         return false;
-    };
-    client_hello_end(prefix).is_some_and(|end| end > prefix.len())
+    }
+    let filled = seen.iter().take_while(|present| **present).count();
+    if filled < 4 || stream[0] != 0x01 {
+        return false;
+    }
+    let claimed =
+        (usize::from(stream[1]) << 16) | (usize::from(stream[2]) << 8) | usize::from(stream[3]);
+    4usize.saturating_add(claimed) > filled
 }
 
 /// Собрать ClientHello из Initial-датаграмм одного QUIC-полёта.
 pub fn r2o_quic_initial_client_hello_from_datagrams(datagrams: &[&[u8]]) -> Option<Vec<u8>> {
     let mut stream = [0; MAX_CLIENT_HELLO];
-    let prefix = initial_crypto_prefix(datagrams, &mut stream)?;
-    Some(complete_client_hello(prefix)?.to_vec())
-}
+    let mut seen = [false; MAX_CLIENT_HELLO];
+    r2o_quic_initial_crypto_stream(datagrams, &mut stream, &mut seen)?;
 
-fn client_hello_end(prefix: &[u8]) -> Option<usize> {
-    if prefix.first() != Some(&0x01) {
+    let filled = seen.iter().take_while(|present| **present).count();
+    if filled < 4 || stream[0] != 0x01 {
         return None;
     }
-    4usize.checked_add(read_u24(prefix, 1)?)
-}
-
-fn complete_client_hello(prefix: &[u8]) -> Option<&[u8]> {
-    prefix.get(..client_hello_end(prefix)?)
-}
-
-pub struct QuicInitialHello {
-    pub sni: Option<Vec<u8>>,
-    pub complete: bool,
-}
-
-/// Прочитать SNI и определить полноту ClientHello из одного проверенного полёта.
-pub fn r2o_quic_initial_hello(datagrams: &[&[u8]]) -> Result<QuicInitialHello, &'static str> {
-    let mut stream = [0; MAX_CLIENT_HELLO];
-    let prefix = initial_crypto_prefix(datagrams, &mut stream)
-        .ok_or("QUIC Initial не раскрылся или относится к другому полёту")?;
-    Ok(QuicInitialHello {
-        sni: initial_prefix_sni(prefix)?,
-        complete: complete_client_hello(prefix).is_some(),
-    })
+    let claimed =
+        (usize::from(stream[1]) << 16) | (usize::from(stream[2]) << 8) | usize::from(stream[3]);
+    let whole = 4usize.checked_add(claimed)?;
+    (whole <= filled).then(|| stream[..whole].to_vec())
 }
 
 /// Имя SNI из ещё НЕ собранного целиком ClientHello (C `find_client_hello_sni`
@@ -1237,18 +1216,19 @@ pub fn r2o_quic_initial_hello(datagrams: &[&[u8]]) -> Result<QuicInitialHello, &
 pub fn r2o_quic_initial_sni_prefix_result_from_datagrams(
     datagrams: &[&[u8]],
 ) -> Result<Option<Vec<u8>>, &'static str> {
-    Ok(r2o_quic_initial_hello(datagrams)?.sni)
-}
-
-fn initial_prefix_sni(prefix: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
-    let Some((offset, length)) = find_client_hello_sni_prefix(prefix)? else {
+    let mut stream = [0; MAX_CLIENT_HELLO];
+    let mut seen = [false; MAX_CLIENT_HELLO];
+    r2o_quic_initial_crypto_stream(datagrams, &mut stream, &mut seen)
+        .ok_or("QUIC Initial не раскрылся или относится к другому полёту")?;
+    let filled = seen.iter().take_while(|present| **present).count();
+    let Some((offset, length)) = find_client_hello_sni_prefix(&stream[..filled])? else {
         return Ok(None);
     };
     let end = offset
         .checked_add(length)
         .ok_or("неверная длина имени SNI в ClientHello")?;
     Ok(Some(
-        prefix
+        stream
             .get(offset..end)
             .ok_or("имя SNI выходит за границы собранного префикса")?
             .to_vec(),
@@ -1610,23 +1590,6 @@ pub fn r2o_quic_initial_sni_result_from_datagrams(
     r2o_quic_initial_sni(datagrams, None)
 }
 
-/// Возвращает SNI и признак ECH из одного полностью собранного ClientHello.
-pub fn r2o_quic_initial_named_hello(datagrams: &[&[u8]]) -> Option<(Vec<u8>, bool)> {
-    let mut stream = [0; MAX_CLIENT_HELLO];
-    let handshake =
-        initial_crypto_prefix(datagrams, &mut stream).and_then(complete_client_hello)?;
-    let details = find_client_hello_sni_details(handshake, None)
-        .ok()
-        .flatten()?;
-    let name = handshake[details.name_offset..details.name_offset + details.name_len].to_vec();
-    let ech = crate::tls::has_ech_offer(
-        handshake,
-        details.extensions_len_offset + 2,
-        handshake.len(),
-    );
-    Some((name, ech))
-}
-
 /// Возвращает SNI для полного ClientHello с ALPN DoQ.
 pub fn r2o_quic_doq_sni(datagrams: &[&[u8]]) -> Result<Option<Vec<u8>>, &'static str> {
     // DNSProxy предлагает стандартный DoQ и три его черновых варианта.
@@ -1648,11 +1611,9 @@ fn r2o_quic_initial_sni(
     datagrams: &[&[u8]],
     allowed_alpn_lists: Option<&[&[u8]]>,
 ) -> Result<Option<Vec<u8>>, &'static str> {
-    let mut stream = [0; MAX_CLIENT_HELLO];
-    let client_hello = initial_crypto_prefix(datagrams, &mut stream)
-        .and_then(complete_client_hello)
+    let client_hello = r2o_quic_initial_client_hello_from_datagrams(datagrams)
         .ok_or("полный ClientHello QUIC Initial не найден")?;
-    let Some(details) = find_client_hello_sni_details(client_hello, allowed_alpn_lists)? else {
+    let Some(details) = find_client_hello_sni_details(&client_hello, allowed_alpn_lists)? else {
         return Ok(None);
     };
     Ok(Some(
@@ -1667,7 +1628,7 @@ pub fn r2o_quic_initial_sni_from_datagrams(datagrams: &[&[u8]]) -> Option<Vec<u8
         .flatten()
 }
 
-fn collect_initial_crypto_frames(plain: &[u8], stream: &mut [u8], seen: &mut [usize]) {
+fn collect_initial_crypto_frames(plain: &[u8], stream: &mut [u8], seen: &mut [bool]) {
     let mut cursor = 0;
     while cursor < plain.len() {
         match plain[cursor] {
@@ -1703,7 +1664,13 @@ fn collect_initial_crypto_frames(plain: &[u8], stream: &mut [u8], seen: &mut [us
                 };
                 if start < stream.len() {
                     let take = length.min(stream.len() - start);
-                    copy_crypto_frame(stream, seen, start, &plain[cursor..cursor + take]);
+                    for index in 0..take {
+                        let position = start + index;
+                        if !seen[position] {
+                            stream[position] = plain[cursor + index];
+                            seen[position] = true;
+                        }
+                    }
                 }
                 cursor = end;
             }
@@ -1730,30 +1697,6 @@ fn collect_initial_crypto_frames(plain: &[u8], stream: &mut [u8], seen: &mut [us
             }
             _ => break,
         }
-    }
-}
-
-fn copy_crypto_frame(stream: &mut [u8], seen: &mut [usize], mut offset: usize, mut data: &[u8]) {
-    // Учитываем по одному биту на байт и сохраняем первые принятые данные
-    // при наложении CRYPTO-фреймов. Целиком новые участки копируем блоком.
-    while !data.is_empty() {
-        let word = &mut seen[offset / COVERAGE_BITS];
-        let bit = offset % COVERAGE_BITS;
-        let count = data.len().min(COVERAGE_BITS - bit);
-        let mask = (usize::MAX >> (COVERAGE_BITS - count)) << bit;
-        let mut missing = mask & !*word;
-        if missing == mask {
-            stream[offset..offset + count].copy_from_slice(&data[..count]);
-        } else {
-            while missing != 0 {
-                let index = missing.trailing_zeros() as usize - bit;
-                stream[offset + index] = data[index];
-                missing &= missing - 1;
-            }
-        }
-        *word |= mask;
-        offset += count;
-        data = &data[count..];
     }
 }
 
@@ -1869,22 +1812,16 @@ fn parse_initial_header(input: &[u8]) -> Option<InitialHeader> {
 /// корректного Initial без проверки тега — датапату он нужен для кольца
 /// полёта, а не для доверия содержимому.
 pub fn r2o_quic_initial_flight_id_structural(input: &[u8]) -> Option<(u32, Vec<u8>)> {
-    let (version, dcid) = r2o_quic_initial_dcid_range(input)?;
-    Some((version, input[dcid].to_vec()))
-}
-
-/// Положение DCID структурно корректного Initial в исходной датаграмме.
-pub fn r2o_quic_initial_dcid_range(input: &[u8]) -> Option<(u32, std::ops::Range<usize>)> {
     let header = parse_initial_header(input)?;
     let end = header.dcid_offset.checked_add(header.dcid_len)?;
-    (end <= input.len()).then_some((header.version, header.dcid_offset..end))
+    Some((header.version, input.get(header.dcid_offset..end)?.to_vec()))
 }
 
 /// Только структура
 /// заголовка Initial v1/v2, без вывода ключей и проверки AEAD; предел
 /// дейтаграммы 1500 байт.
 pub fn r2o_quic_is_initial(input: &[u8]) -> bool {
-    input.len() <= 1500 && r2o_quic_initial_dcid_range(input).is_some()
+    input.len() <= 1500 && r2o_quic_initial_flight_id_structural(input).is_some()
 }
 
 fn derive_initial_keys(version: u32, dcid: &[u8]) -> Result<InitialKeys, QuicSplitError> {
@@ -2739,41 +2676,6 @@ mod tests {
             super::r2o_quic_initial_client_hello_from_datagrams(&[first, second]).is_some(),
             "вдвоём ClientHello уже целый"
         );
-        let flight: [&[u8]; 2] = [first, second];
-        for (flight, complete) in [(&flight[..1], false), (&flight[..], true)] {
-            let hello = super::r2o_quic_initial_hello(flight).unwrap();
-            assert_eq!(hello.sni.as_deref(), Some(b"example.com".as_slice()));
-            assert_eq!(hello.complete, complete);
-        }
-    }
-
-    #[test]
-    fn crypto_coverage_preserves_first_bytes_across_word_boundaries() {
-        let mut stream = [0; 192];
-        let mut mask = [0; 192_usize.div_ceil(super::COVERAGE_BITS)];
-        let mut expected = [None; 192];
-        for (offset, len, byte) in [
-            (63, 2, 1),
-            (127, 2, 2),
-            (60, 73, 3),
-            (0, 64, 4),
-            (64, 64, 5),
-            (130, 62, 6),
-            (190, 2, 7),
-        ] {
-            super::copy_crypto_frame(&mut stream, &mut mask, offset, &vec![byte; len]);
-            for value in &mut expected[offset..offset + len] {
-                value.get_or_insert(byte);
-            }
-            for (position, value) in expected.iter().enumerate() {
-                let bit = 1 << (position % super::COVERAGE_BITS);
-                assert_eq!(
-                    mask[position / super::COVERAGE_BITS] & bit != 0,
-                    value.is_some()
-                );
-                assert_eq!(stream[position], value.unwrap_or_default());
-            }
-        }
     }
 
     #[test]
@@ -2786,9 +2688,6 @@ mod tests {
             Ok(None)
         );
         assert_eq!(super::r2o_quic_initial_sni_from_datagrams(&[initial]), None);
-        let hello = super::r2o_quic_initial_hello(&[initial]).unwrap();
-        assert!(hello.complete);
-        assert_eq!(hello.sni, None);
     }
 
     #[test]

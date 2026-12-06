@@ -40,7 +40,6 @@ pub struct R2oVolumeObservation {
     pub name_valid: bool,
     pub negotiated_tls: Option<u16>,
     pub replay_proof: bool,
-    pub ech_grease_https: bool,
     pub local_limit: bool,
     pub status: u16,
     pub body_complete: bool,

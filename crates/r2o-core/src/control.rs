@@ -71,26 +71,11 @@ pub const EVENT_META_DNS_NAME: u16 = 0x0021;
 /// Дополнительные исходы HTTP/80 для контроллеров R2O.
 pub const EVENT_HTTP_EARLY_END: u16 = 0x0022;
 pub const EVENT_R2O_VOICE_DISCOVERY_OBSERVATION: u16 = 0x0028;
-pub const EVENT_R2O_QUIC_DIRECT_REPLY: u16 = 0x0029;
-/// Дополнительный снимок к следующему сигналу TCP с тем же ключом потока.
-pub const EVENT_R2O_TCP_SUSPECT_SHAPE: u16 = 0x002b;
 pub const EVENT_R2O_JOURNAL_ENTRY: u16 = 0x0014;
 pub const EVENT_R2O_JOURNAL_END: u16 = 0x0015;
 
 /// Сигналы, по которым контроллер рассматривает сетевой сбой для Discovery.
 pub fn is_discovery_signal(kind: u16) -> bool {
-    is_tcp_discovery_signal(kind)
-        || matches!(
-            kind,
-            EVENT_R2O_QUIC_SUSPECT
-                | EVENT_R2O_QUIC_STALL
-                | EVENT_R2O_VOICE_SUSPECT
-                | EVENT_R2O_STUN_SUSPECT
-                | EVENT_LEGACY_SUSPECT
-        )
-}
-
-pub fn is_tcp_discovery_signal(kind: u16) -> bool {
     matches!(
         kind,
         EVENT_R2O_TCP_SILENT
@@ -100,35 +85,12 @@ pub fn is_tcp_discovery_signal(kind: u16) -> bool {
             | EVENT_R2O_TCP_EARLY_RST
             | EVENT_R2O_TCP_REPEAT
             | EVENT_R2O_TCP_RST_CUT
+            | EVENT_R2O_QUIC_SUSPECT
+            | EVENT_R2O_QUIC_STALL
+            | EVENT_R2O_VOICE_SUSPECT
+            | EVENT_R2O_STUN_SUSPECT
+            | EVENT_LEGACY_SUSPECT
     )
-}
-
-/// Ответ на именованный QUIC Initial без применённого плана.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct R2oQuicDirectReply {
-    pub key: [u8; KEY_LEN],
-    pub client_is_low: bool,
-}
-
-impl R2oQuicDirectReply {
-    pub fn event_body(self) -> [u8; KEY_LEN + 1] {
-        let mut body = [0; KEY_LEN + 1];
-        body[..KEY_LEN].copy_from_slice(&self.key);
-        body[KEY_LEN] = u8::from(self.client_is_low);
-        body
-    }
-
-    pub fn decode(frame: &Frame) -> Option<Self> {
-        if frame.kind != EVENT_R2O_QUIC_DIRECT_REPLY || frame.body.len() != KEY_LEN + 1 {
-            return None;
-        }
-        let key = frame.body[..KEY_LEN].try_into().ok()?;
-        let side = frame.body[KEY_LEN];
-        (valid_flow_key(&key) && key[37] == 17 && side <= 1).then_some(Self {
-            key,
-            client_is_low: side == 1,
-        })
-    }
 }
 pub const COMMAND_SET_NAME: u16 = 0x0081;
 pub const COMMAND_SET_ADDR: u16 = 0x0082;
@@ -150,18 +112,9 @@ pub const COMMAND_DEL_NAME_BOUND: u16 = 0x0093;
 
 const DNS_TCP_PLAN_PREFIX: &str = "@dns-tcp/";
 const TCP_ORDER_PLAN_PREFIX: &str = "@tcp-order/";
-const INITIAL_TCP_PLAN_PREFIX: &str = "@initial-tcp/";
 const DNS_DOQ_PLAN_PREFIX: &str = "@dns-doq/";
 const DNS_DOH3_PLAN_PREFIX: &str = "@dns-doh3/";
 pub const DNS_PLAN_LEASE: std::time::Duration = std::time::Duration::from_secs(300);
-/// Срок прямой проверки ECH GREASE ограничен свежестью ответа DNS.
-pub fn direct_initial_lease(shape: u8) -> std::time::Duration {
-    std::time::Duration::from_secs(if r2o_link_shape_tcp_base(shape) == SHAPE_ECH_TCP {
-        60
-    } else {
-        1800
-    })
-}
 
 pub fn tcp_order_plan_key(endpoint: SocketAddr, sni: &[u8]) -> Option<String> {
     if sni.is_empty() {
@@ -172,18 +125,6 @@ pub fn tcp_order_plan_key(endpoint: SocketAddr, sni: &[u8]) -> Option<String> {
 
 pub fn tcp_order_plan_endpoint(key: &[u8]) -> Option<SocketAddr> {
     dns_plan_endpoint(TCP_ORDER_PLAN_PREFIX, key)
-}
-
-/// Ключ подтверждённого начального плана для видимого имени и конечной точки.
-pub fn initial_tcp_plan_key(endpoint: SocketAddr, sni: &[u8]) -> Option<String> {
-    if endpoint.port() != 443 || sni.is_empty() {
-        return None;
-    }
-    dns_plan_key(INITIAL_TCP_PLAN_PREFIX, endpoint, sni)
-}
-
-pub fn initial_tcp_plan_endpoint(key: &[u8]) -> Option<SocketAddr> {
-    dns_plan_endpoint(INITIAL_TCP_PLAN_PREFIX, key).filter(|endpoint| endpoint.port() == 443)
 }
 
 /// Ключ TLS-привязки с адресом, портом и видимым SNI. Пустое имя обозначает TLS без SNI.
@@ -2140,27 +2081,6 @@ pub fn encode_set_bypass(
     encode_domain_area_key(COMMAND_SET_BYPASS, name, transport, shape, family)
 }
 
-pub fn encode_set_direct_initial_bypass(
-    name: &str,
-    shape: u8,
-    family: u8,
-    lease: std::time::Duration,
-) -> Result<Vec<u8>, &'static str> {
-    let seconds = lease.min(direct_initial_lease(shape)).as_secs() as u16;
-    if seconds == 0
-        || !valid_domain_area_context(6, shape, family)
-        || initial_tcp_plan_endpoint(name.as_bytes()).is_none()
-    {
-        return Err("недопустимая область прямой TLS-проверки");
-    }
-    let mut frame = start_frame(COMMAND_SET_BYPASS, 6 + name.len())?;
-    frame.push(name.len() as u8);
-    frame.extend_from_slice(name.as_bytes());
-    frame.extend_from_slice(&[6, shape, family]);
-    frame.extend_from_slice(&seconds.to_be_bytes());
-    Ok(frame)
-}
-
 pub fn encode_delete_bypass(
     name: &str,
     transport: u8,
@@ -3586,9 +3506,7 @@ pub fn decode_hello(frame: &Frame) -> Result<HelloEvent, &'static str> {
 }
 
 pub fn decode_client_shape(frame: &Frame) -> Result<ClientShapeEvent, &'static str> {
-    if !matches!(frame.kind, EVENT_CLIENT_SHAPE | EVENT_R2O_TCP_SUSPECT_SHAPE)
-        || frame.body.len() < KEY_LEN + 6
-    {
+    if frame.kind != EVENT_CLIENT_SHAPE || frame.body.len() < KEY_LEN + 6 {
         return Err("неверное событие полного ClientHello TCP");
     }
     let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]

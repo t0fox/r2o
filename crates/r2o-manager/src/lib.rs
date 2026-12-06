@@ -6,18 +6,16 @@ extern crate self as r2o_manager;
 pub mod cli;
 pub mod config;
 mod space;
-#[doc(hidden)]
-pub use update::run_update_schedule_command;
 pub use update::{
     cancel_router_update, compact_install_rollback, recover_router_update, run_router_update,
     run_update_schedule, watch_router_update,
 };
 
 use base64::Engine as _;
-use ring::digest::{Context, SHA256};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read};
@@ -284,7 +282,7 @@ pub fn verify_archive<R: Read>(reader: &mut R, expected: &str) -> Result<String,
     {
         return Err(VerifyError::InvalidDigest);
     }
-    let mut hasher = Context::new(&SHA256);
+    let mut hasher = Sha256::new();
     let mut buffer = [0u8; 32 * 1024];
     loop {
         let count = reader.read(&mut buffer)?;
@@ -293,7 +291,7 @@ pub fn verify_archive<R: Read>(reader: &mut R, expected: &str) -> Result<String,
         }
         hasher.update(&buffer[..count]);
     }
-    let actual = to_hex(hasher.finish().as_ref());
+    let actual = to_hex(&hasher.finalize());
     if actual != expected {
         return Err(VerifyError::ArchiveDigestMismatch {
             expected: expected.to_owned(),
@@ -417,7 +415,6 @@ mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    use sha2::{Digest, Sha256};
     use std::io::Cursor;
 
     fn signed_manifest(archive: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {

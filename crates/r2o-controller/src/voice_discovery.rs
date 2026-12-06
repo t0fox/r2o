@@ -7,7 +7,6 @@ pub const R2O_DISCOVERY_EXCHANGES: u8 = 25;
 pub const R2O_DISCOVERY_REPEATS: usize = 3;
 const R2O_DISCOVERY_UNMARKED_REASON: &str =
     "Discord IP Discovery: местная ошибка или неподтверждённая метка; кандидат не ставлю";
-const DISCORD_DISCOVERY_BOX: &str = "voice-discord-ip-discovery";
 #[cfg(target_os = "linux")]
 const R2O_DISCOVERY_CANCELLED: &str = "Замер Discord IP Discovery отменён";
 
@@ -52,160 +51,6 @@ pub fn r2o_voice_discovery_prefix_from_plan_text(r2o_text: &str) -> Option<[u8; 
     let mut r2o_expected = r2o_voice_arm_plan(&r2o_prefix).ok()?;
     r2o_expected.id = r2o_plan.id;
     (r2o_expected == r2o_plan).then_some(r2o_prefix)
-}
-
-fn discord_discovery_template(plan: &crate::catalog::Plan) -> bool {
-    plan.proto == "voice"
-        && plan.id.as_str().starts_with("52564401")
-        && r2o_voice_discovery_prefix_from_plan_text(&plan.text).is_some_and(|prefix| {
-            r2o_core::plan::Plan::r2o_discord_discovery_plan_id(&prefix)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-                == plan.id.as_str()
-        })
-}
-
-fn discord_discovery_endpoint(binding: &crate::catalog::Binding) -> Option<std::net::SocketAddrV4> {
-    if binding.kind != "addr"
-        || binding.transport != 17
-        || binding.family != 4
-        || binding.shape != r2o_core::control::SHAPE_VOICE
-        || binding.input != 2
-        || binding.verified_by != 4
-        || binding.port == 0
-    {
-        return None;
-    }
-    Some(std::net::SocketAddrV4::new(
-        binding.target.parse().ok()?,
-        binding.port,
-    ))
-}
-
-/// Перенести старые однотипные коробки Discord, сохранив программы их UDP-точек.
-pub fn consolidate_discord_discovery_boxes(catalog: &mut crate::catalog::Catalog) -> usize {
-    let mut legacy = Vec::new();
-    let mut index = 0;
-    while index < catalog.boxes.len() {
-        let record = &catalog.boxes[index];
-        let generated = matches!(record.plans.as_slice(), [plan]
-        if record.id.strip_prefix("auto-") == Some(plan.id.as_str())
-            && record.fingerprint.signals.is_empty()
-            && discord_discovery_template(plan)
-            && record.bindings.iter().all(|binding| {
-                binding.plan_id == plan.id && discord_discovery_endpoint(binding).is_some()
-            }));
-        if generated {
-            legacy.push(catalog.boxes.remove(index));
-        } else {
-            index += 1;
-        }
-    }
-    let moved = legacy.len();
-    let index = if moved != 0 {
-        catalog.r2o_box_ensure(DISCORD_DISCOVERY_BOX)
-    } else if let Some(index) = catalog
-        .boxes
-        .iter()
-        .position(|record| record.id == DISCORD_DISCOVERY_BOX)
-    {
-        index
-    } else {
-        return 0;
-    };
-    let record = &mut catalog.boxes[index];
-    for mut old in legacy {
-        if record.created == 0 || old.created != 0 && old.created < record.created {
-            record.created = old.created;
-        }
-        record.updated = record.updated.max(old.updated);
-        for plan in old.plans.drain(..) {
-            if let Some(saved) = record.plans.iter_mut().find(|saved| saved.id == plan.id) {
-                saved.successes = saved.successes.max(plan.successes);
-            } else {
-                record.plans.push(plan);
-            }
-        }
-        for binding in old.bindings.iter() {
-            record.bindings.push(binding.clone());
-        }
-    }
-    let templates: std::collections::HashSet<_> = record
-        .plans
-        .iter()
-        .filter(|plan| discord_discovery_template(plan))
-        .map(|plan| plan.id.as_str())
-        .collect();
-    let mut exact = std::collections::HashMap::<_, (usize, i64, i32)>::new();
-    let mut keep = vec![true; record.bindings.len()];
-    let mut duplicates = 0;
-    for (position, binding) in record.bindings.iter().enumerate() {
-        if !templates.contains(binding.plan_id.as_str()) {
-            continue;
-        }
-        let Some(endpoint) = discord_discovery_endpoint(binding) else {
-            continue;
-        };
-        let best =
-            exact
-                .entry(endpoint)
-                .or_insert((position, binding.confirmed, binding.successes));
-        if best.0 == position {
-            continue;
-        }
-        duplicates += 1;
-        best.2 = best.2.max(binding.successes);
-        if binding.confirmed > best.1 {
-            keep[best.0] = false;
-            best.0 = position;
-            best.1 = binding.confirmed;
-        } else {
-            keep[position] = false;
-        }
-    }
-    if duplicates != 0 {
-        for (position, _, successes) in exact.into_values() {
-            if record.bindings[position].successes != successes {
-                record.bindings[position].successes = successes;
-            }
-        }
-        let mut keep = keep.into_iter();
-        record.bindings.retain(|_| keep.next().unwrap_or(true));
-    }
-    if moved == 0 && duplicates == 0 {
-        return 0;
-    }
-    prune_unbound_discord_discovery_plans(catalog, index);
-    if catalog.boxes[index].plans.is_empty()
-        && catalog.boxes[index].bindings.is_empty()
-        && catalog.boxes[index].fingerprint.signals.is_empty()
-    {
-        catalog.boxes.remove(index);
-    }
-    moved + duplicates
-}
-
-fn prune_unbound_discord_discovery_plans(catalog: &mut crate::catalog::Catalog, index: usize) {
-    let (before, tail) = catalog.boxes.split_at_mut(index);
-    let (record, after) = tail.split_first_mut().expect("коробка существует");
-    let mut used: std::collections::HashSet<&str> = before
-        .iter()
-        .chain(after.iter())
-        .flat_map(|box_record| box_record.bindings.iter())
-        .chain(record.bindings.iter())
-        .map(|binding| binding.plan_id.as_str())
-        .collect();
-    used.extend(
-        catalog
-            .domain_state
-            .iter()
-            .flat_map(|state| state.observations.iter())
-            .map(|observation| observation.plan_id.as_str()),
-    );
-    record
-        .plans
-        .retain(|plan| used.contains(plan.id.as_str()) || !discord_discovery_template(plan));
 }
 
 pub fn r2o_save_confirmed_voice_binding(
@@ -346,8 +191,6 @@ fn r2o_save_confirmed_voice_binding_for_target(
     if r2o_plan_id.bytes().all(|byte| byte == b'0') {
         return Err("идентификатор голосового плана не может быть нулевым".into());
     }
-    let discord_discovery = r2o_plan.r2o_is_discord_discovery_only()
-        && r2o_voice_discovery_prefix_from_plan_text(r2o_text).is_some();
     let r2o_target = r2o_target.to_owned();
     let r2o_box_index = if let Some(r2o_index) = r2o_catalog
         .boxes
@@ -355,8 +198,6 @@ fn r2o_save_confirmed_voice_binding_for_target(
         .position(|r2o_box| r2o_box.plans.iter().any(|saved| saved.id == r2o_plan_id))
     {
         r2o_index
-    } else if discord_discovery {
-        r2o_catalog.r2o_box_ensure(DISCORD_DISCOVERY_BOX)
     } else {
         r2o_catalog.boxes.push(crate::catalog::BoxRecord {
             id: format!("auto-{r2o_plan_id}"),
@@ -393,10 +234,7 @@ fn r2o_save_confirmed_voice_binding_for_target(
     }
 
     let r2o_box = &mut r2o_catalog.boxes[r2o_box_index];
-    if r2o_box.created == 0 {
-        r2o_box.created = r2o_now;
-    }
-    let shared_id = if let Some(r2o_saved) = r2o_box
+    if let Some(r2o_saved) = r2o_box
         .plans
         .iter_mut()
         .find(|r2o_saved| r2o_saved.id == r2o_plan_id)
@@ -406,24 +244,21 @@ fn r2o_save_confirmed_voice_binding_for_target(
         r2o_saved.enabled = true;
         r2o_saved.added = r2o_now;
         r2o_saved.successes = r2o_saved.successes.saturating_add(1);
-        r2o_saved.id.clone()
     } else {
-        let id = crate::catalog::CatalogPlanId::from(r2o_plan_id.as_str());
         r2o_box.plans.push(crate::catalog::Plan {
-            id: id.clone(),
+            id: r2o_plan_id.clone(),
             proto: "voice".into(),
             text: r2o_text.to_owned(),
             added: r2o_now,
             successes: 1,
             enabled: true,
         });
-        id
-    };
+    }
     r2o_box.updated = r2o_now;
     r2o_box.bindings.push(crate::catalog::Binding {
         kind: r2o_kind.into(),
-        target: r2o_target.into(),
-        plan_id: shared_id,
+        target: r2o_target,
+        plan_id: r2o_plan_id.clone(),
         level: 3,
         confirmed: r2o_now,
         successes: r2o_prior_successes.saturating_add(1),
@@ -436,9 +271,6 @@ fn r2o_save_confirmed_voice_binding_for_target(
         input: 2,
         ..crate::catalog::Binding::default()
     });
-    if discord_discovery && r2o_box.id == DISCORD_DISCOVERY_BOX {
-        prune_unbound_discord_discovery_plans(r2o_catalog, r2o_box_index);
-    }
     Ok(r2o_plan_id)
 }
 

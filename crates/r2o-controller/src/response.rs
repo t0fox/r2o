@@ -1962,25 +1962,18 @@ mod tcp_split_transport_tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn занятая_очередь_tcp() -> (TcpListener, std::net::TcpStream) {
+    fn проверка_отмены_tcp_при_полной_очереди<T>(
+        run: impl FnOnce(std::net::SocketAddr, &AtomicBool) -> Result<T, ProbeError>,
+    ) {
         use std::net::TcpStream;
         use std::os::fd::AsRawFd;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-        let queued = TcpStream::connect(address).unwrap();
+        let _queued = TcpStream::connect(address).unwrap();
         let saturated = TcpStream::connect_timeout(&address, Duration::from_millis(150));
         assert_eq!(saturated.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
-        (listener, queued)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn проверка_отмены_tcp_при_полной_очереди<T>(
-        run: impl FnOnce(std::net::SocketAddr, &AtomicBool) -> Result<T, ProbeError>,
-    ) {
-        let (listener, _queued) = занятая_очередь_tcp();
-        let address = listener.local_addr().unwrap();
 
         let cancelled = AtomicBool::new(false);
         let (result, delay) = thread::scope(|scope| {
@@ -2001,46 +1994,6 @@ mod tcp_split_transport_tests {
         println!("TCP_CONNECT_CANCEL_MS={}", delay.as_millis());
         assert!(matches!(result, Err(ProbeError::Local(error)) if error == "context canceled"));
         assert!(delay < Duration::from_secs(2), "{delay:?}");
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn ранняя_база_возвращается_после_одного_сетевого_таймаута() {
-        use crate::classify::{ClassifyOptions, TcpProbeBackend, run_base_with_backend_progress};
-
-        let (listener, _queued) = занятая_очередь_tcp();
-        let address = listener.local_addr().unwrap().to_string();
-        let trigger = Trigger {
-            name: "fixture".into(),
-            payload: b"ABCD".to_vec(),
-            accept: Accept::Any,
-        };
-        let run = |stop_on_baseline_dial_timeout| {
-            let started = Instant::now();
-            let base = run_base_with_backend_progress(
-                &address,
-                &trigger,
-                ClassifyOptions {
-                    timeout: Duration::from_millis(350),
-                    allow_loopback: true,
-                    mark: Some(0),
-                    stop_on_baseline_dial_timeout,
-                    ..ClassifyOptions::default()
-                },
-                &mut TcpProbeBackend,
-                &mut |_, _, _, _| {},
-            );
-            assert!(!base.blocked && base.seed_whole.is_none());
-            (base.probes, started.elapsed())
-        };
-        let (normal, normal_time) = run(false);
-        let (early, early_time) = run(true);
-        assert_eq!((normal, early), (3, 1));
-        println!(
-            "R2O_EARLY_DIAL normal_ms={} early_ms={}",
-            normal_time.as_millis(),
-            early_time.as_millis()
-        );
     }
 
     #[test]

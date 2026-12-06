@@ -1,56 +1,34 @@
-pub use crate::catalog_bindings::CatalogBindings;
-use crate::classify::DpiProps;
-use crate::discovery::outcomes::ProbeScope;
-#[cfg(target_arch = "aarch64")]
-use arrayvec::ArrayString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::io::{self, BufWriter, Read, Write};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
-
-#[cfg(target_arch = "mips")]
-mod plan_id;
-#[cfg(target_arch = "mips")]
-pub use plan_id::CatalogPlanId;
-#[cfg(target_arch = "mips")]
-use plan_id::RestorePlanIds;
-#[cfg(not(target_arch = "mips"))]
-pub type CatalogPlanId = String;
 
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CATALOG_PATH_BYTES: usize = 255;
-const MAX_PLAN_ID_BYTES: usize = 39;
 const MAX_SIGNALS: usize = 8;
-const MAX_BOX_PROPERTY_SCOPES: usize = 8;
 const MAX_DOMAIN_GROUPS: usize = 64;
 const MAX_DOMAIN_OBSERVATIONS: usize = 256;
-const DIRECT_BOX: &str = "direct";
-const DIRECT_BINDINGS_MAX: usize = 128;
-const DIRECT_BINDING_REFRESH: i64 = 3600;
 const TTL_SLACK: u8 = 2;
 pub(crate) const VOLUME_SLACK: i64 = 4;
 pub const FINGERPRINT_METHOD: i32 = 2;
 static NEXT_DONOR_IMPORT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ATOMIC_REPLACEMENT: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) struct CatalogFileWriter {
-    inner: BufWriter<File>,
+struct CatalogFileWriter<W> {
+    inner: W,
     remaining: u64,
 }
 
-impl Write for CatalogFileWriter {
+impl<W: Write> Write for CatalogFileWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
             return Err(io::Error::new(
@@ -84,15 +62,10 @@ pub struct BoxRecord {
     #[serde(with = "timestamp")]
     pub updated: i64,
     pub fingerprint: Fingerprint,
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "null_to_default"
-    )]
-    pub measured_properties: Vec<BoxProperties>,
     #[serde(deserialize_with = "null_to_default")]
     pub plans: Vec<Plan>,
     #[serde(rename = "bindings", deserialize_with = "null_to_default")]
-    pub bindings: CatalogBindings,
+    pub bindings: Vec<Binding>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -101,26 +74,6 @@ pub struct Fingerprint {
     pub method: i32,
     #[serde(deserialize_with = "null_to_default")]
     pub signals: Vec<Signal>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct BoxProperties {
-    pub scope: ProbeScope,
-    pub measured: DpiProps,
-}
-
-impl BoxProperties {
-    fn valid_scope(&self) -> bool {
-        use r2o_core::control::*;
-        self.scope.path != [0; 16]
-            && self.scope.port != 0
-            && matches!(self.scope.family, 4 | 6)
-            && matches!(
-                r2o_link_shape_tcp_base(self.scope.shape),
-                SHAPE_MODERN | SHAPE_LEGACY
-            )
-            && matches!(self.scope.profile, TCP_PROFILE_TS | TCP_PROFILE_NO_TS)
-    }
 }
 
 impl Fingerprint {
@@ -134,11 +87,7 @@ impl Fingerprint {
             return false;
         }
         let mut any_agreement = false;
-        for new_signal in observed
-            .signals
-            .iter()
-            .filter(|signal| signal.identifies_box())
-        {
+        for new_signal in &observed.signals {
             let mut kind_seen = false;
             let mut signal_agrees = false;
             for old_signal in self
@@ -159,7 +108,7 @@ impl Fingerprint {
         any_agreement
     }
 
-    /// Обновить объёмные приметы с сохранением идентификационных полей.
+    /// Обновить только объёмные приметы, не смешивая identity (как bind_confirmed D2O).
     pub fn merge_volume_observed(&mut self, observed: &Self) {
         if self.method != observed.method {
             return;
@@ -184,33 +133,6 @@ impl Fingerprint {
         }
     }
 
-    pub(crate) fn merge_verified_diagnosis(&mut self, observed: &Self) {
-        if self.method != observed.method {
-            return;
-        }
-        for signal in &observed.signals {
-            if !signal.identifies_box() {
-                if let Some(saved) = self
-                    .signals
-                    .iter_mut()
-                    .find(|saved| saved.kind == signal.kind)
-                {
-                    saved.seen = saved.seen.max(signal.seen);
-                } else if self.signals.len() < MAX_SIGNALS {
-                    self.signals.push(signal.clone());
-                }
-            } else if signal.rst_peer_mismatch {
-                for saved in self
-                    .signals
-                    .iter_mut()
-                    .filter(|saved| saved.kind == signal.kind && same_signal(saved, signal))
-                {
-                    saved.rst_peer_mismatch = true;
-                }
-            }
-        }
-    }
-
     /// Добавить наблюдённые признаки по тем же допускам, что и донорский каталог.
     pub fn merge_observed(&mut self, observed: &Self) {
         if self.signals.is_empty() {
@@ -225,7 +147,6 @@ impl Fingerprint {
                 .find(|saved| saved.kind == signal.kind && same_signal(saved, signal))
             {
                 saved.seen = saved.seen.saturating_add(signal.seen);
-                saved.rst_peer_mismatch |= signal.rst_peer_mismatch;
                 if matches!(
                     signal.kind.as_str(),
                     "volume" | "rx-volume" | "rx-volume-wire"
@@ -252,21 +173,12 @@ pub struct Signal {
     pub seen: i32,
     #[serde(skip_serializing_if = "is_zero")]
     pub packets: i32,
-    #[serde(skip_serializing_if = "is_false")]
-    pub rst_peer_mismatch: bool,
-}
-
-impl Signal {
-    /// Общая стадия отказа описывает диагностику, но не опознаёт коробку.
-    pub(crate) fn identifies_box(&self) -> bool {
-        self.kind != "tls-before-response"
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Plan {
-    pub id: CatalogPlanId,
+    pub id: String,
     pub proto: String,
     pub text: String,
     #[serde(with = "timestamp")]
@@ -282,7 +194,7 @@ impl Plan {
                 .text
                 .lines()
                 .find_map(|line| line.strip_prefix("id "))
-                .is_some_and(|id| self.id == id)
+                .is_some_and(|id| id == self.id)
     }
 
     fn same_program(&self, other: &Self) -> bool {
@@ -329,66 +241,42 @@ impl BoxRecord {
         if aliases.is_empty() {
             return;
         }
-        enum BindingScopes<'a> {
-            Alias(Vec<BindingScopeKey<'a>>),
-            Representative(HashSet<BindingScopeKey<'a>>),
-        }
-
-        let mut by_plan = HashMap::new();
-        for &(alias, representative) in &aliases {
-            by_plan.insert(
-                self.plans[alias].id.as_str(),
-                BindingScopes::Alias(Vec::new()),
-            );
-            by_plan
-                .entry(self.plans[representative].id.as_str())
-                .or_insert_with(|| BindingScopes::Representative(HashSet::new()));
-        }
-        for binding in &self.bindings {
-            let key = BindingScopeKey(binding);
-            match by_plan.get_mut(binding.plan_id.as_str()) {
-                Some(BindingScopes::Alias(keys)) => keys.push(key),
-                Some(BindingScopes::Representative(keys)) => {
-                    keys.insert(key);
-                }
-                None => {}
-            }
-        }
-
-        // Перенос в занятую область создал бы дубль ключа при слиянии каталога.
-        // Порядок псевдонимов определяет, какая из конкурирующих привязок переносится первой.
+        // При последующем слиянии каталога ключ привязки включает ID плана и
+        // контекст. Сохраняем обе программы, если их привязки иначе совпадут.
+        let mut occupied = HashSet::new();
         let mut remaps = HashMap::new();
         let mut removed = HashSet::new();
         let mut confirmations = Vec::new();
+        for binding in &self.bindings {
+            occupied.insert(binding_merge_key(binding));
+        }
         for (alias, representative) in aliases {
             let old = &self.plans[alias];
             let new = &self.plans[representative];
-            let Some(BindingScopes::Alias(source)) = by_plan.remove(old.id.as_str()) else {
-                unreachable!("нет областей псевдонима");
-            };
-            let Some(BindingScopes::Representative(target)) = by_plan.get_mut(new.id.as_str())
-            else {
-                unreachable!("нет областей исходного плана");
-            };
-            if let Some(conflict) = source.iter().position(|&key| !target.insert(key)) {
-                // До совпадения добавлялись только области текущего псевдонима.
-                for key in &source[..conflict] {
-                    target.remove(key);
-                }
+            let mut keys = HashSet::new();
+            if self
+                .bindings
+                .iter()
+                .filter(|binding| binding.plan_id == old.id)
+                .any(|binding| {
+                    let mut key = binding_merge_key(binding);
+                    key.2 = &new.id;
+                    occupied.contains(&key) || !keys.insert(key)
+                })
+            {
                 continue;
             }
-            remaps.insert(old.id.as_str(), new.id.clone());
+            occupied.extend(keys);
+            remaps.insert(old.id.as_str(), new.id.as_str());
             removed.insert(alias);
             confirmations.push((representative, old.added, old.successes));
         }
-        drop(by_plan);
-        self.bindings.update_where(
-            |binding| remaps.contains_key(binding.plan_id.as_str()),
-            |binding| {
-                let id = &remaps[binding.plan_id.as_str()];
-                binding.plan_id.clone_from(id);
-            },
-        );
+        drop(occupied);
+        for binding in &mut self.bindings {
+            if let Some(&id) = remaps.get(binding.plan_id.as_str()) {
+                binding.plan_id = id.to_owned();
+            }
+        }
         drop(remaps);
         for (index, added, successes) in confirmations {
             let plan = &mut self.plans[index];
@@ -407,13 +295,9 @@ impl BoxRecord {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Binding {
-    pub kind: BindingKind,
-    pub target: CatalogTarget,
-    #[cfg_attr(
-        target_arch = "mips",
-        serde(deserialize_with = "CatalogPlanId::deserialize_binding")
-    )]
-    pub plan_id: CatalogPlanId,
+    pub kind: String,
+    pub target: String,
+    pub plan_id: String,
     pub level: i32,
     #[serde(with = "timestamp")]
     pub confirmed: i64,
@@ -425,220 +309,32 @@ pub struct Binding {
     /// Измеренное число байтов запроса обычного DNS.
     #[serde(skip_serializing_if = "is_zero")]
     pub dns_query_bytes: u16,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub raw_profile: Box<str>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub raw_profile: String,
     pub transport: u8,
     #[serde(default = "default_family", serialize_with = "serialize_family")]
     pub family: u8,
     pub shape: u8,
     /// Измеренный TCP-профиль (0 — неизвестен, 1 — без TS, 2 — с TS).
+    /// C читает и всегда пишет поле (`catalog.c:862-868,1307`).
     pub tcp_profile: u8,
-    #[serde(alias = "direct_endpoint", skip_serializing_if = "Option::is_none")]
-    pub measured_endpoint: Option<Box<SocketAddr>>,
     pub verified_by: u8,
     pub input: u8,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub probe_path: Box<str>,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub ech_origin: Box<str>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub probe_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ech_origin: String,
     #[serde(
         default,
-        rename = "recheck_since",
-        skip_serializing_if = "BindingRecheck::skip_timestamp"
+        with = "optional_timestamp",
+        skip_serializing_if = "option_is_zero"
     )]
-    pub recheck: BindingRecheck,
+    pub recheck_since: Option<i64>,
+    /// Монотонная отметка текущего процесса, не попадающая в файл каталога.
+    #[serde(skip)]
+    pub recheck_mono: Option<std::time::Instant>,
     #[serde(skip_serializing_if = "is_zero")]
     pub budget: u8,
-}
-
-/// Имя или адрес цели в каталоге и очереди применения.
-#[cfg(target_arch = "aarch64")]
-pub type CatalogTarget = compact_str::CompactString;
-
-// На MIPS обычные строки быстрее при чтении каталога с длинными именами.
-#[cfg(not(target_arch = "aarch64"))]
-pub type CatalogTarget = String;
-
-/// Вид привязки занимает до семи байт в схеме каталога.
-#[cfg(target_arch = "aarch64")]
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct BindingKind(ArrayString<7>);
-
-/// Вид привязки занимает до семи байт в схеме каталога.
-#[cfg(not(any(target_arch = "aarch64", target_arch = "mips")))]
-pub type BindingKind = String;
-
-#[cfg(target_arch = "aarch64")]
-impl BindingKind {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-impl std::ops::Deref for BindingKind {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "mips"))]
-impl PartialEq<&str> for BindingKind {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl From<&str> for BindingKind {
-    fn from(kind: &str) -> Self {
-        Self(ArrayString::from(kind).expect("вид привязки должен занимать не более семи байт"))
-    }
-}
-
-/// Вид привязки с общим хранением названий известных видов.
-#[cfg(target_arch = "mips")]
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct BindingKind(Cow<'static, str>);
-
-#[cfg(target_arch = "mips")]
-impl BindingKind {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    fn known(kind: &str) -> Option<&'static str> {
-        match kind {
-            "" => Some(""),
-            "addr" => Some("addr"),
-            "name" => Some("name"),
-            "direct" => Some("direct"),
-            "initial" => Some("initial"),
-            "raw" => Some("raw"),
-            "tcpord" => Some("tcpord"),
-            _ => None,
-        }
-    }
-}
-
-#[cfg(target_arch = "mips")]
-impl From<&str> for BindingKind {
-    fn from(kind: &str) -> Self {
-        Self(Self::known(kind).map_or_else(|| Cow::Owned(kind.to_owned()), Cow::Borrowed))
-    }
-}
-
-#[cfg(target_arch = "mips")]
-impl<'de> Deserialize<'de> for BindingKind {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct KindVisitor;
-
-        impl serde::de::Visitor<'_> for KindVisitor {
-            type Value = BindingKind;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("вид привязки")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, kind: &str) -> Result<Self::Value, E> {
-                Ok(kind.into())
-            }
-        }
-
-        deserializer.deserialize_str(KindVisitor)
-    }
-}
-
-/// Отметки повторной проверки привязки.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BindingRecheck(
-    #[cfg(not(target_arch = "mips"))] Option<Box<BindingRecheckTimes>>,
-    // При восстановлении большого каталога MIPS быстрее читает отметки из самой привязки.
-    #[cfg(target_arch = "mips")] BindingRecheckTimes,
-);
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct BindingRecheckTimes {
-    since: Option<i64>,
-    monotonic: Option<Instant>,
-}
-
-impl BindingRecheck {
-    fn new(since: Option<i64>, monotonic: Option<Instant>) -> Self {
-        let mut recheck = Self::default();
-        recheck.set(since, monotonic);
-        recheck
-    }
-
-    #[inline]
-    fn times(&self) -> Option<&BindingRecheckTimes> {
-        #[cfg(not(target_arch = "mips"))]
-        {
-            self.0.as_deref()
-        }
-        #[cfg(target_arch = "mips")]
-        {
-            Some(&self.0)
-        }
-    }
-
-    pub fn since(&self) -> Option<i64> {
-        self.times().and_then(|times| times.since)
-    }
-
-    pub fn monotonic(&self) -> Option<Instant> {
-        self.times().and_then(|times| times.monotonic)
-    }
-
-    pub fn set(&mut self, since: Option<i64>, monotonic: Option<Instant>) {
-        #[cfg(target_arch = "mips")]
-        {
-            self.0 = BindingRecheckTimes { since, monotonic };
-        }
-        #[cfg(not(target_arch = "mips"))]
-        self.set_compact(since, monotonic);
-    }
-
-    #[cfg(not(target_arch = "mips"))]
-    fn set_compact(&mut self, since: Option<i64>, monotonic: Option<Instant>) {
-        if since.is_none() && monotonic.is_none() {
-            self.0 = None;
-        } else if let Some(times) = self.0.as_mut() {
-            **times = BindingRecheckTimes { since, monotonic };
-        } else {
-            self.0 = Some(Box::new(BindingRecheckTimes { since, monotonic }));
-        }
-    }
-
-    pub fn set_since(&mut self, since: Option<i64>) {
-        self.set(since, self.monotonic());
-    }
-
-    fn skip_timestamp(&self) -> bool {
-        option_is_zero(&self.since())
-    }
-}
-
-impl From<Option<i64>> for BindingRecheck {
-    fn from(since: Option<i64>) -> Self {
-        Self::new(since, None)
-    }
-}
-
-impl Serialize for BindingRecheck {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        optional_timestamp::serialize(&self.since(), serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for BindingRecheck {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        optional_timestamp::deserialize(deserializer).map(Self::from)
-    }
 }
 
 /// Ноль означает
@@ -755,141 +451,9 @@ impl DomainState {
     pub fn expire_failures(&mut self, now: i64, max_age: i64) -> usize {
         crate::groups::expire_failures(self, now, max_age)
     }
-
-    /// Проверить, есть ли запись, которую удалит `expire_failures`.
-    pub fn has_expired_failures(&self, now: i64, max_age: i64) -> bool {
-        crate::groups::has_expired_failures(self, now, max_age)
-    }
 }
 
 impl Catalog {
-    pub fn has_recent_direct_binding(
-        &self,
-        host: &str,
-        endpoint: SocketAddr,
-        transport: u8,
-        shape: u8,
-        now: i64,
-    ) -> bool {
-        self.boxes
-            .iter()
-            .find(|record| record.id == DIRECT_BOX)
-            .is_some_and(|record| {
-                record.bindings.iter().any(|binding| {
-                    binding.target == host
-                        && binding.measured_endpoint.as_deref() == Some(&endpoint)
-                        && binding.transport == transport
-                        && binding.shape == shape
-                        && now.saturating_sub(binding.confirmed) < DIRECT_BINDING_REFRESH
-                })
-            })
-    }
-
-    /// Запись штатной проверки прямого HTTPS доступна в каталоге коробок.
-    pub fn note_verified_direct(&mut self, mut binding: Binding, endpoint: SocketAddr) {
-        binding.kind = "direct".into();
-        binding.measured_endpoint = Some(Box::new(endpoint));
-        binding.port = endpoint.port();
-        let now = binding.confirmed;
-        let index = self.r2o_box_ensure(DIRECT_BOX);
-        let record = &mut self.boxes[index];
-        let existing = record
-            .bindings
-            .iter()
-            .position(|stored| binding_merge_key(stored) == binding_merge_key(&binding));
-        if let Some(position) = existing {
-            record.bindings[position].confirmed = record.bindings[position].confirmed.max(now);
-        } else {
-            record.bindings.push(binding);
-            trim_checked_bindings(&mut record.bindings, "direct");
-        }
-        if record.created == 0 {
-            record.created = now;
-        }
-        record.updated = record.updated.max(now);
-    }
-
-    pub fn has_recent_initial_binding(
-        &self,
-        host: &str,
-        endpoint: SocketAddr,
-        shape: u8,
-        tcp_profile: u8,
-        plan_id: &str,
-        now: i64,
-    ) -> bool {
-        self.boxes.iter().any(|record| {
-            record.bindings.iter().any(|binding| {
-                binding.kind == "initial"
-                    && binding.target == host
-                    && binding.measured_endpoint.as_deref() == Some(&endpoint)
-                    && binding.shape == shape
-                    && binding.tcp_profile == tcp_profile
-                    && binding.plan_id == plan_id
-                    && binding.recheck.since().is_none()
-                    && now.saturating_sub(binding.confirmed) < DIRECT_BINDING_REFRESH
-            })
-        })
-    }
-
-    /// Сохранить план начального подключения для проверенного имени и адреса.
-    pub fn note_verified_initial(
-        &mut self,
-        mut binding: Binding,
-        endpoint: SocketAddr,
-        source_text: &str,
-        observed: Option<&Fingerprint>,
-    ) -> Result<String, String> {
-        let canonical = crate::discovery::canonical_plan_text(source_text)?;
-        let plan_id = crate::discovery::stable_plan_id(binding.family, binding.shape, &canonical);
-        let text = crate::discovery::text_with_id(&canonical, &plan_id)?;
-        let box_id = crate::discovery::r2o_box_id_for(self, &text, observed, None);
-        binding.kind = "initial".into();
-        binding.plan_id = plan_id.as_str().into();
-        binding.measured_endpoint = Some(Box::new(endpoint));
-        binding.port = endpoint.port();
-        binding.level = 3;
-        binding.successes = 1;
-        let now = binding.confirmed;
-        let index = self.r2o_box_ensure(&box_id);
-        let record = &mut self.boxes[index];
-        if let Some(observed) = observed {
-            if record.fingerprint.signals.is_empty() {
-                record.fingerprint = observed.clone();
-            } else {
-                record.fingerprint.merge_verified_diagnosis(observed);
-            }
-        }
-        if !record.plans.iter().any(|saved| saved.id == plan_id) {
-            record.plans.push(Plan {
-                id: plan_id.as_str().into(),
-                proto: "tls".into(),
-                text,
-                added: now,
-                successes: 0,
-                enabled: true,
-            });
-        }
-        let existing = record
-            .bindings
-            .iter()
-            .position(|stored| binding_merge_key(stored) == binding_merge_key(&binding));
-        if let Some(position) = existing {
-            let stored = &mut record.bindings[position];
-            stored.confirmed = stored.confirmed.max(now);
-            stored.successes = stored.successes.saturating_add(1);
-            stored.recheck = BindingRecheck::default();
-        } else {
-            record.bindings.push(binding);
-            trim_checked_bindings(&mut record.bindings, "initial");
-        }
-        if record.created == 0 {
-            record.created = now;
-        }
-        record.updated = record.updated.max(now);
-        Ok(plan_id)
-    }
-
     /// C `box_ensure` (`core/sched.c`): найти коробку по id или создать
     /// пустую запись с этим id. Новые поля — нули, как `memset` в C;
     /// вызывающий заполняет created/updated.
@@ -916,11 +480,11 @@ impl Catalog {
     ) -> Result<Self, CatalogError> {
         let mut merged = Self {
             boxes: merge_entries(
-                [&base.boxes[..], &local.boxes[..], &latest.boxes[..]]
-                    .map(|items| (items, items.len())),
+                &base.boxes,
+                &local.boxes,
+                &latest.boxes,
                 |record| record.id.as_str(),
                 merge_box_record,
-                Vec::with_capacity,
             ),
             domain_state: merge_optional(
                 base.domain_state.as_ref(),
@@ -942,41 +506,13 @@ impl Catalog {
         Ok(merged)
     }
 
-    /// Использовать рабочий снимок, когда слияние дало бы тот же каталог.
-    pub fn merge_for_save<'a>(
-        base: &Self,
-        local: &'a Self,
-        latest: &Self,
-    ) -> Result<Cow<'a, Self>, CatalogError> {
-        if latest == base && boxes_keep_merge_order(&base.boxes, &local.boxes) {
-            if let Some(state) = &local.domain_state {
-                let mut rebuilt = state.clone();
-                rebuilt.restore()?;
-                if rebuilt != *state {
-                    let mut merged = local.clone();
-                    merged.domain_state = Some(rebuilt);
-                    merged.validate()?;
-                    return Ok(Cow::Owned(merged));
-                }
-            }
-            local.validate()?;
-            return Ok(Cow::Borrowed(local));
-        }
-        Self::merge_concurrent_changes(base, local, latest).map(Cow::Owned)
-    }
-
     pub fn parse(input: &[u8]) -> Result<Self, CatalogError> {
         if input.len() as u64 > MAX_CATALOG_BYTES {
             return Err(CatalogError::new("catalog file exceeds 64 MiB"));
         }
         check_json_depth(input)?;
-        let decoded: CatalogInput = {
-            // Словарь нужен только на время чтения большого снимка.
-            #[cfg(target_arch = "mips")]
-            let _plan_ids = (input.len() >= 48 * 1024).then(RestorePlanIds::begin);
-            serde_json::from_slice(input)
-        }
-        .map_err(|error| CatalogError::new(format!("invalid catalog JSON: {error}")))?;
+        let decoded: CatalogInput = serde_json::from_slice(input)
+            .map_err(|error| CatalogError::new(format!("invalid catalog JSON: {error}")))?;
         if decoded.schema.is_some_and(|schema| schema != 1) {
             return Err(CatalogError::new("unsupported catalog schema"));
         }
@@ -1008,8 +544,9 @@ impl Catalog {
             domain_state,
             network_whitelist: decoded.network_whitelist,
         };
+        // Schema 1 controllers predating RAW keep the binding kind but omit
+        // raw_profile on save. Its exact scope cannot be recovered.
         for record in &mut catalog.boxes {
-            // У старой RAW-привязки без профиля нельзя восстановить точную область.
             record
                 .bindings
                 .retain(|binding| binding.kind != "raw" || !binding.raw_profile.is_empty());
@@ -1102,13 +639,14 @@ impl Catalog {
         write_new_catalog(destination, content.as_bytes(), sequence)
     }
 
-    /// Оценка памяти для массивов коробок, планов и привязок, текста планов
-    /// с завершающим байтом и самой структуры `DomainState`.
+    /// In-memory размер записей/планов/привязок.
+    ///
+    /// Считаются массивы записей/планов/привязок и текст планов (`strlen+1`),
+    /// плюс `DomainState`, если группы загружены. Содержимое `Vec` внутри
+    /// групп C тоже не учитывает (`groups` — одна структура).
     pub fn memory_bytes(&self) -> u64 {
         let mut bytes = (self.boxes.len() * std::mem::size_of::<BoxRecord>()) as u64;
         for box_record in &self.boxes {
-            bytes += (box_record.measured_properties.capacity()
-                * std::mem::size_of::<BoxProperties>()) as u64;
             bytes += (box_record.plans.len() * std::mem::size_of::<Plan>()) as u64;
             bytes += (box_record.bindings.len() * std::mem::size_of::<Binding>()) as u64;
             for plan in &box_record.plans {
@@ -1139,7 +677,7 @@ impl Catalog {
         pretty: bool,
     ) -> Result<(), CatalogError> {
         self.validate()?;
-        validate_timestamp(updated)?;
+        timestamp_date(updated)?;
         let mut rebuilt_domain_state = self.domain_state.clone();
         if let Some(state) = &mut rebuilt_domain_state {
             state.restore()?;
@@ -1200,7 +738,7 @@ pub(crate) fn write_atomic(
     buffer: usize,
     limit: u64,
     private: bool,
-    write: impl FnOnce(&mut CatalogFileWriter) -> Result<(), CatalogError>,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), CatalogError>,
 ) -> Result<(), CatalogError> {
     let path_bytes = path.to_string_lossy().len();
     if path_bytes > MAX_CATALOG_PATH_BYTES {
@@ -1271,53 +809,6 @@ pub(crate) fn replace_file_atomic(
 }
 
 impl Catalog {
-    pub fn measured_box_properties(
-        &self,
-        observed: &Fingerprint,
-        scope: ProbeScope,
-    ) -> Option<&DpiProps> {
-        let mut models = self
-            .boxes
-            .iter()
-            .filter(|record| record.fingerprint.is_compatible_with(observed));
-        let record = models.next()?;
-        if models.next().is_some() {
-            return None;
-        }
-        record
-            .measured_properties
-            .iter()
-            .find(|row| row.scope == scope)
-            .map(|row| &row.measured)
-    }
-
-    pub fn note_box_properties(
-        &mut self,
-        owner: &str,
-        observed: &Fingerprint,
-        properties: BoxProperties,
-    ) {
-        if !properties.valid_scope() || properties.measured == DpiProps::default() {
-            return;
-        }
-        let Some(record) = self
-            .boxes
-            .iter_mut()
-            .find(|record| record.id == owner && record.fingerprint.is_compatible_with(observed))
-        else {
-            return;
-        };
-        if let Some(saved) = record
-            .measured_properties
-            .iter_mut()
-            .find(|row| row.scope == properties.scope)
-        {
-            saved.measured = DpiProps::merge_measured(None, &saved.measured, &properties.measured);
-        } else if record.measured_properties.len() < MAX_BOX_PROPERTY_SCOPES {
-            record.measured_properties.push(properties);
-        }
-    }
-
     pub fn match_fingerprint(&self, observed: &Fingerprint) -> Option<usize> {
         self.boxes
             .iter()
@@ -1355,45 +846,29 @@ impl Catalog {
     fn validate(&self) -> Result<(), CatalogError> {
         for (box_index, box_record) in self.boxes.iter().enumerate() {
             validate_string(&box_record.id, 39, "box.id")?;
-            if box_record.measured_properties.len() > MAX_BOX_PROPERTY_SCOPES
-                || box_record
-                    .measured_properties
-                    .iter()
-                    .enumerate()
-                    .any(|(index, row)| {
-                        !row.valid_scope()
-                            || box_record.measured_properties[..index]
-                                .iter()
-                                .any(|prior| prior.scope == row.scope)
-                    })
-            {
-                return Err(CatalogError::new(format!(
-                    "box {box_index}: invalid measured properties"
-                )));
-            }
             if box_record.fingerprint.signals.len() > MAX_SIGNALS {
                 return Err(CatalogError::new(format!(
                     "box {box_index}: fingerprint has more than {MAX_SIGNALS} signals"
                 )));
             }
-            validate_timestamp(box_record.created)?;
-            validate_timestamp(box_record.updated)?;
+            timestamp_date(box_record.created)?;
+            timestamp_date(box_record.updated)?;
             for signal in &box_record.fingerprint.signals {
                 validate_string(&signal.kind, 23, "signal.kind")?;
             }
             for plan in &box_record.plans {
-                validate_plan_id(&plan.id, "plan.id")?;
+                validate_string(&plan.id, 39, "plan.id")?;
                 validate_string(&plan.proto, 7, "plan.proto")?;
                 validate_string(&plan.text, usize::MAX, "plan.text")?;
-                validate_timestamp(plan.added)?;
+                timestamp_date(plan.added)?;
             }
-            box_record.bindings.try_for_each(|binding| {
+            for binding in &box_record.bindings {
                 validate_string(&binding.kind, 7, "binding.kind")?;
                 validate_string(&binding.target, 255, "binding.target")?;
-                validate_plan_id(&binding.plan_id, "binding.plan_id")?;
+                validate_string(&binding.plan_id, 39, "binding.plan_id")?;
                 validate_string(&binding.probe_path, 511, "binding.probe_path")?;
                 validate_string(&binding.ech_origin, 255, "binding.ech_origin")?;
-                validate_timestamp(binding.confirmed)?;
+                timestamp_date(binding.confirmed)?;
                 if !matches!(binding.family, 4 | 6) {
                     return Err(CatalogError::new(format!(
                         "box {box_index}: binding.family must be 4 or 6"
@@ -1404,53 +879,6 @@ impl Catalog {
                         "box {box_index}: binding.tcp_profile must be 0, 1 or 2"
                     )));
                 }
-                if binding.kind == "direct"
-                    && (box_record.id != DIRECT_BOX
-                        || binding.enabled
-                        || binding.level != 0
-                        || !binding.plan_id.is_empty()
-                        || !matches!(binding.transport, 6 | 17)
-                        || binding.tcp_profile != 0
-                            && (binding.transport != 6
-                                || binding.port != 443
-                                || binding.verified_by != 1
-                                || !matches!(
-                                    binding.shape,
-                                    r2o_core::control::SHAPE_MODERN
-                                        | r2o_core::control::SHAPE_LEGACY
-                                        | r2o_core::control::SHAPE_ECH_TCP
-                                ))
-                        || !binding
-                            .measured_endpoint
-                            .as_deref()
-                            .is_some_and(|endpoint| {
-                                binding.port != 0
-                                    && endpoint.port() == binding.port
-                                    && endpoint.is_ipv4() == (binding.family == 4)
-                            }))
-                {
-                    return Err(CatalogError::new(format!(
-                        "box {box_index}: invalid direct binding"
-                    )));
-                }
-                if binding.kind == "initial"
-                    && (binding.enabled
-                        || binding.level != 3
-                        || binding.plan_id.is_empty()
-                        || binding.transport != 6
-                        || !binding
-                            .measured_endpoint
-                            .as_deref()
-                            .is_some_and(|endpoint| {
-                                binding.port != 0
-                                    && endpoint.port() == binding.port
-                                    && endpoint.is_ipv4() == (binding.family == 4)
-                            }))
-                {
-                    return Err(CatalogError::new(format!(
-                        "box {box_index}: invalid initial plan binding"
-                    )));
-                }
                 if (binding.kind == "raw" || !binding.raw_profile.is_empty())
                     && !crate::raw_discovery::valid_binding(binding)
                 {
@@ -1458,11 +886,10 @@ impl Catalog {
                         "box {box_index}: invalid RAW endpoint binding"
                     )));
                 }
-                if let Some(recheck_since) = binding.recheck.since() {
-                    validate_timestamp(recheck_since)?;
+                if let Some(recheck_since) = binding.recheck_since {
+                    timestamp_date(recheck_since)?;
                 }
-                Ok(())
-            })?;
+            }
         }
         if let Some(groups) = &self.domain_state {
             if groups.groups.len() > MAX_DOMAIN_GROUPS {
@@ -1480,16 +907,16 @@ impl Catalog {
                 validate_string(&observation.name, 255, "domain_observation.name")?;
                 validate_string(&observation.plan_id, 39, "domain_observation.plan_id")?;
                 validate_group_key(&observation.key)?;
-                validate_timestamp(observation.at)?;
+                timestamp_date(observation.at)?;
             }
             if let Some(disabled_at) = groups.disabled_at {
-                validate_timestamp(disabled_at)?;
+                timestamp_date(disabled_at)?;
             }
         }
         if let Some(network) = &self.network_whitelist {
             validate_string(&network.name, 255, "network_whitelist.name")?;
             if let Some(confirmed_at) = network.confirmed_at {
-                validate_timestamp(confirmed_at)?;
+                timestamp_date(confirmed_at)?;
             }
         }
         Ok(())
@@ -1630,21 +1057,21 @@ fn merge_optional<T: Clone + PartialEq>(
     }
 }
 
-fn merge_entries<'a, T: 'a, K, R>(
-    snapshots: [(impl IntoIterator<Item = &'a T>, usize); 3],
+fn merge_entries<'a, T, K>(
+    base: &'a [T],
+    local: &'a [T],
+    latest: &'a [T],
     key: impl Fn(&'a T) -> K,
     merge: impl Fn(Option<&T>, &T, &T) -> T,
-    with_capacity: impl FnOnce(usize) -> R,
-) -> R
+) -> Vec<T>
 where
     T: Clone + PartialEq,
     K: Eq + Hash,
-    R: Extend<T>,
 {
-    let capacity = snapshots.iter().map(|(_, len)| *len).max().unwrap_or(0);
+    let capacity = base.len().max(local.len()).max(latest.len());
     let mut index = HashMap::with_capacity(capacity);
     let mut rows = Vec::with_capacity(capacity);
-    for (snapshot, (records, _)) in snapshots.into_iter().enumerate() {
+    for (snapshot, records) in [base, local, latest].into_iter().enumerate() {
         for record in records {
             let row = *index.entry(key(record)).or_insert_with(|| {
                 let next = rows.len();
@@ -1656,33 +1083,12 @@ where
         }
     }
     drop(index);
-    let mut merged = with_capacity(rows.len());
+    let mut merged = Vec::with_capacity(rows.len());
     merged.extend(
         rows.into_iter()
             .filter_map(|[base, local, latest]| merge_optional(base, local, latest, &merge)),
     );
     merged
-}
-
-fn boxes_keep_merge_order(base: &[BoxRecord], local: &[BoxRecord]) -> bool {
-    let mut positions = HashMap::with_capacity(base.len().max(local.len()));
-    for (position, record) in base.iter().enumerate() {
-        positions.entry(record.id.as_str()).or_insert(position);
-    }
-    let mut next_new = base.len();
-    let mut minimum = 0;
-    for record in local {
-        let position = *positions.entry(record.id.as_str()).or_insert_with(|| {
-            let position = next_new;
-            next_new += 1;
-            position
-        });
-        if position < minimum {
-            return false;
-        }
-        minimum = position + 1;
-    }
-    true
 }
 
 fn merge_field<T: Clone + PartialEq>(base: Option<&T>, local: &T, latest: &T) -> T {
@@ -1706,35 +1112,14 @@ fn merge_counter(base: Option<i32>, local: i32, latest: i32) -> i32 {
     }
 }
 
-fn trim_checked_bindings(bindings: &mut CatalogBindings, kind: &str) {
-    let count = bindings
-        .iter()
-        .filter(|binding| binding.kind.as_str() == kind)
-        .count();
-    for _ in DIRECT_BINDINGS_MAX..count {
-        let Some((oldest, _)) = bindings
-            .iter()
-            .enumerate()
-            .filter(|(_, binding)| binding.kind.as_str() == kind)
-            .min_by_key(|(_, binding)| binding.confirmed)
-        else {
-            break;
-        };
-        bindings.remove(oldest);
-    }
-}
-
 fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRecord) -> BoxRecord {
     let base_fingerprint = base.map(|base| &base.fingerprint);
     let base_fingerprint_default = Fingerprint::default();
     let base_fingerprint = base_fingerprint.unwrap_or(&base_fingerprint_default);
     let signals = merge_entries(
-        [
-            &base_fingerprint.signals,
-            &local.fingerprint.signals,
-            &latest.fingerprint.signals,
-        ]
-        .map(|items| (items, items.len())),
+        &base_fingerprint.signals,
+        &local.fingerprint.signals,
+        &latest.fingerprint.signals,
         |signal| {
             (
                 signal.kind.as_str(),
@@ -1746,7 +1131,6 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
             )
         },
         merge_signal,
-        Vec::with_capacity,
     );
     let fingerprint = Fingerprint {
         method: merge_field(
@@ -1756,52 +1140,28 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
         ),
         signals,
     };
-    let base_properties = base.map_or(&[][..], |base| base.measured_properties.as_slice());
-    let mut measured_properties = merge_entries(
-        [
-            base_properties,
-            &local.measured_properties,
-            &latest.measured_properties,
-        ]
-        .map(|items| (items, items.len())),
-        |row| row.scope,
-        |base, local, latest| BoxProperties {
-            scope: local.scope,
-            measured: DpiProps::merge_measured(
-                base.map(|row| &row.measured),
-                &local.measured,
-                &latest.measured,
-            ),
-        },
-        Vec::with_capacity,
-    );
-    measured_properties.truncate(MAX_BOX_PROPERTY_SCOPES);
     let base_plans = base.map_or(&[][..], |base| base.plans.as_slice());
     let plans = merge_entries(
-        [base_plans, &local.plans, &latest.plans].map(|items| (items, items.len())),
+        base_plans,
+        &local.plans,
+        &latest.plans,
         |plan| plan.id.as_str(),
         merge_plan,
-        Vec::with_capacity,
     );
-    let empty = CatalogBindings::default();
-    let base_bindings = base.map_or(&empty, |base| &base.bindings);
-    let mut bindings = merge_entries(
-        [base_bindings, &local.bindings, &latest.bindings].map(|items| (items, items.len())),
+    let base_bindings = base.map_or(&[][..], |base| base.bindings.as_slice());
+    let bindings = merge_entries(
+        base_bindings,
+        &local.bindings,
+        &latest.bindings,
         binding_merge_key,
         merge_binding,
-        CatalogBindings::with_capacity,
     );
-    if local.id == DIRECT_BOX {
-        trim_checked_bindings(&mut bindings, "direct");
-    }
-    trim_checked_bindings(&mut bindings, "initial");
 
     BoxRecord {
         id: local.id.clone(),
         created: local.created.min(latest.created),
         updated: local.updated.max(latest.updated),
         fingerprint,
-        measured_properties,
         plans,
         bindings,
     }
@@ -1825,7 +1185,6 @@ fn merge_signal(base: Option<&Signal>, local: &Signal, latest: &Signal) -> Signa
             &local.packets,
             &latest.packets,
         ),
-        rst_peer_mismatch: local.rst_peer_mismatch || latest.rst_peer_mismatch,
     }
 }
 
@@ -1848,62 +1207,23 @@ fn merge_plan(base: Option<&Plan>, local: &Plan, latest: &Plan) -> Plan {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BindingScopeKey<'a>(&'a Binding);
-
-impl BindingScopeKey<'_> {
-    fn fields(
-        &self,
-    ) -> (
-        &str,
-        &str,
-        u8,
-        u8,
-        u8,
-        u16,
-        &str,
-        &str,
-        Option<(&SocketAddr, u8)>,
-    ) {
-        let binding = self.0;
-        (
-            binding.kind.as_str(),
-            binding.target.as_str(),
-            binding.transport,
-            binding.family,
-            binding.shape,
-            binding.port,
-            binding.probe_path.as_ref(),
-            binding.ech_origin.as_ref(),
-            binding
-                .measured_endpoint
-                .as_deref()
-                .map(|endpoint| (endpoint, binding.tcp_profile)),
-        )
-    }
-}
-
-impl PartialEq for BindingScopeKey<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.fields() == other.fields()
-    }
-}
-
-impl Eq for BindingScopeKey<'_> {}
-
-impl Hash for BindingScopeKey<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.fields().hash(state);
-    }
-}
-
-fn binding_merge_key(binding: &Binding) -> (&str, BindingScopeKey<'_>) {
-    (binding.plan_id.as_str(), BindingScopeKey(binding))
+fn binding_merge_key(binding: &Binding) -> (&str, &str, &str, u8, u8, u8, u16, &str, &str) {
+    (
+        binding.kind.as_str(),
+        binding.target.as_str(),
+        binding.plan_id.as_str(),
+        binding.transport,
+        binding.family,
+        binding.shape,
+        binding.port,
+        binding.probe_path.as_str(),
+        binding.ech_origin.as_str(),
+    )
 }
 
 fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> Binding {
     Binding {
-        kind: local.kind.to_owned(),
+        kind: local.kind.clone(),
         target: local.target.clone(),
         plan_id: local.plan_id.clone(),
         level: merge_field(base.map(|base| &base.level), &local.level, &latest.level),
@@ -1937,7 +1257,6 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
             &local.tcp_profile,
             &latest.tcp_profile,
         ),
-        measured_endpoint: local.measured_endpoint.clone(),
         verified_by: merge_field(
             base.map(|base| &base.verified_by),
             &local.verified_by,
@@ -1946,17 +1265,15 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
         input: merge_field(base.map(|base| &base.input), &local.input, &latest.input),
         probe_path: local.probe_path.clone(),
         ech_origin: local.ech_origin.clone(),
-        recheck: BindingRecheck::new(
-            merge_optional_timestamp(
-                base.and_then(|base| base.recheck.since()),
-                local.recheck.since(),
-                latest.recheck.since(),
-            ),
-            merge_field(
-                base.map(|base| base.recheck.monotonic()).as_ref(),
-                &local.recheck.monotonic(),
-                &latest.recheck.monotonic(),
-            ),
+        recheck_since: merge_optional_timestamp(
+            base.and_then(|base| base.recheck_since),
+            local.recheck_since,
+            latest.recheck_since,
+        ),
+        recheck_mono: merge_field(
+            base.map(|base| &base.recheck_mono),
+            &local.recheck_mono,
+            &latest.recheck_mono,
         ),
         budget: merge_field(base.map(|base| &base.budget), &local.budget, &latest.budget),
     }
@@ -2008,12 +1325,12 @@ fn merge_domain_state(
     latest: &DomainState,
 ) -> DomainState {
     let base_observations = base.map_or(&[][..], |base| base.observations.as_slice());
-    let mut observations: Vec<_> = merge_entries(
-        [base_observations, &local.observations, &latest.observations]
-            .map(|items| (items, items.len())),
+    let mut observations = merge_entries(
+        base_observations,
+        &local.observations,
+        &latest.observations,
         domain_observation_key,
         merge_domain_observation,
-        Vec::with_capacity,
     );
 
     // A non-failure observation replaces another plan's non-failure observation
@@ -2122,17 +1439,6 @@ fn validate_group_key(key: &GroupKey) -> Result<(), CatalogError> {
     validate_string(&key.ech_origin, 255, "domain.ech_origin")
 }
 
-fn validate_plan_id(id: &CatalogPlanId, field: &str) -> Result<(), CatalogError> {
-    #[cfg(target_arch = "mips")]
-    {
-        id.validate(field)
-    }
-    #[cfg(not(target_arch = "mips"))]
-    {
-        validate_string(id, MAX_PLAN_ID_BYTES, field)
-    }
-}
-
 fn validate_string(value: &str, max_bytes: usize, field: &str) -> Result<(), CatalogError> {
     if value.as_bytes().contains(&0) {
         return Err(CatalogError::new(format!("{field} contains NUL")));
@@ -2202,10 +1508,6 @@ fn check_json_depth(mut input: &[u8]) -> Result<(), CatalogError> {
 }
 
 fn parse_timestamp(value: &str) -> Result<i64, String> {
-    // В файлах каталога даты записываются с точностью до секунды.
-    if let Some(seconds) = parse_whole_utc_timestamp(value.as_bytes()) {
-        return Ok(seconds);
-    }
     if !value.ends_with('Z') {
         return Err("timestamp must be UTC RFC3339 with a Z suffix".into());
     }
@@ -2214,84 +1516,6 @@ fn parse_timestamp(value: &str) -> Result<i64, String> {
         return Err("timestamp must use UTC".into());
     }
     Ok(parsed.unix_timestamp())
-}
-
-fn parse_whole_utc_timestamp(bytes: &[u8]) -> Option<i64> {
-    let &[
-        y0,
-        y1,
-        y2,
-        y3,
-        b'-',
-        m0,
-        m1,
-        b'-',
-        d0,
-        d1,
-        b'T',
-        h0,
-        h1,
-        b':',
-        n0,
-        n1,
-        b':',
-        s0,
-        s1,
-        b'Z',
-    ] = bytes
-    else {
-        return None;
-    };
-    let year_in_century = i32::from(parse_decimal_pair(y2, y3)?);
-    let (year_start, leap) = if [y0, y1] == *b"20" {
-        // В 2000–2099 годах високосный день добавляется каждые четыре года.
-        (
-            days_before_year(2000) + year_in_century * 365 + (year_in_century + 3) / 4,
-            year_in_century % 4 == 0,
-        )
-    } else {
-        let year = i32::from(parse_decimal_pair(y0, y1)?) * 100 + year_in_century;
-        (
-            days_before_year(year),
-            year % 4 == 0 && (year % 100 != 0 || year % 400 == 0),
-        )
-    };
-    let month = usize::from(parse_decimal_pair(m0, m1)?.checked_sub(1)?);
-    let day = i32::from(parse_decimal_pair(d0, d1)?);
-    let hour = i32::from(parse_decimal_pair(h0, h1)?);
-    let minute = i32::from(parse_decimal_pair(n0, n1)?);
-    let second = i32::from(parse_decimal_pair(s0, s1)?);
-    if hour >= 24 || minute >= 60 || second >= 60 {
-        return None;
-    }
-
-    // Год и месяц уже разобраны из фиксированного формата UTC.
-    // Считаем дни и секунды отдельно, расширяя до i64 при переводе в Unix-время.
-    const MONTH_STARTS: [i32; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
-    let [start, end, ..] = MONTH_STARTS.get(month..)? else {
-        return None;
-    };
-    let month_length = end - start + i32::from(leap && month == 1);
-    if !(1..=month_length).contains(&day) {
-        return None;
-    }
-    let days = year_start - days_before_year(1970) + start + i32::from(leap && month > 1) + day - 1;
-    let seconds = hour * 3600 + minute * 60 + second;
-    Some(i64::from(days) * 86_400 + i64::from(seconds))
-}
-
-// Число дней до 1 января года, включая високосный 0000 год.
-const fn days_before_year(year: i32) -> i32 {
-    year * 365 + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400
-}
-
-fn parse_decimal_pair(first: u8, second: u8) -> Option<u8> {
-    let first = first.wrapping_sub(b'0');
-    let second = second.wrapping_sub(b'0');
-    if first > 9 || second > 9 {
-        return None;
-    }
-    Some(first * 10 + second)
 }
 
 fn timestamp_date(value: i64) -> Result<OffsetDateTime, CatalogError> {
@@ -2306,11 +1530,7 @@ fn timestamp_date(value: i64) -> Result<OffsetDateTime, CatalogError> {
     Ok(date)
 }
 
-#[cfg(not(all(
-    target_endian = "little",
-    any(target_arch = "aarch64", target_arch = "mips")
-)))]
-pub(crate) fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
+fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
     // Целые секунды UTC занимают ровно 20 байт, включая суффикс Z.
     let length = timestamp_date(value)?
         .format_into(&mut buffer.as_mut_slice(), &Rfc3339)
@@ -2439,106 +1659,4 @@ mod optional_timestamp_ref {
 
 fn option_is_zero(value: &Option<i64>) -> bool {
     value.is_none_or(|timestamp| timestamp == 0)
-}
-
-fn validate_timestamp(value: i64) -> Result<(), CatalogError> {
-    // Формат каталога задаёт четыре цифры для номера года, от 0000 до 9999.
-    const FIRST: i64 = -62_167_219_200;
-    const LAST: i64 = 253_402_300_799;
-    if (FIRST..=LAST).contains(&value) {
-        Ok(())
-    } else {
-        timestamp_date(value).map(drop)
-    }
-}
-
-#[cfg(all(
-    target_endian = "little",
-    any(target_arch = "aarch64", target_arch = "mips")
-))]
-pub(crate) fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogError> {
-    // Целые секунды UTC занимают ровно 20 байт, включая суффикс Z.
-    let date = timestamp_date(value)?;
-    let (year, month, day) = date.to_calendar_date();
-    let (hour, minute, second) = date.to_hms();
-    *buffer = *b"0000-00-00T00:00:00Z";
-    buffer[0..2].copy_from_slice(&decimal_pair((year / 100) as u8));
-    buffer[2..4].copy_from_slice(&decimal_pair((year % 100) as u8));
-    buffer[5..7].copy_from_slice(&decimal_pair(u8::from(month)));
-    buffer[8..10].copy_from_slice(&decimal_pair(day));
-    buffer[11..13].copy_from_slice(&decimal_pair(hour));
-    buffer[14..16].copy_from_slice(&decimal_pair(minute));
-    buffer[17..19].copy_from_slice(&decimal_pair(second));
-    std::str::from_utf8(buffer).map_err(|error| CatalogError::new(error.to_string()))
-}
-
-#[cfg(all(
-    target_endian = "little",
-    any(target_arch = "aarch64", target_arch = "mips")
-))]
-fn decimal_pair(value: u8) -> [u8; 2] {
-    [b'0' + value / 10, b'0' + value % 10]
-}
-
-#[cfg(test)]
-mod timestamp_tests {
-    use super::*;
-
-    #[test]
-    fn whole_utc_timestamps_match_rfc3339_across_supported_years() {
-        let first = OffsetDateTime::parse("0000-01-01T00:00:00Z", &Rfc3339)
-            .unwrap()
-            .unix_timestamp();
-        let last = OffsetDateTime::parse("9999-12-31T23:59:59Z", &Rfc3339)
-            .unwrap()
-            .unix_timestamp();
-        let evenly_spaced = (0..4096).map(|index| first + (last - first) * index / 4095);
-        for seconds in evenly_spaced.chain([-86_401, -86_400, -1, 0, 1, 86_399, 86_400]) {
-            let date = timestamp_date(seconds).unwrap();
-            let reference = date.format(&Rfc3339).unwrap();
-            let mut buffer = [0; 20];
-            assert_eq!(format_timestamp(seconds, &mut buffer).unwrap(), reference);
-            assert_eq!(
-                parse_whole_utc_timestamp(reference.as_bytes()),
-                Some(seconds)
-            );
-            assert!(validate_timestamp(seconds).is_ok());
-        }
-        for seconds in [i64::MIN, first - 1, last + 1, i64::MAX] {
-            assert!(validate_timestamp(seconds).is_err());
-            assert!(format_timestamp(seconds, &mut [0; 20]).is_err());
-        }
-    }
-
-    #[test]
-    fn utc_reader_retains_legacy_variants_and_rejects_invalid_components() {
-        for value in [
-            "2016-12-31T23:59:60Z",
-            "2024-02-29t23:59:59Z",
-            "2024-02-29 23:59:59Z",
-            "1969-12-31T23:59:59.125Z",
-            "0000-02-29T00:00:00Z",
-            "1900-02-29T00:00:00Z",
-            "1999-12-31T23:59:59Z",
-            "2000-02-29T00:00:00Z",
-            "2001-02-29T00:00:00Z",
-            "2096-02-29T00:00:00Z",
-            "2099-12-31T23:59:59Z",
-            "2100-02-29T00:00:00Z",
-            "2100-03-01T00:00:00Z",
-            "2026-13-01T00:00:00Z",
-            "2026-01-32T00:00:00Z",
-            "2026-01-01T24:00:00Z",
-            "2026-01-01T00:60:00Z",
-            "2026-01-01T00:00:61Z",
-            "2026-01-01T00:00:0éZ",
-        ] {
-            let reference = OffsetDateTime::parse(value, &Rfc3339)
-                .map(OffsetDateTime::unix_timestamp)
-                .map_err(|error| error.to_string());
-            assert_eq!(parse_timestamp(value), reference, "{value}");
-        }
-        assert!(parse_timestamp("2026-01-01T00:00:00+00:00").is_err());
-        assert!(parse_timestamp("2026-01-01T00:00:00z").is_err());
-    }
 }
