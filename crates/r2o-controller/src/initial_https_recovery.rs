@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use r2o_controller::discovery::DiscoveryTarget;
-use r2o_controller::ech::{R2oEchDnsAnswer, resolve_ech_dns};
+use r2o_controller::ech::{R2oEchDnsAnswer, resolve_recovery_ech_dns};
 use r2o_controller::fetch::{FetchOptions, FetchResult, verify_initial_https};
 use r2o_controller::r2o_resource_limit::R2oMeasurementGate;
 use r2o_core::control::{self, R2oTcpExchangeEvent};
@@ -43,11 +43,12 @@ impl Target {
         })
     }
 
-    fn verify(&self, mark: u32) -> Option<Instant> {
+    fn verify(&self, mark: u32) -> Option<(Instant, u8)> {
         let shape = control::r2o_link_shape_tcp_base(self.shape);
         let deadline = if shape == control::SHAPE_ECH_TCP {
             // Синтетический GREASE сопоставим только при свежем отсутствии ECHConfig.
-            let R2oEchDnsAnswer::NoConfig { ttl } = resolve_ech_dns(&self.name, Some(mark)).ok()?
+            let R2oEchDnsAnswer::NoConfig { ttl } =
+                resolve_recovery_ech_dns(&self.name, mark).ok()?
             else {
                 return None;
             };
@@ -55,7 +56,7 @@ impl Target {
         } else {
             None
         };
-        let result = verify_initial_https(
+        let (result, measured_shape) = verify_initial_https(
             &FetchOptions {
                 name: self.name.clone(),
                 ip: Some(self.endpoint.ip()),
@@ -70,7 +71,12 @@ impl Target {
         )
         .ok()?;
         self.accepts(&result).then(|| {
-            deadline.unwrap_or_else(|| Instant::now() + control::initial_https_lease(self.shape))
+            (
+                deadline.unwrap_or_else(|| {
+                    Instant::now() + control::initial_https_lease(measured_shape)
+                }),
+                measured_shape,
+            )
         })
     }
 
@@ -215,7 +221,7 @@ pub(super) struct Recovery {
     replies: Vec<(R2oTcpExchangeEvent, Instant)>,
     checks: VecDeque<(Target, Instant)>,
     attempted: VecDeque<(Target, Instant)>,
-    active: Option<(Target, JoinHandle<Option<Instant>>)>,
+    active: Option<(Target, JoinHandle<Option<(Instant, u8)>>)>,
 }
 
 impl Recovery {
@@ -257,9 +263,12 @@ impl Recovery {
             .active
             .as_ref()
             .is_some_and(|(_, job)| job.is_finished())
-            && let Some((target, job)) = self.active.take()
-            && let Ok(Some(expires)) = job.join()
+            && let Some((mut target, job)) = self.active.take()
+            && let Ok(Some((expires, measured_shape))) = job.join()
         {
+            // Опция в первом SYN — предложение клиента. Исключение действует
+            // только на профиль, который сервер согласовал на прямом сокете.
+            target.shape = measured_shape;
             self.install(client, &target, expires);
         }
         if self.replies.is_empty() && self.checks.is_empty() {

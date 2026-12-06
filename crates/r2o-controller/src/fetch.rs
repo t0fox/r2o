@@ -1925,9 +1925,12 @@ pub fn r2o_verify_probe_baseline(
     r2o_verify_probe_with_encoding(options, encoding)
 }
 
-/// Проверить сертификат и HTTP-ответ на том же TCP-профиле, что у клиента.
+/// Проверить сертификат и HTTP-ответ и вернуть реально согласованный TCP-профиль.
 #[cfg(target_os = "linux")]
-pub fn verify_initial_https(options: &FetchOptions, shape: u8) -> Result<FetchResult, String> {
+pub fn verify_initial_https(
+    options: &FetchOptions,
+    shape: u8,
+) -> Result<(FetchResult, u8), String> {
     use r2o_core::control;
     use std::os::fd::AsRawFd;
 
@@ -1941,10 +1944,8 @@ pub fn verify_initial_https(options: &FetchOptions, shape: u8) -> Result<FetchRe
         .filter(|(_, len)| *len > std::mem::offset_of!(libc::tcp_info, tcpi_options))
         .map(|(info, _)| info.tcpi_options & TCPI_OPT_TIMESTAMPS != 0);
     let profile = control::tcp_profile_from_has_timestamp(timestamps);
-    if !control::is_tcp_context_shape(shape)
-        || profile != control::r2o_link_shape_tcp_profile(shape)
-    {
-        return Err("TCP-профиль прямого соединения отличается от клиентского".into());
+    if profile == control::TCP_PROFILE_UNKNOWN || !control::is_tcp_context_shape(shape) {
+        return Err("TCP-профиль прямого соединения неизвестен".into());
     }
 
     let mut roots = RootCertStore::empty();
@@ -1967,7 +1968,7 @@ pub fn verify_initial_https(options: &FetchOptions, shape: u8) -> Result<FetchRe
             None,
         )?
     };
-    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
+    let result = r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         options,
         socket,
         address,
@@ -1979,7 +1980,10 @@ pub fn verify_initial_https(options: &FetchOptions, shape: u8) -> Result<FetchRe
         None,
         Some(connection),
         |socket| r2o_tcp_counters(socket).data_packets,
-    )
+    )?;
+    let measured_shape =
+        control::r2o_link_shape_tcp_context(control::r2o_link_shape_tcp_base(shape), profile);
+    Ok((result, measured_shape))
 }
 
 /// Path/mark в options, encoding 0..2.

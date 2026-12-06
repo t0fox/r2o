@@ -341,6 +341,13 @@ pub fn resolve_ech_dns(name: &str, mark: Option<u32>) -> Result<R2oEchDnsAnswer,
     R2oEchDnsContext::system(mark)?.query(&name)
 }
 
+/// Для восстановления HTTPS принимается подтверждённое отрицательное кеширование HTTPS RR.
+pub fn resolve_recovery_ech_dns(name: &str, mark: u32) -> Result<R2oEchDnsAnswer, String> {
+    let name = r2o_ech_normalize_name(name)?;
+    let context = R2oEchDnsContext::system(Some(mark))?;
+    r2o_ech_query_resolver_with_nodata(&name, context.resolver, context.mark, true)
+}
+
 fn r2o_ech_system_resolver() -> Result<SocketAddr, String> {
     let contents = std::fs::read_to_string("/etc/resolv.conf")
         .map_err(|error| format!("не удалось прочитать /etc/resolv.conf: {error}"))?;
@@ -363,6 +370,15 @@ fn r2o_ech_query_resolver(
     name: &str,
     resolver: SocketAddr,
     mark: Option<u32>,
+) -> Result<R2oEchDnsAnswer, String> {
+    r2o_ech_query_resolver_with_nodata(name, resolver, mark, false)
+}
+
+fn r2o_ech_query_resolver_with_nodata(
+    name: &str,
+    resolver: SocketAddr,
+    mark: Option<u32>,
+    allow_nodata: bool,
 ) -> Result<R2oEchDnsAnswer, String> {
     let mut transaction_id = [0_u8; 2];
     rustls::crypto::ring::default_provider()
@@ -409,7 +425,11 @@ fn r2o_ech_query_resolver(
     let length = socket
         .recv(&mut reply)
         .map_err(|error| format!("не получен HTTPS-ответ DNS: {error}"))?;
-    r2o_ech_parse_https_reply(name, transaction_id, &reply[..length])
+    if allow_nodata {
+        r2o_ech_parse_https_reply_with_nodata(name, transaction_id, &reply[..length], true)
+    } else {
+        r2o_ech_parse_https_reply(name, transaction_id, &reply[..length])
+    }
 }
 
 pub fn r2o_ech_normalize_name(name: &str) -> Result<String, String> {
@@ -451,6 +471,15 @@ fn r2o_ech_parse_https_reply(
     transaction_id: [u8; 2],
     reply: &[u8],
 ) -> Result<R2oEchDnsAnswer, String> {
+    r2o_ech_parse_https_reply_with_nodata(expected_name, transaction_id, reply, false)
+}
+
+fn r2o_ech_parse_https_reply_with_nodata(
+    expected_name: &str,
+    transaction_id: [u8; 2],
+    reply: &[u8],
+    allow_nodata: bool,
+) -> Result<R2oEchDnsAnswer, String> {
     if reply.len() < 12
         || reply[..2] != transaction_id
         || reply[2] & 0x80 == 0
@@ -474,6 +503,12 @@ fn r2o_ech_parse_https_reply(
     let answers = usize::from(r2o_ech_u16(reply, 6)?);
     if answers > 64 {
         return Err("ответ HTTPS DNS превышает предел в 64 записи".into());
+    }
+    if answers == 0
+        && allow_nodata
+        && let Some(ttl) = r2o_ech_negative_ttl(reply, cursor, &expected_name)?
+    {
+        return Ok(R2oEchDnsAnswer::NoConfig { ttl });
     }
     let mut no_ech_ttl = None::<Duration>;
     let mut ambiguous = false;
@@ -562,6 +597,46 @@ fn r2o_ech_parse_https_reply(
         return Ok(R2oEchDnsAnswer::NoConfig { ttl });
     }
     Err("HTTPS RR не содержит совместимой ECH-конфигурации".into())
+}
+
+fn r2o_ech_negative_ttl(
+    reply: &[u8],
+    mut cursor: usize,
+    host: &str,
+) -> Result<Option<Duration>, String> {
+    let authority = r2o_ech_u16(reply, 8)?;
+    if authority > 64 {
+        return Err("слишком много записей в секции полномочий DNS".into());
+    }
+    let mut minimum = None::<u32>;
+    for _ in 0..authority {
+        let (owner, header) = r2o_ech_dns_name(reply, cursor)?;
+        let start = header + 10;
+        let size = usize::from(r2o_ech_u16(reply, header + 8)?);
+        let end = start + size;
+        let body = reply
+            .get(start..end)
+            .ok_or("запись секции полномочий DNS обрезана")?;
+        cursor = end;
+        if r2o_ech_u16(reply, header)? != 6
+            || r2o_ech_u16(reply, header + 2)? != 1
+            || (owner != host && !host.strip_suffix(&owner).is_some_and(|p| p.ends_with('.')))
+        {
+            continue;
+        }
+        let (_, contact) = r2o_ech_dns_name(reply, start)?;
+        let (_, fields) = r2o_ech_dns_name(reply, contact)?;
+        if fields.checked_add(20) != Some(end) {
+            return Err("некорректная запись SOA в ответе HTTPS DNS".into());
+        }
+        let ttl = u32::from_be_bytes(reply[header + 4..header + 8].try_into().unwrap());
+        let negative_ttl = u32::from_be_bytes(body[body.len() - 4..].try_into().unwrap());
+        let ttl = ttl.min(negative_ttl);
+        minimum = Some(minimum.map_or(ttl, |known| known.min(ttl)));
+    }
+    Ok(minimum
+        .filter(|ttl| *ttl > 0)
+        .map(|ttl| Duration::from_secs(u64::from(ttl))))
 }
 
 fn r2o_ech_select_config(configs: &[u8]) -> Option<R2oEchConfig> {
@@ -972,6 +1047,33 @@ mod tests {
         );
         without_ech[rr_start + 13] = 0;
         assert!(r2o_ech_parse_https_reply(name, id, &without_ech).is_err());
+    }
+
+    #[test]
+    fn отрицательный_https_ответ_используется_только_при_восстановлении() {
+        let host = "test.example";
+        let id = [0x12, 0x34];
+        let mut reply = r2o_ech_https_query(host, id).unwrap();
+        reply[2..4].copy_from_slice(&[0x81, 0x80]);
+        reply[8..10].copy_from_slice(&[0, 1]);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1]);
+        reply.extend_from_slice(&300_u32.to_be_bytes());
+        reply.extend_from_slice(&[0, 24, 0xc0, 0x0c, 0xc0, 0x0c]);
+        reply.extend_from_slice(&[0; 16]);
+        reply.extend_from_slice(&90_u32.to_be_bytes());
+        assert!(r2o_ech_parse_https_reply(host, id, &reply).is_err());
+        assert_eq!(
+            r2o_ech_parse_https_reply_with_nodata(host, id, &reply, true).unwrap(),
+            R2oEchDnsAnswer::NoConfig {
+                ttl: Duration::from_secs(90)
+            },
+        );
+        assert!(
+            r2o_ech_parse_https_reply_with_nodata(host, id, &reply[..reply.len() - 1], true)
+                .is_err()
+        );
+        reply[3] = 0x83;
+        assert!(r2o_ech_parse_https_reply_with_nodata(host, id, &reply, true).is_err());
     }
 
     #[test]
