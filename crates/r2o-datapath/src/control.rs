@@ -45,6 +45,7 @@ const MAX_VOICE_ADDR_PLANS: usize = 128;
 
 const MAX_SUFFIX_PLANS: usize = 64;
 const MAX_DOMAIN_BYPASSES: usize = 256;
+const MAX_INITIAL_HTTPS_DIRECT: usize = 256;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct NamePlanKey {
@@ -89,6 +90,11 @@ struct DomainBypassKey {
     shape: u8,
 }
 
+struct DirectHttpsName {
+    name: String,
+    expires: Instant,
+}
+
 pub struct NamePlans {
     plans: HashMap<NamePlanKey, InstalledPlan>,
     has_tcp_order: bool,
@@ -97,6 +103,7 @@ pub struct NamePlans {
     addr_plans: HashMap<AddrPlanKey, InstalledPlan>,
     suffix_plans: HashMap<SuffixPlanKey, InstalledPlan>,
     domain_bypasses: HashSet<DomainBypassKey>,
+    initial_https_direct: HashMap<(IpAddr, u8), Vec<DirectHttpsName>>,
     probes: HashMap<NameProbeKey, ProbePlan>,
     voice_addr_plans: HashMap<Ipv4Addr, InstalledPlan>,
     voice_addr_probes: HashMap<VoiceProbeKey, VoiceProbePlan>,
@@ -240,6 +247,7 @@ impl NamePlans {
             addr_plans: HashMap::new(),
             suffix_plans: HashMap::new(),
             domain_bypasses: HashSet::new(),
+            initial_https_direct: HashMap::new(),
             probes: HashMap::new(),
             voice_addr_plans: HashMap::new(),
             voice_addr_probes: HashMap::new(),
@@ -507,6 +515,7 @@ impl NamePlans {
                     self.addr_plans.clear();
                     self.suffix_plans.clear();
                     self.domain_bypasses.clear();
+                    self.initial_https_direct.clear();
                     self.probes.clear();
                     self.voice_addr_plans.clear();
                     self.voice_addr_probes.clear();
@@ -1017,6 +1026,11 @@ impl NamePlans {
         }
         // Именованного плана нет: первый ClientHello защищает временная
         // endpoint-проба, поставленная по SYN до раскрытия SNI.
+        let allow_syn_probe = allow_syn_probe
+            && (controller_probe
+                || tcp.destination_port != 443
+                || self.initial_https_direct.is_empty()
+                || !self.skip_initial_https(view.dst.as_ip_addr(), sni, shape, Instant::now()));
         if let Some(plan) = self.find_tcp_endpoint_probe(
             view.dst,
             view.family,
@@ -1090,8 +1104,9 @@ impl NamePlans {
     /// `qdeny`: запрет QUIC — не знание каталога, и без контроллера снимать
     /// его некому (`plans.c:897-910`).
     pub fn clear_probes(&mut self) {
-        let mut cleared = !self.dns_plans.is_empty();
+        let mut cleared = !self.dns_plans.is_empty() || !self.initial_https_direct.is_empty();
         self.dns_plans.clear();
+        self.initial_https_direct.clear();
         self.plans.retain(|_, entry| {
             if entry.plan.quic_deny() {
                 cleared = true;
@@ -1960,8 +1975,11 @@ impl NamePlans {
         let Some(name_len) = body.first().copied().map(usize::from) else {
             return (false, control::ACK_BAD_ARGS);
         };
-        if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() != name_len + 4 {
+        if name_len == 0 || name_len > control::MAX_DNS_NAME_LEN || body.len() < name_len + 4 {
             return (false, control::ACK_BAD_ARGS);
+        }
+        if body.len() > name_len + 4 {
+            return self.set_initial_https_direct(body, name_len, Instant::now());
         }
         let Some(name) = canonical_area_name(&body[1..1 + name_len]) else {
             return (false, control::ACK_BAD_ARGS);
@@ -1987,6 +2005,76 @@ impl NamePlans {
         }
         self.domain_bypasses.insert(key);
         (true, control::ACK_OK)
+    }
+
+    fn set_initial_https_direct(
+        &mut self,
+        body: &[u8],
+        name_len: usize,
+        now: Instant,
+    ) -> (bool, u8) {
+        let transport = body[1 + name_len];
+        let shape = body[2 + name_len];
+        let family = body[3 + name_len];
+        let extra = &body[4 + name_len..];
+        let address = match (family, extra.len()) {
+            (4, 6) => IpAddr::from(<[u8; 4]>::try_from(&extra[..4]).unwrap()),
+            (6, 18) => IpAddr::from(<[u8; 16]>::try_from(&extra[..16]).unwrap()),
+            _ => return (false, control::ACK_BAD_ARGS),
+        };
+        let lease = Duration::from_secs(u64::from(u16::from_be_bytes(
+            extra[extra.len() - 2..].try_into().unwrap(),
+        )))
+        .min(control::initial_https_lease(shape));
+        if transport != 6 || lease.is_zero() || !is_tcp_context_shape(shape) {
+            return (false, control::ACK_BAD_ARGS);
+        }
+        let Some(name) = canonical_name(&body[1..1 + name_len]) else {
+            return (false, control::ACK_BAD_ARGS);
+        };
+        self.initial_https_direct.retain(|_, names| {
+            names.retain(|entry| entry.expires > now);
+            !names.is_empty()
+        });
+        let key = (address, shape);
+        if let Some(entry) = self
+            .initial_https_direct
+            .get_mut(&key)
+            .and_then(|names| names.iter_mut().find(|entry| entry.name == name))
+        {
+            entry.expires = now + lease;
+            return (true, control::ACK_OK);
+        }
+        if self
+            .initial_https_direct
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            >= MAX_INITIAL_HTTPS_DIRECT
+            || self.initial_https_direct.try_reserve(1).is_err()
+        {
+            return (false, control::ACK_NO_ROOM);
+        }
+        let names = self.initial_https_direct.entry(key).or_default();
+        if names.try_reserve(1).is_err() {
+            return (false, control::ACK_NO_ROOM);
+        }
+        names.push(DirectHttpsName {
+            name,
+            expires: now + lease,
+        });
+        (true, control::ACK_OK)
+    }
+
+    fn skip_initial_https(&self, address: IpAddr, sni: &[u8], shape: u8, now: Instant) -> bool {
+        let sni = sni.strip_suffix(b".").unwrap_or(sni);
+        self.initial_https_direct
+            .get(&(address, shape))
+            .is_some_and(|names| {
+                names.iter().any(|entry| {
+                    now < entry.expires && sni.eq_ignore_ascii_case(entry.name.as_bytes())
+                })
+            })
     }
 
     fn delete_domain_area(&mut self, body: &[u8], suffix: bool) -> (bool, u8) {
@@ -8314,6 +8402,107 @@ mod tests {
         let mut wrong_source = packet;
         wrong_source[20..22].copy_from_slice(&50_001_u16.to_be_bytes());
         assert!(plans.select(&wrong_source).is_none());
+    }
+
+    #[test]
+    fn прямой_https_отключает_только_стартовую_пробу_точного_профиля() {
+        use std::net::SocketAddr;
+
+        let endpoint: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let candidate = [0x71; 16];
+        let named = [0x73; 16];
+        let mut records = tls_plan_records(candidate);
+        records[6..8].copy_from_slice(&5_u16.to_be_bytes());
+        records[10..12].copy_from_slice(&4_u16.to_be_bytes());
+        records.extend_from_slice(&[1, 9, 0, 1, 1, 1, 10, 0, 0]);
+        let cmd = control::encode_set_name_probe(
+            &endpoint.to_string(),
+            0,
+            4,
+            50_000,
+            &records,
+            [0x72; 16],
+        )
+        .unwrap();
+        let mut plans = NamePlans::default();
+        assert!(
+            plans
+                .handle(&control::read_frame(&mut std::io::Cursor::new(cmd)).unwrap())
+                .ok
+        );
+        let packet = tcp_tls_packet("healthy.example");
+        let neighbor = tcp_tls_packet("neighbor.example");
+        let other_profile = tcp_tls_packet_with_ech("healthy.example", true);
+        let shape = plans.r2o_observed_tcp_shape(&packet, false).unwrap();
+        assert_eq!(shape, control::SHAPE_MODERN_NO_TS);
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some(candidate));
+
+        let cmd = control::encode_set_initial_https_direct(
+            "healthy.example",
+            endpoint,
+            shape,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut frame = control::read_frame(&mut std::io::Cursor::new(cmd)).unwrap();
+        let body = frame.body.clone();
+        frame.body.extend_from_slice(&[1; 16]);
+        assert!(plans.handle(&frame).ok);
+        assert!(plans.select(&packet).is_none());
+        assert_eq!(plans.select(&neighbor).map(|plan| plan.id), Some(candidate));
+        assert_eq!(
+            plans.select(&other_profile).map(|plan| plan.id),
+            Some(candidate)
+        );
+        assert_eq!(
+            plans
+                .select_with_quic_host_at_hook_probe(&packet, None, None, true)
+                .map(|plan| plan.id),
+            Some(candidate),
+        );
+        assert!(!plans.skip_initial_https(
+            "198.51.100.3".parse().unwrap(),
+            b"healthy.example",
+            shape,
+            Instant::now()
+        ));
+        assert!(
+            plans
+                .handle(&set_name_shape("healthy.example", SHAPE_MODERN, named))
+                .ok
+        );
+        assert_eq!(plans.select(&packet).map(|plan| plan.id), Some(named));
+
+        let mut expired = NamePlans::default();
+        assert!(
+            expired
+                .set_initial_https_direct(
+                    &body,
+                    "healthy.example".len(),
+                    Instant::now() - Duration::from_secs(31)
+                )
+                .0
+        );
+        assert!(!expired.skip_initial_https(
+            endpoint.ip(),
+            b"healthy.example",
+            shape,
+            Instant::now()
+        ));
+        let ipv6: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let cmd = control::encode_set_initial_https_direct(
+            "healthy.example",
+            ipv6,
+            shape,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut frame = control::read_frame(&mut std::io::Cursor::new(cmd)).unwrap();
+        frame.body.extend_from_slice(&[2; 16]);
+        assert!(plans.handle(&frame).ok);
+        assert!(plans.skip_initial_https(ipv6.ip(), b"healthy.example", shape, Instant::now()));
+        plans.clear_probes();
+        assert!(!plans.skip_initial_https(ipv6.ip(), b"healthy.example", shape, Instant::now()));
     }
 
     #[test]

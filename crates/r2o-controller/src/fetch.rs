@@ -1925,6 +1925,63 @@ pub fn r2o_verify_probe_baseline(
     r2o_verify_probe_with_encoding(options, encoding)
 }
 
+/// Проверить сертификат и HTTP-ответ на том же TCP-профиле, что у клиента.
+#[cfg(target_os = "linux")]
+pub fn verify_initial_https(options: &FetchOptions, shape: u8) -> Result<FetchResult, String> {
+    use r2o_core::control;
+    use std::os::fd::AsRawFd;
+
+    options.validate()?;
+    let address = resolve_target(options)?;
+    let started = Instant::now();
+    let socket = connect_target(address, options.mark, options.deadline)
+        .map_err(|error| error.source.to_string())?;
+    const TCPI_OPT_TIMESTAMPS: u8 = 1;
+    let timestamps = r2o_tcp_info(socket.as_raw_fd())
+        .filter(|(_, len)| *len > std::mem::offset_of!(libc::tcp_info, tcpi_options))
+        .map(|(info, _)| info.tcpi_options & TCPI_OPT_TIMESTAMPS != 0);
+    let profile = control::tcp_profile_from_has_timestamp(timestamps);
+    if !control::is_tcp_context_shape(shape)
+        || profile != control::r2o_link_shape_tcp_profile(shape)
+    {
+        return Err("TCP-профиль прямого соединения отличается от клиентского".into());
+    }
+
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let connection = if control::r2o_link_shape_tcp_base(shape) == control::SHAPE_ECH_TCP {
+        crate::r2o_tls::r2o_tls_ech_mode_connection(
+            &options.name,
+            crate::ech::r2o_ech_grease_mode()?,
+            None,
+            Some(roots),
+            None,
+        )?
+    } else {
+        crate::dns_health::trusted_dns_tls_connection(
+            &options.name,
+            options.tls12,
+            None,
+            &[b"http/1.1".to_vec()],
+            std::sync::Arc::new(roots),
+            None,
+        )?
+    };
+    r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
+        options,
+        socket,
+        address,
+        started,
+        R2oFetchEncoding::Identity,
+        RootCertStore::empty(),
+        None,
+        None,
+        None,
+        Some(connection),
+        |socket| r2o_tcp_counters(socket).data_packets,
+    )
+}
+
 /// Path/mark в options, encoding 0..2.
 pub fn r2o_verify_probe_path(
     options: &FetchOptions,

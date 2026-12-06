@@ -2081,6 +2081,44 @@ pub fn encode_set_bypass(
     encode_domain_area_key(COMMAND_SET_BYPASS, name, transport, shape, family)
 }
 
+/// Срок временного пропуска стартовой пробы после прямой проверки HTTPS.
+pub fn initial_https_lease(shape: u8) -> std::time::Duration {
+    std::time::Duration::from_secs(if r2o_link_shape_tcp_base(shape) == SHAPE_ECH_TCP {
+        60
+    } else {
+        1800
+    })
+}
+
+pub fn encode_set_initial_https_direct(
+    name: &str,
+    endpoint: SocketAddr,
+    shape: u8,
+    lease: std::time::Duration,
+) -> Result<Vec<u8>, &'static str> {
+    let seconds = lease.min(initial_https_lease(shape)).as_secs() as u16;
+    if name.is_empty()
+        || name.len() > MAX_DNS_NAME_LEN
+        || endpoint.port() != 443
+        || !is_tcp_context_shape(shape)
+        || seconds == 0
+    {
+        return Err("недопустимая область прямой проверки HTTPS");
+    }
+    let family = if endpoint.is_ipv4() { 4 } else { 6 };
+    let address_bytes = if endpoint.is_ipv4() { 4 } else { 16 };
+    let mut frame = start_frame(COMMAND_SET_BYPASS, name.len() + 6 + address_bytes)?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[6, shape, family]);
+    match endpoint.ip() {
+        std::net::IpAddr::V4(address) => frame.extend_from_slice(&address.octets()),
+        std::net::IpAddr::V6(address) => frame.extend_from_slice(&address.octets()),
+    }
+    frame.extend_from_slice(&seconds.to_be_bytes());
+    Ok(frame)
+}
+
 pub fn encode_delete_bypass(
     name: &str,
     transport: u8,

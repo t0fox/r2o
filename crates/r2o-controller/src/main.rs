@@ -4,6 +4,8 @@ use r2o_core::control::encode_frame;
 mod dns_inventory;
 #[cfg(unix)]
 mod dns_recovery;
+#[cfg(target_os = "linux")]
+mod initial_https_recovery;
 #[cfg(unix)]
 mod meta_protection;
 #[cfg(unix)]
@@ -29881,6 +29883,8 @@ impl ControlClient {
             )
         });
         let mut syn_probes: Vec<R2oSynProbe> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut initial_https_recovery = initial_https_recovery::Recovery::default();
         let mut syn_choices: HashMap<String, R2oSynChoice> = HashMap::new();
         let mut syn_candidates: Vec<Option<PreparedCandidate>> =
             (0..R2O_SYN_CANDIDATES).map(|_| None).collect();
@@ -30053,6 +30057,21 @@ impl ControlClient {
                     break Ok(());
                 }
                 let now = std::time::Instant::now();
+                #[cfg(target_os = "linux")]
+                if r2o_control_wire() == control::WireProfile::V48
+                    && let Some(mark) = discovery.as_ref().and_then(|(_, _, _, mark)| *mark)
+                    && mark != 0
+                    && Some(mark) != confirm_mark
+                {
+                    initial_https_recovery.service(
+                        self,
+                        now,
+                        &tcp_hello_names,
+                        &syn_probes,
+                        &measurement_gate,
+                        mark,
+                    );
+                }
                 if let Some(trials) = opaque_trials.as_mut() {
                     trials.expire(now);
                 }
@@ -34374,6 +34393,14 @@ impl ControlClient {
                             .props_observe_exchange(&event);
                     }
                     self.r2o_note_syn_probe_exchange(&event, &syn_probes, &mut syn_choices);
+                    #[cfg(target_os = "linux")]
+                    if discovery.is_some() {
+                        initial_https_recovery.observe(
+                            event,
+                            &syn_probes,
+                            std::time::Instant::now(),
+                        );
+                    }
                     continue;
                 }
                 if frame.kind == r2o_core::control::EVENT_META_DNS_NAME {
@@ -61167,7 +61194,7 @@ mod tests {
         }
     }
 
-    fn r2o_test_fetch_result() -> FetchResult {
+    pub(super) fn r2o_test_fetch_result() -> FetchResult {
         FetchResult {
             address: "198.51.100.20:443".parse().unwrap(),
             local_port: 41_000,
