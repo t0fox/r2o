@@ -10900,6 +10900,33 @@ fn r2o_confirm_discovery_outcome_checked_ref(
 }
 
 #[cfg(unix)]
+fn r2o_confirm_tls_fallback_candidate(
+    previous: &DiscoveryOutcome,
+    candidate: &str,
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+    applied: bool,
+    searches: &std::sync::Mutex<R2oDiscoverySearches>,
+) -> Option<DiscoveryOutcome> {
+    if r2o_discovery_trial_decision(&previous.target, result, applied)
+        != R2oFamilyRecoveryDecision::Verified
+    {
+        return None;
+    }
+    let mut outcome = previous.clone();
+    outcome.plan_text = Some(candidate.to_owned());
+    outcome.retry_after = None;
+    // У запасного кандидата есть собственная проба конкретной цели.
+    outcome.group_block_proven = false;
+    let mut outcome = r2o_confirm_discovery_outcome_checked_ref(outcome, result, applied, searches);
+    if outcome.plan_text.is_some() {
+        outcome
+            .detail
+            .push_str("; кандидат прошёл прикладную проверку и получил точный APPLIED");
+    }
+    Some(outcome)
+}
+
+#[cfg(unix)]
 fn r2o_family_recovery_fetch(
     target: &r2o_controller::discovery::DiscoveryTarget,
     confirm_mark: Option<u32>,
@@ -24921,8 +24948,16 @@ group_block_proven: false,
                             true,
                         );
                     }
-                    let verified = r2o_discovery_trial_decision(&target, &result, applied)
-                        == R2oFamilyRecoveryDecision::Verified;
+                    let fallback_outcome = r2o_confirm_tls_fallback_candidate(
+                        &outcome,
+                        &candidate,
+                        &result,
+                        applied,
+                        &runner_searches,
+                    );
+                    let verified = fallback_outcome
+                        .as_ref()
+                        .is_some_and(|checked| checked.plan_text.is_some());
                     if let Some(elapsed) = saved_elapsed {
                         let mut trial = r2o_recipe_trial_result(
                             &result,
@@ -24955,13 +24990,11 @@ group_block_proven: false,
                         &application,
                         &last_result,
                     );
-                    if verified {
-                        outcome.plan_text = Some(candidate);
-                        outcome.retry_after = None;
-                        outcome.detail.push_str(
-                            "; кандидат прошёл прикладную проверку и получил точный APPLIED",
-                        );
-                        return outcome;
+                    if let Some(checked) = fallback_outcome {
+                        if verified || checked.budget_mark == R2O_CAT_BUDGET_CUT {
+                            return checked;
+                        }
+                        outcome = checked;
                     }
                     let connect_backoff = r2o_discovery_count_connect_timeouts(
                         &mut connect_timeouts,
@@ -65428,6 +65461,72 @@ mod tests {
             budget_note: None,
             r2o_resources: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_fallback_finalization_carries_only_the_selected_probe_proof() {
+        use r2o_controller::r2o_volume::R2oVolumePacketBudget;
+
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "fallback-proof.example.com".into(),
+            endpoint: "198.51.100.20:443".into(),
+            family: 4,
+            shape: super::SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let mut previous = super::r2o_own_first_exhausted_outcome(target.clone());
+        previous.group_block_proven = true;
+        let candidate = "r2o-plan 1 11\nid 0000000000000000000000000000005a\nproto tcp tls\nsplit sni_middle +0\n";
+        let searches = std::sync::Mutex::new(super::R2oDiscoverySearches::default());
+        let mut fetch = r2o_test_fetch_result();
+        fetch.peer_name_ok = Some(true);
+        fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::Passed;
+        let result = Ok(fetch.clone());
+
+        assert!(
+            super::r2o_confirm_tls_fallback_candidate(
+                &previous, candidate, &result, false, &searches,
+            )
+            .is_none()
+        );
+        assert!(super::r2o_confirmed_proof_take(&target).is_none());
+        let checked = super::r2o_confirm_tls_fallback_candidate(
+            &previous, candidate, &result, true, &searches,
+        )
+        .unwrap();
+        assert_eq!(checked.plan_text.as_deref(), Some(candidate));
+        assert_eq!(checked.budget_mark, super::R2O_CAT_BUDGET_PASSED);
+        assert!(!checked.group_block_proven);
+        assert!(matches!(
+            super::r2o_confirmed_proof_take(&target),
+            Some(super::R2oConfirmedProof::VerifiedBy(super::R2O_VERBY_PROBE))
+        ));
+
+        fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::Cut;
+        let checked = super::r2o_confirm_tls_fallback_candidate(
+            &previous,
+            candidate,
+            &Ok(fetch),
+            true,
+            &searches,
+        )
+        .unwrap();
+        assert!(checked.plan_text.is_none());
+        assert_eq!(checked.budget_mark, super::R2O_CAT_BUDGET_CUT);
+        assert!(super::r2o_budget_cut_pending_take(&target).is_some());
+        assert!(super::r2o_confirmed_proof_take(&target).is_none());
+
+        searches
+            .lock()
+            .unwrap()
+            .note_unfit_plan(&target, super::r2o_plan_wire_id(candidate).unwrap());
+        let checked = super::r2o_confirm_tls_fallback_candidate(
+            &previous, candidate, &result, true, &searches,
+        )
+        .unwrap();
+        assert!(checked.plan_text.is_none());
+        assert!(super::r2o_confirmed_proof_take(&target).is_none());
     }
 
     #[cfg(unix)]
