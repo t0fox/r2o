@@ -28,7 +28,7 @@ CARGO_TARGET_DIR="$TARGET_DIR" \
 CARGO_TARGET_ARMV5TE_UNKNOWN_LINUX_MUSLEABI_LINKER="$LINKER" \
 CC_armv5te_unknown_linux_musleabi="$LINKER" \
 AR_armv5te_unknown_linux_musleabi="$ARCHIVER" \
-    cargo build --workspace --release --locked --target "$TARGET"
+    cargo build --workspace --exclude r2o-warp --release --locked --target "$TARGET"
 
 BIN_DIR="$TARGET_DIR/$TARGET/release"
 set -- r2o-datapath r2o-controller r2o-telegram r2o-panel r2o-manager r2o-fetch

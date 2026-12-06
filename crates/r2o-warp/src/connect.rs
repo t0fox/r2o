@@ -1,0 +1,474 @@
+use crate::{
+    MTU, Protocol,
+    dns_observer::Observer,
+    duration_ms,
+    echo::Echo,
+    game_runtime::LiveGames,
+    linux::{self, Routes},
+    measure::Probe,
+    operation::Operation,
+    routing::Routing,
+    scan::{self, Endpoint},
+    state,
+    transport::{Account, Tunnel},
+};
+use r2o_core::process_diagnostics::{ProcStat, status_number};
+use serde::Serialize;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const TICK: Duration = Duration::from_millis(250);
+const HEARTBEAT: Duration = Duration::from_secs(3);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(9);
+const DOMAIN_REFRESH: Duration = Duration::from_secs(60);
+
+#[derive(Serialize)]
+struct Status<'a> {
+    phase: &'static str,
+    protocol: Protocol,
+    endpoint: Option<std::net::SocketAddr>,
+    latency_ms: Option<u64>,
+    region: Option<&'a str>,
+    node: Option<&'a str>,
+    rx_bps: u64,
+    tx_bps: u64,
+    rss_kib: Option<u64>,
+    cpu_percent: Option<f64>,
+    error: Option<String>,
+    sampled_at_ms: u64,
+}
+
+impl<'a> Status<'a> {
+    fn new(protocol: Protocol) -> Self {
+        Self {
+            phase: "connecting",
+            protocol,
+            endpoint: None,
+            latency_ms: None,
+            region: None,
+            node: None,
+            rx_bps: 0,
+            tx_bps: 0,
+            rss_kib: None,
+            cpu_percent: None,
+            error: None,
+            sampled_at_ms: 0,
+        }
+    }
+
+    fn write(&mut self, dir: &Path) -> io::Result<()> {
+        self.sampled_at_ms = duration_ms(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        );
+        state::snapshot(
+            dir,
+            "tunnel.json",
+            &serde_json::to_vec(self).map_err(io::Error::other)?,
+        )
+    }
+}
+
+pub(crate) fn run(dir: &Path, protocol: Protocol, operation: &Operation) -> io::Result<()> {
+    let mut status = Status::new(protocol);
+    status.write(dir)?;
+    let result = supervise(dir, protocol, operation);
+    status.phase = "stopped";
+    status.error = result.as_ref().err().map(ToString::to_string);
+    status.write(dir)?;
+    result
+}
+
+fn supervise(dir: &Path, protocol: Protocol, operation: &Operation) -> io::Result<()> {
+    let account = Account::load(dir, protocol)?;
+    let routing = Routing::load(dir)?;
+    linux::check(&routing)?;
+    let mut selection = Selection::new(routing, LiveGames::new(dir)?);
+    let mut retry = Duration::from_secs(1);
+    let mut previous = None;
+    while !operation.stopped() {
+        let probe = match Probe::new() {
+            Ok(probe) => probe,
+            Err(error) => {
+                recovering(dir, protocol, error)?;
+                operation.wait(retry);
+                retry = (retry * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        let candidates = scan::best(dir, &account, protocol)?;
+        let mut last_error = None;
+        for endpoint in candidates
+            .iter()
+            .filter(|endpoint| Some(**endpoint) != previous)
+            .chain(
+                candidates
+                    .iter()
+                    .filter(|endpoint| Some(**endpoint) == previous),
+            )
+        {
+            if operation.stopped() {
+                return Ok(());
+            }
+            let mut connecting = Status::new(protocol);
+            connecting.endpoint = Some(endpoint.address);
+            connecting.write(dir)?;
+            match session(dir, operation, &account, &mut selection, &probe, *endpoint) {
+                Ok(()) => return Ok(()),
+                Err(SessionError::Routing(error)) => return Err(error),
+                Err(SessionError::Probe(error)) => {
+                    let _ = last_error.insert(error);
+                }
+                Err(SessionError::Lost(error)) => {
+                    previous = Some(*endpoint);
+                    recovering(dir, protocol, error)?;
+                    retry = Duration::from_secs(1);
+                    last_error = None;
+                    break;
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            recovering(dir, protocol, error)?;
+        }
+        operation.wait(retry);
+        retry = (retry * 2).min(Duration::from_secs(30));
+    }
+    Ok(())
+}
+
+fn recovering(dir: &Path, protocol: Protocol, error: io::Error) -> io::Result<()> {
+    let mut status = Status::new(protocol);
+    status.phase = "recovering";
+    status.error = Some(error.to_string());
+    status.write(dir)
+}
+
+enum SessionError {
+    Probe(io::Error),
+    Routing(io::Error),
+    Lost(io::Error),
+}
+
+fn session(
+    dir: &Path,
+    operation: &Operation,
+    account: &Account,
+    selection: &mut Selection,
+    probe: &Probe,
+    endpoint: Endpoint,
+) -> Result<(), SessionError> {
+    let mut tunnel =
+        Tunnel::open(account, endpoint.address, endpoint.protocol).map_err(SessionError::Probe)?;
+    let handshake = tunnel
+        .handshake(Instant::now() + Duration::from_secs(2))
+        .map_err(SessionError::Probe)?;
+    let (warmup, _) = probe
+        .metadata(&mut tunnel, account)
+        .map_err(SessionError::Probe)?;
+    if operation.stopped() {
+        return Ok(());
+    }
+    let (second, meta) = probe
+        .metadata(&mut tunnel, account)
+        .map_err(SessionError::Probe)?;
+    let latency = (warmup + second) / 2;
+    if operation.stopped() {
+        return Ok(());
+    }
+    let mut status = Status::new(endpoint.protocol);
+    status.phase = "ready";
+    status.endpoint = Some(endpoint.address);
+    status.latency_ms = Some(duration_ms(latency));
+    status.region = Some(&meta.country);
+    status.node = Some(&meta.colo.iata);
+    tunnel.enable_readiness().map_err(SessionError::Routing)?;
+    selection.poll().map_err(SessionError::Routing)?;
+    let mut routes = Routes::open(
+        &selection.routing,
+        endpoint.address,
+        account.ipv4(),
+        account.ipv6(),
+        &selection.addresses,
+    )
+    .map_err(SessionError::Routing)?;
+    if selection.games.changed()
+        || !selection.games.plan.targets.is_empty()
+        || !selection.games.plan.devices.is_empty()
+    {
+        routes
+            .profiles(&selection.routing, &selection.games.plan)
+            .map_err(SessionError::Routing)?;
+        selection.games.applied();
+    }
+    routes
+        .lease(&selection.routing, None)
+        .map_err(SessionError::Routing)?;
+    status.write(dir).map_err(SessionError::Routing)?;
+    if let Err(error) = scan::remember(dir, account, endpoint, handshake, latency, &meta) {
+        eprintln!("r2o-warp: не удалось сохранить проверенную точку: {error}");
+    }
+    let result = pump(
+        dir,
+        operation,
+        selection,
+        account.ipv4(),
+        &mut routes,
+        &mut tunnel,
+        &mut status,
+    );
+    drop(routes);
+    result.map_err(SessionError::Lost)
+}
+
+fn pump(
+    dir: &Path,
+    operation: &Operation,
+    selection: &mut Selection,
+    source: Ipv4Addr,
+    routes: &mut Routes,
+    tunnel: &mut Tunnel,
+    status: &mut Status<'_>,
+) -> io::Result<()> {
+    let mut packet = [0; MTU];
+    let mut last_check = Instant::now();
+    let mut last_health = last_check;
+    let mut next_heartbeat = last_check;
+    let mut last_sent = None;
+    let mut echo = Echo::new(source)?;
+    let mut rx = 0;
+    let mut tx = 0;
+    let mut meter = Cpu::new();
+    let mut tick = last_check;
+    let mut domains_changed = false;
+    let mut observer: Option<Observer> = None;
+    let mut observed_generation = 0;
+    let mut next_rule_update = last_check;
+    let outer = tunnel
+        .raw_fd()
+        .ok_or_else(|| io::Error::other("туннель не открыл дескриптор готовности"))?;
+    loop {
+        let now = Instant::now();
+        if now >= tick {
+            tick = now + TICK;
+            if operation.stopped() {
+                return Ok(());
+            }
+            match tunnel.tick() {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+            domains_changed |= selection.poll()?;
+            if let Err(error) = selection.games.poll(dir) {
+                status.error = Some(error.to_string());
+            }
+            if observed_generation != selection.games.generation() {
+                let patterns = selection.games.dns_patterns();
+                if patterns.is_empty() {
+                    observer = None;
+                } else if let Some(observer) = &mut observer {
+                    observer.set_patterns(&patterns);
+                } else {
+                    match Observer::open(&selection.routing.lan, &patterns) {
+                        Ok(socket) => observer = Some(socket),
+                        Err(error) => status.error = Some(format!("наблюдение DNS WARP: {error}")),
+                    }
+                }
+                observed_generation = selection.games.generation();
+            }
+        }
+        if now >= next_heartbeat {
+            next_heartbeat = now + HEARTBEAT;
+            if last_health.elapsed() >= HEALTH_TIMEOUT {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "туннель перестал отвечать на контрольные пакеты",
+                ));
+            }
+            match tunnel.write(echo.request()) {
+                Ok(()) => last_sent = Some(now),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => last_sent = None,
+                Err(error) => return Err(error),
+            }
+            let elapsed = duration_ms(last_check.elapsed());
+            if elapsed > 0 {
+                status.rx_bps = rx * 8000 / elapsed.max(1);
+                status.tx_bps = tx * 8000 / elapsed.max(1);
+                status.cpu_percent = meter.sample(last_check.elapsed());
+                status.rss_kib = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|text| status_number(&text, "VmRSS"));
+                rx = 0;
+                tx = 0;
+            }
+            last_check = now;
+            status.write(dir)?;
+        }
+        if selection.games.changed()
+            && now >= next_rule_update
+            && last_health.elapsed() < HEALTH_TIMEOUT
+        {
+            match routes.profiles(&selection.routing, &selection.games.plan) {
+                Ok(()) => {
+                    selection.games.applied();
+                    next_rule_update = Instant::now() + Duration::from_millis(100);
+                }
+                Err(error) => {
+                    status.error = Some(error.to_string());
+                    next_rule_update = Instant::now() + HEARTBEAT;
+                }
+            }
+        }
+        let (outbound, inbound, dns_ready) = linux::wait(
+            routes.tun().as_raw_fd(),
+            outer,
+            observer.as_ref().map(AsRawFd::as_raw_fd),
+            TICK,
+        )?;
+        if dns_ready
+            && let Some(reader) = &mut observer
+            && let Err(error) =
+                reader.drain(|host, address, ttl| selection.games.observe(host, address, ttl))
+        {
+            status.error = Some(format!("наблюдение DNS WARP: {error}"));
+            observer = None;
+        }
+        if outbound {
+            match routes.tun().read(&mut packet) {
+                Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Ok(size) => match tunnel.write(&packet[..size]) {
+                    Ok(()) => tx += size as u64,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if inbound {
+            let size = match tunnel.receive(&mut packet, Instant::now() + Duration::from_millis(1))
+            {
+                Ok(size) => size,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    0
+                }
+                Err(error) => return Err(error),
+            };
+            if size > 0 && last_sent.is_some() && echo.matches(&packet[..size]) {
+                let sent = last_sent.take().expect("ожидался ответ проверки");
+                last_health = Instant::now();
+                status.latency_ms = Some(duration_ms(sent.elapsed()));
+                routes.lease(
+                    &selection.routing,
+                    domains_changed.then_some(&selection.addresses),
+                )?;
+                domains_changed = false;
+            } else if size > 0 {
+                match routes.tun().write(&packet[..size]) {
+                    Ok(bytes) => rx += bytes as u64,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+}
+
+struct Selection {
+    routing: Routing,
+    next_lookup: Instant,
+    pending: Option<Receiver<Vec<IpAddr>>>,
+    addresses: Vec<IpAddr>,
+    games: LiveGames,
+}
+
+impl Selection {
+    fn new(routing: Routing, games: LiveGames) -> Self {
+        Self {
+            routing,
+            next_lookup: Instant::now(),
+            pending: None,
+            addresses: Vec::new(),
+            games,
+        }
+    }
+
+    fn poll(&mut self) -> io::Result<bool> {
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok(addresses) => {
+                    self.pending = None;
+                    self.addresses = addresses;
+                    return Ok(true);
+                }
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        let now = Instant::now();
+        if now >= self.next_lookup && !self.routing.domains.is_empty() {
+            self.pending = Some(resolve(self.routing.domains.clone())?);
+            self.next_lookup = now + DOMAIN_REFRESH;
+        }
+        Ok(false)
+    }
+}
+
+fn resolve(domains: Vec<String>) -> io::Result<Receiver<Vec<IpAddr>>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("r2o-warp-dns".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut addresses = Vec::new();
+            for domain in domains {
+                if let Ok(lookup) = (domain.as_str(), 0).to_socket_addrs() {
+                    addresses.extend(
+                        lookup
+                            .map(|socket| socket.ip())
+                            .filter(|ip| {
+                                !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
+                            })
+                            .take(24),
+                    );
+                }
+            }
+            addresses.sort_unstable();
+            addresses.dedup();
+            let _ = sender.send(addresses);
+        })?;
+    Ok(receiver)
+}
+
+struct Cpu {
+    hertz: f64,
+    last: Option<u64>,
+}
+
+impl Cpu {
+    fn new() -> Self {
+        // SAFETY: sysconf не принимает указателей.
+        let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        let last = ProcStat::read(Path::new("/proc/self")).and_then(|stat| stat.cpu_ticks);
+        Self { hertz, last }
+    }
+
+    fn sample(&mut self, elapsed: Duration) -> Option<f64> {
+        let now = ProcStat::read(Path::new("/proc/self"))?.cpu_ticks?;
+        let previous = self.last.replace(now)?;
+        (self.hertz > 0.0 && !elapsed.is_zero()).then(|| {
+            now.saturating_sub(previous) as f64 * 100.0 / self.hertz / elapsed.as_secs_f64()
+        })
+    }
+}

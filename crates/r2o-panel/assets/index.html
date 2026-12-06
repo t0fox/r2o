@@ -39,6 +39,7 @@
     <symbol id="i-families" viewBox="0 0 24 24"><path d="M12 3v5"/><path d="M5 21v-4a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v4"/><circle cx="12" cy="10" r="2.4"/><circle cx="5" cy="21" r="1.5"/><circle cx="19" cy="21" r="1.5"/></symbol>
     <symbol id="i-boxes" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4.4 7.7 7.6 4.4 7.6-4.4"/><path d="M12 12v9"/></symbol>
     <symbol id="i-telegram" viewBox="0 0 24 24"><path d="m21 3-7 18-3.2-7.1L3 10.5 21 3Z"/><path d="m10.8 13.9 4.4-4.4"/></symbol>
+    <symbol id="i-warp" viewBox="0 0 24 24"><path d="M4 17h15l-3 3m3-3-3-3M20 7H5l3-3M5 7l3 3M5 12h14"/></symbol>
     <symbol id="i-updates" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
     <symbol id="i-diagnostics" viewBox="0 0 24 24"><path d="M3 12h4l2.2-6 4 12 2.2-6H21"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
@@ -90,6 +91,12 @@
           <span class="nav-label"><span class="nav-full">Telegram</span><span class="nav-short">TG</span></span>
           <b id="nav-telegram"></b>
         </a>
+        <template id="warp-nav-template">
+          <a id="warp-nav" href="#warp" data-nav="warp" title="WARP">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warp"></use></svg>
+            <span class="nav-label">WARP</span>
+          </a>
+        </template>
         <a href="#updates" data-nav="updates" title="Обновления">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"></use></svg>
           <span class="nav-label"><span class="nav-full">Обновления</span><span class="nav-short">Обновл.</span></span>
@@ -369,6 +376,8 @@
         <div class="tg-proxy" id="telegram-body"></div>
       </section>
 
+      <section class="sheet" id="warp" data-screen="warp" data-title="WARP" data-kicker="Сервисы" data-unavailable aria-labelledby="warp-title" hidden></section>
+
       <section class="sheet" id="updates" data-screen="updates" data-title="Обновления" data-kicker="Сервисы" aria-labelledby="updates-title">
         <header class="screen-head">
           <div class="screen-head-copy">
@@ -448,6 +457,23 @@
             <p>Память движка и история подбора на роутере.</p>
           </div>
         </header>
+        <section class="diag-history warp-package" aria-labelledby="warp-package-title">
+          <div class="diag-collector">
+            <div class="diag-history-head">
+              <span class="diag-collector-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-warp"/></svg></span>
+              <div>
+                <div class="diag-collector-title"><h3 id="warp-package-title">Модуль WARP</h3><span class="diag-collection-state" id="warp-package-version" hidden></span></div>
+                <p class="diag-history-note" id="warp-package-state" role="status">Проверяем установку…</p>
+              </div>
+            </div>
+            <div class="diag-history-actions">
+              <button type="button" class="btn" id="warp-install" data-warp-action="install" data-variant="primary" hidden disabled>Установить</button>
+              <button type="button" class="btn" id="warp-rollback" data-warp-confirm="rollback" hidden disabled>Откатить…</button>
+              <button type="button" class="btn" id="warp-remove" data-warp-confirm="remove" data-variant="danger" hidden disabled>Удалить полностью…</button>
+              <a class="btn" id="warp-open" href="#warp" hidden>Открыть WARP</a>
+            </div>
+          </div>
+        </section>
         <section class="diag-history" aria-labelledby="diagnostic-history-title">
           <header class="diag-collector">
             <div class="diag-history-head">

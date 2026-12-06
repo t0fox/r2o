@@ -44,6 +44,8 @@ if [ -n "${R2O_MIPSEL_VERIFY_ALLOCATOR:-}" ]; then
 fi
 export "CARGO_TARGET_${cargo_target_env}_RUSTFLAGS=$rustflags"
 export CARGO_PROFILE_RELEASE_PANIC=abort
+set -- --workspace
+[ "${R2O_BUILD_WARP:-0}" = 1 ] || set -- "$@" --exclude r2o-warp
 case "$ABI" in
     mipsel|mips-openwrt-musl|mips64el-musl)
         if ! rustup component list --toolchain "$NIGHTLY" --installed 2>/dev/null | grep -qx rust-src; then
@@ -51,10 +53,10 @@ case "$ABI" in
         fi
         if [ "$ABI" = mipsel ]; then
             export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-            cargo +"$NIGHTLY" -Z build-std=std,panic_abort build --workspace --exclude r2o-panel --release --locked --target "$TARGET"
+            cargo +"$NIGHTLY" -Z build-std=std,panic_abort build "$@" --exclude r2o-panel --release --locked --target "$TARGET"
             sh "$ROOT/scripts/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET"
         else
-            cargo +"$NIGHTLY" -Z build-std=std,panic_abort build --workspace --release --locked --target "$TARGET"
+            cargo +"$NIGHTLY" -Z build-std=std,panic_abort build "$@" --release --locked --target "$TARGET"
         fi
         ;;
     *)
@@ -62,6 +64,6 @@ case "$ABI" in
             rustup toolchain install "$STABLE" --profile minimal
         fi
         rustup target add --toolchain "$STABLE" "$TARGET"
-        cargo +"$STABLE" build --workspace --release --locked --target "$TARGET"
+        cargo +"$STABLE" build "$@" --release --locked --target "$TARGET"
         ;;
 esac

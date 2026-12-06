@@ -1,0 +1,197 @@
+mod account;
+#[cfg(target_os = "linux")]
+mod devices;
+#[cfg(target_os = "linux")]
+mod dns_observer;
+mod echo;
+#[cfg(target_os = "linux")]
+mod game_runtime;
+mod games;
+mod inner_tcp;
+mod masque;
+mod measure;
+mod operation;
+mod registration;
+mod routing;
+mod transport;
+
+#[cfg(target_os = "linux")]
+mod connect;
+#[cfg(target_os = "linux")]
+mod linux;
+mod scan;
+mod state;
+mod wireguard;
+
+use account::Account;
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+const MTU: usize = 1280;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Protocol {
+    Wireguard,
+    AmneziaWg,
+    MasqueH2,
+    MasqueH3,
+}
+
+impl Protocol {
+    fn parse(name: &str) -> io::Result<Self> {
+        match name {
+            "wireguard" => Ok(Self::Wireguard),
+            "amnezia-wg" => Ok(Self::AmneziaWg),
+            "masque" | "masque-h2" => Ok(Self::MasqueH2),
+            "masque-h3" => Ok(Self::MasqueH3),
+            _ => Err(invalid("неподдерживаемый протокол WARP")),
+        }
+    }
+
+    fn masque(self) -> Option<masque::Protocol> {
+        match self {
+            Self::MasqueH2 => Some(masque::Protocol::H2),
+            Self::MasqueH3 => Some(masque::Protocol::H3),
+            Self::Wireguard | Self::AmneziaWg => None,
+        }
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("r2o-warp: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let command = args.next().ok_or_else(usage)?;
+    if command == "--version" && args.next().is_none() {
+        println!("r2o-warp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let dir = PathBuf::from(args.next().ok_or_else(usage)?);
+    let options = args
+        .map(|arg| arg.into_string().map_err(|_| usage()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let options = options.iter().map(String::as_str).collect::<Vec<_>>();
+    match (command.to_str(), options.as_slice()) {
+        (Some("stop" | "disconnect"), []) => return operation::stop(&dir),
+        (Some("game-list"), []) => {
+            println!("{}", games::list(&dir)?);
+            return Ok(());
+        }
+        (Some("game-settings"), []) => {
+            println!(
+                "{}",
+                serde_json::to_string(&games::Settings::load(&dir)?).map_err(io::Error::other)?
+            );
+            return Ok(());
+        }
+        (Some("configure-games"), []) => {
+            state::prepare(&dir)?;
+            let _lock = state::lock_named(&dir, "games-config.lock")?;
+            let mut bytes = Vec::new();
+            io::stdin()
+                .take(games::MAX_CONFIG + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > games::MAX_CONFIG {
+                return Err(invalid("превышен размер конфигурации игровых профилей"));
+            }
+            return games::Settings::parse(&bytes)?.save(&dir);
+        }
+        #[cfg(target_os = "linux")]
+        (Some("devices"), []) => {
+            println!(
+                "{}",
+                serde_json::to_string(&devices::discover(&dir)?).map_err(io::Error::other)?
+            );
+            return Ok(());
+        }
+        (Some("status"), []) => {
+            println!("{}", operation::status(&dir));
+            return Ok(());
+        }
+        _ => {}
+    }
+    state::prepare(&dir)?;
+    let _lock = state::lock(&dir)?;
+    match (command.to_str(), options.as_slice()) {
+        (Some("register"), []) => Account::register(&dir),
+        (Some("enable-account"), []) => Account::load(&dir)?.retry_enable(),
+        (Some("revoke"), []) => Account::load(&dir)?.revoke(&dir),
+        (Some("register"), ["masque"]) => masque::Account::register(&dir),
+        (Some("enable-account"), ["masque"]) => masque::Account::retry_enable(&dir),
+        (Some("revoke"), ["masque"]) => match masque::Account::load(&dir) {
+            Ok(account) => account.revoke(&dir),
+            Err(_) => masque::Account::revoke_pending(&dir),
+        },
+        (Some("scan"), [protocol] | [protocol, "--speed"]) => {
+            let operation = operation::Operation::start(&dir, "scan")?;
+            scan::run(
+                &dir,
+                Protocol::parse(protocol)?,
+                options.len() == 2,
+                &operation,
+            )
+        }
+        (Some("configure"), []) => {
+            let mut bytes = Vec::new();
+            io::stdin()
+                .take(routing::MAX_CONFIG + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > routing::MAX_CONFIG {
+                return Err(invalid("превышен размер конфигурации WARP"));
+            }
+            routing::Routing::parse(&bytes)?.save(&dir)
+        }
+        #[cfg(target_os = "linux")]
+        (Some("connect"), [protocol]) => {
+            let operation = operation::Operation::start(&dir, "connect")?;
+            connect::run(&dir, Protocol::parse(protocol)?, &operation)
+        }
+        #[cfg(not(target_os = "linux"))]
+        (Some("connect"), [_]) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "маршрутизация WARP требует Linux",
+        )),
+        (Some("export"), [protocol, endpoint, path]) => {
+            let protocol = Protocol::parse(protocol)?;
+            let endpoint = endpoint
+                .parse::<SocketAddr>()
+                .map_err(|_| invalid("ожидался endpoint IP:порт"))?;
+            scan::validate_endpoint(protocol, endpoint)?;
+            let config = if let Some(mode) = protocol.masque() {
+                masque::Account::load(&dir)?.export(endpoint, mode)?
+            } else {
+                let text = Account::load(&dir)?.export(endpoint, protocol);
+                zeroize::Zeroizing::new(text.as_bytes().to_vec())
+            };
+            let mut file = state::new_private(std::path::Path::new(path))?;
+            file.write_all(&config)?;
+            file.sync_all()
+        }
+        _ => Err(usage()),
+    }
+}
+
+fn usage() -> io::Error {
+    invalid(
+        "ожидалась команда register, revoke, status, scan, configure, connect, stop или export и каталог состояния",
+    )
+}
+
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}

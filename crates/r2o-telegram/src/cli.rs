@@ -20,12 +20,38 @@ use crate as r2o_telegram;
 use r2o_telegram::config::Config;
 use r2o_telegram::server;
 
-#[tokio::main]
-pub async fn run() {
+pub fn run() {
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("не удалось установить CryptoProvider rustls ring");
 
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--refresh-warp-games") && args.next().is_none() {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| {
+                runtime.block_on(r2o_telegram::list_update::refresh_warp_games_from_env())
+            });
+        match result {
+            Ok(summary) => println!(
+                "{}",
+                serde_json::to_string(&summary).expect("сводка списков")
+            ),
+            Err(error) => {
+                eprintln!("ошибка обновления игровых профилей WARP: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    run_proxy();
+}
+
+#[tokio::main]
+async fn run_proxy() {
     let args: Vec<_> = std::env::args().collect();
     #[cfg(target_os = "linux")]
     if let [_, command, family] = args.as_slice()
@@ -100,7 +126,17 @@ pub async fn run() {
     }
 
     if config.refresh_lists {
-        match r2o_telegram::list_update::refresh_from_env(true).await {
+        let lists = r2o_telegram::list_update::refresh_from_env(true).await;
+        if std::env::var("R2O_LISTS_REFRESH_WARP").as_deref() == Ok("1") {
+            match r2o_telegram::list_update::refresh_warp_games_from_env().await {
+                Ok(summary) => println!(
+                    "игровые профили WARP: {}",
+                    serde_json::to_string(&summary).expect("сводка списков")
+                ),
+                Err(error) => eprintln!("ошибка обновления игровых профилей WARP: {error}"),
+            }
+        }
+        match lists {
             Ok(summary) => println!(
                 "списки обновлены: updated={}, fresh={}, kept={}, failed={}",
                 summary.updated, summary.fresh, summary.kept, summary.failed

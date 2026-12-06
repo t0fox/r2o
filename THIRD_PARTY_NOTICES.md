@@ -168,3 +168,13 @@ Rust-алгоритмы прокси и его тестовые сценарии
 (`582e518cddde85187bec0aac9b38dee94f9a4186`) изучены соответственно firewall drivers,
 инвентаризация возможностей Keenetic и восстановление после NDMS flush.
 В приложение не включён код этих трёх проектов.
+
+
+## WARP
+
+Для проектирования опционального модуля изучены [z2OW](https://github.com/t0fox/z2OW/blob/fb55d0a280a6276413da4c508b6cc8a60e09088b/LICENSE) и [warpscout](https://github.com/vernette/warpscout/blob/484fdf9a8e022a0a06fc451b8906057788cfa256/LICENSE) под лицензией MIT. Использованы идеи раздельной проверки рукопожатия и трафика, выбора адресов и включения маршрутов по состоянию туннеля. Исходный код и исполняемые файлы этих проектов в модуль не входят.
+
+Модуль использует библиотеку [BoringTun](https://github.com/cloudflare/boringtun) под BSD-3-Clause и стек [smoltcp](https://github.com/smoltcp-rs/smoltcp) под 0BSD. Отдельный архив WARP содержит уведомления о лицензиях его Rust-зависимостей.
+
+
+Игровые профили загружаются во время работы из [ru-gaming-blocklist](https://github.com/YOZH3G/ru-gaming-blocklist). Репозиторий публикуется на условиях [передачи в общественное достояние](https://github.com/YOZH3G/ru-gaming-blocklist/blob/d2630f5/LICENSE).

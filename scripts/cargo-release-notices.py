@@ -11,8 +11,18 @@ def main():
     metadata = json.load(sys.stdin)
     workspace = set(metadata["workspace_members"])
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    linked = set(workspace)
-    pending = list(workspace)
+    warp = next(
+        (package["id"] for package in metadata["packages"]
+         if package["id"] in workspace and package["name"] == "r2o-warp"),
+        None,
+    )
+    if sys.argv[2:] == ["--warp"]:
+        if warp is None:
+            raise SystemExit("в рабочем пространстве отсутствует r2o-warp")
+        linked = {warp}
+    else:
+        linked = workspace - {warp}
+    pending = list(linked)
     while pending:
         for dep in nodes[pending.pop()]["deps"]:
             if dep["pkg"] not in linked and any(

@@ -188,6 +188,8 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
     let q6 = platform.queue(6).to_string();
     let config = [
         ("@MARK@", platform.raw.to_string()),
+        ("@WARP_OUTER@", r2o_core::warp::OUTER_MARK.to_string()),
+        ("@WARP_IF@", r2o_core::warp::INTERFACE.to_owned()),
         ("@WINDOW@", interval(0, platform.early)),
         (
             "@LATE_WINDOW@",

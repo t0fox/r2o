@@ -472,6 +472,82 @@ esac
   await call("Page.navigate", { url: `http://localhost:${port}/` });
   await waitFor(() => evaluate("document.readyState === 'complete' && !!document.querySelector('#app')"), "загрузка страницы R2O");
   await evaluate("document.fonts.ready.then(() => true)");
+  await evaluate("document.querySelector('[data-nav=diagnostics]').click()");
+  await waitFor(() => evaluate("!document.querySelector('#warp-install').hidden"), "установка WARP доступна в диагностике");
+  assert.equal(await evaluate("document.querySelector('#warp-nav') === null"), true, "без установленного пакета раздел WARP отсутствует");
+  assert.equal(await evaluate("performance.getEntriesByType('resource').some(entry => new URL(entry.name).pathname.startsWith('/assets/warp/'))"), false, "основная панель не запрашивает ресурсы выключенного WARP");
+  const warpPackage = path.join(managerRoot, "modules/warp/current");
+  const warpExecutable = path.join(warpPackage, "r2o-warp");
+  fs.mkdirSync(warpPackage, { recursive: true });
+  fs.writeFileSync(warpExecutable, "", { mode: 0o700 });
+  for (const name of ["warp.html", "warp.css", "warp.js"]) {
+    fs.copyFileSync(path.join(__dirname, "../../r2o-warp/panel", name), path.join(warpPackage, name));
+  }
+  fs.writeFileSync(path.join(warpPackage, "release.json"), JSON.stringify({ release_id: "r2o-warp-fixture", version: "0.1.0" }));
+  const warpRuntime = path.join(work, "warp");
+  fs.mkdirSync(warpRuntime);
+  fs.writeFileSync(path.join(warpRuntime, "scan.json"), JSON.stringify({
+    protocol: "wireguard", phase: "complete", done: 2, total: 2, elapsed_ms: 500, parallel: 2,
+    rows: [
+      { endpoint: { protocol: "wireguard", address: "162.159.192.2:2408" }, outcome: "confirmed",
+        handshake_ms: 16, https_ms: 60, loss_percent: 5, https_loss_percent: 33, node: "FRA", region: "NL", speed_bps: 4000000 },
+      { endpoint: { protocol: "wireguard", address: "162.159.192.3:2408" }, outcome: "handshake", handshake_ms: 13 },
+    ],
+  }));
+  await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+  await waitFor(() => evaluate("!!document.querySelector('#warp-nav')"), "после установки появился раздел WARP");
+  await evaluate("document.querySelector('#warp-nav').click()");
+  await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 2"),
+    "показаны результаты WARP");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
+    ["Подтверждён", "FRA", "NL", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
+  await evaluate("document.querySelector('#warp-confirmed-only').click()");
+  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr').length"), 1);
+  await evaluate("document.querySelector('[data-warp-mode=connect]').click()");
+  assert.equal(await evaluate("!document.querySelector('#warp-connect-mode').hidden && document.querySelector('#warp-scan-mode').hidden"), true);
+  await evaluate(`(() => {
+    const original = window.fetch.bind(window);
+    const data = {
+      catalog: {updated_at: 1764324000, profiles: [{id:"fixture", title:"Тестовая игра", kind:"game", broad:false, entry_count:3}]},
+      devices: [{mac:"02:00:00:12:34:56", name:"Игровой ПК", interface:"br-lan", addresses:["192.168.1.42"]}],
+      settings: {selected:[], devices:[], lists:[]}
+    };
+    window.fetch = async (url, options) => {
+      if (url === "/api/warp/games") return new Response(JSON.stringify(data));
+      if (url === "/api/warp/configure-games") {
+        window.savedWarpGames = data.settings = JSON.parse(options.body);
+        return new Response('{"ok":true}', {status:202});
+      }
+      const reply = await original(url, options);
+      if ((url === "/api/warp" || url === "/api/warp?summary") && window.savedWarpGames) {
+        return new Response(JSON.stringify({...(await reply.json()),game_last:{action:"configure-games",ok:true}}));
+      }
+      return reply;
+    };
+    document.querySelector("[data-warp-mode=games]").click();
+  })()`);
+  await waitFor(() => evaluate("document.querySelector('#warp-game-rows [role=switch]')"), "загружены игровые профили");
+  assert.match(await evaluate("document.querySelector('#warp-game-meta').textContent"), /3 записей/);
+  await evaluate("document.querySelector('#warp-game-rows [role=switch]').click(); document.querySelector('[data-warp-mode=devices]').click()");
+  assert.match(await evaluate("document.querySelector('#warp-game-rows').textContent"), /Игровой ПК.*Тестовая игра/s);
+  await evaluate(`(() => {
+    const select = document.querySelector('#warp-game-rows select');
+    select.value = 'profiles';
+    select.dispatchEvent(new Event('change'));
+    document.querySelector('[data-warp-mode=lists]').click();
+    document.querySelector('#warp-add-list').click();
+    const area = document.querySelector('#warp-game-rows textarea');
+    area.value = '203.0.113.8/32';
+    area.dispatchEvent(new Event('input'));
+    document.querySelector('#warp-game-save').click();
+  })()`);
+  await waitFor(() => evaluate("window.savedWarpGames?.lists[0]?.entries[0]"), "настройки игровых профилей и устройств отправлены");
+  assert.deepEqual(await evaluate("window.savedWarpGames.selected"), ["fixture"]);
+  assert.deepEqual(await evaluate("window.savedWarpGames.devices[0]"), {mac:"02:00:00:12:34:56", mode:"profiles", profiles:["fixture"]});
+  fs.unlinkSync(warpExecutable);
+  await evaluate("document.querySelector('[data-nav=diagnostics]').click()");
+  await waitFor(() => evaluate("document.querySelector('#warp-nav') === null"), "после удаления раздел WARP исчезает");
+  await evaluate("document.querySelector('[data-nav=now]').click()");
   await waitFor(() => evaluate("!!document.querySelector('#engine-state small')"), "состояние движка в верхней панели");
   await waitFor(() => evaluate("document.querySelectorAll('#status-panel .metric-card').length === 6"), "единая сводка Discovery");
   await waitFor(() => evaluate(`(() => {

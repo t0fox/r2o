@@ -76,6 +76,8 @@ if [ ! -x "$LINKER" ] || [ ! -x "$ARCHIVER" ]; then
 fi
 
 cd "$ROOT"
+set -- --workspace
+[ "${R2O_BUILD_WARP:-0}" = 1 ] || set -- "$@" --exclude r2o-warp
 CARGO_TARGET_DIR="$TARGET_DIR" \
 CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER="$LINKER" \
 CC_armv7_unknown_linux_musleabihf="$LINKER" \
@@ -83,7 +85,7 @@ AR_armv7_unknown_linux_musleabihf="$ARCHIVER" \
 STAGING_DIR="$SDK" \
 CARGO_PROFILE_RELEASE_PANIC=abort \
     cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
-        --workspace --release --locked --target "$TARGET"
+        "$@" --release --locked --target "$TARGET"
 
 BIN_DIR="$TARGET_DIR/$TARGET/release"
 for component in r2o-datapath r2o-controller r2o-telegram r2o-panel r2o-manager r2o-fetch; do

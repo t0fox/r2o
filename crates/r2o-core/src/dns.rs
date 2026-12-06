@@ -93,23 +93,33 @@ enum RecordData {
 struct Record {
     owner: String,
     data: RecordData,
+    ttl: u32,
 }
 
 /// Извлекает имя из полного обычного DNS-вопроса для пассивного наблюдения.
 pub fn observed_meta_question(wire: &[u8]) -> Option<String> {
+    let (host, kind, _) = observed_question(wire)?;
+    (matches!(kind, 1 | 28 | 65) && crate::meta::product(&host).is_some()).then_some(host)
+}
+
+/// Разбирает полный вопрос A/AAAA и ограничивает исходный пакет заголовком и вопросом.
+/// Дополнительные записи запроса (например EDNS) не участвуют в проверке ответного вопроса.
+pub fn observed_address_question(wire: &[u8]) -> Option<(String, &[u8])> {
+    let (host, kind, end) = observed_question(wire)?;
+    matches!(kind, 1 | 28).then_some((host, &wire[..end]))
+}
+
+fn observed_question(wire: &[u8]) -> Option<(String, u16, usize)> {
     if wire.len() > 4096 || wire.get(2)? & 0xf8 != 0 || read_u16(wire, 4).ok()? != 1 {
         return None;
     }
     let mut offset = 12;
     let host = read_name(wire, &mut offset).ok()?;
     let kind = read_u16(wire, offset).ok()?;
-    if crate::meta::product(&host).is_none()
-        || !matches!(kind, 1 | 28 | 65)
-        || read_u16(wire, offset + 2).ok()? != 1
-    {
+    if read_u16(wire, offset + 2).ok()? != 1 {
         return None;
     }
-    Some(host)
+    Some((host, kind, offset + 4))
 }
 
 pub fn build_a_query(id: u16, name: &str) -> Result<Vec<u8>, DnsError> {
@@ -167,6 +177,33 @@ pub fn parse_address_reply_with_aliases(
     query: &[u8],
     qname: &str,
 ) -> Result<AddressReply, DnsError> {
+    parse_address_reply_inner(message, query, qname, |_, _| {})
+}
+
+/// Возвращает адреса из проверенного ответа и оставшиеся TTL в секундах.
+/// Для алиасов учитывается минимальный TTL во всей цепочке CNAME.
+pub fn parse_address_reply_with_ttl(
+    message: &[u8],
+    query: &[u8],
+    qname: &str,
+) -> Result<Vec<(IpAddr, u32)>, DnsError> {
+    let mut addresses = Vec::<(IpAddr, u32)>::new();
+    parse_address_reply_inner(message, query, qname, |address, ttl| {
+        if let Some((_, known)) = addresses.iter_mut().find(|(ip, _)| *ip == address) {
+            *known = (*known).min(ttl);
+        } else {
+            addresses.push((address, ttl));
+        }
+    })?;
+    Ok(addresses)
+}
+
+fn parse_address_reply_inner(
+    message: &[u8],
+    query: &[u8],
+    qname: &str,
+    mut observe: impl FnMut(IpAddr, u32),
+) -> Result<AddressReply, DnsError> {
     if query.len() < 17 || message.len() < query.len() {
         return Err(DnsError::Malformed);
     }
@@ -207,6 +244,7 @@ pub fn parse_address_reply_with_aliases(
             .ok_or(DnsError::Malformed)?;
         let kind = u16::from_be_bytes([rr_header[0], rr_header[1]]);
         let class = u16::from_be_bytes([rr_header[2], rr_header[3]]);
+        let ttl = u32::from_be_bytes([rr_header[4], rr_header[5], rr_header[6], rr_header[7]]);
         let data_len = usize::from(u16::from_be_bytes([rr_header[8], rr_header[9]]));
         offset += 10;
         let data_end = offset.checked_add(data_len).ok_or(DnsError::Malformed)?;
@@ -215,12 +253,14 @@ pub fn parse_address_reply_with_aliases(
             match (kind, data_len) {
                 (1, 4) if qtype == 1 => records.push(Record {
                     owner,
+                    ttl,
                     data: RecordData::Address(
                         Ipv4Addr::new(data[0], data[1], data[2], data[3]).into(),
                     ),
                 }),
                 (28, 16) if qtype == 28 => records.push(Record {
                     owner,
+                    ttl,
                     data: RecordData::Address(
                         Ipv6Addr::from(
                             <[u8; 16]>::try_from(data).map_err(|_| DnsError::Malformed)?,
@@ -236,6 +276,7 @@ pub fn parse_address_reply_with_aliases(
                     }
                     records.push(Record {
                         owner,
+                        ttl,
                         data: RecordData::Cname(target),
                     });
                 }
@@ -247,26 +288,30 @@ pub fn parse_address_reply_with_aliases(
 
     let mut result = AddressReply::default();
     let mut current = origin.as_str();
+    let mut chain_ttl = u32::MAX;
     loop {
         let mut cname = None;
+        let mut cname_ttl = u32::MAX;
         for record in &records {
             if record.owner != current {
                 continue;
             }
             match &record.data {
-                RecordData::Address(address)
-                    if !result.addresses.contains(address)
-                        && result.addresses.len() < MAX_ADDRESSES =>
-                {
-                    result.addresses.push(*address);
+                RecordData::Address(address) => {
+                    if result.addresses.contains(address) {
+                        observe(*address, chain_ttl.min(record.ttl));
+                    } else if result.addresses.len() < MAX_ADDRESSES {
+                        result.addresses.push(*address);
+                        observe(*address, chain_ttl.min(record.ttl));
+                    }
                 }
                 RecordData::Cname(target) => {
                     if cname.is_some_and(|known| known != target) {
                         return Err(DnsError::Malformed);
                     }
                     cname = Some(target);
+                    cname_ttl = cname_ttl.min(record.ttl);
                 }
-                RecordData::Address(_) => {}
             }
         }
         let Some(target) = cname else {
@@ -281,6 +326,7 @@ pub fn parse_address_reply_with_aliases(
         }
         result.aliases.push(target.clone());
         current = target;
+        chain_ttl = chain_ttl.min(cname_ttl);
     }
     Ok(result)
 }

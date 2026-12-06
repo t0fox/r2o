@@ -15,7 +15,7 @@ pub(super) fn validate_bundle_abi(bundle: &Path, abi: &str) -> Result<(), Instal
     Ok(())
 }
 
-fn check_elf(file: &mut File, abi: &str) -> io::Result<()> {
+pub(crate) fn check_elf(file: &mut File, abi: &str) -> io::Result<()> {
     let (bits, endian, machine, loader): (u8, u8, u16, Option<&[u8]>) = match abi {
         "mipsel" => (1, 1, 8, None),
         "mipsel-openwrt-musl" => (1, 1, 8, Some(b"/lib/ld-musl-mipsel-sf.so.1\0")),

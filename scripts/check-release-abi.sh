@@ -5,7 +5,12 @@ export LC_ALL=C
 abi=${1:?не задан ABI}
 dir=${2:?не задан каталог бинарников}
 mode=${3:-}
-case "$mode" in ''|--elf-only) ;; *) echo "неизвестный режим: $mode" >&2; exit 2 ;; esac
+case "$mode" in
+    ''|--elf-only) components='r2o-datapath r2o-controller r2o-panel r2o-telegram r2o-manager r2o-fetch r2o-detect' ;;
+    --warp-only) components=r2o-warp ;;
+    --warp-elf-only) components=r2o-warp; mode=--elf-only ;;
+    *) echo "неизвестный режим: $mode" >&2; exit 2 ;;
+esac
 prefix=
 loader=
 flags=
@@ -62,7 +67,7 @@ fail() {
     exit 1
 }
 
-for component in r2o-datapath r2o-controller r2o-panel r2o-telegram r2o-manager r2o-fetch r2o-detect; do
+for component in $components; do
     bin="$dir/$component"
     test -s "$bin" && test -x "$bin" || fail 'отсутствует исполняемый файл'
     header=$(readelf -hW "$bin")

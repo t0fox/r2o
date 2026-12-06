@@ -1,4 +1,5 @@
 mod catalog;
+pub mod warp;
 mod lifecycle;
 mod mirrors;
 mod resume;

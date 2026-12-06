@@ -63,8 +63,40 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("install-local") => install_local_command(args),
         Some("config-init") => config_init_command(args),
         Some("rollback") => rollback_command(args),
+        Some("warp-status") => print_warp_status(r2o_manager::warp::status(&root_only(args)?)?),
+        Some("warp-install") => print_warp_status(r2o_manager::warp::install(&root_only(args)?)?),
+        Some("warp-install-local") => warp_install_command(args),
+        Some("warp-rollback") => print_warp_status(r2o_manager::warp::rollback(&root_only(args)?)?),
+        Some("warp-remove") => print_warp_status(r2o_manager::warp::remove(&root_only(args)?)?),
         _ => Err(usage_error()),
     }
+}
+
+fn print_warp_status(status: r2o_manager::warp::Status) -> Result<(), Box<dyn Error>> {
+    println!("{}", serde_json::to_string(&status)?);
+    Ok(())
+}
+
+fn warp_install_command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    let (mut root, mut manifest, mut signature, mut archive) = (None, None, None, None);
+    while let Some(option) = args.next() {
+        let path = PathBuf::from(args.next().ok_or_else(usage_error)?);
+        match option.to_str() {
+            Some("--root") => set_once(&mut root, path, "--root")?,
+            Some("--manifest") => set_once(&mut manifest, path, "--manifest")?,
+            Some("--signature") => set_once(&mut signature, path, "--signature")?,
+            Some("--archive") => set_once(&mut archive, path, "--archive")?,
+            _ => return Err(usage_error()),
+        }
+    }
+    print_warp_status(r2o_manager::warp::install_local(
+        &required(root, "--root")?,
+        &required(manifest, "--manifest")?,
+        &required(signature, "--signature")?,
+        &required(archive, "--archive")?,
+    )?)
 }
 
 fn exec_command(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
@@ -578,4 +610,6 @@ fn usage() {
     println!("  install-local --root DIR --bundle DIR --release-id ID --architecture ARCH");
     println!("  config-init --root КАТАЛОГ --defaults ФАЙЛ [--donor-config ФАЙЛ]");
     println!("  rollback --root DIR");
+    println!("  warp-status|warp-install|warp-rollback|warp-remove --root DIR");
+    println!("  warp-install-local --root DIR --manifest FILE --signature FILE --archive FILE");
 }

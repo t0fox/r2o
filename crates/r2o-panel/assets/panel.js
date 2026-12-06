@@ -479,6 +479,202 @@
     this.$ = function (id) { return doc.getElementById(id); };
   }
 
+
+  class WarpPackage {
+    constructor(app) {
+      this.app = app;
+      this.doc = app.doc;
+      this.win = app.win;
+      this.state = null;
+      this.view = null;
+      this.localAction = "";
+      this.deepLink = this.win.location.hash === "#warp";
+      this.$("warp-install").onclick = () => this.action("install");
+      this.$("warp-rollback").onclick = () => this.confirm("rollback",
+        "Вернуться к предыдущей версии?", "Будет восстановлен предыдущий подписанный пакет WARP.", "Откатить");
+      this.$("warp-remove").onclick = () => this.confirm("remove",
+        "Полностью удалить WARP?", "На роутере будут удалены пакет, приватные ключи, маршруты и результаты проверок.", "Удалить");
+      this.doc.addEventListener("visibilitychange", () => {
+        if (this.doc.hidden) this.clearTimer();
+        else if (this.visible() || this.state?.busy || this.state?.game_busy || this.localAction) this.refresh();
+      });
+      this.refresh();
+    }
+
+    $(id) { return this.doc.getElementById(id); }
+    installed() { return this.state?.installed === true && !!this.view; }
+    visible() { return this.app.screen === "warp" || this.app.screen === "diagnostics"; }
+
+    screenChanged() {
+      if (this.visible()) {
+        this.render();
+        this.refresh();
+      } else if (!this.state?.busy && !this.state?.game_busy && !this.localAction) this.clearTimer();
+    }
+
+    clearTimer() { this.win.clearTimeout(this.timer); }
+
+    schedule() {
+      this.clearTimer();
+      const state = this.state;
+      const active = (state?.operation || state?.starting) && this.visible();
+      if (!this.doc.hidden && (state?.busy || state?.game_busy || this.localAction || active)) {
+        this.timer = this.win.setTimeout(() => this.refresh(), this.app.screen === "warp" ? 1200 : 2100);
+      }
+    }
+
+    unmount() {
+      if (!this.style) return;
+      this.style.remove();
+      this.view?.dispose();
+      this.style = this.view = this.release = null;
+      this.$("warp-nav").remove();
+      const screen = this.$("warp");
+      screen.replaceChildren();
+      screen.setAttribute("data-unavailable", "");
+      this.app.screenLinks = Array.from(this.doc.querySelectorAll(".index a[data-nav]"));
+    }
+
+    async mount(release) {
+      const prefix = "/assets/warp/" + encodeURIComponent(release) + "/";
+      const stylesheet = this.doc.createElement("link");
+      stylesheet.rel = "stylesheet";
+      stylesheet.href = prefix + "warp.css";
+      const styled = new Promise((resolve, reject) => {
+        stylesheet.onload = resolve;
+        stylesheet.onerror = reject;
+      });
+      this.doc.head.append(stylesheet);
+      try {
+        const [view, html] = await Promise.all([
+          import(prefix + "warp.js"),
+          this.win.fetch(prefix + "warp.html").then(reply => {
+            if (!reply.ok) throw new Error();
+            return reply.text();
+          }),
+          styled
+        ]);
+        this.unmount();
+        const screen = this.$("warp");
+        // Разметка поступает из активного подписанного пакета WARP.
+        screen.innerHTML = html;
+        const template = this.$("warp-nav-template");
+        template.after(template.content.cloneNode(true));
+        this.app.screenLinks = Array.from(this.doc.querySelectorAll(".index a[data-nav]"));
+        screen.removeAttribute("data-unavailable");
+        this.style = stylesheet;
+        this.release = release;
+        this.view = new view.WarpPanel(this.app, this);
+      } catch {
+        stylesheet.remove();
+        this.unmount();
+        throw new Error("Не удалось загрузить вкладку. Попробуйте обновить пакет WARP.");
+      }
+    }
+
+    async refresh() {
+      if (this.pending) {
+        this.refreshAfter = true;
+        return;
+      }
+      this.pending = true;
+      this.clearTimer();
+      const detailed = this.visible() || this.deepLink;
+      try {
+        const reply = await this.win.fetch("/api/warp" + (detailed ? "" : "?summary"), { cache: "no-store" });
+        if (!reply.ok) throw new Error("Не удалось прочитать состояние WARP.");
+        const state = await reply.json();
+        this.state = !detailed && this.state?.installed && state.installed ? { ...this.state, ...state } : state;
+        this.readError = "";
+        if (!state.installed) this.unmount();
+        else if (this.release !== state.release) await this.mount(state.release);
+        if (this.deepLink && this.win.location.hash === "#warp" && this.installed()) this.app.navigate("warp");
+        this.deepLink = false;
+      } catch (error) {
+        this.readError = error.message || "Не удалось прочитать состояние WARP.";
+      } finally {
+        if (!this.installed() && this.app.screen === "warp") this.app.navigate("diagnostics");
+        this.render();
+        this.pending = false;
+        if (this.refreshAfter) {
+          this.refreshAfter = false;
+          this.refresh();
+        } else this.schedule();
+      }
+    }
+
+    confirm(action, title, text, yes) {
+      this.app.ask({ title, text, yes }, () => this.action(action));
+    }
+
+    async action(action, command = action, body) {
+      if (this.localAction) return false;
+      this.localAction = action;
+      this.error = null;
+      this.render();
+      try {
+        const options = { method: "POST", cache: "no-store" };
+        if (body) {
+          options.headers = { "Content-Type": "application/json" };
+          options.body = JSON.stringify(body);
+        }
+        const reply = await this.win.fetch("/api/warp/" + command, options);
+        const outcome = await reply.json();
+        if (!reply.ok || !outcome.ok) throw new Error(outcome.message || "Операция WARP завершилась ошибкой.");
+        if (action === "configure-games" || action === "refresh-games") {
+          this.state.game_last = null;
+          this.state.game_busy = action;
+        } else {
+          this.state.last = null;
+          if (action === "connect") this.state.starting = true;
+          else this.state.busy = action;
+        }
+        return true;
+      } catch (error) {
+        this.error = { action, message: error.message };
+        return false;
+      } finally {
+        this.localAction = "";
+        this.render();
+        this.refresh();
+      }
+    }
+
+    render() {
+      const state = this.state;
+      if (!state) {
+        if (this.readError) this.$("warp-package-state").textContent = this.readError;
+        return;
+      }
+      const actions = {
+        install: ["Пакет WARP готов.", "Не удалось установить пакет WARP. Проверьте доступность выпуска и место на роутере."],
+        rollback: ["Предыдущая версия восстановлена.", "Не удалось восстановить предыдущую версию WARP."],
+        remove: ["Пакет и локальные данные WARP удалены.", "Не удалось полностью удалить WARP."]
+      };
+      const busy = state.busy || this.localAction;
+      const blocked = !state.controls || !!(busy || state.game_busy || state.operation || state.starting);
+      const last = !busy && state.last;
+      const error = actions[this.error?.action] && this.error.message;
+      const result = actions[last?.action]?.[last.ok ? 0 : 1];
+      this.$("warp-package-state").textContent = error || this.readError
+        || (actions[busy] ? "Выполняется операция с пакетом…" : result)
+        || (state.installed ? "Установлен отдельным пакетом." : state.manageable
+          ? "Установите подписанный пакет для работы с WARP." : "Менеджер пакетов недоступен.");
+      const version = state.version || state.release;
+      this.$("warp-package-version").hidden = !state.installed || !version;
+      this.$("warp-package-version").textContent = version || "";
+      this.$("warp-open").hidden = !this.installed();
+      this.$("warp-install").hidden = !state.manageable;
+      this.$("warp-install").disabled = blocked;
+      this.$("warp-install").textContent = state.installed ? "Обновить" : "Установить";
+      this.$("warp-rollback").hidden = !state.manageable || !state.installed || !state.rollback;
+      this.$("warp-rollback").disabled = blocked;
+      this.$("warp-remove").hidden = !state.manageable || !state.installed;
+      this.$("warp-remove").disabled = blocked;
+      this.view?.render();
+    }
+  }
+
   App.prototype.trackMastHeight = function () {
     var doc = this.doc, win = this.win;
     var mast = doc.querySelector && doc.querySelector(".mast");
@@ -552,7 +748,7 @@
   App.prototype.showScreen = function (id, options) {
     options = options || {};
     var doc = this.doc, win = this.win;
-    if (!this.validScreens || !this.validScreens[id]) id = "now";
+    if (!this.validScreens || !this.validScreens[id] || this.validScreens[id].hasAttribute("data-unavailable")) id = "now";
     var screen = this.validScreens[id];
     var previous = this.screen;
     var changed = previous !== id || options.instant;
@@ -579,6 +775,7 @@
       win.history.pushState(null, "", "#" + id);
     }
     if (!changed) return;
+    if (this.warp) this.warp.screenChanged();
     if (win.scrollTo) win.scrollTo(0, 0);
     if (options.fromHash === true) {
       var resetScroll = function () { if (win.scrollTo) win.scrollTo(0, 0); };
@@ -678,10 +875,12 @@
       { id: "now", title: "Обзор", meta: "Состояние движка и живые поиски", icon: "i-overview" },
       { id: "boxes", title: "Обходы", meta: "Семейства, коробки, планы и привязки", icon: "i-boxes" },
       { id: "telegram", title: "Telegram-прокси", meta: "Служба, маршруты DC1–DC5 и Workers", icon: "i-telegram" },
+      { id: "warp", title: "WARP", meta: "Узлы Cloudflare и выборочная маршрутизация", icon: "i-warp" },
       { id: "updates", title: "Обновления", meta: "Выпуски, автообновление и заметки", icon: "i-updates" },
       { id: "diagnostics", title: "Диагностика", meta: "Цепочка движка, память и подборы", icon: "i-diagnostics" }
     ];
     maps.forEach(function (item) {
+      if (item.id === "warp" && !self.warp?.installed()) return;
       out.push({ kind: "route", route: item.id, title: item.title, meta: item.meta, icon: item.icon });
     });
     if (!m) return out;
@@ -877,6 +1076,7 @@
       }
     });
     this.initRouter();
+    if (this.$("warp-install")) this.warp = new WarpPackage(this);
     this.initCommand();
     this.drawMark();
     this.poll();

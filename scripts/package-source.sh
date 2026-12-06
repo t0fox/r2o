@@ -17,7 +17,8 @@ mkdir -p .cargo upstream-sources/gsap-3.15.0
 cargo vendor --locked --versioned-dirs .cargo/vendor > .cargo/config.toml
 cargo metadata --locked --offline --format-version 1 > "$WORK/metadata.json"
 python3 -B scripts/cargo-release-notices.py cargo-licenses.txt < "$WORK/metadata.json"
-cp cargo-licenses.txt "$OUT/"
+python3 -B scripts/cargo-release-notices.py cargo-warp-licenses.txt --warp < "$WORK/metadata.json"
+cp cargo-licenses.txt cargo-warp-licenses.txt "$OUT/"
 
 # Предпочтительные формы редактирования сторонних JS, встроенных в панель.
 curl -fsSL --retry 3 https://registry.npmjs.org/gsap/-/gsap-3.15.0.tgz \

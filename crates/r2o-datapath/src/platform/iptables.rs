@@ -406,6 +406,16 @@ fn mangle(
         for flag in ["-s", "-d"] {
             rules.push(chain, format!("{flag} {loopback} -j RETURN"));
         }
+        let warp = r2o_core::warp::INTERFACE;
+        if chain == "R2O_OUT" {
+            rules.push(chain, format!("-o {warp} -j RETURN"));
+            rules.push(
+                chain,
+                format!("-m mark --mark {} -j RETURN", r2o_core::warp::OUTER_MARK),
+            );
+        } else {
+            rules.push(chain, format!("-i {warp} -j RETURN"));
+        }
         if chain == "R2O_OUT" && platform.kind == Kind::Keenetic {
             // При запросе роутера к собственному LAN-адресу пакет тоже идёт через lo.
             // Маршрут RTN_LOCAL не может подтвердить выход через WAN.

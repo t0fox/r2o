@@ -24,11 +24,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
+
+mod warp_games;
+
+pub use warp_games::refresh_warp_games_from_env;
 
 const USER_AGENT: &str = "r2o-list-updater/1";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -457,7 +461,7 @@ async fn fetch_once(
         .await
         .map_err(|error| format!("не удалось отправить HTTP-запрос: {error}"))?;
 
-    let (head, mut body) = read_headers(&mut stream).await?;
+    let (head, prefix) = read_headers(&mut stream).await?;
     let parsed = parse_response_head(&head)?;
     if matches!(parsed.status, 301 | 302 | 303 | 307 | 308) {
         let location = parsed
@@ -475,28 +479,102 @@ async fn fetch_once(
     if !(200..300).contains(&parsed.status) {
         return Err(format!("HTTP {}", parsed.status));
     }
-    if body.len() > max_bytes {
-        return Err(format!("ответ больше {max_bytes} байт"));
-    }
-    let mut chunk = [0_u8; 16 * 1024];
-    loop {
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|error| format!("чтение тела ответа: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        if body.len().saturating_add(read) > max_bytes {
-            return Err(format!("ответ больше {max_bytes} байт"));
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
+    let reader = std::io::Cursor::new(prefix).chain(stream);
+    let body = read_fetch_body(reader, parsed.framing, max_bytes).await?;
     Ok(FetchOutcome::Response(FetchResponse {
         status: parsed.status,
         body,
         etag: parsed.etag,
     }))
+}
+
+#[derive(Clone, Copy)]
+enum Framing {
+    Close,
+    Fixed(usize),
+    Chunked,
+}
+
+async fn read_fetch_body(
+    reader: impl AsyncRead + Unpin,
+    framing: Framing,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let read_error = |error| format!("чтение тела ответа: {error}");
+    match framing {
+        Framing::Fixed(length) if length <= max_bytes => {
+            let mut reader = reader;
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.map_err(read_error)?;
+            Ok(body)
+        }
+        Framing::Fixed(_) => Err(format!("ответ больше {max_bytes} байт")),
+        Framing::Close => {
+            let mut body = Vec::new();
+            reader
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut body)
+                .await
+                .map_err(read_error)?;
+            if body.len() > max_bytes {
+                return Err(format!("ответ больше {max_bytes} байт"));
+            }
+            Ok(body)
+        }
+        Framing::Chunked => {
+            let mut reader = BufReader::with_capacity(4096, reader);
+            let mut body = Vec::new();
+            let mut line = Vec::with_capacity(64);
+            loop {
+                line.clear();
+                (&mut reader)
+                    .take(1024)
+                    .read_until(b'\n', &mut line)
+                    .await
+                    .map_err(read_error)?;
+                let size = line
+                    .strip_suffix(b"\r\n")
+                    .and_then(|line| line.split(|&byte| byte == b';').next())
+                    .and_then(|size| std::str::from_utf8(size).ok())
+                    .and_then(|size| usize::from_str_radix(size, 16).ok())
+                    .ok_or("некорректный размер части HTTP-ответа")?;
+                if size == 0 {
+                    // Дочитываем ограниченный блок trailer и завершающее CRLF.
+                    let mut trailer = (&mut reader).take(MAX_HEADER_BYTES as u64);
+                    loop {
+                        line.clear();
+                        trailer
+                            .read_until(b'\n', &mut line)
+                            .await
+                            .map_err(read_error)?;
+                        if line == b"\r\n" {
+                            return Ok(body);
+                        }
+                        if !line.ends_with(b"\r\n") {
+                            return Err("незавершённый trailer HTTP-ответа".to_string());
+                        }
+                    }
+                }
+                let start = body.len();
+                if size > max_bytes - start {
+                    return Err(format!("ответ больше {max_bytes} байт"));
+                }
+                body.resize(start + size, 0);
+                reader
+                    .read_exact(&mut body[start..])
+                    .await
+                    .map_err(read_error)?;
+                let mut separator = [0; 2];
+                reader
+                    .read_exact(&mut separator)
+                    .await
+                    .map_err(read_error)?;
+                if &separator != b"\r\n" {
+                    return Err("нет CRLF после части HTTP-ответа".to_string());
+                }
+            }
+        }
+    }
 }
 
 fn tls_config() -> Result<Arc<ClientConfig>, String> {
@@ -536,6 +614,7 @@ struct ParsedHead {
     status: u16,
     location: Option<String>,
     etag: Option<String>,
+    framing: Framing,
 }
 
 fn parse_response_head(head: &[u8]) -> Result<ParsedHead, String> {
@@ -551,6 +630,7 @@ fn parse_response_head(head: &[u8]) -> Result<ParsedHead, String> {
         .ok_or_else(|| format!("неверная HTTP-статусная строка: {status_line}"))?;
     let mut location = None;
     let mut etag = None;
+    let mut framing = Framing::Close;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -560,12 +640,27 @@ fn parse_response_head(head: &[u8]) -> Result<ParsedHead, String> {
             location = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("etag") {
             etag = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if !matches!(framing, Framing::Close) {
+                return Err("неоднозначная длина HTTP-ответа".to_string());
+            }
+            framing = Framing::Fixed(
+                value
+                    .parse()
+                    .map_err(|_| "некорректная длина HTTP-ответа")?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !matches!(framing, Framing::Close) || !value.eq_ignore_ascii_case("chunked") {
+                return Err("неподдерживаемая кодировка HTTP-ответа".to_string());
+            }
+            framing = Framing::Chunked;
         }
     }
     Ok(ParsedHead {
         status,
         location,
         etag,
+        framing,
     })
 }
 
@@ -1012,6 +1107,21 @@ impl<F: ListFetch> ListUpdater<F> {
         max_bytes: usize,
         etag: Option<&str>,
     ) -> Result<Option<String>, String> {
+        let response = self.download_object(url, max_bytes, etag).await?;
+        if response.status == 304 {
+            return Ok(None);
+        }
+        String::from_utf8(response.body)
+            .map(Some)
+            .map_err(|_| format!("{url}: ответ не UTF-8"))
+    }
+
+    async fn download_object(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        etag: Option<&str>,
+    ) -> Result<FetchResponse, String> {
         let mut candidates = vec![url.to_owned()];
         if let Some(mirror) = mirror_url(url) {
             candidates.push(mirror);
@@ -1024,12 +1134,7 @@ impl<F: ListFetch> ListUpdater<F> {
                     .get(candidate, max_bytes, if index == 0 { etag } else { None })
                     .await
                 {
-                    Ok(response) if response.status == 304 => return Ok(None),
-                    Ok(response) if response.status == 200 => {
-                        return String::from_utf8(response.body)
-                            .map(Some)
-                            .map_err(|_| format!("{candidate}: ответ не UTF-8"));
-                    }
+                    Ok(response) if matches!(response.status, 200 | 304) => return Ok(response),
                     Ok(response) => {
                         last_error = Some(format!("{}: HTTP {}", candidate, response.status));
                     }
@@ -1443,6 +1548,31 @@ pub async fn refresh_from_env(force: bool) -> Result<ListSummary, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reads_bounded_http_chunks_and_rejects_truncation() {
+        let body = b"2\r\n{\x22\r\n3;another=1\r\nx\x22}\r\n0\r\nX-Test: ok\r\n\r\n";
+        assert_eq!(
+            read_fetch_body(std::io::Cursor::new(body), Framing::Chunked, 5)
+                .await
+                .unwrap(),
+            br#"{"x"}"#
+        );
+        assert!(
+            read_fetch_body(std::io::Cursor::new(body), Framing::Chunked, 4)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_fetch_body(
+                std::io::Cursor::new(&body[..body.len() - 3]),
+                Framing::Chunked,
+                5
+            )
+            .await
+            .is_err()
+        );
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};

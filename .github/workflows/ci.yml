@@ -479,6 +479,8 @@ jobs:
           R2O_RELEASE_TITLE=$(sed -n 's/^title=//p' <<< "$identity")
           R2O_BUILT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           export R2O_RELEASE_ID R2O_RELEASE_TITLE R2O_BUILT R2O_COMMIT="$GITHUB_SHA"
+          R2O_BUILD_WARP=$(python3 -B scripts/ci-release-artifacts.py warp-enabled "$ABI")
+          export R2O_BUILD_WARP
           if [ "$ABI" = mipsel ]; then
             build_dir=$(mktemp -d "$RUNNER_TEMP/r2o-mipsel.XXXXXX")
             CARGO_TARGET_DIR="$build_dir" CARGO_PROFILE_RELEASE_STRIP=none \
@@ -489,6 +491,9 @@ jobs:
             for binary in r2o-{controller,datapath,telegram,manager,fetch,detect}; do
               mipsel-linux-gnu-strip --strip-all --remove-section=.pdr -o "target/$TARGET/release/$binary" "$build_dir/$TARGET/release/$binary"
             done
+            if [ "$R2O_BUILD_WARP" = 1 ]; then
+              mipsel-linux-gnu-strip --strip-all --remove-section=.pdr -o "target/$TARGET/release/r2o-warp" "$build_dir/$TARGET/release/r2o-warp"
+            fi
             # GNU strip дополняет файл панели неиспользуемыми байтами между секциями.
             objcopy="$(rustc +nightly-2026-10-17 --print target-libdir)/../bin/rust-objcopy"
             "$objcopy" --strip-all --remove-section=.pdr "$build_dir/$TARGET/release/r2o-panel" "target/$TARGET/release/r2o-panel"
@@ -496,6 +501,9 @@ jobs:
             sh "$BUILD_SCRIPT"
           fi
           sh scripts/check-release-abi.sh "$ABI" "target/$TARGET/release"
+          if [ "$R2O_BUILD_WARP" = 1 ]; then
+            sh scripts/check-release-abi.sh "$ABI" "target/$TARGET/release" --warp-only
+          fi
           python3 scripts/ci-release-artifacts.py record "target/$TARGET/release" \
             "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ABI" "$GITHUB_RUN_ATTEMPT"
       - name: Отчёт о размере панели
@@ -505,6 +513,11 @@ jobs:
           archive=$(gzip -n9c "$panel" | wc -c)
           printf '### Панель %s\n\n| Установленный ELF, байт | ELF в gzip, байт |\n| ---: | ---: |\n| %s | %s |\n' \
             "$ABI" "$installed" "$archive" | tee -a "$GITHUB_STEP_SUMMARY"
+          warp="target/$TARGET/release/r2o-warp"
+          if [ -f "$warp" ]; then
+            printf '\n### WARP %s\n\n| Установленный ELF, байт | ELF в gzip, байт |\n| ---: | ---: |\n| %s | %s |\n' \
+              "$ABI" "$(wc -c < "$warp")" "$(gzip -n9c "$warp" | wc -c)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           case "$ABI" in
             mipsel|mipsel-openwrt-musl|aarch64-openwrt-musl)
               if [ "$installed" -gt 1100000 ]; then
@@ -523,6 +536,7 @@ jobs:
             target/${{ matrix.target }}/release/r2o-manager
             target/${{ matrix.target }}/release/r2o-fetch
             target/${{ matrix.target }}/release/r2o-detect
+            target/${{ matrix.target }}/release/r2o-warp
             target/${{ matrix.target }}/release/build-info.json
             target/${{ matrix.target }}/release/SHA256SUMS
           retention-days: 7

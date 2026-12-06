@@ -11,6 +11,8 @@ import subprocess
 import sys
 from zoneinfo import ZoneInfo
 
+from warp_release import ABIS as WARP_ABIS
+
 
 ABIS = (
     "mipsel", "mipsel-openwrt-musl", "aarch64-openwrt-musl", "armv5-musleabi",
@@ -102,9 +104,13 @@ def metadata(sha, run_id, abi, attempt):
     return {"sha": sha, "run_id": run_id, "abi": abi, "attempt": attempt}
 
 
-def checksums(directory):
+def binaries(abi):
+    return BINARIES + (("r2o-warp",) if abi in WARP_ABIS else ())
+
+
+def checksums(directory, abi):
     lines = []
-    for name in BINARIES:
+    for name in binaries(abi):
         binary = directory / name
         if binary.is_symlink() or not binary.is_file() or not binary.stat().st_size:
             raise ValueError(f"отсутствует обычный непустой бинарник {binary}")
@@ -119,7 +125,7 @@ def prepare(downloads, builds, selected, sha, run_id):
     for name, info in selected.items():
         abi, attempt = info["abi"], info["attempt"]
         directory = downloads / name
-        expected_names = set(BINARIES) | {"SHA256SUMS", "build-info.json"}
+        expected_names = set(binaries(abi)) | {"SHA256SUMS", "build-info.json"}
         if directory.is_symlink() or {entry.name for entry in directory.iterdir()} != expected_names:
             raise ValueError(f"неожиданный состав артефакта {name}")
         for entry in directory.iterdir():
@@ -127,14 +133,18 @@ def prepare(downloads, builds, selected, sha, run_id):
                 raise ValueError(f"артефакт содержит недопустимый файл {entry}")
         if json.loads((directory / "build-info.json").read_text()) != metadata(sha, run_id, abi, attempt):
             raise ValueError(f"метаданные артефакта {name} не совпадают с CI")
-        if (directory / "SHA256SUMS").read_text() != checksums(directory):
+        if (directory / "SHA256SUMS").read_text() != checksums(directory, abi):
             raise ValueError(f"не совпадает SHA-256 бинарников {name}")
         stage = builds / abi
         stage.mkdir(parents=True)
-        for binary in BINARIES:
+        for binary in binaries(abi):
             (directory / binary).chmod(0o755)
         subprocess.run(["sh", "scripts/check-release-abi.sh", abi, directory, "--elf-only"], check=True)
-        for binary in BINARIES:
+        if abi in WARP_ABIS:
+            subprocess.run(
+                ["sh", "scripts/check-release-abi.sh", abi, directory, "--warp-elf-only"], check=True,
+            )
+        for binary in binaries(abi):
             shutil.copyfile(directory / binary, stage / f"{binary}-linux-{abi}")
 
 
@@ -143,7 +153,10 @@ def pages(path, key):
 
 
 def main(command, *args):
-    if command == "build-sha":
+    if command == "warp-enabled":
+        abi, = args
+        print(int(abi in WARP_ABIS))
+    elif command == "build-sha":
         print(build_sha(*args))
     elif command == "identity":
         sha, run = args
@@ -159,7 +172,7 @@ def main(command, *args):
         path, sha, run, abi, attempt = args
         directory = Path(path)
         (directory / "build-info.json").write_text(json.dumps(metadata(sha, int(run), abi, int(attempt))))
-        (directory / "SHA256SUMS").write_text(checksums(directory))
+        (directory / "SHA256SUMS").write_text(checksums(directory, abi))
     elif command == "select":
         jobs, artifacts, sha, run, attempt, repo_id, output = args
         selected = select_artifacts(pages(jobs, "jobs"), pages(artifacts, "artifacts"), sha,

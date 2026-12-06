@@ -66,10 +66,7 @@ pub fn run_update_schedule(
             match claim_day(root, day) {
                 Ok(true) => {
                     if let Ok(path) = crate::active_component_path(root, "r2o-telegram") {
-                        let mut refresh = Command::new(path);
-                        refresh
-                            .arg("--refresh-lists")
-                            .env("R2O_LISTS_EXCLUDE_META", "1");
+                        let refresh = refresh_lists_command(root, &path);
                         if let Ok(child) = spawn_logged(refresh, &log_path) {
                             children.push(child);
                         }
@@ -102,7 +99,24 @@ pub fn run_update_schedule(
     }
 }
 
-fn spawn_logged(mut command: Command, log: &Path) -> io::Result<Child> {
+fn refresh_lists_command(root: &Path, path: &Path) -> Command {
+    let warp_installed = root
+        .join("modules/warp/current/r2o-warp")
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file());
+    let mut refresh = Command::new(path);
+    refresh
+        .arg("--refresh-lists")
+        .env("R2O_DIR", root)
+        .env("R2O_LISTS_EXCLUDE_META", "1")
+        .env(
+            "R2O_LISTS_REFRESH_WARP",
+            if warp_installed { "1" } else { "0" },
+        );
+    refresh
+}
+
+pub(super) fn spawn_logged(mut command: Command, log: &Path) -> io::Result<Child> {
     let file = OpenOptions::new().create(true).append(true).open(log)?;
     command
         .stdin(Stdio::null())
@@ -134,5 +148,29 @@ mod tests {
         assert!(claim_day(&tmp.0, 20261122).unwrap());
         assert!(!claim_day(&tmp.0, 20261122).unwrap());
         assert!(claim_day(&tmp.0, 20261123).unwrap());
+    }
+
+    #[test]
+    fn scheduler_reuses_the_lists_process_and_refreshes_only_installed_warp() {
+        let tmp = super::super::tests::TestDir::new();
+        let telegram = tmp.0.join("r2o-telegram");
+        let check = |expected| {
+            let command = refresh_lists_command(&tmp.0, &telegram);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--refresh-lists"]);
+            let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+            assert_eq!(
+                env[std::ffi::OsStr::new("R2O_DIR")],
+                Some(tmp.0.as_os_str())
+            );
+            assert_eq!(
+                env[std::ffi::OsStr::new("R2O_LISTS_REFRESH_WARP")],
+                Some(std::ffi::OsStr::new(expected))
+            );
+        };
+        check("0");
+        let active = tmp.0.join("modules/warp/current");
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("r2o-warp"), b"fixture").unwrap();
+        check("1");
     }
 }

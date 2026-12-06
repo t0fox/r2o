@@ -16,6 +16,7 @@ pub mod random;
 pub mod stun;
 pub mod tls;
 pub mod udp_plan;
+pub mod warp;
 pub mod wire;
 
 pub mod memory_diagnostics;

@@ -79,8 +79,10 @@ cd "$ROOT"
 export CARGO_TARGET_DIR="$TARGET_DIR" STAGING_DIR="$SDK" CARGO_PROFILE_RELEASE_PANIC=abort
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$LINKER"
 export CC_aarch64_unknown_linux_musl="$LINKER" AR_aarch64_unknown_linux_musl="$ARCHIVER"
+set -- --workspace
+[ "${R2O_BUILD_WARP:-0}" = 1 ] || set -- "$@" --exclude r2o-warp
 cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
-    --workspace --exclude r2o-panel --release --locked --target "$TARGET"
+    "$@" --exclude r2o-panel --release --locked --target "$TARGET"
 sh "$SCRIPT_DIR/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET"
 
 BIN_DIR="$TARGET_DIR/$TARGET/release"

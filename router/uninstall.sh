@@ -176,6 +176,10 @@ if [ -n "$ACTIVE" ] && integration_directory "$ROOT/releases/$ACTIVE" &&
 fi
 
 if ! integration_regular "$STOP_MARKER"; then
+    if integration_exists "$ROOT/modules/warp"; then
+        "$ROOT/r2o-manager" warp-remove --root "$ROOT" >/dev/null ||
+            fail 'не удалось остановить WARP и удалить его состояние; установка сохранена'
+    fi
     if owned "$OPENWRT_SERVICE" openwrt-init; then
         detach_openwrt || fail 'не удалось снять службу R2O из procd'
     fi

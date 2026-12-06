@@ -149,7 +149,7 @@ pub(super) fn fetch(
     Ok(Catalog { releases })
 }
 
-fn github_latest(work: &Path) -> Result<String, UpdateError> {
+pub(super) fn github_latest(work: &Path) -> Result<String, UpdateError> {
     github_latest_from_api(work).or_else(|api_error| {
         // GitHub привязывает latest/download к тегу стабильного выпуска до выдачи файла.
         let tag = download_rust(

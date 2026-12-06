@@ -116,12 +116,12 @@ class ArtifactTests(unittest.TestCase):
             directory.mkdir(parents=True)
             subprocess.run(["cc", "-static", "-x", "c", "-o", directory / release.BINARIES[0], "-"],
                            input=b"int main(void) { return 0; }", check=True)
-            for binary in release.BINARIES[1:]:
+            for binary in release.binaries(abi)[1:]:
                 shutil.copyfile(directory / release.BINARIES[0], directory / binary)
             selected = {name: {"abi": abi, "attempt": 1}}
             release.main("record", str(directory), SHA, str(RUN), abi, "1")
             release.prepare(downloads, root / "verified", selected, SHA, RUN)
-            self.assertEqual(len(list((root / "verified" / abi).iterdir())), 7)
+            self.assertEqual(len(list((root / "verified" / abi).iterdir())), len(release.binaries(abi)))
             target = directory / release.BINARIES[0]
             target.write_bytes(b"tampered")
             with self.assertRaisesRegex(ValueError, "не совпадает SHA-256"):

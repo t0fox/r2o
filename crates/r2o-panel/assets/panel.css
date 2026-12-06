@@ -2399,6 +2399,8 @@ main { min-width: 0; }
 #diagnostics :is(button, summary, select, input, .btn) { touch-action: manipulation; }
 #diagnostics .screen-head { margin-bottom: 14px; }
 #diagnostics .screen-head p { color: var(--ink-2); }
+.warp-package { margin-block-end: 14px; }
+
 .diag-history {
   font-size: .9rem;
   font-variant-numeric: tabular-nums;

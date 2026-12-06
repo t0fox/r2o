@@ -31,6 +31,8 @@ static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
 #[path = "process_memory.rs"]
 mod process_memory;
+#[path = "warp.rs"]
+mod warp;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -85,6 +87,7 @@ pub struct Config {
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
     process_memory: Arc<Mutex<process_memory::Cache>>,
+    warp_work: Arc<Mutex<warp::Work>>,
 }
 
 impl Default for Config {
@@ -141,6 +144,7 @@ impl Default for Config {
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
             process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
+            warp_work: Arc::new(Mutex::new(warp::Work::default())),
         }
     }
 }
@@ -325,11 +329,21 @@ impl<'a> Request<'a> {
 }
 
 pub fn handle_request(config: &Config, raw: &[u8]) -> Response {
+    handle_request_at(config, raw, None)
+}
+
+fn handle_request_at(config: &Config, raw: &[u8], stream: Option<&TcpStream>) -> Response {
     let request = match Request::parse(raw) {
         Ok(request) => request,
         Err(431) => return text_response(431, "request too large\n"),
         Err(_) => return text_response(400, "bad request\n"),
     };
+    if request.path.starts_with("/assets/warp/") {
+        return warp::asset(config, &request, stream);
+    }
+    if request.path == "/api/warp" || request.path.starts_with("/api/warp/") {
+        return warp::api(config, &request, stream);
+    }
     if request.path == "/api/telegram/workers" {
         if !matches!(request.method, "GET" | "POST") {
             return text_response(405, "method not allowed\n");
@@ -609,7 +623,7 @@ fn handle_connection(stream: &mut TcpStream, config: &Config) -> std::io::Result
     }
     let request = read_request(stream)?;
     let response = match request {
-        Ok(raw) => handle_request(config, &raw),
+        Ok(raw) => handle_request_at(config, &raw, Some(stream)),
         Err(status) => text_response(
             status,
             if status == 408 {
@@ -738,13 +752,12 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
         }
     }
     let header = String::from_utf8_lossy(&raw[..header_end]);
-    let is_workers_post = header
-        .lines()
-        .next()
-        .is_some_and(|l| l.starts_with("POST /api/telegram/workers "));
-    if !is_workers_post {
-        return Ok(Ok(raw));
-    }
+    let limit = match header.lines().next() {
+        Some(line) if line.starts_with("POST /api/telegram/workers ") => WORKER_BODY_MAX,
+        Some(line) if line.starts_with("POST /api/warp/configure ") => warp::ROUTING_MAX,
+        Some(line) if line.starts_with("POST /api/warp/configure-games ") => warp::GAMES_MAX,
+        _ => return Ok(Ok(raw)),
+    };
     let length = header
         .lines()
         .find_map(|line| {
@@ -754,7 +767,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
                 .flatten()
         })
         .unwrap_or(0);
-    if length > WORKER_BODY_MAX {
+    if length > limit {
         return Ok(Err(400));
     }
     let expected = header_end.saturating_add(length);

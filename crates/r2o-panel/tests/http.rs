@@ -37,6 +37,240 @@ fn request(config: &Config, raw: &str) -> (u16, String, String) {
     )
 }
 
+#[test]
+fn warp_status_reveals_installation_and_public_results_without_account_data() {
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.manager_root = temp.0.clone();
+    config.health_path = temp.file("run/panel.health");
+    config.control_enabled = true;
+    let raw = "GET /api/warp HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n\r\n";
+
+    let (status, _, body) = request(&config, raw);
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["installed"],
+        false
+    );
+
+    fs::create_dir_all(temp.file("modules/warp/current")).unwrap();
+    fs::create_dir_all(temp.file("state/warp")).unwrap();
+    fs::create_dir_all(temp.file("run/warp")).unwrap();
+    let executable = temp.file("modules/warp/current/r2o-warp");
+    fs::write(&executable, []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        temp.file("modules/warp/current/release.json"),
+        br#"{"release_id":"r2o-warp-fixture","version":"0.1"}"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.file("state/warp/account.json"),
+        br#"{"secret":"never-in-response","token":"never-in-response"}"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.file("run/warp/scan.json"),
+        br#"{"phase":"complete","done":1,"private_key":"never-in-response","rows":[{"outcome":"confirmed","token":"never-in-response","endpoint":{"address":"162.159.192.2:2408","secret":"never-in-response"}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.file("state/warp/operation.json"),
+        br#"{"kind":"connect","pid":4294967295,"start_ticks":1}"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.file("run/warp/tunnel.json"),
+        br#"{"phase":"ready","endpoint":"stale-state"}"#,
+    )
+    .unwrap();
+    let response = handle_request(&config, raw.as_bytes());
+    assert!(
+        response
+            .headers
+            .iter()
+            .any(|(key, value)| key == "Cache-Control" && value == "no-store")
+    );
+    let body = String::from_utf8(response.body.into_owned()).unwrap();
+    assert!(!body.contains("never-in-response"));
+    assert!(!body.contains("stale-state"));
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["installed"], true);
+    assert_eq!(json["wireguard_account"], true);
+    assert_eq!(json["release"], "r2o-warp-fixture");
+    assert_eq!(
+        json["scan"]["rows"][0]["endpoint"]["address"],
+        "162.159.192.2:2408"
+    );
+
+    let (_, _, summary) = request(
+        &config,
+        "GET /api/warp?summary HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n\r\n",
+    );
+    assert!(
+        serde_json::from_str::<Value>(&summary)
+            .unwrap()
+            .get("scan")
+            .is_none()
+    );
+}
+
+#[test]
+fn warp_ui_assets_require_active_package_version_and_panel_host() {
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.manager_root = temp.0.clone();
+    let raw = "GET /assets/warp/warp-new/warp.js HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n\r\n";
+    assert_eq!(request(&config, raw).0, 404);
+
+    fs::create_dir_all(temp.file("modules/warp/current")).unwrap();
+    let executable = temp.file("modules/warp/current/r2o-warp");
+    fs::write(&executable, []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        temp.file("modules/warp/current/release.json"),
+        br#"{"release_id":"warp-new"}"#,
+    )
+    .unwrap();
+    let script_path = temp.file("modules/warp/current/warp.js");
+    fs::write(&script_path, "export class WarpPanel {}").unwrap();
+    let (status, content_type, body) = request(&config, raw);
+    assert_eq!(status, 200);
+    assert_eq!(content_type, "application/javascript; charset=utf-8");
+    assert_eq!(body, "export class WarpPanel {}");
+    assert_eq!(
+        request(&config, &raw.replace("warp-new", "warp-old")).0,
+        404
+    );
+    assert_eq!(
+        request(&config, &raw.replace("warp.js", "release.json")).0,
+        404
+    );
+    assert_eq!(
+        request(
+            &config,
+            &raw.replace("warp.js", "../../state/warp/account.json")
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        request(&config, &raw.replace("127.0.0.1:8090", "evil.test")).0,
+        403
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(request(&config, raw).0, 404);
+        fs::remove_file(&script_path).unwrap();
+        symlink("release.json", &script_path).unwrap();
+        assert_eq!(request(&config, raw).0, 404);
+    }
+    fs::remove_file(&executable).unwrap();
+    assert_eq!(request(&config, raw).0, 404);
+}
+
+#[test]
+fn warp_mutations_require_panel_host_and_same_origin_and_validate_requests() {
+    let mut config = Config::default();
+    let host = "127.0.0.1:8090";
+    let same = format!("Host: {host}\r\nOrigin: http://{host}\r\n");
+    let post = |path: &str, headers: &str, body: &str, config: &Config| {
+        request(
+            config,
+            &format!("POST /api/warp/{path} HTTP/1.1\r\n{headers}\r\n{body}"),
+        )
+        .0
+    };
+    assert_eq!(post("install", &same, "", &config), 403);
+    config.control_enabled = true;
+    assert_eq!(
+        post(
+            "remove",
+            "Host: evil.test\r\nOrigin: http://evil.test\r\n",
+            "",
+            &config
+        ),
+        403
+    );
+    assert_eq!(
+        post(
+            "install",
+            &format!("Host: {host}\r\nOrigin: http://evil.test\r\n"),
+            "",
+            &config
+        ),
+        403
+    );
+    assert_eq!(
+        post(
+            "install",
+            &format!("{same}Sec-Fetch-Site: cross-site\r\n"),
+            "",
+            &config
+        ),
+        403
+    );
+    assert_eq!(
+        post(
+            "install",
+            &format!("{same}Transfer-Encoding: chunked\r\n"),
+            "",
+            &config
+        ),
+        400
+    );
+    assert_eq!(post("configure", &same, "", &config), 415);
+    assert_eq!(
+        post(
+            "configure",
+            &format!("{same}Content-Type: application/json\r\nContent-Length: 1\r\n"),
+            "{",
+            &config
+        ),
+        400
+    );
+    assert_eq!(
+        post(
+            "configure",
+            &format!(
+                "{same}Content-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n"
+            ),
+            "{}",
+            &config
+        ),
+        400
+    );
+    let game_get = format!("GET /api/warp/games HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    assert_eq!(request(&config, &game_get).0, 409);
+    assert_eq!(
+        request(&config, &game_get.replace(host, "evil.test")).0,
+        403
+    );
+    assert_eq!(post("refresh-games", &same, "", &config), 409);
+    assert_eq!(post("configure-games", &same, "", &config), 415);
+    let oversize = format!("{{\"entries\": \"{}\"}}", "x".repeat(64 * 1024));
+    let game_headers = format!(
+        "{same}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        oversize.len()
+    );
+    assert_eq!(
+        post("configure-games", &game_headers, &oversize, &config),
+        400
+    );
+    assert_eq!(post("scan/not-a-protocol", &same, "", &config), 404);
+    assert_eq!(post("export", &same, "", &config), 404);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn current_process_memory_is_available_without_diagnostics_history() {

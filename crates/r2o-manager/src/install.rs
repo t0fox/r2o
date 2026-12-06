@@ -1,4 +1,6 @@
 mod abi;
+#[cfg(unix)]
+pub(crate) use abi::check_elf;
 mod rollback_archive;
 
 use super::{VerifyError, space, validate_token, verify_release_archive};
@@ -1583,7 +1585,7 @@ fn write_slots_atomically(root: &Path, slots: &InstallSlots) -> Result<(), Insta
     .into())
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
@@ -1635,13 +1637,13 @@ fn log_test_manager_lock(status: &str, root: &Path, file: &File) {
 }
 
 #[cfg(unix)]
-struct ManagerLock {
+pub(crate) struct ManagerLock {
     _file: File,
 }
 
 #[cfg(unix)]
 impl ManagerLock {
-    fn acquire(root: &Path) -> Result<Self, InstallError> {
+    pub(crate) fn acquire(root: &Path) -> Result<Self, InstallError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1687,7 +1689,7 @@ impl ManagerLock {
 }
 
 #[cfg(not(unix))]
-struct ManagerLock;
+pub(crate) struct ManagerLock;
 
 #[cfg(not(unix))]
 impl ManagerLock {
