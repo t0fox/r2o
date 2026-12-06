@@ -1723,13 +1723,15 @@ fn merge_recipe_families(
                     let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
                     existing[field] = Value::from(first.max(second));
                 }
-                if let (Some(first), Some(second)) = (
-                    existing.get("saved_bindings").and_then(Value::as_u64),
-                    row.get("saved_bindings").and_then(Value::as_u64),
-                ) {
-                    existing["saved_bindings"] = Value::from(first.max(second));
-                } else if let Some(fields) = existing.as_object_mut() {
-                    fields.remove("saved_bindings");
+                for field in ["regular_enabled_bindings", "saved_bindings"] {
+                    if let (Some(first), Some(second)) = (
+                        existing.get(field).and_then(Value::as_u64),
+                        row.get(field).and_then(Value::as_u64),
+                    ) {
+                        existing[field] = Value::from(first.max(second));
+                    } else if let Some(fields) = existing.as_object_mut() {
+                        fields.remove(field);
+                    }
                 }
                 for field in [
                     "history",

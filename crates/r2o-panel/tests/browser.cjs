@@ -197,7 +197,7 @@ async function main() {
     groups: [],
     recipes: { schema: 2, state: "empty", rows: [], history: [], families: [
       { family: "composite", plans: 1, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: false,
-        saved_bindings: 2, initial_bindings: 2, initial_checks: 4,
+        saved_bindings: 2, initial_bindings: 2, initial_checks: 4, regular_enabled_bindings: 0,
         history_source: "scoped_tcp", history_ranking: true, outcomes: { events: 1, probes: 3, applied: 1, application: 1 } },
       { family: "tcp_order", plans: 0, bindings: 0, history: 0, recipe_rows: 0, recipe_supported: true,
         history_source: "scoped_tcp", history_ranking: false, outcomes: null },
@@ -509,6 +509,7 @@ esac
     .map(row => [...row.cells].map(cell => cell.textContent))`);
   assert.equal(familyCells[0][0], "composite");
   assert.match(familyCells[0][1], /1 план · 2 сохранённые привязки/);
+  assert.match(familyCells[0][1], /0 включённых обычных привязок/);
   assert.match(familyCells[0][1], /Из них 2 начальные HTTPS-привязки · 4 проверки HTTPS/);
   assert.match(familyCells[1][1], /0 активных привязок/);
   assert.doesNotMatch(familyCells[1][1], /начальн/);

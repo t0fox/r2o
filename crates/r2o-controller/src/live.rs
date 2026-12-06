@@ -943,6 +943,7 @@ struct RecipeFamilyStats {
     plans_without_history: usize,
     saved_bindings: usize,
     bindings: usize,
+    regular_enabled_bindings: usize,
     initial_bindings: usize,
     initial_checks: usize,
     ech_bindings: usize,
@@ -1115,6 +1116,7 @@ struct RecipeFamilyRow<'a> {
     plans_without_history: usize,
     recipe_rows: usize,
     recipe_supported: Option<bool>,
+    regular_enabled_bindings: usize,
     saved_bindings: usize,
 }
 
@@ -1295,6 +1297,10 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
             if binding.enabled {
                 plan.active_bindings += 1;
                 stats.bindings = stats.bindings.saturating_add(1);
+                if !initial {
+                    stats.regular_enabled_bindings =
+                        stats.regular_enabled_bindings.saturating_add(1);
+                }
                 if ech {
                     stats.ech_bindings = stats.ech_bindings.saturating_add(1);
                 }
@@ -1503,6 +1509,7 @@ fn prepare_recipes<'a>(
                 plans_without_history: stats.plans_without_history,
                 recipe_rows: stats.recipe_rows,
                 recipe_supported: family.map(PlanFamily::supports_recipe),
+                regular_enabled_bindings: stats.regular_enabled_bindings,
                 saved_bindings: stats.saved_bindings,
             }
         })
@@ -2764,6 +2771,7 @@ mod tests {
         assert_eq!(split["plans"], 1);
         assert_eq!(split["saved_bindings"], 3);
         assert_eq!(split["bindings"], 2);
+        assert_eq!(split["regular_enabled_bindings"], 2);
         assert_eq!(split["initial_bindings"], 1);
         assert_eq!(split["initial_checks"], 2);
         assert_eq!(split["ech_bindings"], 1);

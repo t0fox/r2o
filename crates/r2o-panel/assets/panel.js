@@ -2962,6 +2962,10 @@
           : count(f.bindings, "активная привязка", "активные привязки", "активных привязок"),
         count(f.history, "запись истории", "записи истории", "записей истории")];
       var catalog = [saved.join(" · ")];
+      var ordinaryBindings = num(f.regular_enabled_bindings);
+      if (savedBindings !== null && initialBindings && ordinaryBindings !== null) {
+        catalog.push(count(ordinaryBindings, "включённая обычная привязка", "включённые обычные привязки", "включённых обычных привязок"));
+      }
       if (initialBindings) {
         catalog.push((savedBindings === null ? "" : "Из них ") +
           count(initialBindings, "начальная HTTPS-привязка", "начальные HTTPS-привязки", "начальных HTTPS-привязок") +
@@ -3418,9 +3422,10 @@
     this.updateClock(li);
 
     var savedResult = s.outcome === "saved", partialResult = s.outcome === "partial", failedResult = s.outcome === "closed";
+    var installUnconfirmed = s.catalog_install && s.catalog_install.state === "unconfirmed";
     var verifiedLevel = s.verified ? num(s.verify_level) : null;
     var phaseText = savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
-      partialResult ? "Проверено частично" : failedResult ? "Обход не подтверждён" :
+      partialResult ? "Проверено частично" : installUnconfirmed ? "Установка плана не подтверждена" : failedResult ? "Обход не подтверждён" :
       phase === "проверяем рецепт синтеза" ? "Проверяем план по сохранённым параметрам" :
       phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
     if (p.phase.textContent !== phaseText) {
@@ -4172,7 +4177,7 @@
       return (parseTime(b.completed_at) || 0) - (parseTime(a.completed_at) || 0);
     }).slice(0, 4);
     var eventsKey = events.map(function (s) {
-      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.last_result, s.application, s.probe_applied, s.verified];
+      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.last_result, s.application, s.probe_applied, s.verified, s.catalog_install];
     });
     var key = JSON.stringify([d, eventsKey, Math.floor(self.serverNow() / 60000)]);
     node.hidden = false;
@@ -4265,8 +4270,10 @@
           li.appendChild(tag(doc, shapeLabel(s.shape, s.transport)));
           var result = searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
           var outcome = str(s.outcome);
-          var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" : outcome === "closed" ? "без сохранения" : result;
-          li.appendChild(el(doc, "span", "", label));
+          var installUnconfirmed = s.catalog_install && s.catalog_install.state === "unconfirmed";
+          var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" :
+            installUnconfirmed ? "установка плана не подтверждена" : outcome === "closed" ? "без сохранения" : result;
+          li.appendChild(el(doc, "span", "", outcome === "closed" && result !== label ? label + " · " + result : label));
           var at = parseTime(s.completed_at);
           var time = el(doc, "span", "r-time", at ? ago(self.serverNow() - at) : "");
           if (at) time.title = localTime(at);
