@@ -76,6 +76,21 @@ impl Runtime {
         self
     }
 
+    pub(crate) fn with_configured_cf_pool(self, config: &crate::config::Config) -> Self {
+        let mode = config.cf_proxy_mode();
+        self.with_cf_domain_pool(
+            if mode.uses_own() {
+                config.cf_domains.clone()
+            } else {
+                Vec::new()
+            },
+            mode.uses_public(),
+            config
+                .dc_map_path
+                .with_file_name("telegram-cf-domains.json"),
+        )
+    }
+
     /// Настроить предпочтительные узлы Cloudflare (`--cf-ip`).
     pub fn with_cf_ips(mut self, ips: Vec<IpAddr>) -> Self {
         self.cf_ips = ips;

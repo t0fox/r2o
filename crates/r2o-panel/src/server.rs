@@ -16,7 +16,7 @@ const BODY_MAX: usize = 4 * 1024 * 1024;
 const LIVE_STATUS_MAX: usize = 1024 * 1024;
 const STATIC_ASSET_MAX: usize = 1024 * 1024;
 const WORKER_CONFIG_MAX: usize = 1024 * 1024;
-const WORKER_BODY_MAX: usize = 4096;
+const TELEGRAM_BODY_MAX: usize = 4096;
 const WORKER_MAX: usize = 8;
 const TELEGRAM_DIAGNOSTICS_MAX: usize = 256 * 1024;
 // D2O reserves the last byte of its 131072-byte buffer and requires a separate EOF read.
@@ -31,6 +31,8 @@ static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
 #[path = "process_memory.rs"]
 mod process_memory;
+#[path = "telegram_proxy.rs"]
+mod telegram_proxy;
 #[path = "warp.rs"]
 mod warp;
 
@@ -84,6 +86,7 @@ pub struct Config {
     pub started_epoch: i64,
     pub unknown_keys: Vec<String>,
     telegram_check_running: Arc<AtomicBool>,
+    telegram_proxy_check_running: Arc<AtomicBool>,
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
     process_memory: Arc<Mutex<process_memory::Cache>>,
@@ -141,6 +144,7 @@ impl Default for Config {
             started_epoch: 0,
             unknown_keys: Vec::new(),
             telegram_check_running: Arc::new(AtomicBool::new(false)),
+            telegram_proxy_check_running: Arc::new(AtomicBool::new(false)),
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
             process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
@@ -349,6 +353,12 @@ fn handle_request_at(config: &Config, raw: &[u8], stream: Option<&TcpStream>) ->
             return text_response(405, "method not allowed\n");
         }
         return api_workers(config, &request);
+    }
+    if matches!(
+        request.path,
+        telegram_proxy::SETTINGS_PATH | telegram_proxy::CHECK_PATH
+    ) {
+        return telegram_proxy::handle(config, &request);
     }
     if matches!(request.path, "/api/update" | "/api/update/catalog") {
         if request.method != "GET" {
@@ -623,6 +633,12 @@ fn handle_connection(stream: &mut TcpStream, config: &Config) -> std::io::Result
     }
     let request = read_request(stream)?;
     let response = match request {
+        Ok(raw)
+            if Request::parse(&raw)
+                .is_ok_and(|r| r.method == "POST" && r.path == telegram_proxy::CHECK_PATH) =>
+        {
+            return telegram_proxy::serve_check(stream, config, raw);
+        }
         Ok(raw) => handle_request_at(config, &raw, Some(stream)),
         Err(status) => text_response(
             status,
@@ -752,10 +768,18 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
         }
     }
     let header = String::from_utf8_lossy(&raw[..header_end]);
-    let limit = match header.lines().next() {
-        Some(line) if line.starts_with("POST /api/telegram/workers ") => WORKER_BODY_MAX,
-        Some(line) if line.starts_with("POST /api/warp/configure ") => warp::ROUTING_MAX,
-        Some(line) if line.starts_with("POST /api/warp/configure-games ") => warp::GAMES_MAX,
+    let post_path = header
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("POST "))
+        .and_then(|line| line.split_once(' '))
+        .map(|(path, _)| path);
+    let limit = match post_path {
+        Some(
+            "/api/telegram/workers" | telegram_proxy::SETTINGS_PATH | telegram_proxy::CHECK_PATH,
+        ) => TELEGRAM_BODY_MAX,
+        Some("/api/warp/configure") => warp::ROUTING_MAX,
+        Some("/api/warp/configure-games") => warp::GAMES_MAX,
         _ => return Ok(Ok(raw)),
     };
     let length = header
@@ -1886,7 +1910,19 @@ fn snapshot(
     } else {
         0
     };
-    let (tg_enabled, tg_configured) = telegram_config_flags(&config.config_path);
+    let telegram_config = read_regular_file(&config.config_path, BODY_MAX).ok();
+    let (tg_enabled, tg_configured) = telegram_config
+        .as_deref()
+        .map(telegram_config_flags_from_bytes)
+        .unwrap_or_default();
+    let proxy_settings = telegram_config
+        .as_deref()
+        .and_then(|raw| telegram_proxy::Settings::read(raw).ok())
+        .map(|settings| settings.json());
+    let worker_count = telegram_config
+        .as_deref()
+        .and_then(|raw| worker_domains_from_bytes(raw).ok())
+        .map(|domains| domains.len());
     let tg_running = pid_path_running(&config.telegram_pid_path).is_some();
     let tg_status = telegram_status(config, tg_enabled, tg_configured, tg_running);
     let action = config
@@ -1993,7 +2029,8 @@ fn snapshot(
         "state_dir":config.state_dir,"state_dir_note":state_dir_note(&config.state_dir),"queue_num":config.queue_num,
         "unknown_keys":config.unknown_keys,"started_at":started,"uptime_seconds":uptime,"stages":stages,"absent":absent,
         "meta_protection":meta,
-        "telegram_diagnostics":telegram_diagnostics_snapshot(config)
+        "telegram_diagnostics":telegram_diagnostics_snapshot(config),
+        "telegram_cf_proxy":proxy_settings,"telegram_worker_count":worker_count
     })
 }
 
@@ -2560,7 +2597,8 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
             .then(|| s.parse::<usize>().ok())
             .flatten()
     });
-    if length.is_none_or(|n| n == 0 || n > WORKER_BODY_MAX) || length != Some(request.body.len()) {
+    if length.is_none_or(|n| n == 0 || n > TELEGRAM_BODY_MAX) || length != Some(request.body.len())
+    {
         return json_response(
             400,
             &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
@@ -2612,7 +2650,7 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
 }
 
 fn worker_domains_from_json(body: &[u8]) -> Result<Vec<String>, ()> {
-    if body.len() > WORKER_BODY_MAX {
+    if body.len() > TELEGRAM_BODY_MAX {
         return Err(());
     }
     let value: Value = serde_json::from_slice(body).map_err(|_| ())?;
@@ -2660,7 +2698,11 @@ fn worker_domains_from_json(body: &[u8]) -> Result<Vec<String>, ()> {
 
 fn worker_domains_from_config(path: &Path) -> Result<Vec<String>, ()> {
     let raw = read_regular_file(path, WORKER_CONFIG_MAX).map_err(|_| ())?;
-    let text = String::from_utf8_lossy(&raw);
+    worker_domains_from_bytes(&raw)
+}
+
+fn worker_domains_from_bytes(raw: &[u8]) -> Result<Vec<String>, ()> {
+    let text = String::from_utf8_lossy(raw);
     let mut domains = Vec::new();
     for line in text.lines() {
         let line = line.trim_start_matches([' ', '\t']);
@@ -2682,6 +2724,10 @@ fn worker_line(line: &str) -> bool {
 }
 
 fn worker_line_bytes(line: &[u8]) -> bool {
+    config_key_bytes(line) == Some(b"TG_CF_WORKER_DOMAIN")
+}
+
+fn config_key_bytes(line: &[u8]) -> Option<&[u8]> {
     let mut start = 0;
     while line
         .get(start)
@@ -2690,16 +2736,14 @@ fn worker_line_bytes(line: &[u8]) -> bool {
         start += 1;
     }
     if start == line.len() || line[start] == b'#' {
-        return false;
+        return None;
     }
-    let Some(equal) = line[start..].iter().position(|byte| *byte == b'=') else {
-        return false;
-    };
+    let equal = line[start..].iter().position(|byte| *byte == b'=')?;
     let mut end = start + equal;
     while end > start && matches!(line[end - 1], b' ' | b'\t') {
         end -= 1;
     }
-    &line[start..end] == b"TG_CF_WORKER_DOMAIN"
+    Some(&line[start..end])
 }
 
 fn strip_config_quotes(value: &str) -> Result<&str, ()> {
@@ -3244,6 +3288,10 @@ fn telegram_config_flags(path: &Path) -> (bool, bool) {
     let Ok(raw) = read_regular_file(path, BODY_MAX) else {
         return (false, false);
     };
+    telegram_config_flags_from_bytes(&raw)
+}
+
+fn telegram_config_flags_from_bytes(raw: &[u8]) -> (bool, bool) {
     let mut enabled = false;
     let mut mode_seen = false;
     let mut configured = true;
@@ -3352,19 +3400,23 @@ fn telegram_status(
     }
 }
 
-fn read_telegram_stats(path: &Path) -> Option<Value> {
+fn read_telegram_socket(
+    path: &Path,
+    request: &[u8],
+    timeout: Duration,
+    limit: usize,
+) -> Option<Value> {
     #[cfg(unix)]
     {
-        use std::io::Read;
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(path).ok()?;
-        let deadline = std::time::Instant::now() + Duration::from_millis(1250);
+        let deadline = std::time::Instant::now() + timeout;
         let _ = stream.set_write_timeout(Some(Duration::from_millis(1250)));
-        stream.write_all(b"snapshot\n").ok()?;
+        stream.write_all(request).ok()?;
         let mut raw = Vec::with_capacity(2048);
         let mut chunk = [0u8; 4096];
         let mut complete = false;
-        while raw.len() < TELEGRAM_STATS_MAX {
+        while raw.len() < limit {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return None;
@@ -3388,20 +3440,26 @@ fn read_telegram_stats(path: &Path) -> Option<Value> {
                 Err(_) => return None,
             }
         }
-        if !complete || raw.is_empty() || raw.len() >= TELEGRAM_STATS_MAX {
+        if !complete || raw.is_empty() || raw.len() >= limit {
             return None;
         }
-        let stats: Value = serde_json::from_slice(&raw).ok()?;
-        if !valid_telegram_stats(&stats) {
-            return None;
-        }
-        Some(stats)
+        serde_json::from_slice(&raw).ok()
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, request, timeout, limit);
         None
     }
+}
+
+fn read_telegram_stats(path: &Path) -> Option<Value> {
+    read_telegram_socket(
+        path,
+        b"snapshot\n",
+        Duration::from_millis(1250),
+        TELEGRAM_STATS_MAX,
+    )
+    .filter(valid_telegram_stats)
 }
 
 #[cfg(test)]
@@ -4048,6 +4106,9 @@ pub fn parse_config(
         "TG_ENROLL_PORT",
         "TG_DIAGNOSTIC_DIRECT_TCP",
         "TG_CF_WORKER_DOMAIN",
+        "TG_CF_DOMAIN",
+        "TG_CF_PROXY_MODE",
+        "TG_DEFAULT_DOMAINS",
         "R2O_PPE_DEOFFLOAD",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
@@ -4076,6 +4137,9 @@ pub fn parse_config(
         "TG_ENROLL_PORT",
         "TG_DIAGNOSTIC_DIRECT_TCP",
         "TG_CF_WORKER_DOMAIN",
+        "TG_CF_DOMAIN",
+        "TG_CF_PROXY_MODE",
+        "TG_DEFAULT_DOMAINS",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
     ];

@@ -376,6 +376,7 @@
     check: "M5 12.5l4.5 4.5L19 7.5",
     cross: "M6.5 6.5l11 11M17.5 6.5l-11 11",
     dash: "M6 12h12",
+    plus: "M12 5v14M5 12h14",
     send: "M21 3 3 10.5l7 2.5 2.5 7zM10 13l5-5",
     chevron: "m7 10 5 5 5-5",
     boxes: "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3ZM4.4 7.7l7.6 4.4 7.6-4.4M12 12v9"
@@ -2374,6 +2375,251 @@
     });
   };
 
+  var CF_PROXY_MODES = {
+    own: "Только свои",
+    public: "Только публичные (Flowseal)",
+    mixed: "Свои и публичные"
+  };
+
+  function proxyDomainStatus(domain, report) {
+    var route = report.route || {};
+    if (route.state === "healthy" && typeof route.mtproto_ms === "number") {
+      return domain + " · MTProto подтверждён · DC" + report.dc + " · " +
+        (typeof route.first_response_ms === "number" ? route.first_response_ms : route.mtproto_ms) + " мс до ответа";
+    }
+    return domain + " · DC" + report.dc + " · " + (str(route.reason) || "Ответ MTProto не получен");
+  }
+
+  App.prototype.openTelegramProxy = function () {
+    if (this.pending || this.proxyDialog) return;
+    var self = this, doc = this.doc;
+    var dialog = this.proxyDialog = el(doc, "dialog", "tg-worker-dialog tg-proxy-dialog");
+    dialog.setAttribute("aria-labelledby", "tg-proxy-title");
+    var heading = el(doc, "h2", "", "Домены CF Proxy");
+    heading.id = "tg-proxy-title";
+    var form = el(doc, "form", "tg-proxy-form");
+    var modeField = el(doc, "label", "tg-proxy-mode", "Источники доменов");
+    var mode = el(doc, "select", "");
+    mode.name = "mode";
+    Object.keys(CF_PROXY_MODES).forEach(function (value) {
+      var option = el(doc, "option", "", CF_PROXY_MODES[value]);
+      option.value = value;
+      mode.appendChild(option);
+    });
+    modeField.appendChild(mode);
+    var ownSection = el(doc, "section", "tg-proxy-section");
+    var ownHeader = el(doc, "div", "tg-proxy-section-head");
+    var ownHeading = el(doc, "h3", "", "Свои домены");
+    var own = el(doc, "ul", "tg-proxy-list");
+    var empty = el(doc, "p", "tg-worker-empty", "Пока нет своих доменов");
+    var publicSection = el(doc, "details", "tg-proxy-section tg-proxy-public");
+    var publicTitle = el(doc, "summary", "tg-proxy-section-head");
+    var publicCount = el(doc, "span", "tg-proxy-count");
+    publicTitle.append(el(doc, "span", "", "Публичный пул Flowseal"), publicCount, icon(doc, "chevron"));
+    var publicList = el(doc, "ul", "tg-proxy-list");
+    var publicEmpty = el(doc, "p", "tg-worker-empty", "Публичный список пока недоступен.");
+    publicSection.append(publicTitle, publicList, publicEmpty);
+    var message = el(doc, "p", "tg-proxy-result", "Загружаем настройки…");
+    message.setAttribute("role", "status");
+    message.setAttribute("aria-live", "polite");
+    var footer = el(doc, "div", "tg-worker-footer");
+    function button(text, variant) {
+      var result = el(doc, "button", "btn", text);
+      result.type = "button";
+      if (variant) result.setAttribute("data-variant", variant);
+      return result;
+    }
+    var addDomain = button("Добавить", "ghost");
+    addDomain.prepend(icon(doc, "plus"));
+    var close = button("Отмена", "ghost");
+    var save = button("Сохранить", "primary");
+    save.type = "submit";
+    ownHeader.append(ownHeading, addDomain);
+    ownSection.append(ownHeader, own, empty);
+    footer.append(close, save);
+    form.append(modeField, ownSection, publicSection, message, footer);
+    dialog.append(heading, form);
+    doc.body.appendChild(dialog);
+    var rows = [], publicChecks = [];
+    var settings = null, checking = false, saving = false, publicKey = "";
+
+    function snap() { return self.m ? self.m.snap : {}; }
+    function configured() {
+      var current = snap();
+      return !!current.controls_enabled && current.control_state !== "running" && !self.pending;
+    }
+    function activeDomains() {
+      var stats = snap().telegram_stats;
+      return list(stats && stats.cf_domain_pool && stats.cf_domain_pool.domains);
+    }
+    function updateButtons() {
+      var editable = !!settings && configured() && !saving;
+      var canCheck = editable && !checking && snap().telegram_running;
+      var active = activeDomains();
+      mode.disabled = !editable;
+      addDomain.disabled = !editable;
+      save.disabled = !editable || checking;
+      close.disabled = saving;
+      empty.hidden = rows.length > 0;
+      empty.textContent = mode.value === "own"
+        ? "Добавьте свой домен. В этом режиме пул пуст." : "Пока нет своих доменов";
+      publicSection.hidden = !settings || mode.value === "own";
+      rows.forEach(function (entry) {
+        entry.input.disabled = !editable;
+        entry.remove.disabled = !editable;
+        entry.check.disabled = !canCheck || active.indexOf(normalizeProxyInput(entry.input.value)) < 0;
+      });
+      publicChecks.forEach(function (b) { b.disabled = !canCheck; });
+    }
+    function setMessage(text, tone) {
+      message.textContent = text;
+      message.setAttribute("data-tone", tone || "idle");
+    }
+    function checkDomain(domain) {
+      if (!domain || checking || !configured() || !snap().telegram_running) return;
+      checking = true;
+      setMessage(domain + " · проверяем MTProto…");
+      updateButtons();
+      self.win.fetch("/api/telegram/cf-proxy/check", {
+        method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: domain })
+      }).then(function (reply) {
+        return reply.json().then(function (report) {
+          if (!reply.ok) throw new Error(report.message || "Не удалось выполнить проверку");
+          if (report.domain !== domain || !report.route) throw new Error("Прокси вернул результат для другого домена");
+          setMessage(proxyDomainStatus(domain, report), report.route.state === "healthy" ? "ok" : "bad");
+        });
+      }).catch(function (error) {
+        setMessage(domain + " · " + (str(error && error.message) || "Проверка не завершилась"), "bad");
+      }).then(function () {
+        checking = false;
+        updateButtons();
+      });
+    }
+    function addRow(domain) {
+      var row = el(doc, "li", "tg-proxy-row");
+      var input = el(doc, "input", "");
+      input.type = "text";
+      input.name = "domain";
+      input.value = domain;
+      input.maxLength = 254;
+      input.placeholder = "proxy.example.com";
+      input.autocapitalize = "none";
+      input.spellcheck = false;
+      input.setAttribute("aria-label", "Свой домен CF Proxy");
+      var check = button("Проверить", "ghost"), remove = button("", "ghost");
+      remove.classList.add("tg-proxy-remove");
+      remove.setAttribute("aria-label", "Удалить домен");
+      remove.title = "Удалить домен";
+      remove.appendChild(icon(doc, "erase"));
+      var controls = el(doc, "div", "tg-proxy-row-actions");
+      controls.append(check, remove);
+      row.append(input, controls);
+      own.appendChild(row);
+      var entry = { input: input, check: check, remove: remove };
+      rows.push(entry);
+      check.addEventListener("click", function () { checkDomain(normalizeProxyInput(input.value)); });
+      remove.addEventListener("click", function () {
+        rows.splice(rows.indexOf(entry), 1);
+        row.remove();
+        updateButtons();
+        addDomain.focus();
+      });
+      input.addEventListener("input", updateButtons);
+      return input;
+    }
+    function renderPublic() {
+      // Общий снимок пула содержит свои имена лишь в режиме «Свои и публичные».
+      var domains = settings.mode === "own" ? [] : activeDomains().filter(function (domain) {
+        return settings.mode === "public" || settings.domains.indexOf(domain) < 0;
+      });
+      var key = settings.mode + ":" + domains.join(",");
+      if (key === publicKey) return;
+      publicKey = key;
+      publicChecks = [];
+      publicList.replaceChildren();
+      domains.forEach(function (domain) {
+        var row = el(doc, "li", "tg-proxy-row");
+        var check = button("Проверить", "ghost");
+        check.setAttribute("aria-label", "Проверить " + domain);
+        check.addEventListener("click", function () { checkDomain(domain); });
+        row.append(el(doc, "span", "tg-proxy-domain", domain), check);
+        publicList.appendChild(row);
+        publicChecks.push(check);
+      });
+      publicCount.textContent = domains.length;
+      publicEmpty.hidden = domains.length > 0;
+    }
+    dialog.__refreshDomains = function () {
+      if (settings) renderPublic();
+      updateButtons();
+    };
+    function normalizeProxyInput(value) {
+      return normalizeWorkerInput(str(value).trim().replace(/\.+$/, ""));
+    }
+    addDomain.addEventListener("click", function () {
+      var input = addRow("");
+      updateButtons();
+      input.focus();
+    });
+    mode.addEventListener("change", function () {
+      if (mode.value === "public") publicSection.open = true;
+      updateButtons();
+    });
+    close.addEventListener("click", function () { dialog.close(); });
+    dialog.addEventListener("cancel", function (event) { if (saving) event.preventDefault(); });
+    dialog.addEventListener("close", function () { self.proxyDialog = null; dialog.remove(); });
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (!settings || !configured() || checking) return;
+      var domains = [];
+      for (var i = 0; i < rows.length; i++) {
+        var input = rows[i].input;
+        var domain = normalizeProxyInput(input.value);
+        if (!domain) { setMessage("Введите домен без схемы, порта и пути.", "bad"); input.focus(); return; }
+        if (domains.indexOf(domain) < 0) domains.push(domain);
+      }
+      saving = true;
+      self.pending = "telegram-cf-proxy";
+      setMessage("Сохраняем настройки…");
+      updateButtons();
+      self.win.fetch("/api/telegram/cf-proxy", {
+        method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: mode.value, domains: domains })
+      }).then(function (reply) {
+        return reply.json().then(function (body) {
+          if (!reply.ok) throw new Error(body.message || "Не удалось сохранить настройки");
+          self.flash = { tone: "info", text: body.message, at: Date.now() };
+          dialog.close();
+        });
+      }).catch(function (error) {
+        setMessage(str(error && error.message) || "Не удалось сохранить настройки", "bad");
+      }).then(function () {
+        saving = false;
+        self.pending = null;
+        updateButtons();
+        self.renderNotice();
+        self.poll();
+      });
+    });
+    updateButtons();
+    dialog.showModal();
+    this.win.fetch("/api/telegram/cf-proxy", { cache: "no-store" }).then(function (reply) {
+      return reply.json().then(function (body) {
+        if (!reply.ok || !Array.isArray(body.domains) || !CF_PROXY_MODES[body.mode]) {
+          throw new Error(body.message || "Не удалось загрузить список доменов");
+        }
+        settings = body;
+        mode.value = body.mode;
+        publicSection.open = body.mode === "public";
+        body.domains.forEach(addRow);
+        renderPublic();
+        setMessage("");
+        updateButtons();
+      });
+    }).catch(function (error) { setMessage(str(error && error.message) || "Не удалось загрузить настройки", "bad"); });
+  };
+
   /* Неудавшаяся команда — короткое покачивание её кнопки рядом с текстом ошибки. */
   App.prototype.shake = function (action) {
     if (!Motion.on()) return;
@@ -2384,6 +2630,7 @@
   App.prototype.act = function (action, confirmed) {
     var self = this;
     if (action === "telegram-workers") { this.openTelegramWorkers(); return; }
+    if (action === "telegram-cf-proxy") { this.openTelegramProxy(); return; }
     if (action === "cancel") { this.armed = null; this.renderActions(); return; }
     if (CONFIRM[action] && !confirmed) {
       if (this.pending) return;
@@ -4549,6 +4796,20 @@
     actions.setAttribute("data-tg-actions", "");
     hero.append(orb, copy, actions);
 
+    var settings = el(doc, "section", "tg-settings");
+    [["workers", "CF Workers", "boxes"], ["proxy", "CF Proxy", "reapply"]].forEach(function (item) {
+      var card = el(doc, "article", "tg-setting-card");
+      var mark = el(doc, "span", "tg-setting-mark");
+      mark.appendChild(icon(doc, item[2]));
+      var title = el(doc, "h4", "", item[1]);
+      var status = el(doc, "span", "tg-setting-status");
+      var controls = el(doc, "div", "tg-setting-actions");
+      status.setAttribute("data-tg-setting-" + item[0], "");
+      controls.setAttribute("data-tg-setting-action-" + item[0], "");
+      card.append(mark, title, status, controls);
+      settings.appendChild(card);
+    });
+
     var stats = el(doc, "section", "tg-stats");
     [
       ["Сессии сейчас", "data-tg-active-count"],
@@ -4619,6 +4880,8 @@
     var diagnostics = el(doc, "details", "tg-check-details");
     var diagnosticSummary = el(doc, "summary", "", "Проверка маршрутов DC1–DC5");
     var diagnosticState = el(doc, "p", "tg-check-state", "Активная проверка ещё не запускалась.");
+    var diagnosticActions = el(doc, "div", "tg-diagnostic-actions");
+    diagnosticActions.setAttribute("data-tg-diagnostic-actions", "");
     diagnosticState.setAttribute("data-tg-check-state", "");
     diagnosticState.setAttribute("role", "status");
     diagnosticState.setAttribute("aria-live", "polite");
@@ -4626,12 +4889,12 @@
     diagnosticTime.setAttribute("data-tg-check-time", "");
     var diagnosticCenters = el(doc, "div", "tg-check-centers");
     diagnosticCenters.setAttribute("data-tg-check-centers", "");
-    diagnostics.append(diagnosticSummary, diagnosticState, diagnosticTime, diagnosticCenters);
+    diagnostics.append(diagnosticSummary, diagnosticActions, diagnosticState, diagnosticTime, diagnosticCenters);
 
     var firewall = el(doc, "div", "tg-check-time");
     firewall.setAttribute("data-tg-firewall", "");
     firewall.hidden = true;
-    root.append(hero, firewall, stats, diagnostics, flowCard, routes);
+    root.append(hero, settings, firewall, stats, diagnostics, flowCard, routes);
     if (global.R2oTelegramFlow && global.R2oTelegramFlow.mountTelegramFlow) {
       root.__flow = global.R2oTelegramFlow.mountTelegramFlow(canvas);
     }
@@ -4868,6 +5131,7 @@
     var body = this.$("telegram-body");
     var stale = doc.body.getAttribute("data-stale") === "true";
     var key = JSON.stringify([st, snap.telegram_enabled, snap.telegram_configured, snap.telegram_port, stats, snap.telegram_diagnostics,
+      snap.telegram_cf_proxy, snap.telegram_worker_count,
       snap.controls_enabled, busy, this.pending, stale]);
     if (!force && body.__r2oKey === key) return;
     var focused = doc.activeElement && body.contains(doc.activeElement)
@@ -4917,26 +5181,51 @@
       var portText = String(snap.telegram_port || 1443);
       if (ui.port.textContent !== portText) ui.port.textContent = portText;
     }
-    var buttons = [];
+    var buttons = [], checks = [];
+    var proxy = snap.telegram_cf_proxy;
+    var workerCount = snap.telegram_worker_count;
+    var active = stats && stats.cf_domain_pool && stats.cf_domain_pool.domains;
+    var workersLabel = typeof workerCount === "number" && workerCount > 0 && snap.telegram_running
+      ? "Настроены · Доменов: " + workerCount : sceneStatus(workerCount, snap.telegram_running);
+    var proxyCount = proxy && proxy.mode === "own" ? list(proxy.domains).length : (Array.isArray(active) ? active.length : null);
+    var proxyLabel = proxy ? CF_PROXY_MODES[proxy.mode] + " · " + sceneStatus(proxyCount, snap.telegram_running) : "Настройки недоступны";
+    function sceneStatus(count, running) {
+      if (count === 0) return "0 доменов · Пул пуст";
+      if (typeof count !== "number") return "Нет данных о доменах";
+      return "Доменов: " + count + (running ? "" : " · Прокси остановлен");
+    }
+    ui.scene.querySelector("[data-tg-setting-workers]").textContent = workersLabel;
+    ui.scene.querySelector("[data-tg-setting-proxy]").textContent = proxyLabel;
+    var workerSettings = this.button("telegram-workers", "Настроить", null, "ghost", busy);
+    workerSettings.setAttribute("aria-label", "Настроить CF Workers");
+    var proxySettings = this.button("telegram-cf-proxy", "Настроить", null, "ghost", busy);
+    proxySettings.setAttribute("aria-label", "Настроить CF Proxy");
+    ui.scene.querySelector("[data-tg-setting-action-workers]").replaceChildren(workerSettings);
+    ui.scene.querySelector("[data-tg-setting-action-proxy]").replaceChildren(proxySettings);
     if (snap.controls_enabled) {
       if (info.on) {
         buttons.push(this.button("telegram-disable", "Остановить прокси", "stop", null, busy));
       } else {
         buttons.push(this.button("telegram-enable", "Запустить прокси", "send", "primary", busy || !snap.telegram_configured));
       }
-      buttons.push(this.button("telegram-check", "Проверить DC1–DC5", "check", "primary", busy || !snap.telegram_configured));
-      buttons.push(this.button("telegram-check-extended", "Расширенная проверка", null, null, busy || !snap.telegram_configured));
+      checks.push(this.button("telegram-check", "Проверить DC1–DC5", "check", "primary", busy || !snap.telegram_configured));
+      if (proxy && proxy.mode !== "own") {
+        checks.push(this.button("telegram-check-extended", "С проверкой публичных доменов", null, null, busy || !snap.telegram_configured));
+      }
     }
-    buttons.push(this.button("telegram-workers", "Мои Workers", null, null, busy));
     ui.actions.replaceChildren.apply(ui.actions, buttons);
+    var checkActions = ui.scene.querySelector("[data-tg-diagnostic-actions]");
+    checkActions.replaceChildren.apply(checkActions, checks);
     body.setAttribute("data-state", st);
     ui.scene.setAttribute("data-state", st);
     if (ui.scene.__flow) ui.scene.__flow.update(stats, stale ? "stale" : undefined);
     updateTelegramRoutes(ui, stats, stale);
     updateTelegramMetrics(ui, stats);
     renderTelegramDiagnostics(ui.scene.querySelector(".tg-check-details"), snap.telegram_diagnostics);
+    if (this.proxyDialog) this.proxyDialog.__refreshDomains();
     if (focused) {
-      var again = body.querySelector("button");
+      var again = Array.prototype.find.call(body.querySelectorAll("button[data-control]"),
+        function (button) { return button.getAttribute("data-control") === focused; });
       if (again) again.focus();
     }
   };

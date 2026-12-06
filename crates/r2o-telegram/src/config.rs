@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use r2o_core::telegram_cf::ProxyDomainMode;
 
 use crate::outbound::OutboundConnector;
 
@@ -426,6 +427,10 @@ pub struct Config {
     /// Использовать встроенный список доменов Cloudflare.
     #[arg(long = "default-domains", env = "TG_DEFAULT_DOMAINS")]
     pub default_domains: bool,
+
+    /// Режим доменов CF Proxy. Если не задан, используется прежний флаг публичного пула.
+    #[arg(long = "cf-proxy-mode", env = "TG_CF_PROXY_MODE")]
+    pub cf_proxy_mode: Option<ProxyDomainMode>,
 }
 
 /// Разобрать shell-подобную строку аргументов для конфигурационного теста.
@@ -478,6 +483,11 @@ pub fn split_cli_args(line: &str) -> Result<Vec<String>, String> {
 }
 
 impl Config {
+    pub fn cf_proxy_mode(&self) -> ProxyDomainMode {
+        self.cf_proxy_mode
+            .unwrap_or_else(|| ProxyDomainMode::from_legacy(self.default_domains))
+    }
+
     pub fn from_args() -> Self {
         let mut command = Self::command();
         command.build();
