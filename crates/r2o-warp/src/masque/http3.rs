@@ -122,12 +122,14 @@ impl Session {
         Ok(())
     }
 
-    pub async fn receive(&mut self, out: &mut [u8; MTU]) -> io::Result<usize> {
+    pub async fn receive(&mut self, out: &mut [u8]) -> io::Result<usize> {
         loop {
             tokio::select! {
                 packet = self.connection.read_datagram() => {
                     let packet = packet.map_err(io::Error::other)?;
-                    if let Some(packet) = decode_datagram(&packet, self.quarter_stream_id) {
+                    if let Some(packet) = decode_datagram(&packet, self.quarter_stream_id)
+                        && packet.len() <= out.len()
+                    {
                         out[..packet.len()].copy_from_slice(packet);
                         return Ok(packet.len());
                     }

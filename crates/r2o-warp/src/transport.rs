@@ -133,8 +133,26 @@ impl Tunnel {
     #[cfg(target_os = "linux")]
     pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
         match self {
-            Self::Wireguard(tunnel) => Some(tunnel.raw_fd()),
+            Self::Wireguard(tunnel) => tunnel.raw_fd(),
             Self::Masque(tunnel) => tunnel.raw_fd(),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_with_carrier(
+    account: &Account,
+    endpoint: SocketAddr,
+    protocol: Protocol,
+    carrier: &crate::masque_carrier::MasqueRoute,
+) -> io::Result<Tunnel> {
+    match account {
+        Account::Wireguard(account) => {
+            Wireguard::through_masque(account, endpoint, protocol, carrier)
+                .map(|tunnel| Tunnel::Wireguard(Box::new(tunnel)))
+        }
+        Account::Masque(_) => Err(crate::invalid(
+            "внешний MASQUE предназначен для WireGuard и AmneziaWG",
+        )),
     }
 }

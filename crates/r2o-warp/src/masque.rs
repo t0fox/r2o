@@ -7,6 +7,7 @@ mod readiness;
 mod tls;
 
 pub(crate) use account::Account;
+pub(crate) const MAX_H2_PACKET: usize = 1360;
 
 use crate::{MTU, invalid};
 use serde::{Deserialize, Serialize};
@@ -157,7 +158,11 @@ impl Tunnel {
     }
 
     pub fn write(&mut self, packet: &[u8]) -> io::Result<()> {
-        if packet.len() > MTU || !valid_ip(packet) {
+        let limit = match self.protocol {
+            Protocol::H2 => MAX_H2_PACKET,
+            Protocol::H3 => MTU,
+        };
+        if packet.len() > limit || !valid_ip(packet) {
             return Err(invalid("некорректный IP-пакет для туннеля MASQUE"));
         }
         #[cfg(target_os = "linux")]
@@ -174,7 +179,7 @@ impl Tunnel {
         result
     }
 
-    pub fn receive(&mut self, packet: &mut [u8; MTU], deadline: Instant) -> io::Result<usize> {
+    pub fn receive(&mut self, packet: &mut [u8], deadline: Instant) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         if let Some(worker) = &self.worker {
             return worker.receive(packet, deadline);
@@ -229,7 +234,7 @@ impl Session {
         .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
-    async fn receive(&mut self, packet: &mut [u8; MTU]) -> io::Result<usize> {
+    async fn receive(&mut self, packet: &mut [u8]) -> io::Result<usize> {
         match self {
             Session::H2(session) => session.receive(packet).await,
             Session::H3(session) => session.receive(packet).await,

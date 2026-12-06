@@ -1,4 +1,6 @@
+use super::MAX_H2_PACKET;
 use super::{Session, time_left};
+#[cfg(test)]
 use crate::MTU;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -28,13 +30,13 @@ struct Incoming {
 }
 
 struct Packet {
-    bytes: [u8; MTU],
+    bytes: [u8; MAX_H2_PACKET],
     len: usize,
 }
 
 impl Packet {
     fn new(data: &[u8]) -> Self {
-        let mut bytes = [0; MTU];
+        let mut bytes = [0; MAX_H2_PACKET];
         bytes[..data.len()].copy_from_slice(data);
         Self {
             bytes,
@@ -58,7 +60,7 @@ impl Worker {
             .stack_size(384 * 1024)
             .spawn(move || {
                 let result = runtime.block_on(async {
-                    let mut incoming = [0; MTU];
+                    let mut incoming = [0; MAX_H2_PACKET];
                     loop {
                         tokio::select! {
                             _ = &mut stopping => return Ok(()),
@@ -102,7 +104,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn receive(&self, buffer: &mut [u8; MTU], deadline: Instant) -> io::Result<usize> {
+    pub fn receive(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
         loop {
             let time = time_left(deadline)?;
             if let Some(len) = self.inbox.pop(buffer)? {
@@ -192,7 +194,7 @@ impl Inbox {
         }
     }
 
-    fn pop(&self, buffer: &mut [u8; MTU]) -> io::Result<Option<usize>> {
+    fn pop(&self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
         let mut incoming = self
             .incoming
             .lock()
@@ -200,15 +202,17 @@ impl Inbox {
         if let Some(error) = &incoming.error {
             return Err(io::Error::new(error.kind(), error.to_string()));
         }
-        let Some(packet) = incoming.packets.pop_front() else {
-            return Ok(None);
-        };
-        // Дескриптор готов, пока в очереди есть пакеты или ошибка.
-        if incoming.packets.is_empty() {
-            (&self.event).read_exact(&mut [0; 8])?;
+        while let Some(packet) = incoming.packets.pop_front() {
+            // Дескриптор готов, пока в очереди есть пакеты или ошибка.
+            if incoming.packets.is_empty() {
+                (&self.event).read_exact(&mut [0; 8])?;
+            }
+            if packet.len <= buffer.len() {
+                buffer[..packet.len].copy_from_slice(packet.bytes());
+                return Ok(Some(packet.len));
+            }
         }
-        buffer[..packet.len].copy_from_slice(packet.bytes());
-        Ok(Some(packet.len))
+        Ok(None)
     }
 
     fn wake(&self) -> io::Result<()> {

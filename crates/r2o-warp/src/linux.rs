@@ -54,6 +54,11 @@ pub(crate) fn check(settings: &Routing) -> io::Result<()> {
         return Err(invalid("укажите входной LAN-интерфейс в настройках WARP"));
     }
     if !Path::new("/dev/net/tun").exists() {
+        if Path::new("/etc/openwrt_release").is_file() {
+            return Err(io::Error::other(
+                "устройство /dev/net/tun недоступно. Проверьте kmod-tun для текущего ядра OpenWrt",
+            ));
+        }
         return Err(io::Error::other("платформа не предоставляет /dev/net/tun"));
     }
     if settings

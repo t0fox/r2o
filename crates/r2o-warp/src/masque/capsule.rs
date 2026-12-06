@@ -51,7 +51,7 @@ impl<const MTU: usize> Decoder<MTU> {
         }
     }
 
-    pub fn feed(&mut self, input: &mut Bytes, out: &mut [u8; MTU]) -> io::Result<Option<usize>> {
+    pub fn feed(&mut self, input: &mut Bytes, out: &mut [u8]) -> io::Result<Option<usize>> {
         while input.has_remaining() {
             if self.payload.is_none() {
                 self.header[self.header_len] = input.get_u8();
@@ -83,7 +83,7 @@ impl<const MTU: usize> Decoder<MTU> {
             let chunk_len = payload.left.min(input.len());
             if payload.filled == 0 && chunk_len == payload.left {
                 let whole = &input[..chunk_len];
-                let valid = payload.retain && valid_ip(whole);
+                let valid = payload.retain && whole.len() <= out.len() && valid_ip(whole);
                 self.payload = None;
                 if valid {
                     out[..chunk_len].copy_from_slice(whole);
@@ -102,7 +102,7 @@ impl<const MTU: usize> Decoder<MTU> {
             payload.filled += chunk_len;
             if payload.left == 0 {
                 let len = payload.filled;
-                let valid = payload.retain && valid_ip(&self.partial[..len]);
+                let valid = payload.retain && len <= out.len() && valid_ip(&self.partial[..len]);
                 self.payload = None;
                 if valid {
                     out[..len].copy_from_slice(&self.partial[..len]);

@@ -9,6 +9,8 @@ mod game_runtime;
 mod games;
 mod inner_tcp;
 mod masque;
+#[cfg(target_os = "linux")]
+mod masque_carrier;
 mod measure;
 mod operation;
 mod registration;
@@ -166,19 +168,30 @@ fn run() -> io::Result<()> {
         #[cfg(target_os = "linux")]
         (Some("connect"), [protocol, options @ ..]) => {
             let protocol = Protocol::parse(protocol)?;
-            let preferred = match options {
-                [] => None,
-                ["--endpoint", endpoint] => {
-                    let endpoint = endpoint
-                        .parse::<SocketAddr>()
-                        .map_err(|_| invalid("ожидался адрес узла IP:порт"))?;
-                    scan::validate_endpoint(protocol, endpoint)?;
-                    Some(endpoint)
+            let parse_endpoint = |value: &str, protocol| -> io::Result<SocketAddr> {
+                let address = value
+                    .parse()
+                    .map_err(|_| invalid("ожидался адрес узла IP:порт"))?;
+                scan::validate_endpoint(protocol, address)?;
+                Ok(address)
+            };
+            let (preferred, carrier) = match options {
+                [] => (None, None),
+                ["--endpoint", endpoint] => (Some(parse_endpoint(endpoint, protocol)?), None),
+                ["--endpoint", endpoint, "--via-masque", carrier]
+                    if protocol.masque().is_none() =>
+                {
+                    let endpoint = parse_endpoint(endpoint, protocol)?;
+                    if !endpoint.is_ipv4() {
+                        return Err(invalid("для WireGuard через MASQUE нужен IPv4-адрес узла"));
+                    }
+                    let carrier = parse_endpoint(carrier, Protocol::MasqueH2)?;
+                    (Some(endpoint), Some(carrier))
                 }
                 _ => return Err(usage()),
             };
             let operation = operation::Operation::start(&dir, "connect")?;
-            connect::run(&dir, protocol, preferred, &operation)
+            connect::run(&dir, protocol, preferred, carrier, &operation)
         }
         #[cfg(not(target_os = "linux"))]
         (Some("connect"), [_]) => Err(io::Error::new(

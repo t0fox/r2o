@@ -6,6 +6,7 @@ use crate::{
     game_runtime::LiveGames,
     linux::{self, Routes},
     masque::ServerName,
+    masque_carrier::MasqueRoute,
     measure::Probe,
     operation::Operation,
     routing::Routing,
@@ -34,6 +35,8 @@ struct Status<'a> {
     protocol: Protocol,
     endpoint: Option<SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    via_masque: Option<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     handshake_diagnostics: Option<HandshakeDiagnostics>,
     latency_ms: Option<u64>,
     region: Option<&'a str>,
@@ -48,11 +51,12 @@ struct Status<'a> {
 }
 
 impl<'a> Status<'a> {
-    fn new(protocol: Protocol) -> Self {
+    fn new(protocol: Protocol, via_masque: Option<SocketAddr>) -> Self {
         Self {
             phase: "connecting",
             protocol,
             endpoint: None,
+            via_masque,
             handshake_diagnostics: None,
             latency_ms: None,
             region: None,
@@ -85,11 +89,12 @@ pub(crate) fn run(
     dir: &Path,
     protocol: Protocol,
     preferred: Option<SocketAddr>,
+    via_masque: Option<SocketAddr>,
     operation: &Operation,
 ) -> io::Result<()> {
-    let mut status = Status::new(protocol);
+    let mut status = Status::new(protocol, via_masque);
     status.write(dir)?;
-    let result = supervise(dir, protocol, preferred, operation);
+    let result = supervise(dir, protocol, preferred, via_masque, operation);
     status.phase = "stopped";
     status.error = result.as_ref().err().map(ToString::to_string);
     status.write(dir)?;
@@ -100,11 +105,15 @@ fn supervise(
     dir: &Path,
     protocol: Protocol,
     preferred: Option<SocketAddr>,
+    via_masque: Option<SocketAddr>,
     operation: &Operation,
 ) -> io::Result<()> {
     let account = Account::load(dir, protocol)?;
     let routing = Routing::load_or_default(dir)?;
     linux::check(&routing)?;
+    let carrier = via_masque
+        .map(|address| MasqueRoute::load(dir, address))
+        .transpose()?;
     let mut selection = Selection::new(routing, LiveGames::new(dir)?);
     let mut retry = Duration::from_secs(1);
     let mut previous = None;
@@ -112,13 +121,19 @@ fn supervise(
         let probe = match Probe::new() {
             Ok(probe) => probe,
             Err(error) => {
-                recovering(dir, protocol, error)?;
+                recovering(dir, protocol, via_masque, error)?;
                 operation.wait(retry);
                 retry = (retry * 2).min(Duration::from_secs(30));
                 continue;
             }
         };
-        let candidates = scan::best(dir, &account, protocol, preferred)?;
+        let candidates = if via_masque.is_some() {
+            let address =
+                preferred.ok_or_else(|| crate::invalid("укажите внутренний узел WireGuard"))?;
+            vec![(Endpoint { protocol, address }, None)]
+        } else {
+            scan::best(dir, &account, protocol, preferred)?
+        };
         let mut last_error = None;
         for &(endpoint, name) in candidates
             .iter()
@@ -132,7 +147,7 @@ fn supervise(
             if operation.stopped() {
                 return Ok(());
             }
-            let mut connecting = Status::new(protocol);
+            let mut connecting = Status::new(protocol, via_masque);
             connecting.endpoint = Some(endpoint.address);
             connecting.write(dir)?;
             match session(
@@ -142,6 +157,7 @@ fn supervise(
                 &mut selection,
                 &probe,
                 (endpoint, name),
+                carrier.as_ref(),
             ) {
                 Ok(()) => return Ok(()),
                 Err(SessionError::Routing(error)) => return Err(error),
@@ -150,7 +166,7 @@ fn supervise(
                 }
                 Err(SessionError::Lost(error)) => {
                     previous = Some(endpoint);
-                    recovering(dir, protocol, error)?;
+                    recovering(dir, protocol, via_masque, error)?;
                     retry = Duration::from_secs(1);
                     last_error = None;
                     break;
@@ -158,7 +174,7 @@ fn supervise(
             }
         }
         if let Some(error) = last_error {
-            recovering(dir, protocol, error)?;
+            recovering(dir, protocol, via_masque, error)?;
         }
         operation.wait(retry);
         retry = (retry * 2).min(Duration::from_secs(30));
@@ -166,8 +182,13 @@ fn supervise(
     Ok(())
 }
 
-fn recovering(dir: &Path, protocol: Protocol, error: io::Error) -> io::Result<()> {
-    let mut status = Status::new(protocol);
+fn recovering(
+    dir: &Path,
+    protocol: Protocol,
+    via_masque: Option<SocketAddr>,
+    error: io::Error,
+) -> io::Result<()> {
+    let mut status = Status::new(protocol, via_masque);
     status.phase = "recovering";
     status.error = Some(error.to_string());
     status.write(dir)
@@ -186,10 +207,19 @@ fn session(
     selection: &mut Selection,
     probe: &Probe,
     target: (Endpoint, Option<ServerName>),
+    carrier: Option<&MasqueRoute>,
 ) -> Result<(), SessionError> {
     let (endpoint, name) = target;
-    let mut tunnel = Tunnel::open(account, endpoint.address, endpoint.protocol, name)
-        .map_err(SessionError::Probe)?;
+    let mut tunnel = match carrier {
+        Some(carrier) => crate::transport::open_with_carrier(
+            account,
+            endpoint.address,
+            endpoint.protocol,
+            carrier,
+        ),
+        None => Tunnel::open(account, endpoint.address, endpoint.protocol, name),
+    }
+    .map_err(SessionError::Probe)?;
     let result = tunnel.handshake(Instant::now() + Tunnel::HANDSHAKE_BUDGET);
     let diagnostics = tunnel.handshake_diagnostics();
     let handshake = result.map_err(|error| {
@@ -219,7 +249,7 @@ fn session(
     if operation.stopped() {
         return Ok(());
     }
-    let mut status = Status::new(endpoint.protocol);
+    let mut status = Status::new(endpoint.protocol, carrier.map(|route| route.endpoint));
     status.phase = "ready";
     status.endpoint = Some(endpoint.address);
     status.handshake_diagnostics = diagnostics;
@@ -231,7 +261,7 @@ fn session(
     selection.poll().map_err(SessionError::Routing)?;
     let mut routes = Routes::open(
         &selection.routing,
-        endpoint.address,
+        carrier.map_or(endpoint.address, |route| route.endpoint),
         account.ipv4(),
         account.ipv6(),
         &selection.addresses,
@@ -250,15 +280,17 @@ fn session(
         .lease(&selection.routing, None)
         .map_err(SessionError::Routing)?;
     status.write(dir).map_err(SessionError::Routing)?;
-    if let Err(error) = scan::remember(
-        dir,
-        account,
-        endpoint,
-        handshake,
-        latency,
-        &meta,
-        tunnel.server_name(),
-    ) {
+    if carrier.is_none()
+        && let Err(error) = scan::remember(
+            dir,
+            account,
+            endpoint,
+            handshake,
+            latency,
+            &meta,
+            tunnel.server_name(),
+        )
+    {
         eprintln!("r2o-warp: не удалось сохранить проверенную точку: {error}");
     }
     let result = pump(

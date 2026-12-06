@@ -33,7 +33,7 @@ enum Received {
 }
 
 pub(crate) struct Wireguard {
-    socket: UdpSocket,
+    socket: DatagramSocket,
     peer: SocketAddr,
     tunnel: Tunn,
     reserved: [u8; 3],
@@ -43,6 +43,39 @@ pub(crate) struct Wireguard {
     handshake_diagnostics: HandshakeDiagnostics,
     input: [u8; PACKET_BUFFER],
     output: [u8; PACKET_BUFFER],
+}
+
+enum DatagramSocket {
+    Direct(UdpSocket),
+    #[cfg(target_os = "linux")]
+    Masque(Box<crate::masque_carrier::MasqueDatagrams>),
+}
+
+impl DatagramSocket {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Direct(socket) => socket.send(data).map(drop),
+            #[cfg(target_os = "linux")]
+            Self::Masque(carrier) => carrier.send(data),
+        }
+    }
+
+    fn receive(&mut self, out: &mut [u8], deadline: Instant, streaming: bool) -> io::Result<usize> {
+        match self {
+            Self::Direct(socket) => {
+                let time = deadline.saturating_duration_since(Instant::now());
+                if time.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if !streaming {
+                    socket.set_read_timeout(Some(time))?;
+                }
+                socket.recv(out).map_err(receive_error)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Masque(carrier) => carrier.receive(out, deadline),
+        }
+    }
 }
 
 impl Wireguard {
@@ -57,6 +90,26 @@ impl Wireguard {
             r2o_core::warp::mark_outer(&socket)?;
         }
         socket.connect(endpoint)?;
+        Self::with_socket(account, endpoint, protocol, DatagramSocket::Direct(socket))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn through_masque(
+        account: &Account,
+        endpoint: SocketAddr,
+        protocol: Protocol,
+        carrier: &crate::masque_carrier::MasqueRoute,
+    ) -> io::Result<Self> {
+        let socket = DatagramSocket::Masque(Box::new(carrier.connect(endpoint)?));
+        Self::with_socket(account, endpoint, protocol, socket)
+    }
+
+    fn with_socket(
+        account: &Account,
+        endpoint: SocketAddr,
+        protocol: Protocol,
+        socket: DatagramSocket,
+    ) -> io::Result<Self> {
         let mut index = [0; 4];
         if !r2o_core::random::fill_exact(&mut index) {
             return Err(io::Error::other("источник случайных чисел недоступен"));
@@ -86,15 +139,20 @@ impl Wireguard {
 
     #[cfg(target_os = "linux")]
     pub fn enable_readiness(&mut self) -> io::Result<()> {
-        self.socket.set_nonblocking(true)?;
+        if let DatagramSocket::Direct(socket) = &self.socket {
+            socket.set_nonblocking(true)?;
+        }
         self.streaming = true;
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
-    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+    pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
-        self.socket.as_raw_fd()
+        match &self.socket {
+            DatagramSocket::Direct(socket) => Some(socket.as_raw_fd()),
+            DatagramSocket::Masque(carrier) => carrier.raw_fd(),
+        }
     }
 
     pub fn handshake(&mut self, deadline: Instant) -> io::Result<Duration> {
@@ -168,7 +226,7 @@ impl Wireguard {
         else {
             return Err(io::Error::other("не удалось начать рукопожатие WireGuard"));
         };
-        send(&self.socket, self.reserved, self.protocol, frame)?;
+        send(&mut self.socket, self.reserved, self.protocol, frame)?;
         self.handshake_diagnostics.initiation_sent += 1;
         Ok(())
     }
@@ -185,13 +243,16 @@ impl Wireguard {
             ));
         }
         let result = self.tunnel.encapsulate(packet, &mut self.output);
-        send_result(&self.socket, self.reserved, self.protocol, result)
+        send_result(&mut self.socket, self.reserved, self.protocol, result)
     }
 
     #[cfg(target_os = "linux")]
     pub fn tick(&mut self) -> io::Result<()> {
+        if let DatagramSocket::Masque(carrier) = &mut self.socket {
+            carrier.check()?;
+        }
         let result = self.tunnel.update_timers(&mut self.output);
-        send_result(&self.socket, self.reserved, self.protocol, result)
+        send_result(&mut self.socket, self.reserved, self.protocol, result)
     }
 
     pub fn receive(&mut self, packet: &mut [u8; MTU], deadline: Instant) -> io::Result<usize> {
@@ -207,14 +268,8 @@ impl Wireguard {
     }
 
     fn read_datagram(&mut self, deadline: Instant) -> io::Result<usize> {
-        let time = deadline.saturating_duration_since(Instant::now());
-        if time.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if !self.streaming {
-            self.socket.set_read_timeout(Some(time))?;
-        }
-        self.socket.recv(&mut self.input).map_err(receive_error)
+        self.socket
+            .receive(&mut self.input, deadline, self.streaming)
     }
 
     fn process_datagram(&mut self, len: usize, packet: &mut [u8; MTU]) -> io::Result<Received> {
@@ -232,7 +287,7 @@ impl Wireguard {
             TunnResult::WriteToNetwork(data) => {
                 // После подлинного ответа BoringTun отправляет зашифрованный keepalive.
                 let accepted = matches!((kind, data.first()), (1, Some(2)) | (2, Some(4)));
-                send(&self.socket, self.reserved, self.protocol, data)?;
+                send(&mut self.socket, self.reserved, self.protocol, data)?;
                 // После рукопожатия библиотека может вернуть отложенные пакеты.
                 for _ in 0..MAX_INPUTS {
                     let TunnResult::WriteToNetwork(data) =
@@ -240,7 +295,7 @@ impl Wireguard {
                     else {
                         break;
                     };
-                    send(&self.socket, self.reserved, self.protocol, data)?;
+                    send(&mut self.socket, self.reserved, self.protocol, data)?;
                 }
                 Ok(if accepted {
                     Received::Response
@@ -273,7 +328,7 @@ fn receive_error(error: io::Error) -> io::Error {
 }
 
 fn send(
-    socket: &UdpSocket,
+    socket: &mut DatagramSocket,
     reserved: [u8; 3],
     protocol: Protocol,
     data: &mut [u8],
@@ -297,7 +352,7 @@ fn send(
 }
 
 fn send_result(
-    socket: &UdpSocket,
+    socket: &mut DatagramSocket,
     reserved: [u8; 3],
     protocol: Protocol,
     result: TunnResult<'_>,

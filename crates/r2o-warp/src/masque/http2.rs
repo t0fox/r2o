@@ -1,4 +1,6 @@
+use super::MAX_H2_PACKET;
 use super::{ServerName, capsule, check_response};
+#[cfg(test)]
 use crate::MTU;
 use bytes::{Buf as _, Bytes};
 use std::future::poll_fn;
@@ -13,7 +15,7 @@ pub(super) struct Session {
     send: h2::SendStream<Bytes>,
     recv: h2::RecvStream,
     current: Bytes,
-    decoder: capsule::Decoder<MTU>,
+    decoder: capsule::Decoder<MAX_H2_PACKET>,
 }
 
 impl Session {
@@ -118,7 +120,7 @@ impl Session {
         Ok(())
     }
 
-    pub async fn receive(&mut self, out: &mut [u8; MTU]) -> io::Result<usize> {
+    pub async fn receive(&mut self, out: &mut [u8]) -> io::Result<usize> {
         loop {
             let before = self.current.len();
             let packet = self.decoder.feed(&mut self.current, out)?;
@@ -231,8 +233,8 @@ mod tests {
                     });
                     let bytes = receive.data().await.unwrap().unwrap();
                     let mut capsule = bytes.clone();
-                    let mut packet = [0; MTU];
-                    let mut decoder = capsule::Decoder::new();
+                    let mut packet = [0; MAX_H2_PACKET];
+                    let mut decoder = capsule::Decoder::<MAX_H2_PACKET>::new();
                     let count = decoder.feed(&mut capsule, &mut packet).unwrap().unwrap();
                     assert_eq!(packet[19], 13);
                     packet[19] = 17;
@@ -273,12 +275,12 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut,
         );
-        let mut packet = [0; 20];
+        let mut packet = [0; MAX_H2_PACKET];
         packet[0] = 0x45;
-        packet[3] = 20;
+        packet[2..4].copy_from_slice(&(MAX_H2_PACKET as u16).to_be_bytes());
         packet[19] = 13;
         tunnel.write(&packet).unwrap();
-        let mut reply = [0; MTU];
+        let mut reply = [0; MAX_H2_PACKET];
         let count = tunnel
             .receive(&mut reply, Instant::now() + Duration::from_secs(2))
             .unwrap();
