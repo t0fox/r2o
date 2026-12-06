@@ -1051,6 +1051,8 @@ mod tests {
 
     #[test]
     fn отрицательный_https_ответ_используется_только_при_восстановлении() {
+        use super::r2o_ech_parse_https_reply_with_nodata;
+
         let host = "test.example";
         let id = [0x12, 0x34];
         let mut reply = r2o_ech_https_query(host, id).unwrap();
