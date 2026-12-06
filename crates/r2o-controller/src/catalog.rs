@@ -133,6 +133,22 @@ impl Fingerprint {
         }
     }
 
+    /// Учесть повторное подтверждение известных примет без изменения
+    /// отпечатка остальных целей этой коробки.
+    pub(crate) fn note_confirmed(&mut self, observed: &Self) {
+        if self.method == observed.method {
+            for signal in &mut self.signals {
+                if let Some(new) = observed
+                    .signals
+                    .iter()
+                    .find(|new| new.kind == signal.kind && same_signal(signal, new))
+                {
+                    signal.seen = signal.seen.saturating_add(new.seen);
+                }
+            }
+        }
+    }
+
     /// Добавить наблюдённые признаки по тем же допускам, что и донорский каталог.
     pub fn merge_observed(&mut self, observed: &Self) {
         if self.signals.is_empty() {

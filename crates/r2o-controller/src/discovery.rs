@@ -776,6 +776,8 @@ fn r2o_is_volume_signal(kind: &str) -> bool {
     matches!(kind, "volume" | "rx-volume" | "rx-volume-wire")
 }
 
+const UNCLASSIFIED_BOX_ID: &str = "box-без-приметы";
+
 /// C `box_id_for` (`core/sched.c:7648-7729`): имя коробки из отпечатка,
 /// `t->box_id`, текста плана и соли конфликта.
 pub(crate) fn r2o_box_id_for(
@@ -788,15 +790,14 @@ pub(crate) fn r2o_box_id_for(
         return box_id.to_owned();
     }
     let Some(observed) = observed else {
-        return "box-без-приметы".to_owned();
+        return UNCLASSIFIED_BOX_ID.to_owned();
     };
     if observed.signals.is_empty() {
-        return "box-без-приметы".to_owned();
+        return UNCLASSIFIED_BOX_ID.to_owned();
     }
-    let mut matches = catalog
-        .boxes
-        .iter()
-        .filter(|record| record.fingerprint.is_compatible_with(observed));
+    let mut matches = catalog.boxes.iter().filter(|record| {
+        record.id != UNCLASSIFIED_BOX_ID && record.fingerprint.is_compatible_with(observed)
+    });
     if let Some(only) = matches.next()
         && matches.next().is_none()
     {
@@ -2114,10 +2115,8 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         })
         .unwrap_or_default();
     let preferred_box_index = if let Some(box_id) = preferred_box_id {
-        // C-оракул (box_id_for): коробка, узнанная при планировании
-        // (t->box_id), принимает подтверждение безусловно. Несовпадение
-        // отпечатка не отменяет найденный план: bind_confirmed не смешивает
-        // чужие identity-признаки, а обновляет только объёмные.
+        // Коробка-источник нужна для поиска уже сохранённого идентификатора
+        // программы, даже когда измерения относят цель к другой коробке.
         let index = catalog
             .boxes
             .iter()
@@ -2169,21 +2168,30 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .map(|plan| plan.id.clone())
         .unwrap_or_else(|| stable_plan_id(target.family, target.shape, &canonical_text));
     let mut plan_text = text_with_id(&canonical_text, &plan_id)?;
-    let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, preferred_box_id);
+    let transfer_observed = observed_fingerprint
+        .filter(|observed| input == R2O_INPUT_TRANSFER && !observed.signals.is_empty());
+    let binding_box_id = preferred_box_id.filter(|id| {
+        transfer_observed.is_none_or(|_| {
+            *id != UNCLASSIFIED_BOX_ID
+                && preferred_box_index.is_some_and(|index| compatible_boxes.contains(&index))
+        })
+    });
+    let box_id = r2o_box_id_for(catalog, &plan_text, observed_fingerprint, binding_box_id);
     // У программы может быть несколько независимо подтверждённых контекстов
     // в одной коробке. Повторно используем её ID, сохраняя контекст привязки.
-    if let Some(saved) = catalog
-        .boxes
-        .iter()
-        .find(|record| record.id == box_id)
-        .and_then(|record| {
-            record.plans.iter().find(|saved| {
-                saved.enabled
-                    && saved.proto == proto
-                    && valid_plan_id(&saved.id)
-                    && matches_canonical_plan_text(&saved.text, &canonical_text)
+    if binding_box_id == preferred_box_id
+        && let Some(saved) = catalog
+            .boxes
+            .iter()
+            .find(|record| record.id == box_id)
+            .and_then(|record| {
+                record.plans.iter().find(|saved| {
+                    saved.enabled
+                        && saved.proto == proto
+                        && valid_plan_id(&saved.id)
+                        && matches_canonical_plan_text(&saved.text, &canonical_text)
+                })
             })
-        })
         && saved.id != plan_id
     {
         plan_id.clone_from(&saved.id);
@@ -2212,7 +2220,42 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         });
         catalog.boxes.len() - 1
     };
-    let box_id = catalog.boxes[box_index].id.clone();
+    let (kind, port) = if address_target {
+        ("addr", endpoint.port())
+    } else {
+        ("name", 0)
+    };
+    if let Some(observed) = transfer_observed {
+        if let Some(source) = preferred_box_index.filter(|&index| index != box_index) {
+            // Переносим лишь заново подтверждённую привязку той же программы
+            // в точной области. Соседние порты, профили и формы остаются на месте.
+            let same_scope = |binding: &Binding| {
+                binding.target == target.host
+                    && binding.kind == kind
+                    && binding.transport == 6
+                    && binding.port == port
+                    && (binding.family == target.family
+                        || binding.family == 0 && target.family == 4)
+                    && binding.tcp_profile == target.tcp_profile()
+            };
+            if let Some(index) = catalog.boxes[source].bindings.iter().position(|binding| {
+                same_scope(binding) && binding.shape == target.shape && binding.plan_id == plan_id
+            }) {
+                let old = catalog.boxes[source].bindings.remove(index);
+                catalog.boxes[source].updated = now;
+                let bindings = &mut catalog.boxes[box_index].bindings;
+                if !bindings.iter().any(|binding| {
+                    same_scope(binding)
+                        && crate::catalog::binding_shape_fits(binding.shape, target.shape)
+                }) {
+                    bindings.push(old);
+                }
+            }
+        }
+        catalog.boxes[box_index]
+            .fingerprint
+            .note_confirmed(observed);
+    }
     bind_confirmed(
         catalog,
         &box_id,
@@ -2220,7 +2263,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         &plan_text,
         proto,
         &target.host,
-        target.binding_kind(),
+        kind,
         6,
         target.family,
         target.shape,
@@ -2228,7 +2271,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         if address_target { 5 } else { 1 },
         input,
         now,
-        if address_target { endpoint.port() } else { 0 },
+        port,
         observed_fingerprint,
     )?;
 
@@ -6066,6 +6109,129 @@ mod tests {
         assert_eq!(count(&catalog, &target), 0);
         catalog.boxes[0].bindings[0].tcp_profile = TCP_PROFILE_NO_TS;
         assert_eq!(count(&catalog, &target), 0);
+    }
+
+    #[test]
+    fn reused_plan_groups_targets_by_measured_signals() {
+        use crate::catalog::{FINGERPRINT_METHOD, Fingerprint, Signal};
+
+        const TEXT: &str = "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n";
+        let endpoint = DiscoveryTarget {
+            host: "192.0.2.90".into(),
+            endpoint: "192.0.2.90:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let other_port = DiscoveryTarget {
+            endpoint: "192.0.2.90:8443".into(),
+            ..endpoint.clone()
+        };
+        let other_name = DiscoveryTarget {
+            host: "other.example.com".into(),
+            ..endpoint.clone()
+        };
+        let silent = Fingerprint {
+            method: FINGERPRINT_METHOD,
+            signals: vec![Signal {
+                kind: "silent".into(),
+                seen: 1,
+                ..Default::default()
+            }],
+        };
+        let reset = Fingerprint {
+            method: FINGERPRINT_METHOD,
+            signals: vec![Signal {
+                kind: "rst".into(),
+                ttl: 110,
+                ttl_delta: 13,
+                seen: 1,
+                ..Default::default()
+            }],
+        };
+        let mut catalog = Catalog::default();
+        let plan_id = super::add_measured_binding_with_input(
+            &mut catalog,
+            &endpoint,
+            TEXT,
+            1,
+            super::R2O_INPUT_CLIENT,
+        )
+        .unwrap();
+        super::add_measured_binding(&mut catalog, &other_port, TEXT, 2).unwrap();
+        let source = super::UNCLASSIFIED_BOX_ID;
+        let saved_text = catalog.boxes[0].plans[0].text.clone();
+        // Старый каталог мог уже записать примету первой цели в общую коробку.
+        catalog.boxes[0].fingerprint = silent.clone();
+        catalog.boxes[0].bindings[0].probe_path = "/saved".into();
+
+        for (target, observed, time) in [
+            (&endpoint, Some(&silent), 3),
+            (&other_name, Some(&silent), 4),
+            (&other_port, None, 5),
+        ] {
+            assert_eq!(
+                super::add_measured_binding_with_fingerprint_in_box_without_group(
+                    &mut catalog,
+                    target,
+                    &saved_text,
+                    time,
+                    super::R2O_INPUT_TRANSFER,
+                    observed,
+                    Some(source),
+                )
+                .unwrap(),
+                plan_id
+            );
+        }
+        let observed_box = &catalog.boxes[1];
+        assert_eq!(observed_box.fingerprint.signals[0].kind, "silent");
+        assert_eq!(observed_box.fingerprint.signals[0].seen, 2);
+        assert_eq!(observed_box.bindings.len(), 2);
+        assert_eq!(observed_box.bindings[0].port, 443);
+        assert_eq!(observed_box.bindings[0].successes, 2);
+        assert_eq!(observed_box.bindings[0].input, super::R2O_INPUT_CLIENT);
+        assert_eq!(observed_box.bindings[0].probe_path, "/saved");
+        assert_eq!(catalog.boxes[0].bindings.len(), 1);
+        assert_eq!(catalog.boxes[0].bindings[0].port, 8443);
+
+        let donor = observed_box.id.clone();
+        assert_eq!(
+            super::add_measured_binding_with_fingerprint_in_box_without_group(
+                &mut catalog,
+                &other_name,
+                &saved_text,
+                6,
+                super::R2O_INPUT_TRANSFER,
+                Some(&reset),
+                Some(&donor),
+            )
+            .unwrap(),
+            plan_id
+        );
+        assert_eq!(catalog.boxes[1].bindings.len(), 1);
+        assert_eq!(catalog.boxes[1].bindings[0].port, 443);
+        assert_eq!(catalog.boxes[2].fingerprint, reset);
+        assert_eq!(catalog.boxes[2].bindings[0].target, other_name.host);
+        assert_eq!(catalog.boxes[2].bindings[0].successes, 2);
+
+        let live = crate::live::snapshot(
+            &catalog,
+            std::path::Path::new("catalog.json"),
+            &Default::default(),
+            Vec::new(),
+            serde_json::Value::Null,
+            Default::default(),
+        )
+        .unwrap();
+        let boxes = live["boxes"].as_array().unwrap();
+        let behavior = |id: &str| {
+            boxes.iter().find(|record| record["id"] == id).unwrap()["signals"][0]["human"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(behavior(&donor), "ответа на приветствие не было");
+        assert!(behavior(&catalog.boxes[2].id).starts_with("подделанный сброс"));
     }
 
     #[test]
