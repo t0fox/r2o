@@ -941,6 +941,7 @@ struct RecipeHistoryPlan {
 struct RecipeFamilyStats {
     plans: usize,
     plans_without_history: usize,
+    saved_bindings: usize,
     bindings: usize,
     initial_bindings: usize,
     initial_checks: usize,
@@ -1114,6 +1115,7 @@ struct RecipeFamilyRow<'a> {
     plans_without_history: usize,
     recipe_rows: usize,
     recipe_supported: Option<bool>,
+    saved_bindings: usize,
 }
 
 #[derive(Serialize)]
@@ -1271,10 +1273,7 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
         totals.saved_bindings = totals.saved_bindings.saturating_add(record.bindings.len());
         for binding in &record.bindings {
             let initial = binding.kind == "initial";
-            if !binding.enabled && !initial {
-                continue;
-            }
-            let ech = is_ech_binding(binding);
+            let ech = binding.enabled && is_ech_binding(binding);
             if binding.enabled {
                 totals.active_bindings = totals.active_bindings.saturating_add(1);
                 if ech {
@@ -1286,6 +1285,7 @@ fn prepare_recipe_catalog(catalog: &Catalog, with_history: bool) -> RecipeCatalo
                 continue;
             };
             let stats = &mut totals.families[plan.family as usize];
+            stats.saved_bindings = stats.saved_bindings.saturating_add(1);
             if initial {
                 stats.initial_bindings = stats.initial_bindings.saturating_add(1);
                 stats.initial_checks = stats
@@ -1503,6 +1503,7 @@ fn prepare_recipes<'a>(
                 plans_without_history: stats.plans_without_history,
                 recipe_rows: stats.recipe_rows,
                 recipe_supported: family.map(PlanFamily::supports_recipe),
+                saved_bindings: stats.saved_bindings,
             }
         })
         .collect::<Vec<_>>();
@@ -2761,6 +2762,7 @@ mod tests {
         let family = |name: &str| families.iter().find(|row| row["family"] == name).unwrap();
         let split = family("measured_split");
         assert_eq!(split["plans"], 1);
+        assert_eq!(split["saved_bindings"], 3);
         assert_eq!(split["bindings"], 2);
         assert_eq!(split["initial_bindings"], 1);
         assert_eq!(split["initial_checks"], 2);
@@ -3180,7 +3182,7 @@ mod tests {
         assert_eq!(live["confirms"], 1);
         assert_eq!(
             live["boxes"][0]["signals"][0]["human"],
-            "обрыв при передаче около 40 КБ к серверу"
+            "передача к серверу обрывается около 40 КБ"
         );
         assert_eq!(
             live["boxes"][0]["bindings"][0]["level_name"],

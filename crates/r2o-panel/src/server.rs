@@ -1723,6 +1723,14 @@ fn merge_recipe_families(
                     let second = row.get(field).and_then(Value::as_u64).unwrap_or(0);
                     existing[field] = Value::from(first.max(second));
                 }
+                if let (Some(first), Some(second)) = (
+                    existing.get("saved_bindings").and_then(Value::as_u64),
+                    row.get("saved_bindings").and_then(Value::as_u64),
+                ) {
+                    existing["saved_bindings"] = Value::from(first.max(second));
+                } else if let Some(fields) = existing.as_object_mut() {
+                    fields.remove("saved_bindings");
+                }
                 for field in [
                     "history",
                     "history_known",
@@ -3944,7 +3952,7 @@ mod http_tests {
                     }
                 ],
                 "families": [
-                    {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
+                    {"family": "composite", "plans": 1, "bindings": 2, "saved_bindings": 27, "history": 1, "history_orphan": 0,
                         "initial_bindings": 25, "initial_checks": 31,
                         "outcomes": {"events": 1, "probes": 4, "application": 1}, "recipe_supported": false},
                     {"family": "quic", "plans": 0, "history": 0, "outcomes": null},
@@ -3988,7 +3996,7 @@ mod http_tests {
                     }
                 ],
                 "families": [
-                    {"family": "composite", "plans": 1, "bindings": 2, "history": 1, "history_orphan": 0,
+                    {"family": "composite", "plans": 1, "bindings": 2, "saved_bindings": 26, "history": 1, "history_orphan": 0,
                         "initial_bindings": 24, "initial_checks": 30,
                         "outcomes": {"events": 1, "probes": 2, "local_error": 1}, "recipe_supported": false},
                     {"family": "quic", "plans": 0, "bindings": 0, "history": 1, "history_orphan": 1,
@@ -4019,6 +4027,7 @@ mod http_tests {
             .unwrap();
         assert_eq!(composite["plans"], 1);
         assert_eq!(composite["bindings"], 2);
+        assert_eq!(composite["saved_bindings"], 27);
         assert_eq!(composite["initial_bindings"], 25);
         assert_eq!(composite["initial_checks"], 31);
         assert_eq!(composite["history"], 2);

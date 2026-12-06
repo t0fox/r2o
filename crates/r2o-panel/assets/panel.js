@@ -2954,12 +2954,17 @@
     var table = experienceTable(doc, "experience-family-table", columns,
       ["Семейство", "Каталог и история", "Поддержка опыта", "Замеры за сеанс"]);
     families.forEach(function (f) {
+      var savedBindings = num(f.saved_bindings);
+      var initialBindings = num(f.initial_bindings) || 0;
       var saved = [count(f.plans, "план", "плана", "планов"),
-        count(f.bindings, "активная привязка", "активные привязки", "активных привязок"),
+        savedBindings !== null
+          ? count(savedBindings, "сохранённая привязка", "сохранённые привязки", "сохранённых привязок")
+          : count(f.bindings, "активная привязка", "активные привязки", "активных привязок"),
         count(f.history, "запись истории", "записи истории", "записей истории")];
       var catalog = [saved.join(" · ")];
-      if (f.initial_bindings) {
-        catalog.push(count(f.initial_bindings, "начальная привязка", "начальные привязки", "начальных привязок") +
+      if (initialBindings) {
+        catalog.push((savedBindings === null ? "" : "Из них ") +
+          count(initialBindings, "начальная HTTPS-привязка", "начальные HTTPS-привязки", "начальных HTTPS-привязок") +
           " · " + count(f.initial_checks, "проверка HTTPS", "проверки HTTPS", "проверок HTTPS"));
       }
       catalog.push(count(f.recipe_rows, "исход с параметрами", "исхода с параметрами", "исходов с параметрами"));
