@@ -27,6 +27,8 @@ const CONFIRMATIONS: u8 = 3;
 const MIN_SAMPLE: usize = 12;
 const ENOUGH_CONFIRMED: usize = 6;
 const SCAN_LIMIT: Duration = Duration::from_secs(90);
+const AUTO_DIRECT_LIMIT: Duration = Duration::from_secs(12);
+const AUTO_DIRECT_TARGETS: usize = 12;
 const CATALOG_TTL: u64 = 7 * 24 * 60 * 60;
 const MAX_CATALOG: u64 = 128 * 1024;
 const WG_PORTS: [u16; 4] = [2408, 500, 1701, 4500];
@@ -101,6 +103,8 @@ impl From<io::ErrorKind> for HandshakeError {
 pub(crate) struct ResultRow {
     pub endpoint: Endpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_masque: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     masque_name: Option<ServerName>,
     outcome: Outcome,
     handshake_ms: Option<u64>,
@@ -142,25 +146,29 @@ pub(crate) fn run(
     protocol: Protocol,
     speed: bool,
     target: Option<SocketAddr>,
+    quick: bool,
     operation: &Operation,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let start = Instant::now();
     let account = Account::load(dir, protocol)?;
     let mut catalog = read_catalog(dir, &account, protocol)?;
-    let candidates = match target {
+    let mut candidates = match target {
         Some(address) => {
             validate_endpoint(protocol, address)?;
             vec![Endpoint { protocol, address }]
         }
         None => candidates(&account, protocol, &catalog, None)?,
     };
+    if quick {
+        candidates.truncate(AUTO_DIRECT_TARGETS);
+    }
     let total = candidates.len();
     let parallel = parallelism(total);
     let mut current = Vec::with_capacity(total);
     let probe = Probe::new()?;
     let queue = Mutex::new(VecDeque::from(candidates));
     let confirmed = AtomicUsize::new(0);
-    let deadline = start + SCAN_LIMIT;
+    let deadline = start + if quick { AUTO_DIRECT_LIMIT } else { SCAN_LIMIT };
     let publish = |rows: &[ResultRow], phase| -> io::Result<()> {
         let report = ScanStatus {
             protocol,
@@ -213,7 +221,12 @@ pub(crate) fn run(
                             account,
                             probe,
                             endpoint,
-                            catalog.name(endpoint),
+                            Tunnel::open(
+                                account,
+                                endpoint.address,
+                                endpoint.protocol,
+                                catalog.name(endpoint),
+                            ),
                             operation,
                             deadline,
                         );
@@ -239,7 +252,8 @@ pub(crate) fn run(
     })?;
     rank(&mut current);
     if operation.stopped() {
-        return publish(&current, "stopped");
+        publish(&current, "stopped")?;
+        return Ok(false);
     }
     if speed {
         publish(&current, "speed")?;
@@ -293,7 +307,8 @@ pub(crate) fn run(
         } else {
             "complete"
         },
-    )
+    )?;
+    Ok(current.iter().any(|row| row.outcome == Outcome::Confirmed))
 }
 
 #[cfg(target_os = "linux")]
@@ -313,6 +328,7 @@ pub(crate) fn remember(
     } else {
         catalog.rows.push(ResultRow {
             endpoint,
+            via_masque: None,
             masque_name,
             outcome: Outcome::Confirmed,
             handshake_ms: Some(duration_ms(handshake)),
@@ -338,7 +354,11 @@ pub(crate) fn remember(
 }
 
 fn read_catalog(dir: &Path, account: &Account, protocol: Protocol) -> io::Result<Catalog> {
-    let data = state::read(&dir.join(catalog_name(protocol)), MAX_CATALOG).and_then(|bytes| {
+    read_catalog_file(&dir.join(catalog_name(protocol)), account.id())
+}
+
+fn read_catalog_file(path: &Path, account_id: &str) -> io::Result<Catalog> {
+    let data = state::read(path, MAX_CATALOG).and_then(|bytes| {
         serde_json::from_slice::<Catalog>(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     });
@@ -351,8 +371,8 @@ fn read_catalog(dir: &Path, account: &Account, protocol: Protocol) -> io::Result
         }
         Err(error) => return Err(error),
     };
-    if catalog.account_id != account.id() {
-        catalog.account_id = account.id().to_owned();
+    if catalog.account_id != account_id {
+        catalog.account_id = account_id.to_owned();
         catalog.rows.clear();
     }
     let time = now();
@@ -378,6 +398,195 @@ pub(crate) fn best(
         .into_iter()
         .map(|endpoint| (endpoint, catalog.name(endpoint)))
         .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn carrier_catalog(
+    dir: &Path,
+    account: &Account,
+    masque: &Account,
+    protocol: Protocol,
+) -> io::Result<(std::path::PathBuf, Catalog)> {
+    let path = dir.join(match protocol {
+        Protocol::Wireguard => "endpoints-wireguard-via-masque.json",
+        Protocol::AmneziaWg => "endpoints-amneziawg-via-masque.json",
+        _ => {
+            return Err(invalid(
+                "внешний MASQUE предназначен для WireGuard и AmneziaWG",
+            ));
+        }
+    });
+    let mut catalog = read_catalog_file(&path, &format!("{}/{}", account.id(), masque.id()))?;
+    catalog.rows.retain(|row| {
+        row.endpoint.protocol == protocol
+            && row.endpoint.address.is_ipv4()
+            && row.via_masque.is_some_and(|outer| {
+                outer.port() == 443 && validate_endpoint(Protocol::MasqueH2, outer).is_ok()
+            })
+    });
+    Ok((path, catalog))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn carrier_routes(
+    dir: &Path,
+    account: &Account,
+    protocol: Protocol,
+    preferred: Option<SocketAddr>,
+) -> io::Result<Vec<(Endpoint, SocketAddr)>> {
+    let masque = match Account::load(dir, Protocol::MasqueH2) {
+        Ok(account) => account,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let (_, mut catalog) = carrier_catalog(dir, account, &masque, protocol)?;
+    if let Some(preferred) = preferred {
+        catalog.rows.retain(|row| row.endpoint.address == preferred);
+    }
+    Ok(catalog
+        .rows
+        .into_iter()
+        .filter_map(|row| Some((row.endpoint, row.via_masque?)))
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn find_carrier(
+    dir: &Path,
+    account: &Account,
+    protocol: Protocol,
+    operation: &Operation,
+    scan: Option<(bool, Instant)>,
+) -> io::Result<()> {
+    use crate::{masque_carrier::MasqueRoute, transport::open_with_carrier};
+
+    let start = Instant::now();
+    let mut rows = Vec::new();
+    let publish = |rows: &[ResultRow], phase, total| -> io::Result<()> {
+        if let Some((_, started)) = scan {
+            let report = ScanStatus {
+                protocol,
+                phase,
+                done: rows.len(),
+                total,
+                parallel: 1,
+                elapsed_ms: duration_ms(started.elapsed()),
+                rows,
+            };
+            state::snapshot(
+                dir,
+                "scan.json",
+                &serde_json::to_vec(&report).map_err(io::Error::other)?,
+            )?;
+        }
+        Ok(())
+    };
+    publish(&rows, "carrier", 0)?;
+    let masque = Account::load_or_register(dir, Protocol::MasqueH2)?;
+    let (path, mut catalog) = carrier_catalog(dir, account, &masque, protocol)?;
+    let direct = read_catalog(dir, account, protocol)?;
+    let mut inner: Vec<_> = catalog.rows.iter().map(|row| row.endpoint).collect();
+    for endpoint in candidates(account, protocol, &direct, None)? {
+        if endpoint.address.is_ipv4()
+            && endpoint.address.port() == WG_PORTS[0]
+            && !inner.contains(&endpoint)
+        {
+            inner.push(endpoint);
+        }
+    }
+    inner.truncate(8);
+    let mut outer: Vec<_> = catalog
+        .rows
+        .iter()
+        .filter_map(|row| row.via_masque)
+        .collect();
+    outer.dedup();
+    for (endpoint, _) in best(dir, &masque, Protocol::MasqueH2, None)? {
+        if endpoint.address.port() == 443 && !outer.contains(&endpoint.address) {
+            outer.push(endpoint.address);
+        }
+    }
+    outer.truncate(3);
+    let total = inner.len() * outer.len();
+    let probe = Probe::new()?;
+    let deadline = start + Duration::from_secs(30);
+    'outer: for address in outer {
+        let carrier = MasqueRoute::load(dir, address)?;
+        for &endpoint in &inner {
+            if operation.stopped() || Instant::now() >= deadline {
+                break 'outer;
+            }
+            let mut row = measure(
+                account,
+                &probe,
+                endpoint,
+                open_with_carrier(account, endpoint.address, protocol, &carrier),
+                operation,
+                deadline,
+            );
+            row.via_masque = Some(address);
+            rows.push(row);
+            publish(&rows, "carrier", total)?;
+            if rows
+                .iter()
+                .filter(|row| row.outcome == Outcome::Confirmed)
+                .count()
+                >= 3
+                || scan.is_none()
+                    && rows
+                        .last()
+                        .is_some_and(|row| row.outcome == Outcome::Confirmed)
+            {
+                break 'outer;
+            }
+        }
+        if rows.iter().any(|row| row.outcome == Outcome::Confirmed) {
+            break;
+        }
+    }
+    rank(&mut rows);
+    if scan.is_some_and(|(speed, _)| speed) && !operation.stopped() {
+        publish(&rows, "speed", total)?;
+        for row in rows
+            .iter_mut()
+            .filter(|row| row.outcome == Outcome::Confirmed)
+            .take(3)
+        {
+            if operation.stopped() {
+                break;
+            }
+            row.speed_bps = (|| {
+                let carrier =
+                    MasqueRoute::load(dir, row.via_masque.expect("известен внешний узел"))?;
+                let mut tunnel =
+                    open_with_carrier(account, row.endpoint.address, protocol, &carrier)?;
+                tunnel.handshake(Instant::now() + Tunnel::HANDSHAKE_BUDGET)?;
+                probe.speed(&mut tunnel, account)
+            })()
+            .ok();
+        }
+    }
+    for row in rows.iter().filter(|row| row.outcome == Outcome::Confirmed) {
+        catalog
+            .rows
+            .retain(|old| old.endpoint != row.endpoint || old.via_masque != row.via_masque);
+        catalog.rows.push(row.clone());
+    }
+    rank(&mut catalog.rows);
+    catalog.rows.truncate(MAX_TARGETS);
+    state::write(
+        &path,
+        &serde_json::to_vec(&catalog).map_err(io::Error::other)?,
+    )?;
+    publish(
+        &rows,
+        if operation.stopped() {
+            "stopped"
+        } else {
+            "complete"
+        },
+        rows.len(),
+    )
 }
 
 impl Catalog {
@@ -573,12 +782,13 @@ fn measure(
     account: &Account,
     probe: &Probe,
     endpoint: Endpoint,
-    preferred_name: Option<ServerName>,
+    tunnel: io::Result<Tunnel>,
     operation: &Operation,
     deadline: Instant,
 ) -> ResultRow {
     let mut row = ResultRow {
         endpoint,
+        via_masque: None,
         masque_name: None,
         outcome: Outcome::LocalError,
         handshake_ms: None,
@@ -594,14 +804,13 @@ fn measure(
         speed_bps: None,
         tested_at: now(),
     };
-    let mut tunnel =
-        match Tunnel::open(account, endpoint.address, endpoint.protocol, preferred_name) {
-            Ok(tunnel) => tunnel,
-            Err(error) => {
-                row.handshake_error = Some(error.kind().into());
-                return row;
-            }
-        };
+    let mut tunnel = match tunnel {
+        Ok(tunnel) => tunnel,
+        Err(error) => {
+            row.handshake_error = Some(error.kind().into());
+            return row;
+        }
+    };
     let result = tunnel.handshake(deadline);
     row.handshake_diagnostics = tunnel.handshake_diagnostics();
     let latency = match result {

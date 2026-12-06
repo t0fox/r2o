@@ -11,25 +11,25 @@
           <div class="warp-screen-state" role="status"><span class="lamp" id="warp-lamp" data-tone="idle" aria-hidden="true"></span><span id="warp-tunnel-label">Туннель отключён</span></div>
         </header>
 
-        <section class="warp-account card" aria-labelledby="warp-account-title">
-          <div>
-            <h3 id="warp-account-title">Регистрация устройства</h3>
-            <p class="warp-secondary" id="warp-account-status">Проверяем регистрацию Cloudflare…</p>
-          </div>
-          <div class="warp-settings">
-            <label for="warp-protocol">Транспорт</label>
-            <select class="panel-select" id="warp-protocol" data-native-select>
-              <option value="wireguard">WireGuard</option>
-              <option value="amnezia-wg">AmneziaWG</option>
-              <option value="masque-h2">MASQUE · HTTP/2</option>
-              <option value="masque-h3">MASQUE · HTTP/3</option>
-            </select>
-          </div>
-          <div class="warp-actions">
-            <button type="button" class="btn" id="warp-register" data-warp-action="register" disabled>Зарегистрировать</button>
-            <button type="button" class="btn" id="warp-enable-account" data-warp-action="enable-account" hidden disabled>Включить аккаунт</button>
-            <button type="button" class="btn" id="warp-revoke" data-warp-confirm="revoke" hidden disabled>Отозвать…</button>
-          </div>
+        <section class="warp-account card" aria-label="Режим подключения">
+          <p class="warp-secondary" id="warp-mode-note">R2O сам регистрирует аккаунт и подбирает рабочий путь.</p>
+          <details class="warp-account-details">
+            <summary>Протокол и аккаунт</summary>
+            <div class="warp-settings">
+              <label for="warp-protocol">Протокол</label>
+              <select class="panel-select" id="warp-protocol" data-native-select>
+                <option value="wireguard">WireGuard</option>
+                <option value="amnezia-wg">AmneziaWG</option>
+                <option value="masque-h2">MASQUE</option>
+              </select>
+            </div>
+            <p class="warp-secondary" id="warp-account-status"></p>
+            <div class="warp-actions">
+              <button type="button" class="btn" id="warp-register" data-warp-action="register" disabled>Зарегистрировать</button>
+              <button type="button" class="btn" id="warp-enable-account" data-warp-action="enable-account" hidden disabled>Включить аккаунт</button>
+              <button type="button" class="btn" id="warp-revoke" data-warp-confirm="revoke" hidden disabled>Отозвать…</button>
+            </div>
+          </details>
         </section>
         <p id="warp-operation-message" class="warp-message" role="status" hidden></p>
 
@@ -68,17 +68,6 @@
               <div><dt>Задержка</dt><dd id="warp-active-latency">—</dd></div>
               <div><dt>Приём / передача</dt><dd id="warp-active-bps">—</dd></div>
             </dl>
-            <details class="warp-carrier" id="warp-carrier">
-              <summary>WireGuard / AmneziaWG через MASQUE</summary>
-              <div class="warp-actions">
-                <label class="warp-check"><input id="warp-use-carrier" type="checkbox"> Использовать для подключения</label>
-                <button type="button" class="btn" id="warp-register-carrier" hidden disabled>Зарегистрировать MASQUE</button>
-              </div>
-              <div class="warp-carrier-addresses">
-                <label>Узел WireGuard (IPv4:порт) <input class="warp-node-search" id="warp-inner-endpoint" maxlength="21" spellcheck="false" autocomplete="off"></label>
-                <label>Узел MASQUE (IP:443) <input class="warp-node-search" id="warp-outer-endpoint" maxlength="47" spellcheck="false" autocomplete="off"></label>
-              </div>
-            </details>
           </section>
         </div>
 

@@ -90,11 +90,12 @@ pub(crate) fn run(
     protocol: Protocol,
     preferred: Option<SocketAddr>,
     via_masque: Option<SocketAddr>,
+    automatic: bool,
     operation: &Operation,
 ) -> io::Result<()> {
     let mut status = Status::new(protocol, via_masque);
     status.write(dir)?;
-    let result = supervise(dir, protocol, preferred, via_masque, operation);
+    let result = supervise(dir, protocol, preferred, via_masque, automatic, operation);
     status.phase = "stopped";
     status.error = result.as_ref().err().map(ToString::to_string);
     status.write(dir)?;
@@ -106,18 +107,21 @@ fn supervise(
     protocol: Protocol,
     preferred: Option<SocketAddr>,
     via_masque: Option<SocketAddr>,
+    automatic: bool,
     operation: &Operation,
 ) -> io::Result<()> {
-    let account = Account::load(dir, protocol)?;
+    let account = if automatic {
+        Account::load_or_register(dir, protocol)?
+    } else {
+        Account::load(dir, protocol)?
+    };
+    let automatic = automatic && protocol.masque().is_none();
     let routing = Routing::load_or_default(dir)?;
     linux::check(&routing)?;
-    let carrier = via_masque
-        .map(|address| MasqueRoute::load(dir, address))
-        .transpose()?;
     let mut selection = Selection::new(routing, LiveGames::new(dir)?);
     let mut retry = Duration::from_secs(1);
     let mut previous = None;
-    while !operation.stopped() {
+    'retry: while !operation.stopped() {
         let probe = match Probe::new() {
             Ok(probe) => probe,
             Err(error) => {
@@ -127,49 +131,86 @@ fn supervise(
                 continue;
             }
         };
-        let candidates = if via_masque.is_some() {
-            let address =
-                preferred.ok_or_else(|| crate::invalid("укажите внутренний узел WireGuard"))?;
-            vec![(Endpoint { protocol, address }, None)]
-        } else {
-            scan::best(dir, &account, protocol, preferred)?
-        };
         let mut last_error = None;
-        for &(endpoint, name) in candidates
-            .iter()
-            .filter(|(endpoint, _)| Some(*endpoint) != previous)
-            .chain(
-                candidates
-                    .iter()
-                    .filter(|(endpoint, _)| Some(*endpoint) == previous),
-            )
-        {
-            if operation.stopped() {
-                return Ok(());
-            }
-            let mut connecting = Status::new(protocol, via_masque);
-            connecting.endpoint = Some(endpoint.address);
-            connecting.write(dir)?;
-            match session(
-                dir,
-                operation,
-                &account,
-                &mut selection,
-                &probe,
-                (endpoint, name),
-                carrier.as_ref(),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(SessionError::Routing(error)) => return Err(error),
-                Err(SessionError::Probe(error)) => {
-                    let _ = last_error.insert(error);
-                }
-                Err(SessionError::Lost(error)) => {
-                    previous = Some(endpoint);
-                    recovering(dir, protocol, via_masque, error)?;
-                    retry = Duration::from_secs(1);
-                    last_error = None;
+        for discover in [false, true].into_iter().take(1 + usize::from(automatic)) {
+            let candidates = if discover {
+                if let Err(error) = scan::find_carrier(dir, &account, protocol, operation, None) {
+                    last_error = Some(error);
                     break;
+                }
+                scan::carrier_routes(dir, &account, protocol, None)?
+                    .into_iter()
+                    .map(|(endpoint, outer)| (endpoint, None, Some(outer)))
+                    .collect::<Vec<_>>()
+            } else if let Some(outer) = via_masque {
+                let address =
+                    preferred.ok_or_else(|| crate::invalid("укажите внутренний узел WireGuard"))?;
+                vec![(Endpoint { protocol, address }, None, Some(outer))]
+            } else {
+                let mut candidates = Vec::new();
+                if automatic {
+                    match scan::carrier_routes(dir, &account, protocol, preferred) {
+                        Ok(routes) => candidates.extend(
+                            routes
+                                .into_iter()
+                                .take(3)
+                                .map(|(endpoint, outer)| (endpoint, None, Some(outer))),
+                        ),
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                candidates.extend(
+                    scan::best(dir, &account, protocol, preferred)?
+                        .into_iter()
+                        .take(if automatic { 2 } else { usize::MAX })
+                        .map(|(endpoint, name)| (endpoint, name, None)),
+                );
+                candidates
+            };
+            for &(endpoint, name, outer) in candidates
+                .iter()
+                .filter(|(endpoint, _, outer)| Some((*endpoint, *outer)) != previous)
+                .chain(
+                    candidates
+                        .iter()
+                        .filter(|(endpoint, _, outer)| Some((*endpoint, *outer)) == previous),
+                )
+            {
+                if operation.stopped() {
+                    return Ok(());
+                }
+                let mut connecting = Status::new(protocol, outer);
+                connecting.endpoint = Some(endpoint.address);
+                connecting.write(dir)?;
+                let carrier = match outer
+                    .map(|address| MasqueRoute::load(dir, address))
+                    .transpose()
+                {
+                    Ok(carrier) => carrier,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
+                match session(
+                    dir,
+                    operation,
+                    &account,
+                    &mut selection,
+                    &probe,
+                    (endpoint, name),
+                    carrier.as_ref(),
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(SessionError::Routing(error)) => return Err(error),
+                    Err(SessionError::Probe(error)) => last_error = Some(error),
+                    Err(SessionError::Lost(error)) => {
+                        previous = Some((endpoint, outer));
+                        recovering(dir, protocol, outer, error)?;
+                        retry = Duration::from_secs(1);
+                        operation.wait(retry);
+                        continue 'retry;
+                    }
                 }
             }
         }

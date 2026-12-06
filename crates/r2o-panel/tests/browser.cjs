@@ -532,8 +532,13 @@ esac
   assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr:first-child .warp-flag').length"), 2);
   assert.equal(await evaluate("getComputedStyle(document.querySelector('#warp-rows tr:first-child td:nth-of-type(2) .warp-flag')).backgroundPosition"), "-180px -150px");
   assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#warp h3"), node => node.id).filter(Boolean)'),
-    ["warp-account-title", "warp-scan-title", "warp-connection-title", "warp-endpoint-title", "warp-rows-title",
+    ["warp-scan-title", "warp-connection-title", "warp-endpoint-title", "warp-rows-title",
       "warp-routing-title", "warp-games-title", "warp-devices-title", "warp-lists-title"]);
+  assert.equal(await evaluate("document.querySelector('#warp-connect').disabled"), false,
+    "первое подключение автоматически регистрирует аккаунт");
+  assert.deepEqual(await evaluate("Array.from(document.querySelector('#warp-protocol').options, option => option.textContent)"),
+    ["WireGuard", "AmneziaWG", "MASQUE"]);
+  assert.equal(await evaluate("document.querySelector('#warp-carrier input')"), null);
   await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = 'германия'; search.dispatchEvent(new Event('input'));})()");
   const choices = "#warp-node-choices input[type=radio]";
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`), ["", "162.159.192.2:2408"]);

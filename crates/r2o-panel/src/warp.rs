@@ -148,7 +148,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     let body_limit = match action {
         "configure" => ROUTING_MAX,
         "configure-games" => GAMES_MAX,
-        "connect" if !request.body.is_empty() => CONNECT_MAX,
+        "connect" | "connect-auto" if !request.body.is_empty() => CONNECT_MAX,
         _ => 0,
     };
     let (input, endpoint, via_masque) = if body_limit > 0 {
@@ -172,7 +172,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         let Ok(Value::Object(body)) = serde_json::from_slice(request.body) else {
             return error(400, "Проверьте размер и формат настроек WARP");
         };
-        if action == "connect" {
+        if matches!(action, "connect" | "connect-auto") {
             let address = |name| {
                 body.get(name).and_then(Value::as_str).and_then(|value| {
                     value
@@ -188,7 +188,8 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
             let valid = match via_masque {
                 None => body.len() == 1,
                 Some(outer) => {
-                    body.len() == 2
+                    action == "connect"
+                        && body.len() == 2
                         && endpoint.is_ipv4()
                         && outer.port() == 443
                         && matches!(protocol, "wireguard" | "amnezia-wg")
@@ -240,7 +241,13 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         ("revoke", "masque") => ("revoke", "revoke", Some("masque")),
         ("scan", protocol) if is_transport(protocol) => ("scan", "scan", Some(protocol)),
         ("scan-speed", protocol) if is_transport(protocol) => ("scan", "scan", Some(protocol)),
+        ("scan-auto" | "scan-auto-speed", protocol) if is_transport(protocol) => {
+            ("scan", "scan", Some(protocol))
+        }
         ("connect", protocol) if is_transport(protocol) => ("connect", "connect", Some(protocol)),
+        ("connect-auto", protocol) if is_transport(protocol) => {
+            ("connect", "connect", Some(protocol))
+        }
         _ => return error(404, "Неизвестная операция WARP"),
     };
     let (kind, verb, protocol) = args;
@@ -275,8 +282,8 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         if let Some(protocol) = protocol {
             command.arg(protocol);
         }
-        if action == "scan-speed" {
-            command.arg("--speed");
+        if matches!(action, "connect-auto" | "scan-auto" | "scan-auto-speed") {
+            command.arg("--auto");
         }
         if let Some(address) = endpoint {
             command.arg("--endpoint").arg(address.to_string());
@@ -291,10 +298,19 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     let stop = kind == "stop";
     let game = matches!(kind, "configure-games" | "refresh-games");
     let another_operation = work.pending.is_some() || work.connecting || active.is_some();
+    let replace = matches!(action, "scan-auto" | "scan-auto-speed")
+        && active == Some("connect")
+        && work.pending.is_none();
+    if replace {
+        command.arg("--replace");
+    }
+    if matches!(action, "scan-speed" | "scan-auto-speed") {
+        command.arg("--speed");
+    }
     let conflict = if game {
         work.game_job.is_some() || work.pending.is_some()
     } else {
-        !stop && (another_operation || manager && work.game_job.is_some())
+        !stop && (another_operation && !replace || manager && work.game_job.is_some())
     };
     if work.stopping || conflict {
         return error(409, "Сначала завершите текущую операцию WARP");
@@ -661,6 +677,7 @@ fn scan_state(dir: &Path) -> Option<Value> {
                 row,
                 &[
                     "endpoint",
+                    "via_masque",
                     "outcome",
                     "handshake_ms",
                     "https_ms",

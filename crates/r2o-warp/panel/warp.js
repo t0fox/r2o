@@ -615,10 +615,6 @@ class WarpPanel {
     this.scanKey = "";
     this.preferred = {};
     this.$("warp-protocol").addEventListener("change", () => this.render());
-    this.$("warp-use-carrier").addEventListener("change", () => this.render());
-    this.$("warp-inner-endpoint").addEventListener("input", () => this.render());
-    this.$("warp-outer-endpoint").addEventListener("input", () => this.render());
-    this.$("warp-register-carrier").onclick = () => void this.manager.action("register", "register/masque");
     this.$("warp-confirmed-only").addEventListener("change", () => this.renderScan());
     this.$("warp-sort").addEventListener("change", () => {
       this.renderEndpoints(this.$("warp-protocol").value);
@@ -686,23 +682,16 @@ class WarpPanel {
     if (["register", "enable-account", "revoke"].includes(action)) command = action + "/" + hasAccount;
     let settings = data.routing;
     if (action === "connect") {
-      command += "/" + protocol;
+      command = "connect-auto/" + protocol;
       const endpoint = this.$("warp-endpoint").value;
-      if (this.usesCarrier(protocol)) {
-        settings = { endpoint: this.$("warp-inner-endpoint").value.trim(),
-          via_masque: this.$("warp-outer-endpoint").value.trim() };
-      } else if (endpoint) settings = { endpoint };
+      if (endpoint) settings = { endpoint };
     }
     if (action === "scan") {
-      command = (this.$("warp-speed-test").checked ? "scan-speed" : "scan") + "/" + protocol;
+      command = (this.$("warp-speed-test").checked ? "scan-auto-speed" : "scan-auto") + "/" + protocol;
     }
     this.error = "";
     if (action === "configure") this.savingRoutes = true;
     if (!await this.manager.action(action, command, settings)) this.savingRoutes = false;
-  }
-
-  usesCarrier(protocol) {
-    return !protocol.startsWith("masque") && this.$("warp-use-carrier").checked;
   }
 
   render() {
@@ -720,6 +709,9 @@ class WarpPanel {
     const protocol = this.$("warp-protocol").value;
     const account = protocol.startsWith("masque") ? state.masque_account : state.wireguard_account;
     const accountName = protocol.startsWith("masque") ? "MASQUE" : "WireGuard и AmneziaWG";
+    this.text("warp-mode-note", protocol.startsWith("masque")
+      ? "R2O сам зарегистрирует аккаунт и найдёт узел MASQUE."
+      : "R2O сам подбирает узел и использует MASQUE, если прямой путь недоступен.");
     this.text("warp-account-status", account ? "Регистрация есть · " + accountName : "Нужна регистрация · " + accountName);
     this.$("warp-register").hidden = !!account;
     this.$("warp-register").disabled = !!blocked;
@@ -729,20 +721,16 @@ class WarpPanel {
     this.$("warp-enable-account").disabled = !!blocked;
     this.$("warp-revoke").hidden = !account;
     this.$("warp-revoke").disabled = !!blocked;
-    this.$("warp-scan").disabled = !!blocked || !account;
-    this.$("warp-scan").hidden = state.operation === "scan";
+    const scanning = state.operation === "scan" || busy === "scan";
+    const live = state.operation === "connect";
+    const canScan = controls && (!active || live);
+    this.$("warp-scan").disabled = !canScan;
+    this.$("warp-scan").hidden = scanning;
+    this.$("warp-scan").textContent = live ? "Отключить и найти узлы" : "Найти узлы";
     this.$("warp-cancel").hidden = state.operation !== "scan";
     this.$("warp-cancel").disabled = !state.controls || busy === "stop";
-    this.$("warp-speed-test").disabled = !!blocked || !account;
-    const carrier = this.usesCarrier(protocol);
-    this.$("warp-carrier").hidden = protocol.startsWith("masque");
-    this.$("warp-register-carrier").hidden = !!state.masque_account;
-    this.$("warp-register-carrier").disabled = !!blocked;
-    const inner = this.$("warp-inner-endpoint");
-    const outer = this.$("warp-outer-endpoint");
-    inner.disabled = outer.disabled = !carrier || !!blocked;
-    this.$("warp-connect").disabled = !!blocked || !account || this.routesDirty
-      || (carrier && !(state.masque_account && inner.value.trim() && outer.value.trim()));
+    this.$("warp-speed-test").disabled = !canScan;
+    this.$("warp-connect").disabled = !!blocked || this.routesDirty;
     this.$("warp-connect").hidden = state.operation === "connect" || !!state.starting;
     this.$("warp-stop").hidden = state.operation !== "connect" && !state.starting;
     this.$("warp-stop").disabled = !controls || state.operation !== "connect";
@@ -819,7 +807,8 @@ class WarpPanel {
         } else title.textContent = "Автоматически";
         const meta = create(this.doc, "span", row
           ? [row.endpoint.address, delay(row.https_ms), finite(row.speed_bps) ? rate(row.speed_bps) : ""].filter(Boolean).join(" · ")
-          : "По результатам проверки");
+          : "Прямое подключение или через MASQUE");
+        if (row?.via_masque) meta.append(" · Через MASQUE");
         meta.className = "warp-node-choice-meta";
         copy.append(title, meta);
         label.append(radio, copy);
@@ -854,7 +843,9 @@ class WarpPanel {
     const rows = Array.isArray(scan?.rows) ? scan.rows.filter(row => row?.endpoint?.address) : [];
     let note = "Готово к запуску.";
     if (scanning) {
-      note = phase === "scanning" ? "Проверяем рукопожатие и HTTPS внутри туннеля…"
+      note = state.operation === "connect" ? "Останавливаем активный туннель…"
+        : phase === "carrier" ? "Проверяем узлы через MASQUE…"
+        : phase === "scanning" ? "Проверяем рукопожатие и HTTPS внутри туннеля…"
         : phase === "speed" ? "Измеряем скорость подтверждённых узлов…" : "Запускаем проверку…";
     } else if (phase === "complete") note = "Поиск завершён.";
     else if (scan) note = "Поиск прерван. Показаны собранные результаты.";
@@ -892,6 +883,7 @@ class WarpPanel {
       first.scope = "row";
       const mark = create(this.doc, "span", outcomes[row.outcome] || "—");
       mark.className = "warp-outcome";
+      if (row.via_masque) mark.append(" · Через MASQUE");
       mark.dataset.tone = row.outcome === "confirmed" ? "ok" : row.outcome === "unstable" ? "warn" : "idle";
       const status = create(this.doc, "td");
       status.append(mark);
@@ -942,7 +934,7 @@ class WarpPanel {
     this.$("warp-lamp").dataset.tone = phase === "ready" ? "ok" : live ? "warn" : "idle";
     if (this.app.screen !== "warp") return;
     const transport = live && tunnel.protocol ? " " + (labels[tunnel.protocol] || tunnel.protocol) : "";
-    const carrier = live && tunnel.via_masque ? " · через MASQUE " + tunnel.via_masque : "";
+    const carrier = live && tunnel.via_masque ? " через MASQUE." : "";
     this.text("warp-tunnel-note", (notes[phase] || "") + transport + carrier);
     this.text("warp-active-endpoint", tunnel.endpoint || "—");
     const locationKey = JSON.stringify([tunnel.region, tunnel.node_country, tunnel.node]);

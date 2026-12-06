@@ -128,6 +128,15 @@ fn run() -> io::Result<()> {
         _ => {}
     }
     state::prepare(&dir)?;
+    if let (Some("scan"), [protocol, "--auto", "--replace", rest @ ..]) =
+        (command.to_str(), options.as_slice())
+    {
+        Protocol::parse(protocol)?;
+        if !matches!(rest, [] | ["--speed"]) {
+            return Err(usage());
+        }
+        operation::stop(&dir)?;
+    }
     let _lock = state::lock(&dir)?;
     match (command.to_str(), options.as_slice()) {
         (Some("register"), []) => Account::register(&dir),
@@ -141,6 +150,32 @@ fn run() -> io::Result<()> {
         },
         (Some("scan"), [protocol, options @ ..]) => {
             let protocol = Protocol::parse(protocol)?;
+            #[cfg(target_os = "linux")]
+            if let Some(options) = options.strip_prefix(&["--auto"]) {
+                let options = options.strip_prefix(&["--replace"]).unwrap_or(options);
+                let speed = match options {
+                    [] => false,
+                    ["--speed"] => true,
+                    _ => return Err(usage()),
+                };
+                let operation = operation::Operation::start(&dir, "scan")?;
+                let account = transport::Account::load_or_register(&dir, protocol)?;
+                let quick = protocol.masque().is_none();
+                let started = std::time::Instant::now();
+                if !scan::run(&dir, protocol, speed, None, quick, &operation)?
+                    && !operation.stopped()
+                    && quick
+                {
+                    return scan::find_carrier(
+                        &dir,
+                        &account,
+                        protocol,
+                        &operation,
+                        Some((speed, started)),
+                    );
+                }
+                return Ok(());
+            }
             let (target, speed) = match options {
                 [] => (None, false),
                 ["--speed"] => (None, true),
@@ -153,7 +188,7 @@ fn run() -> io::Result<()> {
                 _ => return Err(usage()),
             };
             let operation = operation::Operation::start(&dir, "scan")?;
-            scan::run(&dir, protocol, speed, target, &operation)
+            scan::run(&dir, protocol, speed, target, false, &operation).map(|_| ())
         }
         (Some("configure"), []) => {
             let mut bytes = Vec::new();
@@ -168,6 +203,8 @@ fn run() -> io::Result<()> {
         #[cfg(target_os = "linux")]
         (Some("connect"), [protocol, options @ ..]) => {
             let protocol = Protocol::parse(protocol)?;
+            let automatic = options.first() == Some(&"--auto");
+            let options = options.strip_prefix(&["--auto"]).unwrap_or(options);
             let parse_endpoint = |value: &str, protocol| -> io::Result<SocketAddr> {
                 let address = value
                     .parse()
@@ -179,7 +216,7 @@ fn run() -> io::Result<()> {
                 [] => (None, None),
                 ["--endpoint", endpoint] => (Some(parse_endpoint(endpoint, protocol)?), None),
                 ["--endpoint", endpoint, "--via-masque", carrier]
-                    if protocol.masque().is_none() =>
+                    if !automatic && protocol.masque().is_none() =>
                 {
                     let endpoint = parse_endpoint(endpoint, protocol)?;
                     if !endpoint.is_ipv4() {
@@ -191,7 +228,7 @@ fn run() -> io::Result<()> {
                 _ => return Err(usage()),
             };
             let operation = operation::Operation::start(&dir, "connect")?;
-            connect::run(&dir, protocol, preferred, carrier, &operation)
+            connect::run(&dir, protocol, preferred, carrier, automatic, &operation)
         }
         #[cfg(not(target_os = "linux"))]
         (Some("connect"), [_]) => Err(io::Error::new(

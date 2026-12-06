@@ -43,7 +43,11 @@
 .warp-account, .warp-card {
   padding: clamp(14px, 2vw, 21px); margin-block-end: 12px;
 }
-.warp-account .warp-settings { margin-inline-start: auto; }
+.warp-account-details { color: var(--ink-2); font-size: .82rem; }
+.warp-account-details[open] { flex-basis: 100%; }
+.warp-account-details summary { cursor: pointer; }
+.warp-account-details .warp-settings,
+.warp-account-details .warp-actions { margin-block-start: 8px; }
 .warp-overview-grid, .warp-game-grid { display: grid; gap: 0 12px; }
 .warp-overview-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr)); }
 .warp-game-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
@@ -112,10 +116,6 @@
   margin: 5px 0 0; color: var(--ink); font: 600 .9rem var(--mono);
   overflow-wrap: anywhere;
 }
-.warp-carrier { margin-block-start: 12px; color: var(--ink-2); font-size: .82rem; }
-.warp-carrier summary { cursor: pointer; padding-block: 4px; }
-.warp-carrier-addresses { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 8px; }
-.warp-carrier-addresses label { display: grid; gap: 4px; }
 .warp-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .warp-bars { --warp-meter: var(--acc); margin: 12px 0 0; padding: 0; list-style: none; }
 .warp-bars li { margin-block-start: 8px; color: var(--ink-2); font: .76rem var(--mono); }
@@ -183,7 +183,6 @@
   .warp-chart-grid, .warp-routing-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .warp-routing-grid { gap: 10px; }
   .warp-account, .warp-card-head { align-items: flex-start; }
-  .warp-account .warp-settings { margin-inline-start: 0; }
   .warp-table { max-block-size: 440px; }
 }
 
@@ -206,6 +205,10 @@
 .warp-game-entry:hover, .warp-game-entry:focus-within { border-color: var(--warp-line); }
 .warp-game-entry .warp-card-head { flex-wrap: wrap; }
 .warp-game-label { display: inline-flex; gap: 9px; align-items: center; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+.warp-game-entry[data-mac] .warp-game-label {
+  display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 4px 9px; flex-basis: 100%;
+}
+.warp-game-entry[data-mac] .warp-game-tag { grid-column: 2; }
 .warp-game-icon { width: 20px; height: 20px; flex: none; stroke: var(--acc); stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; fill: none; }
 .warp-game-tag { color: var(--ink-2); font: .76rem var(--mono); overflow-wrap: anywhere; }
 .warp-game-entry details { width: 100%; }
