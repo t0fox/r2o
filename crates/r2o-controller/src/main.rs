@@ -10437,7 +10437,14 @@ impl R2oFamilyRecoveryWorker {
         client_hello: Option<Vec<u8>>,
         mode: R2oFamilyRecoveryMode,
     ) -> bool {
-        if r2o_is_ech_shape(target.shape) && client_hello.is_none() {
+        if r2o_is_ech_shape(target.shape)
+            && (client_hello.is_none()
+                || target.address_key().is_none()
+                    && !matches!(mode, R2oFamilyRecoveryMode::RtcRecheck(_))
+                    && matches!(r2o_dns_tcp_trial_for_target(&target), Ok(None)))
+        {
+            // Временная семейная HTTPS-проба умеет только повторить ClientHello
+            // с ECH. Полную проверку с совместимой конфигурацией ведёт Discovery.
             candidates.retain(|candidate| candidate.group_plan);
         }
         if matches!(mode, R2oFamilyRecoveryMode::RtcRecheck(_)) {
@@ -66100,6 +66107,41 @@ mod tests {
         assert_eq!(candidate["attempts"], 2);
         assert_eq!(candidate["candidate"], "abababababababababababababababab");
         assert!(candidate.get("verified").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_recovery_leaves_named_ech_without_application_probe_to_discovery() {
+        use super::{R2oFamilyRecoveryCandidate, R2oFamilyRecoveryMode as Mode};
+
+        let target = DiscoveryTarget {
+            host: "edge.example".into(),
+            endpoint: "192.0.2.10:443".into(),
+            family: 4,
+            shape: SHAPE_ECH_TCP,
+            tcp_profile: 0,
+        };
+        let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+        let (commands, requests) = std::sync::mpsc::sync_channel(1);
+        let mut worker = super::R2oFamilyRecoveryWorker::new(gate, commands, Some(0), None);
+        for mode in [Mode::Discovery, Mode::PlannedSilence] {
+            assert!(!worker.queue_task(
+                target.clone(),
+                vec![R2oFamilyRecoveryCandidate {
+                    prepared: None,
+                    plan_id: [0x42; 16],
+                    plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
+                    group_plan: false,
+                    probe_path: "/".into(),
+                }],
+                None,
+                false,
+                Some(r2o_test_tls_ech_client_hello()),
+                mode,
+            ));
+        }
+        assert!(worker.active.is_empty());
+        assert!(requests.try_recv().is_err());
     }
 
     #[cfg(unix)]
