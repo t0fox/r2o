@@ -1939,7 +1939,9 @@ pub fn bind_confirmed(
     if selected.created == 0 {
         selected.created = at;
     }
-    if let Some(observed) = fingerprint {
+    // Успех переиспользованного плана подтверждает новую привязку.
+    // Приметы исходной коробки меняются только по её собственному замеру.
+    if let Some(observed) = fingerprint.filter(|_| input != R2O_INPUT_TRANSFER) {
         if selected.fingerprint.signals.is_empty() {
             if !observed.signals.is_empty() {
                 selected.fingerprint = observed.clone();
@@ -4644,6 +4646,63 @@ mod tests {
         assert_eq!(ambiguous.boxes[1].plans.len(), 0);
         assert_eq!(ambiguous.boxes[2].fingerprint.signals[0].volume, 19);
         assert_eq!(ambiguous.boxes[2].plans.len(), 1);
+    }
+
+    #[test]
+    fn transferred_plan_does_not_assign_the_new_targets_fingerprint_to_its_box() {
+        use crate::catalog::{BoxRecord, Fingerprint, Plan, Signal};
+
+        let target = DiscoveryTarget {
+            host: "other.example.com".into(),
+            endpoint: "192.0.2.10:443".into(),
+            family: 4,
+            shape: r2o_core::control::SHAPE_MODERN,
+            tcp_profile: 0,
+        };
+        let observed = Fingerprint {
+            method: 2,
+            signals: vec![Signal {
+                kind: "rst".into(),
+                ttl: 59,
+                seen: 1,
+                ..Signal::default()
+            }],
+        };
+        let plan_id = "aa".repeat(16);
+        let plan_text =
+            format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +8\n");
+        let mut catalog = crate::catalog::Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-old".into(),
+                plans: vec![Plan {
+                    id: plan_id.clone().into(),
+                    proto: "tls".into(),
+                    text: plan_text.clone(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..crate::catalog::Catalog::default()
+        };
+        let saved = super::add_measured_binding_with_fingerprint_in_box_without_group(
+            &mut catalog,
+            &target,
+            &plan_text,
+            100,
+            super::R2O_INPUT_TRANSFER,
+            Some(&observed),
+            Some("box-old"),
+        )
+        .unwrap();
+        assert_eq!(saved, plan_id);
+        assert_eq!(catalog.boxes.len(), 1);
+        let record = &catalog.boxes[0];
+        assert!(record.fingerprint.signals.is_empty());
+        assert_eq!(record.plans[0].successes, 1);
+        let binding = record.bindings.iter().next().unwrap();
+        assert_eq!(binding.target, target.host.as_str());
+        assert_eq!(binding.input, super::R2O_INPUT_TRANSFER);
     }
 
     #[test]
