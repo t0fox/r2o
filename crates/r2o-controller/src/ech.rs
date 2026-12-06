@@ -480,8 +480,8 @@ fn r2o_ech_parse_https_reply(
             .map(|ttl| R2oEchDnsAnswer::NoConfig { ttl })
             .ok_or_else(|| "отсутствие HTTPS RR не подтверждено записью SOA".into());
     }
-    let mut no_ech_ttl = None::<Duration>;
-    let mut ambiguous = false;
+    let mut names = Vec::new();
+    let mut services = Vec::new();
     for _ in 0..answers {
         let (owner, next) = r2o_ech_dns_name(reply, cursor)?;
         cursor = next;
@@ -502,14 +502,46 @@ fn r2o_ech_parse_https_reply(
             .into(),
         );
         cursor += 10;
-        if record_type != 65 || class != 1 || owner != expected_name {
-            ambiguous |= owner == expected_name && class == 1 && record_type == 5;
-            cursor = record_end;
+        match (record_type, class) {
+            (5, 1) => {
+                let (alias, end) = r2o_ech_dns_name(reply, cursor)?;
+                if alias.is_empty() || end != record_end {
+                    return Err("некорректная запись CNAME в ответе HTTPS".into());
+                }
+                names.push((owner, alias, ttl));
+            }
+            (65, 1) => services.push((owner, ttl, cursor..record_end)),
+            _ => {}
+        }
+        cursor = record_end;
+    }
+    let mut owner = expected_name.as_str();
+    let mut alias_ttl = Duration::MAX;
+    let mut hops = 0;
+    while let Some((_, alias, ttl)) = names.iter().find(|(name, _, _)| name == owner) {
+        hops += 1;
+        if hops > names.len()
+            || names
+                .iter()
+                .any(|(name, other, _)| name == owner && other != alias)
+            || services.iter().any(|(name, _, _)| name == owner)
+        {
+            return Err("противоречивая цепочка CNAME в ответе HTTPS".into());
+        }
+        alias_ttl = alias_ttl.min(*ttl);
+        owner = alias;
+    }
+    let mut no_ech_ttl = None::<Duration>;
+    let mut ambiguous = false;
+    for (name, ttl, data) in services {
+        if name != owner {
             continue;
         }
-        if data_length < 3 || r2o_ech_u16(reply, cursor)? == 0 {
+        let record_end = data.end;
+        let mut cursor = data.start;
+        let ttl = ttl.min(alias_ttl);
+        if data.len() < 3 || r2o_ech_u16(reply, cursor)? == 0 {
             ambiguous = true;
-            cursor = record_end;
             continue;
         }
         cursor += 2;
@@ -518,9 +550,8 @@ fn r2o_ech_parse_https_reply(
         if cursor > record_end {
             return Err("имя цели HTTPS выходит за границы записи".into());
         }
-        if !target.is_empty() && target != expected_name {
+        if !target.is_empty() && target != owner {
             ambiguous = true;
-            cursor = record_end;
             continue;
         }
         let mut last_key = None;
@@ -1011,6 +1042,54 @@ mod tests {
         );
         without_ech[rr_start + 13] = 0;
         assert!(r2o_ech_parse_https_reply(name, id, &without_ech).is_err());
+    }
+
+    #[test]
+    fn https_ответ_учитывает_cname_и_его_ttl() {
+        let name = "edge.example";
+        let id = [1, 2];
+        let query = r2o_ech_https_query(name, id).unwrap();
+        let canonical = b"\x05cache\x07example\0";
+        let record = |owner: &[u8], kind: u16, ttl: u32, data: &[u8]| {
+            let mut bytes = owner.to_vec();
+            bytes.extend_from_slice(&kind.to_be_bytes());
+            bytes.extend_from_slice(&1_u16.to_be_bytes());
+            bytes.extend_from_slice(&ttl.to_be_bytes());
+            bytes.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(data);
+            bytes
+        };
+        let reply = |service: &[u8], alias: &[u8]| {
+            let mut bytes = query.clone();
+            bytes[2..4].copy_from_slice(&[0x81, 0x80]);
+            bytes[6..8].copy_from_slice(&2_u16.to_be_bytes());
+            bytes.extend(record(canonical, 65, 120, service));
+            bytes.extend(record(&[0xc0, 0x0c], 5, 30, alias));
+            bytes
+        };
+        assert_eq!(
+            r2o_ech_parse_https_reply(name, id, &reply(&[0, 1, 0], canonical)),
+            Ok(R2oEchDnsAnswer::NoConfig {
+                ttl: Duration::from_secs(30),
+            })
+        );
+        assert!(r2o_ech_parse_https_reply(name, id, &reply(&[0, 1, 0], &[0xc0, 0x0c])).is_err());
+        assert!(
+            r2o_ech_parse_https_reply(name, id, &reply(&[0, 1, 0], b"\x05other\x07example\0"))
+                .is_err()
+        );
+
+        let config = r2o_hex(CONFIG_HEX);
+        let mut service = vec![0, 1, 0, 0, 5];
+        service.extend_from_slice(&(config.len() as u16).to_be_bytes());
+        service.extend_from_slice(&config);
+        let R2oEchDnsAnswer::Config { config, ttl } =
+            r2o_ech_parse_https_reply(name, id, &reply(&service, canonical)).unwrap()
+        else {
+            panic!("ожидалась ECH-конфигурация канонического имени");
+        };
+        assert_eq!(config.origin_name, name);
+        assert_eq!(ttl, Duration::from_secs(30));
     }
 
     #[test]

@@ -1847,7 +1847,7 @@ pub fn verify_direct_https_stream_with_grease(
         crate::r2o_tls::r2o_tls_ech_mode_connection(
             &options.name,
             crate::ech::r2o_ech_grease_mode()?,
-            None,
+            options.wire_len,
             roots,
             None,
         )?

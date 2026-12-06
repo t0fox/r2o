@@ -2451,7 +2451,7 @@ impl NamePlans {
                     return None;
                 }
                 if self.has_initial_tcp
-                    && tcp_order_shape(initial_shape)
+                    && initial_tcp_shape(initial_shape)
                     && let Some(PlanSource::Named(plan)) =
                         self.find_named_entry(self.plans.for_name(&key), view.family, initial_shape)
                 {
@@ -2740,7 +2740,10 @@ impl NamePlans {
                                             self.direct_initial.0[index].1 > Instant::now()
                                         })
                                 })
-                                || (self.has_initial_tcp && streams(key))
+                                || (self.has_initial_tcp
+                                    && self.any_named_plan(&key, family, |entry| {
+                                        initial_tcp_shape(entry.scope.shape())
+                                    }))
                         })
             })
         {
@@ -3076,7 +3079,7 @@ impl NamePlans {
         let initial = control::initial_tcp_plan_endpoint(name);
         if initial.is_some_and(|endpoint| {
             dns_scope
-                || !tcp_order_shape(shape)
+                || !initial_tcp_shape(shape)
                 || endpoint.is_ipv4() != (family == 4)
                 || plan.transport != 6
                 || plan.proto != 1
@@ -5044,9 +5047,8 @@ fn canonical_plan_name_view<'a>(
 ) -> Option<&'a str> {
     if bytes.starts_with(b"@") {
         if (shape == SHAPE_VOICE && bytes == b"@discord-voice")
-            || (tcp_order_shape(shape)
-                && (control::tcp_order_plan_endpoint(bytes).is_some()
-                    || control::initial_tcp_plan_endpoint(bytes).is_some()))
+            || (tcp_order_shape(shape) && control::tcp_order_plan_endpoint(bytes).is_some())
+            || (initial_tcp_shape(shape) && control::initial_tcp_plan_endpoint(bytes).is_some())
         {
             std::str::from_utf8(bytes).ok()
         } else {
@@ -5060,6 +5062,10 @@ fn canonical_plan_name_view<'a>(
 fn tcp_order_shape(shape: u8) -> bool {
     is_tcp_context_shape(shape)
         && matches!(r2o_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
+}
+
+fn initial_tcp_shape(shape: u8) -> bool {
+    tcp_order_shape(shape) || matches!(shape, control::SHAPE_ECH_NO_TS | control::SHAPE_ECH_TS)
 }
 
 fn dns_bound_name(name: &[u8], family: u8, shape: u8) -> Option<String> {
@@ -10557,6 +10563,44 @@ mod tests {
                 .ok
         );
         assert!(plans.select(&ipv6).is_none());
+    }
+
+    #[test]
+    fn initial_ech_binding_matches_only_measured_endpoint_and_tcp_profile() {
+        let host = "example.test";
+        let endpoint = "198.51.100.2:443".parse().unwrap();
+        let key = control::initial_tcp_plan_key(endpoint, host.as_bytes()).unwrap();
+        let mut plans = NamePlans::default();
+        let id = [0x67; 16];
+        assert!(
+            plans
+                .handle(&set_name_shape(&key, control::SHAPE_ECH_TS, id))
+                .ok
+        );
+        let packet = tcp_tls_packet_with_ech(host, true);
+        let select = |packet: &[u8], timestamps| {
+            plans
+                .select_with_flow_context(
+                    packet,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    None,
+                    Some(timestamps),
+                )
+                .map(|selected| selected.plan().id)
+        };
+        assert_eq!(select(&packet, true), Some(id));
+        assert_eq!(select(&packet, false), None);
+        assert_eq!(select(&tcp_tls_packet(host), true), None);
+        let mut other = packet.clone();
+        other[19] = 3;
+        assert_eq!(select(&other, true), None);
+        other[19] = 2;
+        other[22..24].copy_from_slice(&8443_u16.to_be_bytes());
+        assert_eq!(select(&other, true), None);
     }
 
     #[test]
