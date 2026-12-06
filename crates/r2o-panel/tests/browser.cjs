@@ -506,7 +506,7 @@ esac
   await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
     "локальный атлас стран загрузился");
   assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr:first-child .warp-flag').length"), 2);
-  assert.equal(await evaluate("getComputedStyle(document.querySelector('#warp-rows tr:first-child td:nth-child(2) .warp-flag')).backgroundPosition"), "-180px -150px");
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('#warp-rows tr:first-child td:nth-of-type(2) .warp-flag')).backgroundPosition"), "-180px -150px");
   assert.equal(await evaluate("document.querySelector('.warp-toolbar').nextElementSibling.id"), "warp-node-picker");
   await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = 'германия'; search.dispatchEvent(new Event('input'));})()");
   const choices = "#warp-node-choices input[type=radio]";
