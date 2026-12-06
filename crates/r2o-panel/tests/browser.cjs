@@ -1129,7 +1129,7 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#now').hidden"), "возврат к обзору");
   assert.equal(await evaluate("document.title.includes('R2O')"), true, "заголовок страницы панели");
   assert.equal(await evaluate("document.querySelector('#r2o-settings') === null && ![...document.querySelectorAll('.index a')].some((link) => link.hash === '#r2o-settings')"), true, "в панели нет отдельного раздела настроек, которого нет в d2o");
-  assert.equal(await evaluate("document.querySelectorAll('#app > section').length"), 5, "карточки DNS остаются внутри обзора");
+  assert.equal(await evaluate("document.querySelector('#dns-protection')?.closest('[data-screen]')?.id"), "now", "карточки DNS остаются внутри обзора");
   assert.equal(await evaluate("[...document.querySelectorAll('#app > section')].filter((section) => !section.hidden).length"), 1, "одновременно открыт ровно один экран");
   assert.equal(await evaluate("document.querySelector('#now').hidden === false"), true, "панель открывается на обзоре");
   assert.equal(await evaluate("!!document.querySelector('#overview-metrics .metric-card')"), true, "обзор содержит быстрые переходы к разделам");
