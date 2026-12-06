@@ -10434,6 +10434,31 @@ mod tests {
             select_initial(&plans, &without_timestamp, true),
             Some([0x61; 16]),
         );
+        let executed = plans
+            .select_with_flow_context(
+                &without_timestamp,
+                None,
+                None,
+                false,
+                false,
+                None,
+                None,
+                Some(true),
+            )
+            .unwrap();
+        let applied = plans
+            .applied_event_for_plan(&without_timestamp, 7, executed)
+            .unwrap();
+        assert_eq!(applied.plan_id, [0x61; 16]);
+        assert_eq!(applied.execution_id, 7);
+        assert!(applied.binding.is_known());
+        assert_eq!(applied.binding.shape, SHAPE_MODERN_TS);
+        assert!(!applied.binding.temporary);
+        assert!(
+            plans
+                .applied_event_for_packet(&without_timestamp, 7)
+                .is_none()
+        );
         assert_eq!(select_initial(&plans, &packet, false), None);
         let endpoint6: std::net::SocketAddr = "[2001:db8::2]:443".parse().unwrap();
         let mut ipv6 = vec![0; 40];

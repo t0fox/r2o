@@ -4542,6 +4542,13 @@ mod app {
                                     selected?,
                                 );
                             }
+                            if let Some(selected) = tcp_selected_plan {
+                                return name_plans.applied_event_for_plan(
+                                    bytes,
+                                    execution_id,
+                                    selected,
+                                );
+                            }
                             name_plans.applied_event_for_packet_at_hook_probe(
                                 bytes,
                                 execution_id,
