@@ -1077,13 +1077,14 @@ telegram_ready() {
 }
 
 export_telegram_config() {
+    TG_DEFAULT_DOMAINS=${TG_DEFAULT_DOMAINS-true}
     for variable in TG_CA_BUNDLE TG_DC_MAP_REFRESH_SECS TG_HOST TG_MAX_CONNECTIONS \
         TG_VERBOSE TG_QUIET TG_LOG_FILE TG_CF_DOMAIN TG_CF_WORKER_DOMAIN TG_CF_BALANCE \
         TG_CF_TRANSPORT TG_CF_IP TG_DIRECT_WSS TG_WS_ROUTING TG_WS_HEDGE_DELAY_MS TG_WS_HEDGE_LIMIT \
         TG_WS_CONNECT_TIMEOUT TG_WS_FAIL_PROBE_TIMEOUT TG_WS_FAIL_COOLDOWN \
         TG_WS_REDIRECT_COOLDOWN TG_IP_FAIL_COOLDOWN TG_HANDSHAKE_TIMEOUT \
         TG_TCP_FALLBACK_TIMEOUT TG_CF_CONNECT_TIMEOUT TG_CF_FAIL_COOLDOWN \
-        TG_DEFAULT_DOMAINS; do
+        TG_DEFAULT_DOMAINS TG_CF_PROXY_MODE; do
         eval "is_set=\${$variable+x}"
         # shellcheck disable=SC2154 # eval above sets this indirectly
         if [ "$is_set" = x ]; then
@@ -1170,8 +1171,7 @@ telegram_start_locked() {
         --transparent-cidrs "$(tg_cidrs_csv)" \
         --health-file "$RUNTIME/r2o-telegram.health" \
         --dc-map-path "$STATE/telegram-dc-map.json" \
-        --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv" \
-        --default-domains || {
+        --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv" || {
         write_telegram_status error
         return 1
     }
@@ -1248,7 +1248,7 @@ telegram_disable() {
 
 telegram_restart() {
     telegram_lock || return 1
-    if telegram_ready; then
+    if [ "${1:-}" != settings ] && telegram_ready; then
         telegram_apply_firewall
         result=$?
     else
@@ -1544,6 +1544,7 @@ case "${1:-}" in
     telegram-disable) telegram_disable ;;
     telegram-restart) telegram_restart ;;
     telegram-check) telegram_check ;;
+    telegram-cf-proxy-apply) telegram_restart settings ;;
     telegram-check-extended) telegram_check extended ;;
     telegram-reapply) telegram_reapply ;;
     meta-protection-on) meta_protection_enable ;;

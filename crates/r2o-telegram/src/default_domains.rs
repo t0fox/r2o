@@ -109,12 +109,9 @@ fn parse_domain_list(text: &str) -> Vec<String> {
     parse_remote_domains(text).unwrap_or_default()
 }
 
-/// C `normalize_domain`: lower-case, обрезать точки, проверить labels/TLD.
-pub(crate) fn normalize_domain(domain: &str) -> Option<String> {
-    let lowered = domain.trim().to_ascii_lowercase();
-    let trimmed = lowered.trim_end_matches('.');
-    valid_domain(trimmed).then(|| trimmed.to_string())
-}
+pub(crate) use r2o_core::telegram_cf::{
+    normalize_proxy_domain as normalize_domain, valid_proxy_domain as valid_domain,
+};
 
 pub(crate) fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -123,28 +120,6 @@ pub(crate) fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
         .filter_map(|domain| normalize_domain(domain))
         .filter(|domain| seen.insert(domain.clone()))
         .collect()
-}
-
-pub(crate) fn valid_domain(domain: &str) -> bool {
-    if domain.is_empty() || domain.len() > 253 {
-        return false;
-    }
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    if labels.iter().any(|label| {
-        label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    }) {
-        return false;
-    }
-    labels
-        .last()
-        .is_some_and(|tld| tld.len() >= 2 && tld.chars().any(|c| c.is_ascii_alphabetic()))
 }
 
 pub(crate) fn fallback_domains() -> Vec<String> {

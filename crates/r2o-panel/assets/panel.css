@@ -2175,6 +2175,49 @@ main { min-width: 0; }
 .tg-worker-footer { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
 .tg-worker-footer .btn { margin-top: 0; }
 
+.tg-settings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.tg-setting-card {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface);
+}
+.tg-setting-card h4 { font-size: .82rem; }
+.tg-setting-status { grid-column: 1; color: var(--ink-2); font-size: .72rem; overflow-wrap: anywhere; }
+.tg-setting-actions { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+.tg-diagnostic-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 10px; }
+.tg-diagnostic-actions:empty { display: none; }
+.tg-proxy-dialog { max-height: 88dvh; overflow-y: auto; }
+.tg-proxy-form { display: grid; gap: 8px; }
+.tg-proxy-form h3 { margin-top: 4px; font-size: .82rem; }
+.tg-proxy-form .tg-worker-field { margin: 0; }
+.tg-proxy-form :is(input, select) {
+  min-width: 0; width: 100%; min-height: 38px; padding: 6px 9px;
+  border: 1px solid var(--line); border-radius: 7px; color: var(--ink); background: var(--bg);
+  font: inherit;
+}
+.tg-proxy-list { display: grid; gap: 5px; list-style: none; }
+.tg-proxy-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 8px; padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 7px;
+  background: var(--surface); font-size: .75rem;
+}
+.tg-proxy-domain { overflow-wrap: anywhere; }
+.tg-proxy-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tg-proxy-dialog .btn { margin: 0; }
+.tg-proxy-result { min-height: 1.2em; color: var(--ink-2); font-size: .76rem; overflow-wrap: anywhere; }
+.tg-proxy-result[data-tone="bad"] { color: var(--bad); }
+.tg-proxy-result[data-tone="ok"] { color: var(--ok); }
+
+@media (max-width: 680px) {
+  .tg-settings { grid-template-columns: minmax(0, 1fr); }
+  .tg-proxy-dialog { padding: 12px; }
+  .tg-proxy-form :is(input, select) { font-size: 1rem; }
+  .tg-proxy-row-actions { justify-content: flex-end; }
+  .tg-settings .btn, .tg-proxy-dialog .btn { min-height: 44px; }
+}
+@media (max-width: 420px) {
+  .tg-proxy-row:has(input) { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* ─── Обновления ─── */
 
 .upd { display: flex; flex-direction: column; gap: 10px; }

@@ -1222,7 +1222,7 @@ pub(crate) async fn serve_with_runtime(
         let (mut stream, _) = listener.accept().await.map_err(|error| error.to_string())?;
         let mut request = Vec::with_capacity(9);
         let read = tokio::time::timeout(Duration::from_millis(1250), async {
-            while request.len() < 32 {
+            while request.len() < r2o_core::telegram_cf::PROXY_CHECK_REQUEST.len() + 254 {
                 let mut byte = [0u8; 1];
                 match stream.read(&mut byte).await {
                     Ok(0) => break,
@@ -1243,7 +1243,12 @@ pub(crate) async fn serve_with_runtime(
         .await;
         let request = read.unwrap_or_default();
         let extended = request == b"check-extended\n";
-        if (extended || request == b"check\n")
+        let domain = std::str::from_utf8(&request)
+            .ok()
+            .and_then(|request| request.strip_prefix(r2o_core::telegram_cf::PROXY_CHECK_REQUEST))
+            .and_then(|domain| domain.strip_suffix('\n'))
+            .and_then(r2o_core::telegram_cf::normalize_proxy_domain);
+        if (extended || request == b"check\n" || domain.is_some())
             && let Some(runtime) = runtime.as_ref()
         {
             while checks.try_join_next().is_some() {}
@@ -1251,14 +1256,22 @@ pub(crate) async fn serve_with_runtime(
                 let runtime = Arc::clone(runtime);
                 let progress_path = progress_path.clone();
                 checks.spawn(async move {
-                    let report = crate::diagnostics::run_with_runtime(
-                        &runtime,
-                        direct_wss,
-                        extended,
-                        progress_path.as_deref(),
-                    )
-                    .await;
-                    if let Ok(response) = serde_json::to_vec(&report) {
+                    let response = if let Some(domain) = domain {
+                        serde_json::to_vec(
+                            &crate::diagnostics::check_proxy_domain(&runtime, domain).await,
+                        )
+                    } else {
+                        serde_json::to_vec(
+                            &crate::diagnostics::run_with_runtime(
+                                &runtime,
+                                direct_wss,
+                                extended,
+                                progress_path.as_deref(),
+                            )
+                            .await,
+                        )
+                    };
+                    if let Ok(response) = response {
                         write_socket_response(&mut stream, &response).await;
                     }
                 });

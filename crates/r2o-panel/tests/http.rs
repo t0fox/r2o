@@ -1044,6 +1044,132 @@ fn status_accepts_only_complete_telegram_diagnostics() {
 
 #[cfg(unix)]
 #[test]
+fn cf_proxy_modes_keep_saved_domains_and_worker_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.config_path = temp.file("config");
+    config.service_path = temp.file("service.sh");
+    config.control_enabled = true;
+    fs::write(&config.config_path,
+        "MODE=apply\nTG_CF_DOMAIN=Proxy.Example,proxy.example.\nTG_DEFAULT_DOMAINS=false\nTG_CF_WORKER_DOMAIN=worker.example\n")
+        .unwrap();
+    fs::write(
+        &config.service_path,
+        "#!/bin/sh\n[ \"$1\" = telegram-cf-proxy-apply ]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config.service_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let get = "GET /api/telegram/cf-proxy HTTP/1.1\r\nHost: router.local\r\n\r\n";
+    let saved = |config: &Config| serde_json::from_str::<Value>(&request(config, get).2).unwrap();
+    assert_eq!(
+        saved(&config),
+        serde_json::json!({"mode":"own","domains":["proxy.example"]})
+    );
+    for mode in ["public", "mixed", "own"] {
+        let body =
+            format!(r#"{{"mode":"{mode}","domains":["Private.Example","private.example."]}}"#);
+        assert_eq!(
+            proxy_post(&config, "/api/telegram/cf-proxy", &body).status,
+            202
+        );
+        let mut restarted = Config::default();
+        restarted.config_path = config.config_path.clone();
+        assert_eq!(
+            saved(&restarted),
+            serde_json::json!({"mode":mode,"domains":["private.example"]})
+        );
+        let contents = fs::read_to_string(&config.config_path).unwrap();
+        assert!(contents.contains("TG_CF_WORKER_DOMAIN=worker.example\n"));
+        assert!(contents.contains("TG_DEFAULT_DOMAINS=false\n"));
+        for _ in 0..200 {
+            let (_, _, status) = request(
+                &config,
+                "GET /api/status HTTP/1.1\r\nHost: router.local\r\n\r\n",
+            );
+            if serde_json::from_str::<Value>(&status).unwrap()["snapshot"]["control_state"]
+                != "running"
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let malformed = r#"{"mode":"own","domains":["https://bad.example/"]}"#;
+    assert_eq!(
+        proxy_post(&config, "/api/telegram/cf-proxy", malformed).status,
+        400
+    );
+    assert_eq!(
+        saved(&config),
+        serde_json::json!({"mode":"own","domains":["private.example"]})
+    );
+    assert_eq!(
+        proxy_post(
+            &config,
+            "/api/telegram/cf-proxy",
+            r#"{"mode":"own","domains":[]}"#
+        )
+        .status,
+        202
+    );
+    assert_eq!(
+        saved(&config),
+        serde_json::json!({"mode":"own","domains":[]})
+    );
+}
+
+#[cfg(unix)]
+fn proxy_post(config: &Config, path: &str, body: &str) -> r2o_panel::server::Response {
+    let raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    handle_request(config, raw.as_bytes())
+}
+
+#[cfg(unix)]
+#[test]
+fn cf_proxy_check_only_accepts_the_requested_domain_result() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.control_enabled = true;
+    config.telegram_stats_path = temp.file("tg.sock");
+    let listener = UnixListener::bind(&config.telegram_stats_path).unwrap();
+    let server = std::thread::spawn(move || {
+        for (domain, answer) in [
+            ("offline.example", "offline.example"),
+            ("other.example", "public.example"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert_eq!(line, format!("check-proxy {domain}\n"));
+            writeln!(stream, "{}", serde_json::json!({
+                "domain":answer, "dc":2,
+                "route":{"transport":"cf-proxy","state":"unavailable","reason":"HTTP 503","mtproto_ms":null}
+            })).unwrap();
+        }
+    });
+    let uri = "/api/telegram/cf-proxy/check";
+    let response = proxy_post(&config, uri, r#"{"domain":"offline.example"}"#);
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["domain"], "offline.example");
+    assert_eq!(body["route"]["reason"], "HTTP 503");
+    assert_eq!(
+        proxy_post(&config, uri, r#"{"domain":"other.example"}"#).status,
+        503
+    );
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn telegram_check_runs_as_an_authenticated_async_service_action() {
     use std::os::unix::fs::PermissionsExt;
 

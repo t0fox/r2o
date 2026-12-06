@@ -190,13 +190,7 @@ pub async fn run_with_listen(
     let runtime = Arc::new(
         Runtime::new(outbound)
             .with_dc_map_path(config.dc_map_path.clone())
-            .with_cf_domain_pool(
-                config.cf_domains.clone(),
-                config.default_domains,
-                config
-                    .dc_map_path
-                    .with_file_name("telegram-cf-domains.json"),
-            )
+            .with_configured_cf_pool(&config)
             .with_cf_ips(config.cf_ips.clone())
             .with_cf_worker_domains(config.cf_worker_domains.clone())
             .with_cf_transport(config.cf_transport)

@@ -77,6 +77,41 @@ pub struct RouteDiagnostic {
     pub sni: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ProxyDomainDiagnostic {
+    domain: String,
+    dc: u32,
+    route: RouteDiagnostic,
+}
+
+pub(crate) async fn check_proxy_domain(runtime: &Runtime, domain: String) -> ProxyDomainDiagnostic {
+    let dc = 2;
+    let host = format!("kws{dc}.{domain}");
+    let mut route = RouteDiagnostic::empty("cf-proxy", Some(host.clone()), None);
+    if runtime.cf_domains().domains.contains(&domain) {
+        let started = std::time::Instant::now();
+        let spec = RouteSpec {
+            dc,
+            transport: "cf-proxy",
+            domain: Some(host),
+            target_ip: None,
+            path: "/apiws".into(),
+            binary_subprotocol: true,
+            is_media: false,
+        };
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, probe_route(runtime, spec)).await {
+            Ok(result) => route = result,
+            Err(_) => route.fail("timeout", "истёк лимит времени проверки домена".into()),
+        }
+        if route.mtproto_ms.is_some() {
+            route.first_response_ms = Some(elapsed_ms(started));
+        }
+    } else {
+        route.fail("config", "домен не входит в активный пул CF Proxy".into());
+    }
+    ProxyDomainDiagnostic { domain, dc, route }
+}
+
 impl DiagnosticReport {
     pub fn has_healthy_route(&self) -> bool {
         self.data_centers.iter().all(|dc| dc.state == "healthy")
@@ -102,13 +137,7 @@ pub async fn run(config: &Config) -> Result<DiagnosticReport, String> {
     }
     let runtime = Runtime::new(config.outbound_connector())
         .with_dc_map_path(config.dc_map_path.clone())
-        .with_cf_domain_pool(
-            config.cf_domains.clone(),
-            config.default_domains,
-            config
-                .dc_map_path
-                .with_file_name("telegram-cf-domains.json"),
-        )
+        .with_configured_cf_pool(config)
         .with_cf_ips(config.cf_ips.clone())
         .with_cf_worker_domains(config.cf_worker_domains.clone())
         .with_cf_transport(config.cf_transport)
@@ -353,14 +382,8 @@ fn route_specs(runtime: &Runtime, direct_wss: bool) -> Vec<TargetRoutes> {
     let pool = runtime.cf_domain_pool();
     let configured = pool.manual_domains();
     let snapshot = pool.snapshot();
-    let defaults;
-    let pool_domains = if pool.enabled() {
-        &snapshot.domains
-    } else {
-        defaults = crate::default_domains::fallback_domains();
-        &defaults
-    };
-    let public: Vec<String> = pool_domains
+    let public: Vec<String> = snapshot
+        .domains
         .iter()
         .filter(|zone| !configured.contains(zone))
         .take(8)
@@ -898,10 +921,10 @@ mod tests {
         RouteDiagnostic, RouteSpec, dc_state, route_failure_state, route_requires_target_ip,
     };
 
-    fn targets(direct: bool) -> Vec<super::TargetRoutes> {
+    fn targets(direct: bool, public: bool) -> Vec<super::TargetRoutes> {
         let runtime = super::Runtime::new(crate::outbound::OutboundConnector::direct())
             .with_cf_worker_domains(vec!["worker.example".into(), "unused.example".into()])
-            .with_cf_domain_pool(vec!["proxy.example".into()], false, Default::default())
+            .with_cf_domain_pool(vec!["proxy.example".into()], public, Default::default())
             .with_cf_transport(super::CfTransportMode::Plain);
         super::route_specs(&runtime, direct)
     }
@@ -920,7 +943,7 @@ mod tests {
     #[tokio::test]
     async fn подтверждённый_worker_пропускает_публичный_резерв_и_следующий_worker() {
         let report = super::check_routes(
-            &targets(false),
+            &targets(false, true),
             false,
             |spec| async move {
                 let domain = spec.domain.as_deref().unwrap();
@@ -951,7 +974,7 @@ mod tests {
     #[tokio::test]
     async fn worker_proxy_и_явно_включённый_direct_дают_независимые_результаты() {
         let report = super::check_routes(
-            &targets(true),
+            &targets(true, false),
             false,
             |spec| async move {
                 let healthy = match spec.transport {
@@ -1000,7 +1023,7 @@ mod tests {
     #[tokio::test]
     async fn все_маршруты_недоступны() {
         let report = super::check_routes(
-            &targets(false),
+            &targets(false, false),
             false,
             |spec| async move { simulated_result(&spec, false) },
             |_, _| {},
@@ -1031,7 +1054,7 @@ mod tests {
         let cancelled = AtomicUsize::new(0);
         let started = tokio::time::Instant::now();
         let report = super::check_routes(
-            &targets(false),
+            &targets(false, true),
             true,
             |spec| {
                 let cancelled = &cancelled;
@@ -1073,6 +1096,34 @@ mod tests {
         assert_eq!(route.state, "unavailable");
         route.state = "healthy";
         assert_eq!(dc_state(&[route]), "healthy");
+    }
+
+    #[tokio::test]
+    async fn только_свои_запрещает_публичные_пробы_даже_в_расширенной_проверке() {
+        let report = super::check_routes(
+            &targets(false, false),
+            true,
+            |spec| async move {
+                match spec.transport {
+                    "cf-worker" => simulated_result(&spec, true),
+                    "cf-proxy" => {
+                        assert!(spec.domain.as_deref().unwrap().ends_with(".proxy.example"));
+                        simulated_result(&spec, false)
+                    }
+                    transport => panic!("незапрошенный транспорт {transport}"),
+                }
+            },
+            |_, _| {},
+            |_| {},
+        )
+        .await;
+        assert!(report.has_healthy_route());
+        assert!(report.data_centers.iter().all(|dc| {
+            dc.routes
+                .iter()
+                .any(|route| route.transport == "cf-proxy" && route.state == "blocked")
+                && dc.routes.iter().all(|route| !route.extended)
+        }));
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod quic_ranges;
 pub mod quic_snapshot;
 pub mod random;
 pub mod stun;
+pub mod telegram_cf;
 pub mod tls;
 pub mod udp_plan;
 pub mod wire;
