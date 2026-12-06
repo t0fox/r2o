@@ -11280,7 +11280,7 @@ fn r2o_family_recovery_run(
             && candidate
                 .prepared
                 .as_ref()
-                .is_some_and(|prepared| prepared.order_input.is_none())
+                .is_none_or(|prepared| prepared.order_input.is_none())
     };
     let mut quick_left = if r2o_control_wire() == control::WireProfile::V48
         && matches!(
@@ -65540,10 +65540,11 @@ mod tests {
         });
         let candidates = [0x41_u8, 0x42].map(|id| {
             let plan_key = format!("{id:02x}").repeat(16);
+            let offset = id - 0x41;
             let plan_text =
-                format!("r2o-plan 1 1\nid {plan_key}\nproto tcp tls\nsplit sni_middle +0\n");
+                format!("r2o-plan 1 1\nid {plan_key}\nproto tcp tls\nsplit sni_middle +{offset}\n");
             super::R2oFamilyRecoveryCandidate {
-                prepared: Some(super::PreparedCandidate::new(&plan_text).unwrap()),
+                prepared: None,
                 plan_id: [id; 16],
                 plan_text,
                 group_plan: false,
