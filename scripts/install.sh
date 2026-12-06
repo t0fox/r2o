@@ -230,15 +230,16 @@ memory_available_kb() {
 check_install_resources() {
     [ "$(free_kb "$STORAGE_PATH")" -ge "$DEPENDENCY_RESERVE_KB" ] ||
         die "нужно не менее $DEPENDENCY_RESERVE_KB КиБ места на разделе установки"
-    [ "$(memory_available_kb)" -ge "$RAM_RESERVE_KB" ] ||
-        die "для установки нужно не менее $RAM_RESERVE_KB КиБ свободной RAM; освободите память и повторите запуск"
+    available_ram=$(memory_available_kb)
+    [ "$available_ram" -ge "$RAM_RESERVE_KB" ] ||
+        die "для установки нужно $RAM_RESERVE_KB КиБ RAM, доступно $available_ram КиБ; освободите память и повторите запуск"
 }
 
 install_packages() {
     [ "$#" -gt 0 ] || return 0
     check_install_resources
-    [ "$(memory_available_kb)" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
-        die "для установки зависимостей нужно не менее $PACKAGE_RAM_RESERVE_KB КиБ свободной RAM"
+    [ "$available_ram" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
+        die "для установки зависимостей ($*) нужно $PACKAGE_RAM_RESERVE_KB КиБ RAM, доступно $available_ram КиБ"
     say "устанавливаю зависимости: $*"
     if [ -n "$APK" ]; then
         "$APK" -U add "$@" || die "apk не установил зависимости. Проверьте репозитории своей прошивки и выполните: $APK update && $APK add $*"
@@ -1081,24 +1082,21 @@ if temporary_in_memory; then
 fi
 extra_archive_kb=$archive_kb
 [ "$archive_downloaded" -eq 0 ] || extra_archive_kb=0
-ram_both_need=$((extra_archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
-ram_bundle_need=$((expanded_bound_kb + RAM_RESERVE_KB))
+ram_both_need=$((extra_archive_kb + expanded_bound_kb + PACKAGE_RAM_RESERVE_KB))
 ram_archive_need=$((extra_archive_kb + RAM_RESERVE_KB))
 flash_one=$((expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 flash_archive_one=$((extra_archive_kb + expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 if [ "$memory_kb" -ge "$ram_both_need" ] && [ "$flash_kb" -ge "$flash_one" ] &&
         [ "$tmpfs_kb" -ge "$((extra_archive_kb + expanded_bound_kb))" ]; then
     ARCHIVE_IN_RAM=1
+elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
+    # Сохраняем RAM для пакетного менеджера. Выпуск распакует менеджер R2O
+    # сразу на том установки, без полной промежуточной копии в tmpfs.
+    ARCHIVE_IN_RAM=0
+    INSTALL_FROM_ARCHIVE=1
 elif [ "$extra_archive_kb" -gt 0 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
         [ "$flash_kb" -ge "$flash_one" ] && [ "$tmpfs_kb" -ge "$extra_archive_kb" ]; then
     ARCHIVE_IN_RAM=1
-    INSTALL_FROM_ARCHIVE=1
-elif [ "$memory_kb" -ge "$ram_bundle_need" ] && [ "$flash_kb" -ge "$flash_archive_one" ] &&
-        [ "$tmpfs_kb" -ge "$expanded_bound_kb" ]; then
-    ARCHIVE_IN_RAM=0
-elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive_one" ]; then
-    # Менеджер распакует подписанный архив сразу на том установки.
-    ARCHIVE_IN_RAM=0
     INSTALL_FROM_ARCHIVE=1
 else
     die "не хватает ресурсов до установки: RAM ${memory_kb} КиБ; flash ${flash_kb} КиБ; архив до ${archive_kb} КиБ, распаковка до ${expanded_bound_kb} КиБ"
@@ -1124,7 +1122,7 @@ actual_sha=$(sha256_file "$ARCHIVE")
 [ "$actual_sha" = "$expected_sha" ] || die 'SHA-256 архива не совпадает с подписанным манифестом'
 verify_archive_listing
 
-# Recheck exact sizes after authentication and before unpacking or activation.
+# Повторно проверяем точные размеры после проверки подписи и SHA-256.
 flash_kb=$(free_kb "$STORAGE_PATH")
 exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
 [ "$flash_kb" -ge "$exact_flash_need" ] || die "после загрузки не хватает flash под распаковку и откат: нужно $exact_flash_need КиБ, свободно $flash_kb КиБ"
@@ -1132,6 +1130,10 @@ memory_kb=$(memory_available_kb)
 bootstrap_manager=builds/r2o-manager-linux-$ARCH
 bootstrap_datapath=builds/r2o-datapath-linux-$ARCH
 bundle_kb=$EXPANDED_KB
+tmp_free_kb=$(free_kb "$TMP")
+if [ "$memory_kb" -lt "$((PACKAGE_RAM_RESERVE_KB + bundle_kb))" ] || [ "$tmp_free_kb" -lt "$bundle_kb" ]; then
+    INSTALL_FROM_ARCHIVE=1
+fi
 if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
     bootstrap_bytes=$(awk -v manager="$bootstrap_manager" -v datapath="$bootstrap_datapath" '
         substr($0, 1, 1) == "-" && ($NF ~ /^router\// || $NF == manager || $NF == datapath) { total += $3 }
@@ -1139,18 +1141,17 @@ if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
     ' "$TMP/archive-listing")
     bundle_kb=$(((bootstrap_bytes + 1023) / 1024))
 fi
-exact_ram_need=$RAM_RESERVE_KB
-if [ "$tmp_in_ram" -eq 1 ]; then
-    exact_ram_need=$((RAM_RESERVE_KB + bundle_kb))
-fi
-if [ "$memory_kb" -lt "$exact_ram_need" ] || [ "$(free_kb "$TMP")" -lt "$bundle_kb" ]; then
-    [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ] ||
-        die "не хватает ресурсов для предварительной проверки: нужно $exact_ram_need КиБ RAM или ещё $bundle_kb КиБ на разделе установки"
+[ "$memory_kb" -ge "$RAM_RESERVE_KB" ] ||
+    die "после проверки осталось мало RAM: нужно $RAM_RESERVE_KB КиБ, доступно $memory_kb КиБ"
+if [ "$tmp_free_kb" -ge "$bundle_kb" ] &&
+        { [ "$tmp_in_ram" -eq 0 ] || [ "$memory_kb" -ge "$((PACKAGE_RAM_RESERVE_KB + bundle_kb))" ]; }; then
+    :
+elif [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ]; then
     [ -n "$DISK_TMP" ] || create_disk_staging
     BUNDLE=$DISK_TMP/bundle
-    exact_ram_need=$RAM_RESERVE_KB
+elif [ "$tmp_free_kb" -lt "$bundle_kb" ] || [ "$memory_kb" -lt "$((RAM_RESERVE_KB + bundle_kb))" ]; then
+    die "не хватает ресурсов для предварительной проверки: нужно $((RAM_RESERVE_KB + bundle_kb)) КиБ RAM или $((DEPENDENCY_RESERVE_KB + bundle_kb)) КиБ на разделе установки"
 fi
-[ "$memory_kb" -ge "$exact_ram_need" ] || die "после проверки осталось мало RAM: нужно $exact_ram_need КиБ, доступно $memory_kb КиБ"
 
 mkdir -m 0700 "$BUNDLE" || die 'не удалось создать каталог распаковки'
 if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
@@ -1159,6 +1160,8 @@ if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
         die 'не удалось извлечь файлы предварительной проверки'
 else
     tar -xozf "$ARCHIVE" -C "$BUNDLE" || die 'не удалось распаковать подписанный выпуск'
+    # После полной распаковки скачанный архив больше не нужен.
+    [ -n "$LOCAL_ARCHIVE" ] || rm -f "$ARCHIVE"
 fi
 for required_file in \
     "$BUNDLE/builds/r2o-manager-linux-$ARCH" "$BUNDLE/router/install.sh" \
