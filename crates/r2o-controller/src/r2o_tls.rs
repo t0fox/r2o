@@ -298,12 +298,13 @@ pub fn r2o_tls_replay_client_hello(
         .map(|reply| reply == ClientHelloReply::ServerHello)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientHelloReply {
     ServerHello,
     OtherReply,
     Closed,
     Deadline,
+    FirstResponseDeferred,
     NotSent,
 }
 
@@ -311,6 +312,15 @@ pub fn r2o_tls_observe_client_hello_replay(
     stream: &mut std::net::TcpStream,
     client_hello: &[u8],
     timeout: std::time::Duration,
+) -> std::io::Result<ClientHelloReply> {
+    r2o_tls_observe_client_hello_replay_with_first_response(stream, client_hello, timeout, None)
+}
+
+pub fn r2o_tls_observe_client_hello_replay_with_first_response(
+    stream: &mut std::net::TcpStream,
+    client_hello: &[u8],
+    timeout: std::time::Duration,
+    first_response: Option<std::time::Duration>,
 ) -> std::io::Result<ClientHelloReply> {
     if client_hello.len() < 6 {
         return Ok(ClientHelloReply::NotSent);
@@ -325,6 +335,9 @@ pub fn r2o_tls_observe_client_hello_replay(
     if crate::tls12::r2o_tls12_write_all(stream, client_hello).is_err() {
         return Ok(ClientHelloReply::NotSent);
     }
+    let first_deadline = first_response
+        .and_then(|window| std::time::Instant::now().checked_add(window))
+        .filter(|&first| first < deadline);
     // ServerHello
     // узнаётся по шести байтам записи (`22 03 03 00 01 02`), а не разбором
     // TLS1.3-расширений. Закрытого ключа клиента нет, поэтому глубже
@@ -334,9 +347,18 @@ pub fn r2o_tls_observe_client_hello_replay(
     let mut buf = [0_u8; 16];
     let mut have = 0;
     while have < 7 && !(have >= 6 && buf[0] == 22) {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        // Если пришла хотя бы часть ответа, дочитываем её в обычный срок.
+        let short = first_deadline.filter(|_| have == 0);
+        let remaining = short
+            .unwrap_or(deadline)
+            .saturating_duration_since(std::time::Instant::now());
+        let timeout_reply = if short.is_some() {
+            ClientHelloReply::FirstResponseDeferred
+        } else {
+            ClientHelloReply::Deadline
+        };
         if remaining.is_zero() {
-            return Ok(ClientHelloReply::Deadline);
+            return Ok(timeout_reply);
         }
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut buf[have..]) {
@@ -349,7 +371,7 @@ pub fn r2o_tls_observe_client_hello_replay(
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Ok(ClientHelloReply::Deadline);
+                return Ok(timeout_reply);
             }
             Err(error) => return Err(error),
         }
@@ -1744,7 +1766,8 @@ mod tls13_schedule_tests {
 #[cfg(test)]
 mod server_hello_tests {
     use super::{
-        r2o_t13_flight_next, r2o_t13_sh_parse, r2o_t13_sh_version, r2o_tls_replay_client_hello,
+        ClientHelloReply, r2o_t13_flight_next, r2o_t13_sh_parse, r2o_t13_sh_version,
+        r2o_tls_observe_client_hello_replay_with_first_response, r2o_tls_replay_client_hello,
     };
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1817,6 +1840,29 @@ mod server_hello_tests {
             server.read(&mut [0]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn replay_first_response_window_keeps_reading_fragmented_server_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = [0; 6];
+            stream.read_exact(&mut hello).unwrap();
+            stream.write_all(&[22]).unwrap();
+            thread::sleep(Duration::from_millis(260));
+            stream.write_all(&[3, 3, 0, 4, 2, 0]).unwrap();
+        });
+        let reply = r2o_tls_observe_client_hello_replay_with_first_response(
+            &mut client,
+            &[22, 3, 1, 0, 1, 0],
+            Duration::from_secs(2),
+            Some(Duration::from_millis(180)),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(reply, ClientHelloReply::ServerHello);
     }
 
     #[test]
