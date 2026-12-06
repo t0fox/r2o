@@ -665,6 +665,7 @@ class WarpPanel {
   }
 
   setMode(mode) {
+    const changed = this.mode !== mode;
     this.mode = mode;
     this.$("warp").querySelectorAll("[data-warp-mode][aria-pressed]").forEach(button => {
       button.setAttribute("aria-pressed", String(button.dataset.warpMode === mode));
@@ -674,6 +675,10 @@ class WarpPanel {
     this.$("warp").querySelectorAll(".warp-settings, .warp-account").forEach(node => { node.hidden = !!gameTabs[mode]; });
     this.games.show(mode);
     this.render();
+    if (changed) {
+      const pane = mode === "scan" ? "warp-scan-mode" : mode === "connect" ? "warp-connect-mode" : "warp-game-settings";
+      this.app.animateScreen?.(this.$(pane));
+    }
   }
 
   async doAction(action, data = {}) {

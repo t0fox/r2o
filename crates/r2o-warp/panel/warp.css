@@ -67,7 +67,7 @@
   display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 9px;
   min-height: 60px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
   background: var(--surface-deep); cursor: pointer;
-  transition: background-color .18s ease, border-color .18s ease;
+  transition: background-color .18s var(--ease), border-color .18s var(--ease);
 }
 .warp-node-choice:hover { border-color: var(--line-strong); }
 .warp-node-choice:has(:checked) {
@@ -98,6 +98,10 @@
 .warp-progress::-webkit-progress-value { background: var(--warp-accent); }
 .warp-progress::-moz-progress-bar { background: var(--warp-accent); }
 .warp-progress:indeterminate { background: var(--warp-line); }
+@media (prefers-reduced-motion: no-preference) {
+  .warp-progress::-webkit-progress-value { transition: width .36s var(--ease); }
+  .warp-progress::-moz-progress-bar { transition: width .36s var(--ease); }
+}
 .warp-metrics {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px;
   margin: 15px 0 0; padding: 1px; border-radius: 8px; overflow: hidden; background: var(--line);
@@ -187,7 +191,8 @@
 .warp-game-rows { margin-block: 14px; }
 .warp-game-entry {
   border: 1px solid var(--line); background: var(--surface-deep); border-radius: 9px;
-  padding: 7px 10px; min-height: 42px; transition: background-color .18s ease, border-color .18s ease;
+  padding: 7px 10px; min-height: 42px;
+  transition: background-color .18s var(--ease), border-color .18s var(--ease);
 }
 .warp-game-entry:hover, .warp-game-entry:focus-within { border-color: var(--warp-line); }
 .warp-game-entry .warp-card-head { flex-wrap: wrap; }
@@ -208,7 +213,7 @@
 }
 .warp-game-toggle input::before {
   content: ""; position: absolute; width: 10px; height: 10px; inset: 3px auto auto 3px;
-  border-radius: 50%; background: var(--ink-2); transition: transform .18s ease;
+  border-radius: 50%; background: var(--ink-2); transition: transform .18s var(--ease);
 }
 .warp-game-toggle input:checked { background: var(--warp-wash); border-color: var(--warp-line); }
 .warp-game-toggle input:checked::before { transform: translateX(14px); background: var(--warp-accent); }

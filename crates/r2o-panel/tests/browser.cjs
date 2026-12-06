@@ -518,9 +518,20 @@ esac
   assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr').length"), 2);
   await evaluate("const sort = document.querySelector('#warp-sort'); sort.value = 'https_ms'; sort.dispatchEvent(new Event('change'))");
   assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child th').textContent"), /^\[2606:4700:100::2\]:2408/);
-  await evaluate("document.querySelector('#warp-rows .warp-pick-node').click()");
+  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+  assert.equal(await evaluate(`(() => {
+    document.querySelector('#warp-rows .warp-pick-node').click();
+    return gsap.getTweensOf(document.querySelector('#warp-connect-mode'))
+      .some(tween => tween.vars.opacity === 1 && tween.duration() === .2);
+  })()`), true, "внутренний раздел WARP использует переход панели");
   assert.equal(await evaluate("!document.querySelector('#warp-connect-mode').hidden && document.querySelector('#warp-scan-mode').hidden"), true);
   assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
+  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  assert.equal(await evaluate(`(() => {
+    document.querySelector('[data-warp-mode=scan]').click();
+    const pane = document.querySelector('#warp-scan-mode');
+    return !pane.hidden && !gsap.getTweensOf(pane, true).length && !pane.style.transform && !pane.style.opacity;
+  })()`), true, "при уменьшенном движении раздел WARP открывается сразу");
   await evaluate(`(() => {
     const original = window.fetch.bind(window);
     const data = {

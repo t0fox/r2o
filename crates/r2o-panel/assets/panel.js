@@ -759,6 +759,7 @@
     var navY = oldLink ? parseFloat(oldLink.style.getPropertyValue("--motion-y")) || 0 : 0;
     if (this.navMotion) this.navMotion.progress(1);
     if (this.screenMotion) this.screenMotion.progress(1);
+    this.screenMotion = null;
     this.screen = id;
     this.screenTitle = screen.getAttribute("data-title") || "Обзор";
     this.screenKicker = screen.getAttribute("data-kicker") || "Пульт";
@@ -808,14 +809,24 @@
           }
         }));
       }
-      var parts = [].slice.call(screen.querySelectorAll(".screen-head, .status-panel, .overview-metric, .metric-card, .card, .family-card, .recipe-panel, .box-card, .diag-card, .tg-proxy, .release-hero, .diag-history"));
-      if (screen.id === "now") parts = [].slice.call(screen.querySelectorAll(".status-panel, .workload-card, .overview-side > *"));
-      g.killTweensOf(screen);
-      g.killTweensOf(parts);
-      this.screenMotion = Motion.track(g.timeline({ defaults: { ease: "power3.out", clearProps: "transform,opacity,visibility" } })
-        .fromTo(screen, { opacity: .65, y: 4 }, { opacity: 1, y: 0, duration: .2 }, 0)
-        .fromTo(parts, { y: 5 }, { y: 0, duration: .30, stagger: { amount: .06 } }, 0));
+      this.animateScreen(screen);
     }
+  };
+
+  App.prototype.animateScreen = function (screen) {
+    if (this.screenMotion) this.screenMotion.progress(1);
+    this.screenMotion = null;
+    if (this.doc.hidden || !Motion.on()) return;
+    var g = Motion.g;
+    var selector = screen.id === "now" ? ".status-panel, .workload-card, .overview-side > *"
+      : ".screen-head, .status-panel, .overview-metric, .metric-card, .card, .family-card, .recipe-panel, .box-card, .diag-card, .tg-proxy, .release-hero, .diag-history";
+    var parts = Array.from(screen.querySelectorAll(selector));
+    g.killTweensOf(screen);
+    g.killTweensOf(parts);
+    var timeline = g.timeline({ defaults: { ease: "power3.out", clearProps: "transform,opacity,visibility" } })
+      .fromTo(screen, { opacity: .65, y: 4 }, { opacity: 1, y: 0, duration: .2 }, 0);
+    if (parts.length) timeline.fromTo(parts, { y: 5 }, { y: 0, duration: .30, stagger: { amount: .06 } }, 0);
+    this.screenMotion = Motion.track(timeline);
   };
 
   App.prototype.updateTitle = function () {
