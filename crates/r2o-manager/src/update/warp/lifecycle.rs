@@ -17,6 +17,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod tun;
+pub(super) use tun::prepare_dependencies;
+
 const BINARY: &str = "r2o-warp";
 const MANIFEST: &str = "warp-release.json";
 const SIGNATURE: &str = "warp-release.json.sig";
@@ -259,6 +262,7 @@ pub(super) fn install(
     source: Source<'_>,
     key: &[u8],
     check: fn(&Path) -> Result<(), UpdateError>,
+    prepare: impl FnOnce() -> Result<(), UpdateError>,
 ) -> Result<Status, UpdateError> {
     let _manager = ManagerLock::acquire(root)?;
     let abi = architecture(root)?;
@@ -300,6 +304,7 @@ pub(super) fn install(
         .filter(|slot| slot.release_id == revision.release_id)
     {
         if slot.sequence == revision.sequence && slot.abi == abi {
+            prepare()?;
             return status(root);
         }
         return Err(invalid(
@@ -329,6 +334,7 @@ pub(super) fn install(
     let executable = staging.join(BINARY);
     check_elf(&mut File::open(&executable)?, &abi)?;
     check(&executable)?;
+    prepare()?;
 
     let _operation = layout.stop_and_lock(current.as_ref())?;
     if !owned_dir(&layout.state)? {

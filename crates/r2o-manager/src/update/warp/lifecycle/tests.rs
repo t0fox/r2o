@@ -92,6 +92,15 @@ impl Fixture {
         directory: &Path,
         check: fn(&Path) -> Result<(), UpdateError>,
     ) -> Result<Status, UpdateError> {
+        self.install_with_dependencies(directory, check, || Ok(()))
+    }
+
+    fn install_with_dependencies(
+        &self,
+        directory: &Path,
+        check: fn(&Path) -> Result<(), UpdateError>,
+        prepare: impl FnOnce() -> Result<(), UpdateError>,
+    ) -> Result<Status, UpdateError> {
         install(
             &self.root,
             Source::Local {
@@ -101,12 +110,38 @@ impl Fixture {
             },
             self.signer.public_key().as_ref(),
             check,
+            prepare,
         )
     }
 
     fn state(&self) -> PathBuf {
         self.root.join("state/warp")
     }
+}
+
+#[test]
+fn dependency_failure_preserves_active_release() {
+    let fixture = Fixture::new();
+    let first = fixture.release(10, super::super::DESCRIPTION, ABI, false);
+    let next = fixture.release(11, super::super::DESCRIPTION, ABI, false);
+    let initial = fixture.install(&first, runtime_check).unwrap();
+    for package in [&first, &next] {
+        let error = fixture
+            .install_with_dependencies(package, runtime_check, || Err(invalid("kmod-tun")))
+            .unwrap_err();
+        assert!(error.to_string().contains("kmod-tun"));
+        assert_eq!(status(&fixture.root).unwrap(), initial);
+    }
+    let archive = next.join("archive.tar.gz");
+    let mut tampered = fs::read(&archive).unwrap();
+    tampered[0] ^= 1;
+    fs::write(archive, tampered).unwrap();
+    assert!(
+        fixture
+            .install_with_dependencies(&next, runtime_check, || panic!("пакет не проверен"))
+            .is_err()
+    );
+    assert_eq!(status(&fixture.root).unwrap(), initial);
 }
 
 impl Drop for Fixture {

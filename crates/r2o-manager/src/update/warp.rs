@@ -55,6 +55,7 @@ pub fn install(root: &Path) -> Result<Status, UpdateError> {
         lifecycle::Source::Remote,
         PUBLIC_KEY,
         lifecycle::runtime_check,
+        lifecycle::prepare_dependencies,
     );
     #[cfg(not(unix))]
     {
@@ -79,6 +80,7 @@ pub fn install_local(
         },
         PUBLIC_KEY,
         lifecycle::runtime_check,
+        lifecycle::prepare_dependencies,
     );
     #[cfg(not(unix))]
     {
