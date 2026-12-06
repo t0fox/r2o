@@ -568,12 +568,15 @@ fn supervise(mut command: Command, input: &[u8]) -> bool {
     input_ok && result.is_ok_and(|status| status.success())
 }
 
-fn status(config: &Config, details: bool, controls: bool) -> Response {
+pub(super) fn installed_package(config: &Config) -> Option<PathBuf> {
     let current = config.manager_root.join("modules/warp/current");
-    let installed = is_executable_file(&current.join("r2o-warp"));
-    let release = installed
-        .then(|| read_json_object(&current.join("release.json"), 4096))
-        .flatten();
+    is_executable_file(&current.join("r2o-warp")).then_some(current)
+}
+
+fn status(config: &Config, details: bool, controls: bool) -> Response {
+    let package = installed_package(config);
+    let installed = package.is_some();
+    let release = package.and_then(|path| read_json_object(&path.join("release.json"), 4096));
     let (pending, connecting, last, game_job, game_last) = {
         let work = config.warp_work.lock().expect("состояние панели WARP");
         (
@@ -771,7 +774,13 @@ fn scan_state(dir: &Path) -> Option<Value> {
     Some(value)
 }
 
-fn operation(dir: &Path) -> Option<&'static str> {
+pub(super) struct ActiveOperation {
+    pub(super) pid: u32,
+    pub(super) start_ticks: u64,
+    kind: &'static str,
+}
+
+pub(super) fn read_operation(dir: &Path) -> Option<ActiveOperation> {
     let op = public_state(
         &dir.join("operation.json"),
         1024,
@@ -780,15 +789,23 @@ fn operation(dir: &Path) -> Option<&'static str> {
     let pid = u32::try_from(op["pid"].as_u64()?)
         .ok()
         .filter(|&pid| pid != 0)?;
-    let stat = ProcStat::read(&Path::new("/proc").join(pid.to_string()))?;
-    if matches!(stat.state, b'Z' | b'X' | b'x') || stat.start_ticks != op["start_ticks"].as_u64()? {
-        return None;
-    }
-    match op["kind"].as_str()? {
-        "scan" => Some("scan"),
-        "connect" => Some("connect"),
-        _ => None,
-    }
+    let kind = match op["kind"].as_str()? {
+        "scan" => "scan",
+        "connect" => "connect",
+        _ => return None,
+    };
+    Some(ActiveOperation {
+        pid,
+        start_ticks: op["start_ticks"].as_u64()?,
+        kind,
+    })
+}
+
+fn operation(dir: &Path) -> Option<&'static str> {
+    let active = read_operation(dir)?;
+    let stat = ProcStat::read(&Path::new("/proc").join(active.pid.to_string()))?;
+    (!matches!(stat.state, b'Z' | b'X' | b'x') && stat.start_ticks == active.start_ticks)
+        .then_some(active.kind)
 }
 
 fn regular_file_exists(path: &Path) -> bool {

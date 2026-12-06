@@ -870,6 +870,7 @@ main { min-width: 0; }
 [data-memory="telegram-watchdog"] { --memory-color: #91accb; }
 [data-memory="firewall-watchdog"] { --memory-color: #b6a36e; }
 [data-memory="log-maintenance"] { --memory-color: #a7aebc; }
+[data-memory="warp"] { --memory-color: #edac77; }
 @media (prefers-reduced-motion: no-preference) {
   .memory-segment, .memory-fill { transition: transform .42s var(--ease); }
   :is([data-state="stopped"], [data-state="unavailable"]) .memory-fill,

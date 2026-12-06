@@ -736,6 +736,12 @@
       if (id === "families") id = "boxes";
       if (!valid[id]) return;
       event.preventDefault();
+      if (id === "warp" && self.warp && !self.warp.installed()) {
+        win.history.pushState(null, "", "#warp");
+        self.warp.deepLink = true;
+        self.warp.refresh();
+        return;
+      }
       self.showScreen(id);
       if (link.hasAttribute("data-memory-process")) {
         self.$("diagnostics-title").focus({ preventScroll: true });
@@ -1491,7 +1497,7 @@
   var MEMORY_COMPONENT_NAMES = {
     datapath: "Datapath", controller: "Controller", telegram: "Telegram", panel: "Panel", manager: "Manager",
     "meta-dns": "Meta DNS", "telegram-watchdog": "Telegram Watchdog",
-    "firewall-watchdog": "Firewall Watchdog", "log-maintenance": "Журнал"
+    "firewall-watchdog": "Firewall Watchdog", "log-maintenance": "Журнал", warp: "WARP"
   };
   var MEMORY_NUMBER = new Intl.NumberFormat("ru", { maximumFractionDigits: 1, minimumFractionDigits: 1 });
   function memoryBytes(value) {
@@ -1507,15 +1513,15 @@
   function memoryComponent(doc, id) {
     var item = el(doc, "li", "memory-component");
     var link = el(doc, "a", "memory-component-link");
-    link.href = "#diagnostics";
-    link.dataset.memoryProcess = "r2o-" + id;
+    link.href = id === "warp" ? "#warp" : "#diagnostics";
+    if (id !== "warp") link.dataset.memoryProcess = "r2o-" + id;
     var iconWrap = el(doc, "span", "memory-component-icon");
     var svg = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
     var known = Object.hasOwn(MEMORY_COMPONENT_NAMES, id);
     svg.appendChild(svgEl(doc, "use", { href: "#i-" + (known ? id : "memory") }));
     var label = known ? MEMORY_COMPONENT_NAMES[id] : id;
     var name = el(doc, "span", "memory-component-name", label);
-    link.title = "Открыть диагностику памяти · " + label;
+    link.title = id === "warp" ? "Открыть WARP" : "Открыть диагностику памяти · " + label;
     var instances = el(doc, "small", "memory-instances", "×1");
     name.appendChild(instances);
     var value = el(doc, "span", "memory-component-value", "—");

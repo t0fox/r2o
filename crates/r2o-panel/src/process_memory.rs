@@ -1,4 +1,4 @@
-use super::{Config, read_regular_file};
+use super::{Config, read_regular_file, warp};
 use r2o_core::process_diagnostics::{ProcStat, status_number};
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -67,8 +67,8 @@ impl Cache {
         let mut sample = Sample {
             proc,
             proc_available,
-            seen: Vec::with_capacity(11),
-            components: Vec::with_capacity(5 + OPTIONAL.len()),
+            seen: Vec::with_capacity(12),
+            components: Vec::with_capacity(6 + OPTIONAL.len()),
             total: None,
             complete: true,
         };
@@ -111,6 +111,16 @@ impl Cache {
         );
         for ((id, file, role), observed) in OPTIONAL.into_iter().zip(&mut self.observed_optional) {
             *observed |= sample.add(id, !*observed, role, &[Some(&run.join(file))], None);
+        }
+        if warp::installed_package(config).is_some() {
+            let active = warp::read_operation(&config.manager_root.join("state/warp"));
+            sample.add(
+                "warp",
+                false,
+                Role::Warp(active.as_ref().map(|op| op.start_ticks)),
+                &[],
+                active.map(|op| op.pid),
+            );
         }
         json!({
             "components": sample.components,
@@ -238,13 +248,14 @@ fn read_proc(path: &Path, max: usize) -> Result<Option<String>, ()> {
 enum Role {
     SelfProcess,
     Binary(&'static str),
+    Warp(Option<u64>),
     WithArgument(&'static str, &'static str),
     WithoutArgument(&'static str, &'static str),
     Script(&'static str),
 }
 
 impl Role {
-    fn matches(self, base: &Path, comm: &str) -> Result<bool, ()> {
+    fn matches(self, base: &Path, comm: &str, start_ticks: u64) -> Result<bool, ()> {
         let binary = |name: &str| {
             comm == name
                 || comm.len() == 15
@@ -255,6 +266,7 @@ impl Role {
         match self {
             Self::SelfProcess => Ok(true),
             Self::Binary(name) => Ok(binary(name)),
+            Self::Warp(expected) => Ok(Some(start_ticks) == expected && binary("r2o-warp")),
             Self::WithArgument(name, flag) | Self::WithoutArgument(name, flag) => {
                 if !binary(name) {
                     return Ok(false);
@@ -283,7 +295,7 @@ fn read_process(base: &Path, pid: u32, role: Role) -> Result<Option<(u64, Option
         return Ok(None);
     };
     let (comm, stat) = ProcStat::parse(&raw).ok_or(())?;
-    if matches!(stat.state, b'Z' | b'X' | b'x') || !role.matches(base, comm)? {
+    if matches!(stat.state, b'Z' | b'X' | b'x') || !role.matches(base, comm, stat.start_ticks)? {
         return Ok(None);
     }
     let rss = if let Some(raw) = read_proc(&base.join("status"), PROC_TEXT_MAX)? {
@@ -433,5 +445,56 @@ mod tests {
             cache.snapshot_at(&config, &proc, 20, now + CACHE_TTL)["total_rss_bytes"],
             52 * 1024
         );
+    }
+
+    #[test]
+    fn reports_warp_only_while_installed_and_checks_its_process_identity() {
+        let fixture = Fixture::new();
+        let config = Config {
+            manager_root: fixture.0.clone(),
+            engine_pid_path: fixture.0.join("run/r2o-datapath.pid"),
+            controller_pid_path: fixture.0.join("run/r2o-controller.pid"),
+            telegram_pid_path: fixture.0.join("run/r2o-telegram.pid"),
+            ..Config::default()
+        };
+        let proc = fixture.0.join("proc");
+        let executable = fixture.0.join("modules/warp/current/r2o-warp");
+        let state = fixture.0.join("state/warp");
+        fixture.process(20, "dev-panel", 1, 20, Some(40));
+        fixture.process(31, "r2o-warp", 2, 31, Some(64));
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            state.join("operation.json"),
+            r#"{"kind":"connect","pid":31,"start_ticks":2}"#,
+        )
+        .unwrap();
+
+        let mut cache = Cache::default();
+        let absent = cache.collect(&config, &proc, 20);
+        assert_eq!(absent["components"].as_array().unwrap().len(), 5);
+        assert_eq!(absent["total_rss_bytes"], 40 * 1024);
+
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let active = cache.collect(&config, &proc, 20);
+        assert_eq!(
+            active["components"][5],
+            json!({"id":"warp", "state":"running", "rss_bytes":65536,"instances":1,"identity":"31:2"})
+        );
+        assert_eq!(active["total_rss_bytes"], (40 + 64) * 1024);
+
+        fixture.process(31, "r2o-warp", 3, 31, Some(128));
+        let stopped = cache.collect(&config, &proc, 20);
+        assert_eq!(stopped["components"][5]["state"], "stopped");
+        assert_eq!(stopped["components"][5]["rss_bytes"], Value::Null);
+        assert_eq!(stopped["total_rss_bytes"], 40 * 1024);
+
+        fs::remove_file(executable).unwrap();
+        assert_eq!(cache.collect(&config, &proc, 20), absent);
     }
 }

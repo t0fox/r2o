@@ -476,6 +476,7 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#warp-install').hidden"), "установка WARP доступна в диагностике");
   assert.equal(await evaluate("document.querySelector('#warp-nav') === null"), true, "без установленного пакета раздел WARP отсутствует");
   assert.equal(await evaluate("performance.getEntriesByType('resource').some(entry => new URL(entry.name).pathname.startsWith('/assets/warp/'))"), false, "основная панель не запрашивает ресурсы выключенного WARP");
+  await evaluate("document.querySelector('[data-nav=now]').click()");
   const warpPackage = path.join(managerRoot, "modules/warp/current");
   const warpExecutable = path.join(warpPackage, "r2o-warp");
   fs.mkdirSync(warpPackage, { recursive: true });
@@ -499,7 +500,10 @@ esac
     ],
   }));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
-  await waitFor(() => evaluate("!!document.querySelector('#warp-nav')"), "после установки появился раздел WARP");
+  await waitFor(() => evaluate(`(() => {
+    const warp = document.querySelector('#memory-components [data-memory=warp]');
+    return warp?.dataset.state === 'stopped' && warp.textContent.includes('Остановлен');
+  })()`), "установленный WARP виден в блоке памяти");
   await evaluate(`(() => {
     const original = window.fetch.bind(window);
     const data = {
@@ -524,9 +528,10 @@ esac
       return reply;
     };
   })()`);
-  await evaluate("document.querySelector('#warp-nav').click()");
+  await evaluate("document.querySelector('#memory-components [data-memory=warp] a').click()");
   await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 3"),
     "показаны результаты WARP");
+  assert.equal(await evaluate("!!document.querySelector('#warp-nav')"), true, "после установки появился раздел WARP");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
     ["FRAГермания", "Нидерланды104.28.15.23", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
   await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
@@ -612,6 +617,8 @@ esac
     return panel?.dataset.state === 'running' && /[КМГ]иБ/.test(panel.textContent)
       && document.querySelector('#diagnostic-data').hidden;
   })()`), "RSS панели доступен при выключенном сборе истории");
+  await waitFor(() => evaluate("!document.querySelector('#memory-components [data-memory=warp]')"),
+    "после удаления WARP исчезает из блока памяти");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   await evaluate(`document.querySelector('a[href="#boxes"]').click()`);
   assert.equal(await evaluate("document.querySelector('#discovery-recipes').open"), false);
