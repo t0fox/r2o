@@ -23,13 +23,12 @@ impl Account {
 
     #[cfg(target_os = "linux")]
     pub fn load_or_register(dir: &Path, protocol: Protocol) -> io::Result<Self> {
+        if protocol.masque().is_some() {
+            return masque::Account::load_or_register(dir).map(Self::Masque);
+        }
         match Self::load(dir, protocol) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if protocol.masque().is_some() {
-                    masque::Account::register(dir)?;
-                } else {
-                    account::Account::register(dir)?;
-                }
+                account::Account::register(dir)?;
                 Self::load(dir, protocol)
             }
             result => result,

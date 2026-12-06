@@ -782,7 +782,8 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
         Some("/api/warp/configure-games") => warp::GAMES_MAX,
         Some(path)
             if path.starts_with("/api/warp/connect/")
-                || path.starts_with("/api/warp/connect-auto/") =>
+                || path.starts_with("/api/warp/connect-auto/")
+                || path.starts_with("/api/warp/connect-foreign/") =>
         {
             warp::CONNECT_MAX
         }

@@ -145,10 +145,18 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         return error(404, "Неизвестная операция WARP");
     };
     let (action, protocol) = action.split_once('/').unwrap_or((action, ""));
+    let foreign = matches!(
+        action,
+        "connect-foreign" | "scan-foreign" | "scan-foreign-speed"
+    );
+    let auto_scan = matches!(
+        action,
+        "scan-auto" | "scan-auto-speed" | "scan-foreign" | "scan-foreign-speed"
+    );
     let body_limit = match action {
         "configure" => ROUTING_MAX,
         "configure-games" => GAMES_MAX,
-        "connect" | "connect-auto" if !request.body.is_empty() => CONNECT_MAX,
+        "connect" | "connect-auto" | "connect-foreign" if !request.body.is_empty() => CONNECT_MAX,
         _ => 0,
     };
     let (input, endpoint, via_masque) = if body_limit > 0 {
@@ -172,7 +180,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         let Ok(Value::Object(body)) = serde_json::from_slice(request.body) else {
             return error(400, "Проверьте размер и формат настроек WARP");
         };
-        if matches!(action, "connect" | "connect-auto") {
+        if matches!(action, "connect" | "connect-auto" | "connect-foreign") {
             let address = |name| {
                 body.get(name).and_then(Value::as_str).and_then(|value| {
                     value
@@ -241,11 +249,9 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         ("revoke", "masque") => ("revoke", "revoke", Some("masque")),
         ("scan", protocol) if is_transport(protocol) => ("scan", "scan", Some(protocol)),
         ("scan-speed", protocol) if is_transport(protocol) => ("scan", "scan", Some(protocol)),
-        ("scan-auto" | "scan-auto-speed", protocol) if is_transport(protocol) => {
-            ("scan", "scan", Some(protocol))
-        }
+        (_, protocol) if auto_scan && is_transport(protocol) => ("scan", "scan", Some(protocol)),
         ("connect", protocol) if is_transport(protocol) => ("connect", "connect", Some(protocol)),
-        ("connect-auto", protocol) if is_transport(protocol) => {
+        ("connect-auto" | "connect-foreign", protocol) if is_transport(protocol) => {
             ("connect", "connect", Some(protocol))
         }
         _ => return error(404, "Неизвестная операция WARP"),
@@ -282,8 +288,11 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         if let Some(protocol) = protocol {
             command.arg(protocol);
         }
-        if matches!(action, "connect-auto" | "scan-auto" | "scan-auto-speed") {
+        if auto_scan || matches!(action, "connect-auto" | "connect-foreign") {
             command.arg("--auto");
+        }
+        if action == "connect-foreign" {
+            command.arg("--foreign");
         }
         if let Some(address) = endpoint {
             command.arg("--endpoint").arg(address.to_string());
@@ -298,13 +307,17 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     let stop = kind == "stop";
     let game = matches!(kind, "configure-games" | "refresh-games");
     let another_operation = work.pending.is_some() || work.connecting || active.is_some();
-    let replace = matches!(action, "scan-auto" | "scan-auto-speed")
-        && active == Some("connect")
-        && work.pending.is_none();
+    let replace = auto_scan && active == Some("connect") && work.pending.is_none();
     if replace {
         command.arg("--replace");
     }
-    if matches!(action, "scan-speed" | "scan-auto-speed") {
+    if foreign && auto_scan {
+        command.arg("--foreign");
+    }
+    if matches!(
+        action,
+        "scan-speed" | "scan-auto-speed" | "scan-foreign-speed"
+    ) {
         command.arg("--speed");
     }
     let conflict = if game {
@@ -558,8 +571,15 @@ fn status(config: &Config, details: bool, controls: bool) -> Response {
     body["starting"] = json!(connecting && active.is_none());
     body["wireguard_account"] = json!(regular_file_exists(&dir.join("account.json")));
     body["masque_account"] = json!(regular_file_exists(&dir.join("masque-account.json")));
-    if active == Some("connect") {
-        body["tunnel"] = json!(tunnel_state(&runtime));
+    if active == Some("connect") || last == Some(("connect", false)) {
+        let tunnel = tunnel_state(&runtime);
+        if active == Some("connect")
+            || tunnel
+                .as_ref()
+                .is_some_and(|item| item["phase"] == "foreign-unavailable")
+        {
+            body["tunnel"] = json!(tunnel);
+        }
     }
     body["scan"] = json!(scan_state(&runtime));
     if controls {
@@ -583,6 +603,8 @@ fn tunnel_state(runtime: &Path) -> Option<Value> {
             "via_masque",
             "latency_ms",
             "region",
+            "exit",
+            "exit_ipv6",
             "node",
             "node_country",
             "rx_bps",
@@ -592,6 +614,11 @@ fn tunnel_state(runtime: &Path) -> Option<Value> {
             "sampled_at_ms",
         ],
     )?;
+    for field in ["exit", "exit_ipv6"] {
+        if let Some(exit) = value.get_mut(field) {
+            keep_fields(exit, &["ip", "country"]);
+        }
+    }
     if value["phase"] == "ready" {
         let fresh = value["sampled_at_ms"].as_u64().is_some_and(|updated| {
             let now = SystemTime::now()
@@ -668,6 +695,7 @@ fn scan_state(dir: &Path) -> Option<Value> {
             "total",
             "parallel",
             "elapsed_ms",
+            "foreign_only",
             "rows",
         ],
     )?;
@@ -684,6 +712,7 @@ fn scan_state(dir: &Path) -> Option<Value> {
                     "loss_percent",
                     "https_loss_percent",
                     "region",
+                    "exit",
                     "node",
                     "node_city",
                     "node_country",
@@ -693,6 +722,9 @@ fn scan_state(dir: &Path) -> Option<Value> {
             );
             if let Some(endpoint) = row.get_mut("endpoint") {
                 keep_fields(endpoint, &["protocol", "address"]);
+            }
+            if let Some(exit) = row.get_mut("exit") {
+                keep_fields(exit, &["ip", "country"]);
             }
         }
     }

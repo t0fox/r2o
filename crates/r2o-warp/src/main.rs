@@ -26,6 +26,7 @@ mod state;
 mod wireguard;
 
 use account::Account;
+use scan::ExitPolicy;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
@@ -64,6 +65,14 @@ impl Protocol {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(target_os = "linux")]
+fn exit_policy<'a>(options: &'a [&'a str]) -> (ExitPolicy, &'a [&'a str]) {
+    match options.strip_prefix(&["--foreign"]) {
+        Some(rest) => (ExitPolicy::Foreign, rest),
+        None => (ExitPolicy::Any, options),
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -132,7 +141,10 @@ fn run() -> io::Result<()> {
         (command.to_str(), options.as_slice())
     {
         Protocol::parse(protocol)?;
-        if !matches!(rest, [] | ["--speed"]) {
+        if !matches!(
+            rest,
+            [] | ["--speed"] | ["--foreign"] | ["--foreign", "--speed"]
+        ) {
             return Err(usage());
         }
         operation::stop(&dir)?;
@@ -153,6 +165,7 @@ fn run() -> io::Result<()> {
             #[cfg(target_os = "linux")]
             if let Some(options) = options.strip_prefix(&["--auto"]) {
                 let options = options.strip_prefix(&["--replace"]).unwrap_or(options);
+                let (exit_policy, options) = exit_policy(options);
                 let speed = match options {
                     [] => false,
                     ["--speed"] => true,
@@ -162,7 +175,7 @@ fn run() -> io::Result<()> {
                 let account = transport::Account::load_or_register(&dir, protocol)?;
                 let quick = protocol.masque().is_none();
                 let started = std::time::Instant::now();
-                if !scan::run(&dir, protocol, speed, None, quick, &operation)?
+                if !scan::run(&dir, protocol, speed, None, quick, exit_policy, &operation)?
                     && !operation.stopped()
                     && quick
                 {
@@ -172,7 +185,9 @@ fn run() -> io::Result<()> {
                         protocol,
                         &operation,
                         Some((speed, started)),
-                    );
+                        exit_policy,
+                    )
+                    .map(drop);
                 }
                 return Ok(());
             }
@@ -188,7 +203,16 @@ fn run() -> io::Result<()> {
                 _ => return Err(usage()),
             };
             let operation = operation::Operation::start(&dir, "scan")?;
-            scan::run(&dir, protocol, speed, target, false, &operation).map(|_| ())
+            scan::run(
+                &dir,
+                protocol,
+                speed,
+                target,
+                false,
+                ExitPolicy::Any,
+                &operation,
+            )
+            .map(drop)
         }
         (Some("configure"), []) => {
             let mut bytes = Vec::new();
@@ -205,6 +229,11 @@ fn run() -> io::Result<()> {
             let protocol = Protocol::parse(protocol)?;
             let automatic = options.first() == Some(&"--auto");
             let options = options.strip_prefix(&["--auto"]).unwrap_or(options);
+            let (exit_policy, options) = if automatic {
+                exit_policy(options)
+            } else {
+                (ExitPolicy::Any, options)
+            };
             let parse_endpoint = |value: &str, protocol| -> io::Result<SocketAddr> {
                 let address = value
                     .parse()
@@ -228,7 +257,15 @@ fn run() -> io::Result<()> {
                 _ => return Err(usage()),
             };
             let operation = operation::Operation::start(&dir, "connect")?;
-            connect::run(&dir, protocol, preferred, carrier, automatic, &operation)
+            connect::run(
+                &dir,
+                protocol,
+                preferred,
+                carrier,
+                automatic,
+                exit_policy,
+                &operation,
+            )
         }
         #[cfg(not(target_os = "linux"))]
         (Some("connect"), [_]) => Err(io::Error::new(

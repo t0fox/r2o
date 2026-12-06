@@ -490,10 +490,12 @@ esac
     protocol: "wireguard", phase: "complete", done: 3, total: 3, elapsed_ms: 500, parallel: 2,
     rows: [
       { endpoint: { protocol: "wireguard", address: "162.159.192.2:2408" }, outcome: "confirmed",
-        handshake_ms: 16, https_ms: 60, loss_percent: 5, https_loss_percent: 33, node: "FRA", node_country: "DE", region: "NL", speed_bps: 4000000 },
+        handshake_ms: 16, https_ms: 60, loss_percent: 5, https_loss_percent: 33, node: "FRA", node_country: "DE",
+        exit: { ip: "104.28.15.23", country: "NL" }, speed_bps: 4000000 },
       { endpoint: { protocol: "wireguard", address: "162.159.192.3:2408" }, outcome: "handshake", handshake_ms: 13 },
       { endpoint: { protocol: "wireguard", address: "[2606:4700:100::2]:2408" }, outcome: "confirmed",
-        handshake_ms: 11, https_ms: 32, node: "AMS", node_country: "NL", region: "PL", speed_bps: 8000000 },
+        handshake_ms: 11, https_ms: 32, node: "AMS", node_country: "NL", region: "PL",
+        exit: { ip: "104.28.15.24", country: "RU" }, speed_bps: 8000000 },
     ],
   }));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
@@ -526,7 +528,7 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 3"),
     "показаны результаты WARP");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
-    ["FRAГермания", "Нидерланды", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
+    ["FRAГермания", "Нидерланды104.28.15.23", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
   await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
     "локальный атлас стран загрузился");
   assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr:first-child .warp-flag').length"), 2);
@@ -552,6 +554,11 @@ esac
   await evaluate("document.querySelector('#warp-rows .warp-pick-node').click()");
   assert.equal(await evaluate("document.activeElement.id"), "warp-connection-title");
   assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
+  await evaluate("document.querySelector('#warp-foreign-only').click()");
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`), ["", "162.159.192.2:2408"]);
+  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "");
+  assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child td:nth-child(3)').textContent"), /Нидерланды/);
+  await evaluate("document.querySelector('#warp-foreign-only').click()");
   assert.equal(await evaluate('!document.querySelector("#warp [data-warp-mode]") && ["#warp-scan-title", "#warp-connection-title", "#warp-games-title", "#warp-devices-title", "#warp-lists-title"].every(selector => document.querySelector(selector).getClientRects().length > 0)'),
     true, "все разделы WARP доступны на одной странице");
 

@@ -3,7 +3,7 @@ use crate::{
     echo::Echo,
     invalid,
     masque::ServerName,
-    measure::Probe,
+    measure::{ObservedExit, Probe},
     operation::Operation,
     state,
     transport::{Account, Tunnel},
@@ -28,6 +28,7 @@ const MIN_SAMPLE: usize = 12;
 const ENOUGH_CONFIRMED: usize = 6;
 const SCAN_LIMIT: Duration = Duration::from_secs(90);
 const AUTO_DIRECT_LIMIT: Duration = Duration::from_secs(12);
+const FOREIGN_DIRECT_LIMIT: Duration = Duration::from_secs(30);
 const AUTO_DIRECT_TARGETS: usize = 12;
 const CATALOG_TTL: u64 = 7 * 24 * 60 * 60;
 const MAX_CATALOG: u64 = 128 * 1024;
@@ -55,10 +56,31 @@ const WG_NETWORKS_V4: [[u8; 3]; 15] = [
 const WG_NETWORKS_V6: [u16; 3] = [0xd0, 0xd1, 0x100];
 const MASQUE_PORTS: [u16; 7] = [443, 500, 1701, 4500, 4443, 8443, 8095];
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ExitPolicy {
+    Any,
+    Foreign,
+}
+
+impl ExitPolicy {
+    pub fn accepts(self, exit: Option<&ObservedExit>) -> bool {
+        self == Self::Any || exit.is_some_and(ObservedExit::is_foreign)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 pub(crate) struct Endpoint {
     pub protocol: Protocol,
     pub address: SocketAddr,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Candidate {
+    pub endpoint: Endpoint,
+    pub name: Option<ServerName>,
+    pub via_masque: Option<SocketAddr>,
+    pub foreign: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -105,6 +127,8 @@ pub(crate) struct ResultRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_masque: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ObservedExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     masque_name: Option<ServerName>,
     outcome: Outcome,
     handshake_ms: Option<u64>,
@@ -138,6 +162,7 @@ struct ScanStatus<'a> {
     total: usize,
     parallel: usize,
     elapsed_ms: u64,
+    foreign_only: bool,
     rows: &'a [ResultRow],
 }
 
@@ -147,6 +172,7 @@ pub(crate) fn run(
     speed: bool,
     target: Option<SocketAddr>,
     quick: bool,
+    exit_policy: ExitPolicy,
     operation: &Operation,
 ) -> io::Result<bool> {
     let start = Instant::now();
@@ -160,7 +186,13 @@ pub(crate) fn run(
         None => candidates(&account, protocol, &catalog, None)?,
     };
     if quick {
-        candidates.truncate(AUTO_DIRECT_TARGETS);
+        let limit = if exit_policy == ExitPolicy::Foreign {
+            16
+        } else {
+            AUTO_DIRECT_TARGETS
+        };
+        prioritize_distinct_networks(&mut candidates, limit);
+        candidates.truncate(limit);
     }
     let total = candidates.len();
     let parallel = parallelism(total);
@@ -168,7 +200,12 @@ pub(crate) fn run(
     let probe = Probe::new()?;
     let queue = Mutex::new(VecDeque::from(candidates));
     let confirmed = AtomicUsize::new(0);
-    let deadline = start + if quick { AUTO_DIRECT_LIMIT } else { SCAN_LIMIT };
+    let deadline = start
+        + match (quick, exit_policy) {
+            (true, ExitPolicy::Foreign) => FOREIGN_DIRECT_LIMIT,
+            (true, ExitPolicy::Any) => AUTO_DIRECT_LIMIT,
+            (false, _) => SCAN_LIMIT,
+        };
     let publish = |rows: &[ResultRow], phase| -> io::Result<()> {
         let report = ScanStatus {
             protocol,
@@ -181,6 +218,7 @@ pub(crate) fn run(
             },
             parallel,
             elapsed_ms: duration_ms(start.elapsed()),
+            foreign_only: exit_policy == ExitPolicy::Foreign,
             rows,
         };
         state::snapshot(
@@ -230,7 +268,9 @@ pub(crate) fn run(
                             operation,
                             deadline,
                         );
-                        if row.outcome == Outcome::Confirmed {
+                        if row.outcome == Outcome::Confirmed
+                            && exit_policy.accepts(row.exit.as_ref())
+                        {
                             confirmed.fetch_add(1, Ordering::Relaxed);
                         }
                         if sender.send(row).is_err() {
@@ -259,7 +299,9 @@ pub(crate) fn run(
         publish(&current, "speed")?;
         for row in current
             .iter_mut()
-            .filter(|row| row.outcome == Outcome::Confirmed)
+            .filter(|row| {
+                row.outcome == Outcome::Confirmed && exit_policy.accepts(row.exit.as_ref())
+            })
             .take(3)
         {
             if operation.stopped() {
@@ -308,7 +350,9 @@ pub(crate) fn run(
             "complete"
         },
     )?;
-    Ok(current.iter().any(|row| row.outcome == Outcome::Confirmed))
+    Ok(current
+        .iter()
+        .any(|row| row.outcome == Outcome::Confirmed && exit_policy.accepts(row.exit.as_ref())))
 }
 
 #[cfg(target_os = "linux")]
@@ -316,19 +360,25 @@ pub(crate) fn remember(
     dir: &Path,
     account: &Account,
     endpoint: Endpoint,
-    handshake: Duration,
-    latency: Duration,
+    (handshake, latency): (Duration, Duration),
     metadata: &crate::measure::Metadata,
     masque_name: Option<ServerName>,
+    exit: Option<&ObservedExit>,
 ) -> io::Result<()> {
     let mut catalog = read_catalog(dir, account, endpoint.protocol)?;
     if let Some(row) = catalog.rows.iter_mut().find(|row| row.endpoint == endpoint) {
         row.tested_at = now();
         row.masque_name = masque_name;
+        row.exit = exit.cloned();
+        row.region = exit.map(|value| value.country.clone());
+        row.node = Some(metadata.colo.iata.clone());
+        row.node_city = Some(metadata.colo.city.clone());
+        row.node_country = Some(metadata.colo.cca2.clone());
     } else {
         catalog.rows.push(ResultRow {
             endpoint,
             via_masque: None,
+            exit: exit.cloned(),
             masque_name,
             outcome: Outcome::Confirmed,
             handshake_ms: Some(duration_ms(handshake)),
@@ -337,7 +387,7 @@ pub(crate) fn remember(
             https_ms: Some(duration_ms(latency)),
             loss_percent: None,
             https_loss_percent: Some(0),
-            region: Some(metadata.country.clone()),
+            region: exit.map(|value| value.country.clone()),
             node: Some(metadata.colo.iata.clone()),
             node_city: Some(metadata.colo.city.clone()),
             node_country: Some(metadata.colo.cca2.clone()),
@@ -392,11 +442,51 @@ pub(crate) fn best(
     account: &Account,
     protocol: Protocol,
     preferred: Option<SocketAddr>,
-) -> io::Result<Vec<(Endpoint, Option<ServerName>)>> {
+) -> io::Result<Vec<Candidate>> {
     let catalog = read_catalog(dir, account, protocol)?;
     Ok(candidates(account, protocol, &catalog, preferred)?
         .into_iter()
-        .map(|endpoint| (endpoint, catalog.name(endpoint)))
+        .map(|endpoint| {
+            catalog
+                .rows
+                .iter()
+                .find(|row| row.endpoint == endpoint)
+                .map_or(
+                    Candidate {
+                        endpoint,
+                        name: None,
+                        via_masque: None,
+                        foreign: false,
+                    },
+                    ResultRow::candidate,
+                )
+        })
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn foreign_direct(
+    dir: &Path,
+    account: &Account,
+    protocol: Protocol,
+    preferred: Option<SocketAddr>,
+) -> io::Result<Vec<Candidate>> {
+    let mut catalog = read_catalog(dir, account, protocol)?;
+    catalog.rows.retain(|row| {
+        row.endpoint.protocol == protocol && row.exit.as_ref().is_some_and(ObservedExit::is_foreign)
+    });
+    if let Some(index) = catalog
+        .rows
+        .iter()
+        .position(|row| Some(row.endpoint.address) == preferred)
+    {
+        catalog.rows[..=index].rotate_right(1);
+    }
+    Ok(catalog
+        .rows
+        .iter()
+        .take(3)
+        .map(ResultRow::candidate)
         .collect())
 }
 
@@ -433,7 +523,8 @@ pub(crate) fn carrier_routes(
     account: &Account,
     protocol: Protocol,
     preferred: Option<SocketAddr>,
-) -> io::Result<Vec<(Endpoint, SocketAddr)>> {
+    exit_policy: ExitPolicy,
+) -> io::Result<Vec<Candidate>> {
     let masque = match Account::load(dir, Protocol::MasqueH2) {
         Ok(account) => account,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -445,8 +536,9 @@ pub(crate) fn carrier_routes(
     }
     Ok(catalog
         .rows
-        .into_iter()
-        .filter_map(|row| Some((row.endpoint, row.via_masque?)))
+        .iter()
+        .filter(|row| exit_policy.accepts(row.exit.as_ref()))
+        .map(ResultRow::candidate)
         .collect())
 }
 
@@ -457,7 +549,8 @@ pub(crate) fn find_carrier(
     protocol: Protocol,
     operation: &Operation,
     scan: Option<(bool, Instant)>,
-) -> io::Result<()> {
+    exit_policy: ExitPolicy,
+) -> io::Result<Option<Candidate>> {
     use crate::{masque_carrier::MasqueRoute, transport::open_with_carrier};
 
     let start = Instant::now();
@@ -471,6 +564,7 @@ pub(crate) fn find_carrier(
                 total,
                 parallel: 1,
                 elapsed_ms: duration_ms(started.elapsed()),
+                foreign_only: exit_policy == ExitPolicy::Foreign,
                 rows,
             };
             state::snapshot(
@@ -481,35 +575,44 @@ pub(crate) fn find_carrier(
         }
         Ok(())
     };
-    publish(&rows, "carrier", 0)?;
     let masque = Account::load_or_register(dir, Protocol::MasqueH2)?;
     let (path, mut catalog) = carrier_catalog(dir, account, &masque, protocol)?;
     let direct = read_catalog(dir, account, protocol)?;
-    let mut inner: Vec<_> = catalog.rows.iter().map(|row| row.endpoint).collect();
-    for endpoint in candidates(account, protocol, &direct, None)? {
+    let mut inner = Vec::new();
+    for endpoint in catalog
+        .rows
+        .iter()
+        .map(|row| row.endpoint)
+        .chain(candidates(account, protocol, &direct, None)?)
+    {
         if endpoint.address.is_ipv4()
             && endpoint.address.port() == WG_PORTS[0]
             && !inner.contains(&endpoint)
         {
             inner.push(endpoint);
+            if inner.len() == 8 {
+                break;
+            }
         }
     }
-    inner.truncate(8);
-    let mut outer: Vec<_> = catalog
-        .rows
-        .iter()
-        .filter_map(|row| row.via_masque)
-        .collect();
-    outer.dedup();
-    for (endpoint, _) in best(dir, &masque, Protocol::MasqueH2, None)? {
-        if endpoint.address.port() == 443 && !outer.contains(&endpoint.address) {
-            outer.push(endpoint.address);
+    let mut outer = Vec::new();
+    for address in catalog.rows.iter().filter_map(|row| row.via_masque).chain(
+        best(dir, &masque, Protocol::MasqueH2, None)?
+            .into_iter()
+            .map(|candidate| candidate.endpoint.address),
+    ) {
+        if address.port() == 443 && !outer.contains(&address) {
+            outer.push(address);
+            if outer.len() == 3 {
+                break;
+            }
         }
     }
-    outer.truncate(3);
     let total = inner.len() * outer.len();
     let probe = Probe::new()?;
     let deadline = start + Duration::from_secs(30);
+    publish(&rows, "carrier", total)?;
+    let mut accepted = 0;
     'outer: for address in outer {
         let carrier = MasqueRoute::load(dir, address)?;
         for &endpoint in &inner {
@@ -525,22 +628,16 @@ pub(crate) fn find_carrier(
                 deadline,
             );
             row.via_masque = Some(address);
+            if row.outcome == Outcome::Confirmed && exit_policy.accepts(row.exit.as_ref()) {
+                accepted += 1;
+            }
             rows.push(row);
             publish(&rows, "carrier", total)?;
-            if rows
-                .iter()
-                .filter(|row| row.outcome == Outcome::Confirmed)
-                .count()
-                >= 3
-                || scan.is_none()
-                    && rows
-                        .last()
-                        .is_some_and(|row| row.outcome == Outcome::Confirmed)
-            {
+            if accepted >= if scan.is_some() { 3 } else { 1 } {
                 break 'outer;
             }
         }
-        if rows.iter().any(|row| row.outcome == Outcome::Confirmed) {
+        if accepted != 0 {
             break;
         }
     }
@@ -566,18 +663,27 @@ pub(crate) fn find_carrier(
             .ok();
         }
     }
-    for row in rows.iter().filter(|row| row.outcome == Outcome::Confirmed) {
-        catalog
-            .rows
-            .retain(|old| old.endpoint != row.endpoint || old.via_masque != row.via_masque);
-        catalog.rows.push(row.clone());
+    let confirmed = rows
+        .iter()
+        .take_while(|row| row.outcome == Outcome::Confirmed);
+    let fresh = confirmed
+        .clone()
+        .find(|row| exit_policy.accepts(row.exit.as_ref()))
+        .map(ResultRow::candidate);
+    if confirmed.clone().next().is_some() {
+        for row in confirmed {
+            catalog
+                .rows
+                .retain(|old| old.endpoint != row.endpoint || old.via_masque != row.via_masque);
+            catalog.rows.push(row.clone());
+        }
+        rank(&mut catalog.rows);
+        catalog.rows.truncate(MAX_TARGETS);
+        state::write(
+            &path,
+            &serde_json::to_vec(&catalog).map_err(io::Error::other)?,
+        )?;
     }
-    rank(&mut catalog.rows);
-    catalog.rows.truncate(MAX_TARGETS);
-    state::write(
-        &path,
-        &serde_json::to_vec(&catalog).map_err(io::Error::other)?,
-    )?;
     publish(
         &rows,
         if operation.stopped() {
@@ -586,7 +692,20 @@ pub(crate) fn find_carrier(
             "complete"
         },
         rows.len(),
-    )
+    )?;
+    Ok(fresh)
+}
+
+#[cfg(target_os = "linux")]
+impl ResultRow {
+    fn candidate(&self) -> Candidate {
+        Candidate {
+            endpoint: self.endpoint,
+            name: self.masque_name,
+            via_masque: self.via_masque,
+            foreign: self.exit.as_ref().is_some_and(ObservedExit::is_foreign),
+        }
+    }
 }
 
 impl Catalog {
@@ -698,14 +817,37 @@ fn candidates(
     Ok(result)
 }
 
+fn prioritize_distinct_networks(candidates: &mut [Endpoint], limit: usize) {
+    fn network(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V4(ip) => Ipv4Addr::from(u32::from(ip) & 0xffff_ff00).into(),
+            IpAddr::V6(ip) => std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 80)).into(),
+        }
+    }
+    for next in 1..candidates.len().min(limit) {
+        let fresh = candidates[next..].iter().position(|candidate| {
+            let prefix = network(candidate.address.ip());
+            !candidates[..next]
+                .iter()
+                .any(|earlier| network(earlier.address.ip()) == prefix)
+        });
+        if let Some(offset) = fresh {
+            candidates[next..=next + offset].rotate_right(1);
+        } else {
+            break;
+        }
+    }
+}
+
 fn wireguard_candidates(ipv6: bool, mut push: impl FnMut(SocketAddr)) -> io::Result<()> {
     let mut random = [0; WG_NETWORKS_V4.len()];
     if !r2o_core::random::fill_exact(&mut random) {
         return Err(io::Error::other("источник случайных чисел недоступен"));
     }
     // Сначала проверяем разные сети, затем меняем адрес и порт внутри каждой сети.
-    for [a, b, c] in WG_NETWORKS_V4 {
-        push((Ipv4Addr::new(a, b, c, 1), WG_PORTS[0]).into());
+    for (index, ([a, b, c], sample)) in WG_NETWORKS_V4.into_iter().zip(random).enumerate() {
+        let host = if index < 5 { 1 } else { 2 + sample % 253 };
+        push((Ipv4Addr::new(a, b, c, host), WG_PORTS[0]).into());
     }
     if ipv6 {
         for prefix in WG_NETWORKS_V6 {
@@ -730,8 +872,9 @@ fn wireguard_candidates(ipv6: bool, mut push: impl FnMut(SocketAddr)) -> io::Res
             push((Ipv4Addr::new(a, b, c, 1), port).into());
         }
     }
-    for ([a, b, c], sample) in WG_NETWORKS_V4.into_iter().zip(random) {
-        push((Ipv4Addr::new(a, b, c, 2 + sample % 253), WG_PORTS[0]).into());
+    for (index, ([a, b, c], sample)) in WG_NETWORKS_V4.into_iter().zip(random).enumerate() {
+        let host = if index < 5 { 2 + sample % 253 } else { 1 };
+        push((Ipv4Addr::new(a, b, c, host), WG_PORTS[0]).into());
     }
     Ok(())
 }
@@ -789,6 +932,7 @@ fn measure(
     let mut row = ResultRow {
         endpoint,
         via_masque: None,
+        exit: None,
         masque_name: None,
         outcome: Outcome::LocalError,
         handshake_ms: None,
@@ -832,24 +976,23 @@ fn measure(
     row.handshake_ms = Some(duration_ms(latency));
     row.masque_name = tunnel.server_name();
     let mut good = 0;
-    let mut elapsed = Duration::ZERO;
+    let mut samples = [Duration::ZERO; CONFIRMATIONS as usize];
     let mut final_ok = false;
     for _ in 0..CONFIRMATIONS {
-        if operation.stopped() {
-            return row;
+        if operation.stopped() || Instant::now() >= deadline {
+            break;
         }
         final_ok = false;
         if let Ok((latency, metadata)) = probe.metadata(&mut tunnel, account) {
+            samples[good] = latency;
             good += 1;
-            elapsed += latency;
             final_ok = true;
-            row.region = Some(metadata.country);
             row.node = Some(metadata.colo.iata);
             row.node_city = Some(metadata.colo.city);
             row.node_country = Some(metadata.colo.cca2);
         }
     }
-    row.https_loss_percent = Some((CONFIRMATIONS - good) * 100 / CONFIRMATIONS);
+    row.https_loss_percent = Some((CONFIRMATIONS - good as u8) * 100 / CONFIRMATIONS);
     row.outcome = if good >= 2 && final_ok {
         Outcome::Confirmed
     } else if good > 0 {
@@ -858,8 +1001,17 @@ fn measure(
         Outcome::Handshake
     };
     if good != 0 {
-        row.https_ms = Some(duration_ms(elapsed / u32::from(good)));
-        row.loss_percent = measure_loss(&mut tunnel, account, operation).ok();
+        samples[..good].sort_unstable();
+        row.https_ms = Some(duration_ms(samples[good / 2]));
+        if row.outcome == Outcome::Confirmed && !operation.stopped() && Instant::now() < deadline {
+            row.exit = probe
+                .observed_exit(&mut tunnel, account, false, deadline)
+                .ok();
+            row.region = row.exit.as_ref().map(|exit| exit.country.clone());
+        }
+        if Instant::now() < deadline {
+            row.loss_percent = measure_loss(&mut tunnel, account, operation).ok();
+        }
     }
     row
 }
@@ -891,9 +1043,15 @@ fn measure_loss(tunnel: &mut Tunnel, account: &Account, operation: &Operation) -
 }
 
 fn rank(rows: &mut [ResultRow]) {
+    // Учитываем географию только после сквозного подтверждения выхода.
     rows.sort_unstable_by_key(|row| {
         (
             row.outcome != Outcome::Confirmed,
+            match row.exit.as_ref() {
+                Some(exit) if exit.is_foreign() => 0,
+                Some(exit) if exit.country == "RU" => 1,
+                _ => 2,
+            },
             row.https_loss_percent.unwrap_or(u8::MAX),
             row.loss_percent.unwrap_or(u8::MAX),
             row.https_ms.unwrap_or(u64::MAX),
@@ -933,6 +1091,67 @@ mod tests {
     fn account() -> Account {
         let peer = boringtun::x25519::PublicKey::from([2; 32]);
         Account::Wireguard(crate::account::Account::fixture([1; 32], peer))
+    }
+
+    #[test]
+    fn recommends_verified_foreign_exit_before_faster_domestic_or_unknown_exit() {
+        let endpoint = |address| Endpoint {
+            protocol: Protocol::Wireguard,
+            address,
+        };
+        let row = |address, dc, country: Option<&str>, loss| -> ResultRow {
+            serde_json::from_value(json!({
+                "endpoint": endpoint(address),
+                "node_country": dc,
+                "region": "DE",
+                "exit": country.map(|country| json!({"ip": "104.28.15.23", "country": country})),
+                "outcome": "confirmed",
+                "https_loss_percent": loss,
+                "https_ms": 10,
+                "tested_at": now()
+            }))
+            .unwrap()
+        };
+        let domestic = "162.159.192.10:2408".parse().unwrap();
+        let foreign = "188.114.96.1:2408".parse().unwrap();
+        let legacy = "8.6.112.1:2408".parse().unwrap();
+        let mut rows = [
+            row(domestic, "FI", Some("RU"), 0),
+            row(legacy, "NL", None::<&str>, 0),
+            row(foreign, "RU", Some("FI"), 33),
+        ];
+        rank(&mut rows);
+        assert_eq!(
+            rows.map(|row| row.endpoint.address),
+            [foreign, domestic, legacy]
+        );
+    }
+
+    #[test]
+    fn quick_scan_checks_distinct_networks_before_alternate_ports() {
+        let mut endpoints = [
+            "162.159.192.10:2408",
+            "162.159.192.10:500",
+            "162.159.192.11:2408",
+            "188.114.96.1:2408",
+            "8.6.112.1:2408",
+        ]
+        .map(|address| Endpoint {
+            protocol: Protocol::Wireguard,
+            address: address.parse().unwrap(),
+        });
+        prioritize_distinct_networks(&mut endpoints, 3);
+        let addresses = endpoints.map(|endpoint| endpoint.address.to_string());
+        assert_eq!(
+            addresses,
+            [
+                "162.159.192.10:2408",
+                "188.114.96.1:2408",
+                "8.6.112.1:2408",
+                "162.159.192.10:500",
+                "162.159.192.11:2408"
+            ]
+        );
     }
 
     #[test]

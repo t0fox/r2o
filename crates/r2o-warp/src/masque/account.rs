@@ -100,9 +100,23 @@ impl Account {
     }
 
     pub fn register(dir: &Path) -> io::Result<()> {
-        let api = api();
+        Self::register_using(dir, &api(), REGISTRATION, false).map(drop)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn load_or_register(dir: &Path) -> io::Result<Self> {
+        Self::register_using(dir, &api(), REGISTRATION, true)?.into_account()
+    }
+
+    fn register_using(
+        dir: &Path,
+        api: &ureq::Agent,
+        registration: &str,
+        accept_enrolled: bool,
+    ) -> io::Result<StoredAccount> {
         let mut stored = match StoredAccount::load(dir) {
             Ok(stored) if stored.assigned.is_none() => stored,
+            Ok(stored) if accept_enrolled => return Ok(stored),
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -110,7 +124,7 @@ impl Account {
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let stored = create_device(&api)?;
+                let stored = create_device(api, registration)?;
                 // После POST повторяем только PATCH той же регистрации и с тем же ключом.
                 stored.save(dir)?;
                 stored
@@ -119,7 +133,7 @@ impl Account {
         };
         let key = stored.key()?;
         let reply = api
-            .patch(&device_url(&stored.id))
+            .patch(&format!("{registration}/{}", stored.id))
             .header("User-Agent", USER_AGENT)
             .header("CF-Client-Version", CLIENT_VERSION)
             .header("Authorization", format!("Bearer {}", stored.token.0))
@@ -136,7 +150,8 @@ impl Account {
             .read_json::<Enrollment>()
             .map_err(|error| api_error("чтение параметров MASQUE", error))?;
         stored.assigned = Some(reply.assigned()?);
-        stored.save(dir)
+        stored.save(dir)?;
+        Ok(stored)
     }
 
     pub fn revoke(&self, dir: &Path) -> io::Result<()> {
@@ -270,7 +285,7 @@ impl Enrollment {
     }
 }
 
-fn create_device(api: &ureq::Agent) -> io::Result<StoredAccount> {
+fn create_device(api: &ureq::Agent, registration: &str) -> io::Result<StoredAccount> {
     let masque_key =
         rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
     let private = Secret(STANDARD.encode(Zeroizing::new(masque_key.serialize_der()).as_slice()));
@@ -282,7 +297,7 @@ fn create_device(api: &ureq::Agent) -> io::Result<StoredAccount> {
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(io::Error::other)?;
     let identity = api
-        .post(REGISTRATION)
+        .post(registration)
         .header("User-Agent", USER_AGENT)
         .header("CF-Client-Version", CLIENT_VERSION)
         .send_json(json!({
@@ -442,6 +457,80 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn automatic_enrollment_resumes_saved_identity_and_key() {
+        let mut nonce = [0; 8];
+        assert!(r2o_core::random::fill_exact(&mut nonce));
+        let dir = std::env::temp_dir().join(format!(
+            "r2o-masque-resume-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        state::prepare(&dir).unwrap();
+        let key = rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let pending = StoredAccount {
+            id: "local-device".into(),
+            token: Token("test-token".into()),
+            secret: Secret(STANDARD.encode(key.serialize_der())),
+            assigned: None,
+        };
+        pending.save(&dir).unwrap();
+        let expected_key = STANDARD.encode(key.public_key_der());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/reg", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), "PATCH /reg/local-device HTTP/1.1");
+            let mut length = 0;
+            let mut authorized = false;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((header, value)) = line.trim_end().split_once(':') {
+                    if header.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                    if header.eq_ignore_ascii_case("authorization") {
+                        authorized = value.trim() == "Bearer test-token";
+                    }
+                }
+            }
+            assert!(authorized && length <= 4096);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["key"], expected_key);
+            let reply = json!({"config": {
+                "interface": {"addresses": {"v4": "172.16.0.5/32"}},
+                "peers": [{"public_key": expected_key}]
+            }});
+            let reply = reply.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        });
+        let account = Account::register_using(&dir, &api(), &url, true)
+            .and_then(StoredAccount::into_account)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(account.id, pending.id);
+        assert_eq!(account.private_pkcs8.as_slice(), key.serialize_der());
+        assert_eq!(
+            Account::register_using(&dir, &api(), &url, true)
+                .unwrap()
+                .id,
+            pending.id
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn registration_error_reports_stage_without_response_data() {

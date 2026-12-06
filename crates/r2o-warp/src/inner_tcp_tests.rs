@@ -1,4 +1,4 @@
-use super::{HOST, Probe, probe_addresses};
+use super::{HOST, Probe, parse_trace, probe_addresses};
 use crate::{MTU, Protocol, masque, transport};
 use bytes::Bytes;
 use rustls::client::danger::HandshakeSignatureValid;
@@ -33,6 +33,82 @@ fn https_metadata_uses_another_address_if_first_is_unreachable() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ipv4_https_does_not_authorize_ipv6_routing() {
+    let ipv4 = "192.0.2.45".parse().unwrap();
+    let ipv6 = "2001:db8:2::45".parse().unwrap();
+    with_probe_fixture(ipv4, [ipv4, ipv6], |probe, tunnel, account| {
+        assert!(probe.metadata_ipv4(tunnel, account).is_ok());
+        assert!(account.ipv6().is_some());
+        assert!(
+            probe
+                .observed_exit(
+                    tunnel,
+                    account,
+                    true,
+                    Instant::now() + Duration::from_millis(150)
+                )
+                .is_err()
+        );
+    });
+    with_probe_fixture(ipv6, [ipv6], |probe, tunnel, account| {
+        assert!(probe.metadata_ipv4(tunnel, account).is_err());
+        let exit = probe
+            .observed_exit(
+                tunnel,
+                account,
+                true,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(exit.country, "FI");
+        assert_eq!(exit.ip.to_string(), "2a09:bac0::1");
+    });
+}
+
+#[test]
+fn trace_verifies_public_exit_over_authenticated_tunnel() {
+    let target = "192.0.2.45".parse().unwrap();
+    with_probe_fixture(target, [target], |probe, tunnel, account| {
+        let exit = probe
+            .observed_exit(
+                tunnel,
+                account,
+                false,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(exit.country, "RU");
+        assert_eq!(exit.ip.to_string(), "104.28.15.23");
+        assert!(!exit.is_foreign());
+    });
+}
+
+#[test]
+fn trace_keeps_edge_country_out_of_strict_exit_policy() {
+    use crate::scan::ExitPolicy;
+    let domestic = b"colo=HEL\nloc=RU\nip=104.28.15.23\nwarp=on\n";
+    let foreign = b"colo=DME\nloc=FI\nip=104.28.15.23\nwarp=plus\n";
+    assert!(!ExitPolicy::Foreign.accepts(Some(&parse_trace(domestic, false).unwrap())));
+    assert!(ExitPolicy::Foreign.accepts(Some(&parse_trace(foreign, false).unwrap())));
+    assert!(!ExitPolicy::Foreign.accepts(None));
+    for rejected in [
+        "colo=HEL\nloc=FI\nip=104.28.15.23\nwarp=off\n",
+        "colo=HEL\nloc=FI\nip=10.16.0.2\nwarp=on\n",
+        "colo=HEL\nloc=FI\nip=100.64.5.2\nwarp=on\n",
+        "colo=HEL\nloc=XX\nip=104.28.15.23\nwarp=on\n",
+        "colo=HEL\nloc=FI\nloc=RU\nip=104.28.15.23\nwarp=on\n",
+        "colo=HEL\nloc=FI\nip=104.28.15.23\nxwarp=on\n",
+    ] {
+        assert!(
+            parse_trace(rejected.as_bytes(), false).is_err(),
+            "{rejected}"
+        );
+    }
+    assert!(parse_trace(foreign, true).is_err());
+}
+
 #[test]
 fn metadata_keeps_ipv4_after_many_ipv6_addresses_and_dns_policy_replies() {
     let public_v4: SocketAddr = "192.0.2.45:443".parse().unwrap();
@@ -54,6 +130,24 @@ fn metadata_keeps_ipv4_after_many_ipv6_addresses_and_dns_policy_replies() {
 }
 
 fn probe_fixture(target: IpAddr, first: Option<IpAddr>) {
+    with_probe_fixture(
+        target,
+        first.into_iter().chain([target]),
+        |probe, tunnel, account| {
+            let (_, response) = probe.metadata(tunnel, account).unwrap();
+            assert_eq!(response.country, "NL");
+            assert_eq!(response.colo.iata, "FRA");
+            assert_eq!(response.colo.city, "Frankfurt");
+            assert_eq!(response.colo.cca2, "DE");
+        },
+    );
+}
+
+fn with_probe_fixture(
+    target: IpAddr,
+    addresses: impl IntoIterator<Item = IpAddr>,
+    check: impl FnOnce(&Probe, &mut transport::Tunnel, &transport::Account),
+) {
     let outer_cert = rcgen::generate_simple_self_signed(vec!["masque.test".into()]).unwrap();
     let account = masque::Account::fixture(outer_cert.get_key_pair().public_key_der());
     let verifier = Arc::new(PinnedClient {
@@ -72,9 +166,8 @@ fn probe_fixture(target: IpAddr, first: Option<IpAddr>) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let probe = Probe {
-        addresses: first
+        addresses: addresses
             .into_iter()
-            .chain([target])
             .map(|address| (address, 443).into())
             .collect(),
         tls: Arc::new(tls),
@@ -84,15 +177,9 @@ fn probe_fixture(target: IpAddr, first: Option<IpAddr>) {
     tunnel
         .handshake(Instant::now() + Duration::from_secs(3))
         .unwrap();
-    let result = probe.metadata(&mut tunnel, &account);
+    check(&probe, &mut tunnel, &account);
     drop(tunnel);
-    let fixture = worker.join().unwrap();
-    let (_, response) = result.unwrap();
-    fixture.unwrap();
-    assert_eq!(response.country, "NL");
-    assert_eq!(response.colo.iata, "FRA");
-    assert_eq!(response.colo.city, "Frankfurt");
-    assert_eq!(response.colo.cca2, "DE");
+    worker.join().unwrap().unwrap();
 }
 
 fn connect_fixture(
@@ -195,6 +282,7 @@ struct HttpServer {
     tls: ServerConnection,
     request: Vec<u8>,
     responded: bool,
+    ipv6: bool,
 }
 
 impl HttpServer {
@@ -232,6 +320,7 @@ impl HttpServer {
             tls: ServerConnection::new(server_config(certificate, None, None)).unwrap(),
             request: Vec::new(),
             responded: false,
+            ipv6: target.is_ipv6(),
         }
     }
 
@@ -264,14 +353,20 @@ impl HttpServer {
                 Err(error) => return Err(error),
             }
             if self.request.windows(4).any(|window| window == b"\r\n\r\n") {
-                assert!(self.request.starts_with(b"GET /meta HTTP/1.1\r\n"));
+                let trace = self.request.starts_with(b"GET /cdn-cgi/trace HTTP/1.1\r\n");
+                assert!(trace || self.request.starts_with(b"GET /meta HTTP/1.1\r\n"));
                 assert!(
                     self.request
                         .windows(HOST.len())
                         .any(|window| window == HOST.as_bytes())
                 );
-                let body =
-                    br#"{"country":"NL","colo":{"iata":"FRA","city":"Frankfurt","cca2":"DE"}}"#;
+                let body: &[u8] = match (trace, self.ipv6) {
+                    (true, false) => b"colo=HEL\nloc=RU\nip=104.28.15.23\nwarp=on\n",
+                    (true, true) => b"colo=DME\nloc=FI\nip=2a09:bac0::1\nwarp=on\n",
+                    _ => {
+                        br#"{"country":"NL","colo":{"iata":"FRA","city":"Frankfurt","cca2":"DE"}}"#
+                    }
+                };
                 let expected_referer = format!("Referer: https://{HOST}");
                 let has_referer = std::str::from_utf8(&self.request)
                     .unwrap()

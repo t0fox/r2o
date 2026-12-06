@@ -111,6 +111,7 @@
   margin: 15px 0 0; padding: 1px; border-radius: 8px; overflow: hidden; background: var(--line);
 }
 .warp-metrics > div { background: var(--surface-deep); padding: 10px 12px; }
+.warp-metrics > .warp-metrics-wide { grid-column: 1 / -1; }
 .warp-metrics dt { color: var(--ink-2); font-size: .77rem; }
 .warp-metrics dd {
   margin: 5px 0 0; color: var(--ink); font: 600 .9rem var(--mono);

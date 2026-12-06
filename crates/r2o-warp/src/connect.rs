@@ -7,16 +7,17 @@ use crate::{
     linux::{self, Routes},
     masque::ServerName,
     masque_carrier::MasqueRoute,
-    measure::Probe,
+    measure::{ObservedExit, Probe},
     operation::Operation,
     routing::Routing,
-    scan::{self, Endpoint},
+    scan::{self, Candidate, Endpoint, ExitPolicy},
     state,
     transport::{Account, Tunnel},
     wireguard::HandshakeDiagnostics,
 };
 use r2o_core::process_diagnostics::{ProcStat, status_number};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::fd::AsRawFd;
@@ -28,6 +29,7 @@ const TICK: Duration = Duration::from_millis(250);
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(9);
 const DOMAIN_REFRESH: Duration = Duration::from_secs(60);
+const NO_FOREIGN_EXIT: &str = "подтверждённый зарубежный выход WARP не найден";
 
 #[derive(Serialize)]
 struct Status<'a> {
@@ -40,6 +42,8 @@ struct Status<'a> {
     handshake_diagnostics: Option<HandshakeDiagnostics>,
     latency_ms: Option<u64>,
     region: Option<&'a str>,
+    exit: Option<&'a ObservedExit>,
+    exit_ipv6: Option<&'a ObservedExit>,
     node: Option<&'a str>,
     node_country: Option<&'a str>,
     rx_bps: u64,
@@ -60,6 +64,8 @@ impl<'a> Status<'a> {
             handshake_diagnostics: None,
             latency_ms: None,
             region: None,
+            exit: None,
+            exit_ipv6: None,
             node: None,
             node_country: None,
             rx_bps: 0,
@@ -91,12 +97,28 @@ pub(crate) fn run(
     preferred: Option<SocketAddr>,
     via_masque: Option<SocketAddr>,
     automatic: bool,
+    exit_policy: ExitPolicy,
     operation: &Operation,
 ) -> io::Result<()> {
     let mut status = Status::new(protocol, via_masque);
     status.write(dir)?;
-    let result = supervise(dir, protocol, preferred, via_masque, automatic, operation);
-    status.phase = "stopped";
+    let result = supervise(
+        dir,
+        protocol,
+        preferred,
+        via_masque,
+        automatic,
+        exit_policy,
+        operation,
+    );
+    status.phase = if result
+        .as_ref()
+        .is_err_and(|error| error.to_string() == NO_FOREIGN_EXIT)
+    {
+        "foreign-unavailable"
+    } else {
+        "stopped"
+    };
     status.error = result.as_ref().err().map(ToString::to_string);
     status.write(dir)?;
     result
@@ -108,6 +130,7 @@ fn supervise(
     preferred: Option<SocketAddr>,
     via_masque: Option<SocketAddr>,
     automatic: bool,
+    exit_policy: ExitPolicy,
     operation: &Operation,
 ) -> io::Result<()> {
     let account = if automatic {
@@ -116,14 +139,17 @@ fn supervise(
         Account::load(dir, protocol)?
     };
     let automatic = automatic && protocol.masque().is_none();
+    let strict = exit_policy == ExitPolicy::Foreign;
     let routing = Routing::load_or_default(dir)?;
     linux::check(&routing)?;
     let mut selection = Selection::new(routing, LiveGames::new(dir)?);
     let mut retry = Duration::from_secs(1);
-    let mut previous = None;
+    let mut lost = None;
+    let mut direct = DirectSweep::default();
     'retry: while !operation.stopped() {
         let probe = match Probe::new() {
             Ok(probe) => probe,
+            Err(error) if strict => return Err(error),
             Err(error) => {
                 recovering(dir, protocol, via_masque, error)?;
                 operation.wait(retry);
@@ -131,50 +157,96 @@ fn supervise(
                 continue;
             }
         };
+        let previous = lost.take();
+        let probe_carrier = automatic && (direct.is_empty() || previous.is_some());
         let mut last_error = None;
-        for discover in [false, true].into_iter().take(1 + usize::from(automatic)) {
-            let candidates = if discover {
-                if let Err(error) = scan::find_carrier(dir, &account, protocol, operation, None) {
-                    last_error = Some(error);
-                    break;
+        for discover in [false, true]
+            .into_iter()
+            .take(1 + usize::from(probe_carrier || strict))
+        {
+            let candidates = if strict {
+                if discover && !operation.stopped() {
+                    let found = scan::run(
+                        dir,
+                        protocol,
+                        false,
+                        None,
+                        automatic,
+                        exit_policy,
+                        operation,
+                    )?;
+                    if !found
+                        && automatic
+                        && !operation.stopped()
+                        && let Err(error) = scan::find_carrier(
+                            dir,
+                            &account,
+                            protocol,
+                            operation,
+                            None,
+                            exit_policy,
+                        )
+                    {
+                        eprintln!("r2o-warp: не удалось проверить запасной путь: {error}");
+                    }
                 }
-                scan::carrier_routes(dir, &account, protocol, None)?
-                    .into_iter()
-                    .map(|(endpoint, outer)| (endpoint, None, Some(outer)))
-                    .collect::<Vec<_>>()
+                let mut candidates = scan::foreign_direct(dir, &account, protocol, preferred)?;
+                if automatic {
+                    candidates.extend(
+                        scan::carrier_routes(dir, &account, protocol, None, exit_policy)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .take(3),
+                    );
+                }
+                prefer_verified_exits(&mut candidates, preferred);
+                candidates
+            } else if discover {
+                match scan::find_carrier(dir, &account, protocol, operation, None, exit_policy) {
+                    Ok(Some(candidate)) => vec![candidate],
+                    Ok(None) => break,
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
+                }
             } else if let Some(outer) = via_masque {
                 let address =
                     preferred.ok_or_else(|| crate::invalid("укажите внутренний узел WireGuard"))?;
-                vec![(Endpoint { protocol, address }, None, Some(outer))]
+                vec![Candidate {
+                    endpoint: Endpoint { protocol, address },
+                    name: None,
+                    via_masque: Some(outer),
+                    foreign: false,
+                }]
             } else {
                 let mut candidates = Vec::new();
-                if automatic {
-                    match scan::carrier_routes(dir, &account, protocol, preferred) {
-                        Ok(routes) => candidates.extend(
-                            routes
-                                .into_iter()
-                                .take(3)
-                                .map(|(endpoint, outer)| (endpoint, None, Some(outer))),
-                        ),
+                if probe_carrier {
+                    match scan::carrier_routes(dir, &account, protocol, preferred, exit_policy) {
+                        Ok(routes) => candidates.extend(routes.into_iter().take(3)),
                         Err(error) => last_error = Some(error),
                     }
                 }
-                candidates.extend(
-                    scan::best(dir, &account, protocol, preferred)?
-                        .into_iter()
-                        .take(if automatic { 2 } else { usize::MAX })
-                        .map(|(endpoint, name)| (endpoint, name, None)),
-                );
+                let ranked = || scan::best(dir, &account, protocol, preferred);
+                if automatic {
+                    candidates.extend(direct.next_batch(ranked)?);
+                    prefer_verified_exits(&mut candidates, preferred);
+                } else {
+                    candidates = ranked()?;
+                }
                 candidates
             };
-            for &(endpoint, name, outer) in candidates
+            for &Candidate {
+                endpoint,
+                name,
+                via_masque: outer,
+                ..
+            } in candidates
                 .iter()
-                .filter(|(endpoint, _, outer)| Some((*endpoint, *outer)) != previous)
-                .chain(
-                    candidates
-                        .iter()
-                        .filter(|(endpoint, _, outer)| Some((*endpoint, *outer)) == previous),
-                )
+                .filter(|candidate| Some((candidate.endpoint, candidate.via_masque)) != previous)
+                .chain(candidates.iter().filter(|candidate| {
+                    Some((candidate.endpoint, candidate.via_masque)) == previous
+                }))
             {
                 if operation.stopped() {
                     return Ok(());
@@ -198,14 +270,14 @@ fn supervise(
                     &account,
                     &mut selection,
                     &probe,
-                    (endpoint, name),
+                    (endpoint, name, exit_policy),
                     carrier.as_ref(),
                 ) {
                     Ok(()) => return Ok(()),
                     Err(SessionError::Routing(error)) => return Err(error),
                     Err(SessionError::Probe(error)) => last_error = Some(error),
                     Err(SessionError::Lost(error)) => {
-                        previous = Some((endpoint, outer));
+                        lost = Some((endpoint, outer));
                         recovering(dir, protocol, outer, error)?;
                         retry = Duration::from_secs(1);
                         operation.wait(retry);
@@ -214,13 +286,48 @@ fn supervise(
                 }
             }
         }
+        if strict && !operation.stopped() {
+            return Err(io::Error::other(NO_FOREIGN_EXIT));
+        }
         if let Some(error) = last_error {
             recovering(dir, protocol, via_masque, error)?;
         }
-        operation.wait(retry);
-        retry = (retry * 2).min(Duration::from_secs(30));
+        if automatic && !direct.is_empty() {
+            operation.wait(Duration::from_secs(1));
+        } else {
+            operation.wait(retry);
+            retry = (retry * 2).min(Duration::from_secs(30));
+        }
     }
     Ok(())
+}
+
+fn prefer_verified_exits(candidates: &mut [Candidate], preferred: Option<SocketAddr>) {
+    candidates.sort_by_key(|candidate| {
+        (
+            Some(candidate.endpoint.address) != preferred,
+            !candidate.foreign,
+        )
+    });
+}
+
+#[derive(Default)]
+struct DirectSweep(VecDeque<Candidate>);
+
+impl DirectSweep {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn next_batch(
+        &mut self,
+        ranked: impl FnOnce() -> io::Result<Vec<Candidate>>,
+    ) -> io::Result<std::collections::vec_deque::Drain<'_, Candidate>> {
+        if self.0.is_empty() {
+            self.0 = ranked()?.into();
+        }
+        Ok(self.0.drain(..self.0.len().min(2)))
+    }
 }
 
 fn recovering(
@@ -247,10 +354,10 @@ fn session(
     account: &Account,
     selection: &mut Selection,
     probe: &Probe,
-    target: (Endpoint, Option<ServerName>),
+    target: (Endpoint, Option<ServerName>, ExitPolicy),
     carrier: Option<&MasqueRoute>,
 ) -> Result<(), SessionError> {
-    let (endpoint, name) = target;
+    let (endpoint, name, exit_policy) = target;
     let mut tunnel = match carrier {
         Some(carrier) => crate::transport::open_with_carrier(
             account,
@@ -278,15 +385,39 @@ fn session(
         SessionError::Probe(error)
     })?;
     let (warmup, _) = probe
-        .metadata(&mut tunnel, account)
+        .metadata_ipv4(&mut tunnel, account)
         .map_err(SessionError::Probe)?;
     if operation.stopped() {
         return Ok(());
     }
     let (second, meta) = probe
-        .metadata(&mut tunnel, account)
+        .metadata_ipv4(&mut tunnel, account)
         .map_err(SessionError::Probe)?;
     let latency = (warmup + second) / 2;
+    let observe = |tunnel: &mut Tunnel, ipv6| {
+        (!operation.stopped())
+            .then(|| {
+                probe
+                    .observed_exit(
+                        tunnel,
+                        account,
+                        ipv6,
+                        Instant::now() + Duration::from_secs(2),
+                    )
+                    .ok()
+            })
+            .flatten()
+    };
+    let exit = observe(&mut tunnel, false);
+    if !exit_policy.accepts(exit.as_ref()) && !operation.stopped() {
+        return Err(SessionError::Probe(io::Error::other(
+            "узел не подтвердил зарубежную страну выхода IPv4",
+        )));
+    }
+    let exit_ipv6 = account.ipv6().and_then(|_| observe(&mut tunnel, true));
+    let ipv6 = account
+        .ipv6()
+        .filter(|_| exit_ipv6.is_some() && exit_policy.accepts(exit_ipv6.as_ref()));
     if operation.stopped() {
         return Ok(());
     }
@@ -295,7 +426,9 @@ fn session(
     status.endpoint = Some(endpoint.address);
     status.handshake_diagnostics = diagnostics;
     status.latency_ms = Some(duration_ms(latency));
-    status.region = Some(&meta.country);
+    status.region = exit.as_ref().map(|value| value.country.as_str());
+    status.exit = exit.as_ref();
+    status.exit_ipv6 = ipv6.and(exit_ipv6.as_ref());
     status.node = Some(&meta.colo.iata);
     status.node_country = Some(&meta.colo.cca2);
     tunnel.enable_readiness().map_err(SessionError::Routing)?;
@@ -304,7 +437,7 @@ fn session(
         &selection.routing,
         carrier.map_or(endpoint.address, |route| route.endpoint),
         account.ipv4(),
-        account.ipv6(),
+        ipv6,
         &selection.addresses,
     )
     .map_err(SessionError::Routing)?;
@@ -326,10 +459,10 @@ fn session(
             dir,
             account,
             endpoint,
-            handshake,
-            latency,
+            (handshake, latency),
             &meta,
             tunnel.server_name(),
+            exit.as_ref(),
         )
     {
         eprintln!("r2o-warp: не удалось сохранить проверенную точку: {error}");
@@ -591,5 +724,61 @@ impl Cpu {
         (self.hertz > 0.0 && !elapsed.is_zero()).then(|| {
             now.saturating_sub(previous) as f64 * 100.0 / self.hertz / elapsed.as_secs_f64()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_direct_sweep_reaches_later_endpoints_before_repeating() {
+        let ranked = (1..=5)
+            .map(|host| Candidate {
+                endpoint: Endpoint {
+                    protocol: Protocol::Wireguard,
+                    address: (Ipv4Addr::new(192, 0, 2, host), 2408).into(),
+                },
+                name: None,
+                via_masque: None,
+                foreign: false,
+            })
+            .collect::<Vec<_>>();
+        let mut sweep = DirectSweep::default();
+        let mut builds = 0;
+        let mut next = || {
+            sweep
+                .next_batch(|| {
+                    builds += 1;
+                    Ok(ranked.clone())
+                })
+                .unwrap()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(next(), ranked[..2]);
+        assert_eq!(next(), ranked[2..4]);
+        assert_eq!(next(), ranked[4..]);
+        assert_eq!(next(), ranked[..2]);
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn automatic_selection_compares_public_exit_across_carrier_and_direct_routes() {
+        let candidate = |host, via_masque, foreign| Candidate {
+            endpoint: Endpoint {
+                protocol: Protocol::Wireguard,
+                address: (Ipv4Addr::new(192, 0, 2, host), 2408).into(),
+            },
+            name: None,
+            via_masque,
+            foreign,
+        };
+        let carrier = candidate(1, Some("162.159.198.2:443".parse().unwrap()), false);
+        let direct = candidate(2, None, true);
+        let mut candidates = [carrier, direct];
+        prefer_verified_exits(&mut candidates, None);
+        assert_eq!(candidates, [direct, carrier]);
+        prefer_verified_exits(&mut candidates, Some(carrier.endpoint.address));
+        assert_eq!(candidates, [carrier, direct]);
     }
 }

@@ -98,13 +98,17 @@ function sortRows(rows, field) {
   if (field === "rank") return rows;
   return rows.slice().sort((a, b) => {
     if (field === "node_country" || field === "region") {
-      const countryA = countryName(a[field]);
-      const countryB = countryName(b[field]);
+      const countryA = countryName(field === "region" ? a.exit?.country : a[field]);
+      const countryB = countryName(field === "region" ? b.exit?.country : b[field]);
       return Number(!countryA) - Number(!countryB) || countryOrder.compare(countryA, countryB);
     }
     if (!finite(a[field]) || !finite(b[field])) return Number(!finite(a[field])) - Number(!finite(b[field]));
     return (a[field] - b[field]) * (field === "speed_bps" ? -1 : 1);
   });
+}
+
+function foreignExit(row) {
+  return !!(row.exit?.ip && row.exit.country && row.exit.country !== "RU");
 }
 
 function best(rows, field, descending) {
@@ -615,6 +619,7 @@ class WarpPanel {
     this.scanKey = "";
     this.preferred = {};
     this.$("warp-protocol").addEventListener("change", () => this.render());
+    this.$("warp-foreign-only").addEventListener("change", () => this.render());
     this.$("warp-confirmed-only").addEventListener("change", () => this.renderScan());
     this.$("warp-sort").addEventListener("change", () => {
       this.renderEndpoints(this.$("warp-protocol").value);
@@ -681,13 +686,15 @@ class WarpPanel {
     let command = action;
     if (["register", "enable-account", "revoke"].includes(action)) command = action + "/" + hasAccount;
     let settings = data.routing;
+    const strict = this.$("warp-foreign-only").checked;
     if (action === "connect") {
-      command = "connect-auto/" + protocol;
+      command = (strict ? "connect-foreign/" : "connect-auto/") + protocol;
       const endpoint = this.$("warp-endpoint").value;
       if (endpoint) settings = { endpoint };
     }
     if (action === "scan") {
-      command = (this.$("warp-speed-test").checked ? "scan-auto-speed" : "scan-auto") + "/" + protocol;
+      const mode = strict ? "scan-foreign" : "scan-auto";
+      command = mode + (this.$("warp-speed-test").checked ? "-speed/" : "/") + protocol;
     }
     this.error = "";
     if (action === "configure") this.savingRoutes = true;
@@ -730,6 +737,7 @@ class WarpPanel {
     this.$("warp-cancel").hidden = state.operation !== "scan";
     this.$("warp-cancel").disabled = !state.controls || busy === "stop";
     this.$("warp-speed-test").disabled = !canScan;
+    this.$("warp-foreign-only").disabled = !controls || scanning;
     this.$("warp-connect").disabled = !!blocked || this.routesDirty;
     this.$("warp-connect").hidden = state.operation === "connect" || !!state.starting;
     this.$("warp-stop").hidden = state.operation !== "connect" && !state.starting;
@@ -740,7 +748,9 @@ class WarpPanel {
     const parentError = this.manager.error;
     const warpError = this.error || (["configure-games", "refresh-games", "install", "rollback", "remove"]
       .includes(parentError?.action) ? "" : parentError?.message);
-    const lastMessage = last && (last.ok ? completed[last.action] : failed[last.action]);
+    const lastMessage = last && (!last.ok && last.action === "connect" && state.tunnel?.phase === "foreign-unavailable"
+      ? "Подтверждённый зарубежный выход не найден. Туннель отключён."
+      : last.ok ? completed[last.action] : failed[last.action]);
     const message = warpError || lastMessage || (busy && "Операция WARP выполняется…") || "";
     this.$("warp-operation-message").hidden = !message;
     this.$("warp-operation-message").dataset.tone = warpError || last?.ok === false ? "bad" : "idle";
@@ -769,8 +779,10 @@ class WarpPanel {
 
   renderEndpoints(protocol) {
     const scan = this.state.scan;
-    const rows = scan?.protocol === protocol && scan.phase === "complete" && Array.isArray(scan.rows)
-      ? scan.rows.filter(row => row?.endpoint?.address && row.outcome === "confirmed") : [];
+    const strict = this.$("warp-foreign-only").checked;
+    const complete = scan?.protocol === protocol && scan.phase === "complete";
+    const rows = complete && Array.isArray(scan.rows)
+      ? scan.rows.filter(row => row?.endpoint?.address && row.outcome === "confirmed" && (!strict || foreignExit(row))) : [];
     this.$("warp-picker-controls").hidden = !rows.length;
     const query = this.$("warp-node-search").value.trim().toLocaleLowerCase();
     const sort = this.$("warp-sort").value;
@@ -780,8 +792,8 @@ class WarpPanel {
     if (this.endpointKey !== key) {
       this.endpointKey = key;
       const shown = sortRows(rows.filter(row => !query || [
-        row.endpoint.address, row.node, row.node_city, row.node_country, row.region,
-        countryName(row.node_country), countryName(row.region)
+        row.endpoint.address, row.node, row.node_city, row.node_country, row.exit?.country,
+        countryName(row.node_country), countryName(row.exit?.country)
       ].some(value => value?.toLocaleLowerCase().includes(query))), sort);
       this.$("warp-endpoint-no-matches").hidden = !rows.length || !query || !!shown.length;
       choices.replaceChildren(...[null, ...shown].map(row => {
@@ -809,6 +821,7 @@ class WarpPanel {
           ? [row.endpoint.address, delay(row.https_ms), finite(row.speed_bps) ? rate(row.speed_bps) : ""].filter(Boolean).join(" · ")
           : "Прямое подключение или через MASQUE");
         if (row?.via_masque) meta.append(" · Через MASQUE");
+        if (row?.exit?.country) meta.append(" · Выход " + countryName(row.exit.country));
         meta.className = "warp-node-choice-meta";
         copy.append(title, meta);
         label.append(radio, copy);
@@ -820,13 +833,15 @@ class WarpPanel {
     this.$("warp-endpoint").value = value;
     choices.querySelectorAll("input").forEach(input => { input.checked = input.value === value; });
     const country = this.$("warp-endpoint-country");
-    const code = selected?.node_country;
+    const code = selected?.exit?.country;
     if (this.endpointCountry !== code) {
       this.endpointCountry = code;
       country.hidden = !code;
-      if (code) country.replaceChildren(countryLabel(this.doc, code));
+      if (code) country.replaceChildren("Выход ", countryLabel(this.doc, code));
     }
-    this.text("warp-endpoint-note", rows.length
+    this.text("warp-endpoint-note", strict && complete && !rows.length
+      ? "Подтверждённого зарубежного выхода в результатах нет."
+      : rows.length
       ? "При сбое выбранного узла R2O проверяет другие точки."
       : "Для ручного выбора выполните поиск узлов на этом транспорте.");
   }
@@ -835,6 +850,7 @@ class WarpPanel {
     const state = this.state;
     if (!state || this.app.screen !== "warp") return;
     const protocol = this.$("warp-protocol").value;
+    const strict = this.$("warp-foreign-only").checked;
     const scan = state.scan?.protocol === protocol ? state.scan : null;
     const scanning = state.busy === "scan" || this.localAction === "scan" || state.operation === "scan";
     const phase = scan?.phase;
@@ -857,7 +873,7 @@ class WarpPanel {
     progress.max = Math.max(1, total || 1);
     if (done === undefined || phase === "speed" || phase === "complete") progress.removeAttribute("value");
     else progress.value = done;
-    const good = rows.filter(row => row.outcome === "confirmed");
+    const good = rows.filter(row => row.outcome === "confirmed" && (!strict || foreignExit(row)));
     const latencies = best(good, "https_ms", false);
     const speeds = best(good, "speed_bps", true);
     this.text("warp-checked", done === undefined || total === undefined ? "—" : done + " / " + total);
@@ -872,7 +888,7 @@ class WarpPanel {
     this.$("warp-rows-empty").hidden = !!shown.length;
     this.text("warp-rows-empty", !scan ? "Запустите поиск для выбранного транспорта."
       : confirmedOnly ? "Подтверждённых узлов пока нет." : "Результатов пока нет.");
-    const key = JSON.stringify([confirmedOnly, sort, phase, rows, this.preferred[protocol]]);
+    const key = JSON.stringify([strict, confirmedOnly, sort, phase, rows, this.preferred[protocol]]);
     if (this.scanKey === key) return;
     this.scanKey = key;
     bars(this.$("warp-latency-bars"), latencies, "https_ms", delay, "Нет подтверждённых измерений.");
@@ -895,8 +911,12 @@ class WarpPanel {
       place.append(countryLabel(this.doc, row.node_country));
       placement.append(place);
       const region = create(this.doc, "td");
-      region.append(countryLabel(this.doc, row.region));
-      if (row.outcome === "confirmed" && phase === "complete") {
+      if (row.exit?.ip && row.exit.country) {
+        region.append(countryLabel(this.doc, row.exit.country), create(this.doc, "div", row.exit.ip));
+      } else {
+        region.textContent = "—";
+      }
+      if (row.outcome === "confirmed" && phase === "complete" && (!strict || foreignExit(row))) {
         const selected = row.endpoint.address === this.preferred[protocol];
         node.toggleAttribute("data-preferred", selected);
         const choose = create(this.doc, "button", selected ? "Выбран" : "Выбрать");
@@ -937,14 +957,20 @@ class WarpPanel {
     const carrier = live && tunnel.via_masque ? " через MASQUE." : "";
     this.text("warp-tunnel-note", (notes[phase] || "") + transport + carrier);
     this.text("warp-active-endpoint", tunnel.endpoint || "—");
-    const locationKey = JSON.stringify([tunnel.region, tunnel.node_country, tunnel.node]);
+    const locationKey = JSON.stringify([tunnel.node_country, tunnel.node, tunnel.exit, tunnel.exit_ipv6]);
     if (this.activeLocationKey !== locationKey) {
       this.activeLocationKey = locationKey;
       const location = this.$("warp-active-location");
-      const node = tunnel.node_country && tunnel.node_country !== tunnel.region
-        ? countryLabel(this.doc, tunnel.node_country) : null;
-      const parts = [tunnel.region && countryLabel(this.doc, tunnel.region), tunnel.node, node].filter(Boolean);
+      const parts = [tunnel.node_country && countryLabel(this.doc, tunnel.node_country), tunnel.node].filter(Boolean);
       location.replaceChildren(...(parts.length ? parts.flatMap((part, index) => index ? [" · ", part] : [part]) : ["—"]));
+      const exits = [["IPv4", tunnel.exit], ["IPv6", tunnel.exit_ipv6]]
+        .filter(([, exit]) => exit?.ip && exit.country)
+        .map(([family, exit]) => {
+          const element = create(this.doc, "div");
+          element.append(family + " · ", countryLabel(this.doc, exit.country), create(this.doc, "div", exit.ip));
+          return element;
+        });
+      this.$("warp-active-exit").replaceChildren(...(exits.length ? exits : [live ? "Не подтверждён" : "—"]));
     }
     this.text("warp-active-latency", delay(tunnel.latency_ms));
     this.text("warp-active-bps", rate(tunnel.rx_bps) + " / " + rate(tunnel.tx_bps));
