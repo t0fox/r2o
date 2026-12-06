@@ -55,13 +55,22 @@ pub(crate) fn read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     private(&metadata)?;
-    if !metadata.is_file() || metadata.len() > max {
-        return Err(invalid("недопустимый размер или тип файла состояния WARP"));
+    if !metadata.is_file() {
+        return Err(invalid("ожидался обычный файл состояния WARP"));
+    }
+    if metadata.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "превышен размер файла состояния WARP",
+        ));
     }
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
-        return Err(invalid("превышен размер файла состояния WARP"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "превышен размер файла состояния WARP",
+        ));
     }
     Ok(bytes)
 }

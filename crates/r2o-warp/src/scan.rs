@@ -251,9 +251,17 @@ pub(crate) fn remember(
 }
 
 fn read_catalog(dir: &Path, account: &Account, protocol: Protocol) -> io::Result<Catalog> {
-    let mut catalog = match state::read(&dir.join(catalog_name(protocol)), MAX_CATALOG) {
-        Ok(bytes) => serde_json::from_slice::<Catalog>(&bytes).map_err(io::Error::other)?,
+    let data = state::read(&dir.join(catalog_name(protocol)), MAX_CATALOG).and_then(|bytes| {
+        serde_json::from_slice::<Catalog>(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    });
+    let mut catalog = match data {
+        Ok(catalog) => catalog,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Catalog::default(),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            eprintln!("r2o-warp: пропущен повреждённый каталог узлов: {error}");
+            Catalog::default()
+        }
         Err(error) => return Err(error),
     };
     if catalog.account_id != account.id() {
@@ -549,16 +557,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn account() -> Account {
+        let peer = boringtun::x25519::PublicKey::from([2; 32]);
+        Account::Wireguard(crate::account::Account::fixture([1; 32], peer))
+    }
+
     #[test]
     fn preferred_endpoint_has_priority_only_for_the_confirmed_transport() {
-        let account = Account::Wireguard(
-            serde_json::from_value(json!({
-                "id": "test", "token": "test",
-                "keys": {"secret": vec![1; 32], "peer": vec![2; 32]},
-                "ipv4": "172.16.0.2", "ipv6": null, "reserved": [0, 0, 0], "endpoint": null
-            }))
-            .unwrap(),
-        );
+        let account = account();
         let first = "162.159.192.5:2408".parse().unwrap();
         let chosen = "[2606:4700:100::a2]:2408".parse().unwrap();
         let other_transport = "162.159.192.6:4500".parse().unwrap();
@@ -571,7 +577,7 @@ mod tests {
             .unwrap()
         };
         let catalog = Catalog {
-            account_id: "test".into(),
+            account_id: account.id().to_owned(),
             rows: vec![
                 row(Protocol::Wireguard, first),
                 row(Protocol::Wireguard, chosen),
@@ -587,5 +593,35 @@ mod tests {
         };
         assert_eq!(&addresses(chosen)[..2], &[chosen, first]);
         assert_eq!(&addresses(other_transport)[..2], &[first, chosen]);
+    }
+
+    #[test]
+    fn damaged_catalog_does_not_prevent_search() {
+        let mut nonce = [0; 8];
+        assert!(r2o_core::random::fill_exact(&mut nonce));
+        let dir = std::env::temp_dir().join(format!(
+            "r2o-warp-catalog-{:016x}",
+            u64::from_ne_bytes(nonce)
+        ));
+        state::prepare(&dir).unwrap();
+        let account = account();
+        let protocol = Protocol::Wireguard;
+        let path = dir.join(catalog_name(protocol));
+        let oversized = vec![b' '; MAX_CATALOG as usize + 1];
+        for bytes in [b"{\"rows\":".as_slice(), oversized.as_slice()] {
+            state::write(&path, bytes).unwrap();
+            let catalog = read_catalog(&dir, &account, protocol).unwrap();
+            assert!(catalog.rows.is_empty());
+            assert!(
+                !candidates(&account, protocol, &catalog, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_catalog(&dir, &account, protocol).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }
