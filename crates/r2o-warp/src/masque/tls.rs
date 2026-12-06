@@ -7,8 +7,6 @@ use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, Signa
 use std::io;
 use std::sync::Arc;
 
-pub(super) const SNI: &str = "consumer-masque.cloudflareclient.com";
-
 pub(super) fn client_config(account: &Account, alpn: &[u8]) -> io::Result<ClientConfig> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier = PinnedPeer {

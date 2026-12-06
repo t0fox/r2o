@@ -80,7 +80,7 @@ fn probe_fixture(target: IpAddr, first: Option<IpAddr>) {
         tls: Arc::new(tls),
     };
     let (endpoint, worker) = connect_fixture(outer_cert, inner_cert, target, verifier);
-    let mut tunnel = transport::Tunnel::open(&account, endpoint, Protocol::MasqueH2).unwrap();
+    let mut tunnel = transport::Tunnel::open(&account, endpoint, Protocol::MasqueH2, None).unwrap();
     tunnel
         .handshake(Instant::now() + Duration::from_secs(3))
         .unwrap();

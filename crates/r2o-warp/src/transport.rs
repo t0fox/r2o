@@ -53,13 +53,18 @@ pub(crate) enum Tunnel {
 }
 
 impl Tunnel {
-    pub fn open(account: &Account, endpoint: SocketAddr, protocol: Protocol) -> io::Result<Self> {
+    pub fn open(
+        account: &Account,
+        endpoint: SocketAddr,
+        protocol: Protocol,
+        preferred_name: Option<masque::ServerName>,
+    ) -> io::Result<Self> {
         match account {
             Account::Wireguard(account) => Wireguard::open(account, endpoint, protocol)
                 .map(|tunnel| Self::Wireguard(Box::new(tunnel))),
             Account::Masque(account) => {
                 let mode = protocol.masque().expect("ожидался протокол MASQUE");
-                masque::Tunnel::open(account, endpoint, mode)
+                masque::Tunnel::open(account, endpoint, mode, preferred_name)
                     .map(|tunnel| Self::Masque(Box::new(tunnel)))
             }
         }
@@ -69,6 +74,13 @@ impl Tunnel {
         match self {
             Self::Wireguard(tunnel) => tunnel.handshake(deadline),
             Self::Masque(tunnel) => tunnel.handshake(deadline),
+        }
+    }
+
+    pub fn server_name(&self) -> Option<masque::ServerName> {
+        match self {
+            Self::Wireguard(_) => None,
+            Self::Masque(tunnel) => Some(tunnel.server_name()),
         }
     }
 

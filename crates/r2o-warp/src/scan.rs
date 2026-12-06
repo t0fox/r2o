@@ -2,6 +2,7 @@ use crate::{
     MTU, Protocol, duration_ms,
     echo::Echo,
     invalid,
+    masque::ServerName,
     measure::Probe,
     operation::Operation,
     state,
@@ -49,6 +50,8 @@ enum Outcome {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ResultRow {
     pub endpoint: Endpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    masque_name: Option<ServerName>,
     outcome: Outcome,
     handshake_ms: Option<u64>,
     https_ms: Option<u64>,
@@ -121,8 +124,14 @@ pub(crate) fn run(
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::sync_channel(parallel);
         for _ in 0..parallel {
-            let (sender, queue, probe, account, confirmed) =
-                (sender.clone(), &queue, &probe, &account, &confirmed);
+            let (sender, queue, probe, account, confirmed, catalog) = (
+                sender.clone(),
+                &queue,
+                &probe,
+                &account,
+                &confirmed,
+                &catalog,
+            );
             std::thread::Builder::new()
                 .name("r2o-warp-probe".into())
                 .stack_size(384 * 1024)
@@ -139,7 +148,8 @@ pub(crate) fn run(
                         pending.pop_front()
                     });
                     for endpoint in endpoints {
-                        let row = measure(account, probe, endpoint, operation);
+                        let row =
+                            measure(account, probe, endpoint, catalog.name(endpoint), operation);
                         if row.outcome == Outcome::Confirmed {
                             confirmed.fetch_add(1, Ordering::Relaxed);
                         }
@@ -176,7 +186,12 @@ pub(crate) fn run(
             }
             let endpoint = row.endpoint;
             row.speed_bps = (|| {
-                let mut tunnel = Tunnel::open(&account, endpoint.address, endpoint.protocol)?;
+                let mut tunnel = Tunnel::open(
+                    &account,
+                    endpoint.address,
+                    endpoint.protocol,
+                    row.masque_name,
+                )?;
                 tunnel.handshake(Instant::now() + Duration::from_secs(2))?;
                 probe.speed(&mut tunnel, &account)
             })()
@@ -222,13 +237,16 @@ pub(crate) fn remember(
     handshake: Duration,
     latency: Duration,
     metadata: &crate::measure::Metadata,
+    masque_name: Option<ServerName>,
 ) -> io::Result<()> {
     let mut catalog = read_catalog(dir, account, endpoint.protocol)?;
     if let Some(row) = catalog.rows.iter_mut().find(|row| row.endpoint == endpoint) {
         row.tested_at = now();
+        row.masque_name = masque_name;
     } else {
         catalog.rows.push(ResultRow {
             endpoint,
+            masque_name,
             outcome: Outcome::Confirmed,
             handshake_ms: Some(duration_ms(handshake)),
             https_ms: Some(duration_ms(latency)),
@@ -285,13 +303,21 @@ pub(crate) fn best(
     account: &Account,
     protocol: Protocol,
     preferred: Option<SocketAddr>,
-) -> io::Result<Vec<Endpoint>> {
-    candidates(
-        account,
-        protocol,
-        &read_catalog(dir, account, protocol)?,
-        preferred,
-    )
+) -> io::Result<Vec<(Endpoint, Option<ServerName>)>> {
+    let catalog = read_catalog(dir, account, protocol)?;
+    Ok(candidates(account, protocol, &catalog, preferred)?
+        .into_iter()
+        .map(|endpoint| (endpoint, catalog.name(endpoint)))
+        .collect())
+}
+
+impl Catalog {
+    fn name(&self, endpoint: Endpoint) -> Option<ServerName> {
+        self.rows
+            .iter()
+            .find(|row| row.endpoint == endpoint)
+            .and_then(|row| row.masque_name)
+    }
 }
 
 fn candidates(
@@ -344,6 +370,12 @@ fn candidates(
         if protocol == Protocol::MasqueH3 {
             for host in [1, 2] {
                 push((Ipv4Addr::new(162, 159, 198, host), port).into());
+            }
+        } else if protocol == Protocol::MasqueH2 {
+            for host in [2, 1] {
+                for &block in blocks {
+                    push((Ipv4Addr::new(162, 159, block, host), port).into());
+                }
             }
         } else {
             for &block in blocks {
@@ -423,10 +455,12 @@ fn measure(
     account: &Account,
     probe: &Probe,
     endpoint: Endpoint,
+    preferred_name: Option<ServerName>,
     operation: &Operation,
 ) -> ResultRow {
     let mut row = ResultRow {
         endpoint,
+        masque_name: None,
         outcome: Outcome::LocalError,
         handshake_ms: None,
         https_ms: None,
@@ -439,7 +473,8 @@ fn measure(
         speed_bps: None,
         tested_at: now(),
     };
-    let Ok(mut tunnel) = Tunnel::open(account, endpoint.address, endpoint.protocol) else {
+    let Ok(mut tunnel) = Tunnel::open(account, endpoint.address, endpoint.protocol, preferred_name)
+    else {
         return row;
     };
     let latency = match tunnel.handshake(Instant::now() + Duration::from_secs(2)) {
@@ -458,6 +493,7 @@ fn measure(
         Err(_) => return row,
     };
     row.handshake_ms = Some(duration_ms(latency));
+    row.masque_name = tunnel.server_name();
     let mut good = 0;
     let mut elapsed = Duration::ZERO;
     let mut final_ok = false;

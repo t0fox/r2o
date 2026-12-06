@@ -5,6 +5,7 @@ use crate::{
     echo::Echo,
     game_runtime::LiveGames,
     linux::{self, Routes},
+    masque::ServerName,
     measure::Probe,
     operation::Operation,
     routing::Routing,
@@ -115,13 +116,13 @@ fn supervise(
         };
         let candidates = scan::best(dir, &account, protocol, preferred)?;
         let mut last_error = None;
-        for endpoint in candidates
+        for &(endpoint, name) in candidates
             .iter()
-            .filter(|endpoint| Some(**endpoint) != previous)
+            .filter(|(endpoint, _)| Some(*endpoint) != previous)
             .chain(
                 candidates
                     .iter()
-                    .filter(|endpoint| Some(**endpoint) == previous),
+                    .filter(|(endpoint, _)| Some(*endpoint) == previous),
             )
         {
             if operation.stopped() {
@@ -130,14 +131,21 @@ fn supervise(
             let mut connecting = Status::new(protocol);
             connecting.endpoint = Some(endpoint.address);
             connecting.write(dir)?;
-            match session(dir, operation, &account, &mut selection, &probe, *endpoint) {
+            match session(
+                dir,
+                operation,
+                &account,
+                &mut selection,
+                &probe,
+                (endpoint, name),
+            ) {
                 Ok(()) => return Ok(()),
                 Err(SessionError::Routing(error)) => return Err(error),
                 Err(SessionError::Probe(error)) => {
                     let _ = last_error.insert(error);
                 }
                 Err(SessionError::Lost(error)) => {
-                    previous = Some(*endpoint);
+                    previous = Some(endpoint);
                     recovering(dir, protocol, error)?;
                     retry = Duration::from_secs(1);
                     last_error = None;
@@ -173,10 +181,11 @@ fn session(
     account: &Account,
     selection: &mut Selection,
     probe: &Probe,
-    endpoint: Endpoint,
+    target: (Endpoint, Option<ServerName>),
 ) -> Result<(), SessionError> {
-    let mut tunnel =
-        Tunnel::open(account, endpoint.address, endpoint.protocol).map_err(SessionError::Probe)?;
+    let (endpoint, name) = target;
+    let mut tunnel = Tunnel::open(account, endpoint.address, endpoint.protocol, name)
+        .map_err(SessionError::Probe)?;
     let handshake = tunnel
         .handshake(Instant::now() + Duration::from_secs(2))
         .map_err(SessionError::Probe)?;
@@ -223,7 +232,15 @@ fn session(
         .lease(&selection.routing, None)
         .map_err(SessionError::Routing)?;
     status.write(dir).map_err(SessionError::Routing)?;
-    if let Err(error) = scan::remember(dir, account, endpoint, handshake, latency, &meta) {
+    if let Err(error) = scan::remember(
+        dir,
+        account,
+        endpoint,
+        handshake,
+        latency,
+        &meta,
+        tunnel.server_name(),
+    ) {
         eprintln!("r2o-warp: не удалось сохранить проверенную точку: {error}");
     }
     let result = pump(

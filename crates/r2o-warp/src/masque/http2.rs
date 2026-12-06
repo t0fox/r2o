@@ -1,4 +1,4 @@
-use super::{capsule, check_response, tls};
+use super::{ServerName, capsule, check_response};
 use crate::MTU;
 use bytes::{Buf as _, Bytes};
 use std::future::poll_fn;
@@ -17,7 +17,11 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub async fn connect(endpoint: SocketAddr, tls: Arc<rustls::ClientConfig>) -> io::Result<Self> {
+    pub async fn connect(
+        endpoint: SocketAddr,
+        tls: Arc<rustls::ClientConfig>,
+        name: ServerName,
+    ) -> io::Result<Self> {
         let socket = if endpoint.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
@@ -30,7 +34,8 @@ impl Session {
         }
         let socket = socket.connect(endpoint).await?;
         socket.set_nodelay(true)?;
-        let name = rustls::pki_types::ServerName::try_from(tls::SNI).map_err(io::Error::other)?;
+        let name =
+            rustls::pki_types::ServerName::try_from(name.as_str()).map_err(io::Error::other)?;
         let tls = tokio_rustls::TlsConnector::from(tls)
             .connect(name, socket)
             .await?;
@@ -160,7 +165,10 @@ mod tests {
     use crate::masque::{Account, Protocol, Tunnel};
     use std::time::{Duration, Instant};
 
-    fn serve(cert: rcgen::Certificate) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
+    fn serve(
+        cert: rcgen::Certificate,
+        require_alternate_name: bool,
+    ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let target = listener.local_addr().unwrap();
@@ -184,10 +192,22 @@ mod tests {
             runtime.block_on(async move {
                 tokio::time::timeout(Duration::from_secs(4), async move {
                     let listener = tokio::net::TcpListener::from_std(listener)?;
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
                     let (socket, _) = listener.accept().await?;
-                    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
-                        .accept(socket)
-                        .await?;
+                    let mut tls = acceptor.accept(socket).await?;
+                    assert_eq!(
+                        tls.get_ref().1.server_name(),
+                        Some(ServerName::Consumer.as_str())
+                    );
+                    if require_alternate_name {
+                        drop(tls);
+                        let (socket, _) = listener.accept().await?;
+                        tls = acceptor.accept(socket).await?;
+                        assert_eq!(
+                            tls.get_ref().1.server_name(),
+                            Some(ServerName::Cloudflare.as_str())
+                        );
+                    }
                     let mut connection =
                         h2::server::handshake(tls).await.map_err(io::Error::other)?;
                     let (request, mut respond) = connection
@@ -235,11 +255,12 @@ mod tests {
     fn native_h2_connect_ip_roundtrip_and_pinning() {
         let cert = rcgen::generate_simple_self_signed(vec!["fixture.local".into()]).unwrap();
         let account = Account::fixture(cert.get_key_pair().public_key_der());
-        let (target, server) = serve(cert);
-        let mut tunnel = Tunnel::open(&account, target, Protocol::H2).unwrap();
+        let (target, server) = serve(cert, true);
+        let mut tunnel = Tunnel::open(&account, target, Protocol::H2, None).unwrap();
         tunnel
             .handshake(Instant::now() + Duration::from_secs(3))
             .unwrap();
+        assert_eq!(tunnel.server_name(), ServerName::Cloudflare);
         #[cfg(target_os = "linux")]
         {
             tunnel.enable_readiness().unwrap();
@@ -268,8 +289,8 @@ mod tests {
         server.join().unwrap().unwrap();
 
         let wrong_cert = rcgen::generate_simple_self_signed(vec!["fixture.local".into()]).unwrap();
-        let (target, server) = serve(wrong_cert);
-        let result = Tunnel::open(&account, target, Protocol::H2)
+        let (target, server) = serve(wrong_cert, false);
+        let result = Tunnel::open(&account, target, Protocol::H2, None)
             .unwrap()
             .handshake(Instant::now() + Duration::from_secs(3));
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);

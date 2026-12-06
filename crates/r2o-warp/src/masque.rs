@@ -9,6 +9,7 @@ mod tls;
 pub(crate) use account::Account;
 
 use crate::{MTU, invalid};
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,10 +21,36 @@ pub(crate) enum Protocol {
     H3,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) enum ServerName {
+    #[default]
+    #[serde(rename = "consumer-masque.cloudflareclient.com")]
+    Consumer,
+    #[serde(rename = "www.cloudflare.com")]
+    Cloudflare,
+}
+
+impl ServerName {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Consumer => "consumer-masque.cloudflareclient.com",
+            Self::Cloudflare => "www.cloudflare.com",
+        }
+    }
+
+    fn alternate(self) -> Self {
+        match self {
+            Self::Consumer => Self::Cloudflare,
+            Self::Cloudflare => Self::Consumer,
+        }
+    }
+}
+
 pub(crate) struct Tunnel {
     endpoint: SocketAddr,
     protocol: Protocol,
     tls: Arc<rustls::ClientConfig>,
+    server_name: ServerName,
     session: Option<Session>,
     runtime: Option<tokio::runtime::Runtime>,
     #[cfg(target_os = "linux")]
@@ -36,7 +63,12 @@ enum Session {
 }
 
 impl Tunnel {
-    pub fn open(account: &Account, endpoint: SocketAddr, protocol: Protocol) -> io::Result<Self> {
+    pub fn open(
+        account: &Account,
+        endpoint: SocketAddr,
+        protocol: Protocol,
+        preferred_name: Option<ServerName>,
+    ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -48,6 +80,7 @@ impl Tunnel {
             endpoint,
             protocol,
             tls: Arc::new(tls::client_config(account, alpn)?),
+            server_name: preferred_name.unwrap_or_default(),
             session: None,
             runtime: Some(runtime),
             #[cfg(target_os = "linux")]
@@ -56,25 +89,56 @@ impl Tunnel {
     }
 
     pub fn handshake(&mut self, deadline: Instant) -> io::Result<Duration> {
-        let start = Instant::now();
         let runtime = self.runtime.as_ref().ok_or(io::ErrorKind::AlreadyExists)?;
         self.session.take();
-        self.session = Some(runtime.block_on(async {
-            let time = time_left(deadline)?;
-            tokio::time::timeout(time, async {
-                Ok::<_, io::Error>(match self.protocol {
-                    Protocol::H2 => Session::H2(Box::new(
-                        http2::Session::connect(self.endpoint, self.tls.clone()).await?,
-                    )),
-                    Protocol::H3 => {
-                        Session::H3(http3::Session::connect(self.endpoint, &self.tls).await?)
-                    }
-                })
+        let (session, latency, name) = runtime.block_on(async {
+            // Обе попытки используют ключ сервера из регистрации и общий лимит времени.
+            let remaining = time_left(deadline)?;
+            let first_budget = (remaining / 2).min(Duration::from_millis(800));
+            let first = self.connect(self.server_name, first_budget).await;
+            match first {
+                Ok((session, elapsed)) => Ok((session, elapsed, self.server_name)),
+                Err(error) if retry_server_name(error.kind()) => {
+                    let name = self.server_name.alternate();
+                    let (session, elapsed) = self
+                        .connect(name, time_left(deadline)?)
+                        .await
+                        .map_err(|alternate| {
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                alternate
+                            } else {
+                                error
+                            }
+                        })?;
+                    Ok((session, elapsed, name))
+                }
+                Err(error) => Err(error),
+            }
+        })?;
+        self.session = Some(session);
+        self.server_name = name;
+        Ok(latency)
+    }
+
+    async fn connect(&self, name: ServerName, budget: Duration) -> io::Result<(Session, Duration)> {
+        let start = Instant::now();
+        let session = tokio::time::timeout(budget, async {
+            Ok::<_, io::Error>(match self.protocol {
+                Protocol::H2 => Session::H2(Box::new(
+                    http2::Session::connect(self.endpoint, self.tls.clone(), name).await?,
+                )),
+                Protocol::H3 => {
+                    Session::H3(http3::Session::connect(self.endpoint, &self.tls, name).await?)
+                }
             })
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
-        })?);
-        Ok(start.elapsed())
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+        Ok((session, start.elapsed()))
+    }
+
+    pub fn server_name(&self) -> ServerName {
+        self.server_name
     }
 
     #[cfg(target_os = "linux")]
@@ -138,6 +202,19 @@ impl Tunnel {
             Session::H3(session) => session.check(),
         }
     }
+}
+
+fn retry_server_name(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::Other
+    )
 }
 
 impl Session {

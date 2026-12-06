@@ -1,4 +1,4 @@
-use super::{capsule::varint, check_response, tls, valid_ip};
+use super::{ServerName, capsule::varint, check_response, valid_ip};
 use crate::MTU;
 use bytes::{BufMut as _, Bytes, BytesMut};
 use quinn::crypto::rustls::QuicClientConfig;
@@ -22,7 +22,11 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub async fn connect(target: SocketAddr, tls: &Arc<rustls::ClientConfig>) -> io::Result<Self> {
+    pub async fn connect(
+        target: SocketAddr,
+        tls: &Arc<rustls::ClientConfig>,
+        name: ServerName,
+    ) -> io::Result<Self> {
         let local = if target.is_ipv4() {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
@@ -60,7 +64,7 @@ impl Session {
         config.transport_config(Arc::new(transport));
         endpoint.set_default_client_config(config);
         let connection = endpoint
-            .connect(target, tls::SNI)
+            .connect(target, name.as_str())
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
@@ -250,7 +254,8 @@ mod tests {
                 .unwrap()
             })
         });
-        let mut tunnel = Tunnel::open(&account, target, Protocol::H3).unwrap();
+        let mut tunnel =
+            Tunnel::open(&account, target, Protocol::H3, Some(ServerName::Cloudflare)).unwrap();
         tunnel
             .handshake(Instant::now() + Duration::from_secs(3))
             .unwrap();
