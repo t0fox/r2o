@@ -27,7 +27,7 @@ pub(super) const REPEATED_EVIDENCE_RANK: u32 = 1 << 17;
 /// Форма TLS 1.3 GREASE только в истории, без изменений форм на проводе.
 pub const GREASE_HISTORY_SHAPE: u8 = 254;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ProbeScope {
     pub path: [u8; 16],
     pub port: u16,

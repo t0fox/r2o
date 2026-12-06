@@ -1,4 +1,6 @@
 pub use crate::catalog_bindings::CatalogBindings;
+use crate::classify::DpiProps;
+use crate::discovery::outcomes::ProbeScope;
 #[cfg(target_arch = "aarch64")]
 use arrayvec::ArrayString;
 use serde::de::DeserializeOwned;
@@ -31,6 +33,7 @@ const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CATALOG_PATH_BYTES: usize = 255;
 const MAX_PLAN_ID_BYTES: usize = 39;
 const MAX_SIGNALS: usize = 8;
+const MAX_BOX_PROPERTY_SCOPES: usize = 8;
 const MAX_DOMAIN_GROUPS: usize = 64;
 const MAX_DOMAIN_OBSERVATIONS: usize = 256;
 const DIRECT_BOX: &str = "direct";
@@ -81,6 +84,11 @@ pub struct BoxRecord {
     #[serde(with = "timestamp")]
     pub updated: i64,
     pub fingerprint: Fingerprint,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_to_default"
+    )]
+    pub measured_properties: Vec<BoxProperties>,
     #[serde(deserialize_with = "null_to_default")]
     pub plans: Vec<Plan>,
     #[serde(rename = "bindings", deserialize_with = "null_to_default")]
@@ -93,6 +101,26 @@ pub struct Fingerprint {
     pub method: i32,
     #[serde(deserialize_with = "null_to_default")]
     pub signals: Vec<Signal>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BoxProperties {
+    pub scope: ProbeScope,
+    pub measured: DpiProps,
+}
+
+impl BoxProperties {
+    fn valid_scope(&self) -> bool {
+        use r2o_core::control::*;
+        self.scope.path != [0; 16]
+            && self.scope.port != 0
+            && matches!(self.scope.family, 4 | 6)
+            && matches!(
+                r2o_link_shape_tcp_base(self.scope.shape),
+                SHAPE_MODERN | SHAPE_LEGACY
+            )
+            && matches!(self.scope.profile, TCP_PROFILE_TS | TCP_PROFILE_NO_TS)
+    }
 }
 
 impl Fingerprint {
@@ -1079,6 +1107,8 @@ impl Catalog {
     pub fn memory_bytes(&self) -> u64 {
         let mut bytes = (self.boxes.len() * std::mem::size_of::<BoxRecord>()) as u64;
         for box_record in &self.boxes {
+            bytes += (box_record.measured_properties.capacity()
+                * std::mem::size_of::<BoxProperties>()) as u64;
             bytes += (box_record.plans.len() * std::mem::size_of::<Plan>()) as u64;
             bytes += (box_record.bindings.len() * std::mem::size_of::<Binding>()) as u64;
             for plan in &box_record.plans {
@@ -1241,6 +1271,53 @@ pub(crate) fn replace_file_atomic(
 }
 
 impl Catalog {
+    pub fn measured_box_properties(
+        &self,
+        observed: &Fingerprint,
+        scope: ProbeScope,
+    ) -> Option<&DpiProps> {
+        let mut models = self
+            .boxes
+            .iter()
+            .filter(|record| record.fingerprint.is_compatible_with(observed));
+        let record = models.next()?;
+        if models.next().is_some() {
+            return None;
+        }
+        record
+            .measured_properties
+            .iter()
+            .find(|row| row.scope == scope)
+            .map(|row| &row.measured)
+    }
+
+    pub fn note_box_properties(
+        &mut self,
+        owner: &str,
+        observed: &Fingerprint,
+        properties: BoxProperties,
+    ) {
+        if !properties.valid_scope() || properties.measured == DpiProps::default() {
+            return;
+        }
+        let Some(record) = self
+            .boxes
+            .iter_mut()
+            .find(|record| record.id == owner && record.fingerprint.is_compatible_with(observed))
+        else {
+            return;
+        };
+        if let Some(saved) = record
+            .measured_properties
+            .iter_mut()
+            .find(|row| row.scope == properties.scope)
+        {
+            saved.measured = DpiProps::merge_measured(None, &saved.measured, &properties.measured);
+        } else if record.measured_properties.len() < MAX_BOX_PROPERTY_SCOPES {
+            record.measured_properties.push(properties);
+        }
+    }
+
     pub fn match_fingerprint(&self, observed: &Fingerprint) -> Option<usize> {
         self.boxes
             .iter()
@@ -1278,6 +1355,22 @@ impl Catalog {
     fn validate(&self) -> Result<(), CatalogError> {
         for (box_index, box_record) in self.boxes.iter().enumerate() {
             validate_string(&box_record.id, 39, "box.id")?;
+            if box_record.measured_properties.len() > MAX_BOX_PROPERTY_SCOPES
+                || box_record
+                    .measured_properties
+                    .iter()
+                    .enumerate()
+                    .any(|(index, row)| {
+                        !row.valid_scope()
+                            || box_record.measured_properties[..index]
+                                .iter()
+                                .any(|prior| prior.scope == row.scope)
+                    })
+            {
+                return Err(CatalogError::new(format!(
+                    "box {box_index}: invalid measured properties"
+                )));
+            }
             if box_record.fingerprint.signals.len() > MAX_SIGNALS {
                 return Err(CatalogError::new(format!(
                     "box {box_index}: fingerprint has more than {MAX_SIGNALS} signals"
@@ -1663,6 +1756,26 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
         ),
         signals,
     };
+    let base_properties = base.map_or(&[][..], |base| base.measured_properties.as_slice());
+    let mut measured_properties = merge_entries(
+        [
+            base_properties,
+            &local.measured_properties,
+            &latest.measured_properties,
+        ]
+        .map(|items| (items, items.len())),
+        |row| row.scope,
+        |base, local, latest| BoxProperties {
+            scope: local.scope,
+            measured: DpiProps::merge_measured(
+                base.map(|row| &row.measured),
+                &local.measured,
+                &latest.measured,
+            ),
+        },
+        Vec::with_capacity,
+    );
+    measured_properties.truncate(MAX_BOX_PROPERTY_SCOPES);
     let base_plans = base.map_or(&[][..], |base| base.plans.as_slice());
     let plans = merge_entries(
         [base_plans, &local.plans, &latest.plans].map(|items| (items, items.len())),
@@ -1688,6 +1801,7 @@ fn merge_box_record(base: Option<&BoxRecord>, local: &BoxRecord, latest: &BoxRec
         created: local.created.min(latest.created),
         updated: local.updated.max(latest.updated),
         fingerprint,
+        measured_properties,
         plans,
         bindings,
     }

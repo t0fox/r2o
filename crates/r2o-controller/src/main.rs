@@ -10858,10 +10858,84 @@ fn r2o_catalog_plan_id(text: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum R2oConfirmedProof {
     VerifiedBy(u8),
+    VerifiedBoxProperties(u8, Box<R2oBoxMeasurement>),
     InitialRecipe,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct R2oBoxMeasurement {
+    observed: r2o_controller::catalog::Fingerprint,
+    properties: r2o_controller::catalog::BoxProperties,
+}
+
+#[cfg(unix)]
+fn r2o_note_box_measurement(
+    searches: &std::sync::Mutex<R2oDiscoverySearches>,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    observed: Option<&r2o_controller::catalog::Fingerprint>,
+    scope: Option<discovery_outcomes::ProbeScope>,
+    measured: r2o_controller::classify::DpiProps,
+) {
+    let (Some(observed), Some(scope)) = (observed, scope) else {
+        return;
+    };
+    if measured == r2o_controller::classify::DpiProps::default() {
+        return;
+    }
+    if let Some(entry) = searches
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .get_mut(&r2o_discovery_task_key(target))
+        .filter(|entry| &entry.target == target)
+    {
+        if let Some(current) = entry
+            .box_measurement
+            .as_mut()
+            .filter(|current| current.properties.scope == scope)
+        {
+            current.properties.measured = r2o_controller::classify::DpiProps::merge_measured(
+                None,
+                &current.properties.measured,
+                &measured,
+            );
+        } else {
+            entry.box_measurement = Some(R2oBoxMeasurement {
+                observed: observed.clone(),
+                properties: r2o_controller::catalog::BoxProperties { scope, measured },
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn r2o_plan_from_box_properties(
+    catalog: &Catalog,
+    observed: &r2o_controller::catalog::Fingerprint,
+    scope: discovery_outcomes::ProbeScope,
+    trigger: &Trigger,
+    send_cap: usize,
+) -> Option<String> {
+    let properties = catalog
+        .measured_box_properties(observed, scope)?
+        .reusable_for_synthesis();
+    if properties == r2o_controller::classify::DpiProps::default() {
+        return None;
+    }
+    compose_plan_texts(
+        &properties,
+        trigger,
+        control::r2o_link_shape_tcp_base(scope.shape),
+        Some(R2O_DISCOVERY_PROPS_CONTROL_SNI),
+        send_cap,
+    )
+    .ok()?
+    .into_iter()
+    .next()
 }
 
 /// C `t->ver.replay_proof` / `handshake_proof`: чем именно подтверждён
@@ -11065,16 +11139,42 @@ fn r2o_confirm_discovery_outcome_checked_ref(
     let Some(wire_id) = r2o_plan_wire_id(text) else {
         return outcome;
     };
-    let unfit = searches
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .plan_unfit(&outcome.target, &wire_id);
+    let (unfit, measurement) = {
+        let mut searches = searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unfit = searches.plan_unfit(&outcome.target, &wire_id);
+        let measurement = if !unfit
+            && !outcome.transferred_own_plan
+            && !outcome.volume_recovery
+            && outcome.volume_box_id.is_none()
+            && applied
+            && result.as_ref().is_ok_and(r2o_named_https_verified)
+        {
+            searches
+                .entries
+                .get_mut(&r2o_discovery_task_key(&outcome.target))
+                .filter(|entry| entry.target == outcome.target)
+                .and_then(|entry| entry.box_measurement.take())
+        } else {
+            None
+        };
+        (unfit, measurement)
+    };
     if unfit {
         outcome.plan_text = None;
         outcome.retry_after = Some(R2O_DISCOVERY_FAILURE_RETRY);
         r2o_confirmed_proof_forget(&outcome.target);
         outcome.detail.push_str(
             "; этот план уже не подошёл потоку клиента (FLOW_UNFIT): подтверждение отменено, беру следующий кандидат",
+        );
+    } else if let Some(measurement) = measurement {
+        r2o_confirmed_proof_set(
+            &outcome.target,
+            R2oConfirmedProof::VerifiedBoxProperties(
+                r2o_confirmed_verified_by(result),
+                Box::new(measurement),
+            ),
         );
     }
     outcome
@@ -16775,6 +16875,8 @@ const R2O_DISCOVERY_TASK_LIFETIME: std::time::Duration = std::time::Duration::fr
 #[cfg(unix)]
 const R2O_DISCOVERY_DIRECT_HTTP_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(unix)]
+const R2O_DISCOVERY_PROPS_CONTROL_SNI: &str = "disk.rzd.ru";
+#[cfg(unix)]
 const R2O_DISCOVERY_INITIAL_HTTPS_TIME: std::time::Duration = std::time::Duration::from_secs(4);
 #[cfg(unix)]
 const R2O_DISCOVERY_SAVED_PLAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
@@ -18053,6 +18155,7 @@ struct R2oDiscoverySearch {
     report_closed: bool,
     /// C `t->props`/`prop_*`: текущий вопрос о свойствах.
     props: R2oPropsState,
+    box_measurement: Option<R2oBoxMeasurement>,
     diagnostic_phase: Option<R2oDiagnosticPhase>,
     recipe_use: recipe_use::Task,
 }
@@ -18172,6 +18275,7 @@ impl R2oDiscoverySearches {
                 verify: R2oDiscoveryVerify::default(),
                 report_closed: false,
                 props: R2oPropsState::default(),
+                box_measurement: None,
                 diagnostic_phase: None,
                 recipe_use: recipe_use::Task::default(),
             });
@@ -18196,6 +18300,7 @@ impl R2oDiscoverySearches {
             search.trigger_code = 0;
             search.report_closed = false;
             search.props = R2oPropsState::default();
+            search.box_measurement = None;
             search.diagnostic_phase = None;
             search.recipe_use = recipe_use::Task::default();
         }
@@ -18384,6 +18489,7 @@ impl R2oDiscoverySearches {
         search.verify = R2oDiscoveryVerify::default();
         search.report_closed = false;
         search.props = R2oPropsState::default();
+        search.box_measurement = None;
         search.recipe_use = recipe_use::Task::default();
     }
 
@@ -23073,6 +23179,30 @@ impl DiscoveryWorker {
                 &target,
                 &requested_target,
             );
+            let box_scope = if learn_tls
+                && client_hello.is_some()
+                && observed_box.is_some()
+                && matches!(
+                    target.tcp_profile(),
+                    control::TCP_PROFILE_TS | control::TCP_PROFILE_NO_TS
+                )
+                && matches!(r2o_dns_tcp_trial_for_target(&target), Ok(None))
+            {
+                route_checks.sample(|| route_checks.lookup(&target, mark))
+            } else {
+                None
+            };
+            let box_plan = (|| {
+                let scope = box_scope?;
+                let trigger = r2o_discovery_trigger(&target, client_hello.as_deref(), None).ok()?;
+                r2o_plan_from_box_properties(
+                    candidate_catalog.as_deref()?,
+                    observed_box.as_ref()?,
+                    scope,
+                    &trigger,
+                    runner_send_cap.load(Ordering::Relaxed),
+                )
+            })();
             let prepare_own_batches = |tried: &[u64], seen: &[u64]| {
                 let batches = candidate_catalog.as_deref().map_or_else(
                     r2o_controller::discovery::OwnFirstBatches::default,
@@ -23128,6 +23258,7 @@ impl DiscoveryWorker {
             let mut tried_early_recipe = None;
             if candidate_catalog.is_some()
                 && (early_plan.is_some()
+                    || box_plan.is_some()
                     || early_recipe_available
                     || first_own_batch
                         .as_ref()
@@ -23287,12 +23418,14 @@ impl DiscoveryWorker {
                          source: &str,
                          queue_arm: Option<u8>,
                          learned: Option<R2oEarlyRecipeAttempt>,
+                         from_box: bool,
                          own_probes: &mut usize,
                          own_tried: &mut Vec<u64>,
                          seed_whole: &mut Option<r2o_controller::classify::SeedWhole>|
                          -> Option<DiscoveryOutcome> {
                             let is_learned = learned.is_some();
-                            let cap = if is_learned {
+                            let scoped_trial = is_learned || from_box;
+                            let cap = if scoped_trial {
                                 search_probe_cap
                             } else {
                                 R2O_DISCOVERY_PROBE_CAP
@@ -23304,10 +23437,18 @@ impl DiscoveryWorker {
                                 return None;
                             }
                             let key = r2o_controller::r2o_fallback::tried_key(&candidate);
+                            if from_box && own_tried.contains(&key) {
+                                return None;
+                            }
                             if !is_learned
                                 && tried_early_recipe
                                     .is_some_and(|(_, _, attempted)| key == attempted)
                             {
+                                return None;
+                            }
+                            let route_before =
+                                learned.map_or_else(begin_attempt, |recipe| Some(recipe.scope));
+                            if from_box && route_before.is_none() {
                                 return None;
                             }
                             if let Some(recipe) = learned {
@@ -23336,12 +23477,18 @@ impl DiscoveryWorker {
                                 "проверяется на пробном потоке",
                                 "ожидается точное подтверждение datapath",
                             );
-                            let route_before =
-                                learned.map_or_else(begin_attempt, |recipe| Some(recipe.scope));
-                            let single = queue_arm.is_some() || is_learned;
+                            let single = queue_arm.is_some() || scoped_trial;
                             let policy = if is_learned {
                                 R2oCandidateTrialPolicy {
                                     recipe_timestamps,
+                                    ..own_trial_policy
+                                }
+                                .client_first(
+                                    client_first_profile.filter(|_| !own_cached_volume_cut),
+                                )
+                            } else if from_box {
+                                R2oCandidateTrialPolicy {
+                                    required_route: route_before.map(|scope| scope.path),
                                     ..own_trial_policy
                                 }
                                 .client_first(
@@ -23373,8 +23520,8 @@ impl DiscoveryWorker {
                                 r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                                 false,
                                 if single { policy.single() } else { policy },
-                                !is_learned,
-                                is_learned.then_some(dropped_events.as_ref()),
+                                !scoped_trial,
+                                scoped_trial.then_some(dropped_events.as_ref()),
                                 &mut |attempt, _, application, result| {
                                     runner_searches
                                         .lock()
@@ -23437,7 +23584,10 @@ impl DiscoveryWorker {
                                         == R2oFamilyRecoveryDecision::Verified
                                 }
                                 Some(ResultKind::Application) => {
-                                    !is_learned || (result_scope == route_before && named_https)
+                                    !scoped_trial
+                                        || (route_before.is_some()
+                                            && result_scope == route_before
+                                            && named_https)
                                 }
                                 _ => false,
                             };
@@ -23469,21 +23619,17 @@ impl DiscoveryWorker {
                                 let outcome = r2o_confirm_discovery_outcome_checked(
                                     DiscoveryOutcome {
                                         plan_text: Some(candidate),
-                                        detail: match early_result {
-                                            Some(_) => {
-                                                format!(
-                                                    "{source}: подтверждён HTTPS и точный APPLIED"
-                                                )
-                                            }
-                                            None => {
-                                                "разрез Geneva подтверждён HTTPS и точным APPLIED"
-                                                    .into()
-                                            }
-                                        },
+                                        detail: format!(
+                                            "{source}: подтверждён HTTPS и точный APPLIED"
+                                        ),
                                         group_block_proven: base_block_proven
                                             && queue_arm.is_none()
                                             && !is_learned,
-                                        volume_fingerprint: baseline_diagnosis.clone(),
+                                        volume_fingerprint: if from_box {
+                                            observed_box.clone()
+                                        } else {
+                                            baseline_diagnosis.clone()
+                                        },
                                         ..r2o_own_first_exhausted_outcome(target.clone())
                                     },
                                     result,
@@ -23541,6 +23687,7 @@ impl DiscoveryWorker {
                             source,
                             None,
                             Some(recipe),
+                            false,
                             &mut own_probes,
                             &mut own_tried,
                             &mut seed_whole,
@@ -23836,6 +23983,25 @@ group_block_proven: false,
                             source,
                             None,
                             Some(recipe),
+                            false,
+                            &mut own_probes,
+                            &mut own_tried,
+                            &mut seed_whole,
+                        )
+                    {
+                        return outcome;
+                    }
+                    if base_block_proven
+                        && let Some(text) = box_plan
+                        && route_checks
+                            .confirm(box_scope, || route_checks.lookup(&target, mark))
+                            .is_some()
+                        && let Some(outcome) = check_early_candidate(
+                            text,
+                            "план по измеренным свойствам коробки",
+                            None,
+                            None,
+                            true,
                             &mut own_probes,
                             &mut own_tried,
                             &mut seed_whole,
@@ -23849,6 +24015,7 @@ group_block_proven: false,
                             source,
                             arm,
                             None,
+                            false,
                             &mut own_probes,
                             &mut own_tried,
                             &mut seed_whole,
@@ -23899,6 +24066,7 @@ group_block_proven: false,
             } else {
                 usize::MAX
             };
+            let mut measured_properties = r2o_controller::classify::DpiProps::default();
             let (
                 outcome,
                 classifier_probes,
@@ -23922,6 +24090,7 @@ group_block_proven: false,
                 runner_send_cap.load(Ordering::Relaxed),
                 runner_deadline,
                 classifier_limit,
+                &mut measured_properties,
                 &mut progress,
             );
             runner_searches
@@ -23930,6 +24099,15 @@ group_block_proven: false,
                 .settle_ask(&target, classifier_probes);
             if classifier_stopped {
                 return outcome;
+            }
+            if measured_properties != r2o_controller::classify::DpiProps::default() {
+                r2o_note_box_measurement(
+                    &runner_searches,
+                    &target,
+                    observed_box.as_ref(),
+                    route_checks.confirm(box_scope, || route_checks.lookup(&target, mark)),
+                    measured_properties,
+                );
             }
             let mut full_counts =
                 r2o_full_search_probe_counts(base_probes, classifier_probes, own_probes);
@@ -23948,10 +24126,11 @@ group_block_proven: false,
             if props_eligible
                 && let Ok(props_trigger) =
                     r2o_discovery_trigger(&target, client_hello.as_deref(), ech_config.as_ref())
-                && let Ok(control) = Trigger::tls("disk.rzd.ru").map(|control| Trigger {
-                    accept: Accept::TlsRecord,
-                    ..control
-                })
+                && let Ok(control) =
+                    Trigger::tls(R2O_DISCOVERY_PROPS_CONTROL_SNI).map(|control| Trigger {
+                        accept: Accept::TlsRecord,
+                        ..control
+                    })
             {
                 runner_searches
                     .lock()
@@ -23966,6 +24145,8 @@ group_block_proven: false,
                     );
                 let remaining =
                     r2o_discovery_remaining_probes(&full_counts, search_probe_cap, ordinary_tls);
+                let question_scope =
+                    route_checks.confirm(box_scope, || route_checks.lookup(&target, mark));
                 if let Some(props) = r2o_run_discovery_props_questions(
                     &target,
                     &props_trigger,
@@ -23979,11 +24160,18 @@ group_block_proven: false,
                     &mut full_counts,
                     remaining,
                 ) {
+                    r2o_note_box_measurement(
+                        &runner_searches,
+                        &target,
+                        observed_box.as_ref(),
+                        route_checks.confirm(question_scope, || route_checks.lookup(&target, mark)),
+                        props.reusable_for_synthesis(),
+                    );
                     let Ok(plans) = compose_plan_texts(
                         &props,
                         &props_trigger,
                         target.shape,
-                        Some("disk.rzd.ru"),
+                        Some(R2O_DISCOVERY_PROPS_CONTROL_SNI),
                         runner_send_cap.load(Ordering::Relaxed),
                     ) else {
                         return outcome;
@@ -30768,6 +30956,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech(
             0,
             std::time::Instant::now() + R2O_DISCOVERY_TASK_LIFETIME,
             usize::MAX,
+            &mut r2o_controller::classify::DpiProps::default(),
             &mut |_, _, _, _| {},
         );
     (outcome, probes)
@@ -30914,6 +31103,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
     send_cap: usize,
     deadline: std::time::Instant,
     probe_limit: usize,
+    measured_properties: &mut r2o_controller::classify::DpiProps,
     progress: &mut dyn FnMut(&str, usize, usize, usize),
 ) -> (
     DiscoveryOutcome,
@@ -30961,7 +31151,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             false,
         );
     };
-    let control = match Trigger::tls("disk.rzd.ru") {
+    let control = match Trigger::tls(R2O_DISCOVERY_PROPS_CONTROL_SNI) {
         Ok(control) => Trigger {
             accept: Accept::TlsRecord,
             ..control
@@ -31123,6 +31313,14 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
         && r2o_discovery_classifier_block_proven(result.verdict, result.repeats, &result.trace);
     let probes = result.probes;
     let measured_arm = !timed_out && result.hit.is_some();
+    if measured_arm
+        && !result.stopped
+        && result.raw_usable
+        && result.rst_rule_failures == 0
+        && group_block_proven
+    {
+        *measured_properties = result.props.reusable_for_synthesis();
+    }
     let search_owned = r2o_discovery_bridge_search_owned(
         socket_only_split,
         result.raw_usable,
@@ -33986,13 +34184,12 @@ impl ControlClient {
                     if let Some(meta) = &mut meta_traffic
                         && meta.pending.remove(&target).is_some()
                     {
-                        let proof = r2o_confirmed_proof_map()
+                        let confirmed = r2o_confirmed_proof_map()
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(&target)
-                            .copied();
+                            .contains_key(&target);
                         if !meta.enabled_for(&target.host)
-                            || (outcome.plan_text.is_some() && proof.is_none())
+                            || (outcome.plan_text.is_some() && !confirmed)
                         {
                             let _ = r2o_confirmed_proof_take(&target);
                             let _ = r2o_budget_cut_pending_take(&target);
@@ -42166,10 +42363,13 @@ impl ControlClient {
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
         let confirmed_at = std::time::Instant::now();
         let initial_recipe = matches!(proof, Some(R2oConfirmedProof::InitialRecipe));
-        let verified_by = match proof {
-            Some(R2oConfirmedProof::VerifiedBy(by)) => Some(by),
-            Some(R2oConfirmedProof::InitialRecipe) => Some(R2O_VERBY_PROBE),
-            None => None,
+        let (verified_by, mut box_measurement) = match proof {
+            Some(R2oConfirmedProof::VerifiedBy(by)) => (Some(by), None),
+            Some(R2oConfirmedProof::VerifiedBoxProperties(by, measurement)) => {
+                (Some(by), Some(measurement))
+            }
+            Some(R2oConfirmedProof::InitialRecipe) => (Some(R2O_VERBY_PROBE), None),
+            None => (None, None),
         };
         let group_block_proven = outcome.group_block_proven;
         let budget_mark = outcome.budget_mark;
@@ -42187,6 +42387,21 @@ impl ControlClient {
         if !initial_recipe {
             binding_target.shape = r2o_plan_wire_shape(binding_target.shape, has_timestamp);
         }
+        box_measurement = box_measurement.filter(|measurement| {
+            let scope = measurement.properties.scope;
+            !transferred_own_plan
+                && !outcome.volume_recovery
+                && outcome.volume_box_id.is_none()
+                && budget_mark != R2O_CAT_BUDGET_CUT
+                && scope.family == binding_target.family
+                && scope.profile == binding_target.tcp_profile()
+                && control::r2o_link_shape_tcp_base(scope.shape)
+                    == control::r2o_link_shape_tcp_base(binding_target.shape)
+                && binding_target
+                    .endpoint
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|endpoint| endpoint.port() == scope.port)
+        });
         if transferred_own_plan
             && bound_plan_id.as_deref() == r2o_catalog_plan_id(&source_text).as_deref()
             && budget_mark != R2O_CAT_BUDGET_PASSED
@@ -42234,7 +42449,7 @@ impl ControlClient {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let mut updated = previous;
-        let plan_id = if initial_recipe {
+        let (plan_id, box_owner) = if initial_recipe {
             let endpoint = r2o_initial_recipe_profile(&binding_target)
                 .and_then(|_| binding_target.endpoint.parse().ok())
                 .ok_or("у проверенного рецепта нет точной области начальной привязки")?;
@@ -42281,9 +42496,13 @@ impl ControlClient {
                         && binding.plan_id != plan_id)
                 });
             }
-            plan_id
+            (plan_id, None)
         } else {
-            r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
+            let observed = box_measurement
+                .as_ref()
+                .map(|measurement| &measurement.observed)
+                .or(outcome.volume_fingerprint.as_ref());
+            r2o_controller::discovery::add_measured_binding_and_box(
                 Arc::make_mut(&mut updated),
                 &binding_target,
                 &source_text,
@@ -42296,11 +42515,18 @@ impl ControlClient {
                 } else {
                     input
                 },
-                outcome.volume_fingerprint.as_ref(),
+                observed,
                 outcome.volume_box_id.as_deref(),
             )
             .map_err(|error| format!("не удалось сохранить результат классификации: {error}"))?
         };
+        if let (Some(owner), Some(measurement)) = (box_owner.as_deref(), box_measurement) {
+            Arc::make_mut(&mut updated).note_box_properties(
+                owner,
+                &measurement.observed,
+                measurement.properties,
+            );
+        }
         if !initial_recipe
             && binding_target.shape != SHAPE_HTTP
             && let Some(path) = measured_probe_path
@@ -48256,6 +48482,7 @@ mod tests {
                     verify: R2oDiscoveryVerify::default(),
                     report_closed: false,
                     props: crate::R2oPropsState::default(),
+                    box_measurement: None,
                     diagnostic_phase: None,
                     recipe_use: Default::default(),
                 },
@@ -48381,6 +48608,7 @@ mod tests {
                     },
                     report_closed: false,
                     props: crate::R2oPropsState::default(),
+                    box_measurement: None,
                     diagnostic_phase: None,
                     recipe_use: Default::default(),
                 },
@@ -48646,6 +48874,7 @@ mod tests {
                     },
                     report_closed: false,
                     props: crate::R2oPropsState::default(),
+                    box_measurement: None,
                     diagnostic_phase: None,
                     recipe_use: Default::default(),
                 },
@@ -49539,6 +49768,7 @@ mod tests {
             verify: Default::default(),
             report_closed: false,
             props: crate::R2oPropsState::default(),
+            box_measurement: None,
             diagnostic_phase: None,
             recipe_use: Default::default(),
         };
@@ -54425,6 +54655,7 @@ mod tests {
                     verify: R2oDiscoveryVerify::default(),
                     report_closed: false,
                     props: crate::R2oPropsState::default(),
+                    box_measurement: None,
                     diagnostic_phase: None,
                     recipe_use: Default::default(),
                 },
@@ -62822,6 +63053,159 @@ mod tests {
         );
         assert!(not_retried.0.is_err());
         assert_eq!(unbound_attempts, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measured_box_properties_persist_after_named_https_and_suggest_one_scoped_plan() {
+        use r2o_controller::catalog::{BoxRecord, Fingerprint, Signal};
+        use r2o_controller::classify::{DpiProps, TriState};
+        use r2o_controller::discovery::outcomes::ProbeScope;
+        use r2o_core::control::{TCP_PROFILE_NO_TS, TCP_PROFILE_TS};
+
+        let target = DiscoveryTarget {
+            host: "measured-box.example.com".into(),
+            endpoint: "198.51.100.20:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: TCP_PROFILE_TS,
+        };
+        let scope = ProbeScope {
+            path: [41; 16],
+            port: 443,
+            family: 4,
+            shape: SHAPE_MODERN,
+            profile: TCP_PROFILE_TS,
+        };
+        let observed = Fingerprint {
+            method: 2,
+            signals: vec![Signal {
+                kind: "rst".into(),
+                ttl: 59,
+                seen: 1,
+                ..Signal::default()
+            }],
+        };
+        let searches = std::sync::Mutex::new(super::R2oDiscoverySearches::default());
+        searches
+            .lock()
+            .unwrap()
+            .update(&target, "вопрос о свойствах коробки", 0, 0, "", "");
+        let measured = DpiProps {
+            validates_checksum: TriState::False,
+            ..DpiProps::default()
+        };
+        super::r2o_note_box_measurement(
+            &searches,
+            &target,
+            Some(&observed),
+            Some(scope),
+            measured.clone(),
+        );
+        let plan = "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n";
+        let outcome = || DiscoveryOutcome {
+            plan_text: Some(plan.to_owned()),
+            ..super::r2o_own_first_exhausted_outcome(target.clone())
+        };
+
+        let unnamed_response = Ok(r2o_test_fetch_result());
+        super::r2o_confirm_discovery_outcome_checked_ref(
+            outcome(),
+            &unnamed_response,
+            true,
+            &searches,
+        );
+        assert!(matches!(
+            super::r2o_confirmed_proof_take(&target),
+            Some(super::R2oConfirmedProof::VerifiedBy(_))
+        ));
+        let mut named = r2o_test_fetch_result();
+        named.peer_name_ok = Some(true);
+        let named = Ok(named);
+        super::r2o_confirm_discovery_outcome_checked_ref(outcome(), &named, false, &searches);
+        assert!(super::r2o_confirmed_proof_take(&target).is_none());
+        let confirmed =
+            super::r2o_confirm_discovery_outcome_checked_ref(outcome(), &named, true, &searches);
+        assert!(confirmed.plan_text.is_some());
+
+        let work = std::env::temp_dir().join(format!(
+            "r2o-measured-box-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("catalog.json");
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Default::default(),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+        };
+        let mut catalog = Arc::new(Catalog::default());
+        let mut persisted = false;
+        client
+            .apply_discovery_outcome_with_input_and_persistence(
+                confirmed,
+                &mut catalog,
+                &path,
+                2,
+                Some(true),
+                None,
+                &mut persisted,
+                None,
+            )
+            .unwrap();
+        assert!(persisted);
+        let mut reloaded = Catalog::load(&path).unwrap();
+        std::fs::remove_dir_all(work).unwrap();
+
+        assert_eq!(reloaded.boxes.len(), 1);
+        assert_eq!(
+            reloaded.measured_box_properties(&observed, scope),
+            Some(&measured)
+        );
+        let trigger = crate::Trigger::tls("another-measured-site.example.com").unwrap();
+        let candidate =
+            super::r2o_plan_from_box_properties(&reloaded, &observed, scope, &trigger, 0)
+                .expect("совпавшие приметы и область должны дать один ранний кандидат");
+        assert!(candidate.contains("poison 1 badsum"));
+        assert_eq!(reloaded.boxes[0].bindings.len(), 1);
+        for mismatch in [
+            ProbeScope {
+                path: [42; 16],
+                ..scope
+            },
+            ProbeScope {
+                profile: TCP_PROFILE_NO_TS,
+                ..scope
+            },
+            ProbeScope {
+                port: 8443,
+                ..scope
+            },
+        ] {
+            assert!(
+                super::r2o_plan_from_box_properties(&reloaded, &observed, mismatch, &trigger, 0)
+                    .is_none()
+            );
+        }
+        reloaded.boxes.push(BoxRecord {
+            id: "another-compatible-box".into(),
+            fingerprint: observed.clone(),
+            ..BoxRecord::default()
+        });
+        assert!(
+            super::r2o_plan_from_box_properties(&reloaded, &observed, scope, &trigger, 0).is_none()
+        );
     }
 
     #[cfg(unix)]

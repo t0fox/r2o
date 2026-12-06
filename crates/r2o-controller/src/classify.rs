@@ -447,7 +447,8 @@ pub struct Poison {
     pub chunk: i32,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TriState {
     #[default]
     Unset,
@@ -455,7 +456,8 @@ pub enum TriState {
     True,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DpiProps {
     pub reassembles: TriState,
     pub parses_l7: TriState,
@@ -469,6 +471,60 @@ pub struct DpiProps {
     pub validates_timestamps: TriState,
     pub overlap_covers_sni: TriState,
     pub hop_ttl: Option<i32>,
+}
+
+impl DpiProps {
+    /// Для раннего синтеза подходят только уже измеренные возможности.
+    pub fn reusable_for_synthesis(&self) -> Self {
+        let observed = |value, expected| {
+            if value == expected {
+                value
+            } else {
+                TriState::Unset
+            }
+        };
+        Self {
+            tolerates_left_overlap: observed(self.tolerates_left_overlap, TriState::False),
+            tolerates_reorder: observed(self.tolerates_reorder, TriState::False),
+            validates_checksum: observed(self.validates_checksum, TriState::False),
+            parses_l7: observed(self.parses_l7, TriState::True),
+            counts_duplicates: observed(self.counts_duplicates, TriState::True),
+            ..Self::default()
+        }
+    }
+
+    pub fn merge_measured(base: Option<&Self>, first: &Self, second: &Self) -> Self {
+        fn agree<T: Copy + Default + Eq>(base: Option<T>, first: T, second: T) -> T {
+            match base {
+                _ if first == second => first,
+                Some(base) if base == first => second,
+                Some(base) if base == second => first,
+                None if first == T::default() => second,
+                None if second == T::default() => first,
+                _ => T::default(),
+            }
+        }
+
+        macro_rules! field {
+            ($name:ident) => {
+                agree(base.map(|value| value.$name), first.$name, second.$name)
+            };
+        }
+        Self {
+            reassembles: field!(reassembles),
+            parses_l7: field!(parses_l7),
+            validates_checksum: field!(validates_checksum),
+            tolerates_reorder: field!(tolerates_reorder),
+            tolerates_left_overlap: field!(tolerates_left_overlap),
+            counts_duplicates: field!(counts_duplicates),
+            inspects_syn: field!(inspects_syn),
+            validates_md5: field!(validates_md5),
+            validates_seq_window: field!(validates_seq_window),
+            validates_timestamps: field!(validates_timestamps),
+            overlap_covers_sni: field!(overlap_covers_sni),
+            hop_ttl: field!(hop_ttl),
+        }
+    }
 }
 
 /// C `props_text` (`core/sched.c:5349-5357`): тройственное значение словами.

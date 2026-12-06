@@ -2101,6 +2101,7 @@ pub fn add_measured_binding_with_fingerprint_in_box(
         preferred_box_id,
         true,
     )
+    .map(|(plan, _)| plan)
 }
 
 /// Как `add_measured_binding_with_fingerprint_in_box`, но без неявной записи
@@ -2115,6 +2116,28 @@ pub fn add_measured_binding_with_fingerprint_in_box_without_group(
     observed_fingerprint: Option<&crate::catalog::Fingerprint>,
     preferred_box_id: Option<&str>,
 ) -> Result<String, String> {
+    add_measured_binding_and_box(
+        catalog,
+        target,
+        source_text,
+        now,
+        input,
+        observed_fingerprint,
+        preferred_box_id,
+    )
+    .map(|(plan, _)| plan)
+}
+
+/// Вернуть владельца только что записанной привязки вместе с планом.
+pub fn add_measured_binding_and_box(
+    catalog: &mut Catalog,
+    target: &DiscoveryTarget,
+    source_text: &str,
+    now: i64,
+    input: u8,
+    observed_fingerprint: Option<&crate::catalog::Fingerprint>,
+    preferred_box_id: Option<&str>,
+) -> Result<(String, Option<String>), String> {
     add_measured_binding_with_fingerprint_in_box_learn(
         catalog,
         target,
@@ -2141,7 +2164,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     observed_fingerprint: Option<&crate::catalog::Fingerprint>,
     preferred_box_id: Option<&str>,
     learn_group: bool,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     if !matches!(target.family, 4 | 6)
         || !(matches!(
             target.shape,
@@ -2193,7 +2216,8 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         .lines()
         .any(|line| line.starts_with("scope "))
     {
-        return crate::tcp_order::save(catalog, target, &canonical_text, now, input);
+        return crate::tcp_order::save(catalog, target, &canonical_text, now, input)
+            .map(|plan| (plan, None));
     }
     let compatible_boxes: Vec<usize> = observed_fingerprint
         .map(|observed| {
@@ -2349,7 +2373,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
             .map_err(|error| format!("catalog domain observation: {error}"))?;
     }
 
-    Ok(plan_id.as_str().to_owned())
+    Ok((plan_id.as_str().to_owned(), Some(box_id)))
 }
 
 /// Сохранить QUIC-адрес только после подтверждённого повтора рукопожатия.
