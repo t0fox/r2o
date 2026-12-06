@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const ROUTING_MAX: usize = 16 * 1024;
 pub(super) const GAMES_MAX: usize = 64 * 1024;
-pub(super) const CONNECT_MAX: usize = 128;
+pub(super) const CONNECT_MAX: usize = 192;
 const SCAN_MAX: usize = 128 * 1024;
 
 #[derive(Debug, Default)]
@@ -151,7 +151,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         "connect" if !request.body.is_empty() => CONNECT_MAX,
         _ => 0,
     };
-    let (input, endpoint) = if body_limit > 0 {
+    let (input, endpoint, via_masque) = if body_limit > 0 {
         if !request.header("Content-Type").is_some_and(|value| {
             value
                 .split(';')
@@ -173,17 +173,36 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
             return error(400, "Проверьте размер и формат настроек WARP");
         };
         if action == "connect" {
-            let Some(endpoint) = body
-                .get("endpoint")
-                .filter(|_| body.len() == 1)
-                .and_then(Value::as_str)
-                .and_then(|address| address.parse::<SocketAddr>().ok())
-            else {
+            let address = |name| {
+                body.get(name).and_then(Value::as_str).and_then(|value| {
+                    value
+                        .parse::<SocketAddr>()
+                        .ok()
+                        .filter(|address| address.port() != 0)
+                })
+            };
+            let Some(endpoint) = address("endpoint") else {
                 return error(400, "Выберите адрес узла в формате IP:порт");
             };
-            (&[][..], Some(endpoint))
+            let via_masque = address("via_masque");
+            let valid = match via_masque {
+                None => body.len() == 1,
+                Some(outer) => {
+                    body.len() == 2
+                        && endpoint.is_ipv4()
+                        && outer.port() == 443
+                        && matches!(protocol, "wireguard" | "amnezia-wg")
+                }
+            };
+            if !valid {
+                return error(
+                    400,
+                    "Для подключения через MASQUE укажите IPv4:порт узла WireGuard и IP:443 узла MASQUE",
+                );
+            }
+            (&[][..], Some(endpoint), via_masque)
         } else {
-            (request.body, None)
+            (request.body, None, None)
         }
     } else {
         if !request.body.is_empty()
@@ -193,7 +212,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         {
             return error(400, "Для этой операции тело запроса не требуется");
         }
-        (&[][..], None)
+        (&[][..], None, None)
     };
     let manager = matches!(
         (action, protocol),
@@ -261,6 +280,9 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         }
         if let Some(address) = endpoint {
             command.arg("--endpoint").arg(address.to_string());
+        }
+        if let Some(address) = via_masque {
+            command.arg("--via-masque").arg(address.to_string());
         }
     }
 
@@ -542,6 +564,7 @@ fn tunnel_state(runtime: &Path) -> Option<Value> {
             "phase",
             "protocol",
             "endpoint",
+            "via_masque",
             "latency_ms",
             "region",
             "node",

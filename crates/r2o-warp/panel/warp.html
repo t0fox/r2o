@@ -11,13 +11,10 @@
           <div class="warp-screen-state" role="status"><span class="lamp" id="warp-lamp" data-tone="idle" aria-hidden="true"></span><span id="warp-tunnel-label">Туннель отключён</span></div>
         </header>
 
-        <section class="warp-toolbar card" aria-label="Режим работы WARP">
-          <div class="warp-modes" role="group" aria-label="Выберите режим">
-            <button type="button" class="btn" data-warp-mode="scan" aria-controls="warp-scan-mode" aria-pressed="true">Поиск узлов</button>
-            <button type="button" class="btn" data-warp-mode="connect" aria-controls="warp-connect-mode" aria-pressed="false">Подключение</button>
-            <button type="button" class="btn" data-warp-mode="games" aria-controls="warp-game-settings" aria-pressed="false">Игры</button>
-            <button type="button" class="btn" data-warp-mode="devices" aria-controls="warp-game-settings" aria-pressed="false">Устройства</button>
-            <button type="button" class="btn" data-warp-mode="lists" aria-controls="warp-game-settings" aria-pressed="false">Мои списки</button>
+        <section class="warp-account card" aria-labelledby="warp-account-title">
+          <div>
+            <h3 id="warp-account-title">Регистрация устройства</h3>
+            <p class="warp-secondary" id="warp-account-status">Проверяем регистрацию Cloudflare…</p>
           </div>
           <div class="warp-settings">
             <label for="warp-protocol">Транспорт</label>
@@ -28,9 +25,64 @@
               <option value="masque-h3">MASQUE · HTTP/3</option>
             </select>
           </div>
+          <div class="warp-actions">
+            <button type="button" class="btn" id="warp-register" data-warp-action="register" disabled>Зарегистрировать</button>
+            <button type="button" class="btn" id="warp-enable-account" data-warp-action="enable-account" hidden disabled>Включить аккаунт</button>
+            <button type="button" class="btn" id="warp-revoke" data-warp-confirm="revoke" hidden disabled>Отозвать…</button>
+          </div>
         </section>
+        <p id="warp-operation-message" class="warp-message" role="status" hidden></p>
 
-        <section class="warp-node-picker warp-card card" id="warp-node-picker" aria-labelledby="warp-endpoint-title" hidden>
+        <div class="warp-overview-grid">
+          <section class="warp-card warp-scan card" aria-labelledby="warp-scan-title">
+            <header class="warp-card-head">
+              <div>
+                <h3 id="warp-scan-title">Проверка узлов</h3>
+                <p class="warp-secondary" id="warp-scan-status" role="status">Готово к запуску.</p>
+              </div>
+              <div class="warp-actions">
+                <label class="warp-check"><input id="warp-speed-test" type="checkbox"> Измерить скорость</label>
+                <button type="button" class="btn" id="warp-scan" data-warp-action="scan" data-variant="primary" disabled>Найти узлы</button>
+                <button type="button" class="btn" id="warp-cancel" data-warp-action="stop" hidden disabled>Остановить поиск</button>
+              </div>
+            </header>
+            <progress id="warp-progress" class="warp-progress" aria-label="Проверено узлов" max="1" value="0" hidden></progress>
+            <dl class="warp-metrics">
+              <div><dt>Проверено</dt><dd id="warp-checked">—</dd></div>
+              <div><dt>Подтверждено</dt><dd id="warp-confirmed">—</dd></div>
+              <div><dt>Лучший HTTPS</dt><dd id="warp-best-latency">—</dd></div>
+              <div><dt>Лучшая скорость</dt><dd id="warp-best-speed">—</dd></div>
+            </dl>
+          </section>
+          <section class="warp-card card" aria-labelledby="warp-connection-title">
+            <header class="warp-card-head">
+              <div><h3 id="warp-connection-title" class="warp-section-target" tabindex="-1">Туннель Cloudflare</h3><p class="warp-secondary" id="warp-tunnel-note">Выберите транспорт и настройте маршруты.</p></div>
+              <div class="warp-actions">
+                <button type="button" class="btn" id="warp-connect" data-variant="primary" data-warp-action="connect" disabled>Подключить</button>
+                <button type="button" class="btn" id="warp-stop" data-warp-action="stop" hidden disabled>Отключить</button>
+              </div>
+            </header>
+            <dl class="warp-metrics">
+              <div><dt>Адрес узла</dt><dd id="warp-active-endpoint">—</dd></div>
+              <div><dt>Выход · узел</dt><dd id="warp-active-location">—</dd></div>
+              <div><dt>Задержка</dt><dd id="warp-active-latency">—</dd></div>
+              <div><dt>Приём / передача</dt><dd id="warp-active-bps">—</dd></div>
+            </dl>
+            <details class="warp-carrier" id="warp-carrier">
+              <summary>WireGuard / AmneziaWG через MASQUE</summary>
+              <div class="warp-actions">
+                <label class="warp-check"><input id="warp-use-carrier" type="checkbox"> Использовать для подключения</label>
+                <button type="button" class="btn" id="warp-register-carrier" hidden disabled>Зарегистрировать MASQUE</button>
+              </div>
+              <div class="warp-carrier-addresses">
+                <label>Узел WireGuard (IPv4:порт) <input class="warp-node-search" id="warp-inner-endpoint" maxlength="21" spellcheck="false" autocomplete="off"></label>
+                <label>Узел MASQUE (IP:443) <input class="warp-node-search" id="warp-outer-endpoint" maxlength="47" spellcheck="false" autocomplete="off"></label>
+              </div>
+            </details>
+          </section>
+        </div>
+
+        <section class="warp-node-picker warp-card card" id="warp-node-picker" aria-labelledby="warp-endpoint-title">
           <header class="warp-card-head">
             <div>
               <h3 id="warp-endpoint-title">Выбор узла</h3>
@@ -38,7 +90,7 @@
             </div>
             <div class="warp-actions">
               <span class="warp-secondary" id="warp-endpoint-country" hidden></span>
-              <button type="button" class="btn" data-variant="primary" data-warp-mode="connect" id="warp-go-connect" aria-controls="warp-connect-mode">К подключению</button>
+              <button type="button" class="btn" data-variant="primary" data-warp-target="warp-connection-title">К подключению</button>
             </div>
           </header>
           <div class="warp-picker-controls" id="warp-picker-controls" hidden>
@@ -61,134 +113,104 @@
           <input type="hidden" id="warp-endpoint" value="">
         </section>
 
-        <section class="warp-account card" aria-labelledby="warp-account-title">
-          <div>
-            <h3 id="warp-account-title">Регистрация устройства</h3>
-            <p class="warp-secondary" id="warp-account-status">Проверяем регистрацию Cloudflare…</p>
-          </div>
-          <div class="warp-actions">
-            <button type="button" class="btn" id="warp-register" data-warp-action="register" disabled>Зарегистрировать</button>
-            <button type="button" class="btn" id="warp-enable-account" data-warp-action="enable-account" hidden disabled>Включить аккаунт</button>
-            <button type="button" class="btn" id="warp-revoke" data-warp-confirm="revoke" hidden disabled>Отозвать…</button>
-          </div>
-        </section>
-        <p id="warp-operation-message" class="warp-message" role="status" hidden></p>
-
-        <section id="warp-scan-mode" aria-label="Поиск узлов">
-          <section class="warp-card warp-scan card" aria-labelledby="warp-scan-title">
-            <header class="warp-card-head">
-              <div>
-                <h3 id="warp-scan-title">Проверка узлов</h3>
-                <p class="warp-secondary" id="warp-scan-status" role="status">Готово к запуску.</p>
-              </div>
-              <div class="warp-actions">
-                <label class="warp-check"><input id="warp-speed-test" type="checkbox"> Измерить скорость</label>
-                <button type="button" class="btn" id="warp-scan" data-warp-action="scan" data-variant="primary" disabled>Найти узлы</button>
-                <button type="button" class="btn" id="warp-cancel" data-warp-action="stop" hidden disabled>Остановить поиск</button>
-              </div>
-            </header>
-            <progress id="warp-progress" class="warp-progress" aria-label="Проверено узлов" max="1" value="0" hidden></progress>
-            <dl class="warp-metrics">
-              <div><dt>Проверено</dt><dd id="warp-checked">—</dd></div>
-              <div><dt>Подтверждено</dt><dd id="warp-confirmed">—</dd></div>
-              <div><dt>Лучший HTTPS</dt><dd id="warp-best-latency">—</dd></div>
-              <div><dt>Лучшая скорость</dt><dd id="warp-best-speed">—</dd></div>
-            </dl>
-          </section>
-          <section class="warp-card card" aria-labelledby="warp-rows-title">
-            <header class="warp-card-head">
-              <div><h3 id="warp-rows-title">Результаты по узлам</h3><p class="warp-secondary" id="warp-scan-run"></p></div>
-              <label class="warp-check"><input id="warp-confirmed-only" type="checkbox"> Только подтверждённые</label>
-            </header>
-            <p class="warp-empty" id="warp-rows-empty">Запустите поиск для выбранного транспорта.</p>
-            <div class="warp-table" id="warp-table" tabindex="0" role="region" aria-label="Результаты поиска узлов WARP" hidden>
-              <table>
-                <thead><tr>
-                  <th scope="col">Адрес узла</th><th scope="col">Узел Cloudflare</th><th scope="col">Страна выхода</th><th scope="col">Проверка</th>
-                  <th scope="col">Рукопожатие</th><th scope="col">HTTPS</th><th scope="col">Потери ICMP</th><th scope="col">Сбои HTTPS</th><th scope="col">Загрузка</th>
-                </tr></thead>
-                <tbody id="warp-rows"></tbody>
-              </table>
-            </div>
-          </section>
-          <div class="warp-chart-grid" id="warp-scan-charts" hidden>
-            <section class="warp-card card">
-              <h3>Задержка HTTPS</h3>
-              <ol class="warp-bars" id="warp-latency-bars"></ol>
-            </section>
-            <section class="warp-card card">
-              <h3>Скорость загрузки</h3>
-              <ol class="warp-bars" id="warp-speed-bars"></ol>
-            </section>
-          </div>
-        </section>
-
-        <section id="warp-connect-mode" aria-label="Подключение" hidden>
-          <section class="warp-card card" aria-labelledby="warp-connection-title">
-            <header class="warp-card-head">
-              <div><h3 id="warp-connection-title">Туннель Cloudflare</h3><p class="warp-secondary" id="warp-tunnel-note">Выберите транспорт и настройте маршруты.</p></div>
-              <div class="warp-actions">
-                <button type="button" class="btn" id="warp-connect" data-variant="primary" data-warp-action="connect" disabled>Подключить</button>
-                <button type="button" class="btn" id="warp-stop" data-warp-action="stop" hidden disabled>Отключить</button>
-              </div>
-            </header>
-            <dl class="warp-metrics">
-              <div><dt>Адрес узла</dt><dd id="warp-active-endpoint">—</dd></div>
-              <div><dt>Выход · узел</dt><dd id="warp-active-location">—</dd></div>
-              <div><dt>Задержка</dt><dd id="warp-active-latency">—</dd></div>
-              <div><dt>Приём / передача</dt><dd id="warp-active-bps">—</dd></div>
-            </dl>
-          </section>
-          <div class="warp-chart-grid" id="warp-runtime-charts" hidden>
-            <section class="warp-card card">
-              <h3>Трафик туннеля</h3>
-              <div class="warp-spark-grid">
-                <figure class="warp-spark" data-warp-metric="rx_bps"><figcaption>Приём <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
-                <figure class="warp-spark" data-warp-metric="tx_bps"><figcaption>Передача <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
-              </div>
-            </section>
-            <section class="warp-card card">
-              <h3>Ресурсы процесса</h3>
-              <div class="warp-spark-grid">
-                <figure class="warp-spark" data-warp-metric="rss_kib"><figcaption>RSS <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
-                <figure class="warp-spark" data-warp-metric="cpu_percent"><figcaption>CPU <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
-              </div>
-            </section>
-          </div>
-          <section class="warp-card card" aria-labelledby="warp-routing-title">
-            <header class="warp-card-head">
-              <div><h3 id="warp-routing-title">Выборочная маршрутизация</h3><p class="warp-secondary">Каждая строка — отдельное правило. Когда туннель недоступен, используется обычный маршрут.</p></div>
-            </header>
-            <form id="warp-routing">
-              <div class="warp-routing-grid">
-                <label>Интерфейсы LAN <textarea name="lan" rows="3" placeholder="br-lan" spellcheck="false" maxlength="1024"></textarea></label>
-                <label>Домены <textarea name="domains" rows="3" placeholder="example.com" spellcheck="false" maxlength="4096"></textarea></label>
-                <label>Адреса назначения и подсети <textarea name="destinations" rows="3" placeholder="203.0.113.8/32" spellcheck="false" maxlength="4096"></textarea></label>
-                <label>Ручные IP устройств <textarea name="devices" rows="3" placeholder="192.168.1.25" spellcheck="false" maxlength="4096"></textarea></label>
-              </div>
-              <button type="submit" class="btn" id="warp-save" disabled>Сохранить маршруты</button>
-              <button type="button" class="btn" data-warp-mode="devices" aria-controls="warp-game-settings">К обнаруженным устройствам</button>
-              <p class="warp-secondary" id="warp-route-note" role="status" hidden></p>
-            </form>
-          </section>
-        </section>
-
-        <section id="warp-game-settings" class="warp-card card" aria-labelledby="warp-game-title" hidden>
+        <section class="warp-card card" aria-labelledby="warp-rows-title">
           <header class="warp-card-head">
-            <div>
-              <h3 id="warp-game-title">Игры</h3>
-              <p class="warp-secondary" id="warp-game-meta"></p>
-            </div>
-            <div class="warp-actions">
-              <label class="warp-game-search">Поиск <input id="warp-game-search" type="search" autocomplete="off"></label>
-              <button type="button" class="btn" id="warp-refresh-games" hidden>Обновить списки</button>
-              <button type="button" class="btn" id="warp-refresh-devices" hidden>Обновить сейчас</button>
-              <button type="button" class="btn" id="warp-add-list" hidden>Добавить список</button>
-            </div>
+            <div><h3 id="warp-rows-title">Результаты по узлам</h3><p class="warp-secondary" id="warp-scan-run"></p></div>
+            <label class="warp-check"><input id="warp-confirmed-only" type="checkbox"> Только подтверждённые</label>
           </header>
-          <div class="warp-game-rows" id="warp-game-rows"></div>
-          <div class="warp-actions warp-game-footer">
-            <button type="button" class="btn" id="warp-game-save" data-variant="primary" disabled>Сохранить</button>
+          <p class="warp-empty" id="warp-rows-empty">Запустите поиск для выбранного транспорта.</p>
+          <div class="warp-table" id="warp-table" tabindex="0" role="region" aria-label="Результаты поиска узлов WARP" hidden>
+            <table>
+              <thead><tr>
+                <th scope="col">Адрес узла</th><th scope="col">Узел Cloudflare</th><th scope="col">Страна выхода</th><th scope="col">Проверка</th>
+                <th scope="col">Рукопожатие</th><th scope="col">HTTPS</th><th scope="col">Потери ICMP</th><th scope="col">Сбои HTTPS</th><th scope="col">Загрузка</th>
+              </tr></thead>
+              <tbody id="warp-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        <div class="warp-chart-grid" id="warp-scan-charts" hidden>
+          <section class="warp-card card">
+            <h3>Задержка HTTPS</h3>
+            <ol class="warp-bars" id="warp-latency-bars"></ol>
+          </section>
+          <section class="warp-card card">
+            <h3>Скорость загрузки</h3>
+            <ol class="warp-bars" id="warp-speed-bars"></ol>
+          </section>
+        </div>
+        <div class="warp-chart-grid" id="warp-runtime-charts" hidden>
+          <section class="warp-card card">
+            <h3>Трафик туннеля</h3>
+            <div class="warp-spark-grid">
+              <figure class="warp-spark" data-warp-metric="rx_bps"><figcaption>Приём <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
+              <figure class="warp-spark" data-warp-metric="tx_bps"><figcaption>Передача <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
+            </div>
+          </section>
+          <section class="warp-card card">
+            <h3>Ресурсы процесса</h3>
+            <div class="warp-spark-grid">
+              <figure class="warp-spark" data-warp-metric="rss_kib"><figcaption>RSS <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
+              <figure class="warp-spark" data-warp-metric="cpu_percent"><figcaption>CPU <strong></strong></figcaption><canvas width="280" height="70" aria-hidden="true"></canvas></figure>
+            </div>
+          </section>
+        </div>
+
+        <section class="warp-card card" aria-labelledby="warp-routing-title">
+          <header class="warp-card-head">
+            <div><h3 id="warp-routing-title">Выборочная маршрутизация</h3><p class="warp-secondary">Каждая строка — отдельное правило. Когда туннель недоступен, используется обычный маршрут.</p></div>
+          </header>
+          <form id="warp-routing">
+            <div class="warp-routing-grid">
+              <label>Интерфейсы LAN <textarea name="lan" rows="3" placeholder="br-lan" spellcheck="false" maxlength="1024"></textarea></label>
+              <label>Домены <textarea name="domains" rows="3" placeholder="example.com" spellcheck="false" maxlength="4096"></textarea></label>
+              <label>Адреса назначения и подсети <textarea name="destinations" rows="3" placeholder="203.0.113.8/32" spellcheck="false" maxlength="4096"></textarea></label>
+              <label>Ручные IP устройств <textarea name="devices" rows="3" placeholder="192.168.1.25" spellcheck="false" maxlength="4096"></textarea></label>
+            </div>
+            <button type="submit" class="btn" id="warp-save" disabled>Сохранить маршруты</button>
+            <button type="button" class="btn" data-warp-target="warp-devices-title">К обнаруженным устройствам</button>
+            <p class="warp-secondary" id="warp-route-note" role="status" hidden></p>
+          </form>
+        </section>
+
+        <section id="warp-game-settings" aria-label="Игровая маршрутизация">
+          <div class="warp-game-grid">
+            <section class="warp-card card" aria-labelledby="warp-games-title">
+              <header class="warp-card-head">
+                <div>
+                  <h3 id="warp-games-title" class="warp-section-target" tabindex="-1">Игры</h3>
+                  <p class="warp-secondary" id="warp-games-meta"></p>
+                </div>
+                <button type="button" class="btn" id="warp-refresh-games" disabled>Обновить списки</button>
+              </header>
+              <label class="warp-game-search">Поиск <input id="warp-games-search" type="search" autocomplete="off"></label>
+              <div class="warp-game-rows" id="warp-games-rows"></div>
+            </section>
+            <section class="warp-card card" aria-labelledby="warp-devices-title">
+              <header class="warp-card-head">
+                <div>
+                  <h3 id="warp-devices-title" class="warp-section-target" tabindex="-1">Устройства</h3>
+                  <p class="warp-secondary" id="warp-devices-meta"></p>
+                </div>
+                <button type="button" class="btn" id="warp-refresh-devices" disabled>Обновить сейчас</button>
+              </header>
+              <label class="warp-game-search">Поиск <input id="warp-devices-search" type="search" autocomplete="off"></label>
+              <div class="warp-game-rows" id="warp-devices-rows"></div>
+            </section>
+            <section class="warp-card card" aria-labelledby="warp-lists-title">
+              <header class="warp-card-head">
+                <div>
+                  <h3 id="warp-lists-title" class="warp-section-target" tabindex="-1">Мои списки</h3>
+                  <p class="warp-secondary" id="warp-lists-meta"></p>
+                </div>
+                <button type="button" class="btn" id="warp-add-list" disabled>Добавить список</button>
+              </header>
+              <label class="warp-game-search">Поиск <input id="warp-lists-search" type="search" autocomplete="off"></label>
+              <div class="warp-game-rows" id="warp-lists-rows"></div>
+            </section>
+          </div>
+          <div class="warp-card card warp-actions warp-game-footer">
+            <button type="button" class="btn" id="warp-game-save" data-variant="primary" disabled>Сохранить профили устройств и игры</button>
             <span class="warp-secondary" id="warp-game-message" role="status"></span>
           </div>
         </section>

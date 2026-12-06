@@ -498,40 +498,6 @@ esac
   }));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("!!document.querySelector('#warp-nav')"), "после установки появился раздел WARP");
-  await evaluate("document.querySelector('#warp-nav').click()");
-  await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 3"),
-    "показаны результаты WARP");
-  assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
-    ["FRAГермания", "Нидерланды", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
-  await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
-    "локальный атлас стран загрузился");
-  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr:first-child .warp-flag').length"), 2);
-  assert.equal(await evaluate("getComputedStyle(document.querySelector('#warp-rows tr:first-child td:nth-of-type(2) .warp-flag')).backgroundPosition"), "-180px -150px");
-  assert.equal(await evaluate("document.querySelector('.warp-toolbar').nextElementSibling.id"), "warp-node-picker");
-  await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = 'германия'; search.dispatchEvent(new Event('input'));})()");
-  const choices = "#warp-node-choices input[type=radio]";
-  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`), ["", "162.159.192.2:2408"]);
-  await evaluate(`document.querySelectorAll('${choices}')[1].click()`);
-  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "162.159.192.2:2408");
-  await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = ''; search.dispatchEvent(new Event('input'));})()");
-  await evaluate("document.querySelector('#warp-confirmed-only').click()");
-  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr').length"), 2);
-  await evaluate("const sort = document.querySelector('#warp-sort'); sort.value = 'https_ms'; sort.dispatchEvent(new Event('change'))");
-  assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child th').textContent"), /^\[2606:4700:100::2\]:2408/);
-  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
-  assert.equal(await evaluate(`(() => {
-    document.querySelector('#warp-rows .warp-pick-node').click();
-    return gsap.getTweensOf(document.querySelector('#warp-connect-mode'))
-      .some(tween => tween.vars.opacity === 1 && tween.duration() === .2);
-  })()`), true, "внутренний раздел WARP использует переход панели");
-  assert.equal(await evaluate("!document.querySelector('#warp-connect-mode').hidden && document.querySelector('#warp-scan-mode').hidden"), true);
-  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
-  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-  assert.equal(await evaluate(`(() => {
-    document.querySelector('[data-warp-mode=scan]').click();
-    const pane = document.querySelector('#warp-scan-mode');
-    return !pane.hidden && !gsap.getTweensOf(pane, true).length && !pane.style.transform && !pane.style.opacity;
-  })()`), true, "при уменьшенном движении раздел WARP открывается сразу");
   await evaluate(`(() => {
     const original = window.fetch.bind(window);
     const data = {
@@ -539,6 +505,7 @@ esac
       devices: [{mac:"02:00:00:12:34:56", name:"Игровой ПК", interface:"br-lan", addresses:["192.168.1.42"]}],
       settings: {selected:[], devices:[], lists:[]}
     };
+    window.restoreWarpFetch = () => { window.fetch = original; };
     window.fetch = async (url, options) => {
       if (url === "/api/warp/games") return new Response(JSON.stringify(data));
       if (url === "/api/warp/devices") return new Response(JSON.stringify([
@@ -554,20 +521,56 @@ esac
       }
       return reply;
     };
-    document.querySelector("[data-warp-mode=games]").click();
   })()`);
-  await waitFor(() => evaluate("document.querySelector('#warp-game-rows [role=switch]')"), "загружены игровые профили");
-  assert.match(await evaluate("document.querySelector('#warp-game-meta').textContent"), /3 записей/);
-  await evaluate("document.querySelector('#warp-game-rows [role=switch]').click(); document.querySelector('[data-warp-mode=devices]').click()");
-  await waitFor(() => evaluate("document.querySelector('#warp-game-rows').textContent.includes('Ноутбук')"), "список устройств обновился автоматически");
-  assert.match(await evaluate("document.querySelector('#warp-game-rows').textContent"), /Игровой ПК.*Тестовая игра/s);
+  await evaluate("document.querySelector('#warp-nav').click()");
+  await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 3"),
+    "показаны результаты WARP");
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
+    ["FRAГермания", "Нидерланды", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
+  await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
+    "локальный атлас стран загрузился");
+  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr:first-child .warp-flag').length"), 2);
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('#warp-rows tr:first-child td:nth-of-type(2) .warp-flag')).backgroundPosition"), "-180px -150px");
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#warp h3"), node => node.id).filter(Boolean)'),
+    ["warp-account-title", "warp-scan-title", "warp-connection-title", "warp-endpoint-title", "warp-rows-title",
+      "warp-routing-title", "warp-games-title", "warp-devices-title", "warp-lists-title"]);
+  await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = 'германия'; search.dispatchEvent(new Event('input'));})()");
+  const choices = "#warp-node-choices input[type=radio]";
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`), ["", "162.159.192.2:2408"]);
+  await evaluate(`document.querySelectorAll('${choices}')[1].click()`);
+  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "162.159.192.2:2408");
+  await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = ''; search.dispatchEvent(new Event('input'));})()");
+  await evaluate("document.querySelector('#warp-confirmed-only').click()");
+  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr').length"), 2);
+  await evaluate("const sort = document.querySelector('#warp-sort'); sort.value = 'https_ms'; sort.dispatchEvent(new Event('change'))");
+  assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child th').textContent"), /^\[2606:4700:100::2\]:2408/);
+  await evaluate("document.querySelector('#warp-rows .warp-pick-node').click()");
+  assert.equal(await evaluate("document.activeElement.id"), "warp-connection-title");
+  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
+  assert.equal(await evaluate('!document.querySelector("#warp [data-warp-mode]") && ["#warp-scan-title", "#warp-connection-title", "#warp-games-title", "#warp-devices-title", "#warp-lists-title"].every(selector => document.querySelector(selector).getClientRects().length > 0)'),
+    true, "все разделы WARP доступны на одной странице");
+
+  await waitFor(() => evaluate("document.querySelector('#warp-games-rows [role=switch]')"), "загружены игровые профили");
+  assert.match(await evaluate("document.querySelector('#warp-games-meta').textContent"), /3 записей/);
+  await evaluate("document.querySelector('#warp-games-rows [role=switch]').click()");
+  assert.match(await evaluate("document.querySelector('#warp-devices-rows').textContent"), /Игровой ПК.*Тестовая игра/s);
+  await evaluate("document.querySelector('[data-warp-target=warp-devices-title]').click()");
+  assert.equal(await evaluate("document.activeElement.id"), "warp-devices-title");
+  await waitFor(() => evaluate("document.querySelector('#warp-devices-rows').textContent.includes('Ноутбук')"),
+    "список устройств обновился автоматически", 420);
   await evaluate(`(() => {
-    const select = document.querySelector('#warp-game-rows select');
+    const search = document.querySelector('#warp-devices-search');
+    search.value = 'Игровой';
+    search.dispatchEvent(new Event('input'));
+  })()`);
+  assert.equal(await evaluate("document.querySelectorAll('#warp-devices-rows article').length"), 1);
+  assert.equal(await evaluate("document.querySelectorAll('#warp-games-rows article').length"), 1);
+  await evaluate(`(() => {
+    const select = document.querySelector('#warp-devices-rows select');
     select.value = 'profiles';
     select.dispatchEvent(new Event('change'));
-    document.querySelector('[data-warp-mode=lists]').click();
     document.querySelector('#warp-add-list').click();
-    const area = document.querySelector('#warp-game-rows textarea');
+    const area = document.querySelector('#warp-lists-rows textarea');
     area.value = '203.0.113.8/32';
     area.dispatchEvent(new Event('input'));
     document.querySelector('#warp-game-save').click();
@@ -575,6 +578,7 @@ esac
   await waitFor(() => evaluate("window.savedWarpGames?.lists[0]?.entries[0]"), "настройки игровых профилей и устройств отправлены");
   assert.deepEqual(await evaluate("window.savedWarpGames.selected"), ["fixture"]);
   assert.deepEqual(await evaluate("window.savedWarpGames.devices[0]"), {mac:"02:00:00:12:34:56", mode:"profiles", profiles:["fixture"]});
+  await evaluate("window.restoreWarpFetch()");
   fs.unlinkSync(warpExecutable);
   await evaluate("document.querySelector('[data-nav=diagnostics]').click()");
   await waitFor(() => evaluate("document.querySelector('#warp-nav') === null"), "после удаления раздел WARP исчезает");
