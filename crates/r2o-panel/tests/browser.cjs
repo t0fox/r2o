@@ -1140,6 +1140,7 @@ esac
   Object.assign(closed, {
     phase: "подбор завершился без сохранения плана", outcome: "closed", completed_at: new Date().toISOString(),
     candidate: "", plan: "", probe_applied: false,
+    completion_reason: "Исчерпан срок поиска",
     last_result: "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)"
   });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
@@ -1150,11 +1151,13 @@ esac
     const details = row.querySelector('.search-plan-details');
     const closed = !details.open && !details.hidden;
     details.querySelector('summary').click();
-    const proof = details.querySelector('.search-findings');
+    const proof = Object.fromEntries([...details.querySelectorAll('.search-findings dt')].map(term =>
+      [term.textContent, term.nextElementSibling.textContent]));
     return [closed, row.dataset.stage, details.open, row.querySelector('.search-phase').textContent,
-      proof.textContent.includes('Не подтверждено'), proof.textContent.includes('Connection reset by peer (os error 104)')];
-  })()`), [true, "5", true, "Обход не подтверждён", true, true],
-  "в раскрытых деталях сохранены данные о применении и полная ошибка зонда");
+      proof['Применение'], proof['Подробности зонда'], proof['Итог поиска']];
+  })()`), [true, "5", true, "Обход не подтверждён", "Не подтверждено",
+    "TLS-рукопожатие не завершилось: Connection reset by peer (os error 104)", "Исчерпан срок поиска"],
+  "итог поиска показан отдельно от применения и ошибки последнего зонда");
   const resolved = liveState.searches.shift();
   liveState.searches.push(resolved);
   fs.writeFileSync(livePath, JSON.stringify(liveState));

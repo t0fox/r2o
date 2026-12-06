@@ -22871,6 +22871,13 @@ impl DiscoveryWorker {
             };
             let (ech_witness_candidates, next_witness, ech_config, ech_grease) =
                 prepare_ech(&mut target, client_hello.is_some());
+            if let Some(outcome) = r2o_discovery_ech_replay_only_outcome(
+                &target,
+                ech_config.is_some(),
+                client_hello.is_some(),
+            ) {
+                return outcome;
+            }
             let (direct_path, _) = r2o_discovery_resource_probe_paths(
                 &target,
                 candidate_catalog.as_deref(),
@@ -26912,7 +26919,7 @@ group_block_proven: false,
         });
         r2o_panel_search_details(&mut row, entry, now, wall);
         if !reason.is_empty() {
-            row["last_result"] = serde_json::json!(reason);
+            row["completion_reason"] = serde_json::json!(reason);
         }
         searches
             .panel_results
@@ -26957,7 +26964,7 @@ group_block_proven: false,
             }
             Ok(()) => ("план установлен в датапате", "saved", "installed"),
             Err(reason) => {
-                row["last_result"] = serde_json::json!(reason);
+                row["completion_reason"] = serde_json::json!(reason);
                 ("установка плана не подтверждена", "closed", "unconfirmed")
             }
         };
@@ -31001,6 +31008,29 @@ fn r2o_discovery_ech_replay_required(
     captured_client_hello: bool,
 ) -> bool {
     r2o_is_ech_shape(target.shape) && (ech_configuration_available || captured_client_hello)
+}
+
+#[cfg(unix)]
+fn r2o_discovery_ech_replay_only_outcome(
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    ech_configuration_available: bool,
+    captured_client_hello: bool,
+) -> Option<DiscoveryOutcome> {
+    // У повтора байтов ClientHello нет ключей браузерной сессии.
+    // Специализированная DNS-проверка использует собственный прикладной обмен.
+    if !r2o_is_ech_shape(target.shape)
+        || ech_configuration_available
+        || !captured_client_hello
+        || target.address_key().is_some()
+        || !matches!(r2o_dns_tcp_trial_for_target(target), Ok(None))
+    {
+        return None;
+    }
+    Some(DiscoveryOutcome {
+        detail: "Нет совместимой конфигурации ECH для проверки HTTPS на этом адресе. Повтор ClientHello может показать только ответ на приветствие.".into(),
+        retry_after: Some(R2O_DISCOVERY_INCOMPLETE_RETRY),
+        ..r2o_own_first_exhausted_outcome(target.clone())
+    })
 }
 
 #[cfg(unix)]
@@ -57680,6 +57710,34 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_ech_search_without_application_verifier_stops_before_candidates() {
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "ech.example".into(),
+            endpoint: "198.51.100.20:443".into(),
+            family: 4,
+            shape: SHAPE_ECH_TCP,
+        };
+        let outcome = super::r2o_discovery_ech_replay_only_outcome(&target, false, true).unwrap();
+        assert_eq!(outcome.target, target);
+        assert!(outcome.plan_text.is_none());
+        assert!(!outcome.direct_clear);
+        assert_eq!(
+            outcome.retry_after,
+            Some(super::R2O_DISCOVERY_INCOMPLETE_RETRY)
+        );
+        assert!(outcome.detail.contains("Нет совместимой конфигурации ECH"));
+        assert!(super::r2o_discovery_ech_replay_only_outcome(&target, true, true).is_none());
+        assert!(super::r2o_discovery_ech_replay_only_outcome(&target, false, false).is_none());
+        let ordinary = DiscoveryTarget {
+            shape: SHAPE_MODERN,
+            ..target
+        };
+        assert!(super::r2o_discovery_ech_replay_only_outcome(&ordinary, false, true).is_none());
     }
 
     #[cfg(unix)]

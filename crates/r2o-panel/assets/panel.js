@@ -3446,11 +3446,13 @@
     li.dataset.outcome = str(s.outcome);
     var application = searchText(s.application);
     var lastResult = searchText(s.last_result);
+    var completionReason = searchText(s.completion_reason);
     var reportedResult = SEARCH_RESULTS.get(lastResult.replace(/\.$/, ""));
     var checked = ["", "Соединение установлено", "Сервер ответил на проверку", "Сервис ответил на проверку"];
     var findings = [
+      ["Итог поиска", completionReason === lastResult ? "" : completionReason],
       ["Применение", exactApplied ? "Применён для проверки" :
-        s.probe_applied === false && (s.completed_at || candidate || application) ? "Не подтверждено" : ""],
+        s.probe_applied === false && (candidate || application || lastResult) ? "Не подтверждено" : ""],
       ["Результат проверки", reportedResult || checked[verifiedLevel]],
       ["Состояние пробы", application === reportedResult ? "" : application],
       ["Подробности зонда", reportedResult || lastResult === application ? "" : lastResult]
@@ -4177,7 +4179,7 @@
       return (parseTime(b.completed_at) || 0) - (parseTime(a.completed_at) || 0);
     }).slice(0, 4);
     var eventsKey = events.map(function (s) {
-      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.last_result, s.application, s.probe_applied, s.verified, s.catalog_install];
+      return [s.target, s.family, s.transport, s.phase, s.outcome, s.completed_at, s.completion_reason, s.last_result, s.application, s.probe_applied, s.verified, s.catalog_install];
     });
     var key = JSON.stringify([d, eventsKey, Math.floor(self.serverNow() / 60000)]);
     node.hidden = false;
@@ -4268,7 +4270,7 @@
           li.appendChild(el(doc, "span", "r-target", targetLabel(s.target)));
           li.appendChild(tag(doc, familyLabel(s.family)));
           li.appendChild(tag(doc, shapeLabel(s.shape, s.transport)));
-          var result = searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
+          var result = searchText(s.completion_reason) || searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
           var outcome = str(s.outcome);
           var installUnconfirmed = s.catalog_install && s.catalog_install.state === "unconfirmed";
           var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" :
