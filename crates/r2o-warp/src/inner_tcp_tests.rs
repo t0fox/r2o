@@ -240,14 +240,23 @@ impl HttpServer {
                 );
                 let body =
                     br#"{"country":"NL","colo":{"iata":"FRA","city":"Frankfurt","cca2":"DE"}}"#;
-                let part = body.len() / 2;
+                let expected_referer = format!("Referer: https://{HOST}");
+                let has_referer = std::str::from_utf8(&self.request)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == expected_referer);
                 let mut output = self.tls.writer();
-                output.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
-                write!(output, "{part:x}\r\n")?;
-                output.write_all(&body[..part])?;
-                write!(output, "\r\n{:x}\r\n", body.len() - part)?;
-                output.write_all(&body[part..])?;
-                output.write_all(b"\r\n0\r\n\r\n")?;
+                if has_referer {
+                    let part = body.len() / 2;
+                    output.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+                    write!(output, "{part:x}\r\n")?;
+                    output.write_all(&body[..part])?;
+                    write!(output, "\r\n{:x}\r\n", body.len() - part)?;
+                    output.write_all(&body[part..])?;
+                    output.write_all(b"\r\n0\r\n\r\n")?;
+                } else {
+                    output.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")?;
+                }
                 self.tls.send_close_notify();
                 self.responded = true;
             }

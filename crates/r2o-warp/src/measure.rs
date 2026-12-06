@@ -165,9 +165,10 @@ impl Probe {
         let name = rustls::pki_types::ServerName::try_from(HOST).map_err(io::Error::other)?;
         let client = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
         let mut stream = StreamOwned::new(client, stream);
+        // Без Referer сервис возвращает HTTP 403 даже через рабочий туннель.
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {HOST}\r\nReferer: https://{HOST}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
         )?;
         stream.flush()?;
         Ok(stream)
