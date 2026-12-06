@@ -41,6 +41,7 @@ pub struct Components {
     pub dns_by_source: [DnsOrigin; 6],
     pub dns_active: usize,
     pub dns_observed: usize,
+    pub dns_shared_listener_profiles: usize,
     pub dns_health_current: usize,
     pub dns_answer: usize,
     pub dns_verified_recovery: usize,

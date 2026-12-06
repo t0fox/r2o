@@ -19,6 +19,7 @@ pub(super) struct Snapshot {
     pub passive_activity_available: bool,
     pub keep_observed: bool,
     pub observed: Vec<bool>,
+    pub shared_listener_observed: Vec<bool>,
     pub requests_sent: Vec<Option<u64>>,
 }
 
@@ -56,10 +57,18 @@ impl Inventory {
         }
         let mut observed = vec![false; services.len()];
         #[cfg(target_os = "linux")]
+        let mut shared_listener_observed = vec![false; services.len()];
+        #[cfg(not(target_os = "linux"))]
+        let shared_listener_observed = Vec::new();
+        #[cfg(target_os = "linux")]
         let passive_activity_available = openwrt
-            && self
-                .loopback
-                .sample(&services, &self.instances, keep_observed, &mut observed);
+            && self.loopback.sample(
+                &services,
+                &self.instances,
+                keep_observed,
+                &mut observed,
+                &mut shared_listener_observed,
+            );
         #[cfg(not(target_os = "linux"))]
         let passive_activity_available = false;
         let mut journal_available = true;
@@ -95,6 +104,7 @@ impl Inventory {
             passive_activity_available,
             keep_observed,
             observed,
+            shared_listener_observed,
             requests_sent,
         })
     }

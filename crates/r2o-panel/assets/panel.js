@@ -5425,9 +5425,11 @@
       });
       var usage = inventory ? row.usage_observed : null;
       var sent = inventory && typeof row.requests_sent === "number" ? row.requests_sent : 0;
+      var sharedListenerUsed = inventory && active === true && row.shared_listener_observed === true;
       add(body, paths, details([
         ["Настройка", inventory && row.configured === true ? "Настроен" : "Неизвестно"],
-        ["Запросы", sent > 0 ? "Отправлено " + str(sent) : usage === true ? "Подтверждены" : usage === false ? "Не замечены" : "Неизвестно"]
+        ["Запросы", sent > 0 ? "Отправлено " + str(sent) : usage === true ? "Подтверждены"
+          : sharedListenerUsed ? "Видны на общем входе прокси" : usage === false ? "Не замечены" : "Неизвестно"]
       ]));
       disclosure.appendChild(body);
       item.appendChild(disclosure);

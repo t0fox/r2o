@@ -10,7 +10,13 @@ const MAX_PACKETS_PER_SAMPLE: usize = 64;
 #[derive(Default)]
 pub(super) struct Observation {
     socket: Option<OwnedFd>,
-    listeners: Vec<(SocketAddr, usize)>,
+    listeners: Vec<(SocketAddr, ListenerScope)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListenerScope {
+    Profile(usize),
+    Shared(Vec<usize>),
 }
 
 impl Observation {
@@ -24,6 +30,7 @@ impl Observation {
         instances: &[Instance],
         same_inventory: bool,
         observed: &mut [bool],
+        shared_observed: &mut [bool],
     ) -> bool {
         if !same_inventory || self.socket.is_none() {
             self.clear();
@@ -57,37 +64,47 @@ impl Observation {
             if let Some(listener) = dns_query_listener(&bytes[..len as usize])
                 && let Ok(index) = self.listeners.binary_search_by_key(&listener, |row| row.0)
             {
-                observed[self.listeners[index].1] = true;
+                match &self.listeners[index].1 {
+                    ListenerScope::Profile(profile) => observed[*profile] = true,
+                    ListenerScope::Shared(profiles) => {
+                        for &profile in profiles {
+                            shared_observed[profile] = true;
+                        }
+                    }
+                }
             }
         }
         true
     }
 }
 
-fn profile_listeners(services: &[DnsService], instances: &[Instance]) -> Vec<(SocketAddr, usize)> {
+fn profile_listeners(
+    services: &[DnsService],
+    instances: &[Instance],
+) -> Vec<(SocketAddr, ListenerScope)> {
     let mut listeners = Vec::new();
     for (instance_index, instance) in instances.iter().enumerate() {
-        let Some(first) = instance.upstreams.first() else {
-            continue;
-        };
-        // Запрос к общему слушателю нельзя приписать отдельному upstream.
-        if !instance
-            .upstreams
-            .iter()
-            .all(|upstream| same_upstream(first, upstream))
-        {
+        if instance.listeners.is_empty() {
             continue;
         }
-        let mut profiles = services
+        let profiles: Vec<_> = services
             .iter()
             .enumerate()
-            .filter(|(_, s)| instance.matches(s));
-        let Some((profile, _)) = profiles.next() else {
-            continue;
+            .filter_map(|(index, service)| instance.matches(service).then_some(index))
+            .collect();
+        let scope = match profiles.as_slice() {
+            [] => continue,
+            [profile]
+                if instance
+                    .upstreams
+                    .iter()
+                    .all(|upstream| same_upstream(&services[*profile], upstream)) =>
+            {
+                ListenerScope::Profile(*profile)
+            }
+            // На общем входе виден запрос к прокси. Выбор upstream происходит внутри службы.
+            _ => ListenerScope::Shared(profiles),
         };
-        if profiles.next().is_some() {
-            continue;
-        }
         for &listener in &instance.listeners {
             if listeners.len() == DNS_SERVICE_MAX {
                 break;
@@ -95,16 +112,16 @@ fn profile_listeners(services: &[DnsService], instances: &[Instance]) -> Vec<(So
             if !instances.iter().enumerate().any(|(index, other)| {
                 index != instance_index && other.listeners.contains(&listener)
             }) {
-                listeners.push((listener, profile));
+                listeners.push((listener, scope.clone()));
             }
         }
     }
-    listeners.sort_unstable();
+    listeners.sort_unstable_by_key(|row| row.0);
     listeners.dedup();
     listeners
 }
 
-fn open(listeners: &[(SocketAddr, usize)]) -> io::Result<OwnedFd> {
+fn open(listeners: &[(SocketAddr, ListenerScope)]) -> io::Result<OwnedFd> {
     fn check(result: libc::c_int) -> io::Result<libc::c_int> {
         if result < 0 {
             Err(io::Error::last_os_error())
@@ -161,7 +178,7 @@ fn open(listeners: &[(SocketAddr, usize)]) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
-fn capture_filter(listeners: &[(SocketAddr, usize)]) -> Vec<libc::sock_filter> {
+fn capture_filter(listeners: &[(SocketAddr, ListenerScope)]) -> Vec<libc::sock_filter> {
     use libc::*;
     fn insn(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
         libc::sock_filter {
@@ -293,12 +310,64 @@ mod tests {
         let mut instances = [instance(dot, &services[1]), instance(doq, &services[2])];
         assert_eq!(
             profile_listeners(&services, &instances),
-            [(dot, 1), (doq, 2)]
+            [
+                (dot, ListenerScope::Profile(1)),
+                (doq, ListenerScope::Profile(2))
+            ]
         );
         instances[1].upstreams.push(services[0].clone());
-        assert_eq!(profile_listeners(&services, &instances), [(dot, 1)]);
+        assert_eq!(
+            profile_listeners(&services, &instances),
+            [
+                (dot, ListenerScope::Profile(1)),
+                (doq, ListenerScope::Shared(vec![2]))
+            ]
+        );
         instances[1].listeners.push(dot);
-        assert!(profile_listeners(&services, &instances).is_empty());
+        assert_eq!(
+            profile_listeners(&services, &instances),
+            [(doq, ListenerScope::Shared(vec![2]))]
+        );
+    }
+
+    #[test]
+    #[ignore = "требуется CAP_NET_RAW"]
+    fn openwrt_dnsproxy_parallel_наблюдает_общий_вход_doh_и_dot() {
+        let services = ["https://doh.example/dns-query", "tls://dot.example"]
+            .map(|uri| dns_uri_parse(uri, Some("dnsproxy")).unwrap());
+        let proxy4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = proxy4.local_addr().unwrap().port();
+        let proxy6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).unwrap();
+        let response = serde_json::json!({"dnsproxy":{"instances":{"dnsproxy":{
+            "running": true, "pid": 80,
+            "command": ["/usr/bin/dnsproxy",
+                "--listen", "127.0.0.1", "--listen", "::1", "--port", port.to_string(),
+                "--upstream", "https://doh.example/dns-query", "--upstream", "tls://dot.example",
+                "--upstream-mode", "parallel"]
+        }}}});
+        let instances = super::super::procd_instances("dnsproxy", &response.to_string()).unwrap();
+
+        let mut activity = Observation::default();
+        let mut observed = [false; 2];
+        let mut shared = [false; 2];
+        assert!(activity.sample(&services, &instances, false, &mut observed, &mut shared));
+        assert_eq!(shared, [false; 2]);
+        let wire = r2o_core::dns::build_a_query(73, "fixture.example").unwrap();
+        for (proxy, ip) in [
+            (proxy4, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            (proxy6, IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ] {
+            let client = UdpSocket::bind((ip, 0)).unwrap();
+            client.send_to(&wire, proxy.local_addr().unwrap()).unwrap();
+            proxy
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(proxy.recv(&mut [0; 128]).unwrap(), wire.len());
+            shared.fill(false);
+            assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
+            assert_eq!(shared, [true; 2]);
+            assert_eq!(observed, [false; 2]);
+        }
     }
 
     #[test]
@@ -355,7 +424,8 @@ mod tests {
         let _dnsmasq = Dnsmasq(command.stdout(Stdio::null()).spawn().unwrap());
         let mut activity = Observation::default();
         let mut observed = [false; 3];
-        assert!(activity.sample(&services, &instances, false, &mut observed));
+        let mut shared = [false; 3];
+        assert!(activity.sample(&services, &instances, false, &mut observed, &mut shared));
         assert_eq!(observed, [false; 3]);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client.connect(address).unwrap();
@@ -375,8 +445,9 @@ mod tests {
                 }),
                 "dnsmasq не ответил на запрос к {domain}"
             );
-            assert!(activity.sample(&services, &instances, true, &mut observed));
+            assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
             assert_eq!(observed, std::array::from_fn(|profile| profile <= index));
+            assert_eq!(shared, [false; 3]);
         }
         for responder in responders {
             responder.join().unwrap();
@@ -392,7 +463,8 @@ mod tests {
         let instances = [instance(endpoint, &services[1])];
         let mut activity = Observation::default();
         let mut observed = [false; 3];
-        assert!(activity.sample(&services, &instances, false, &mut observed));
+        let mut shared = [false; 3];
+        assert!(activity.sample(&services, &instances, false, &mut observed, &mut shared));
         let mut tcp = TcpStream::connect(endpoint).unwrap();
         let _server = proxy.accept().unwrap();
         let wire = r2o_core::dns::build_a_query(73, "dot.test").unwrap();
@@ -400,11 +472,12 @@ mod tests {
         frame.extend_from_slice(&wire);
         frame[4] |= 0x80;
         tcp.write_all(&frame).unwrap();
-        assert!(activity.sample(&services, &instances, true, &mut observed));
+        assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
         assert_eq!(observed, [false; 3]);
         frame[4] &= 0x7f;
         tcp.write_all(&frame).unwrap();
-        assert!(activity.sample(&services, &instances, true, &mut observed));
+        assert!(activity.sample(&services, &instances, true, &mut observed, &mut shared));
         assert_eq!(observed, [false, true, false]);
+        assert_eq!(shared, [false; 3]);
     }
 }

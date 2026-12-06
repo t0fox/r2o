@@ -177,6 +177,8 @@ pub struct DnsServiceLive {
     pub reason: String,
     /// Стенные секунды последнего подтверждённого обращения DNS-службы.
     pub router_seen_at: Option<i64>,
+    /// Последний запрос к общему слушателю DNS-прокси в стенных секундах.
+    pub shared_listener_seen_at: Option<i64>,
     /// Накопленные отправки через маршрутизируемый слушатель DNS-прокси.
     pub requests_sent: Option<u64>,
     pub upstream_active: Option<bool>,
@@ -234,6 +236,7 @@ impl Default for DnsServiceLive {
             plan_applied_at: None,
             reason: String::new(),
             router_seen_at: None,
+            shared_listener_seen_at: None,
             requests_sent: None,
             upstream_active: None,
             activity_tracked: false,
@@ -1442,6 +1445,9 @@ fn r2o_live_dns_services(
                 if let Some(sent) = state.requests_sent {
                     row["requests_sent"] = json!(sent);
                 }
+                if state.shared_listener_seen_at.is_some() {
+                    row["shared_listener_observed"] = json!(true);
+                }
                 row["activity"] = json!(if observed {
                     "observed"
                 } else if state.upstream_active == Some(true) {
@@ -1503,6 +1509,7 @@ fn r2o_live_dns_services(
                 for key in [
                     "protocol", "host", "port", "sni", "path", "source", "scope",
                     "configured", "service_active", "usage_observed", "requests_sent", "router_seen_at",
+                    "shared_listener_observed",
                 ] {
                     if let Some(value) = fields.remove(key) {
                         profile[key] = value;
@@ -3113,6 +3120,17 @@ mod tests {
         };
         let observed = super::r2o_live_dns_services(&catalog, &services[2..], &[live_v6], &[]);
         assert_eq!(observed[0]["router_seen_at"], "1970-01-01T00:33:20Z");
+        let shared = DnsServiceLive {
+            activity_tracked: true,
+            inventory_current: true,
+            upstream_active: Some(true),
+            shared_listener_seen_at: Some(2000),
+            ..DnsServiceLive::default()
+        };
+        let profiles = super::r2o_live_dns_services(&catalog, &services[1..2], &[shared], &[]);
+        assert_eq!(profiles[0]["shared_listener_observed"], true);
+        assert!(profiles[0]["usage_observed"].is_null());
+        assert!(profiles[0].get("requests_sent").is_none());
         // Плоский пустой набор — пустой массив, а не пропущенное поле.
         let empty = snapshot_with_areas_and_dns(
             &Catalog::default(),

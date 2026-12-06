@@ -3073,10 +3073,12 @@ impl R2oDnsServices {
     }
 
     fn refresh(&mut self, snapshot: Option<dns_inventory::Snapshot>, wall: i64) -> &'static str {
+        const ACTIVITY_VALID_SECS: i64 = 180;
         let Some(snapshot) = snapshot else {
             for index in 0..self.live.len() {
                 self.update_dns_evidence(index, None, None, false, false);
                 self.live[index].requests_sent = None;
+                self.live[index].shared_listener_seen_at = None;
             }
             self.publish_recovery_services();
             return "unknown";
@@ -3113,14 +3115,28 @@ impl R2oDnsServices {
                         self.live[index].router_seen_at.filter(|seen| {
                             snapshot.keep_observed
                                 && !counter_reset
-                                && (0..=180).contains(&wall.saturating_sub(*seen))
+                                && (0..=ACTIVITY_VALID_SECS).contains(&wall.saturating_sub(*seen))
                         })
                     })
             } else {
                 None
             };
             self.update_dns_evidence(index, active, evidence, true, snapshot.journal_available);
-            self.live[index].requests_sent = sent;
+            let live = &mut self.live[index];
+            live.requests_sent = sent;
+            live.shared_listener_seen_at =
+                if active == Some(true) && snapshot.passive_activity_available {
+                    if snapshot.shared_listener_observed.get(index) == Some(&true) {
+                        Some(wall.max(1))
+                    } else {
+                        live.shared_listener_seen_at.filter(|seen| {
+                            snapshot.keep_observed
+                                && (0..=ACTIVITY_VALID_SECS).contains(&wall.saturating_sub(*seen))
+                        })
+                    }
+                } else {
+                    None
+                };
         }
         self.publish_recovery_services();
         if snapshot.journal_available
@@ -30318,6 +30334,8 @@ impl ControlClient {
                             source.observed += observed;
                             components.dns_active += active;
                             components.dns_observed += observed;
+                            components.dns_shared_listener_profiles +=
+                                usize::from(service.shared_listener_seen_at.is_some());
                             components.dns_health_current += usize::from(service.health_current);
                             components.dns_answer +=
                                 usize::from(service.health_current && service.dns_answer);
@@ -41955,6 +41973,7 @@ mod tests {
             observed: vec![observed],
             requests_sent: vec![],
             passive_activity_available: false,
+            shared_listener_observed: vec![],
             journal_available,
             keep_observed: true,
         };
@@ -42009,12 +42028,46 @@ mod tests {
                 observed: vec![],
                 requests_sent: vec![],
                 passive_activity_available: false,
+                shared_listener_observed: vec![],
                 journal_available: true,
                 keep_observed: false,
             }),
             2186,
         );
         assert!(state.services.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_inventory_keeps_shared_listener_evidence_separate_and_expires_it() {
+        let resolver =
+            r2o_core::dns_config::dns_uri_parse("https://doh.example/dns-query", Some("dnsproxy"))
+                .unwrap();
+        let snapshot = |active, observed, same_inventory| super::dns_inventory::Snapshot {
+            services: vec![resolver.clone()],
+            active: vec![Some(active)],
+            observed: vec![false],
+            requests_sent: vec![],
+            passive_activity_available: true,
+            shared_listener_observed: vec![observed],
+            journal_available: false,
+            keep_observed: same_inventory,
+        };
+        let mut state = super::R2oDnsServices::empty();
+        state.refresh(Some(snapshot(true, true, true)), 2000);
+        assert_eq!(state.live[0].shared_listener_seen_at, Some(2000));
+        assert_eq!(state.live[0].router_seen_at, None);
+        assert_eq!(state.live[0].requests_sent, None);
+        state.refresh(Some(snapshot(true, false, true)), 2030);
+        assert_eq!(state.live[0].shared_listener_seen_at, Some(2000));
+        state.refresh(Some(snapshot(true, false, true)), 2181);
+        assert_eq!(state.live[0].shared_listener_seen_at, None);
+        state.refresh(Some(snapshot(true, true, true)), 2190);
+        state.refresh(Some(snapshot(true, false, false)), 2200);
+        assert_eq!(state.live[0].shared_listener_seen_at, None);
+        state.refresh(Some(snapshot(true, true, true)), 2210);
+        state.refresh(Some(snapshot(false, true, true)), 2220);
+        assert_eq!(state.live[0].shared_listener_seen_at, None);
     }
 
     #[cfg(unix)]
@@ -42032,6 +42085,7 @@ mod tests {
             observed: vec![false; 3],
             requests_sent: counts.map(Some).to_vec(),
             passive_activity_available: false,
+            shared_listener_observed: vec![],
             journal_available: false,
             keep_observed: true,
         };
@@ -42081,6 +42135,7 @@ mod tests {
                     observed: vec![true],
                     requests_sent: vec![],
                     passive_activity_available: false,
+                    shared_listener_observed: vec![],
                     journal_available: true,
                     keep_observed: true,
                 }),
@@ -42184,6 +42239,7 @@ mod tests {
                         observed: vec![false],
                         requests_sent: vec![],
                         passive_activity_available: false,
+                        shared_listener_observed: vec![],
                         journal_available: false,
                         keep_observed: true,
                     }),
@@ -42231,6 +42287,7 @@ mod tests {
                 observed: vec![true],
                 requests_sent: vec![],
                 passive_activity_available: false,
+                shared_listener_observed: vec![],
                 journal_available: true,
                 keep_observed: true,
             }),

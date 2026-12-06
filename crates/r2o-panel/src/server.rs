@@ -1399,6 +1399,7 @@ fn normalize_dns_profiles(snapshot: &mut Value) {
                 "service_active",
                 "usage_observed",
                 "requests_sent",
+                "shared_listener_observed",
                 "router_seen_at",
             ] {
                 if let Some(value) = fields.remove(key) {
@@ -1463,6 +1464,9 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
                     } else if row["usage_observed"] == true {
                         current["usage_observed"] = json!(true);
                     }
+                }
+                if row["shared_listener_observed"] == true {
+                    current["shared_listener_observed"] = json!(true);
                 }
                 merge_dns_connections(current, row);
             }

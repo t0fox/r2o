@@ -796,6 +796,18 @@ esac
   for (const [service] of counted) delete service.requests_sent;
   const dotV4 = dot.connections[0];
   const refusedResolver = liveState.dns_services[3];
+  for (const service of [dot, refusedResolver]) {
+    service.usage_observed = null;
+    service.shared_listener_observed = true;
+  }
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await waitFor(() => evaluate(`[...document.querySelectorAll('#dns-protection .dns-service-diagnostics')]
+    .filter(card => card.textContent.includes('ЗапросыВидны на общем входе прокси')).length === 2`),
+  "DoH и DoT показывают входящие запросы к общему DNS-прокси");
+  for (const service of [dot, refusedResolver]) {
+    service.usage_observed = true;
+    delete service.shared_listener_observed;
+  }
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('#dns-protection-list > li')].slice(0, 2).map(card =>
     [...card.querySelectorAll('.dns-service-connection')].map(path => path.dataset.family))`),
     [["4"], ["6"]], "карточки IPv4-only и IPv6-only показывают только своё семейство");
