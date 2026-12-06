@@ -1309,7 +1309,7 @@ esac
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('DC2 · маршруты заблокированы')"), true, "панель показывает заблокированный DC из отчёта");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('HTTP 0')"), false, "отсутствующий HTTP status не превращается в ноль");
   assert.equal(await evaluate("[...document.querySelectorAll('#telegram-body button')].some(button => button.textContent.includes('Проверить DC1–DC5'))"), true, "в Telegram-секции есть запуск активной проверки");
-  assert.equal(await evaluate("document.querySelector('[data-control=telegram-check-extended]')?.textContent.includes('Расширенная проверка')"), true, "расширенная проверка запускается отдельно");
+  assert.equal(await evaluate("document.querySelector('[data-control=telegram-check-extended]')?.textContent"), "С проверкой публичных доменов", "расширенная проверка явно указывает публичный пул");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('всего до resPQ 14 мс')"), true, "показано полное время до MTProto-ответа");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('расширенная проверка')"), true, "таймаут публичного пула помечен как результат расширенной проверки");
   assert.equal(await evaluate("[...document.querySelectorAll('#telegram-body button')].some(button => button.textContent.includes('Запустить прокси'))"), true, "остановленный прокси предлагает запуск");

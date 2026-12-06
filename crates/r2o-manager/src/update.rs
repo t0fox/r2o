@@ -1,9 +1,9 @@
 mod catalog;
-pub mod warp;
 mod lifecycle;
 mod mirrors;
 mod resume;
 mod scheduler;
+pub mod warp;
 pub use lifecycle::{
     compact_install_rollback, recover_router_update, run_router_update, watch_router_update,
 };
