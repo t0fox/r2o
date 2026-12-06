@@ -5193,8 +5193,12 @@ struct CachedClientShape {
     host: Vec<u8>,
     family: u8,
     key: [u8; control::KEY_LEN],
+    shape: u8,
     tcp_client_is_low: Option<bool>,
     event_body: Vec<u8>,
+    generation: Option<u64>,
+    observed_at: Instant,
+    offered_to: Option<u64>,
 }
 
 impl CachedClientShape {
@@ -5228,14 +5232,15 @@ fn take_cached_client_shape(
     cache: &mut VecDeque<CachedClientShape>,
     family: u8,
     name: &[u8],
+    by_flow: bool,
 ) -> Option<Vec<u8>> {
     let matches =
         |cached: &CachedClientShape| cached.family == family && cached.matches_request(name);
     let by_endpoint = std::str::from_utf8(name)
         .ok()
         .is_some_and(|name| name.parse::<SocketAddr>().is_ok());
-    let position = if by_endpoint {
-        // У адреса могут быть снимки разных соединений и профилей клиента.
+    let position = if by_endpoint || (by_flow && !name.is_empty()) {
+        // У цели могут быть снимки разных соединений и профилей клиента.
         cache.iter().rposition(matches)
     } else {
         cache.iter().position(matches)
@@ -5251,23 +5256,33 @@ fn remember_client_shape(
     armed: &mut Option<Vec<u8>>,
     event: &control::ClientShapeEvent,
     body: &[u8],
+    by_flow: bool,
+    generation: Option<u64>,
 ) -> Option<Vec<u8>> {
-    if let Some(position) = cache.iter().position(|cached| {
-        cached.family == event.key[0]
-            && if event.host.is_empty() {
-                cached.host.is_empty() && cached.key == event.key
-            } else {
-                r2o_name_same(&cached.host, &event.host)
-            }
-    }) {
-        cache.remove(position);
-    }
+    let replaced = cache
+        .iter()
+        .position(|cached| {
+            cached.family == event.key[0]
+                && if by_flow || event.host.is_empty() {
+                    cached.key == event.key && r2o_name_same(&cached.host, &event.host)
+                } else {
+                    r2o_name_same(&cached.host, &event.host)
+                }
+        })
+        .and_then(|position| cache.remove(position));
+    let repeated = replaced.as_ref().filter(|old| {
+        generation.is_some() && old.generation == generation && old.event_body == body
+    });
     let cached = CachedClientShape {
         host: event.host.clone(),
         family: event.key[0],
         key: event.key,
+        shape: event.shape,
         tcp_client_is_low: event.tcp_client_is_low,
         event_body: body.to_vec(),
+        generation,
+        observed_at: repeated.map_or_else(Instant::now, |old| old.observed_at),
+        offered_to: repeated.and_then(|old| old.offered_to),
     };
     let matches = armed
         .as_ref()
@@ -5497,6 +5512,51 @@ impl ControlServer {
         self.flush()
     }
 
+    pub fn send_tcp_discovery_event(
+        &mut self,
+        kind: u16,
+        body: &[u8],
+        generation: u64,
+    ) -> io::Result<()> {
+        let Some(key) = body.get(..control::KEY_LEN) else {
+            return self.send_event(kind, body);
+        };
+        if self.wire_profile != control::WireProfile::V48
+            || self.peer.is_none()
+            || self.output_bytes > MAX_CONTROL_OUTPUT / 2
+        {
+            return self.send_event(kind, body);
+        }
+        let connection = self.connection_generation;
+        let Some(index) = self.last_client_shapes.iter().rposition(|cached| {
+            cached.key == key
+                && cached.generation == Some(generation)
+                && !cached.host.is_empty()
+                && matches!(cached.shape, control::SHAPE_MODERN | control::SHAPE_LEGACY)
+                && cached.offered_to != Some(connection)
+                && cached.observed_at.elapsed() <= Duration::from_secs(60)
+        }) else {
+            return self.send_event(kind, body);
+        };
+        let encode_error = |error| io::Error::new(io::ErrorKind::InvalidInput, error);
+        let signal = control::encode_frame(kind, body).map_err(encode_error)?;
+        let mut bytes = control::encode_frame(
+            control::EVENT_R2O_TCP_SUSPECT_SHAPE,
+            &self.last_client_shapes[index].event_body,
+        )
+        .map_err(encode_error)?;
+        if self.output_bytes + bytes.len() + signal.len() > MAX_CONTROL_OUTPUT {
+            return self.send_event(kind, body);
+        }
+        // Снимок и подозрение идут подряд, без перестановки и потери одного кадра в очереди.
+        bytes.extend_from_slice(&signal);
+        self.note_discovery_event(kind);
+        if self.enqueue(bytes) {
+            self.last_client_shapes[index].offered_to = Some(connection);
+        }
+        self.flush()
+    }
+
     /// Queue an event only when it can be retained for the connected controller.
     pub fn try_send_event(&mut self, kind: u16, body: &[u8]) -> io::Result<bool> {
         self.note_discovery_event(kind);
@@ -5644,6 +5704,7 @@ impl ControlServer {
                     &mut self.last_client_shapes,
                     command.family,
                     &command.name,
+                    self.wire_profile == control::WireProfile::V48,
                 ) {
                     return (
                         Self::arm_ack(true, control::ACK_OK),
@@ -5688,7 +5749,11 @@ impl ControlServer {
     }
 
     /// Retain the latest TCP ClientHello per family and satisfy a matching one-shot arm.
-    pub fn observe_client_shape(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn observe_client_shape(
+        &mut self,
+        body: &[u8],
+        generation: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
         let event = decode_client_shape(&Frame {
             kind: control::EVENT_CLIENT_SHAPE,
             body: body.to_vec(),
@@ -5700,6 +5765,8 @@ impl ControlServer {
             &mut self.armed_shapes[slot],
             &event,
             body,
+            self.wire_profile == control::WireProfile::V48,
+            generation,
         ))
     }
 
@@ -6225,8 +6292,8 @@ mod tests {
             .unwrap()
             .shape_event_body()
             .unwrap();
-        server.observe_client_shape(&first).unwrap();
-        server.observe_client_shape(&second).unwrap();
+        server.observe_client_shape(&first, None).unwrap();
+        server.observe_client_shape(&second, None).unwrap();
 
         let name = b"first.example";
         let mut body = vec![name.len() as u8];
@@ -6245,6 +6312,93 @@ mod tests {
 
         drop(server);
         std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn tcp_discovery_sends_the_exact_snapshot_once_before_the_signal() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "r2o-control-suspect-shape-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("control.sock");
+        let mut server = ControlServer::open(&path, u16::MAX as u32).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert!(server.poll().unwrap().is_empty());
+        assert_eq!(
+            control::read_frame(&mut client).unwrap().kind,
+            control::EVENT_PROTOCOL
+        );
+
+        let mut packet = tcp_tls_packet("shared.example");
+        let first = crate::capture::tcp_hello_from_packet(&packet).unwrap();
+        packet[19] += 1;
+        let second = crate::capture::tcp_hello_from_packet(&packet).unwrap();
+        for (hello, generation) in [(&first, 1), (&second, 2)] {
+            assert!(
+                server
+                    .observe_client_shape(&hello.shape_event_body().unwrap(), Some(generation))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let signal_kind = control::EVENT_R2O_TCP_REPEAT;
+        let signal = |hello: &crate::capture::TcpHello| {
+            control::R2oTcpRepeatEvent {
+                key: hello.key.wire_key(),
+                client_is_low: true,
+                planned: false,
+            }
+            .event_body()
+            .unwrap()
+        };
+        let first_signal = signal(&first);
+        server
+            .send_tcp_discovery_event(signal_kind, &first_signal, 3)
+            .unwrap();
+        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
+        server
+            .send_tcp_discovery_event(signal_kind, &first_signal, 1)
+            .unwrap();
+        let snapshot = control::read_frame(&mut client).unwrap();
+        assert_eq!(snapshot.kind, control::EVENT_R2O_TCP_SUSPECT_SHAPE);
+        assert_eq!(snapshot.body, first.shape_event_body().unwrap());
+        assert_eq!(control::read_frame(&mut client).unwrap().body, first_signal);
+
+        server
+            .observe_client_shape(&first.shape_event_body().unwrap(), Some(1))
+            .unwrap();
+        server
+            .send_tcp_discovery_event(signal_kind, &first_signal, 1)
+            .unwrap();
+        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
+
+        let second_signal = signal(&second);
+        server.output_bytes = super::MAX_CONTROL_OUTPUT - 100;
+        let drops = server.dropped_events();
+        server
+            .send_tcp_discovery_event(signal_kind, &second_signal, 2)
+            .unwrap();
+        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
+        assert_eq!(server.dropped_events(), drops);
+        server.output_bytes = 0;
+        server
+            .send_tcp_discovery_event(signal_kind, &second_signal, 2)
+            .unwrap();
+        let snapshot = control::read_frame(&mut client).unwrap();
+        assert_eq!(snapshot.kind, control::EVENT_R2O_TCP_SUSPECT_SHAPE);
+        assert_eq!(snapshot.body, second.shape_event_body().unwrap());
+        assert_eq!(control::read_frame(&mut client).unwrap().kind, signal_kind);
+
+        drop(server);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -6277,13 +6431,27 @@ mod tests {
             let mut cache = std::collections::VecDeque::new();
             let mut armed = Some(request.clone());
             assert!(
-                super::remember_client_shape(&mut cache, &mut armed, &foreign, &foreign_body)
-                    .is_none()
+                super::remember_client_shape(
+                    &mut cache,
+                    &mut armed,
+                    &foreign,
+                    &foreign_body,
+                    false,
+                    None
+                )
+                .is_none()
             );
             assert_eq!(armed.as_ref(), Some(&request));
-            assert!(super::take_cached_client_shape(&mut cache, family, &request).is_none());
+            assert!(super::take_cached_client_shape(&mut cache, family, &request, false).is_none());
             assert_eq!(
-                super::remember_client_shape(&mut cache, &mut armed, &wanted, &wanted_body),
+                super::remember_client_shape(
+                    &mut cache,
+                    &mut armed,
+                    &wanted,
+                    &wanted_body,
+                    false,
+                    None
+                ),
                 Some(wanted_body.clone())
             );
             assert!(armed.is_none());
@@ -6294,7 +6462,8 @@ mod tests {
             )
             .to_string();
             assert!(
-                super::take_cached_client_shape(&mut cache, family, client.as_bytes()).is_none()
+                super::take_cached_client_shape(&mut cache, family, client.as_bytes(), false)
+                    .is_none()
             );
             assert_eq!(
                 cache.len(),
@@ -6302,23 +6471,30 @@ mod tests {
                 "снимки без SNI разных серверных портов независимы"
             );
             assert_eq!(
-                super::take_cached_client_shape(&mut cache, family, &request),
+                super::take_cached_client_shape(&mut cache, family, &request, false),
                 Some(wanted_body)
             );
             assert_eq!(
-                super::take_cached_client_shape(&mut cache, family, other.to_string().as_bytes()),
+                super::take_cached_client_shape(
+                    &mut cache,
+                    family,
+                    other.to_string().as_bytes(),
+                    false
+                ),
                 Some(foreign_body)
             );
             assert!(
                 super::take_cached_client_shape(
                     &mut cache,
                     if family == 4 { 6 } else { 4 },
-                    &request
+                    &request,
+                    false
                 )
                 .is_none()
             );
             assert!(
-                super::take_cached_client_shape(&mut cache, family, b"other.example").is_none()
+                super::take_cached_client_shape(&mut cache, family, b"other.example", false)
+                    .is_none()
             );
             let other_address = if family == 4 {
                 "198.51.100.3"
@@ -6332,7 +6508,8 @@ mod tests {
                 super::take_cached_client_shape(
                     &mut cache,
                     family,
-                    other_server.to_string().as_bytes()
+                    other_server.to_string().as_bytes(),
+                    false
                 )
                 .is_none()
             );
@@ -6348,10 +6525,18 @@ mod tests {
             newer.tcp_has_timestamp = Some(true);
             let newer_body = newer.event_body().unwrap();
             assert!(
-                super::remember_client_shape(&mut cache, &mut armed, &newer, &newer_body).is_none()
+                super::remember_client_shape(
+                    &mut cache,
+                    &mut armed,
+                    &newer,
+                    &newer_body,
+                    false,
+                    None
+                )
+                .is_none()
             );
             assert_eq!(
-                super::take_cached_client_shape(&mut cache, family, &request),
+                super::take_cached_client_shape(&mut cache, family, &request, false),
                 Some(newer_body),
                 "адресный запрос получает свежий снимок другого соединения"
             );
@@ -6368,11 +6553,16 @@ mod tests {
         .unwrap();
         let mut cache = std::collections::VecDeque::new();
         let mut armed = Some(b"198.51.100.2:443".to_vec());
-        assert!(super::remember_client_shape(&mut cache, &mut armed, &named, &body).is_none());
+        assert!(
+            super::remember_client_shape(&mut cache, &mut armed, &named, &body, false, None)
+                .is_none()
+        );
         assert!(armed.is_some());
-        assert!(super::take_cached_client_shape(&mut cache, 4, b"198.51.100.2:443").is_none());
+        assert!(
+            super::take_cached_client_shape(&mut cache, 4, b"198.51.100.2:443", false).is_none()
+        );
         assert_eq!(
-            super::take_cached_client_shape(&mut cache, 4, b"NAMED.example"),
+            super::take_cached_client_shape(&mut cache, 4, b"NAMED.example", false),
             Some(body)
         );
     }
@@ -7463,7 +7653,12 @@ mod tests {
         );
 
         let shape_body = hello.shape_event_body().unwrap();
-        assert!(server.observe_client_shape(&shape_body).unwrap().is_none());
+        assert!(
+            server
+                .observe_client_shape(&shape_body, None)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(server.shape_tcp_options_family(4), Some(&options[..]));
         assert!(server.shape_tcp_options_family(6).is_none());
 

@@ -72,11 +72,25 @@ pub const EVENT_META_DNS_NAME: u16 = 0x0021;
 pub const EVENT_HTTP_EARLY_END: u16 = 0x0022;
 pub const EVENT_R2O_VOICE_DISCOVERY_OBSERVATION: u16 = 0x0028;
 pub const EVENT_R2O_QUIC_DIRECT_REPLY: u16 = 0x0029;
+/// Дополнительный снимок к следующему сигналу TCP с тем же ключом потока.
+pub const EVENT_R2O_TCP_SUSPECT_SHAPE: u16 = 0x002b;
 pub const EVENT_R2O_JOURNAL_ENTRY: u16 = 0x0014;
 pub const EVENT_R2O_JOURNAL_END: u16 = 0x0015;
 
 /// Сигналы, по которым контроллер рассматривает сетевой сбой для Discovery.
 pub fn is_discovery_signal(kind: u16) -> bool {
+    is_tcp_discovery_signal(kind)
+        || matches!(
+            kind,
+            EVENT_R2O_QUIC_SUSPECT
+                | EVENT_R2O_QUIC_STALL
+                | EVENT_R2O_VOICE_SUSPECT
+                | EVENT_R2O_STUN_SUSPECT
+                | EVENT_LEGACY_SUSPECT
+        )
+}
+
+pub fn is_tcp_discovery_signal(kind: u16) -> bool {
     matches!(
         kind,
         EVENT_R2O_TCP_SILENT
@@ -86,11 +100,6 @@ pub fn is_discovery_signal(kind: u16) -> bool {
             | EVENT_R2O_TCP_EARLY_RST
             | EVENT_R2O_TCP_REPEAT
             | EVENT_R2O_TCP_RST_CUT
-            | EVENT_R2O_QUIC_SUSPECT
-            | EVENT_R2O_QUIC_STALL
-            | EVENT_R2O_VOICE_SUSPECT
-            | EVENT_R2O_STUN_SUSPECT
-            | EVENT_LEGACY_SUSPECT
     )
 }
 
@@ -3577,7 +3586,9 @@ pub fn decode_hello(frame: &Frame) -> Result<HelloEvent, &'static str> {
 }
 
 pub fn decode_client_shape(frame: &Frame) -> Result<ClientShapeEvent, &'static str> {
-    if frame.kind != EVENT_CLIENT_SHAPE || frame.body.len() < KEY_LEN + 6 {
+    if !matches!(frame.kind, EVENT_CLIENT_SHAPE | EVENT_R2O_TCP_SUSPECT_SHAPE)
+        || frame.body.len() < KEY_LEN + 6
+    {
         return Err("неверное событие полного ClientHello TCP");
     }
     let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]

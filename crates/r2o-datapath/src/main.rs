@@ -2380,6 +2380,7 @@ mod app {
                         &mut flow_journal,
                         &journal_origin,
                         &event,
+                        None,
                     ) {
                         r2o_datapath::session_stats::r2o_note_session_suspect();
                     }
@@ -2390,6 +2391,7 @@ mod app {
                         &mut flow_journal,
                         &journal_origin,
                         &event,
+                        tcp_sessions.r2o_discovery_generation(&event.key),
                     ) {
                         tcp_sessions.mark_silent(&event.key);
                         tcp_sessions.r2o_note_suspect(&event.key);
@@ -3806,6 +3808,7 @@ mod app {
                                     r2o_now_ns(),
                                     &body,
                                     None,
+                                    None,
                                 );
                             }
                         }
@@ -3973,6 +3976,8 @@ mod app {
                                         r2o_now_ns(),
                                         &hello.event_body(),
                                         hello.shape_event_body(),
+                                        tcp_sessions
+                                            .r2o_discovery_generation(&hello.key.wire_key()),
                                     );
                                 }
                                 r2o_note_tcp_no_plan_refusal(
@@ -4101,6 +4106,8 @@ mod app {
                                         r2o_now_ns(),
                                         &hello.event_body(),
                                         hello.shape_event_body(),
+                                        tcp_sessions
+                                            .r2o_discovery_generation(&hello.key.wire_key()),
                                     );
                                 }
                                 r2o_note_tcp_no_plan_refusal(
@@ -4206,6 +4213,8 @@ mod app {
                                         r2o_now_ns(),
                                         &hello.event_body(),
                                         hello.shape_event_body(),
+                                        tcp_sessions
+                                            .r2o_discovery_generation(&hello.key.wire_key()),
                                     );
                                 }
                                 if packet_mode == RuntimeMode::Observe {
@@ -6221,6 +6230,7 @@ mod app {
         at_ns: u64,
         body: &[u8],
         client_shape: Option<Vec<u8>>,
+        generation: Option<u64>,
     ) {
         flow_journal.record_control_event(at_ns, EVENT_HELLO, body);
         if client_shape.is_some()
@@ -6233,7 +6243,7 @@ mod app {
         if let Some(client_shape) = client_shape
             && let Some(control) = control.as_mut()
         {
-            match control.observe_client_shape(&client_shape) {
+            match control.observe_client_shape(&client_shape, generation) {
                 Ok(Some(body)) if control.is_connected() => {
                     if let Err(error) =
                         control.send_event(r2o_core::control::EVENT_CLIENT_SHAPE, &body)
@@ -6318,12 +6328,18 @@ mod app {
         event_type: u16,
         body: &[u8],
         description: &str,
+        generation: Option<u64>,
     ) -> bool {
         flow_journal.record_control_event(journal_timestamp(journal_origin), event_type, body);
         let Some(control) = control.as_mut() else {
             return false;
         };
-        match control.send_event(event_type, body) {
+        let result = if let Some(generation) = generation {
+            control.send_tcp_discovery_event(event_type, body, generation)
+        } else {
+            control.send_event(event_type, body)
+        };
+        match result {
             Ok(()) => true,
             Err(error) => {
                 eprintln!("r2o-datapath: событие {description} не отправлено: {error}");
@@ -6362,6 +6378,7 @@ mod app {
             EVENT_R2O_VOICE_SUSPECT,
             &body,
             "голосового потока",
+            None,
         )
     }
 
@@ -6381,6 +6398,7 @@ mod app {
             EVENT_R2O_QUIC_SUSPECT,
             &body,
             "молчания QUIC",
+            None,
         )
     }
 
@@ -6400,6 +6418,7 @@ mod app {
             EVENT_R2O_QUIC_STALL,
             &body,
             "зависания QUIC после ответа",
+            None,
         )
     }
 
@@ -6408,6 +6427,7 @@ mod app {
         flow_journal: &mut R2oFlowJournal,
         journal_origin: &Instant,
         event: &r2o_core::control::R2oTcpSilenceEvent,
+        generation: Option<u64>,
     ) -> bool {
         let Some(body) = event.event_body() else {
             return false;
@@ -6419,6 +6439,7 @@ mod app {
             EVENT_R2O_TCP_SILENT,
             &body,
             "молчания TCP",
+            generation,
         )
     }
 
@@ -6438,6 +6459,7 @@ mod app {
             EVENT_R2O_TCP_STALL,
             &body,
             "зависания TCP",
+            None,
         )
     }
 
@@ -6476,6 +6498,7 @@ mod app {
             EVENT_R2O_TCP_FIN_RETRY,
             &body,
             "повтора FIN TCP",
+            None,
         )
     }
 
@@ -6499,6 +6522,7 @@ mod app {
                 EVENT_R2O_TCP_RST_AFTER_APP,
                 &body,
                 "позднего TCP RST после TLS-данных",
+                None,
             ) {
                 sessions.mark_rst_after_app(&event.key);
             } else if !control.as_ref().is_some_and(ControlServer::is_connected) {
@@ -6576,10 +6600,11 @@ mod app {
                     EVENT_R2O_TCP_CLEAN_HANDSHAKE,
                     &body,
                     "чистого TCP-рукопожатия",
+                    None,
                 );
             }
         }
-        for event in sessions.drain_tcp_rst_events() {
+        while let Some(event) = sessions.pop_tcp_rst_event() {
             if !controller_probe {
                 flow_journal.record_tcp_rst(at_ns, &event);
             }
@@ -6594,10 +6619,11 @@ mod app {
                     EVENT_R2O_TCP_EARLY_RST,
                     &body,
                     "раннего TCP RST",
+                    sessions.r2o_discovery_generation(&event.key),
                 );
             }
         }
-        for event in sessions.drain_tcp_repeat_events() {
+        while let Some(event) = sessions.pop_tcp_repeat_event() {
             if !controller_probe
                 && let Some(body) = (R2oTcpRepeatEvent {
                     key: event.key,
@@ -6613,10 +6639,11 @@ mod app {
                     EVENT_R2O_TCP_REPEAT,
                     &body,
                     "повтора ClientHello TCP",
+                    sessions.r2o_discovery_generation(&event.key),
                 );
             }
         }
-        for event in sessions.drain_tcp_rst_cut_events() {
+        while let Some(event) = sessions.pop_tcp_rst_cut_event() {
             if !controller_probe {
                 flow_journal.record_tcp_rst_cut(at_ns, &event);
             }
@@ -6629,12 +6656,19 @@ mod app {
                     EVENT_R2O_TCP_RST_CUT,
                     &body,
                     "защитно снятого TCP RST",
+                    sessions.r2o_discovery_generation(&event.key),
                 );
             }
         }
         while let Some(event) = sessions.pop_tcp_silence_event() {
             if !controller_probe
-                && send_tcp_silent_event(control, flow_journal, journal_origin, &event)
+                && send_tcp_silent_event(
+                    control,
+                    flow_journal,
+                    journal_origin,
+                    &event,
+                    sessions.r2o_discovery_generation(&event.key),
+                )
             {
                 sessions.r2o_note_suspect(&event.key);
             }
@@ -10706,6 +10740,7 @@ mod app {
                 42,
                 &body,
                 Some(client_shape),
+                None,
             );
 
             let captured_shape = r2o_core::control::read_frame(&mut controller).unwrap();

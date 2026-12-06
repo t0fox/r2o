@@ -716,6 +716,12 @@ impl TcpSessions {
             .map(|session| session.metrics)
     }
 
+    pub fn r2o_discovery_generation(&self, key: &[u8; KEY_LEN]) -> Option<u64> {
+        self.session_from_wire(key)
+            .filter(|session| !session.controller_probe && session.raw_generation != 0)
+            .map(|session| session.raw_generation)
+    }
+
     /// Вернуть признак TCP timestamp option из начального SYN клиентской стороны.
     pub fn r2o_client_offers_tcp_timestamps_for_packet(&self, packet: &[u8]) -> Option<bool> {
         let key = TcpFlowKey::from_packet(packet)?;
@@ -949,6 +955,10 @@ impl TcpSessions {
         self.tcp_rst_events.drain(..)
     }
 
+    pub fn pop_tcp_rst_event(&mut self) -> Option<R2oTcpRstEvent> {
+        self.tcp_rst_events.pop_front()
+    }
+
     pub fn take_tcp_repeat_events(&mut self) -> Vec<R2oTcpRepeatEvent> {
         self.drain_tcp_repeat_events().collect()
     }
@@ -959,6 +969,10 @@ impl TcpSessions {
         self.tcp_repeat_events.drain(..)
     }
 
+    pub fn pop_tcp_repeat_event(&mut self) -> Option<R2oTcpRepeatEvent> {
+        self.tcp_repeat_events.pop_front()
+    }
+
     pub fn take_tcp_rst_cut_events(&mut self) -> Vec<R2oTcpRstCutEvent> {
         self.drain_tcp_rst_cut_events().collect()
     }
@@ -967,6 +981,10 @@ impl TcpSessions {
         &mut self,
     ) -> impl ExactSizeIterator<Item = R2oTcpRstCutEvent> + '_ {
         self.tcp_rst_cut_events.drain(..)
+    }
+
+    pub fn pop_tcp_rst_cut_event(&mut self) -> Option<R2oTcpRstCutEvent> {
+        self.tcp_rst_cut_events.pop_front()
     }
 
     pub fn take_tcp_silence_events(&mut self) -> Vec<R2oTcpSilenceEvent> {

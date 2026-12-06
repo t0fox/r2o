@@ -92,6 +92,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[cfg(unix)]
+use r2o_controller::discovery::DiscoveryTarget;
+#[cfg(unix)]
 use r2o_controller::portable_atomic::R2oAtomicU64;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10073,6 +10075,7 @@ struct R2oFamilyRecoveryOutcome {
     mode: R2oFamilyRecoveryMode,
     rtc_recheck_confirmed: bool,
     temporary_candidate: Option<R2oFamilyRecoveryCandidate>,
+    client_hello: Option<Vec<u8>>,
     client_input: bool,
     group_block_proven: bool,
 }
@@ -10339,7 +10342,7 @@ impl R2oFamilyRecoveryWorker {
     fn try_ready_outcome(
         &mut self,
         catalog_confirmation_pending: bool,
-        mut try_reclassify: impl FnMut(&r2o_controller::discovery::DiscoveryTarget) -> bool,
+        mut try_reclassify: impl FnMut(&R2oFamilyRecoveryOutcome) -> bool,
     ) -> Option<R2oFamilyRecoveryOutcome> {
         if !catalog_confirmation_pending {
             return self.try_outcome();
@@ -10347,7 +10350,7 @@ impl R2oFamilyRecoveryWorker {
         while let Ok(outcome) = self.outcomes.try_recv() {
             if matches!(outcome.mode, R2oFamilyRecoveryMode::Discovery)
                 && outcome.decision() == R2oFamilyRecoveryDecision::Reclassify
-                && try_reclassify(&outcome.target)
+                && try_reclassify(&outcome)
             {
                 return Some(outcome);
             }
@@ -11083,6 +11086,7 @@ fn r2o_family_recovery_run(
         mode: task.mode,
         rtc_recheck_confirmed: false,
         temporary_candidate: None,
+        client_hello: task.client_hello,
         client_input: false,
         group_block_proven: false,
     };
@@ -11106,7 +11110,7 @@ fn r2o_family_recovery_run(
         }
     };
     if matches!(task.mode, R2oFamilyRecoveryMode::PlanNews(_)) {
-        let baseline = r2o_discovery_trigger(&task.target, task.client_hello.as_deref(), None)
+        let baseline = r2o_discovery_trigger(&task.target, outcome.client_hello.as_deref(), None)
             .ok()
             .and_then(|trigger| {
                 let mut options = r2o_discovery_classify_options(
@@ -11146,7 +11150,7 @@ fn r2o_family_recovery_run(
             return outcome;
         };
         let wire_len =
-            r2o_discovery_candidate_wire_len(&task.target, task.client_hello.as_deref(), None);
+            r2o_discovery_candidate_wire_len(&task.target, outcome.client_hello.as_deref(), None);
         let probe = if r2o_is_ech_shape(task.target.shape) {
             use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
             match R2oEchDnsContext::system(Some(mark)).and_then(|dns| dns.query(&task.target.host))
@@ -11255,7 +11259,7 @@ fn r2o_family_recovery_run(
                 &candidate,
                 task.confirm_mark,
                 commands,
-                task.client_hello.as_deref(),
+                outcome.client_hello.as_deref(),
                 Some(deadline),
                 rtc_transport,
             )
@@ -11290,7 +11294,7 @@ fn r2o_family_recovery_run(
         let decision = outcome.decision();
         if decision == R2oFamilyRecoveryDecision::Verified
             && rtc_before.is_none()
-            && !(task.client_hello.is_some() && outcome.group_block_proven)
+            && !(outcome.client_hello.is_some() && outcome.group_block_proven)
             && let Some(Ok(direct)) = r2o_discovery_direct_http_probe(
                 &task.target,
                 &candidate.probe_path,
@@ -11317,7 +11321,7 @@ fn r2o_family_recovery_run(
         if decision == R2oFamilyRecoveryDecision::Verified {
             if !candidate.group_plan {
                 outcome.temporary_candidate = Some(candidate);
-                outcome.client_input = task.client_hello.is_some();
+                outcome.client_input = outcome.client_hello.is_some();
             }
             return outcome;
         }
@@ -19732,6 +19736,50 @@ impl R2oRecentClientShapeCache {
                 entry.tcp_has_timestamp,
             ))
     }
+
+    fn get_exact(&self, target: &DiscoveryTarget) -> Option<(u8, &[u8], Option<bool>)> {
+        let index = r2o_client_shape_family_slot(target.family)?;
+        let entry = self.entries[index].iter().rev().find(|entry| {
+            entry.host == target.host
+                && entry.endpoint == target.endpoint
+                && entry.shape == target.shape
+                && control::tcp_profile_from_has_timestamp(entry.tcp_has_timestamp)
+                    == target.tcp_profile()
+                && entry.seen.elapsed() <= R2O_CLEAN_HANDSHAKE_TTL
+        })?;
+        Some((entry.shape, &entry.client_hello, entry.tcp_has_timestamp))
+    }
+}
+
+#[cfg(unix)]
+fn r2o_v48_named_tls_snapshot(target: &DiscoveryTarget) -> bool {
+    r2o_control_wire() == control::WireProfile::V48
+        && matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
+        && target.address_key().is_none()
+}
+
+#[cfg(unix)]
+fn r2o_suspect_shape_target(
+    suspect: &Frame,
+    snapshot: &mut control::ClientShapeEvent,
+) -> Option<DiscoveryTarget> {
+    if !control::is_tcp_discovery_signal(suspect.kind) || !suspect.body.starts_with(&snapshot.key) {
+        return None;
+    }
+    let client_is_low = match suspect.body.get(control::KEY_LEN) {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return None,
+    };
+    if snapshot
+        .tcp_client_is_low
+        .is_some_and(|side| side != client_is_low)
+    {
+        return None;
+    }
+    snapshot.tcp_client_is_low = Some(client_is_low);
+    let target = DiscoveryTarget::from_client_shape(snapshot)?;
+    r2o_v48_named_tls_snapshot(&target).then_some(target)
 }
 
 /// C `ech_inputs[8]`: снимки ECH-приветствий по имени/семейству, reuse 10 мин.
@@ -27472,10 +27520,16 @@ group_block_proven: false,
                     .then(|| r2o_ech_input_find(&target.host, target.family, now))
                     .flatten()
                     .or_else(|| {
-                        self.recent_client_shapes
+                        let snapshots = self
+                            .recent_client_shapes
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get_for_host(&target)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let recent = if r2o_v48_named_tls_snapshot(&target) {
+                            snapshots.get_exact(&target)
+                        } else {
+                            snapshots.get_for_host(&target)
+                        };
+                        recent
                             .filter(|(shape, _, _)| r2o_cached_shape_fits(6, *shape, target.shape))
                             .map(|(_, snapshot, timestamp)| (snapshot.to_vec(), timestamp))
                     });
@@ -27840,11 +27894,15 @@ group_block_proven: false,
     }
 
     fn has_recent_client_shape(&self, target: &r2o_controller::discovery::DiscoveryTarget) -> bool {
-        self.recent_client_shapes
+        let snapshots = self
+            .recent_client_shapes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(target)
-            .is_some()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if r2o_v48_named_tls_snapshot(target) {
+            snapshots.get_exact(target).is_some()
+        } else {
+            snapshots.get(target).is_some()
+        }
     }
 
     fn family_client_hello(
@@ -27869,6 +27927,22 @@ group_block_proven: false,
                     && now.saturating_duration_since(entry.seen) <= R2O_CLEAN_HANDSHAKE_TTL
             })
             .map(|entry| entry.client_hello.clone())
+    }
+
+    fn remember_family_snapshot(&mut self, outcome: &R2oFamilyRecoveryOutcome) -> bool {
+        let target = &outcome.target;
+        if !r2o_v48_named_tls_snapshot(target) {
+            return false;
+        }
+        let timestamp = match target.tcp_profile() {
+            control::TCP_PROFILE_TS => Some(true),
+            control::TCP_PROFILE_NO_TS => Some(false),
+            _ => None,
+        };
+        outcome
+            .client_hello
+            .as_deref()
+            .is_some_and(|snapshot| self.remember_client_snapshot(target, snapshot, timestamp))
     }
 
     fn family_client_hello_or_capture(
@@ -32548,6 +32622,7 @@ impl ControlClient {
         let mut pending_http_searches = HashMap::<String, PendingHttpSearchAfterHttps>::new();
         let mut r2o_voice_trials = HashMap::<[u8; 16], R2oVoiceTrialContext>::new();
         let mut voice_observation_tag = None;
+        let mut suspect_shape = None;
         let mut stun_trials = HashMap::<[u8; 16], StunClientTrial>::new();
         let mut stun_pending = VecDeque::new();
         let mut direct_https = DirectHttpsChecks::default();
@@ -33782,12 +33857,14 @@ impl ControlClient {
                     .filter(|binding| binding.sent_at.is_some());
                 if (!catalog_confirmation_pending || awaiting_binding_ack.is_some())
                     && let Some(outcome) = family_recovery.as_mut().and_then(|worker| {
-                        worker.try_ready_outcome(catalog_confirmation_pending, |target| {
+                        worker.try_ready_outcome(catalog_confirmation_pending, |outcome| {
+                            let target = &outcome.target;
                             awaiting_binding_ack.is_some_and(|binding| {
                                 binding.confirmation.independent_of_family_target(target)
                             }) && discovery.as_mut().is_some_and(|(worker, _, _, _)| {
                                 // Снимок уже найден. Постановка не ждёт IPC захвата.
-                                worker.family_client_hello(target).is_some()
+                                (worker.remember_family_snapshot(outcome)
+                                    || worker.family_client_hello(target).is_some())
                                     && worker.queue_after_confirmed_failure(target.clone())
                             })
                         })
@@ -33879,6 +33956,7 @@ impl ControlClient {
                             let bootstrap = outcome.bootstrap;
                             let queued = catalog_confirmation_pending
                                 || discovery.as_mut().is_some_and(|(worker, _, _, _)| {
+                                    worker.remember_family_snapshot(&outcome);
                                     if outcome.mode == R2oFamilyRecoveryMode::PlannedSilence {
                                         self.r2o_queue_tcp_suspect(
                                             worker,
@@ -35051,8 +35129,26 @@ impl ControlClient {
                 if control::is_discovery_signal(frame.kind) {
                     discovery_signals_received = discovery_signals_received.saturating_add(1);
                 }
-                // Тег и обычное подозрение передаются подряд в одной записи датапата.
+                // Дополнительный кадр влияет только на следующий сигнал того же потока.
+                let preceding_shape = suspect_shape.take();
                 let voice_tag = voice_observation_tag.take();
+                if frame.kind == control::EVENT_R2O_TCP_SUSPECT_SHAPE {
+                    if discovery.is_some() {
+                        suspect_shape = decode_client_shape(&frame).ok();
+                    }
+                    continue;
+                }
+                if let Some(mut snapshot) = preceding_shape
+                    && let Some(target) = r2o_suspect_shape_target(&frame, &mut snapshot)
+                    && let Some((worker, _, _, _)) = discovery.as_mut()
+                {
+                    worker.remember_client_snapshot(
+                        &target,
+                        &snapshot.client_hello,
+                        snapshot.tcp_has_timestamp,
+                    );
+                }
+                // Тег и обычное подозрение передаются подряд в одной записи датапата.
                 if frame.kind == control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION {
                     if let Ok(observation) = control::decode_r2o_voice_discovery_observation(&frame)
                     {
@@ -42367,6 +42463,7 @@ impl ControlClient {
                 | EVENT_APPLIED
                 | EVENT_REFUSED
                 | EVENT_CLIENT_SHAPE
+                | control::EVENT_R2O_TCP_SUSPECT_SHAPE
                 | control::EVENT_LEGACY_CLIENT_TCP
                 | control::EVENT_LEGACY_SHAPE
                 | control::EVENT_LEGACY_SUSPECT
@@ -42403,14 +42500,18 @@ impl ControlClient {
         if self.pending_events.len() == MAX_PENDING_EVENTS {
             if matches!(
                 frame.kind,
-                EVENT_R2O_TCP_SYN | control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION
+                EVENT_R2O_TCP_SYN
+                    | control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION
+                    | control::EVENT_R2O_TCP_SUSPECT_SHAPE
             ) {
                 return Ok(());
             }
             let Some(index) = self.pending_events.iter().rposition(|pending| {
                 matches!(
                     pending.kind,
-                    EVENT_R2O_TCP_SYN | control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION
+                    EVENT_R2O_TCP_SYN
+                        | control::EVENT_R2O_VOICE_DISCOVERY_OBSERVATION
+                        | control::EVENT_R2O_TCP_SUSPECT_SHAPE
                 )
             }) else {
                 return Err("очередь событий контроллера заполнена".into());
@@ -55122,6 +55223,7 @@ mod tests {
                     mode: Mode::Discovery,
                     rtc_recheck_confirmed: false,
                     temporary_candidate: None,
+                    client_hello: None,
                     client_input: false,
                     group_block_proven: false,
                 })
@@ -55142,7 +55244,8 @@ mod tests {
             ))
         );
         let admission_attempts = std::cell::Cell::new(0);
-        let can_reclassify = |target: &DiscoveryTarget| {
+        let can_reclassify = |outcome: &R2oFamilyRecoveryOutcome| {
+            let target = &outcome.target;
             if target == &awaiting_capacity {
                 assert!(ack.confirmation.independent_of_family_target(target));
                 admission_attempts.set(admission_attempts.get() + 1);
@@ -66081,6 +66184,7 @@ mod tests {
             mode: super::R2oFamilyRecoveryMode::PlanNews(std::time::Instant::now()),
             rtc_recheck_confirmed: false,
             temporary_candidate: Some(candidate),
+            client_hello: None,
             client_input: false,
             group_block_proven: true,
         };
@@ -66221,6 +66325,146 @@ mod tests {
         assert_eq!(group.suffix, "example.com");
         assert_eq!(group.evidence_count, 3);
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_suspect_uses_the_paired_snapshot_without_requesting_a_new_one() {
+        use r2o_core::control;
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let host = "shared.example.com";
+        let mut key = [0; control::KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 10]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 3]);
+        key[33..35].copy_from_slice(&40_000_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+        key[37] = 6;
+        let mut snapshot = control::ClientShapeEvent {
+            key,
+            host: host.as_bytes().to_vec(),
+            shape: SHAPE_MODERN,
+            client_hello: r2o_controller::hello::modern_client_hello(host).unwrap(),
+            tcp_has_timestamp: Some(false),
+            tcp_client_is_low: None,
+        };
+        let signal = |key| control::Frame {
+            kind: control::EVENT_R2O_TCP_REPEAT,
+            body: control::R2oTcpRepeatEvent {
+                key,
+                client_is_low: true,
+                planned: false,
+            }
+            .event_body()
+            .unwrap(),
+        };
+        let mut foreign_key = key;
+        foreign_key[20] += 1;
+        assert!(super::r2o_suspect_shape_target(&signal(foreign_key), &mut snapshot).is_none());
+        let target = super::r2o_suspect_shape_target(&signal(key), &mut snapshot).unwrap();
+        let task_key = super::r2o_discovery_task_key(&target);
+
+        let mut timings = Vec::new();
+        for case in 0..=2 {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let mut client = ControlClient {
+                socket,
+                send_maxlen: 0,
+                send_cap: Arc::new(AtomicUsize::new(0)),
+                input: Default::default(),
+                pending_events: Default::default(),
+                pending_applied_events: Default::default(),
+                dropped_events: Default::default(),
+                http_search_started: Default::default(),
+                http_acknowledged_bindings: Default::default(),
+            };
+            let mut worker = r2o_test_discovery_worker_without_threads();
+            // Снимки того же имени на другом адресе или с другим профилем не подходят.
+            let mut foreign_target = target.clone();
+            foreign_target.endpoint = "198.51.100.4:443".into();
+            assert!(worker.remember_client_snapshot(
+                &foreign_target,
+                &snapshot.client_hello,
+                Some(false)
+            ));
+            let mut foreign_profile = target.clone();
+            foreign_profile.tcp_profile = control::TCP_PROFILE_TS;
+            assert!(worker.remember_client_snapshot(
+                &foreign_profile,
+                &snapshot.client_hello,
+                Some(true)
+            ));
+            assert!(!worker.has_recent_client_shape(&target));
+
+            let start = Instant::now();
+            if case == 1 {
+                assert!(worker.remember_client_snapshot(
+                    &target,
+                    &snapshot.client_hello,
+                    Some(false)
+                ));
+            }
+            if case == 2 {
+                let outcome = super::R2oFamilyRecoveryOutcome {
+                    target: target.clone(),
+                    plan_id: [0; 16],
+                    result: Err("семейная проба не ответила".into()),
+                    applied: false,
+                    bootstrap: false,
+                    mode: super::R2oFamilyRecoveryMode::Discovery,
+                    rtc_recheck_confirmed: false,
+                    temporary_candidate: None,
+                    client_hello: Some(snapshot.client_hello.clone()),
+                    client_input: false,
+                    group_block_proven: false,
+                };
+                assert!(worker.remember_family_snapshot(&outcome));
+            }
+            assert!(client.r2o_queue_tcp_suspect(
+                &mut worker,
+                target.clone(),
+                super::r2o_discovery_suspect_signal(2, 0, 0, 0, 0),
+                super::R2oSuspectQueueMode::Normal,
+                false,
+            ));
+            timings.push(start.elapsed());
+            if case != 0 {
+                peer.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    peer.read(&mut [0]).unwrap_err().kind(),
+                    ErrorKind::WouldBlock
+                );
+                assert_eq!(
+                    worker.client_hellos.lock().unwrap().get(&task_key),
+                    Some(&snapshot.client_hello)
+                );
+            } else {
+                assert_eq!(
+                    control::read_frame(&mut peer).unwrap().kind,
+                    control::COMMAND_ARM_SHAPE
+                );
+                assert!(
+                    worker
+                        .client_hellos
+                        .lock()
+                        .unwrap()
+                        .get(&task_key)
+                        .is_none()
+                );
+            }
+        }
+        println!(
+            "R2O_PAIRED_SUSPECT_SHAPE request_us={} paired_us={} family_us={}",
+            timings[0].as_micros(),
+            timings[1].as_micros(),
+            timings[2].as_micros()
+        );
+        assert!(timings[0] >= Duration::from_millis(140));
+        assert!(timings[1] < timings[0]);
+        assert!(timings[2] < timings[0]);
     }
 
     #[cfg(unix)]
