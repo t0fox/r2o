@@ -18,6 +18,8 @@ pub const R2O_VERIFY_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const R2O_DISCOVERY_EXCHANGE_DEADLINE: &str = "истёк общий срок сетевой проверки Discovery";
 pub const R2O_FIRST_TLS_RESPONSE_DEFERRED: &str =
     "первый ответ TLS не получен в короткое окно, нужна полная проверка";
+pub const R2O_FIRST_HTTP_RESPONSE_DEFERRED: &str =
+    "первый ответ HTTP не получен в короткое окно, нужна полная проверка";
 pub const R2O_TLS_HANDSHAKE_NO_RESPONSE: &str =
     "TLS-рукопожатие не завершилось: сервер не ответил на ClientHello до истечения срока";
 
@@ -27,6 +29,7 @@ pub struct R2oFetchPhaseBudget {
     pub deadline: Option<Instant>,
     pub rtc_transport: R2oRtcProbe,
     pub first_tls_response: Option<Duration>,
+    pub first_http_response: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -44,6 +47,7 @@ impl From<Duration> for R2oFetchPhaseBudget {
             deadline: None,
             rtc_transport: R2oRtcProbe::Disabled,
             first_tls_response: None,
+            first_http_response: None,
         }
     }
 }
@@ -1871,6 +1875,7 @@ pub fn verify_direct_https_stream_with_grease(
             deadline: Some(deadline),
             rtc_transport: R2oRtcProbe::Disabled,
             first_tls_response: None,
+            first_http_response: None,
         }),
         Some(connection),
         r2o_tcp_data_packets,
@@ -1895,6 +1900,7 @@ pub fn r2o_fetch_rtc_transport(
             deadline: Some(deadline),
             rtc_transport: probe,
             first_tls_response: None,
+            first_http_response: None,
         }),
     )
     .map_err(|error| error.message)
@@ -2610,6 +2616,14 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             write_result?;
             None
         };
+        let mut first_http_deadline = if !dns_probe && redirects == 0 {
+            phase_budget
+                .and_then(|budget| budget.first_http_response)
+                .and_then(|window| Instant::now().checked_add(window))
+                .filter(|&end| end < response_deadline)
+        } else {
+            None
+        };
 
         let mut parser = HttpResponseParser::with_verify_header_capacity(false, 65_536);
         let _r2o_http_buffer = R2oHttpResponseBufferTracking::new();
@@ -2628,7 +2642,23 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
             if parser.is_complete() || parser.is_invalid() || parser.is_halted() {
                 break;
             }
-            if let Err(error) = set_deadline(&stream.sock.socket, response_deadline) {
+            if first_http_deadline.is_some_and(|end| Instant::now() >= end) {
+                first_http_deadline = None;
+                let records = &stream.sock.r2o_records;
+                // Если TLS-запись уже началась, дочитываем её с обычным сроком.
+                if Instant::now() < response_deadline
+                    && records.valid
+                    && records.header_len == 0
+                    && records.body_remaining == 0
+                {
+                    reason = Some(R2O_FIRST_HTTP_RESPONSE_DEFERRED.into());
+                    break;
+                }
+            }
+            if let Err(error) = set_deadline(
+                &stream.sock.socket,
+                first_http_deadline.unwrap_or(response_deadline),
+            ) {
                 reason = Some(error);
                 break;
             }
@@ -2645,6 +2675,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                     break;
                 }
                 Ok(length) => {
+                    first_http_deadline = None;
                     let r2o_bytes = &buffer[..length];
                     if parser.headers_complete() {
                         if let Some(tap) = &mut r2o_resource_tap {
@@ -2854,7 +2885,10 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                 && parser.headers_complete()
                 && (!matches!(parser.status(), 200 | 206) || !css_content_type));
         let mut request_page_response = None;
-        if doh_query.is_none() && !response_late {
+        if doh_query.is_none()
+            && !response_late
+            && reason.as_deref() != Some(R2O_FIRST_HTTP_RESPONSE_DEFERRED)
+        {
             // C `request_page_budget`: уже разобранный ответ решает
             // level/complete/reason; IO-повторы бюджета добавляются ниже.
             let read_error = reason.as_deref().map_or_else(String::new, |text| {
@@ -2969,6 +3003,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
                         deadline: overall_deadline,
                         rtc_transport: R2oRtcProbe::Disabled,
                         first_tls_response: None,
+                        first_http_response: None,
                     },
                     need,
                     r2o_http_connection_closes(parser.headers()),
@@ -7084,6 +7119,135 @@ mod tests {
     }
 
     #[test]
+    fn first_http_response_window_defers_only_silence_after_handshake() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::{net::TcpListener, thread};
+
+        const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
+        const DELAY: Duration = Duration::from_millis(220);
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let der = CertificateDer::from(certificate.serialize_der().unwrap());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certificate.serialize_private_key_der(),
+        ));
+        let config = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![der.clone()], key)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(der).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for attempt in 0..7 {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_nodelay(true).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let connection = ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut tls = StreamOwned::new(connection, socket);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    tls.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                assert!(request.starts_with(b"GET / HTTP/1.1\r\n"));
+                match attempt {
+                    0 | 2 => {
+                        assert_eq!(tls.sock.read(&mut [0]).unwrap(), 0);
+                        continue;
+                    }
+                    4 => {
+                        let midpoint = PAGE.len() - 2;
+                        tls.write_all(&PAGE[..midpoint]).unwrap();
+                        tls.flush().unwrap();
+                        thread::sleep(DELAY);
+                        tls.write_all(&PAGE[midpoint..]).unwrap();
+                    }
+                    5 => {
+                        tls.conn.writer().write_all(PAGE).unwrap();
+                        let mut record = Vec::new();
+                        tls.conn.write_tls(&mut record).unwrap();
+                        tls.sock.write_all(&record[..2]).unwrap();
+                        thread::sleep(DELAY);
+                        tls.sock.write_all(&record[2..]).unwrap();
+                    }
+                    6 => {
+                        thread::sleep(DELAY);
+                        tls.write_all(PAGE).unwrap();
+                    }
+                    _ => tls.write_all(PAGE).unwrap(),
+                }
+                tls.flush().unwrap();
+            }
+        });
+        let options = FetchOptions {
+            name: "localhost".into(),
+            ip: Some(address.ip()),
+            port: address.port(),
+            path: "/".into(),
+            deadline: Duration::from_millis(850),
+            tls12: false,
+            wire_len: None,
+            mark: None,
+        };
+        let fetch = |short: bool| {
+            let started = Instant::now();
+            r2o_fetch_connected_stream_with_roots_and_encoding(
+                &options,
+                TcpStream::connect(address).unwrap(),
+                address,
+                started,
+                R2oFetchEncoding::Identity,
+                roots.clone().into(),
+                None,
+                None,
+                short.then_some(R2oFetchPhaseBudget {
+                    deadline: Some(started + options.deadline),
+                    first_http_response: Some(Duration::from_millis(50)),
+                    ..options.deadline.into()
+                }),
+            )
+            .unwrap()
+        };
+        let complete = |result: FetchResult| {
+            assert_eq!(result.status, 200);
+            assert_eq!(result.peer_name_ok, Some(true));
+            assert_eq!(result.body_bytes, 4);
+            assert!(result.complete && result.application_verified);
+        };
+        let started = Instant::now();
+        assert_eq!(fetch(false).status, 0);
+        complete(fetch(false));
+        let normal = started.elapsed();
+        let started = Instant::now();
+        let deferred = fetch(true);
+        assert_eq!(deferred.tls, Some("1.3"));
+        assert_eq!(
+            deferred.reason.as_deref(),
+            Some(R2O_FIRST_HTTP_RESPONSE_DEFERRED)
+        );
+        assert!(!deferred.application_verified);
+        complete(fetch(true));
+        let short = started.elapsed();
+        complete(fetch(true));
+        complete(fetch(true));
+        complete(fetch(false));
+        server.join().unwrap();
+        println!(
+            "R2O_FIRST_HTTP_RESPONSE baseline_us={} deferred_us={}",
+            normal.as_micros(),
+            short.as_micros()
+        );
+        assert!(normal > short * 2);
+    }
+
+    #[test]
     fn first_tls_response_window_defers_silence_and_preserves_partial_handshake() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use rustls::{ServerConfig, ServerConnection};
@@ -7389,6 +7553,7 @@ mod tests {
                     deadline: limited.then(|| started + options.deadline),
                     rtc_transport: R2oRtcProbe::Disabled,
                     first_tls_response: None,
+                    first_http_response: None,
                 }),
                 None,
                 |_| {
@@ -9440,6 +9605,7 @@ mod tests {
                     deadline: Some(Instant::now() + options.deadline),
                     rtc_transport: probe,
                     first_tls_response: None,
+                    first_http_response: None,
                 }),
             )
             .unwrap();
