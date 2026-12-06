@@ -10912,18 +10912,36 @@ fn r2o_confirm_tls_fallback_candidate(
     {
         return None;
     }
-    let mut outcome = previous.clone();
-    outcome.plan_text = Some(candidate.to_owned());
-    outcome.retry_after = None;
-    // У запасного кандидата есть собственная проба конкретной цели.
-    outcome.group_block_proven = false;
-    let mut outcome = r2o_confirm_discovery_outcome_checked_ref(outcome, result, applied, searches);
+    let mut outcome = r2o_finalize_selected_discovery_candidate(
+        previous.clone(),
+        Some(candidate.to_owned()),
+        result,
+        applied,
+        searches,
+    );
     if outcome.plan_text.is_some() {
         outcome
             .detail
             .push_str("; кандидат прошёл прикладную проверку и получил точный APPLIED");
     }
     Some(outcome)
+}
+
+#[cfg(unix)]
+fn r2o_finalize_selected_discovery_candidate(
+    mut outcome: DiscoveryOutcome,
+    replacement: Option<String>,
+    result: &Result<r2o_controller::fetch::FetchResult, String>,
+    applied: bool,
+    searches: &std::sync::Mutex<R2oDiscoverySearches>,
+) -> DiscoveryOutcome {
+    if let Some(plan) = replacement {
+        outcome.plan_text = Some(plan);
+        outcome.retry_after = None;
+        // Запасной кандидат проверялся для конкретной цели.
+        outcome.group_block_proven = false;
+    }
+    r2o_confirm_discovery_outcome_checked_ref(outcome, result, applied, searches)
 }
 
 #[cfg(unix)]
@@ -14804,7 +14822,7 @@ const R2O_QUIC_DISCOVERY_WORKER_COUNT: usize = 2;
 #[cfg(unix)]
 type R2oQuicDiscoveryRunner = dyn Fn(
         &mut R2oQuicDiscoveryTask,
-        SyncSender<HttpSearchCommand>,
+        &dyn HttpSearchCommandSink,
         Arc<AtomicBool>,
     ) -> Result<Option<(String, String, R2oQuicConfirmProof)>, String>
     + Send
@@ -15261,11 +15279,14 @@ struct R2oQuicDiscoveryWorker {
 impl R2oQuicDiscoveryWorker {
     #[cfg(test)]
     fn new() -> Self {
-        Self::r2o_new_with_progress(None)
+        Self::r2o_new_with_progress(None, None)
     }
 
-    fn r2o_new_with_progress(progress: Option<Arc<R2oQuicDiscoveryProgress>>) -> Self {
-        Self::r2o_new_with_runner(Arc::new(move |task, commands, cancel| {
+    fn r2o_new_with_progress(
+        progress: Option<Arc<R2oQuicDiscoveryProgress>>,
+        wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
+    ) -> Self {
+        let runner: Arc<R2oQuicDiscoveryRunner> = Arc::new(move |task, commands, cancel| {
             let progress = progress.clone();
             let server = task.server;
             let snapshot = task.snapshot.clone();
@@ -15274,7 +15295,7 @@ impl R2oQuicDiscoveryWorker {
                 task.server,
                 &task.snapshot,
                 &task.probe_path,
-                &commands,
+                commands,
                 &cancel,
                 task.started_at,
                 &mut task.permit,
@@ -15295,10 +15316,19 @@ impl R2oQuicDiscoveryWorker {
                 },
             )
             .map_err(|error| error.to_string())
-        }))
+        });
+        Self::r2o_new_with_notified_runner(runner, wake)
     }
 
+    #[cfg(test)]
     fn r2o_new_with_runner(runner: Arc<R2oQuicDiscoveryRunner>) -> Self {
+        Self::r2o_new_with_notified_runner(runner, None)
+    }
+
+    fn r2o_new_with_notified_runner(
+        runner: Arc<R2oQuicDiscoveryRunner>,
+        wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
+    ) -> Self {
         let (jobs, job_receiver) =
             mpsc::sync_channel::<R2oNetworkDiscoveryJob>(R2O_QUIC_DISCOVERY_WORKER_COUNT);
         let job_receiver = Arc::new(std::sync::Mutex::new(job_receiver));
@@ -15312,7 +15342,10 @@ impl R2oQuicDiscoveryWorker {
         let mut threads = Vec::with_capacity(R2O_QUIC_DISCOVERY_WORKER_COUNT);
         for _ in 0..R2O_QUIC_DISCOVERY_WORKER_COUNT {
             let worker_jobs = Arc::clone(&job_receiver);
-            let worker_commands = command_sender.clone();
+            let worker_commands = DiscoveryCommandSender {
+                queue: command_sender.clone(),
+                wake: wake.clone(),
+            };
             let worker_outcomes = outcome_sender.clone();
             let address_sender = address_sender.clone();
             let worker_cancel = Arc::clone(&cancel);
@@ -15339,35 +15372,35 @@ impl R2oQuicDiscoveryWorker {
                                 &worker_cancel,
                             )
                             .map_err(|error| error.to_string());
-                            if address_sender
-                                .send(AddressDiscoveryOutcome::Stun(StunDiscoveryOutcome {
-                                    client: job.client,
-                                    server: job.server,
-                                    result,
-                                }))
-                                .is_err()
-                            {
+                            let outcome = AddressDiscoveryOutcome::Stun(StunDiscoveryOutcome {
+                                client: job.client,
+                                server: job.server,
+                                result,
+                            });
+                            drop(job);
+                            if address_sender.send(outcome).is_err() {
                                 break;
                             }
+                            worker_commands.notify();
                             continue;
                         }
                         R2oNetworkDiscoveryJob::PlainDns(mut job) => {
                             let result =
                                 run_plain_dns_discovery(&mut job, &worker_commands, &worker_cancel)
                                     .map_err(|error| error.to_string());
-                            if address_sender
-                                .send(AddressDiscoveryOutcome::PlainDns(
-                                    job.server,
-                                    job.transport,
-                                    result,
-                                ))
-                                .is_err()
-                            {
+                            let outcome = AddressDiscoveryOutcome::PlainDns(
+                                job.server,
+                                job.transport,
+                                result,
+                            );
+                            drop(job);
+                            if address_sender.send(outcome).is_err() {
                                 break;
                             }
+                            worker_commands.notify();
                             continue;
                         }
-                        R2oNetworkDiscoveryJob::Direct(target, mark, _permit) => {
+                        R2oNetworkDiscoveryJob::Direct(target, mark, permit) => {
                             let result = if let Some(initial) = &target.initial_plan {
                                 target
                                     .verify_initial(initial, mark, &worker_commands)
@@ -15378,22 +15411,21 @@ impl R2oQuicDiscoveryWorker {
                             } else {
                                 target.verify_direct(mark)
                             };
+                            drop(permit);
                             if address_sender
                                 .send(AddressDiscoveryOutcome::Direct(target, result))
                                 .is_err()
                             {
                                 break;
                             }
+                            worker_commands.notify();
                             continue;
                         }
                     };
                     let server = job.task.server;
                     let deny_recheck = job.task.deny_recheck;
-                    let mut result = worker_runner(
-                        &mut job.task,
-                        worker_commands.clone(),
-                        Arc::clone(&worker_cancel),
-                    );
+                    let mut result =
+                        worker_runner(&mut job.task, &worker_commands, Arc::clone(&worker_cancel));
                     let replacement = {
                         let mut snapshots = worker_snapshots
                             .lock()
@@ -15416,7 +15448,7 @@ impl R2oQuicDiscoveryWorker {
                         job.task.stall_cut = false;
                         result = worker_runner(
                             &mut job.task,
-                            worker_commands.clone(),
+                            &worker_commands,
                             Arc::clone(&worker_cancel),
                         );
                     }
@@ -15424,22 +15456,33 @@ impl R2oQuicDiscoveryWorker {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&server);
+                    let R2oQuicDiscoveryTask {
+                        snapshot,
+                        probe_path,
+                        stall_cut,
+                        dns,
+                        permit,
+                        ..
+                    } = job.task;
+                    let host = r2o_quic_snapshot_server_name(&snapshot, server)
+                        .unwrap_or_else(|| server.ip().to_string());
+                    drop(permit);
                     if worker_outcomes
                         .send(R2oQuicDiscoveryOutcome {
                             server,
-                            snapshot: job.task.snapshot.clone(),
-                            host: r2o_quic_snapshot_server_name(&job.task.snapshot, server)
-                                .unwrap_or_else(|| server.ip().to_string()),
-                            probe_path: job.task.probe_path.clone(),
+                            snapshot,
+                            host,
+                            probe_path,
                             deny_recheck,
-                            stall_cut: job.task.stall_cut,
-                            dns: job.task.dns,
+                            stall_cut,
+                            dns,
                             result,
                         })
                         .is_err()
                     {
                         break;
                     }
+                    worker_commands.notify();
                 }
             }));
         }
@@ -25163,6 +25206,7 @@ group_block_proven: false,
                     },
                 );
             let mut rx_ladder_plan = None;
+            let mut discovered_network_name = None;
             let mut ech_rx_cut = false;
             if applied
                 && result.as_ref().is_ok_and(|fetch| {
@@ -25177,7 +25221,6 @@ group_block_proven: false,
                 } else {
                     0
                 });
-                let mut discovered_network_name = None;
                 let mut next_index = runner_ech_rx_cursor
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -25333,15 +25376,7 @@ group_block_proven: false,
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&target);
                 }
-                if let Some(name) = discovered_network_name.as_deref() {
-                    runner_network_whitelist_updates
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push_back(R2oNetworkWhitelistUpdate {
-                            name: Some(name.to_owned()),
-                            rx_cut: true,
-                        });
-                } else if network_probe && next_index >= candidate_count {
+                if network_probe && next_index >= candidate_count {
                     runner_ech_rx_cursor
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -25574,6 +25609,7 @@ group_block_proven: false,
             let (application, last_result) =
                 r2o_discovery_plan_result(&result, applied, final_verified);
             let selected_rx_ladder = rx_ladder_plan.is_some();
+            let selected_owned_fallback = owned_fallback_plan.is_some();
             let challenge_or_denial = result.as_ref().is_ok_and(|fetch| {
                 fetch.cloudflare_challenge
                     || fetch.http_outcome == r2o_controller::fetch::R2oFetchHttpOutcome::LegalDenial
@@ -25584,26 +25620,41 @@ group_block_proven: false,
                 && result.as_ref().is_ok_and(|fetch| {
                     r2o_ech_witness_transport_proof(&target, &selected_config, fetch)
                 });
-            let mut outcome =
-                r2o_confirm_discovery_outcome_checked(outcome, result, applied, &runner_searches);
-            if let Some(plan) = owned_fallback_plan {
-                outcome.plan_text = Some(plan);
-                outcome.retry_after = None;
+            let mut outcome = r2o_finalize_selected_discovery_candidate(
+                outcome,
+                rx_ladder_plan.or(owned_fallback_plan),
+                &result,
+                applied,
+                &runner_searches,
+            );
+            if selected_owned_fallback && outcome.plan_text.is_some() {
                 outcome.detail.push_str(
                     "; запасной кандидат прошёл прикладную проверку и получил точный APPLIED",
                 );
-            } else if primary_from_owned_fallback && outcome.plan_text.is_none() {
+            } else if primary_from_owned_fallback
+                && !selected_owned_fallback
+                && !selected_rx_ladder
+                && outcome.plan_text.is_none()
+            {
                 outcome.retry_after = Some(if challenge_or_denial {
                     R2O_DISCOVERY_CHALLENGE_RETRY
                 } else {
                     R2O_DISCOVERY_INCOMPLETE_RETRY
                 });
             }
-            if let Some(plan) = rx_ladder_plan {
-                outcome.plan_text = Some(plan);
+            if selected_rx_ladder && outcome.plan_text.is_some() {
                 outcome
                     .detail
                     .push_str("; измеренный ECH RX-обрыв снят планом лестницы белого SNI");
+                if let Some(name) = discovered_network_name {
+                    runner_network_whitelist_updates
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_back(R2oNetworkWhitelistUpdate {
+                            name: Some(name),
+                            rx_cut: true,
+                        });
+                }
             } else if runner_ech_rx_cursor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -32455,7 +32506,7 @@ impl ControlClient {
                     .expect("HTTP worker существует при активном Discovery")
                     .command_sender(),
                 confirm_mark,
-                discovery_notify,
+                discovery_notify.clone(),
             )
         });
         let mut syn_probes: Vec<R2oSynProbe> = Vec::new();
@@ -32487,7 +32538,7 @@ impl ControlClient {
                         .update_quic_progress(&target, question, sent);
                 },
             );
-            R2oQuicDiscoveryWorker::r2o_new_with_progress(Some(progress))
+            R2oQuicDiscoveryWorker::r2o_new_with_progress(Some(progress), discovery_notify)
         });
         let mut r2o_late_rx = discovery
             .as_ref()
@@ -33612,7 +33663,6 @@ impl ControlClient {
                         diagnostic["reason"] = serde_json::Value::String(outcome.detail.clone());
                         diagnostics.record(diagnostic);
                     }
-                    let has_candidate = outcome.plan_text.is_some();
                     let client_input = worker.take_client_snapshot_provenance(&outcome.target)
                         && outcome.plan_text.is_some();
                     let has_timestamp = worker.take_completed_client_timestamp(&outcome.target);
@@ -33688,13 +33738,6 @@ impl ControlClient {
                             Ok(Some(mut compiled)) => {
                                 queued_catalog_confirmation = compiled.confirmation.take();
                                 Some(compiled)
-                            }
-                            Ok(None) if has_candidate => {
-                                println!(
-                                    "Discovery {}: новый план не нужен; сохранённая привязка уже покрывает цель",
-                                    target.host
-                                );
-                                None
                             }
                             Ok(None) => None,
                             Err(error) => {
@@ -51933,6 +51976,66 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn ready_direct_https_wakes_control_after_releasing_the_slot() {
+        use super::{AddressDiscoveryOutcome, ControlInput, ControlRead, DirectHttpsTarget};
+        use std::net::TcpListener;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+        use std::time::{Duration, Instant};
+
+        let run = |notify: bool| {
+            let (wake_rx, wake_tx) = UnixDatagram::pair().unwrap();
+            wake_rx.set_nonblocking(true).unwrap();
+            wake_tx.set_nonblocking(true).unwrap();
+            let (mut socket, _quiet_datapath) = UnixStream::pair().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = DirectHttpsTarget {
+                host: "wake.example.com".into(),
+                server: listener.local_addr().unwrap(),
+                transport: 6,
+                shape: SHAPE_MODERN,
+                initial_plan: None,
+                recover_tcp_profile: super::control::TCP_PROFILE_UNKNOWN,
+            };
+            let peer = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                drop(stream);
+            });
+            let mut worker = super::R2oQuicDiscoveryWorker::r2o_new_with_progress(
+                None,
+                notify.then(|| Arc::new(wake_tx)),
+            );
+            let gate = r2o_controller::r2o_resource_limit::R2oMeasurementGate::new(1);
+            assert!(worker.queue_direct(target.clone(), 0, gate.r2o_try_acquire_queued().unwrap()));
+            let mut input = ControlInput::default();
+            let started = Instant::now();
+            assert!(matches!(
+                input
+                    .read_with_worker(&mut socket, Duration::from_millis(100), Some(&wake_rx))
+                    .unwrap(),
+                ControlRead::Pending
+            ));
+            let elapsed = started.elapsed();
+            assert!(matches!(
+                worker.try_address_outcome(),
+                Some(AddressDiscoveryOutcome::Direct(done, _)) if done == target
+            ));
+            assert!(gate.r2o_try_acquire_queued().is_some());
+            peer.join().unwrap();
+            elapsed
+        };
+        let polling = run(false);
+        let notified = run(true);
+        println!(
+            "R2O_DIRECT_WORKER_WAKE poll_us={} notify_us={}",
+            polling.as_micros(),
+            notified.as_micros()
+        );
+        assert!(polling >= Duration::from_millis(95));
+        assert!(notified < polling);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn voice_outcome_wakes_an_idle_controller() {
         use super::{ControlInput, ControlRead, R2oDiscoverySearches, R2oVoiceDiscoveryWorker};
         use r2o_controller::{
@@ -65666,8 +65769,14 @@ mod tests {
         };
         let mut previous = super::r2o_own_first_exhausted_outcome(target.clone());
         previous.group_block_proven = true;
+        let initial = "r2o-plan 1 11\nid 0000000000000000000000000000004b\nproto tcp tls\nsplit sni_middle +1\n";
+        previous.plan_text = Some(initial.to_owned());
         let candidate = "r2o-plan 1 11\nid 0000000000000000000000000000005a\nproto tcp tls\nsplit sni_middle +0\n";
         let searches = std::sync::Mutex::new(super::R2oDiscoverySearches::default());
+        searches
+            .lock()
+            .unwrap()
+            .note_unfit_plan(&target, super::r2o_plan_wire_id(initial).unwrap());
         let mut fetch = r2o_test_fetch_result();
         fetch.peer_name_ok = Some(true);
         fetch.r2o_volume_observation.packet_budget = R2oVolumePacketBudget::Passed;
@@ -65679,6 +65788,15 @@ mod tests {
             )
             .is_none()
         );
+        assert!(super::r2o_confirmed_proof_take(&target).is_none());
+        let checked = super::r2o_finalize_selected_discovery_candidate(
+            previous.clone(),
+            Some(candidate.to_owned()),
+            &result,
+            false,
+            &searches,
+        );
+        assert!(checked.plan_text.is_none());
         assert!(super::r2o_confirmed_proof_take(&target).is_none());
         let checked = super::r2o_confirm_tls_fallback_candidate(
             &previous, candidate, &result, true, &searches,
@@ -70968,7 +71086,7 @@ group_block_proven: false,
                 let delete = super::encode_delete_addr_probe(local, server, trial_id)
                     .map_err(str::to_owned)?;
                 let ack = super::ask_http_controller_until(
-                    &commands,
+                    commands,
                     super::CONTROL_ACK_TIMEOUT,
                     |deadline, reply| HttpSearchCommand::R2oInstallAddrProbe {
                         command: set,
@@ -70983,7 +71101,7 @@ group_block_proven: false,
                 }
                 runner_barrier.wait();
                 super::ask_http_controller_until(
-                    &commands,
+                    commands,
                     super::CONTROL_ACK_TIMEOUT,
                     |deadline, reply| HttpSearchCommand::R2oDeleteAddrProbe {
                         command: delete,
@@ -71488,7 +71606,7 @@ group_block_proven: false,
                 }
                 let (reply, result) = mpsc::sync_channel(1);
                 commands
-                    .send(HttpSearchCommand::R2oDeleteAddrProbe {
+                    .try_send(HttpSearchCommand::R2oDeleteAddrProbe {
                         command: super::encode_delete_addr_probe(local, server, trial_id).unwrap(),
                         deadline: std::time::Instant::now() + super::CONTROL_ACK_TIMEOUT,
                         reply,
