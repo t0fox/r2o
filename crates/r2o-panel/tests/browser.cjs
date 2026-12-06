@@ -554,11 +554,21 @@ esac
   await evaluate("document.querySelector('#warp-rows .warp-pick-node').click()");
   assert.equal(await evaluate("document.activeElement.id"), "warp-connection-title");
   assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
-  await evaluate("document.querySelector('#warp-foreign-only').click()");
+  const setWarpMode = (mode) => evaluate(`(() => {
+    const select = document.querySelector('#warp-location-mode');
+    select.value = ${JSON.stringify(mode)};
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  await setWarpMode("foreign");
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`), ["", "162.159.192.2:2408"]);
   assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "");
   assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child td:nth-child(3)').textContent"), /Нидерланды/);
-  await evaluate("document.querySelector('#warp-foreign-only').click()");
+  await setWarpMode("foreign-edge");
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`),
+    ["", "[2606:4700:100::2]:2408", "162.159.192.2:2408"]);
+  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
+  assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child td:nth-child(3)').textContent"), /Россия/);
+  await setWarpMode("auto");
   assert.equal(await evaluate('!document.querySelector("#warp [data-warp-mode]") && ["#warp-scan-title", "#warp-connection-title", "#warp-games-title", "#warp-devices-title", "#warp-lists-title"].every(selector => document.querySelector(selector).getClientRects().length > 0)'),
     true, "все разделы WARP доступны на одной странице");
 
