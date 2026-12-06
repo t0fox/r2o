@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const ROUTING_MAX: usize = 16 * 1024;
 pub(super) const GAMES_MAX: usize = 64 * 1024;
+pub(super) const CONNECT_MAX: usize = 128;
 const SCAN_MAX: usize = 128 * 1024;
 
 #[derive(Debug, Default)]
@@ -56,6 +57,7 @@ fn warp_asset_body(config: &Config, path: &str) -> Option<Response> {
         "warp.html" => ("text/html; charset=utf-8", 64 * 1024),
         "warp.css" => ("text/css; charset=utf-8", 64 * 1024),
         "warp.js" => ("application/javascript; charset=utf-8", 128 * 1024),
+        "warp-flags.webp" => ("image/webp", 128 * 1024),
         _ => return None,
     };
     let module = fs::canonicalize(config.manager_root.join("modules/warp")).ok()?;
@@ -103,7 +105,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     if request.path == "/api/warp" && request.method == "GET" {
         return status(config, request.query != "summary", controls);
     }
-    if request.path == "/api/warp/games" && request.method == "GET" {
+    if matches!(request.path, "/api/warp/games" | "/api/warp/devices") && request.method == "GET" {
         if !controls
             || request.query_present
             || request
@@ -112,7 +114,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         {
             return error(403, "Откройте настройки игр и устройств в панели R2O");
         }
-        return games(config);
+        return games(config, request.path == "/api/warp/devices");
     }
     if request.method != "POST" {
         return text_response(405, "method not allowed\n");
@@ -146,9 +148,10 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     let body_limit = match action {
         "configure" => ROUTING_MAX,
         "configure-games" => GAMES_MAX,
+        "connect" if !request.body.is_empty() => CONNECT_MAX,
         _ => 0,
     };
-    let input = if body_limit > 0 {
+    let (input, endpoint) = if body_limit > 0 {
         if !request.header("Content-Type").is_some_and(|value| {
             value
                 .split(';')
@@ -163,11 +166,25 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         if request.body.is_empty()
             || request.body.len() > body_limit
             || length != Some(request.body.len())
-            || !serde_json::from_slice::<Value>(request.body).is_ok_and(|value| value.is_object())
         {
             return error(400, "Проверьте размер и формат настроек WARP");
         }
-        request.body
+        let Ok(Value::Object(body)) = serde_json::from_slice(request.body) else {
+            return error(400, "Проверьте размер и формат настроек WARP");
+        };
+        if action == "connect" {
+            let Some(endpoint) = body
+                .get("endpoint")
+                .filter(|_| body.len() == 1)
+                .and_then(Value::as_str)
+                .and_then(|address| address.parse::<SocketAddr>().ok())
+            else {
+                return error(400, "Выберите адрес узла в формате IP:порт");
+            };
+            (&[][..], Some(endpoint))
+        } else {
+            (request.body, None)
+        }
     } else {
         if !request.body.is_empty()
             || request
@@ -176,7 +193,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         {
             return error(400, "Для этой операции тело запроса не требуется");
         }
-        &[]
+        (&[][..], None)
     };
     let manager = matches!(
         (action, protocol),
@@ -241,6 +258,9 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
         }
         if action == "scan-speed" {
             command.arg("--speed");
+        }
+        if let Some(address) = endpoint {
+            command.arg("--endpoint").arg(address.to_string());
         }
     }
 
@@ -316,7 +336,7 @@ pub(super) fn api(config: &Config, request: &Request<'_>, stream: Option<&TcpStr
     response(202, &json!({"ok": true}))
 }
 
-fn games(config: &Config) -> Response {
+fn games(config: &Config, devices_only: bool) -> Response {
     let executable = config.manager_root.join("modules/warp/current/r2o-warp");
     if !is_executable_file(&executable) {
         return error(409, "Установите WARP в разделе «Диагностика»");
@@ -330,8 +350,11 @@ fn games(config: &Config) -> Response {
     }
     let state = config.manager_root.join("state/warp");
     let result = (|| {
-        let catalog = read_game_data(&executable, &state, "game-list")?;
         let devices = read_game_data(&executable, &state, "devices")?;
+        if devices_only {
+            return Ok(devices);
+        }
+        let catalog = read_game_data(&executable, &state, "game-list")?;
         let settings = read_game_data(&executable, &state, "game-settings")?;
         Ok::<_, io::Error>(json!({"catalog": catalog, "devices": devices, "settings": settings}))
     })();
@@ -522,6 +545,7 @@ fn tunnel_state(runtime: &Path) -> Option<Value> {
             "latency_ms",
             "region",
             "node",
+            "node_country",
             "rx_bps",
             "tx_bps",
             "rss_kib",

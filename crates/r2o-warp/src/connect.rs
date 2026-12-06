@@ -15,7 +15,7 @@ use crate::{
 use r2o_core::process_diagnostics::{ProcStat, status_number};
 use serde::Serialize;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -30,10 +30,11 @@ const DOMAIN_REFRESH: Duration = Duration::from_secs(60);
 struct Status<'a> {
     phase: &'static str,
     protocol: Protocol,
-    endpoint: Option<std::net::SocketAddr>,
+    endpoint: Option<SocketAddr>,
     latency_ms: Option<u64>,
     region: Option<&'a str>,
     node: Option<&'a str>,
+    node_country: Option<&'a str>,
     rx_bps: u64,
     tx_bps: u64,
     rss_kib: Option<u64>,
@@ -51,6 +52,7 @@ impl<'a> Status<'a> {
             latency_ms: None,
             region: None,
             node: None,
+            node_country: None,
             rx_bps: 0,
             tx_bps: 0,
             rss_kib: None,
@@ -74,19 +76,29 @@ impl<'a> Status<'a> {
     }
 }
 
-pub(crate) fn run(dir: &Path, protocol: Protocol, operation: &Operation) -> io::Result<()> {
+pub(crate) fn run(
+    dir: &Path,
+    protocol: Protocol,
+    preferred: Option<SocketAddr>,
+    operation: &Operation,
+) -> io::Result<()> {
     let mut status = Status::new(protocol);
     status.write(dir)?;
-    let result = supervise(dir, protocol, operation);
+    let result = supervise(dir, protocol, preferred, operation);
     status.phase = "stopped";
     status.error = result.as_ref().err().map(ToString::to_string);
     status.write(dir)?;
     result
 }
 
-fn supervise(dir: &Path, protocol: Protocol, operation: &Operation) -> io::Result<()> {
+fn supervise(
+    dir: &Path,
+    protocol: Protocol,
+    preferred: Option<SocketAddr>,
+    operation: &Operation,
+) -> io::Result<()> {
     let account = Account::load(dir, protocol)?;
-    let routing = Routing::load(dir)?;
+    let routing = Routing::load_or_default(dir)?;
     linux::check(&routing)?;
     let mut selection = Selection::new(routing, LiveGames::new(dir)?);
     let mut retry = Duration::from_secs(1);
@@ -101,7 +113,7 @@ fn supervise(dir: &Path, protocol: Protocol, operation: &Operation) -> io::Resul
                 continue;
             }
         };
-        let candidates = scan::best(dir, &account, protocol)?;
+        let candidates = scan::best(dir, &account, protocol, preferred)?;
         let mut last_error = None;
         for endpoint in candidates
             .iter()
@@ -187,6 +199,7 @@ fn session(
     status.latency_ms = Some(duration_ms(latency));
     status.region = Some(&meta.country);
     status.node = Some(&meta.colo.iata);
+    status.node_country = Some(&meta.colo.cca2);
     tunnel.enable_readiness().map_err(SessionError::Routing)?;
     selection.poll().map_err(SessionError::Routing)?;
     let mut routes = Routes::open(

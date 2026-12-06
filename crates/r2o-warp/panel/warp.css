@@ -18,6 +18,7 @@
 }
 .warp-heading { display: flex; align-items: center; gap: clamp(12px, 1.8vw, 21px); min-width: 0; }
 .warp-mark {
+  --warp-orbit: var(--acc);
   display: grid; place-items: center; flex: none; width: clamp(44px, 5vw, 64px); aspect-ratio: 1;
   border: 1px solid var(--warp-line); border-radius: var(--radius-sm);
   background: linear-gradient(145deg, var(--warp-wash), transparent), var(--surface-deep);
@@ -48,6 +49,36 @@
   background: var(--warp-wash); border-color: var(--warp-line); color: var(--warp-accent);
 }
 .warp-settings, .warp-check { color: var(--ink-2); font-size: .82rem; }
+.warp-node-picker {
+  border-color: var(--warp-line);
+  background: linear-gradient(110deg, var(--warp-wash), transparent 62%), var(--surface);
+}
+.warp-picker-controls { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-block-start: 14px; }
+.warp-node-search {
+  min-width: 0; min-height: var(--control-height); padding: 6px 9px;
+  border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--surface-deep); color: var(--ink); font: inherit;
+}
+.warp-node-choices {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 256px), 1fr));
+  gap: 8px; max-block-size: 224px; overflow: auto; margin: 12px -4px -4px; padding: 4px;
+}
+.warp-node-choice {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 9px;
+  min-height: 60px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--surface-deep); cursor: pointer;
+  transition: background-color .18s ease, border-color .18s ease;
+}
+.warp-node-choice:hover { border-color: var(--line-strong); }
+.warp-node-choice:has(:checked) {
+  border-color: var(--warp-line);
+  background: linear-gradient(var(--warp-wash), var(--warp-wash)), var(--surface-deep);
+}
+.warp-node-choice input { inline-size: 16px; block-size: 16px; margin: 0; accent-color: var(--warp-accent); }
+.warp-node-choice input:disabled { cursor: default; }
+.warp-node-choice-text { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.warp-node-choice-title { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; font-size: .85rem; }
+.warp-node-choice-meta { color: var(--ink-2); font: .72rem/1.35 var(--mono); }
 .warp-check, .warp-screen-state { align-self: center; }
 .warp-check { display: inline-flex; align-items: center; gap: 7px; min-height: var(--control-height); }
 .warp-check input { accent-color: var(--acc); inline-size: 15px; block-size: 15px; }
@@ -99,6 +130,19 @@
   white-space: nowrap; z-index: 1; font-weight: 700;
 }
 .warp-table tbody th { color: var(--ink); font: 600 .77rem var(--mono); white-space: nowrap; }
+.warp-table tbody tr[data-preferred] { background: var(--warp-wash); }
+.warp-table .warp-pick-node {
+  display: flex; width: fit-content; margin-block-start: 5px;
+  min-height: 28px; padding: 3px 8px; white-space: nowrap;
+}
+.warp-place { display: grid; gap: 4px; }
+.warp-country { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.warp-flag {
+  display: inline-block; flex: none; inline-size: 20px; block-size: 15px; border-radius: 2px;
+  background-image: url("warp-flags.webp"); background-size: 320px auto;
+  background-position: var(--flag-x) var(--flag-y);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
 .warp-table tr:last-child > * { border-bottom-color: var(--line); }
 .warp-outcome { color: var(--ink-2); white-space: nowrap; }
 .warp-outcome[data-tone="ok"] { color: var(--ok); }
@@ -127,6 +171,7 @@
 }
 @media (max-width: 640px) {
   .warp-hero::before { width: 85%; }
+  .warp-node-choices { max-block-size: 194px; }
   .warp-chart-grid, .warp-routing-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .warp-routing-grid { gap: 10px; }
   .warp-toolbar, .warp-card-head { align-items: flex-start; }
@@ -173,5 +218,5 @@
   .warp-game-search { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .warp-game-entry, .warp-game-toggle input::before { transition: none; }
+  .warp-game-entry, .warp-game-toggle input::before, .warp-node-choice { transition: none; }
 }

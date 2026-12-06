@@ -157,9 +157,21 @@ fn run() -> io::Result<()> {
             routing::Routing::parse(&bytes)?.save(&dir)
         }
         #[cfg(target_os = "linux")]
-        (Some("connect"), [protocol]) => {
+        (Some("connect"), [protocol, options @ ..]) => {
+            let protocol = Protocol::parse(protocol)?;
+            let preferred = match options {
+                [] => None,
+                ["--endpoint", endpoint] => {
+                    let endpoint = endpoint
+                        .parse::<SocketAddr>()
+                        .map_err(|_| invalid("ожидался адрес узла IP:порт"))?;
+                    scan::validate_endpoint(protocol, endpoint)?;
+                    Some(endpoint)
+                }
+                _ => return Err(usage()),
+            };
             let operation = operation::Operation::start(&dir, "connect")?;
-            connect::run(&dir, Protocol::parse(protocol)?, &operation)
+            connect::run(&dir, protocol, preferred, &operation)
         }
         #[cfg(not(target_os = "linux"))]
         (Some("connect"), [_]) => Err(io::Error::new(

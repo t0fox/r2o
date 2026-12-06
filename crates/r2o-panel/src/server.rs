@@ -780,6 +780,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
         ) => TELEGRAM_BODY_MAX,
         Some("/api/warp/configure") => warp::ROUTING_MAX,
         Some("/api/warp/configure-games") => warp::GAMES_MAX,
+        Some(path) if path.starts_with("/api/warp/connect/") => warp::CONNECT_MAX,
         _ => return Ok(Ok(raw)),
     };
     let length = header

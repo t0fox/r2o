@@ -28,8 +28,9 @@ MEMBERS = {
     "warp.html": 64 * 1024,
     "warp.css": 64 * 1024,
     "warp.js": 128 * 1024,
+    "warp-flags.webp": 128 * 1024,
 }
-PANEL_FILES = ("warp.html", "warp.css", "warp.js")
+PANEL_FILES = ("warp.html", "warp.css", "warp.js", "warp-flags.webp")
 PANEL_PATH = Path("crates/r2o-warp/panel")
 
 

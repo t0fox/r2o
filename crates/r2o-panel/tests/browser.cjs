@@ -480,31 +480,47 @@ esac
   const warpExecutable = path.join(warpPackage, "r2o-warp");
   fs.mkdirSync(warpPackage, { recursive: true });
   fs.writeFileSync(warpExecutable, "", { mode: 0o700 });
-  for (const name of ["warp.html", "warp.css", "warp.js"]) {
+  for (const name of ["warp.html", "warp.css", "warp.js", "warp-flags.webp"]) {
     fs.copyFileSync(path.join(__dirname, "../../r2o-warp/panel", name), path.join(warpPackage, name));
   }
   fs.writeFileSync(path.join(warpPackage, "release.json"), JSON.stringify({ release_id: "r2o-warp-fixture", version: "0.1.0" }));
   const warpRuntime = path.join(work, "warp");
   fs.mkdirSync(warpRuntime);
   fs.writeFileSync(path.join(warpRuntime, "scan.json"), JSON.stringify({
-    protocol: "wireguard", phase: "complete", done: 2, total: 2, elapsed_ms: 500, parallel: 2,
+    protocol: "wireguard", phase: "complete", done: 3, total: 3, elapsed_ms: 500, parallel: 2,
     rows: [
       { endpoint: { protocol: "wireguard", address: "162.159.192.2:2408" }, outcome: "confirmed",
-        handshake_ms: 16, https_ms: 60, loss_percent: 5, https_loss_percent: 33, node: "FRA", region: "NL", speed_bps: 4000000 },
+        handshake_ms: 16, https_ms: 60, loss_percent: 5, https_loss_percent: 33, node: "FRA", node_country: "DE", region: "NL", speed_bps: 4000000 },
       { endpoint: { protocol: "wireguard", address: "162.159.192.3:2408" }, outcome: "handshake", handshake_ms: 13 },
+      { endpoint: { protocol: "wireguard", address: "[2606:4700:100::2]:2408" }, outcome: "confirmed",
+        handshake_ms: 11, https_ms: 32, node: "AMS", node_country: "NL", region: "PL", speed_bps: 8000000 },
     ],
   }));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("!!document.querySelector('#warp-nav')"), "после установки появился раздел WARP");
   await evaluate("document.querySelector('#warp-nav').click()");
-  await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 2"),
+  await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 3"),
     "показаны результаты WARP");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
-    ["Подтверждён", "FRA", "NL", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
+    ["FRAГермания", "Нидерланды", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
+  await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
+    "локальный атлас стран загрузился");
+  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr:first-child .warp-flag').length"), 2);
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('#warp-rows tr:first-child td:nth-child(2) .warp-flag')).backgroundPosition"), "-180px -150px");
+  assert.equal(await evaluate("document.querySelector('.warp-toolbar').nextElementSibling.id"), "warp-node-picker");
+  await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = 'германия'; search.dispatchEvent(new Event('input'));})()");
+  const choices = "#warp-node-choices input[type=radio]";
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('${choices}'), input => input.value)`), ["", "162.159.192.2:2408"]);
+  await evaluate(`document.querySelectorAll('${choices}')[1].click()`);
+  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "162.159.192.2:2408");
+  await evaluate("(() => {const search = document.querySelector('#warp-node-search'); search.value = ''; search.dispatchEvent(new Event('input'));})()");
   await evaluate("document.querySelector('#warp-confirmed-only').click()");
-  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr').length"), 1);
-  await evaluate("document.querySelector('[data-warp-mode=connect]').click()");
+  assert.equal(await evaluate("document.querySelectorAll('#warp-rows tr').length"), 2);
+  await evaluate("const sort = document.querySelector('#warp-sort'); sort.value = 'https_ms'; sort.dispatchEvent(new Event('change'))");
+  assert.match(await evaluate("document.querySelector('#warp-rows tr:first-child th').textContent"), /^\[2606:4700:100::2\]:2408/);
+  await evaluate("document.querySelector('#warp-rows .warp-pick-node').click()");
   assert.equal(await evaluate("!document.querySelector('#warp-connect-mode').hidden && document.querySelector('#warp-scan-mode').hidden"), true);
+  assert.equal(await evaluate("document.querySelector('#warp-endpoint').value"), "[2606:4700:100::2]:2408");
   await evaluate(`(() => {
     const original = window.fetch.bind(window);
     const data = {
@@ -514,6 +530,9 @@ esac
     };
     window.fetch = async (url, options) => {
       if (url === "/api/warp/games") return new Response(JSON.stringify(data));
+      if (url === "/api/warp/devices") return new Response(JSON.stringify([
+        ...data.devices, {mac:"02:00:00:12:34:57", name:"Ноутбук", interface:"br-lan", addresses:["192.168.1.43"]}
+      ]));
       if (url === "/api/warp/configure-games") {
         window.savedWarpGames = data.settings = JSON.parse(options.body);
         return new Response('{"ok":true}', {status:202});
@@ -529,6 +548,7 @@ esac
   await waitFor(() => evaluate("document.querySelector('#warp-game-rows [role=switch]')"), "загружены игровые профили");
   assert.match(await evaluate("document.querySelector('#warp-game-meta').textContent"), /3 записей/);
   await evaluate("document.querySelector('#warp-game-rows [role=switch]').click(); document.querySelector('[data-warp-mode=devices]').click()");
+  await waitFor(() => evaluate("document.querySelector('#warp-game-rows').textContent.includes('Ноутбук')"), "список устройств обновился автоматически");
   assert.match(await evaluate("document.querySelector('#warp-game-rows').textContent"), /Игровой ПК.*Тестовая игра/s);
   await evaluate(`(() => {
     const select = document.querySelector('#warp-game-rows select');

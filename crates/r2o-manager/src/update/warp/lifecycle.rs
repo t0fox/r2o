@@ -24,7 +24,7 @@ const ARCHIVE_MAX: u64 = 12 * 1024 * 1024;
 const EXPANDED_MAX: u64 = 24 * 1024 * 1024;
 const RELEASE_MAX: u64 = 2048;
 const STOP_TIMEOUT: Duration = Duration::from_secs(25);
-const FILES: [(&str, u64); 8] = [
+const REQUIRED_FILES: [(&str, u64); 8] = [
     (BINARY, 22 * 1024 * 1024),
     ("LICENSE", 64 * 1024),
     ("THIRD_PARTY_NOTICES.md", 128 * 1024),
@@ -34,6 +34,7 @@ const FILES: [(&str, u64); 8] = [
     ("warp.css", 64 * 1024),
     ("warp.js", 128 * 1024),
 ];
+const FLAGS_FILE: (&str, u64) = ("warp-flags.webp", 128 * 1024);
 
 pub(super) enum Source<'a> {
     Remote,
@@ -532,16 +533,17 @@ fn copy_local(path: &Path, destination: &Path, max: u64) -> Result<(), UpdateErr
 
 fn extract(file: File, staging: &Path, expanded: u64) -> Result<(), UpdateError> {
     let mut archive = tar::Archive::new(GzDecoder::new(file));
-    let mut seen = [false; FILES.len()];
+    let files = REQUIRED_FILES.iter().copied().chain([FLAGS_FILE]);
+    let mut seen = [false; REQUIRED_FILES.len() + 1];
     let mut size = 0u64;
     for entry in archive.entries()?.raw(true) {
         let mut entry = entry?;
         let name = entry.path_bytes();
-        let index = FILES
-            .iter()
-            .position(|(expected, _)| name.as_ref() == expected.as_bytes())
+        let (index, (name, limit)) = files
+            .clone()
+            .enumerate()
+            .find(|(_, (expected, _))| name.as_ref() == expected.as_bytes())
             .ok_or_else(|| invalid("в архиве WARP обнаружен неизвестный путь"))?;
-        let (name, limit) = FILES[index];
         let bytes = entry.size();
         if seen[index]
             || !entry.header().entry_type().is_file()
@@ -566,7 +568,7 @@ fn extract(file: File, staging: &Path, expanded: u64) -> Result<(), UpdateError>
         seen[index] = true;
         size += bytes;
     }
-    if size != expanded || seen.contains(&false) {
+    if size != expanded || seen[..REQUIRED_FILES.len()].contains(&false) {
         return Err(invalid("состав архива WARP не совпадает с манифестом"));
     }
     let mut trailer = Vec::new();

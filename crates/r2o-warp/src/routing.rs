@@ -21,6 +21,21 @@ impl Routing {
         Self::parse(&state::read(&dir.join("routing.json"), MAX_CONFIG)?)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn load_or_default(dir: &Path) -> io::Result<Self> {
+        match Self::load(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                lan: ["br-lan", "br0"]
+                    .into_iter()
+                    .filter(|name| Path::new("/sys/class/net").join(name).exists())
+                    .map(str::to_owned)
+                    .collect(),
+                ..Self::default()
+            }),
+            result => result,
+        }
+    }
+
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         let mut settings: Self = serde_json::from_slice(bytes)
             .map_err(|_| invalid("некорректный JSON маршрутизации WARP"))?;
@@ -29,12 +44,9 @@ impl Routing {
             || settings.domains.len() > 32
             || settings.destinations.len() > 128
             || settings.devices.len() > 128
-            || settings.domains.is_empty()
-                && settings.destinations.is_empty()
-                && settings.devices.is_empty()
         {
             return Err(invalid(
-                "укажите входной интерфейс и хотя бы один домен, сеть или устройство",
+                "проверьте входные интерфейсы и размер списков маршрутизации",
             ));
         }
         for iface in &settings.lan {
@@ -138,6 +150,10 @@ mod tests {
 
     #[test]
     fn normalize_route_selectors_and_reject_input_with_side_effects() {
+        assert!(
+            Routing::parse(br#"{"lan":["br-lan"],"domains":[],"destinations":[],"devices":[]}"#)
+                .is_ok()
+        );
         let config = Routing::parse(
             br#"{
             "lan":["br-lan","br-lan"],"domains":["Example.COM.","example.com"],

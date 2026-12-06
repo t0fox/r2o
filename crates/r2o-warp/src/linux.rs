@@ -50,6 +50,9 @@ enum Firewall {
 }
 
 pub(crate) fn check(settings: &Routing) -> io::Result<()> {
+    if settings.lan.is_empty() {
+        return Err(invalid("укажите входной LAN-интерфейс в настройках WARP"));
+    }
     if !Path::new("/dev/net/tun").exists() {
         return Err(io::Error::other("платформа не предоставляет /dev/net/tun"));
     }
@@ -485,6 +488,10 @@ fn nft(batch: &str) -> io::Result<()> {
 
 pub(crate) fn neighbours() -> io::Result<String> {
     ip(&["neigh", "show"])
+}
+
+pub(crate) fn ipv4_interfaces() -> io::Result<String> {
+    ip(&["-o", "-4", "addr", "show"])
 }
 
 pub(crate) fn keenetic_hosts() -> Option<String> {

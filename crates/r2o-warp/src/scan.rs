@@ -89,7 +89,7 @@ pub(crate) fn run(
     let start = Instant::now();
     let account = Account::load(dir, protocol)?;
     let mut catalog = read_catalog(dir, &account, protocol)?;
-    let candidates = candidates(&account, protocol, &catalog)?;
+    let candidates = candidates(&account, protocol, &catalog, None)?;
     let total = candidates.len();
     let parallel = parallelism(total);
     let mut current = Vec::with_capacity(total);
@@ -272,14 +272,25 @@ fn read_catalog(dir: &Path, account: &Account, protocol: Protocol) -> io::Result
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn best(dir: &Path, account: &Account, protocol: Protocol) -> io::Result<Vec<Endpoint>> {
-    candidates(account, protocol, &read_catalog(dir, account, protocol)?)
+pub(crate) fn best(
+    dir: &Path,
+    account: &Account,
+    protocol: Protocol,
+    preferred: Option<SocketAddr>,
+) -> io::Result<Vec<Endpoint>> {
+    candidates(
+        account,
+        protocol,
+        &read_catalog(dir, account, protocol)?,
+        preferred,
+    )
 }
 
 fn candidates(
     account: &Account,
     protocol: Protocol,
     catalog: &Catalog,
+    preferred: Option<SocketAddr>,
 ) -> io::Result<Vec<Endpoint>> {
     let mut known = BTreeSet::new();
     let mut result = Vec::with_capacity(MAX_TARGETS);
@@ -292,6 +303,14 @@ fn candidates(
             result.push(endpoint);
         }
     };
+    if let Some(address) = preferred
+        && catalog
+            .rows
+            .iter()
+            .any(|row| row.endpoint == Endpoint { protocol, address })
+    {
+        push(address);
+    }
     for row in catalog
         .rows
         .iter()
@@ -523,4 +542,50 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preferred_endpoint_has_priority_only_for_the_confirmed_transport() {
+        let account = Account::Wireguard(
+            serde_json::from_value(json!({
+                "id": "test", "token": "test",
+                "keys": {"secret": vec![1; 32], "peer": vec![2; 32]},
+                "ipv4": "172.16.0.2", "ipv6": null, "reserved": [0, 0, 0], "endpoint": null
+            }))
+            .unwrap(),
+        );
+        let first = "162.159.192.5:2408".parse().unwrap();
+        let chosen = "[2606:4700:100::a2]:2408".parse().unwrap();
+        let other_transport = "162.159.192.6:4500".parse().unwrap();
+        let row = |protocol, address| {
+            serde_json::from_value(json!({
+                "endpoint": Endpoint { protocol, address },
+                "outcome": "confirmed",
+                "tested_at": now()
+            }))
+            .unwrap()
+        };
+        let catalog = Catalog {
+            account_id: "test".into(),
+            rows: vec![
+                row(Protocol::Wireguard, first),
+                row(Protocol::Wireguard, chosen),
+                row(Protocol::AmneziaWg, other_transport),
+            ],
+        };
+        let addresses = |preferred| {
+            candidates(&account, Protocol::Wireguard, &catalog, Some(preferred))
+                .unwrap()
+                .into_iter()
+                .map(|endpoint| endpoint.address)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(&addresses(chosen)[..2], &[chosen, first]);
+        assert_eq!(&addresses(other_transport)[..2], &[first, chosen]);
+    }
 }

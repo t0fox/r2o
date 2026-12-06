@@ -45,7 +45,10 @@ impl Fixture {
             Compression::fast(),
         ));
         let mut expanded = 0;
-        for (name, _) in FILES {
+        for (name, _) in REQUIRED_FILES
+            .into_iter()
+            .chain((sequence > 1).then_some(FLAGS_FILE))
+        {
             let bytes = if name == BINARY {
                 elf()
             } else {

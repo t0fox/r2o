@@ -146,6 +146,9 @@ fn warp_ui_assets_require_active_package_version_and_panel_host() {
     assert_eq!(status, 200);
     assert_eq!(content_type, "application/javascript; charset=utf-8");
     assert_eq!(body, "export class WarpPanel {}");
+    fs::write(temp.file("modules/warp/current/warp-flags.webp"), b"image").unwrap();
+    let (status, content_type, _) = request(&config, &raw.replace("warp.js", "warp-flags.webp"));
+    assert_eq!((status, content_type.as_str()), (200, "image/webp"));
     assert_eq!(
         request(&config, &raw.replace("warp-new", "warp-old")).0,
         404
@@ -268,6 +271,21 @@ fn warp_mutations_require_panel_host_and_same_origin_and_validate_requests() {
         400
     );
     assert_eq!(post("scan/not-a-protocol", &same, "", &config), 404);
+    assert_eq!(
+        request(&config, &game_get.replace("/games", "/devices")).0,
+        409
+    );
+    for (body, expected) in [
+        (r#"{"endpoint":"[2606:4700:100::a2]:2408"}"#, 409),
+        (r#"{"endpoint":"cloudflare.example:2408"}"#, 400),
+        (r#"{"endpoint":"162.159.192.1:2408","extra":true}"#, 400),
+    ] {
+        let headers = format!(
+            "{same}Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(post("connect/wireguard", &headers, body, &config), expected);
+    }
     assert_eq!(post("export", &same, "", &config), 404);
 }
 
