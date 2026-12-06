@@ -303,9 +303,41 @@ fn parse_address(text: &[u8], family: u8) -> Option<[u8; 16]> {
             }
             parts.next().is_none().then_some(address)
         }
-        6 => Some(text.parse::<Ipv6Addr>().ok()?.octets()),
+        6 => parse_kernel_ipv6(text.as_bytes()).or_else(|| {
+            text.parse::<Ipv6Addr>()
+                .ok()
+                .map(|address| address.octets())
+        }),
         _ => None,
     }
+}
+
+fn parse_kernel_ipv6(text: &[u8]) -> Option<[u8; 16]> {
+    // В procfs ядро печатает %pI6: восемь групп по четыре цифры.
+    let (prefixes, last) = text.split_last_chunk::<4>()?;
+    let prefixes = <&[u8; 35]>::try_from(prefixes).ok()?;
+    let mut address = [0; 16];
+    let (head, tail) = address.split_last_chunk_mut::<2>()?;
+    for (group, output) in prefixes
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .zip(head.as_chunks_mut::<2>().0)
+    {
+        let [a, b, c, d, b':'] = *group else {
+            return None;
+        };
+        *output = [hex_byte(a, b)?, hex_byte(c, d)?];
+    }
+    let [a, b, c, d] = *last;
+    *tail = [hex_byte(a, b)?, hex_byte(c, d)?];
+    Some(address)
+}
+
+fn hex_byte(high: u8, low: u8) -> Option<u8> {
+    let high = char::from(high).to_digit(16)? as u8;
+    let low = char::from(low).to_digit(16)? as u8;
+    Some((high << 4) | low)
 }
 
 fn parse_tcp_state(text: &[u8]) -> Option<u8> {
@@ -328,6 +360,37 @@ fn parse_tcp_state(text: &[u8]) -> Option<u8> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn полный_формат_ipv6_совпадает_со_стандартным_разбором() {
+        let standard = |text: &[u8]| {
+            std::str::from_utf8(text)
+                .ok()?
+                .parse::<Ipv6Addr>()
+                .ok()
+                .map(|address| address.octets())
+        };
+        let sample = *b"2001:0db8:fedc:ABCD:9876:AaBb:cCdD:EeFf";
+        assert_eq!(parse_kernel_ipv6(&sample), standard(&sample));
+        for index in 0..sample.len() {
+            for byte in u8::MIN..=u8::MAX {
+                let mut changed = sample;
+                changed[index] = byte;
+                assert_eq!(
+                    parse_address(&changed, 6),
+                    standard(&changed),
+                    "{changed:?}"
+                );
+            }
+        }
+        for text in [
+            "::",
+            "::ffff:192.0.2.1",
+            "2001:db8:abcd:9876:aaaa:bbbb:192.0.2.100",
+        ] {
+            assert_eq!(parse_address(text.as_bytes(), 6), standard(text.as_bytes()));
+        }
+    }
 
     const TCP4: &[u8] = b"ipv4 2 tcp 6 80 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=53000 dport=443 packets=4 bytes=280 src=198.51.100.1 dst=203.0.113.1 sport=443 dport=38000 packets=2 bytes=120 [ASSURED] mark=0 zone=5 use=2\n";
     const UDP6: &[u8] = b"ipv6 10 udp 17 20 src=2001:db8::1 dst=2001:db8::2 sport=53000 dport=443 zone-orig=7 packets=1 bytes=68 [UNREPLIED] src=2001:db8::2 dst=2001:db8:1::1 sport=443 dport=38000 packets=0 bytes=0 use=2\n";
