@@ -10098,6 +10098,76 @@ struct R2oFamilyRecoveryTask {
     mode: R2oFamilyRecoveryMode,
     queued_at: std::time::Instant,
     deadline: std::time::Instant,
+    live: Arc<R2oFamilyRecoveryLive>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Default)]
+enum R2oFamilyRecoveryPhase {
+    #[default]
+    Queued,
+    Control,
+    Candidate {
+        number: usize,
+        plan: [u8; 16],
+    },
+}
+
+#[cfg(unix)]
+struct R2oFamilyRecoveryLive {
+    queued_at: std::time::Instant,
+    phase: std::sync::Mutex<R2oFamilyRecoveryPhase>,
+}
+
+#[cfg(unix)]
+impl R2oFamilyRecoveryLive {
+    fn new(queued_at: std::time::Instant) -> Self {
+        Self {
+            queued_at,
+            phase: std::sync::Mutex::new(R2oFamilyRecoveryPhase::Queued),
+        }
+    }
+
+    fn update(&self, phase: R2oFamilyRecoveryPhase) {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
+    }
+
+    fn row(
+        &self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        now: std::time::Instant,
+        wall: Option<i64>,
+    ) -> serde_json::Value {
+        let stage = *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (phase, attempts, candidate) = match stage {
+            R2oFamilyRecoveryPhase::Queued => ("ожидает безопасного слота замера", 0, None),
+            R2oFamilyRecoveryPhase::Control => ("проверяем прямое соединение", 0, None),
+            R2oFamilyRecoveryPhase::Candidate { number, plan } => (
+                "проверяем семейный план",
+                number,
+                Some(format!("{:032x}", u128::from_be_bytes(plan))),
+            ),
+        };
+        let endpoint = target.endpoint.parse::<std::net::SocketAddr>().ok();
+        serde_json::json!({
+            "target": target.host,
+            "family": target.family,
+            "transport": r2o_discovery_transport(target),
+            "shape": target.shape,
+            "ip": endpoint.map(|endpoint| endpoint.ip().to_string()).unwrap_or_default(),
+            "port": endpoint.map(|endpoint| endpoint.port()).unwrap_or_default(),
+            "since": r2o_live_timestamp_at(self.queued_at, now, wall),
+            "phase": phase,
+            "attempts": attempts,
+            "candidate": candidate,
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -10246,7 +10316,7 @@ struct R2oFamilyRecoveryWorker {
     wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     confirm_mark: Option<u32>,
     cancel: Arc<AtomicBool>,
-    active: HashSet<r2o_controller::discovery::DiscoveryTarget>,
+    active: HashMap<r2o_controller::discovery::DiscoveryTarget, Arc<R2oFamilyRecoveryLive>>,
     worker_live: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -10271,7 +10341,7 @@ impl R2oFamilyRecoveryWorker {
             wake,
             confirm_mark,
             cancel: Arc::new(AtomicBool::new(false)),
-            active: HashSet::new(),
+            active: HashMap::new(),
             worker_live: Arc::new(AtomicUsize::new(0)),
             threads: Vec::new(),
         };
@@ -10383,7 +10453,7 @@ impl R2oFamilyRecoveryWorker {
         if candidates.is_empty()
             || self.cancel.load(Ordering::Relaxed)
             || self.active.len() >= R2O_FAMILY_RECOVERY_QUEUE + R2O_FAMILY_RECOVERY_WORKERS
-            || self.active.contains(&target)
+            || self.active.contains_key(&target)
         {
             return false;
         }
@@ -10396,7 +10466,8 @@ impl R2oFamilyRecoveryWorker {
             return false;
         }
         let queued_at = std::time::Instant::now();
-        self.active.insert(target.clone());
+        let live = Arc::new(R2oFamilyRecoveryLive::new(queued_at));
+        self.active.insert(target.clone(), Arc::clone(&live));
         pending.push_back(R2oFamilyRecoveryTask {
             target,
             candidates,
@@ -10406,6 +10477,7 @@ impl R2oFamilyRecoveryWorker {
             client_hello,
             mode,
             queued_at,
+            live,
             deadline: match mode {
                 R2oFamilyRecoveryMode::Discovery | R2oFamilyRecoveryMode::PlannedSilence => {
                     queued_at + R2O_FAMILY_RECOVERY_BUDGET
@@ -10449,6 +10521,25 @@ impl R2oFamilyRecoveryWorker {
 
     fn complete(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         self.active.remove(target);
+    }
+
+    fn append_live(&self, rows: &mut Vec<serde_json::Value>, now: std::time::Instant) {
+        let wall = r2o_wall_now_unix();
+        let mut active: Vec<_> = self.active.iter().collect();
+        active.sort_by_key(|(_, live)| live.queued_at);
+        for (target, live) in active {
+            let row = live.row(target, now, wall);
+            let same_target = rows.iter_mut().find(|entry| {
+                ["target", "family", "transport", "ip", "port"]
+                    .iter()
+                    .all(|&field| entry[field] == row[field])
+            });
+            match same_target {
+                Some(previous) if previous["completed_at"].is_string() => *previous = row,
+                Some(_) => (),
+                None => rows.push(row),
+            }
+        }
     }
 
     fn r2o_begin_shutdown(&mut self) {
@@ -11197,6 +11288,7 @@ fn r2o_family_recovery_run(
         }
     };
     if matches!(task.mode, R2oFamilyRecoveryMode::PlanNews(_)) {
+        task.live.update(R2oFamilyRecoveryPhase::Control);
         let baseline = r2o_discovery_trigger(&task.target, outcome.client_hello.as_deref(), None)
             .ok()
             .and_then(|trigger| {
@@ -11229,6 +11321,7 @@ fn r2o_family_recovery_run(
     }
 
     let rtc_before = if matches!(task.mode, R2oFamilyRecoveryMode::RtcRecheck(_)) {
+        task.live.update(R2oFamilyRecoveryPhase::Control);
         let Some(mark) = task
             .measure_mark
             .filter(|mark| *mark != 0 && task.confirm_mark.is_some_and(|confirm| confirm != *mark))
@@ -11306,6 +11399,7 @@ fn r2o_family_recovery_run(
     };
     let mut deferred = VecDeque::new();
     let mut candidates = task.candidates.into_iter().enumerate();
+    let mut attempts = 0;
     while let Some((index, candidate)) = candidates.next().or_else(|| {
         quick_left = 0;
         deferred.pop_front()
@@ -11320,6 +11414,11 @@ fn r2o_family_recovery_run(
             return outcome;
         }
         outcome.plan_id = candidate.plan_id;
+        attempts += 1;
+        task.live.update(R2oFamilyRecoveryPhase::Candidate {
+            number: attempts,
+            plan: candidate.plan_id,
+        });
         let trial_started = std::time::Instant::now();
         let short_http = quick_left > 0 && supports_short_http(&candidate);
         let budget = if rtc_transport != R2oRtcProbe::Disabled {
@@ -33639,10 +33738,13 @@ impl ControlClient {
                         });
                     if let (Some(catalog), Some(writer)) = (catalog_snapshot, live_writer.as_ref())
                     {
-                        let searches = discovery
+                        let mut searches = discovery
                             .as_ref()
                             .map(|(worker, _, _, _)| worker.r2o_live_searches(r2o_now))
                             .unwrap_or_default();
+                        if let Some(worker) = &family_recovery {
+                            worker.append_live(&mut searches, r2o_now);
+                        }
                         let status = measurement_gate.r2o_live_snapshot();
                         let measurements = serde_json::json!({
                             "shared": measurement_gate.r2o_is_dual_stack(),
@@ -35015,7 +35117,7 @@ impl ControlClient {
                             && let Some(target) = discovery_target
                             && let Some((discovery, catalog, _, mark)) = discovery.as_mut()
                             && let Some(worker) = family_recovery.as_mut()
-                            && !worker.active.contains(target)
+                            && !worker.active.contains_key(target)
                         {
                             let candidates =
                                 matching_saved_bootstrap_candidates(catalog, target, false);
@@ -36130,7 +36232,7 @@ impl ControlClient {
                             let family_queued = has_family_candidates
                                 && family_recovery
                                     .as_ref()
-                                    .is_some_and(|worker| !worker.active.contains(&target))
+                                    .is_some_and(|worker| !worker.active.contains_key(&target))
                                 && {
                                     let mark = discovery.as_ref().and_then(|(_, _, _, mark)| *mark);
                                     let snapshot = family_candidates
@@ -36168,7 +36270,7 @@ impl ControlClient {
                             } else if has_family_candidates
                                 && family_recovery
                                     .as_ref()
-                                    .is_some_and(|worker| worker.active.contains(&target))
+                                    .is_some_and(|worker| worker.active.contains_key(&target))
                             {
                                 println!(
                                     "проверка семейного плана для {} уже выполняется",
@@ -36237,7 +36339,7 @@ impl ControlClient {
                                     );
                                 } else if family_recovery
                                     .as_ref()
-                                    .is_some_and(|family| family.active.contains(&target))
+                                    .is_some_and(|family| family.active.contains_key(&target))
                                 {
                                     println!(
                                         "семейная проверка для {} уже выполняется",
@@ -36511,7 +36613,7 @@ impl ControlClient {
                                 );
                             } else if family_recovery
                                 .as_ref()
-                                .is_some_and(|family| family.active.contains(&target))
+                                .is_some_and(|family| family.active.contains_key(&target))
                             {
                                 println!("семейная проверка для {} уже выполняется", target.host);
                             } else if self.r2o_queue_tcp_suspect(
@@ -36564,7 +36666,7 @@ impl ControlClient {
                             && let Some((worker, catalog, _, mark)) = discovery.as_mut()
                             && let Some(family) = family_recovery.as_mut()
                             && !worker.is_active(&target)
-                            && !family.active.contains(&target)
+                            && !family.active.contains_key(&target)
                             && !r2o_controller::discovery::has_usable_binding(catalog, &target)
                         {
                             let candidates =
@@ -55401,7 +55503,15 @@ mod tests {
             (awaiting_capacity.clone(), false),
             (independent.clone(), false),
         ] {
-            assert!(worker.active.insert(target.clone()));
+            assert!(
+                worker
+                    .active
+                    .insert(
+                        target.clone(),
+                        Arc::new(super::R2oFamilyRecoveryLive::new(std::time::Instant::now())),
+                    )
+                    .is_none()
+            );
             worker
                 .outcome_sender
                 .send(R2oFamilyRecoveryOutcome {
@@ -55469,9 +55579,9 @@ mod tests {
         );
         assert_eq!(released, independent);
         assert!(early.is_some(), "независимый отказ ждёт ACK каталога");
-        assert!(worker.active.contains(&independent));
+        assert!(worker.active.contains_key(&independent));
         worker.complete(&independent);
-        assert!(!worker.active.contains(&independent));
+        assert!(!worker.active.contains_key(&independent));
         assert!(worker.try_ready_outcome(true, can_reclassify).is_none());
         assert_eq!(admission_attempts.get(), 1);
         let deferred: Vec<_> =
@@ -63905,6 +64015,7 @@ mod tests {
                 confirm_mark: None,
                 queued_at: now - super::R2O_FAMILY_RECOVERY_BUDGET,
                 deadline: now,
+                live: Arc::new(super::R2oFamilyRecoveryLive::new(now)),
             },
             &commands,
             &Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -63940,6 +64051,7 @@ mod tests {
                 confirm_mark: Some(0),
                 queued_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_FAMILY_RECOVERY_BUDGET,
+                live: Arc::new(super::R2oFamilyRecoveryLive::new(std::time::Instant::now())),
             },
             &commands,
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -65426,6 +65538,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn family_recovery_reports_live_queue_and_candidate() {
+        let started = std::time::Instant::now();
+        let target = DiscoveryTarget {
+            host: "edge.example".into(),
+            endpoint: "192.0.2.10:8443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let live = super::R2oFamilyRecoveryLive::new(started);
+        let queued = live.row(&target, started, Some(2_000));
+        assert_eq!(queued["phase"], "ожидает безопасного слота замера");
+        assert_eq!(queued["target"], "edge.example");
+        assert_eq!(queued["ip"], "192.0.2.10");
+        assert_eq!(queued["port"], 8443);
+        assert_eq!(queued["attempts"], 0);
+        assert!(queued["candidate"].is_null());
+
+        live.update(super::R2oFamilyRecoveryPhase::Control);
+        let control = live.row(&target, started, Some(2_000));
+        assert_eq!(control["phase"], "проверяем прямое соединение");
+
+        live.update(super::R2oFamilyRecoveryPhase::Candidate {
+            number: 2,
+            plan: [0xab; 16],
+        });
+        let candidate = live.row(&target, started, Some(2_000));
+        assert_eq!(candidate["phase"], "проверяем семейный план");
+        assert_eq!(candidate["attempts"], 2);
+        assert_eq!(candidate["candidate"], "abababababababababababababababab");
+        assert!(candidate.get("verified").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn family_recovery_tries_another_plan_after_silent_https() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use std::{
@@ -65569,6 +65716,7 @@ mod tests {
                 mode: super::R2oFamilyRecoveryMode::Discovery,
                 queued_at: started,
                 deadline: started + Duration::from_secs(3),
+                live: Arc::new(super::R2oFamilyRecoveryLive::new(started)),
             },
             &commands,
             &Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -65754,6 +65902,7 @@ mod tests {
                 confirm_mark: Some(0),
                 queued_at: started,
                 deadline,
+                live: Arc::new(super::R2oFamilyRecoveryLive::new(started)),
             },
             &commands,
             &Arc::new(AtomicBool::new(false)),
@@ -67141,6 +67290,7 @@ mod tests {
                 queued_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_FAMILY_RECOVERY_BUDGET,
                 client_hello: Some(snapshot),
+                live: Arc::new(super::R2oFamilyRecoveryLive::new(std::time::Instant::now())),
             },
             &commands,
             &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
