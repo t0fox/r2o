@@ -129,12 +129,12 @@ impl Account {
                 "tunnel_type": "masque",
                 "name": "R2O"
             }))
-            .map_err(api_error)?
+            .map_err(|error| api_error("подключение MASQUE", error))?
             .body_mut()
             .with_config()
             .limit(MAX_RESPONSE)
             .read_json::<Enrollment>()
-            .map_err(api_error)?;
+            .map_err(|error| api_error("чтение параметров MASQUE", error))?;
         stored.assigned = Some(reply.assigned()?);
         stored.save(dir)
     }
@@ -297,12 +297,12 @@ fn create_device(api: &ureq::Agent) -> io::Result<StoredAccount> {
             "tunnel_type": "wireguard",
             "locale": "en_US"
         }))
-        .map_err(api_error)?
+        .map_err(|error| api_error("создание устройства", error))?
         .body_mut()
         .with_config()
         .limit(MAX_RESPONSE)
         .read_json::<Identity>()
-        .map_err(api_error)?;
+        .map_err(|error| api_error("чтение регистрации устройства", error))?;
     validate_identity(&identity.id, &identity.token)?;
     Ok(StoredAccount {
         id: identity.id,
@@ -321,7 +321,7 @@ fn revoke(dir: &Path, id: &str, token: &Token) -> io::Result<()> {
         .call()
     {
         Ok(_) | Err(ureq::Error::StatusCode(404)) => state::remove(&dir.join(ACCOUNT_FILE)),
-        Err(error) => Err(api_error(error)),
+        Err(error) => Err(api_error("удаление устройства", error)),
     }
 }
 
@@ -386,13 +386,36 @@ fn api() -> ureq::Agent {
     )
 }
 
-fn api_error(error: ureq::Error) -> io::Error {
-    let description = match error {
-        ureq::Error::StatusCode(status) => format!("API регистрации MASQUE вернул HTTP {status}"),
-        ureq::Error::Timeout(_) => "истекло время обращения к API регистрации MASQUE".into(),
-        _ => "ошибка обмена с API регистрации MASQUE".into(),
+fn api_error(stage: &str, error: ureq::Error) -> io::Error {
+    let (kind, description) = match error {
+        ureq::Error::StatusCode(status) => (io::ErrorKind::Other, format!("ответ HTTP {status}")),
+        ureq::Error::Timeout(_) => (io::ErrorKind::TimedOut, "истекло время ожидания".into()),
+        ureq::Error::HostNotFound => (
+            io::ErrorKind::NotFound,
+            "DNS не вернул адрес сервера".into(),
+        ),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+            (io::ErrorKind::InvalidData, "ошибка TLS".into())
+        }
+        ureq::Error::Io(error) => (
+            error.kind(),
+            format!("ошибка ввода-вывода ({})", error.kind()),
+        ),
+        ureq::Error::Json(error) if error.is_io() => (
+            io::ErrorKind::UnexpectedEof,
+            "не удалось прочитать тело ответа".into(),
+        ),
+        ureq::Error::Json(_) => (io::ErrorKind::InvalidData, "некорректный ответ JSON".into()),
+        ureq::Error::Protocol(_) => (io::ErrorKind::InvalidData, "некорректный обмен HTTP".into()),
+        ureq::Error::BodyExceedsLimit(_) => {
+            (io::ErrorKind::InvalidData, "ответ превышает лимит".into())
+        }
+        _ => (io::ErrorKind::Other, "ошибка обмена".into()),
     };
-    io::Error::other(description)
+    io::Error::new(
+        kind,
+        format!("API регистрации MASQUE ({stage}): {description}"),
+    )
 }
 
 #[cfg(test)]
@@ -419,6 +442,20 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_error_reports_stage_without_response_data() {
+        let error = api_error(
+            "создание устройства",
+            ureq::Error::Io(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "private-response-value",
+            )),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(error.to_string().contains("создание устройства"));
+        assert!(!error.to_string().contains("private-response-value"));
+    }
 
     #[test]
     fn usque_export_uses_sec1_and_preserves_pinned_key() {
