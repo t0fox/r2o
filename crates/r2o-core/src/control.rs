@@ -1364,14 +1364,19 @@ pub fn decode_arm_shape(frame: &Frame) -> Result<ArmShapeCommand, &'static str> 
 }
 
 pub fn encode_frame(kind: u16, body: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let length = body.len().checked_add(2).ok_or("кадр слишком длинный")?;
-    if length > FRAME_MAX {
+    let mut frame = start_frame(kind, body.len())?;
+    frame.extend_from_slice(body);
+    Ok(frame)
+}
+
+fn start_frame(kind: u16, body_len: usize) -> Result<Vec<u8>, &'static str> {
+    if body_len > FRAME_MAX - 2 {
         return Err("кадр слишком длинный");
     }
+    let length = body_len + 2;
     let mut frame = Vec::with_capacity(length + 4);
     frame.extend_from_slice(&(length as u32).to_be_bytes());
     frame.extend_from_slice(&kind.to_be_bytes());
-    frame.extend_from_slice(body);
     Ok(frame)
 }
 
@@ -1796,18 +1801,16 @@ pub fn encode_set_name(
     if !matches!(family, 4 | 6) {
         return Err("семейство должно быть 4 или 6");
     }
-    // C `send_name_plan` не проверяет shape вовсе и пишет любой байт
-    // (`link.c:591`); совместимость формы и плана решает датапат.
-    let mut body = Vec::with_capacity(3 + name.len() + plan_records.len());
-    body.push(name.len() as u8);
-    body.extend_from_slice(name.as_bytes());
-    body.extend_from_slice(&[shape, family]);
-    body.extend_from_slice(plan_records);
-    encode_frame(COMMAND_SET_NAME, &body)
+    // Совместимость формы и плана проверяет datapath.
+    let mut frame = start_frame(COMMAND_SET_NAME, 3 + name.len() + plan_records.len())?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[shape, family]);
+    frame.extend_from_slice(plan_records);
+    Ok(frame)
 }
 
-/// Transport 6/17, спорт 0 — SET_NAME,
-/// иначе SET_NAME_PROBE.
+/// При нулевом порте источника формирует SET_NAME, иначе SET_NAME_PROBE.
 pub fn encode_set_name_family(
     name: &str,
     transport: u8,
@@ -1817,7 +1820,7 @@ pub fn encode_set_name_family(
     plan_records: &[u8],
     trial_id: [u8; 16],
 ) -> Result<Vec<u8>, &'static str> {
-    // C `send_name_plan` проверяет транспорт, хотя на проводе его нет.
+    // Проверяем транспорт запроса. В кадре передаётся форма привязки.
     if !matches!(transport, 6 | 17) {
         return Err("транспорт должен быть 6 (TCP) или 17 (UDP)");
     }
@@ -1835,22 +1838,22 @@ pub fn encode_set_name_bound(
     plan_records: &[u8],
     trial_id: [u8; 16],
 ) -> Result<Vec<u8>, &'static str> {
-    // C `d2k_link_set_name_bound` проверяет только наличие token (в Rust он
-    // всегда присутствует) и не ограничивает shape/trial; кадр —
-    // name_len+name+shape+family+план+16-байтный token.
     if name.is_empty() || name.len() > u8::MAX as usize {
         return Err("имя должно занимать от 1 до 255 байт");
     }
     if !matches!(family, 4 | 6) {
         return Err("семейство должно быть 4 или 6");
     }
-    let mut body = Vec::with_capacity(3 + name.len() + plan_records.len() + trial_id.len());
-    body.push(name.len() as u8);
-    body.extend_from_slice(name.as_bytes());
-    body.extend_from_slice(&[shape, family]);
-    body.extend_from_slice(plan_records);
-    body.extend_from_slice(&trial_id);
-    encode_frame(COMMAND_SET_NAME_BOUND, &body)
+    let mut frame = start_frame(
+        COMMAND_SET_NAME_BOUND,
+        3 + name.len() + plan_records.len() + trial_id.len(),
+    )?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[shape, family]);
+    frame.extend_from_slice(plan_records);
+    frame.extend_from_slice(&trial_id);
+    Ok(frame)
 }
 
 /// Ключ сетевой цели: семейство, канонический адрес, форма, серверный порт.
@@ -1922,10 +1925,11 @@ pub fn encode_set_endpoint(
     shape: u8,
     plan_records: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    let mut body = Vec::with_capacity(ENDPOINT_KEY_LEN + plan_records.len());
-    body.extend_from_slice(&endpoint_key(endpoint, shape)?);
-    body.extend_from_slice(plan_records);
-    encode_frame(COMMAND_SET_ENDPOINT, &body)
+    let key = endpoint_key(endpoint, shape)?;
+    let mut frame = start_frame(COMMAND_SET_ENDPOINT, key.len() + plan_records.len())?;
+    frame.extend_from_slice(&key);
+    frame.extend_from_slice(plan_records);
+    Ok(frame)
 }
 
 pub fn encode_delete_endpoint(endpoint: SocketAddr, shape: u8) -> Result<Vec<u8>, &'static str> {
@@ -1941,11 +1945,15 @@ pub fn encode_set_endpoint_bound(
     if token == [0; 16] {
         return Err("подтверждаемая UDP-привязка требует ненулевой токен");
     }
-    let mut body = Vec::with_capacity(ENDPOINT_KEY_LEN + plan_records.len() + token.len());
-    body.extend_from_slice(&endpoint_key(endpoint, shape)?);
-    body.extend_from_slice(plan_records);
-    body.extend_from_slice(&token);
-    encode_frame(COMMAND_SET_ENDPOINT_BOUND, &body)
+    let key = endpoint_key(endpoint, shape)?;
+    let mut frame = start_frame(
+        COMMAND_SET_ENDPOINT_BOUND,
+        key.len() + plan_records.len() + token.len(),
+    )?;
+    frame.extend_from_slice(&key);
+    frame.extend_from_slice(plan_records);
+    frame.extend_from_slice(&token);
+    Ok(frame)
 }
 
 /// Закрепляем измеренную форму DNS/UDP за точным endpoint.
@@ -1973,12 +1981,15 @@ pub fn encode_set_dns_endpoint_for_transport(
     {
         return Err("DNS endpoint требует измеренную длину запроса и ненулевой токен");
     }
-    let mut body = Vec::with_capacity(ENDPOINT_KEY_LEN + 2 + plan_records.len() + token.len());
-    body.extend_from_slice(&key);
-    body.extend_from_slice(&query_len.to_be_bytes());
-    body.extend_from_slice(plan_records);
-    body.extend_from_slice(&token);
-    encode_frame(COMMAND_SET_DNS_ENDPOINT, &body)
+    let mut frame = start_frame(
+        COMMAND_SET_DNS_ENDPOINT,
+        key.len() + 2 + plan_records.len() + token.len(),
+    )?;
+    frame.extend_from_slice(&key);
+    frame.extend_from_slice(&query_len.to_be_bytes());
+    frame.extend_from_slice(plan_records);
+    frame.extend_from_slice(&token);
+    Ok(frame)
 }
 
 pub fn encode_set_addr(
@@ -1986,50 +1997,40 @@ pub fn encode_set_addr(
     shape: u8,
     plan_records: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
-    // C `d2k_link_set_addr_family` проверяет только форму; совместимость
-    // плана с формой решает датапат.
-    if !valid_addr_shape(shape) {
-        return Err("адресная привязка требует поддерживаемую форму");
-    }
-    let mut body = Vec::with_capacity(18 + plan_records.len());
-    match address {
-        IpAddr::V4(address) => {
-            body.push(4);
-            body.extend_from_slice(&address.octets());
-            body.extend_from_slice(&[0; 12]);
-        }
-        IpAddr::V6(address) => {
-            body.push(6);
-            body.extend_from_slice(&address.octets());
-        }
-    }
-    body.push(shape);
-    body.extend_from_slice(plan_records);
-    encode_frame(COMMAND_SET_ADDR, &body)
+    encode_addr(COMMAND_SET_ADDR, address, shape, plan_records)
 }
 
 pub fn encode_delete_addr(address: IpAddr, shape: u8) -> Result<Vec<u8>, &'static str> {
+    encode_addr(COMMAND_DEL_ADDR, address, shape, &[])
+}
+
+fn encode_addr(
+    command: u16,
+    address: IpAddr,
+    shape: u8,
+    plan_records: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     if !valid_addr_shape(shape) {
         return Err("адресная привязка требует поддерживаемую форму");
     }
-    let mut body = Vec::with_capacity(18);
+    let mut frame = start_frame(command, 18 + plan_records.len())?;
     match address {
         IpAddr::V4(address) => {
-            body.push(4);
-            body.extend_from_slice(&address.octets());
-            body.extend_from_slice(&[0; 12]);
+            frame.push(4);
+            frame.extend_from_slice(&address.octets());
+            frame.extend_from_slice(&[0; 12]);
         }
         IpAddr::V6(address) => {
-            body.push(6);
-            body.extend_from_slice(&address.octets());
+            frame.push(6);
+            frame.extend_from_slice(&address.octets());
         }
     }
-    body.push(shape);
-    encode_frame(COMMAND_DEL_ADDR, &body)
+    frame.push(shape);
+    frame.extend_from_slice(plan_records);
+    Ok(frame)
 }
 
 fn valid_addr_shape(shape: u8) -> bool {
-    // C `addr_shape_ok`: 1/2/3/5/6 и TCP-контекст 8..13.
     matches!(
         shape,
         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_QUIC | SHAPE_VOICE | SHAPE_ECH_TCP
@@ -2054,12 +2055,12 @@ pub fn encode_set_suffix(
     {
         return Err("суффикс требует поддерживаемые форму, семейство и план");
     }
-    let mut body = Vec::with_capacity(3 + suffix.len() + plan_records.len());
-    body.push(suffix.len() as u8);
-    body.extend_from_slice(suffix.as_bytes());
-    body.extend_from_slice(&[shape, family]);
-    body.extend_from_slice(plan_records);
-    encode_frame(COMMAND_SET_SUFFIX, &body)
+    let mut frame = start_frame(COMMAND_SET_SUFFIX, 3 + suffix.len() + plan_records.len())?;
+    frame.push(suffix.len() as u8);
+    frame.extend_from_slice(suffix.as_bytes());
+    frame.extend_from_slice(&[shape, family]);
+    frame.extend_from_slice(plan_records);
+    Ok(frame)
 }
 
 pub fn encode_delete_suffix(
@@ -2102,11 +2103,11 @@ fn encode_domain_area_key(
     if !valid_domain_area_context(transport, shape, family) {
         return Err("область требует поддерживаемые транспорт, форму и семейство");
     }
-    let mut body = Vec::with_capacity(4 + name.len());
-    body.push(name.len() as u8);
-    body.extend_from_slice(name.as_bytes());
-    body.extend_from_slice(&[transport, shape, family]);
-    encode_frame(command, &body)
+    let mut frame = start_frame(command, 4 + name.len())?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[transport, shape, family]);
+    Ok(frame)
 }
 
 fn valid_domain_area_context(transport: u8, shape: u8, family: u8) -> bool {
@@ -2198,17 +2199,16 @@ pub fn encode_set_addr_probe(
     trial_id: [u8; 16],
 ) -> Result<Vec<u8>, &'static str> {
     let flow = addr_probe_flow(source, destination, 17)?;
-    // C `d2k_link_set_addr_probe_family` не сверяет план с формой.
     if lease_ms == 0 || lease_ms > ADDR_PROBE_LEASE_MAX_MS || trial_id.iter().all(|byte| *byte == 0)
     {
         return Err("временная QUIC-привязка имеет недопустимые параметры");
     }
-    let mut body = Vec::with_capacity(KEY_LEN + 20 + plan_records.len());
-    body.extend_from_slice(&flow);
-    body.extend_from_slice(&trial_id);
-    body.extend_from_slice(&lease_ms.to_be_bytes());
-    body.extend_from_slice(plan_records);
-    encode_frame(COMMAND_SET_ADDR_PROBE, &body)
+    let mut frame = start_frame(COMMAND_SET_ADDR_PROBE, KEY_LEN + 20 + plan_records.len())?;
+    frame.extend_from_slice(&flow);
+    frame.extend_from_slice(&trial_id);
+    frame.extend_from_slice(&lease_ms.to_be_bytes());
+    frame.extend_from_slice(plan_records);
+    Ok(frame)
 }
 
 pub fn encode_delete_addr_probe(
@@ -2498,14 +2498,17 @@ pub fn encode_set_name_probe(
     if !matches!(family, 4 | 6) || source_port == 0 {
         return Err("временная TCP-проба требует IP family и ненулевой source port");
     }
-    let mut body = Vec::with_capacity(5 + name.len() + plan_records.len() + trial_id.len());
-    body.push(name.len() as u8);
-    body.extend_from_slice(name.as_bytes());
-    body.extend_from_slice(&[shape, family]);
-    body.extend_from_slice(&source_port.to_be_bytes());
-    body.extend_from_slice(plan_records);
-    body.extend_from_slice(&trial_id);
-    encode_frame(COMMAND_SET_NAME_PROBE, &body)
+    let mut frame = start_frame(
+        COMMAND_SET_NAME_PROBE,
+        5 + name.len() + plan_records.len() + trial_id.len(),
+    )?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[shape, family]);
+    frame.extend_from_slice(&source_port.to_be_bytes());
+    frame.extend_from_slice(plan_records);
+    frame.extend_from_slice(&trial_id);
+    Ok(frame)
 }
 
 pub fn encode_delete_name(
@@ -2522,11 +2525,11 @@ pub fn encode_delete_name(
     if !matches!(family, 4 | 6) || !matches!(transport, 6 | 17) || shape == 0 {
         return Err("привязка требует поддерживаемые транспорт, форму и семейство");
     }
-    let mut body = Vec::with_capacity(4 + name.len());
-    body.push(name.len() as u8);
-    body.extend_from_slice(name.as_bytes());
-    body.extend_from_slice(&[transport, shape, family]);
-    encode_frame(COMMAND_DEL_NAME, &body)
+    let mut frame = start_frame(COMMAND_DEL_NAME, 4 + name.len())?;
+    frame.push(name.len() as u8);
+    frame.extend_from_slice(name.as_bytes());
+    frame.extend_from_slice(&[transport, shape, family]);
+    Ok(frame)
 }
 
 pub fn encode_delete_name_bound(

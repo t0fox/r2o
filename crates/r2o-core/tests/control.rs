@@ -48,6 +48,40 @@ fn r2o_quic_plan_records() -> Vec<u8> {
 }
 
 #[test]
+fn кодировщики_привязок_соблюдают_точный_предел_кадра() {
+    use r2o_core::control::{COMMAND_SET_ENDPOINT, FRAME_MAX, encode_set_endpoint};
+
+    type Encoder = fn(&[u8]) -> Result<Vec<u8>, &'static str>;
+    let cases: [(u16, usize, Encoder); 5] = [
+        (COMMAND_SET_NAME, 4, |plan| {
+            encode_set_name("x", SHAPE_MODERN, 4, plan)
+        }),
+        (COMMAND_SET_ADDR, 18, |plan| {
+            encode_set_addr("192.0.2.1".parse().unwrap(), SHAPE_MODERN, plan)
+        }),
+        (COMMAND_SET_ENDPOINT, 20, |plan| {
+            encode_set_endpoint("[2001:db8::1]:443".parse().unwrap(), SHAPE_MODERN, plan)
+        }),
+        (COMMAND_SET_NAME_BOUND, 20, |plan| {
+            encode_set_name_bound("x", SHAPE_MODERN, 4, plan, [42; 16])
+        }),
+        (COMMAND_SET_NAME_PROBE, 22, |plan| {
+            encode_set_name_probe("x", SHAPE_MODERN, 4, 49152, plan, [42; 16])
+        }),
+    ];
+    for (command, overhead, encode) in cases {
+        let limit = FRAME_MAX - 2 - overhead;
+        let records = vec![0x31; limit + 1];
+        let wire = encode(&records[..limit]).unwrap();
+        assert_eq!(wire.len(), FRAME_MAX + 4);
+        let frame = read_frame(&mut wire.as_slice()).unwrap();
+        assert_eq!(frame.kind, command);
+        assert_eq!(frame.body.len(), FRAME_MAX - 2);
+        assert_eq!(encode(&records), Err("кадр слишком длинный"));
+    }
+}
+
+#[test]
 fn control_frames_match_donor_wire_decoding() {
     let mut output = Vec::new();
     for line in include_str!("fixtures/control_events.hex").lines() {
