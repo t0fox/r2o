@@ -16,6 +16,7 @@ use super::{
 
 pub(super) const SETTINGS_PATH: &str = "/api/telegram/cf-proxy";
 pub(super) const CHECK_PATH: &str = "/api/telegram/cf-proxy/check";
+pub(super) const APPLY_SETTINGS_ACTION: &str = "telegram-cf-proxy-apply";
 const MODE_KEY: &[u8] = b"TG_CF_PROXY_MODE";
 const DOMAINS_KEY: &[u8] = b"TG_CF_DOMAIN";
 const LEGACY_KEY: &[u8] = b"TG_DEFAULT_DOMAINS";
@@ -162,7 +163,7 @@ pub(super) fn handle(config: &Config, request: &Request<'_>) -> Response {
         );
     };
     let mut command = Command::new(&config.service_path);
-    command.arg("telegram-cf-proxy-apply");
+    command.arg(APPLY_SETTINGS_ACTION);
     match start_action_command_with_setup(
         config,
         command,

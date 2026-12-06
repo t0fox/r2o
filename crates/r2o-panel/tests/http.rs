@@ -1311,6 +1311,57 @@ fn worker_domains_are_normalized_and_saved_without_losing_other_config() {
     assert!(saved.contains("TG_CF_WORKER_DOMAIN=new.workers.dev\n"));
 }
 
+#[cfg(unix)]
+#[test]
+fn removing_last_worker_restarts_proxy_with_explicit_empty_list() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.config_path = temp.file("config");
+    config.service_path = temp.file("service.sh");
+    config.control_enabled = true;
+    fs::write(&config.config_path, "TG_CF_WORKER_DOMAIN=old.example\n").unwrap();
+    fs::write(
+        &config.service_path,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = telegram-cf-proxy-apply ] && grep -qx 'TG_CF_WORKER_DOMAIN=' '{}'\n",
+            config.config_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&config.service_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(
+        proxy_post(&config, "/api/telegram/workers", r#"{"domains":[]}"#).status,
+        202
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (_, _, body) = request(
+            &config,
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let status: Value = serde_json::from_str(&body).unwrap();
+        let state = &status["snapshot"]["control_state"];
+        if state != "running" {
+            assert_eq!(state, "done");
+            break;
+        }
+        assert!(Instant::now() < deadline, "прокси не применил настройки");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let (_, _, body) = request(
+        &config,
+        "GET /api/telegram/workers HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["domains"],
+        serde_json::json!([])
+    );
+}
+
 #[test]
 fn status_accepts_only_complete_telegram_diagnostics() {
     let temp = TempDir::new();

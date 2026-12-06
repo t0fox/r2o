@@ -76,6 +76,8 @@ LM_PID=$RUN/r2o-log-maintenance.pid
 META_DNS_PID=$RUN/meta-dns-scheduler.pid
 # shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
 [ ! -r "$CONF" ] || . "$CONF"
+# Пустой список перекрывает старое окружение, а прокси принимает только корректные домены.
+[ -n "${TG_CF_WORKER_DOMAIN:-}" ] || unset TG_CF_WORKER_DOMAIN
 # Явно пустой R2O_GATE отключает исключение из перехвата.
 R2O_GATE=${R2O_GATE-${D2K_GATE:-}}
 R2O_RAW_DISCOVERY=${R2O_RAW_DISCOVERY:-1}

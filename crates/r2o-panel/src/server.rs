@@ -2641,7 +2641,7 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
     let config_path = config.config_path.clone();
     let service_missing = config.service_path.as_os_str().is_empty();
     let mut command = Command::new(config.service_path.clone());
-    command.arg("telegram-restart");
+    command.arg(telegram_proxy::APPLY_SETTINGS_ACTION);
     match start_action_command_with_setup(
         config,
         command,
@@ -2657,7 +2657,7 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
     ) {
         Ok(()) => json_response(
             202,
-            &json!({"ok":true,"message":"Настройки сохранены, C11 перезапускается"}),
+            &json!({"ok":true,"message":"Настройки сохранены. Обновляется локальный прокси."}),
         ),
         Err(ActionError::Busy) => json_response(
             409,
@@ -2665,7 +2665,7 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
         ),
         Err(ActionError::Start) => json_response(
             500,
-            &json!({"ok":false,"message":"Настройки сохранены, но C11 не удалось перезапустить"}),
+            &json!({"ok":false,"message":"Настройки сохранены, но прокси не удалось перезапустить"}),
         ),
         Err(ActionError::ConfigWrite) => json_response(
             500,
@@ -2877,19 +2877,18 @@ fn write_worker_config(path: &Path, domains: &[String]) -> std::io::Result<()> {
             source.len()
         };
     }
-    if !domains.is_empty() {
-        if !output.is_empty() && !output.ends_with(b"\n") {
-            output.push(b'\n');
-        }
-        output.extend_from_slice(b"TG_CF_WORKER_DOMAIN=");
-        for (index, domain) in domains.iter().enumerate() {
-            if index != 0 {
-                output.push(b',');
-            }
-            output.extend_from_slice(domain.as_bytes());
-        }
+    // Пустая настройка перекрывает домены, унаследованные от предыдущего запуска.
+    if !output.is_empty() && !output.ends_with(b"\n") {
         output.push(b'\n');
     }
+    output.extend_from_slice(b"TG_CF_WORKER_DOMAIN=");
+    for (index, domain) in domains.iter().enumerate() {
+        if index != 0 {
+            output.push(b',');
+        }
+        output.extend_from_slice(domain.as_bytes());
+    }
+    output.push(b'\n');
     r2o_write_config_atomically(path, &output, &metadata, "workers")
 }
 
