@@ -30,6 +30,8 @@ const CATALOG_TTL: u64 = 7 * 24 * 60 * 60;
 const MAX_CATALOG: u64 = 128 * 1024;
 const WG_PORTS: [u16; 4] = [2408, 500, 1701, 4500];
 const WG_ALTERNATE_PORT: u16 = 854;
+const WG_ANYCAST_PORT: u16 = 8854;
+const WG_ANYCAST_V4: [Ipv4Addr; 2] = [Ipv4Addr::new(8, 6, 112, 0), Ipv4Addr::new(8, 47, 69, 0)];
 const WG_NETWORKS_V4: [[u8; 3]; 15] = [
     [8, 6, 112],
     [8, 47, 69],
@@ -461,6 +463,11 @@ fn wireguard_candidates(ipv6: bool, mut push: impl FnMut(SocketAddr)) -> io::Res
             }
         }
     }
+    for port in [WG_ANYCAST_PORT, WG_PORTS[0], WG_ALTERNATE_PORT] {
+        for address in WG_ANYCAST_V4 {
+            push((address, port).into());
+        }
+    }
     for port in [WG_ALTERNATE_PORT, WG_PORTS[1], WG_PORTS[2], WG_PORTS[3]] {
         for [a, b, c] in WG_NETWORKS_V4.into_iter().take(4) {
             push((Ipv4Addr::new(a, b, c, 1), port).into());
@@ -489,7 +496,8 @@ pub(crate) fn validate_endpoint(protocol: Protocol, address: SocketAddr) -> io::
         IpAddr::V4(ip) if masque => matches!(ip.octets(), [162, 159, 198 | 199, 1..=254]),
         IpAddr::V4(ip) => {
             let [a, b, c, host] = ip.octets();
-            (1..=254).contains(&host) && WG_NETWORKS_V4.contains(&[a, b, c])
+            WG_ANYCAST_V4.contains(&ip)
+                || ((1..=254).contains(&host) && WG_NETWORKS_V4.contains(&[a, b, c]))
         }
         IpAddr::V6(ip) if protocol == Protocol::MasqueH3 => matches!(
             ip.segments(),
@@ -505,7 +513,7 @@ pub(crate) fn validate_endpoint(protocol: Protocol, address: SocketAddr) -> io::
     let allowed_port = if masque {
         MASQUE_PORTS.contains(&port)
     } else {
-        WG_PORTS.contains(&port) || port == WG_ALTERNATE_PORT
+        WG_PORTS.contains(&port) || matches!(port, WG_ALTERNATE_PORT | WG_ANYCAST_PORT)
     };
     if !allowed_ip || !allowed_port {
         return Err(invalid("endpoint находится вне диапазонов Cloudflare WARP"));
@@ -690,6 +698,11 @@ mod tests {
         assert!(addresses("8.6.112.1:2408"));
         assert!(addresses("188.114.96.1:854"));
         assert!(addresses("188.114.99.1:2408"));
+        assert!(addresses("8.6.112.0:8854"));
+        assert!(addresses("8.47.69.0:8854"));
+        assert!(
+            validate_endpoint(Protocol::AmneziaWg, "188.114.96.0:8854".parse().unwrap()).is_err()
+        );
         assert!(
             validate_endpoint(Protocol::Wireguard, "188.114.100.1:2408".parse().unwrap()).is_err()
         );
