@@ -199,16 +199,12 @@ impl MetaNetwork for DirectMetaNetwork {
     }
 
     fn allows_family_fallback(&self, host: &str) -> bool {
-        // Соседний адрес имеет смысл для известного сервиса или после получения
-        // адреса этого имени в префиксах Meta из DNS.
         self.family_fallback_hosts.contains(host)
             || self
-                .candidates
+                .cert_names
                 .lock()
-                .expect("поток Meta DNS")
-                .range((host.to_owned(), IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))..)
-                .next()
-                .is_some_and(|((candidate, _), _)| candidate == host)
+                .expect("поток Meta TLS")
+                .contains(host)
     }
 
     fn resolve<'a>(&'a self) -> NetFuture<'a, Result<DnsAnswers, String>> {
@@ -3297,30 +3293,152 @@ esac
         let _ = std::fs::remove_dir_all(paths.r2o_dir);
     }
 
-    #[test]
-    fn резерв_семейства_требует_своих_dns_адресов_или_известного_имени() {
-        let new_name = "edge.cache.whatsapp.net";
-        let established = "edge.service.whatsapp.net";
-        let known_candidate = "edge.new.whatsapp.net";
-        let mut network = DirectMetaNetwork::new(None);
-        network
-            .hosts
-            .extend([new_name, established, known_candidate].map(str::to_owned));
-        let mut knowledge = Knowledge::default();
-        knowledge.add_host(new_name, "meta-whatsapp", 0);
-        knowledge.add_host(new_name, "tls-sni", 20);
-        knowledge.add_host(established, "certificate", 0);
-        network.seed_knowledge(&knowledge);
-        network.candidates.get_mut().unwrap().insert(
-            (known_candidate.into(), "2a03:2880::1".parse().unwrap()),
-            "системный DNS".into(),
-        );
+    #[tokio::test]
+    async fn family_fallback_requires_https_evidence_and_keeps_previous_pin_on_failure() {
+        struct WithDnsAnswers {
+            direct: DirectMetaNetwork,
+            answers: DnsAnswers,
+            probes: Mutex<Vec<(String, IpAddr)>>,
+        }
 
-        assert!(network.includes_host(new_name));
-        assert!(!network.allows_family_fallback(new_name));
-        assert!(network.allows_family_fallback(established));
-        assert!(network.allows_family_fallback(known_candidate));
-        assert!(network.allows_family_fallback("web.whatsapp.com"));
+        impl MetaNetwork for WithDnsAnswers {
+            fn includes_host(&self, host: &str) -> bool {
+                self.direct.includes_host(host)
+            }
+
+            fn ordered_hosts(&self) -> Vec<String> {
+                self.direct.ordered_hosts()
+            }
+
+            fn allows_family_fallback(&self, host: &str) -> bool {
+                self.direct.allows_family_fallback(host)
+            }
+
+            fn resolve<'a>(&'a self) -> NetFuture<'a, Result<DnsAnswers, String>> {
+                Box::pin(async move { Ok(self.answers.clone()) })
+            }
+
+            fn verify<'a>(&'a self, host: &'a str, address: IpAddr) -> NetFuture<'a, bool> {
+                let pair = (host.to_owned(), address);
+                self.probes.lock().unwrap().push(pair.clone());
+                self.direct
+                    .checks
+                    .lock()
+                    .unwrap()
+                    .entry(pair)
+                    .or_insert_with(|| Err("TLS: certificate not valid for name".into()));
+                self.direct.verify(host, address)
+            }
+        }
+
+        let paths = paths("family-fallback-https-evidence");
+        let dns_hosts = [
+            ("b.ns.whatsapp.net", "dns"),
+            ("c.ns.whatsapp.net", "meta-whatsapp"),
+        ];
+        let https_hosts = [
+            ("static.whatsapp.net", "bootstrap"),
+            ("tls.edge.whatsapp.net", "tls-sni"),
+            ("quic.edge.whatsapp.net", "quic-sni"),
+            ("cert.edge.whatsapp.net", "certificate"),
+            ("new-cert.edge.whatsapp.net", "dns"),
+        ];
+        let donor = "web.whatsapp.com";
+        let saved_host = "saved.edge.whatsapp.net";
+        let borrowed: IpAddr = "57.144.245.32".parse().unwrap();
+        let own_dns: IpAddr = "157.240.0.60".parse().unwrap();
+        let saved: IpAddr = "157.240.0.62".parse().unwrap();
+        let mut knowledge = Knowledge::default();
+        let mut answers = BTreeMap::from([(donor.to_owned(), vec![borrowed])]);
+        for (host, source) in dns_hosts.into_iter().chain(https_hosts) {
+            knowledge.add_host(host, source, 0);
+        }
+        for (host, _) in dns_hosts {
+            answers.insert(host.to_owned(), vec![own_dns]);
+        }
+        knowledge.add_host(saved_host, "dns", 0);
+        knowledge
+            .hosts
+            .get_mut(saved_host)
+            .unwrap()
+            .addresses
+            .push(Address {
+                ip: saved,
+                asn: None,
+                resolver: "системный DNS".into(),
+                checked_at: 21,
+                verified_at: 20,
+                result: "TLS: тайм-аут".into(),
+                pinned: true,
+            });
+        let mut direct = DirectMetaNetwork::new(None);
+        direct.hosts = answers
+            .keys()
+            .cloned()
+            .chain(https_hosts.map(|(host, _)| host.to_owned()))
+            .chain([saved_host.to_owned()])
+            .collect();
+        direct.seed_knowledge(&knowledge);
+        direct
+            .cert_names
+            .get_mut()
+            .unwrap()
+            .insert("new-cert.edge.whatsapp.net".into());
+        for (host, ips) in &answers {
+            for ip in ips {
+                direct
+                    .candidates
+                    .get_mut()
+                    .unwrap()
+                    .insert((host.clone(), *ip), "системный DNS".into());
+            }
+        }
+        for host in std::iter::once(donor).chain(https_hosts.map(|(host, _)| host)) {
+            direct
+                .checks
+                .get_mut()
+                .unwrap()
+                .insert((host.to_owned(), borrowed), Ok(Some(404)));
+        }
+        let mut ndm = FakeNdm::default();
+        ndm.records.insert((saved_host.to_owned(), saved));
+        std::fs::write(&paths.manifest, format!("{saved_host} {saved}\n")).unwrap();
+        let network = WithDnsAnswers {
+            direct,
+            answers,
+            probes: Mutex::default(),
+        };
+        let mut manager = manager(network, ndm, paths.clone());
+        manager.refresh().await.unwrap();
+
+        let probes = manager.network.probes.lock().unwrap();
+        for (host, _) in dns_hosts {
+            let addresses: Vec<_> = probes
+                .iter()
+                .filter(|(name, _)| name == host)
+                .map(|(_, ip)| *ip)
+                .collect();
+            assert_eq!(addresses, [own_dns], "{host}");
+        }
+        for (host, _) in https_hosts {
+            assert!(probes.contains(&(host.to_owned(), borrowed)));
+            assert!(manager.ndm.records.contains(&(host.to_owned(), borrowed)));
+        }
+        assert!(probes.contains(&(saved_host.to_owned(), saved)));
+        assert!(probes.contains(&(saved_host.to_owned(), borrowed)));
+        assert!(
+            manager
+                .ndm
+                .records
+                .contains(&(saved_host.to_owned(), saved))
+        );
+        assert!(
+            manager
+                .pins()
+                .unwrap()
+                .contains(&(saved_host.to_owned(), saved))
+        );
+        let _ = std::fs::remove_dir_all(paths.r2o_dir);
     }
 
     #[test]
