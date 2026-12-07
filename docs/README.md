@@ -21,6 +21,7 @@
 | [Приёмка OpenWrt и Keenetic](audit/router-platform-validation.md) | Результаты проверок, ограничения стенда и открытые вопросы. |
 | [Физическая проверка Keenetic](audit/keenetic-offload-acceptance.md) | Приёмка аппаратного ускорения на реальных устройствах. |
 | [TLS без SNI](ip-only-tls-discovery.md) | Объём реализованного изменения, его границы и проверки. |
+| [Early TCP Preflight](early-tcp-preflight.md) | Аудит существующих компонентов, ограниченное удержание SYN, выбор стратегии и QEMU-проверка. |
 | [Диагностика](diagnostics-v2.md) | Источники данных, признаки здоровья служб и счётчики Discovery. |
 | [План Discovery](discovery-roadmap.md) | Текущие задачи, решения и критерии приёмки. |
 | [Тесты Geneva](../crates/r2o-controller/tests/fixtures/geneva/README.md) | Происхождение фикстур и запуск сетевой регрессии. |

@@ -57,25 +57,26 @@ use r2o_core::control::{
     COMMAND_SET_VOICE_ADDR, COMMAND_SET_VOICE_ADDR_PROBE, EVENT_APPLIED, EVENT_CLIENT_SHAPE,
     EVENT_HELLO, EVENT_HTTP_PORTAL, EVENT_HTTP_RESPONSE, EVENT_PROTOCOL, EVENT_R2O_JOURNAL_END,
     EVENT_R2O_JOURNAL_ENTRY, EVENT_R2O_QUIC_STALL, EVENT_R2O_QUIC_SUSPECT,
-    EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_EXCHANGE,
-    EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT, EVENT_R2O_TCP_RST_AFTER_APP,
-    EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN,
-    EVENT_R2O_VOICE_PROOF, EVENT_R2O_VOICE_RTP_PROOF, EVENT_R2O_VOICE_STUN_PROOF,
-    EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED, Frame, HelloEvent, PROTOCOL_VERSION, RELEASE_ID,
-    SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_GRANDFATHER, SHAPE_HTTP, SHAPE_LEGACY,
-    SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE, VOICE_ADDR_PROBE_LEASE_MAX_MS, decode_ack,
-    decode_applied, decode_client_shape, decode_greeting, decode_hello, decode_http_portal,
-    decode_http_response, decode_legacy_client_tcp, decode_legacy_exchange, decode_legacy_shape,
-    decode_legacy_suspect, decode_r2o_quic_stall, decode_r2o_quic_suspect,
-    decode_r2o_tcp_clean_handshake, decode_r2o_tcp_early_rst, decode_r2o_tcp_exchange,
-    decode_r2o_tcp_fin_retry, decode_r2o_tcp_repeat, decode_r2o_tcp_rst_after_app,
-    decode_r2o_tcp_rst_cut_signal, decode_r2o_tcp_silence, decode_r2o_tcp_stall,
-    decode_r2o_tcp_syn, decode_r2o_voice_proof, decode_r2o_voice_suspect, decode_refused,
-    encode_arm_shape, encode_delete_addr, encode_delete_addr_probe, encode_delete_name,
-    encode_delete_name_bound, encode_delete_name_probe, encode_delete_voice_addr_probe,
-    encode_set_addr, encode_set_addr_probe, encode_set_bypass, encode_set_https, encode_set_name,
-    encode_set_name_bound, encode_set_name_family, encode_set_name_probe, encode_set_suffix,
-    encode_set_tcp_stall_budgets, encode_set_voice_addr, encode_set_voice_addr_probe, read_frame,
+    EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY, EVENT_R2O_TCP_EARLY_RST,
+    EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT,
+    EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL,
+    EVENT_R2O_TCP_SYN, EVENT_R2O_VOICE_PROOF, EVENT_R2O_VOICE_RTP_PROOF,
+    EVENT_R2O_VOICE_STUN_PROOF, EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED, Frame, HelloEvent,
+    PROTOCOL_VERSION, RELEASE_ID, SHAPE_ECH_NO_TS, SHAPE_ECH_TCP, SHAPE_ECH_TS, SHAPE_GRANDFATHER,
+    SHAPE_HTTP, SHAPE_LEGACY, SHAPE_MODERN, SHAPE_QUIC, SHAPE_VOICE, VOICE_ADDR_PROBE_LEASE_MAX_MS,
+    decode_ack, decode_applied, decode_client_shape, decode_greeting, decode_hello,
+    decode_http_portal, decode_http_response, decode_legacy_client_tcp, decode_legacy_exchange,
+    decode_legacy_shape, decode_legacy_suspect, decode_r2o_early_tcp, decode_r2o_quic_stall,
+    decode_r2o_quic_suspect, decode_r2o_tcp_clean_handshake, decode_r2o_tcp_early_rst,
+    decode_r2o_tcp_exchange, decode_r2o_tcp_fin_retry, decode_r2o_tcp_repeat,
+    decode_r2o_tcp_rst_after_app, decode_r2o_tcp_rst_cut_signal, decode_r2o_tcp_silence,
+    decode_r2o_tcp_stall, decode_r2o_tcp_syn, decode_r2o_voice_proof, decode_r2o_voice_suspect,
+    decode_refused, encode_arm_shape, encode_delete_addr, encode_delete_addr_probe,
+    encode_delete_name, encode_delete_name_bound, encode_delete_name_probe,
+    encode_delete_voice_addr_probe, encode_set_addr, encode_set_addr_probe, encode_set_bypass,
+    encode_set_https, encode_set_name, encode_set_name_bound, encode_set_name_family,
+    encode_set_name_probe, encode_set_suffix, encode_set_tcp_stall_budgets, encode_set_voice_addr,
+    encode_set_voice_addr_probe, read_frame,
 };
 #[cfg(unix)]
 use r2o_core::dns_config::PlainDnsEndpoint;
@@ -9464,7 +9465,7 @@ struct R2oFamilyRecoveryCandidate {
 }
 
 #[cfg(unix)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PreparedCandidate {
     plan_id: [u8; 16],
     wire_records: Vec<u8>,
@@ -9503,6 +9504,595 @@ impl PreparedCandidate {
             preparation_elapsed: started_at.elapsed(),
             order_input,
         })
+    }
+}
+
+#[cfg(unix)]
+const R2O_EARLY_TCP_CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(unix)]
+const R2O_EARLY_TCP_FETCH_BUDGET: std::time::Duration = std::time::Duration::from_millis(900);
+#[cfg(unix)]
+const R2O_EARLY_TCP_CONFIRM_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(unix)]
+const R2O_EARLY_TCP_PENDING_LIMIT: usize = 64;
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct R2oEarlyTcpCandidate {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    prepared: PreparedCandidate,
+    scoped: bool,
+    endpoint_key: String,
+}
+
+#[cfg(unix)]
+struct R2oEarlyTcpJob {
+    key: [u8; control::KEY_LEN],
+    client: std::net::SocketAddr,
+    server: std::net::SocketAddr,
+    host: String,
+    candidate: R2oEarlyTcpCandidate,
+    shape: u8,
+    probe_key: String,
+    probe_port: u16,
+    trial_id: [u8; 16],
+}
+
+#[cfg(unix)]
+struct R2oEarlyTcpPending {
+    key: [u8; control::KEY_LEN],
+    plan_id: [u8; 16],
+    trial_id: [u8; 16],
+    binding: Option<control::BindingContext>,
+    host: String,
+    server: std::net::SocketAddr,
+    applied: bool,
+    hello: bool,
+    deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct R2oEarlyTcpState {
+    pending: Vec<R2oEarlyTcpPending>,
+}
+
+#[cfg(unix)]
+impl R2oEarlyTcpState {
+    fn note_applied(&mut self, applied: &control::AppliedEvent) {
+        for pending in &mut self.pending {
+            if pending.key == applied.key
+                && pending.plan_id == applied.plan_id
+                && pending.trial_id == applied.trial_id
+                && pending.binding.is_none_or(|binding| {
+                    !binding.is_known()
+                        || (binding.generation == applied.binding.generation
+                            && binding.epoch == applied.binding.epoch)
+                })
+            {
+                pending.applied = true;
+            }
+        }
+    }
+
+    fn note_exchange(&mut self, event: &control::R2oTcpExchangeEvent) {
+        for pending in &mut self.pending {
+            if pending.key == event.key && event.server_hello && event.planned {
+                pending.hello = true;
+            }
+        }
+    }
+
+    fn sweep(&mut self, now: std::time::Instant) {
+        self.pending.retain(|pending| {
+            if now >= pending.deadline {
+                println!(
+                    "ранний TCP-preflight {} {}: подтверждение клиента истекло (APPLIED={}, TLS={})",
+                    pending.host, pending.server, pending.applied, pending.hello
+                );
+                return false;
+            }
+            if pending.applied && pending.hello {
+                println!(
+                    "ранний TCP-preflight {} {}: подтверждены APPLIED поколения и TLS-ответ клиента",
+                    pending.host, pending.server
+                );
+                return false;
+            }
+            true
+        });
+    }
+}
+
+/// Выбирает ранее подтверждённую TCP/TLS-стратегию для endpoint без SNI.
+/// Форма берётся из привязки; ECH и TCP Order без ClientHello не preflight-ятся.
+#[cfg(unix)]
+fn r2o_early_tcp_candidate(
+    catalog: &Catalog,
+    host: &str,
+    endpoint: std::net::SocketAddr,
+) -> Option<R2oEarlyTcpCandidate> {
+    if host.is_empty() {
+        return None;
+    }
+    let family = if endpoint.is_ipv4() { 4 } else { 6 };
+    let endpoint_text = endpoint.to_string();
+    let mut best: Option<(u64, R2oEarlyTcpCandidate)> = None;
+    for (box_index, record) in catalog.boxes.iter().enumerate() {
+        for (binding_index, binding) in record.bindings.iter().enumerate() {
+            if !binding.enabled
+                || binding.level < 3
+                || r2o_catalog_binding_transport(binding) != 6
+                || r2o_catalog_binding_family(binding) != family
+                || (binding.port != 0 && binding.port != endpoint.port())
+            {
+                continue;
+            }
+            let target_matches = match binding.kind.as_str() {
+                "name" => binding.target.eq_ignore_ascii_case(host),
+                "addr" => binding
+                    .target
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address == endpoint.ip()),
+                _ => false,
+            };
+            if !target_matches {
+                continue;
+            }
+            let Some(plan) = record
+                .plans
+                .iter()
+                .find(|plan| plan.id == binding.plan_id && plan.enabled && plan.proto == "tls")
+            else {
+                continue;
+            };
+            let base = control::r2o_link_shape_tcp_base(binding.shape);
+            let shape = if matches!(base, control::SHAPE_MODERN | control::SHAPE_LEGACY) {
+                if binding.shape == 0 {
+                    control::SHAPE_MODERN
+                } else {
+                    binding.shape
+                }
+            } else if binding.shape == 0 {
+                control::SHAPE_MODERN
+            } else {
+                continue;
+            };
+            let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(shape)) else {
+                continue;
+            };
+            if prepared.order_input.is_some() {
+                continue;
+            }
+            let Ok(compiled) = compile_plan(&plan.text) else {
+                continue;
+            };
+            let scoped = compiled.plan().scoped_tls_target().is_some();
+            if scoped && !control::is_tcp_context_shape(shape) {
+                continue;
+            }
+            let target = r2o_controller::discovery::DiscoveryTarget {
+                host: host.to_owned(),
+                endpoint: endpoint_text.clone(),
+                family,
+                shape,
+                tcp_profile: binding.tcp_profile,
+            };
+            let score = u64::from(binding.kind == "name") << 48
+                | (binding.level.clamp(0, 255) as u64) << 32
+                | (binding.confirmed.max(0) as u64 & 0xffff_ffff);
+            let candidate = R2oEarlyTcpCandidate {
+                target,
+                prepared,
+                scoped,
+                endpoint_key: endpoint_text.clone(),
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, candidate));
+            }
+            let _ = (box_index, binding_index);
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_release(
+    client: &mut ControlClient,
+    key: &[u8; control::KEY_LEN],
+    installed: bool,
+) {
+    let Ok(command) = control::encode_early_tcp_release(key, installed) else {
+        return;
+    };
+    let _ = client.exchange_command_with_timeout(
+        &command,
+        control::COMMAND_EARLY_TCP_RELEASE,
+        R2O_EARLY_TCP_CONTROL_TIMEOUT,
+    );
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_install_probe(
+    client: &mut ControlClient,
+    catalog: &mut Catalog,
+    catalog_path: &std::path::Path,
+    persistence: Option<&mut R2oCatalogPersistence>,
+    host: &str,
+    shape: u8,
+    family: u8,
+    port: u16,
+    records: &[u8],
+    trial_id: [u8; 16],
+) -> Option<control::Ack> {
+    let command = match encode_set_name_probe(host, shape, family, port, records, trial_id) {
+        Ok(command) => command,
+        Err(error) => {
+            println!("ранний TCP-preflight: SET_NAME_PROBE не кодируется: {error}");
+            return None;
+        }
+    };
+    let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+    let install = HttpSearchCommand::InstallProbe {
+        host: host.to_owned(),
+        shape,
+        family,
+        port,
+        command,
+        trial_id,
+        candidate_settle: false,
+        deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT,
+        reply,
+    };
+    let result = client.service_http_search_command(install, catalog, catalog_path, persistence);
+    let ack = match receiver.try_recv() {
+        Ok(Ok(Some(ack))) => ack,
+        Ok(Ok(None)) => {
+            println!("ранний TCP-preflight: SET_NAME_PROBE ACK отсутствует");
+            return None;
+        }
+        Ok(Err(error)) => {
+            println!("ранний TCP-preflight: SET_NAME_PROBE отклонён: {error}");
+            return None;
+        }
+        Err(error) => {
+            println!("ранний TCP-preflight: SET_NAME_PROBE reply: {error}");
+            return None;
+        }
+    };
+    if result.is_err() {
+        println!("ранний TCP-preflight: SET_NAME_PROBE transport error");
+        return None;
+    }
+    if !ack.ok || ack.trial_id != Some(trial_id) {
+        println!(
+            "ранний TCP-preflight: SET_NAME_PROBE ACK ok={} reason={} trial_match={}",
+            ack.ok,
+            ack.reason,
+            ack.trial_id == Some(trial_id)
+        );
+        return None;
+    }
+    Some(ack)
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_delete_probe(
+    client: &mut ControlClient,
+    catalog: &mut Catalog,
+    catalog_path: &std::path::Path,
+    persistence: Option<&mut R2oCatalogPersistence>,
+    host: &str,
+    shape: u8,
+    family: u8,
+    port: u16,
+    trial_id: [u8; 16],
+) {
+    let (reply, _receiver) = std::sync::mpsc::sync_channel(1);
+    let _ = client.service_http_search_command(
+        HttpSearchCommand::DeleteProbe {
+            host: host.to_owned(),
+            shape,
+            family,
+            port,
+            trial_id,
+            collect_trial: None,
+            deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONTROL_TIMEOUT,
+            reply,
+        },
+        catalog,
+        catalog_path,
+        persistence,
+    );
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_start(
+    client: &mut ControlClient,
+    event: &control::R2oEarlyTcpEvent,
+    catalog: &mut Catalog,
+    catalog_path: &std::path::Path,
+    mut persistence: Option<&mut R2oCatalogPersistence>,
+    state: &mut R2oEarlyTcpState,
+    confirm_mark: Option<u32>,
+) {
+    let (origin, server) = flow_socket_addresses(&event.key, event.client_is_low);
+    if server.port() != 443 {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    }
+    let allow_private =
+        std::env::var("R2O_EARLY_TCP_PREFLIGHT_ALLOW_PRIVATE").as_deref() == Ok("1");
+    if !allow_private && !r2o_public_resource_ip(server.ip()) {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    }
+    let host = std::str::from_utf8(&event.host)
+        .ok()
+        .filter(|host| !host.is_empty())
+        .map_or_else(|| server.ip().to_string(), ToOwned::to_owned);
+    let Some(candidate) = r2o_early_tcp_candidate(catalog, &host, server) else {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    };
+    println!(
+        "ранний TCP-preflight {} {}: выбран план {:02x?}, SYN удержан до проверки",
+        host, server, candidate.prepared.plan_id
+    );
+    let Ok(probe) = BoundTcpProbe::open(candidate.target.family, confirm_mark) else {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    };
+    let local_port = probe.local_port;
+    let Ok(trial_id) = random_id() else {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    };
+    let shape = if candidate.scoped {
+        candidate.target.shape
+    } else {
+        0
+    };
+    let probe_key = if candidate.scoped {
+        candidate.target.host.clone()
+    } else {
+        candidate.endpoint_key.clone()
+    };
+    let Some(_ack) = r2o_early_tcp_install_probe(
+        client,
+        catalog,
+        catalog_path,
+        persistence.as_deref_mut(),
+        &probe_key,
+        shape,
+        candidate.target.family,
+        local_port,
+        &candidate.prepared.wire_records,
+        trial_id,
+    ) else {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    };
+    let options = r2o_controller::fetch::FetchOptions {
+        name: candidate.target.host.clone(),
+        ip: Some(server.ip()),
+        port: server.port(),
+        path: "/".into(),
+        deadline: R2O_EARLY_TCP_FETCH_BUDGET,
+        tls12: control::r2o_link_shape_tcp_base(candidate.target.shape) == control::SHAPE_LEGACY,
+        wire_len: None,
+        mark: confirm_mark,
+    };
+    let result = probe
+        .connect(server, R2O_EARLY_TCP_FETCH_BUDGET)
+        .map_err(|error| format!("TCP preflight: {error}"))
+        .and_then(|(stream, _local_ip, _local_port, _)| {
+            r2o_controller::fetch::r2o_fetch_connected_stream_with_optional_lab_ca(&options, stream)
+        });
+    let job = R2oEarlyTcpJob {
+        key: event.key,
+        client: origin,
+        server,
+        host,
+        candidate,
+        shape,
+        probe_key,
+        probe_port: local_port,
+        trial_id,
+    };
+    r2o_early_tcp_finish(
+        client,
+        catalog,
+        catalog_path,
+        persistence,
+        state,
+        job,
+        result,
+    );
+}
+
+#[cfg(unix)]
+fn r2o_early_tcp_finish(
+    client: &mut ControlClient,
+    catalog: &mut Catalog,
+    catalog_path: &std::path::Path,
+    mut persistence: Option<&mut R2oCatalogPersistence>,
+    state: &mut R2oEarlyTcpState,
+    job: R2oEarlyTcpJob,
+    result: Result<r2o_controller::fetch::FetchResult, String>,
+) {
+    r2o_early_tcp_delete_probe(
+        client,
+        catalog,
+        catalog_path,
+        persistence.as_deref_mut(),
+        &job.probe_key,
+        job.shape,
+        job.candidate.target.family,
+        job.probe_port,
+        job.trial_id,
+    );
+    let accepted = result.as_ref().is_ok_and(|fetch| {
+        fetch.address == job.server
+            && (200..400).contains(&fetch.status)
+            && r2o_named_https_verified(fetch)
+    });
+    if !accepted {
+        if let Err(error) = result {
+            println!(
+                "ранний TCP-preflight {} {}: отказ fail-open: {error}",
+                job.host, job.server
+            );
+        }
+        r2o_early_tcp_release(client, &job.key, false);
+        return;
+    }
+    if let Ok(fetch) = &result {
+        println!(
+            "ранний TCP-preflight {} {}: полный HTTPS подтверждён (HTTP {}, TLS {:?}, {} байт, {} мс), ставлю план до ClientHello",
+            job.host,
+            job.server,
+            fetch.status,
+            fetch.tls,
+            fetch.body_bytes,
+            fetch.elapsed.as_millis()
+        );
+    }
+    let Ok(client_trial) = random_id() else {
+        r2o_early_tcp_release(client, &job.key, false);
+        return;
+    };
+    let client_shape = if job.candidate.scoped {
+        job.candidate.target.shape
+    } else {
+        0
+    };
+    let Some(ack) = r2o_early_tcp_install_probe(
+        client,
+        catalog,
+        catalog_path,
+        persistence.as_deref_mut(),
+        &job.probe_key,
+        client_shape,
+        job.candidate.target.family,
+        job.client.port(),
+        &job.candidate.prepared.wire_records,
+        client_trial,
+    ) else {
+        r2o_early_tcp_release(client, &job.key, false);
+        return;
+    };
+    if state.pending.len() >= R2O_EARLY_TCP_PENDING_LIMIT {
+        state.pending.remove(0);
+    }
+    state.pending.push(R2oEarlyTcpPending {
+        key: job.key,
+        plan_id: job.candidate.prepared.plan_id,
+        trial_id: client_trial,
+        binding: ack.binding_context,
+        host: job.host,
+        server: job.server,
+        applied: false,
+        hello: false,
+        deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONFIRM_TTL,
+    });
+    r2o_early_tcp_release(client, &job.key, true);
+}
+
+#[cfg(all(test, unix))]
+mod early_tcp_preflight_tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        let plan = r2o_controller::catalog::Plan {
+            id: "11111111111111111111111111111111".into(),
+            proto: "tls".into(),
+            text: "r2o-plan 1 14\nid 11111111111111111111111111111111\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +0\norder forward\n".into(),
+            added: 1,
+            successes: 7,
+            enabled: true,
+        };
+        let binding = r2o_controller::catalog::Binding {
+            kind: "name".into(),
+            target: "origin.test".into(),
+            plan_id: plan.id.clone(),
+            level: 5,
+            confirmed: 1,
+            successes: 7,
+            enabled: true,
+            port: 443,
+            transport: 6,
+            family: 4,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 1,
+            verified_by: 1,
+            ..Default::default()
+        };
+        Catalog {
+            boxes: vec![r2o_controller::catalog::BoxRecord {
+                id: "early".into(),
+                created: 1,
+                updated: 1,
+                fingerprint: Default::default(),
+                plans: vec![plan],
+                bindings: vec![binding],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn candidate_uses_confirmed_name_binding_without_sni() {
+        let endpoint: std::net::SocketAddr = "10.0.0.3:443".parse().unwrap();
+        let candidate = r2o_early_tcp_candidate(&catalog(), "origin.test", endpoint).unwrap();
+        assert_eq!(candidate.target.host, "origin.test");
+        assert_eq!(candidate.target.endpoint, endpoint.to_string());
+        assert!(!candidate.scoped);
+        assert_eq!(
+            candidate.prepared.plan_id, [0x11; 16],
+            "the catalog plan id must be preserved"
+        );
+    }
+
+    #[test]
+    fn applied_event_requires_the_same_generation_and_epoch() {
+        let mut state = R2oEarlyTcpState::default();
+        let binding = control::BindingContext {
+            generation: 7,
+            kind: 1,
+            family: 4,
+            shape: 0,
+            temporary: true,
+            epoch: [9; 16],
+        };
+        state.pending.push(R2oEarlyTcpPending {
+            key: [4; control::KEY_LEN],
+            plan_id: [1; 16],
+            trial_id: [2; 16],
+            binding: Some(binding),
+            host: "origin.test".into(),
+            server: "10.0.0.3:443".parse().unwrap(),
+            applied: false,
+            hello: false,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+        });
+        let event = control::AppliedEvent {
+            key: [4; control::KEY_LEN],
+            plan_id: [1; 16],
+            trial_id: [2; 16],
+            execution_id: 1,
+            binding: control::BindingContext {
+                generation: 8,
+                ..binding
+            },
+        };
+        state.note_applied(&event);
+        assert!(!state.pending[0].applied);
+        state.note_applied(&control::AppliedEvent { binding, ..event });
+        assert!(state.pending[0].applied);
     }
 }
 
@@ -29852,6 +30442,14 @@ impl ControlClient {
         } else {
             (None, None)
         };
+        let mut early_tcp_catalog = discovery
+            .as_ref()
+            .map(|(catalog, path, _)| (catalog.clone(), path.clone()))
+            .or_else(|| {
+                live_catalog
+                    .as_ref()
+                    .map(|(catalog, path)| (catalog.clone(), path.clone()))
+            });
         let mut discovery = discovery.map(|(catalog, path, mark)| {
             let mut worker = DiscoveryWorker::new_with_confirmation(
                 mark,
@@ -29905,6 +30503,16 @@ impl ControlClient {
         let mut syn_candidates: Vec<Option<PreparedCandidate>> =
             (0..R2O_SYN_CANDIDATES).map(|_| None).collect();
         syn_candidates[0] = first_syn_candidate;
+        let r2o_early_tcp_enabled = std::env::var("R2O_EARLY_TCP_PREFLIGHT").as_deref() == Ok("1")
+            && r2o_control_wire() == control::WireProfile::V48
+            && (discovery.is_some() || early_tcp_catalog.is_some());
+        if r2o_early_tcp_enabled {
+            println!(
+                "ранний TCP-preflight включён: подтверждённая стратегия применяется до ClientHello, бюджет {} мс",
+                R2O_EARLY_TCP_FETCH_BUDGET.as_millis()
+            );
+        }
+        let mut early_tcp_state = R2oEarlyTcpState::default();
         let mut quic_discovery = discovery.as_ref().map(|(worker, _, _, _)| {
             let searches = Arc::clone(&worker.searches);
             let progress: Arc<R2oQuicDiscoveryProgress> = Arc::new(
@@ -30087,6 +30695,9 @@ impl ControlClient {
                         &measurement_gate,
                         mark,
                     );
+                }
+                if r2o_early_tcp_enabled {
+                    early_tcp_state.sweep(now);
                 }
                 if let Some(trials) = opaque_trials.as_mut() {
                     trials.expire(now);
@@ -33935,6 +34546,9 @@ impl ControlClient {
                 if frame.kind == EVENT_APPLIED {
                     let applied = decode_applied(&frame)
                         .map_err(|error| format!("событие APPLIED: {error}"))?;
+                    if r2o_early_tcp_enabled {
+                        early_tcp_state.note_applied(&applied);
+                    }
                     if let Some(recovery) = &mut dns_recovery {
                         recovery.observe_applied(&applied);
                     }
@@ -34403,6 +35017,9 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_EXCHANGE {
                     let event = decode_r2o_tcp_exchange(&frame)
                         .map_err(|error| format!("событие TCP-обмена: {error}"))?;
+                    if r2o_early_tcp_enabled {
+                        early_tcp_state.note_exchange(&event);
+                    }
                     if let Some((worker, _, _, _)) = &mut discovery {
                         worker
                             .searches
@@ -34426,6 +35043,38 @@ impl ControlClient {
                         && let Ok(name) = std::str::from_utf8(&frame.body)
                     {
                         meta.observe_dns(name, dns_wall_now.max(0) as u64);
+                    }
+                    continue;
+                }
+                if frame.kind == EVENT_R2O_TCP_EARLY {
+                    let event = decode_r2o_early_tcp(&frame)
+                        .map_err(|error| format!("событие раннего TCP-preflight: {error}"))?;
+                    if r2o_early_tcp_enabled {
+                        if let Some((_, catalog, path, _)) = &mut discovery {
+                            r2o_early_tcp_start(
+                                self,
+                                &event,
+                                catalog,
+                                path,
+                                catalog_persistence.as_mut(),
+                                &mut early_tcp_state,
+                                confirm_mark,
+                            );
+                        } else if let Some((catalog, path)) = &mut early_tcp_catalog {
+                            r2o_early_tcp_start(
+                                self,
+                                &event,
+                                catalog,
+                                path,
+                                None,
+                                &mut early_tcp_state,
+                                confirm_mark,
+                            );
+                        } else {
+                            r2o_early_tcp_release(self, &event.key, false);
+                        }
+                    } else {
+                        r2o_early_tcp_release(self, &event.key, false);
                     }
                     continue;
                 }

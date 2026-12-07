@@ -49,7 +49,9 @@ table inet r2o {
         ct status != dnat ip daddr . udp dport . meta skuid @dns_h3_route4 return
         ct status != dnat ip6 daddr . udp dport . meta skuid @dns_h3_route6 return
         ct status dnat return
+        @EARLY_DNS_OUT@
 @PLAIN_OUT@
+        meta l4proto { tcp, udp } th sport { @DNS_PORTS@ } return
         meta l4proto { tcp, udp } th dport { @DNS_PORTS@ } return
         @GATE_OUT@
         meta nfproto ipv4 meta l4proto tcp th dport { @PORTS@ } ct direction original ct original packets @WINDOW@ queue num @QUEUE4@ bypass
@@ -98,6 +100,7 @@ table inet r2o {
 @PLAIN_REPLY@
         iifname != "lo" ct status != dnat meta l4proto { tcp, udp } ip saddr . meta l4proto . th sport @dns_route4 ct direction reply ct reply packets @WINDOW@ counter queue num @QUEUE4@ bypass
         iifname != "lo" ct status != dnat meta l4proto { tcp, udp } ip6 saddr . meta l4proto . th sport @dns_route6 ct direction reply ct reply packets @WINDOW@ counter queue num @QUEUE6@ bypass
+        @EARLY_DNS_IN@
         jump in_rules
     }
     chain nat_post {

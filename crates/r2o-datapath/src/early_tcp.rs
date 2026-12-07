@@ -1,0 +1,638 @@
+//! Experimental early TCP preflight: bounded DNS correlation and SYN hold.
+//!
+//! The table deliberately does not implement a second TCP stack. It keeps the
+//! first client SYN in NFQUEUE only until the controller either installs an
+//! endpoint plan or fails open. After exactly one release the existing
+//! `TcpSessions`/`tcp_state` machinery owns the handshake, retransmissions,
+//! FIN/RST and generations.
+
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use r2o_core::control::R2oEarlyTcpEvent;
+use r2o_core::dns::{observed_address_question, parse_address_reply_with_ttl};
+use r2o_core::packet::PacketView;
+
+use crate::capture::TcpFlowKey;
+
+pub const EARLY_SYN_SLOTS: usize = 64;
+pub const EARLY_SYN_HOLD: Duration = Duration::from_millis(1_500);
+const EARLY_TCP_PORT: u16 = 443;
+const DNS_QUERY_SLOTS: usize = 128;
+const DNS_NAME_SLOTS: usize = 512;
+const DNS_QUERY_TTL: Duration = Duration::from_secs(10);
+const DNS_NAME_MAX_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EarlyVerdict {
+    /// The packet belongs to the ordinary datapath.
+    Pass,
+    /// The first SYN is now owned by the table; the caller must leave its
+    /// NFQUEUE id without a verdict until release or timeout.
+    Hold,
+    /// A duplicate SYN is already represented by the held original.
+    Drop,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EarlyFeed {
+    pub verdict: Option<EarlyVerdict>,
+    /// Held originals that must be returned with NF_ACCEPT now.
+    pub released: Vec<u32>,
+    pub event: Option<R2oEarlyTcpEvent>,
+}
+
+impl EarlyFeed {
+    fn pass(released: Vec<u32>) -> Self {
+        Self {
+            verdict: Some(EarlyVerdict::Pass),
+            released,
+            event: None,
+        }
+    }
+}
+
+impl Default for EarlyVerdict {
+    fn default() -> Self {
+        Self::Pass
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HeldSyn {
+    key: TcpFlowKey,
+    sequence: u32,
+    packet_id: u32,
+    client_is_low: bool,
+    deadline: Instant,
+    seen: Instant,
+    duplicates: u32,
+}
+
+#[derive(Clone, Debug)]
+struct DnsQuery {
+    client: IpAddr,
+    id: u16,
+    name: Vec<u8>,
+    query: Vec<u8>,
+    expires: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct DnsName {
+    client: IpAddr,
+    address: IpAddr,
+    name: Vec<u8>,
+    expires: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EarlyTcpStats {
+    pub held: u64,
+    pub released: u64,
+    pub timed_out: u64,
+    pub duplicates: u64,
+    pub cancelled: u64,
+    pub full: u64,
+    pub no_candidate: u64,
+    pub dns_names: u64,
+    pub dns_queries: u64,
+    pub dns_answers: u64,
+    pub dns_rejected: u64,
+}
+
+pub struct EarlyTcpTable {
+    held: Vec<HeldSyn>,
+    dns_queries: Vec<DnsQuery>,
+    dns_names: Vec<DnsName>,
+    stats: EarlyTcpStats,
+}
+
+impl Default for EarlyTcpTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EarlyTcpTable {
+    pub fn new() -> Self {
+        Self {
+            held: Vec::with_capacity(EARLY_SYN_SLOTS),
+            dns_queries: Vec::with_capacity(DNS_QUERY_SLOTS),
+            dns_names: Vec::with_capacity(DNS_NAME_SLOTS),
+            stats: EarlyTcpStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> EarlyTcpStats {
+        self.stats
+    }
+
+    pub fn pending(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.held.iter().map(|entry| entry.deadline).min()
+    }
+
+    /// Correlates a plain DNS A/AAAA answer with the client that asked it.
+    /// Only complete, validated answers update the cache.
+    pub fn observe_dns(&mut self, packet: &[u8], now: Instant) {
+        let Some(view) = PacketView::parse(packet) else {
+            return;
+        };
+        if view.protocol != 17 || view.fragment & 0x3fff != 0 {
+            return;
+        }
+        let (source_port, destination_port) = packet
+            .get(view.l4_offset..view.l4_offset + 4)
+            .and_then(|ports| {
+                Some((
+                    u16::from_be_bytes([ports[0], ports[1]]),
+                    u16::from_be_bytes([ports[2], ports[3]]),
+                ))
+            })
+            .unwrap_or((0, 0));
+        if source_port != 53 && destination_port != 53 {
+            return;
+        }
+        let Some(payload) = view
+            .udp_payload_range(packet)
+            .and_then(|range| packet.get(range))
+        else {
+            return;
+        };
+        if payload.len() < 12 || payload[2] & 0x02 != 0 {
+            return;
+        }
+        let id = u16::from_be_bytes([payload[0], payload[1]]);
+        if payload[2] & 0x80 == 0 {
+            let Some((name, query_prefix)) = observed_address_question(payload) else {
+                return;
+            };
+            let client = view.src.as_ip_addr();
+            self.dns_queries
+                .retain(|query| query.expires > now && !(query.client == client && query.id == id));
+            if self.dns_queries.len() >= DNS_QUERY_SLOTS {
+                self.dns_queries.remove(0);
+            }
+            if self.dns_queries.try_reserve(1).is_err() {
+                return;
+            }
+            let mut name_bytes = name.into_bytes();
+            name_bytes.make_ascii_lowercase();
+            self.stats.dns_queries = self.stats.dns_queries.saturating_add(1);
+            self.dns_queries.push(DnsQuery {
+                client,
+                id,
+                name: name_bytes,
+                query: query_prefix.to_vec(),
+                expires: now + DNS_QUERY_TTL,
+            });
+            return;
+        }
+
+        let client = view.dst.as_ip_addr();
+        let Some(query) = self
+            .dns_queries
+            .iter()
+            .find(|query| query.client == client && query.id == id && query.expires > now)
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(answers) = parse_address_reply_with_ttl(
+            payload,
+            &query.query,
+            &String::from_utf8_lossy(&query.name),
+        ) else {
+            self.stats.dns_rejected = self.stats.dns_rejected.saturating_add(1);
+            return;
+        };
+        self.stats.dns_answers = self.stats.dns_answers.saturating_add(1);
+        for (address, ttl) in answers {
+            let ttl = Duration::from_secs(u64::from(ttl)).min(DNS_NAME_MAX_TTL);
+            if ttl.is_zero() {
+                continue;
+            }
+            self.dns_names.retain(|name| {
+                name.expires > now
+                    && !(name.client == client
+                        && name.address == address
+                        && name.name == query.name)
+            });
+            if self.dns_names.len() >= DNS_NAME_SLOTS {
+                self.dns_names.remove(0);
+            }
+            if self.dns_names.try_reserve(1).is_err() {
+                return;
+            }
+            self.stats.dns_names = self.stats.dns_names.saturating_add(1);
+            self.dns_names.push(DnsName {
+                client,
+                address,
+                name: query.name.clone(),
+                expires: now + ttl,
+            });
+        }
+    }
+
+    fn dns_name(&self, client: IpAddr, address: IpAddr, now: Instant) -> Vec<u8> {
+        self.dns_names
+            .iter()
+            .filter(|name| name.expires > now && name.client == client && name.address == address)
+            .max_by_key(|name| name.expires)
+            .map(|name| name.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Feed one NFQUEUE packet. `eligible` is called only for a first SYN that
+    /// could be held; it must not mutate the packet or the plan table.
+    pub fn feed(
+        &mut self,
+        packet_id: u32,
+        packet: &[u8],
+        now: Instant,
+        hold_enabled: bool,
+        mut eligible: impl FnMut(&R2oEarlyTcpEvent) -> bool,
+    ) -> EarlyFeed {
+        let mut released = self.sweep(now);
+        self.observe_dns(packet, now);
+        let Some(view) = PacketView::parse(packet) else {
+            return EarlyFeed::pass(released);
+        };
+        if view.protocol != 6 {
+            return EarlyFeed::pass(released);
+        }
+        let Some(tcp) = view.tcp_segment(packet) else {
+            return EarlyFeed::pass(released);
+        };
+        let Some(key) = TcpFlowKey::from_packet(packet) else {
+            return EarlyFeed::pass(released);
+        };
+        let client_is_low = (view.src, tcp.source_port) == (key.low_address, key.low_port);
+        let Some(index) = self.held.iter().position(|entry| entry.key == key) else {
+            if !hold_enabled
+                || tcp.flags != 0x02
+                || tcp.destination_port != EARLY_TCP_PORT
+                || !tcp.payload.is_empty()
+                || self.held.len() >= EARLY_SYN_SLOTS
+            {
+                if self.held.len() >= EARLY_SYN_SLOTS
+                    && hold_enabled
+                    && tcp.flags == 0x02
+                    && tcp.payload.is_empty()
+                {
+                    self.stats.full = self.stats.full.saturating_add(1);
+                }
+                return EarlyFeed::pass(released);
+            }
+            let host = self.dns_name(view.src.as_ip_addr(), view.dst.as_ip_addr(), now);
+            if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
+                eprintln!(
+                    "r2o-datapath: early SYN {}:{} -> {}:{} host={:?}",
+                    view.src.as_ip_addr(),
+                    tcp.source_port,
+                    view.dst.as_ip_addr(),
+                    tcp.destination_port,
+                    String::from_utf8_lossy(&host)
+                );
+            }
+            let event = R2oEarlyTcpEvent {
+                key: key.wire_key(),
+                client_is_low,
+                host,
+            };
+            if event.event_body().is_none() || !eligible(&event) {
+                self.stats.no_candidate = self.stats.no_candidate.saturating_add(1);
+                return EarlyFeed::pass(released);
+            }
+            if self.held.try_reserve(1).is_err() {
+                self.stats.full = self.stats.full.saturating_add(1);
+                return EarlyFeed::pass(released);
+            }
+            self.stats.held = self.stats.held.saturating_add(1);
+            self.held.push(HeldSyn {
+                key,
+                sequence: tcp.sequence,
+                packet_id,
+                client_is_low,
+                deadline: now + EARLY_SYN_HOLD,
+                seen: now,
+                duplicates: 0,
+            });
+            return EarlyFeed {
+                verdict: Some(EarlyVerdict::Hold),
+                released,
+                event: Some(event),
+            };
+        };
+
+        self.held[index].seen = now;
+        let entry_client_is_low = self.held[index].client_is_low;
+        let client_endpoint = if entry_client_is_low {
+            (key.low_address, key.low_port)
+        } else {
+            (key.high_address, key.high_port)
+        };
+        if (view.src, tcp.source_port) != client_endpoint {
+            // A reverse packet before the handover is stale for the client.
+            return EarlyFeed {
+                verdict: Some(EarlyVerdict::Drop),
+                released,
+                event: None,
+            };
+        }
+        if tcp.flags & 0x04 != 0 {
+            // The client aborted before the SYN was released. Drop the saved
+            // original; the RST itself follows the ordinary path.
+            let entry = self.held.remove(index);
+            self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+            released.push(entry.packet_id);
+            return EarlyFeed::pass(released);
+        }
+        if tcp.flags == 0x02 {
+            if tcp.sequence == self.held[index].sequence {
+                self.held[index].duplicates = self.held[index].duplicates.saturating_add(1);
+                self.stats.duplicates = self.stats.duplicates.saturating_add(1);
+                return EarlyFeed {
+                    verdict: Some(EarlyVerdict::Drop),
+                    released,
+                    event: None,
+                };
+            }
+            // A new connection generation on the same tuple: drop the old
+            // original and hold the new SYN only when it is eligible.
+            let old = self.held.remove(index);
+            self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+            released.push(old.packet_id);
+            if !hold_enabled
+                || tcp.destination_port != EARLY_TCP_PORT
+                || !tcp.payload.is_empty()
+                || self.held.len() >= EARLY_SYN_SLOTS
+            {
+                return EarlyFeed::pass(released);
+            }
+            let host = self.dns_name(view.src.as_ip_addr(), view.dst.as_ip_addr(), now);
+            let event = R2oEarlyTcpEvent {
+                key: key.wire_key(),
+                client_is_low,
+                host,
+            };
+            if event.event_body().is_none() || !eligible(&event) {
+                self.stats.no_candidate = self.stats.no_candidate.saturating_add(1);
+                return EarlyFeed::pass(released);
+            }
+            self.stats.held = self.stats.held.saturating_add(1);
+            self.held.push(HeldSyn {
+                key,
+                sequence: tcp.sequence,
+                packet_id,
+                client_is_low,
+                deadline: now + EARLY_SYN_HOLD,
+                seen: now,
+                duplicates: 0,
+            });
+            return EarlyFeed {
+                verdict: Some(EarlyVerdict::Hold),
+                released,
+                event: Some(event),
+            };
+        }
+        // A non-SYN client packet while the first SYN is still held cannot be
+        // part of this handshake. Release the original once and let the
+        // existing TCP state machine decide the current packet.
+        let entry = self.held.remove(index);
+        self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+        released.push(entry.packet_id);
+        EarlyFeed::pass(released)
+    }
+
+    /// Controller installed a plan (or gave up): release the original exactly once.
+    pub fn release(&mut self, key: &[u8; r2o_core::control::KEY_LEN]) -> Vec<u32> {
+        let Some(index) = self
+            .held
+            .iter()
+            .position(|entry| entry.key.wire_key() == *key)
+        else {
+            return Vec::new();
+        };
+        let entry = self.held.remove(index);
+        self.stats.released = self.stats.released.saturating_add(1);
+        vec![entry.packet_id]
+    }
+
+    /// Drop a held SYN that is no longer useful (controller disconnected).
+    pub fn cancel(&mut self, key: &[u8; r2o_core::control::KEY_LEN]) -> Vec<u32> {
+        let Some(index) = self
+            .held
+            .iter()
+            .position(|entry| entry.key.wire_key() == *key)
+        else {
+            return Vec::new();
+        };
+        let entry = self.held.remove(index);
+        self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+        vec![entry.packet_id]
+    }
+
+    /// Release every expired SYN. The controller gets no second chance.
+    pub fn sweep(&mut self, now: Instant) -> Vec<u32> {
+        let mut released = Vec::new();
+        let mut index = 0;
+        while index < self.held.len() {
+            if now >= self.held[index].deadline {
+                let entry = self.held.swap_remove(index);
+                self.stats.timed_out = self.stats.timed_out.saturating_add(1);
+                released.push(entry.packet_id);
+            } else {
+                index += 1;
+            }
+        }
+        self.dns_queries.retain(|query| query.expires > now);
+        self.dns_names.retain(|name| name.expires > now);
+        released
+    }
+
+    /// Release all held SYNs, used on shutdown and control disconnect.
+    pub fn flush(&mut self) -> Vec<u32> {
+        let released = self.held.drain(..).map(|entry| entry.packet_id).collect();
+        self.dns_queries.clear();
+        self.dns_names.clear();
+        released
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn syn(
+        source: [u8; 4],
+        source_port: u16,
+        destination: [u8; 4],
+        destination_port: u16,
+    ) -> Vec<u8> {
+        let mut packet = vec![0_u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..28].copy_from_slice(&7_u32.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = 0x02;
+        packet[34..36].copy_from_slice(&65_535_u16.to_be_bytes());
+        let sum = {
+            packet[10] = 0;
+            packet[11] = 0;
+            let mut sum = 0_u32;
+            for pair in packet.chunks_exact(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        };
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn first_syn_is_held_once_and_released_once() {
+        let now = Instant::now();
+        let mut table = EarlyTcpTable::new();
+        let packet = syn([192, 0, 2, 10], 40_000, [198, 51, 100, 20], 443);
+        let key = TcpFlowKey::from_packet(&packet).unwrap().wire_key();
+        let event = R2oEarlyTcpEvent {
+            key,
+            client_is_low: true,
+            host: Vec::new(),
+        };
+        let feed = table.feed(11, &packet, now, true, |_| true);
+        assert_eq!(feed.verdict, Some(EarlyVerdict::Hold));
+        assert_eq!(feed.event.unwrap(), event);
+        assert!(feed.released.is_empty());
+        let duplicate = table.feed(12, &packet, now, true, |_| true);
+        assert_eq!(duplicate.verdict, Some(EarlyVerdict::Drop));
+        assert_eq!(table.release(&key), vec![11]);
+        assert!(table.release(&key).is_empty());
+        assert_eq!(table.stats().held, 1);
+        assert_eq!(table.stats().released, 1);
+        assert_eq!(table.stats().duplicates, 1);
+    }
+
+    #[test]
+    fn timeout_and_control_disconnect_fail_open() {
+        let now = Instant::now();
+        let mut table = EarlyTcpTable::new();
+        let packet = syn([192, 0, 2, 10], 40_001, [198, 51, 100, 21], 443);
+        assert_eq!(
+            table.feed(21, &packet, now, true, |_| true).verdict,
+            Some(EarlyVerdict::Hold)
+        );
+        assert_eq!(
+            table.sweep(now + EARLY_SYN_HOLD - Duration::from_millis(1)),
+            Vec::<u32>::new()
+        );
+        assert_eq!(table.sweep(now + EARLY_SYN_HOLD), vec![21]);
+        assert_eq!(table.stats().timed_out, 1);
+
+        assert_eq!(
+            table
+                .feed(22, &packet, now + EARLY_SYN_HOLD, true, |_| true)
+                .verdict,
+            Some(EarlyVerdict::Hold)
+        );
+        assert_eq!(table.flush(), vec![22]);
+    }
+
+    #[test]
+    fn ineligible_or_disabled_syn_passes_without_ownership() {
+        let now = Instant::now();
+        let mut table = EarlyTcpTable::new();
+        let packet = syn([192, 0, 2, 10], 40_002, [198, 51, 100, 22], 443);
+        assert_eq!(
+            table.feed(31, &packet, now, true, |_| false).verdict,
+            Some(EarlyVerdict::Pass)
+        );
+        assert_eq!(
+            table.feed(32, &packet, now, false, |_| true).verdict,
+            Some(EarlyVerdict::Pass)
+        );
+        assert_eq!(table.pending(), 0);
+    }
+
+    #[test]
+    fn dns_answer_is_bound_to_the_asking_client_and_address() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let mut query = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in ["example", "test"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let query_packet_len = 20 + 8 + query.len();
+        let mut query_packet = vec![0_u8; query_packet_len];
+        query_packet[0] = 0x45;
+        query_packet[2..4].copy_from_slice(&(query_packet_len as u16).to_be_bytes());
+        query_packet[9] = 17;
+        query_packet[12..16].copy_from_slice(&[192, 0, 2, 10]);
+        query_packet[16..20].copy_from_slice(&[192, 0, 2, 53]);
+        query_packet[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
+        query_packet[22..24].copy_from_slice(&53_u16.to_be_bytes());
+        query_packet[24..26].copy_from_slice(&((8 + query.len()) as u16).to_be_bytes());
+        query_packet[28..].copy_from_slice(&query);
+        table.observe_dns(&query_packet, now);
+        assert_eq!(
+            table.dns_name(
+                IpAddr::V4([192, 0, 2, 10].into()),
+                IpAddr::V4([198, 51, 100, 20].into()),
+                now
+            ),
+            Vec::<u8>::new()
+        );
+
+        let mut answer = query.clone();
+        answer[2] = 0x81;
+        answer[3] = 0x80;
+        answer[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 20]);
+        let answer_packet_len = 20 + 8 + answer.len();
+        let mut answer_packet = vec![0_u8; answer_packet_len];
+        answer_packet[0] = 0x45;
+        answer_packet[2..4].copy_from_slice(&(answer_packet_len as u16).to_be_bytes());
+        answer_packet[9] = 17;
+        answer_packet[12..16].copy_from_slice(&[192, 0, 2, 53]);
+        answer_packet[16..20].copy_from_slice(&[192, 0, 2, 10]);
+        answer_packet[20..22].copy_from_slice(&53_u16.to_be_bytes());
+        answer_packet[22..24].copy_from_slice(&40_000_u16.to_be_bytes());
+        answer_packet[24..26].copy_from_slice(&((8 + answer.len()) as u16).to_be_bytes());
+        answer_packet[28..].copy_from_slice(&answer);
+        table.observe_dns(&answer_packet, now);
+        assert_eq!(
+            table.dns_name(
+                IpAddr::V4([192, 0, 2, 10].into()),
+                IpAddr::V4([198, 51, 100, 20].into()),
+                now
+            ),
+            b"example.test"
+        );
+        assert_eq!(
+            table.dns_name(
+                IpAddr::V4([192, 0, 2, 11].into()),
+                IpAddr::V4([198, 51, 100, 20].into()),
+                now
+            ),
+            b""
+        );
+    }
+}

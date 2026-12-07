@@ -5,6 +5,7 @@ pub mod client_tls;
 pub mod conntrack;
 #[cfg(target_os = "linux")]
 pub mod control;
+pub mod early_tcp;
 pub mod engine;
 pub mod error_text;
 pub mod flow_capacity;

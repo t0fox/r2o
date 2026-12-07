@@ -186,6 +186,20 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
     };
     let q4 = platform.queue(4).to_string();
     let q6 = platform.queue(6).to_string();
+    let early_dns = std::env::var("R2O_EARLY_TCP_PREFLIGHT").as_deref() == Ok("1");
+    let dns_ports = nft_ports(&platform.dns);
+    let (early_dns_in, early_dns_out) = if early_dns {
+        (
+            format!(
+                "iifname != \"lo\" meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport {{ {dns_ports} }} ct direction original ct original packets 1-2 queue num {q4} bypass\n        iifname != \"lo\" meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport {{ {dns_ports} }} ct direction original ct original packets 1-2 queue num {q6} bypass"
+            ),
+            format!(
+                "meta nfproto ipv4 meta l4proto {{ tcp, udp }} th sport {{ {dns_ports} }} queue num {q4} bypass\n        meta nfproto ipv6 meta l4proto {{ tcp, udp }} th sport {{ {dns_ports} }} queue num {q6} bypass"
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let config = [
         ("@MARK@", platform.raw.to_string()),
         ("@WARP_OUTER@", r2o_core::warp::OUTER_MARK.to_string()),
@@ -210,6 +224,8 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
         ("@PLAIN_REPLY@", plain_reply),
         ("@GATE_OUT@", gate_out),
         ("@GATE_IN@", gate_in),
+        ("@EARLY_DNS_IN@", early_dns_in),
+        ("@EARLY_DNS_OUT@", early_dns_out),
     ];
     let mut text = include_str!("firewall.nft").to_string();
     for (key, value) in config {

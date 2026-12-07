@@ -552,6 +552,8 @@ impl NamePlans {
                 })
             } else if ok && frame.kind == COMMAND_SET_NAME {
                 self.name_binding_context(body, false)
+            } else if ok && frame.kind == COMMAND_SET_NAME_PROBE {
+                self.probe_binding_context(body, trial_id)
             } else {
                 None
             },
@@ -632,6 +634,46 @@ impl NamePlans {
             family,
             shape,
             temporary: false,
+            epoch: self.epoch,
+        })
+    }
+
+    /// Контекст поколения временной TCP-пробы. Нужен раннему preflight,
+    /// чтобы APPLIED клиентского потока сверялся не только по plan/trial,
+    /// но и по generation/epoch датапата.
+    fn probe_binding_context(
+        &self,
+        body: &[u8],
+        trial_id: Option<[u8; 16]>,
+    ) -> Option<BindingContext> {
+        let trial_id = trial_id?;
+        let name_len = usize::from(*body.first()?);
+        let fields_end = 5_usize.checked_add(name_len)?;
+        if body.len() <= fields_end {
+            return None;
+        }
+        let shape = *body.get(1 + name_len)?;
+        let family = *body.get(2 + name_len)?;
+        let source_port = u16::from_be_bytes([*body.get(3 + name_len)?, *body.get(4 + name_len)?]);
+        let host = canonical_probe_name(&body[1..1 + name_len], shape, family)?;
+        let key = NameProbeKey {
+            name: NamePlanKey {
+                host,
+                family,
+                shape,
+            },
+            source_port,
+        };
+        let probe = self.probes.get(&key)?;
+        if probe.trial_id != trial_id {
+            return None;
+        }
+        Some(BindingContext {
+            generation: probe.generation,
+            kind: 1,
+            family,
+            shape,
+            temporary: true,
             epoch: self.epoch,
         })
     }
@@ -1181,6 +1223,49 @@ impl NamePlans {
                     source_port,
                 })
                 .is_some_and(|probe| probe.plan.stream_input())
+    }
+
+    /// Есть ли подтверждённый план каталога, который ещё не привязан к этому
+    /// клиентскому порту. Именно это условие разрешает ограниченное удержание
+    /// первого SYN. Уже установленная endpoint-проба не требует preflight.
+    pub fn has_early_tcp_candidate(
+        &self,
+        name: Option<&[u8]>,
+        address: Address,
+        family: u8,
+        source_port: u16,
+        destination_port: u16,
+    ) -> bool {
+        if address.family() != family || !matches!(family, 4 | 6) || destination_port == 0 {
+            return false;
+        }
+        if self.has_tls_probe_at_endpoint(family, source_port, address, destination_port)
+            || (name.is_some_and(|name| !name.is_empty())
+                && self.has_syn_endpoint_probe(
+                    SocketAddr::new(address.as_ip_addr(), destination_port),
+                    source_port,
+                ))
+        {
+            return false;
+        }
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => {
+                self.has_tls_candidate_target_endpoint(
+                    Some(name),
+                    Some(address),
+                    family,
+                    source_port,
+                    destination_port,
+                ) || self.has_tls_candidate_target(Some(name), None, family, source_port)
+            }
+            None => self.has_tls_candidate_target_endpoint(
+                None,
+                Some(address),
+                family,
+                0,
+                destination_port,
+            ),
+        }
     }
 
     pub fn has_tls_candidate(&self, family: u8) -> bool {
@@ -2972,6 +3057,12 @@ impl NamePlans {
                 }
                 found = Some(probe);
             }
+        }
+        if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
+            eprintln!(
+                "r2o-datapath: endpoint probe lookup host={host} sport={source_port} seen_shape={seen_shape} found={}",
+                found.is_some()
+            );
         }
         let probe = found?;
         Self::touch_probe(probe, self.next_plan_clock());

@@ -7,15 +7,15 @@ mod app {
     use r2o_core::control::{
         ACK_BAD_ARGS, ACK_OK, Ack, AppliedEvent, COMMAND_SET_TCP_STALL_BUDGETS, EVENT_APPLIED,
         EVENT_HELLO, EVENT_HTTP_PORTAL, EVENT_HTTP_RESPONSE, EVENT_R2O_QUIC_STALL,
-        EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY_RST,
-        EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY, EVENT_R2O_TCP_REPEAT,
-        EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_RST_CUT, EVENT_R2O_TCP_SILENT,
-        EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN, EVENT_R2O_VOICE_SUSPECT, EVENT_REFUSED,
-        EVENT_STATS, Frame, HttpPortalEvent, HttpResponseEvent, PROTOCOL_VERSION,
+        EVENT_R2O_QUIC_SUSPECT, EVENT_R2O_TCP_CLEAN_HANDSHAKE, EVENT_R2O_TCP_EARLY,
+        EVENT_R2O_TCP_EARLY_RST, EVENT_R2O_TCP_EXCHANGE, EVENT_R2O_TCP_FIN_RETRY,
+        EVENT_R2O_TCP_REPEAT, EVENT_R2O_TCP_RST_AFTER_APP, EVENT_R2O_TCP_RST_CUT,
+        EVENT_R2O_TCP_SILENT, EVENT_R2O_TCP_STALL, EVENT_R2O_TCP_SYN, EVENT_R2O_VOICE_SUSPECT,
+        EVENT_REFUSED, EVENT_STATS, Frame, HttpPortalEvent, HttpResponseEvent, PROTOCOL_VERSION,
         R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent,
         R2oTcpExchangeEvent as R2oTcpExchangeControlEvent, R2oTcpFinRetryEvent, R2oTcpRepeatEvent,
         R2oTcpRstCutSignalEvent, R2oTcpSynEvent, RELEASE_ID, RefusedEvent,
-        decode_set_tcp_stall_budgets,
+        decode_early_tcp_release, decode_set_tcp_stall_budgets,
     };
     use r2o_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
     use r2o_datapath::capture::{tcp_hello_from_packet, tcp_http_hello_from_packet};
@@ -24,6 +24,7 @@ mod app {
         R2oConntrackWatchResult,
     };
     use r2o_datapath::control::{ControlServer, NamePlans};
+    use r2o_datapath::early_tcp::{EarlyTcpStats, EarlyTcpTable, EarlyVerdict};
     use r2o_datapath::engine::{
         PacketDecision, R2oTcpExchangeEvent, R2oTcpRstCutEvent, R2oTcpRstEvent, TcpSessions,
         WirePacket, decide_with_session, decide_with_session_mtu, decide_with_session_probe,
@@ -1385,6 +1386,24 @@ mod app {
         );
     }
 
+    fn r2o_log_early_tcp_stats(early: &EarlyTcpTable) {
+        let stats: EarlyTcpStats = early.stats();
+        eprintln!(
+            "r2o-datapath: ранний TCP-preflight: удержано={} освобождено={} таймаутов={} дублей={} отменено={} нет_кандидата={} ёмкость={} имён_DNS={} запросов_DNS={} ответов_DNS={} отказов_DNS={}",
+            stats.held,
+            stats.released,
+            stats.timed_out,
+            stats.duplicates,
+            stats.cancelled,
+            stats.no_candidate,
+            stats.full,
+            stats.dns_names,
+            stats.dns_queries,
+            stats.dns_answers,
+            stats.dns_rejected
+        );
+    }
+
     fn r2o_log_payload_stats(tcp_sessions: &TcpSessions) {
         let payload_stats = tcp_sessions.r2o_tcp_payload_stats();
         eprintln!(
@@ -1825,6 +1844,17 @@ mod app {
             .transpose()?;
         let mut name_plans = NamePlans::with_capacity(options.flow_capacity.slots());
         name_plans.r2o_set_send_maxlen(effective_send_maxlen);
+        let early_tcp_enabled = std::env::var("R2O_EARLY_TCP_PREFLIGHT").as_deref() == Ok("1")
+            && options.mode == RuntimeMode::Apply
+            && !options.check_only
+            && options.control_wire == r2o_core::control::WireProfile::V48;
+        let mut early_tcp = EarlyTcpTable::new();
+        if early_tcp_enabled {
+            eprintln!(
+                "r2o-datapath: экспериментальный ранний TCP-preflight включён (удержание SYN до {} мс)",
+                r2o_datapath::early_tcp::EARLY_SYN_HOLD.as_millis()
+            );
+        }
         let mut socket = QueueSocket::open(
             queue,
             options.protocol_family,
@@ -2004,6 +2034,8 @@ mod app {
                     );
                 }
                 drain_queued(&mut socket, &mut batch, packet_type);
+                let early_released = early_tcp.flush();
+                release_accepting(&mut socket, &early_released);
                 let released = holding.flush(Instant::now(), name_plans.revision(), true);
                 r2o_report_incomplete_captures(
                     &mut holding,
@@ -2096,6 +2128,7 @@ mod app {
                 r2o_log_payload_stats(&tcp_sessions);
                 r2o_log_capture_stats(&tcp_sessions);
                 r2o_log_hold_stats(&holding);
+                r2o_log_early_tcp_stats(&early_tcp);
                 r2o_log_http80_stats(&holding);
                 r2o_log_plan_stats(&tcp_sessions, raw.as_ref());
                 r2o_log_hold_ownership();
@@ -2308,6 +2341,7 @@ mod app {
                 r2o_log_capture_stats(&tcp_sessions);
                 r2o_log_payload_stats(&tcp_sessions);
                 r2o_log_hold_stats(&holding);
+                r2o_log_early_tcp_stats(&early_tcp);
                 r2o_log_http80_stats(&holding);
                 r2o_log_plan_stats(&tcp_sessions, raw.as_ref());
                 r2o_log_hold_ownership();
@@ -2468,6 +2502,12 @@ mod app {
             let timeout = scheduled
                 .timeout_ms(now, 200)
                 .min(holding.timeout_ms(now, 200))
+                .min(early_tcp.next_deadline().map_or(200, |deadline| {
+                    deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, 200) as i32
+                }))
                 .min(udp_holds.timeout_ms(now, 200))
                 .min(udp_deferred_verdicts.timeout_ms(now, 200))
                 .min(udp_deferred_resends.timeout_ms(now, 200))
@@ -2726,7 +2766,30 @@ mod app {
             }
             if control_wake && let Some(control) = control.as_mut() {
                 for command in control.poll()? {
-                    let ack = if command.kind == r2o_core::control::COMMAND_ARM_SHAPE {
+                    let ack = if command.kind == r2o_core::control::COMMAND_EARLY_TCP_RELEASE {
+                        match decode_early_tcp_release(&command) {
+                            Ok((key, _installed)) => {
+                                let released = early_tcp.release(&key);
+                                release_accepting(&mut socket, &released);
+                                Ack {
+                                    command: command.kind,
+                                    ok: true,
+                                    reason: ACK_OK,
+                                    trial_id: None,
+                                    area_id: None,
+                                    binding_context: None,
+                                }
+                            }
+                            Err(_) => Ack {
+                                command: command.kind,
+                                ok: false,
+                                reason: ACK_BAD_ARGS,
+                                trial_id: None,
+                                area_id: None,
+                                binding_context: None,
+                            },
+                        }
+                    } else if command.kind == r2o_core::control::COMMAND_ARM_SHAPE {
                         let (ack, captured) = control.arm_client_shape(&command);
                         if let Some((kind, body)) = captured
                             && let Err(error) = control.send_event(kind, &body)
@@ -2771,6 +2834,8 @@ mod app {
                     }
                     journal_seen = 0;
                     journal_peer_connected = false;
+                    let early_released = early_tcp.flush();
+                    release_accepting(&mut socket, &early_released);
                     name_plans.clear_probes();
                     if let Some(opaque) = opaque_flows.as_mut() {
                         opaque.disconnect();
@@ -2843,6 +2908,8 @@ mod app {
                 }
                 owner.sweep(release_now);
             }
+            let early_released = early_tcp.sweep(release_now);
+            release_accepting(&mut socket, &early_released);
             let released = holding.flush(release_now, name_plans.revision(), false);
             r2o_report_incomplete_captures(
                 &mut holding,
@@ -3371,6 +3438,77 @@ mod app {
                         // делаем это на входе пакета до выбора плана.
                         name_plans.prune_expired_probes(now);
                         let packet_view = r2o_core::packet::PacketView::parse(bytes);
+                        if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some()
+                            && let Some(view) = packet_view.as_ref()
+                            && let Some(tcp) = view.tcp_segment(bytes)
+                            && (tcp.source_port == 443 || tcp.destination_port == 443)
+                        {
+                            eprintln!(
+                                "r2o-datapath: tcp443 mark={:?} hook={:?} controller_probe={} {}:{} -> {}:{} flags={:#04x} payload={}",
+                                packet.mark,
+                                queue_hook,
+                                controller_probe,
+                                tcp.source_port,
+                                tcp.destination_port,
+                                view.src.as_ip_addr(),
+                                view.dst.as_ip_addr(),
+                                tcp.flags,
+                                tcp.payload.len()
+                            );
+                        }
+                        if early_tcp_enabled
+                            && !controller_probe
+                            && !rpdb_observe_only
+                            && !tcp_sessions.r2o_is_damaged_packet(bytes)
+                        {
+                            let feed = early_tcp.feed(packet_id, bytes, now, true, |event| {
+                                let Some(view) = r2o_core::packet::PacketView::parse(bytes) else {
+                                    return false;
+                                };
+                                let Some(tcp) = view.tcp_segment(bytes) else {
+                                    return false;
+                                };
+                                let name =
+                                    (!event.host.is_empty()).then_some(event.host.as_slice());
+                                name_plans.has_early_tcp_candidate(
+                                    name,
+                                    view.dst,
+                                    view.family,
+                                    tcp.source_port,
+                                    tcp.destination_port,
+                                )
+                            });
+                            release_accepting(&mut socket, &feed.released);
+                            let verdict = feed.verdict.unwrap_or(EarlyVerdict::Pass);
+                            if let Some(event) = feed.event {
+                                let sent = event.event_body().is_some_and(|body| {
+                                    control.as_mut().is_some_and(|control| {
+                                        matches!(
+                                            control.try_send_event(EVENT_R2O_TCP_EARLY, &body),
+                                            Ok(true)
+                                        )
+                                    })
+                                });
+                                if !sent {
+                                    // The controller cannot decide: return the
+                                    // original SYN exactly once and do not let
+                                    // the ordinary path issue a second verdict.
+                                    let released = early_tcp.release(&event.key);
+                                    release_accepting(&mut socket, &released);
+                                    continue;
+                                }
+                            }
+                            if verdict == EarlyVerdict::Drop {
+                                send_verdicts(&mut socket, &[packet_id], NF_DROP, false)?;
+                                continue;
+                            }
+                            if verdict == EarlyVerdict::Hold {
+                                // The id intentionally has no verdict yet. The
+                                // controller release or the deadline sweep will
+                                // return this exact original with NF_ACCEPT.
+                                continue;
+                            }
+                        }
                         if !controller_probe
                             && let Some(state) = meta_state_dir.as_deref()
                             && meta_observed_dns_at.is_none_or(|last| {

@@ -2744,8 +2744,11 @@ pub fn encode_ack_with_identifiers_profile(
                 return Err("ACK подтверждаемой установки содержит неверный контекст привязки");
             }
         } else if !ok
-            || trial_id.is_some()
-            || !matches!(command, COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING)
+            || (trial_id.is_some() && command != COMMAND_SET_NAME_PROBE)
+            || !matches!(
+                command,
+                COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING | COMMAND_SET_NAME_PROBE
+            )
             || !valid_binding
         {
             return Err("контекст привязки ACK допустим только для постоянного HTTP-плана имени");
@@ -2839,7 +2842,7 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
     let remaining = frame.body.len() - cursor;
     let trial_id = if supports_trial_id
         && (remaining == 16
-            || bound_install
+            || (bound_install || command == COMMAND_SET_NAME_PROBE)
                 && (remaining == 16 + ACK_BINDING_CONTEXT_LEN
                     || remaining == 16 + BINDING_CONTEXT_LEN))
     {
@@ -2865,7 +2868,11 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
     };
     let binding_context = if cursor == frame.body.len() {
         None
-    } else if bound_install || matches!(command, COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING)
+    } else if bound_install
+        || matches!(
+            command,
+            COMMAND_SET_NAME | COMMAND_INSTALL_CATALOG_BINDING | COMMAND_SET_NAME_PROBE
+        )
     {
         let context = if frame.body.len() == cursor + ACK_BINDING_CONTEXT_LEN
             && frame.body[cursor..cursor + 4] == *ACK_BINDING_CONTEXT_MAGIC
@@ -2920,6 +2927,13 @@ pub fn decode_ack_profile(profile: WireProfile, frame: &Frame) -> Result<Ack, &'
 }
 
 fn valid_install_ack_binding(command: u16, binding: &BindingContext) -> bool {
+    if command == COMMAND_SET_NAME_PROBE {
+        return binding.is_known()
+            && matches!(binding.family, 4 | 6)
+            && binding.temporary
+            && binding.kind == 1
+            && (binding.shape == 0 || is_tcp_plan_shape(binding.shape));
+    }
     binding.is_known()
         && matches!(binding.family, 4 | 6)
         && !binding.temporary
@@ -3048,6 +3062,30 @@ mod ack_binding_context_tests {
             ]
         );
         assert!(encode_delete_name_bound("example.test", 6, BindingContext::default()).is_err());
+    }
+
+    #[test]
+    fn temporary_tcp_probe_ack_round_trips_generation_and_shape_zero() {
+        let binding = BindingContext {
+            generation: 77,
+            kind: 1,
+            family: 4,
+            shape: 0,
+            temporary: true,
+            epoch: [3; 16],
+        };
+        let bytes = encode_ack_with_binding(
+            super::COMMAND_SET_NAME_PROBE,
+            true,
+            0,
+            Some([4; 16]),
+            Some(binding),
+        )
+        .expect("temporary TCP probe ACK");
+        let frame = read_frame(&mut Cursor::new(bytes)).unwrap();
+        let ack = decode_ack(&frame).unwrap();
+        assert_eq!(ack.trial_id, Some([4; 16]));
+        assert_eq!(ack.binding_context, Some(binding));
     }
 
     #[test]
@@ -3940,6 +3978,92 @@ pub fn decode_r2o_tcp_early_rst(frame: &Frame) -> Result<R2oTcpEarlyRstEvent, &'
 pub const EVENT_R2O_CLIENT_TLS: u16 = 0x0026;
 /// Первый SYN клиентского TCP-потока до ClientHello.
 pub const EVENT_R2O_TCP_SYN: u16 = 0x0027;
+/// Экспериментальный ранний TCP-preflight: SYN удержан, имя получено из DNS.
+pub const EVENT_R2O_TCP_EARLY: u16 = 0x0029;
+/// Освобождение удержанного ранним preflight первого SYN.
+pub const COMMAND_EARLY_TCP_RELEASE: u16 = 0x00a4;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct R2oEarlyTcpEvent {
+    pub key: [u8; KEY_LEN],
+    pub client_is_low: bool,
+    /// DNS-имя, сопоставленное ответу для этого клиента и адреса.
+    /// Пустая строка означает адресный путь без имени.
+    pub host: Vec<u8>,
+}
+
+impl R2oEarlyTcpEvent {
+    pub fn event_body(&self) -> Option<Vec<u8>> {
+        if !valid_flow_key(&self.key)
+            || self.key[37] != 6
+            || self.host.len() > MAX_DNS_NAME_LEN
+            || self.host.contains(&0)
+            || !self.host.is_ascii()
+        {
+            return None;
+        }
+        let mut body = Vec::with_capacity(KEY_LEN + 2 + self.host.len());
+        body.extend_from_slice(&self.key);
+        body.push(u8::from(self.client_is_low));
+        body.push(self.host.len() as u8);
+        body.extend_from_slice(&self.host);
+        Some(body)
+    }
+}
+
+pub fn decode_r2o_early_tcp(frame: &Frame) -> Result<R2oEarlyTcpEvent, &'static str> {
+    if frame.kind != EVENT_R2O_TCP_EARLY || frame.body.len() < KEY_LEN + 2 {
+        return Err("неверный размер события раннего TCP-preflight");
+    }
+    let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]
+        .try_into()
+        .map_err(|_| "неверный ключ раннего TCP-preflight")?;
+    let client_is_low = frame.body[KEY_LEN];
+    let host_len = usize::from(frame.body[KEY_LEN + 1]);
+    let host = frame.body[KEY_LEN + 2..].to_vec();
+    if !valid_flow_key(&key)
+        || key[37] != 6
+        || client_is_low > 1
+        || host_len != host.len()
+        || host.len() > MAX_DNS_NAME_LEN
+        || host.contains(&0)
+        || !host.is_ascii()
+    {
+        return Err("событие раннего TCP-preflight содержит неверные поля");
+    }
+    Ok(R2oEarlyTcpEvent {
+        key,
+        client_is_low: client_is_low == 1,
+        host,
+    })
+}
+
+pub fn encode_early_tcp_release(
+    key: &[u8; KEY_LEN],
+    installed: bool,
+) -> Result<Vec<u8>, &'static str> {
+    if !valid_flow_key(key) || key[37] != 6 {
+        return Err("освобождение раннего SYN требует TCP-поток");
+    }
+    let mut body = Vec::with_capacity(KEY_LEN + 1);
+    body.extend_from_slice(key);
+    body.push(u8::from(installed));
+    encode_frame(COMMAND_EARLY_TCP_RELEASE, &body)
+}
+
+pub fn decode_early_tcp_release(frame: &Frame) -> Result<([u8; KEY_LEN], bool), &'static str> {
+    if frame.kind != COMMAND_EARLY_TCP_RELEASE || frame.body.len() != KEY_LEN + 1 {
+        return Err("неверная длина освобождения раннего SYN");
+    }
+    let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]
+        .try_into()
+        .map_err(|_| "неверный ключ освобождения раннего SYN")?;
+    let installed = frame.body[KEY_LEN];
+    if !valid_flow_key(&key) || key[37] != 6 || installed > 1 {
+        return Err("освобождение раннего SYN содержит неверный поток");
+    }
+    Ok((key, installed == 1))
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -4527,6 +4651,57 @@ mod tcp_syn_event_tests {
             .event_body()
             .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod early_tcp_event_tests {
+    use super::{
+        COMMAND_EARLY_TCP_RELEASE, EVENT_R2O_TCP_EARLY, Frame, KEY_LEN, R2oEarlyTcpEvent,
+        decode_early_tcp_release, decode_r2o_early_tcp, encode_early_tcp_release,
+    };
+
+    fn key() -> [u8; KEY_LEN] {
+        let mut key = [0; KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 10]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 80]);
+        key[33..35].copy_from_slice(&45_000_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+        key[37] = 6;
+        key
+    }
+
+    #[test]
+    fn early_tcp_event_keeps_dns_name_and_rejects_bad_lengths() {
+        let event = R2oEarlyTcpEvent {
+            key: key(),
+            client_is_low: true,
+            host: b"example.test".to_vec(),
+        };
+        let frame = Frame {
+            kind: EVENT_R2O_TCP_EARLY,
+            body: event.event_body().unwrap(),
+        };
+        assert_eq!(decode_r2o_early_tcp(&frame), Ok(event));
+        let mut bad = frame;
+        bad.body.push(b'!');
+        assert!(decode_r2o_early_tcp(&bad).is_err());
+    }
+
+    #[test]
+    fn early_tcp_release_roundtrip_and_zero_plan_flag() {
+        let command = encode_early_tcp_release(&key(), true).unwrap();
+        let frame = Frame {
+            kind: COMMAND_EARLY_TCP_RELEASE,
+            body: command[6..].to_vec(),
+        };
+        assert_eq!(decode_early_tcp_release(&frame), Ok((key(), true)));
+        let frame = Frame {
+            kind: COMMAND_EARLY_TCP_RELEASE,
+            body: command[6..command.len() - 1].to_vec(),
+        };
+        assert!(decode_early_tcp_release(&frame).is_err());
     }
 }
 

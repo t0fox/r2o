@@ -1252,6 +1252,57 @@ pub fn r2o_fetch_connected_stream_with_packet_budget_phase_budget_and_encoding(
     )
 }
 
+/// Laboratory-only trust seam for a controlled QEMU origin. Production runs
+/// leave `R2O_LAB_CA_FILE` unset and use only the compiled WebPKI roots.
+pub fn r2o_fetch_connected_stream_with_optional_lab_ca(
+    options: &FetchOptions,
+    stream: TcpStream,
+) -> Result<FetchResult, String> {
+    options.validate()?;
+    let address = resolve_target(options)?;
+    let peer = stream
+        .peer_addr()
+        .map_err(|error| format!("не удалось проверить адрес HTTPS-зонда: {error}"))?;
+    if peer != address {
+        return Err(format!(
+            "TCP-сокет подключён к {peer}, ожидался HTTPS-адрес {address}"
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = std::env::var_os("R2O_LAB_CA_FILE") {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("лабораторный CA не прочитан: {error}"))?;
+        for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
+            let Some(end) = block.find("-----END CERTIFICATE-----") else {
+                continue;
+            };
+            let encoded: String = block[..end]
+                .chars()
+                .filter(|character| !character.is_ascii_whitespace())
+                .collect();
+            use base64::Engine as _;
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|error| format!("лабораторный CA повреждён: {error}"))?;
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der))
+                .map_err(|error| format!("лабораторный CA отвергнут: {error}"))?;
+        }
+    }
+    r2o_fetch_connected_stream_with_roots_and_encoding(
+        options,
+        stream,
+        address,
+        Instant::now(),
+        R2oFetchEncoding::Identity,
+        roots,
+        None,
+        None,
+        None,
+    )
+}
+
 /// Run the same HTTP verifier with a TLS connection that can reproduce the
 /// exact measured layout. A preparation error occurs before any TLS write.
 pub fn fetch_tcp_order(
