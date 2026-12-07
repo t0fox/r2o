@@ -3,12 +3,14 @@ use crate::{
     dns_observer::Observer,
     duration_ms,
     echo::Echo,
+    exit_policy,
     game_runtime::LiveGames,
+    invalid,
     linux::{self, Routes},
     masque::ServerName,
     masque_carrier::MasqueRoute,
     measure::{ObservedExit, Probe},
-    operation::Operation,
+    operation::{CONNECT_REQUEST, Operation},
     routing::Routing,
     scan::{self, Candidate, Endpoint, ExitPolicy},
     state,
@@ -16,7 +18,7 @@ use crate::{
     wireguard::HandshakeDiagnostics,
 };
 use r2o_core::process_diagnostics::{ProcStat, status_number};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
@@ -31,6 +33,91 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(9);
 const DOMAIN_REFRESH: Duration = Duration::from_secs(60);
 const NO_FOREIGN_EXIT: &str = "подтверждённый зарубежный выход WARP не найден";
 const NO_FOREIGN_EDGE: &str = "зарубежный узел для прямого подключения WARP не найден";
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    protocol: Protocol,
+    preferred: Option<SocketAddr>,
+    via_masque: Option<SocketAddr>,
+    automatic: bool,
+    exit_policy: ExitPolicy,
+}
+
+impl Request {
+    pub fn parse(protocol: &str, options: &[&str]) -> io::Result<Self> {
+        let protocol = Protocol::parse(protocol)?;
+        let auto = options.strip_prefix(&["--auto"]);
+        let (exit_policy, options) = match auto {
+            Some(options) => exit_policy(protocol, options)?,
+            None => (ExitPolicy::Any, options),
+        };
+        let parse_endpoint = |value: &str| {
+            value
+                .parse()
+                .map_err(|_| invalid("ожидался адрес узла IP:порт"))
+        };
+        let (preferred, via_masque) = match options {
+            [] => (None, None),
+            ["--endpoint", endpoint] => (Some(parse_endpoint(endpoint)?), None),
+            ["--endpoint", endpoint, "--via-masque", carrier] => (
+                Some(parse_endpoint(endpoint)?),
+                Some(parse_endpoint(carrier)?),
+            ),
+            _ => return Err(crate::usage()),
+        };
+        Self {
+            protocol,
+            preferred,
+            via_masque,
+            automatic: auto.is_some(),
+            exit_policy,
+        }
+        .validate()
+    }
+
+    fn validate(self) -> io::Result<Self> {
+        if (!self.automatic && self.exit_policy != ExitPolicy::Any)
+            || (self.protocol.masque().is_some() && self.exit_policy == ExitPolicy::ForeignEdge)
+        {
+            return Err(invalid("некорректный режим выхода WARP"));
+        }
+        if let Some(address) = self.preferred {
+            scan::validate_endpoint(self.protocol, address)?;
+        }
+        if let Some(carrier) = self.via_masque {
+            if self.automatic || self.protocol.masque().is_some() {
+                return Err(invalid(
+                    "путь через MASQUE требует ручного WireGuard или AmneziaWG",
+                ));
+            }
+            if !self.preferred.is_some_and(|address| address.is_ipv4()) {
+                return Err(invalid("для WireGuard через MASQUE нужен IPv4-адрес узла"));
+            }
+            scan::validate_endpoint(Protocol::MasqueH2, carrier)?;
+        }
+        Ok(self)
+    }
+
+    pub fn load(dir: &Path) -> io::Result<Option<Self>> {
+        match state::read(&dir.join(CONNECT_REQUEST), 1024) {
+            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
+                .map_err(io::Error::other)?
+                .validate()
+                .map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save(self, dir: &Path) -> io::Result<()> {
+        state::write(
+            &dir.join(CONNECT_REQUEST),
+            &serde_json::to_vec(&self).map_err(io::Error::other)?,
+        )
+    }
+}
 
 #[derive(Serialize)]
 struct Status<'a> {
@@ -96,24 +183,26 @@ impl<'a> Status<'a> {
 
 pub(crate) fn run(
     dir: &Path,
-    protocol: Protocol,
-    preferred: Option<SocketAddr>,
-    via_masque: Option<SocketAddr>,
-    automatic: bool,
-    exit_policy: ExitPolicy,
+    request: Request,
+    restore: bool,
     operation: &Operation,
 ) -> io::Result<()> {
-    let mut status = Status::new(protocol, via_masque);
+    let mut status = Status::new(request.protocol, request.via_masque);
     status.write(dir)?;
-    let result = supervise(
-        dir,
-        protocol,
-        preferred,
-        via_masque,
-        automatic,
-        exit_policy,
-        operation,
-    );
+    let mut retry = Duration::from_secs(1);
+    let result = loop {
+        if operation.stopped() {
+            break Ok(());
+        }
+        match supervise(dir, request, restore, operation) {
+            Err(error) if restore && !operation.stopped() => {
+                recovering(dir, request.protocol, request.via_masque, error)?;
+                operation.wait(retry);
+                retry = (retry * 2).min(MAX_RETRY);
+            }
+            result => break result,
+        }
+    };
     status.error = result.as_ref().err().map(ToString::to_string);
     status.phase = match status.error.as_deref() {
         Some(NO_FOREIGN_EXIT) => "foreign-unavailable",
@@ -124,16 +213,15 @@ pub(crate) fn run(
     result
 }
 
-fn supervise(
-    dir: &Path,
-    protocol: Protocol,
-    preferred: Option<SocketAddr>,
-    via_masque: Option<SocketAddr>,
-    automatic: bool,
-    exit_policy: ExitPolicy,
-    operation: &Operation,
-) -> io::Result<()> {
-    let account = if automatic {
+fn supervise(dir: &Path, request: Request, restore: bool, operation: &Operation) -> io::Result<()> {
+    let Request {
+        protocol,
+        preferred,
+        via_masque,
+        automatic,
+        exit_policy,
+    } = request;
+    let account = if automatic && !restore {
         Account::load_or_register(dir, protocol)?
     } else {
         Account::load(dir, protocol)?
@@ -142,7 +230,8 @@ fn supervise(
     let strict = exit_policy != ExitPolicy::Any;
     let routing = Routing::load_or_default(dir)?;
     linux::check(&routing)?;
-    let mut selection = Selection::new(routing, LiveGames::new(dir)?);
+    let mut selection =
+        Selection::new(routing, LiveGames::new(dir)?, (!restore).then_some(request));
     let mut retry = Duration::from_secs(1);
     let mut lost = None;
     let mut direct = DirectSweep::default();
@@ -153,7 +242,7 @@ fn supervise(
             Err(error) => {
                 recovering(dir, protocol, via_masque, error)?;
                 operation.wait(retry);
-                retry = (retry * 2).min(Duration::from_secs(30));
+                retry = (retry * 2).min(MAX_RETRY);
                 continue;
             }
         };
@@ -305,7 +394,7 @@ fn supervise(
             operation.wait(Duration::from_secs(1));
         } else {
             operation.wait(retry);
-            retry = (retry * 2).min(Duration::from_secs(30));
+            retry = (retry * 2).min(MAX_RETRY);
         }
     }
     Ok(())
@@ -473,6 +562,9 @@ fn session(
     routes
         .lease(&selection.routing, None)
         .map_err(SessionError::Routing)?;
+    if let Some(request) = selection.save_on_ready.take() {
+        request.save(dir).map_err(SessionError::Routing)?;
+    }
     status.write(dir).map_err(SessionError::Routing)?;
     if carrier.is_none()
         && let Err(error) = scan::remember(
@@ -665,16 +757,18 @@ struct Selection {
     pending: Option<Receiver<Vec<IpAddr>>>,
     addresses: Vec<IpAddr>,
     games: LiveGames,
+    save_on_ready: Option<Request>,
 }
 
 impl Selection {
-    fn new(routing: Routing, games: LiveGames) -> Self {
+    fn new(routing: Routing, games: LiveGames, save_on_ready: Option<Request>) -> Self {
         Self {
             routing,
             next_lookup: Instant::now(),
             pending: None,
             addresses: Vec::new(),
             games,
+            save_on_ready,
         }
     }
 
@@ -750,6 +844,98 @@ impl Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let mut nonce = [0; 8];
+            assert!(r2o_core::random::fill_exact(&mut nonce));
+            let dir = std::env::temp_dir()
+                .join(format!("r2o-warp-restore-{:x}", u64::from_ne_bytes(nonce)));
+            state::prepare(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn reconnect_preserves_protocol_endpoints_and_exit_policy_until_manual_stop() {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        assert_eq!(Request::load(dir).unwrap(), None);
+        for request in [
+            Request::parse(
+                "wireguard",
+                &[
+                    "--auto",
+                    "--foreign-edge",
+                    "--endpoint",
+                    "162.159.192.1:2408",
+                ],
+            ),
+            Request::parse(
+                "amnezia-wg",
+                &[
+                    "--endpoint",
+                    "162.159.192.10:2408",
+                    "--via-masque",
+                    "162.159.198.2:443",
+                ],
+            ),
+            Request::parse(
+                "masque-h3",
+                &["--auto", "--foreign", "--endpoint", "162.159.198.2:443"],
+            ),
+        ] {
+            let request = request.unwrap();
+            request.save(dir).unwrap();
+            crate::operation::stop(dir, true).unwrap();
+            assert_eq!(Request::load(dir).unwrap(), Some(request));
+        }
+        crate::operation::stop(dir, false).unwrap();
+        assert_eq!(Request::load(dir).unwrap(), None);
+    }
+
+    #[test]
+    fn restore_keeps_retrying_a_startup_error_until_stopped() {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        let request = Request::parse("wireguard", &[]).unwrap();
+        request.save(dir).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _lock = state::lock(dir).unwrap();
+                let operation = Operation::start(dir, "connect").unwrap();
+                run(dir, Request::load(dir).unwrap().unwrap(), true, &operation).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut first_attempt = None;
+            let mut retried = false;
+            while Instant::now() < deadline && !worker.is_finished() {
+                let status = crate::operation::status(dir);
+                let tunnel = &status["tunnel"];
+                if tunnel["phase"] == "recovering"
+                    && let Some(sample) = tunnel["sampled_at_ms"].as_u64()
+                {
+                    if *first_attempt.get_or_insert(sample) != sample {
+                        retried = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            crate::operation::stop(dir, false).unwrap();
+            worker.join().unwrap();
+            assert!(retried);
+        });
+        assert_eq!(Request::load(dir).unwrap(), None);
+    }
 
     #[test]
     fn automatic_direct_sweep_reaches_later_endpoints_before_repeating() {

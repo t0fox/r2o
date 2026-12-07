@@ -106,7 +106,11 @@ fn run() -> io::Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
     let options = options.iter().map(String::as_str).collect::<Vec<_>>();
     match (command.to_str(), options.as_slice()) {
-        (Some("stop" | "disconnect"), []) => return operation::stop(&dir),
+        (Some("stop" | "disconnect"), []) => {
+            let keep_connection =
+                std::env::var_os("R2O_WARP_PRESERVE_CONNECTION").is_some_and(|value| value == "1");
+            return operation::stop(&dir, keep_connection);
+        }
         (Some("game-list"), []) => {
             println!("{}", games::list(&dir)?);
             return Ok(());
@@ -152,9 +156,14 @@ fn run() -> io::Result<()> {
         if !matches!(rest, [] | ["--speed"]) {
             return Err(usage());
         }
-        operation::stop(&dir)?;
+        operation::stop(&dir, false)?;
     }
-    let _lock = state::lock(&dir)?;
+    let _lock = match state::lock(&dir) {
+        Err(error) if command == "resume" && error.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(());
+        }
+        result => result?,
+    };
     match (command.to_str(), options.as_slice()) {
         (Some("register"), []) => Account::register(&dir),
         (Some("enable-account"), []) => Account::load(&dir)?.retry_enable(),
@@ -232,46 +241,17 @@ fn run() -> io::Result<()> {
         }
         #[cfg(target_os = "linux")]
         (Some("connect"), [protocol, options @ ..]) => {
-            let protocol = Protocol::parse(protocol)?;
-            let automatic = options.first() == Some(&"--auto");
-            let options = options.strip_prefix(&["--auto"]).unwrap_or(options);
-            let (exit_policy, options) = if automatic {
-                exit_policy(protocol, options)?
-            } else {
-                (ExitPolicy::Any, options)
-            };
-            let parse_endpoint = |value: &str, protocol| -> io::Result<SocketAddr> {
-                let address = value
-                    .parse()
-                    .map_err(|_| invalid("ожидался адрес узла IP:порт"))?;
-                scan::validate_endpoint(protocol, address)?;
-                Ok(address)
-            };
-            let (preferred, carrier) = match options {
-                [] => (None, None),
-                ["--endpoint", endpoint] => (Some(parse_endpoint(endpoint, protocol)?), None),
-                ["--endpoint", endpoint, "--via-masque", carrier]
-                    if !automatic && protocol.masque().is_none() =>
-                {
-                    let endpoint = parse_endpoint(endpoint, protocol)?;
-                    if !endpoint.is_ipv4() {
-                        return Err(invalid("для WireGuard через MASQUE нужен IPv4-адрес узла"));
-                    }
-                    let carrier = parse_endpoint(carrier, Protocol::MasqueH2)?;
-                    (Some(endpoint), Some(carrier))
-                }
-                _ => return Err(usage()),
+            let request = connect::Request::parse(protocol, options)?;
+            let operation = operation::Operation::start(&dir, "connect")?;
+            connect::run(&dir, request, false, &operation)
+        }
+        #[cfg(target_os = "linux")]
+        (Some("resume"), []) => {
+            let Some(request) = connect::Request::load(&dir)? else {
+                return Ok(());
             };
             let operation = operation::Operation::start(&dir, "connect")?;
-            connect::run(
-                &dir,
-                protocol,
-                preferred,
-                carrier,
-                automatic,
-                exit_policy,
-                &operation,
-            )
+            connect::run(&dir, request, true, &operation)
         }
         #[cfg(not(target_os = "linux"))]
         (Some("connect"), [_]) => Err(io::Error::new(
