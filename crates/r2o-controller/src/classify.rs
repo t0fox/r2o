@@ -2555,7 +2555,8 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
             {
                 let parsed = r2o_core::tls::parse(&trigger.payload);
                 if parsed.is_client_hello && parsed.record_end == Some(trigger.payload.len()) {
-                    let hello_index = add_observation(&mut result, "hello-ack", &[], Duration::ZERO);
+                    let hello_index =
+                        add_observation(&mut result, "hello-ack", &[], Duration::ZERO);
                     progress("hello-ack", result.probes, 0, 0);
                     match backend.client_hello_ack(
                         &target,

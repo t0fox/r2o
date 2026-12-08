@@ -282,12 +282,7 @@ impl MultiCutOrder {
 
     /// Пересчитываемый рецепт: без измеренной длины и offset SNI. Датапат
     /// материализует разрезы от фактического SNI на каждом ClientHello.
-    pub fn recipe_text(
-        &self,
-        endpoint: SocketAddr,
-        host: &str,
-        segment: usize,
-    ) -> Option<String> {
+    pub fn recipe_text(&self, endpoint: SocketAddr, host: &str, segment: usize) -> Option<String> {
         if self.is_empty()
             || self.veto
             || !r2o_core::plan::TcpOrder::valid_scope(endpoint, host)
@@ -1011,10 +1006,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
-        assert_eq!(
-            plan.tcp_order.as_ref().unwrap().segments,
-            vec![1, 3, 2]
-        );
+        assert_eq!(plan.tcp_order.as_ref().unwrap().segments, vec![1, 3, 2]);
     }
 
     #[test]

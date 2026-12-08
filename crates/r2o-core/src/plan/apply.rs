@@ -545,7 +545,8 @@ impl Plan {
                     && sni.as_ref().is_some_and(|range| {
                         range.start == self.input_sni_off as usize
                             && range.len() == self.input_sni_len as usize
-                            && input.payload[range.clone()].eq_ignore_ascii_case(order.host.as_bytes())
+                            && input.payload[range.clone()]
+                                .eq_ignore_ascii_case(order.host.as_bytes())
                     })
             };
         if !compatible {
@@ -576,11 +577,7 @@ impl Plan {
         }
         let range = |part: u8| {
             let i = usize::from(part) - 1;
-            let start = if i == 0 {
-                0
-            } else {
-                points[i - 1]
-            };
+            let start = if i == 0 { 0 } else { points[i - 1] };
             let end = points.get(i).copied().unwrap_or(input.payload.len());
             start..end
         };

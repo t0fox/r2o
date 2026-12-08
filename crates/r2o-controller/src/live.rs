@@ -620,8 +620,7 @@ pub fn snapshot_with_areas_and_dns(
         // Общая коробка объединяет цели с разными формами TLS и не имеет
         // одной измеренной приметы. Не выдаём это за классификацию: явно
         // говорим, что поведение соединения не измерено.
-        if signals.is_empty()
-            && object.get("id").and_then(Value::as_str) == Some("box-без-приметы")
+        if signals.is_empty() && object.get("id").and_then(Value::as_str) == Some("box-без-приметы")
         {
             let targets = object
                 .get("bindings")

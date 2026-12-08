@@ -1,6 +1,6 @@
 use r2o_core::plan::{
-    EmitKind, OriginalFate, PLAN_MAGIC, POISON_TS_UP, PacketInput, Plan, TCP_ORDER_EXEC,
-    TcpOrder, WIRE_TCP_TEMPLATE,
+    EmitKind, OriginalFate, PLAN_MAGIC, POISON_TS_UP, PacketInput, Plan, TCP_ORDER_EXEC, TcpOrder,
+    WIRE_TCP_TEMPLATE,
 };
 
 #[test]

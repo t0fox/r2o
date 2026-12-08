@@ -36508,9 +36508,7 @@ impl ControlClient {
         // Scoped tcpord-план уже привязан к этому адресу: SYN-проба
         // перехватила бы поток до выбора именованного плана.
         if Self::r2o_catalog_has_scoped_plan_for(catalog, server) {
-            println!(
-                "SYN {server}: scoped-план уже есть, временная endpoint-проба не ставится"
-            );
+            println!("SYN {server}: scoped-план уже есть, временная endpoint-проба не ставится");
             return false;
         }
         if !r2o_core::tls::is_discord_rtc_websocket_port(server.port()) {

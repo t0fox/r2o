@@ -377,11 +377,10 @@ mod tests {
     }
 
     fn modern_hello() -> Vec<u8> {
-        let text: String =
-            include_str!("../../r2o-controller/src/profiles/modern.hex")
-                .lines()
-                .filter(|line| !line.trim_start().starts_with('#'))
-                .collect();
+        let text: String = include_str!("../../r2o-controller/src/profiles/modern.hex")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
         let mut hello = decode_hex(&text);
         let at = hello
             .windows(7)
@@ -400,8 +399,12 @@ mod tests {
         let map = RecordSequence::new(start, split, 0);
         let mut output = Vec::new();
 
-        map.rewrite(&packet(4, start, 8, &[], &hello[..1440]), false, &mut output)
-            .unwrap();
+        map.rewrite(
+            &packet(4, start, 8, &[], &hello[..1440]),
+            false,
+            &mut output,
+        )
+        .unwrap();
         let tcp = PacketView::parse(&output)
             .unwrap()
             .tcp_segment(&output)
