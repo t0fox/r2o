@@ -955,11 +955,18 @@ impl Outcomes {
                     MultiCutOrder::EMPTY
                 };
             }
-        } else if let Some(r) = multicut
-            && previous_multicut != r
-        {
+        } else {
             // Этот отказ не должен заимствовать прежний успех без дескриптора.
-            stored_multicut = r.with_veto(true);
+            if let Some(r) = recipe
+                && entry.recipe.confirmed() != Some(r)
+            {
+                entry.recipe = Slot::veto(r);
+            }
+            if let Some(r) = multicut
+                && previous_multicut != r
+            {
+                stored_multicut = r.with_veto(true);
+            }
         }
         match result {
             Application => {

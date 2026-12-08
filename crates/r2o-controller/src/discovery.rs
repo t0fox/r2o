@@ -6230,8 +6230,8 @@ mod tests {
                 .as_str()
                 .unwrap()
         };
-        assert_eq!(behavior(&donor), "ответа на приветствие не было");
-        assert!(behavior(&catalog.boxes[2].id).starts_with("подделанный сброс"));
+        assert!(behavior(&donor).contains("ответа на ClientHello не было"));
+        assert!(behavior(&catalog.boxes[2].id).contains("признак поддельного сброса"));
     }
 
     #[test]
