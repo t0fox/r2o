@@ -25,6 +25,7 @@ pub mod hello;
 pub mod http_search;
 pub mod https_probe;
 pub mod live;
+pub mod network_scope;
 pub mod now_ms;
 pub use r2o_core::plan_text;
 pub mod portable_atomic;

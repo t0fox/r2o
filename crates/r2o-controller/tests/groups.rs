@@ -134,6 +134,7 @@ fn learning_deduplicates_hosts_builds_groups_and_keeps_member_exceptions_local()
             key: key.clone(),
             evidence: 1,
             at: 100,
+            ..Default::default()
         };
         assert!(state.learn(observation.clone()).unwrap());
         assert!(state.learn(observation).unwrap());
@@ -147,6 +148,7 @@ fn learning_deduplicates_hosts_builds_groups_and_keeps_member_exceptions_local()
         key: key.clone(),
         evidence: 2,
         at: 101,
+        ..Default::default()
     };
     assert!(state.learn(clean).unwrap());
     assert!(state.match_domain("new.googlevideo.com", &key).is_some());
@@ -158,6 +160,7 @@ fn learning_deduplicates_hosts_builds_groups_and_keeps_member_exceptions_local()
         key: key.clone(),
         evidence: 4,
         at: 102,
+        ..Default::default()
     };
     assert!(state.learn(failed).unwrap());
     assert!(state.match_domain("new.googlevideo.com", &key).is_some());
@@ -185,6 +188,7 @@ fn failed_plans_are_retained_independently_then_forgotten_or_expired() {
                 key: key.clone(),
                 evidence: 1,
                 at: 50,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -196,6 +200,7 @@ fn failed_plans_are_retained_independently_then_forgotten_or_expired() {
                 key: key.clone(),
                 evidence: 4,
                 at: 90,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -220,6 +225,7 @@ fn failed_plans_are_retained_independently_then_forgotten_or_expired() {
             key: key.clone(),
             evidence: 4,
             at: 200,
+            ..Default::default()
         })
         .unwrap();
     state
@@ -229,6 +235,7 @@ fn failed_plans_are_retained_independently_then_forgotten_or_expired() {
             key: key.clone(),
             evidence: 4,
             at: 201,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(state.forget_failures("FAILED.GOOGLEVIDEO.COM.", 6, 4), 2);
@@ -252,6 +259,7 @@ fn private_suffix_tenants_do_not_join_the_same_group() {
                 key: key.clone(),
                 evidence: 1,
                 at: 100,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -279,6 +287,7 @@ fn capacity_reenable_reuses_the_room_opened_by_dropping_old_votes() {
                 key: key.clone(),
                 evidence: 1,
                 at: 50,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -290,6 +299,7 @@ fn capacity_reenable_reuses_the_room_opened_by_dropping_old_votes() {
                 key: key.clone(),
                 evidence: 4,
                 at: 200,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -306,6 +316,7 @@ fn capacity_reenable_reuses_the_room_opened_by_dropping_old_votes() {
                 key: key.clone(),
                 evidence: 2,
                 at: 200,
+                ..Default::default()
             })
             .unwrap()
     );

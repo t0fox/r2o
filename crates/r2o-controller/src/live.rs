@@ -293,6 +293,8 @@ pub struct LiveGroupKey {
     pub shape: u8,
     pub probe_path: String,
     pub ech_origin: String,
+    pub network_id: u64,
+    pub client_profile: u16,
 }
 
 /// Снимок `installed_area` для live.json.
@@ -324,6 +326,8 @@ impl From<&DomainGroup> for LiveGroupKey {
             shape: group.key.shape,
             probe_path: group.key.probe_path.clone(),
             ech_origin: group.key.ech_origin.clone(),
+            network_id: group.key.network_id,
+            client_profile: group.key.client_profile,
         }
     }
 }
@@ -356,7 +360,7 @@ fn desired_exception(
     observation.evidence & DOMAIN_PLAN_FAILED != 0
         && !has_confirmed_exact_binding(catalog, observation)
         && groups.iter().any(|candidate| {
-            candidate.key == observation.key
+            candidate.key.fits(&observation.key)
                 && candidate.plan_id == observation.plan_id
                 && domain_member(&observation.name, &candidate.suffix)
         })
@@ -1674,7 +1678,7 @@ fn group_evidence(group: &DomainGroup, observation: &DomainObservation) -> bool 
     observation.evidence & DOMAIN_BLOCKED != 0
         && observation.evidence & (DOMAIN_DIRECT_CLEAR | DOMAIN_PLAN_FAILED) == 0
         && observation.name != group.suffix
-        && observation.key == group.key
+        && observation.key.fits(&group.key)
         && observation.plan_id == group.plan_id
         && domain_member(&observation.name, &group.suffix)
 }
@@ -1688,7 +1692,7 @@ fn group_exception(
     let failed_group_plan = observation.evidence & DOMAIN_PLAN_FAILED != 0
         && !has_confirmed_exact_binding(catalog, observation);
     (direct_clear || failed_group_plan)
-        && observation.key == group.key
+        && observation.key.fits(&group.key)
         && domain_member(&observation.name, &group.suffix)
 }
 
@@ -2220,6 +2224,7 @@ mod tests {
             shape: 1,
             probe_path: "/".into(),
             ech_origin: String::new(),
+            ..Default::default()
         };
         let group = DomainGroup {
             suffix: "example.com".into(),
@@ -2227,6 +2232,7 @@ mod tests {
             key: key.clone(),
             evidence_count: 1,
             at: 1,
+            ..Default::default()
         };
         let catalog = Catalog {
             boxes: vec![BoxRecord {
@@ -2265,6 +2271,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_BLOCKED,
                         at: 1,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "a.example.com".into(),
@@ -2272,6 +2279,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_PLAN_FAILED,
                         at: 2,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "b.example.com".into(),
@@ -2279,6 +2287,7 @@ mod tests {
                         key,
                         evidence: DOMAIN_PLAN_FAILED,
                         at: 3,
+                        ..Default::default()
                     },
                 ],
                 ..DomainState::default()
@@ -2390,6 +2399,7 @@ mod tests {
             shape: 1,
             probe_path: "/".into(),
             ech_origin: String::new(),
+            ..Default::default()
         };
         let group = DomainGroup {
             suffix: "example.com".into(),
@@ -2397,6 +2407,7 @@ mod tests {
             key: key.clone(),
             evidence_count: 1,
             at: 1,
+            ..Default::default()
         };
         let mut catalog = Catalog {
             boxes: vec![BoxRecord {
@@ -2418,6 +2429,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_BLOCKED,
                         at: 1,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "b.example.com".into(),
@@ -2425,6 +2437,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_DIRECT_CLEAR,
                         at: 2,
+                        ..Default::default()
                     },
                 ],
                 ..DomainState::default()
@@ -2534,6 +2547,7 @@ mod tests {
             shape: 1,
             probe_path: String::new(),
             ech_origin: String::new(),
+            ..Default::default()
         };
         let catalog = |plan_enabled: bool| Catalog {
             boxes: vec![BoxRecord {
@@ -2554,6 +2568,7 @@ mod tests {
                     key: key.clone(),
                     evidence_count: 1,
                     at: 1,
+                    ..Default::default()
                 }],
                 observations: vec![
                     DomainObservation {
@@ -2562,6 +2577,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_BLOCKED,
                         at: 1,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "b.example.com".into(),
@@ -2569,6 +2585,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_DIRECT_CLEAR,
                         at: 2,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "example.com".into(),
@@ -2576,6 +2593,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_BLOCKED,
                         at: 3,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "d.example.com".into(),
@@ -2583,6 +2601,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_BLOCKED | DOMAIN_PLAN_FAILED,
                         at: 4,
+                        ..Default::default()
                     },
                 ],
                 ..DomainState::default()
@@ -3452,6 +3471,7 @@ mod tests {
             shape: 1,
             probe_path: String::new(),
             ech_origin: String::new(),
+            ..Default::default()
         };
         let catalog = Catalog {
             boxes: vec![
@@ -3575,6 +3595,7 @@ mod tests {
                     key: key.clone(),
                     evidence_count: 2,
                     at: 1500,
+                    ..Default::default()
                 }],
                 observations: vec![
                     DomainObservation {
@@ -3583,6 +3604,7 @@ mod tests {
                         key: key.clone(),
                         evidence: DOMAIN_BLOCKED,
                         at: 1400,
+                        ..Default::default()
                     },
                     DomainObservation {
                         name: "b.example.com".into(),
@@ -3590,6 +3612,7 @@ mod tests {
                         key,
                         evidence: DOMAIN_DIRECT_CLEAR,
                         at: 1450,
+                        ..Default::default()
                     },
                 ],
                 ..DomainState::default()
@@ -3947,6 +3970,7 @@ mod tests {
                 shape: 1,
                 probe_path: String::new(),
                 ech_origin: String::new(),
+                ..Default::default()
             };
             catalog.domain_state = Some(DomainState {
                 groups: vec![DomainGroup {
@@ -3955,6 +3979,7 @@ mod tests {
                     key: key.clone(),
                     evidence_count: 2,
                     at: 1500,
+                    ..Default::default()
                 }],
                 observations: vec![DomainObservation {
                     name: "a.example.com".into(),
@@ -3962,6 +3987,7 @@ mod tests {
                     key,
                     evidence: DOMAIN_BLOCKED,
                     at: 1400,
+                    ..Default::default()
                 }],
                 ..DomainState::default()
             });

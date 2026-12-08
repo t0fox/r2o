@@ -2287,10 +2287,17 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
                     transport: 6,
                     family: target.family,
                     shape: target.shape,
+                    network_id: crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+                    client_profile: crate::network_scope::r2o_client_profile(target.tcp_profile()),
                     ..GroupKey::default()
                 },
                 evidence: 1,
                 at: now,
+                source: 1,
+                verified_by: if address_target { 5 } else { 1 },
+                cost_ms: 0,
+                probes: 0,
+                last_success: now,
             })
             .map_err(|error| format!("catalog domain observation: {error}"))?;
     }

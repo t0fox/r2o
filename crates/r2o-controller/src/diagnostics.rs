@@ -2,7 +2,7 @@
 
 mod evidence;
 mod process_memory;
-pub use evidence::{Components, RawControllerStatus};
+pub use evidence::{Components, GroupTransferTotals, RawControllerStatus};
 mod report;
 
 use crate::portable_atomic::R2oAtomicU64;

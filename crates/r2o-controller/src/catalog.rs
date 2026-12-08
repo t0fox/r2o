@@ -368,6 +368,60 @@ pub struct GroupKey {
     pub shape: u8,
     pub probe_path: String,
     pub ech_origin: String,
+    /// Сеть, в которой подтверждён групповой план. 0 — wildcard для
+    /// старых записей и для случаев, когда маршрут ещё не измерен.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub network_id: u64,
+    /// Профиль клиента: 0 — wildcard, иначе компактный класс профиля.
+    /// Сейчас это TCP-профиль (1 — без TS, 2 — с TS); сюда же можно
+    /// добавить JA4-класс без изменения формата.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub client_profile: u16,
+}
+
+impl GroupKey {
+    /// Совместимость сохранённой группы с текущим наблюдением.
+    /// Нулевые network_id/client_profile — wildcard; остальные поля точные.
+    /// Форма сравнивается по базовой TCP-форме: контексты 8–13 отличаются
+    /// только TCP timestamp, который уже учтён в client_profile, а ECH-
+    /// контекст совместим с базовой modern-формой того же плана.
+    fn shape_fits(&self, observed: &Self) -> bool {
+        use r2o_core::control::{SHAPE_ECH_TCP, SHAPE_MODERN, r2o_link_shape_tcp_base};
+        let left = r2o_link_shape_tcp_base(self.shape);
+        let right = r2o_link_shape_tcp_base(observed.shape);
+        left == right
+            || (left == SHAPE_ECH_TCP && right == SHAPE_MODERN)
+            || (left == SHAPE_MODERN && right == SHAPE_ECH_TCP)
+    }
+
+    pub fn fits(&self, observed: &Self) -> bool {
+        let path_matches = if self.transport == 17 {
+            true
+        } else {
+            let left = if self.probe_path.is_empty() {
+                "/"
+            } else {
+                self.probe_path.as_str()
+            };
+            let right = if observed.probe_path.is_empty() {
+                "/"
+            } else {
+                observed.probe_path.as_str()
+            };
+            left == right
+        };
+        self.transport == observed.transport
+            && self.family == observed.family
+            && self.shape_fits(observed)
+            && path_matches
+            && self.ech_origin == observed.ech_origin
+            && (self.network_id == 0
+                || observed.network_id == 0
+                || self.network_id == observed.network_id)
+            && (self.client_profile == 0
+                || observed.client_profile == 0
+                || self.client_profile == observed.client_profile)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -380,6 +434,18 @@ pub struct DomainObservation {
     pub evidence: u8,
     #[serde(with = "timestamp")]
     pub at: i64,
+    /// 0 — неизвестно, 1 — probe, 2 — replay, 3 — client.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub source: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub verified_by: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cost_ms: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub probes: u8,
+    /// Время последнего успешного наблюдения; 0 — успеха не было.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_success: i64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -392,6 +458,12 @@ pub struct DomainGroup {
     pub evidence_count: u32,
     #[serde(skip)]
     pub at: i64,
+    /// Время последнего успешного голоса группы.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub last_success: i64,
+    /// 0 — неизвестно, 1 — probe, 2 — replay, 3 — client.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub source: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1552,6 +1624,50 @@ fn format_timestamp(value: i64, buffer: &mut [u8; 20]) -> Result<&str, CatalogEr
         .format_into(&mut buffer.as_mut_slice(), &Rfc3339)
         .map_err(|error| CatalogError::new(format!("format Unix timestamp {value}: {error}")))?;
     std::str::from_utf8(&buffer[..length]).map_err(|error| CatalogError::new(error.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_group_key_reads_as_network_and_profile_wildcard() {
+    let legacy: GroupKey = serde_json::from_str(
+        r#"{"transport":6,"family":4,"shape":1,"probe_path":"/","ech_origin":""}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.network_id, 0);
+    assert_eq!(legacy.client_profile, 0);
+    let current = GroupKey {
+        network_id: 42,
+        client_profile: 2,
+        ..legacy.clone()
+    };
+    assert!(legacy.fits(&current));
+    assert!(current.fits(&legacy));
+    let mut root = legacy.clone();
+    root.probe_path = "/".into();
+    let mut empty = legacy.clone();
+    empty.probe_path.clear();
+    assert!(root.fits(&empty));
+    assert!(empty.fits(&root));
+    let modern_ts = GroupKey {
+        shape: r2o_core::control::SHAPE_MODERN_TS,
+        ..legacy.clone()
+    };
+    assert!(modern_ts.fits(&legacy));
+    let ech_ts = GroupKey {
+        shape: r2o_core::control::SHAPE_ECH_TS,
+        ..legacy.clone()
+    };
+    assert!(ech_ts.fits(&legacy));
+    let legacy_shape = GroupKey {
+        shape: r2o_core::control::SHAPE_LEGACY,
+        ..legacy.clone()
+    };
+    assert!(!legacy_shape.fits(&legacy));
+    let other_network = GroupKey {
+        network_id: 43,
+        ..current.clone()
+    };
+    assert!(!current.fits(&other_network));
 }
 
 struct Timestamp(i64);

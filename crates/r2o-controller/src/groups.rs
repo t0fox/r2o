@@ -37,6 +37,11 @@ pub(crate) fn restore(state: &mut DomainState) -> Result<(), CatalogError> {
                 "domain observation timestamp must be nonnegative",
             ));
         }
+        if observation.last_success < 0 || observation.source > 3 {
+            return Err(CatalogError::new(
+                "domain observation experience fields are invalid",
+            ));
+        }
         validate_key(&observation.key)?;
 
         let canonical = canonical_evidence(observation.evidence)?;
@@ -376,12 +381,12 @@ pub(crate) fn match_domain<'a>(
     let name = normalize(name).ok()?;
     let mut best: Option<&DomainGroup> = None;
     for group in &state.groups {
-        if group.key != *key || !member(&name, &group.suffix) {
+        if !group.key.fits(key) || !member(&name, &group.suffix) {
             continue;
         }
         let excluded = state.observations.iter().any(|observation| {
             observation.name == name
-                && observation.key == *key
+                && observation.key.fits(key)
                 && (observation.evidence & (DIRECT_CLEAR | OPERATOR_REJECT) != 0
                     || (observation.evidence & PLAN_FAILED != 0
                         && observation.plan_id == group.plan_id))
@@ -465,8 +470,14 @@ fn covering_group<'a>(
     state
         .groups
         .iter()
-        .filter(|group| group.key == *key && member(name, &group.suffix))
-        .max_by_key(|group| group.suffix.len())
+        .filter(|group| group.key.fits(key) && member(name, &group.suffix))
+        .max_by_key(|group| {
+            (
+                group.key.network_id != 0,
+                group.key.client_profile != 0,
+                group.suffix.len(),
+            )
+        })
 }
 
 fn oldest_expired(
@@ -492,9 +503,14 @@ fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
     let mut live = 0_u32;
     let mut stale = 0_u32;
     for observation in &state.observations {
-        if observation.key != seed.key || !member(&observation.name, suffix) {
+        if !observation.key.fits(&seed.key) || !member(&observation.name, suffix) {
             continue;
         }
+        let weight = match observation.source {
+            3 => 3,
+            2 => 2,
+            _ => 1,
+        };
         if observation.evidence & DIRECT_CLEAR != 0
             && observation.evidence & ADMITTED_EXCEPTION == 0
         {
@@ -505,9 +521,9 @@ fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
             && observation.plan_id == seed.plan_id
         {
             if observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) != 0 {
-                stale += 1;
+                stale += weight;
             } else {
-                live += 1;
+                live += weight;
             }
         }
     }
@@ -523,14 +539,14 @@ fn latest_vote(state: &DomainState, suffix: &str, seed: &DomainObservation) -> i
         .observations
         .iter()
         .filter(|observation| {
-            observation.key == seed.key
+            observation.key.fits(&seed.key)
                 && observation.plan_id == seed.plan_id
                 && observation.evidence & BLOCKED != 0
                 && observation.evidence & (PLAN_FAILED | DIRECT_CLEAR) == 0
                 && observation.name != suffix
                 && member(&observation.name, suffix)
         })
-        .map(|observation| observation.at)
+        .map(|observation| observation.last_success.max(observation.at))
         .max()
         .unwrap_or(0)
 }
@@ -541,7 +557,7 @@ fn failures(state: &DomainState, suffix: &str, key: &GroupKey, plan_id: &str) ->
         .iter()
         .filter(|observation| {
             observation.evidence & PLAN_FAILED != 0
-                && observation.key == *key
+                && observation.key.fits(key)
                 && observation.plan_id == plan_id
                 && member(&observation.name, suffix)
         })
@@ -558,7 +574,7 @@ fn add_group(
     if let Some(index) = state
         .groups
         .iter()
-        .position(|group| group.key == seed.key && group.suffix == suffix)
+        .position(|group| group.key.fits(&seed.key) && group.suffix == suffix)
     {
         let existing = &state.groups[index];
         let candidate_failures = failures(state, suffix, &seed.key, &seed.plan_id);
@@ -574,7 +590,8 @@ fn add_group(
             existing.plan_id.clone_from(&seed.plan_id);
             existing.evidence_count = evidence_count;
             existing.at = at;
-            existing.at = at;
+            existing.last_success = existing.last_success.max(seed.last_success.max(seed.at));
+            existing.source = existing.source.max(seed.source);
         }
         return;
     }
@@ -597,6 +614,8 @@ fn add_group(
         key: seed.key.clone(),
         evidence_count,
         at,
+        last_success: seed.last_success.max(seed.at),
+        source: seed.source,
     });
 }
 
@@ -611,6 +630,7 @@ mod tests {
             shape,
             probe_path: String::new(),
             ech_origin: String::new(),
+            ..Default::default()
         }
     }
 
@@ -627,6 +647,7 @@ mod tests {
             key: key.clone(),
             evidence,
             at,
+            ..Default::default()
         }
     }
 
@@ -644,6 +665,7 @@ mod tests {
             shape: 1,
             probe_path: String::new(),
             ech_origin: String::new(),
+            ..Default::default()
         }
     }
 
@@ -654,6 +676,7 @@ mod tests {
             key: trace_key(),
             evidence,
             at,
+            ..Default::default()
         }
     }
 
@@ -1008,6 +1031,7 @@ mod tests {
                 key: k.clone(),
                 evidence_count: 3,
                 at: 1,
+                ..Default::default()
             });
         }
         assert_eq!(
@@ -1074,6 +1098,7 @@ mod tests {
                 key: k.clone(),
                 evidence_count: 1,
                 at: 1,
+                ..Default::default()
             });
         }
         add_group(&mut full, "new.example", &p1, 1, 1);
@@ -1092,6 +1117,7 @@ mod tests {
                 key: k.clone(),
                 evidence_count: 3,
                 at: 1,
+                ..Default::default()
             });
         }
         assert_eq!(
@@ -1106,6 +1132,7 @@ mod tests {
             key: k.clone(),
             evidence_count: 3,
             at: 2,
+            ..Default::default()
         });
         s.observations
             .push(observation("a.sub.example.org", "p1", PLAN_FAILED, 1, &k));

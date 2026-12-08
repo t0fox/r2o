@@ -194,6 +194,7 @@ fn catalog_json_output_matches_c_fields() {
         shape: 1,
         probe_path: "probe".into(),
         ech_origin: "ech".into(),
+        ..Default::default()
     };
     let catalog = Catalog {
         boxes: vec![BoxRecord {
@@ -263,6 +264,7 @@ fn catalog_json_output_matches_c_fields() {
                 key: key.clone(),
                 evidence: 1,
                 at: 1_788_000_004,
+                ..Default::default()
             }],
             frozen: true,
             disabled: true,
@@ -330,6 +332,7 @@ fn catalog_json_output_matches_c_fields() {
         key: key.clone(),
         evidence_count: 3,
         at: 123,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(group["suffix"], "example.org");
@@ -348,6 +351,7 @@ fn catalog_json_output_matches_c_fields() {
         key,
         evidence: 1,
         at: 1_788_000_004,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(observation["name"], "www.example.org");

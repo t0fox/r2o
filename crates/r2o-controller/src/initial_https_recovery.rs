@@ -149,6 +149,7 @@ mod tests {
             shape: 0,
             candidate: 0,
             rtc_only: false,
+            installed_at: now,
             deadline: now + R2O_SYN_PROBE_TTL,
         }];
         let mut hellos = R2oTcpHelloCache::default();

@@ -19,6 +19,17 @@ pub struct RawControllerStatus {
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct GroupTransferTotals {
+    pub group_hits: u64,
+    pub group_verified: u64,
+    pub group_rejected: u64,
+    pub transfer_demoted: u64,
+    pub probes_saved: u64,
+    /// 0 означает «ещё не измерено».
+    pub time_to_first_plan_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct Components {
     pub catalog_snapshot_bytes: Option<u64>,
     pub catalog_snapshot_copies: Option<usize>,
@@ -32,6 +43,8 @@ pub struct Components {
     pub discovery_probe_outcomes: Option<crate::discovery::outcomes::Diagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery_recipe_reuse: Option<crate::discovery::recipe_use::Totals>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_group_transfer: Option<GroupTransferTotals>,
     pub tcp_order_experiments: Option<u64>,
     pub tcp_order_probes: Option<u64>,
     pub tcp_order_confirmations: Option<u64>,

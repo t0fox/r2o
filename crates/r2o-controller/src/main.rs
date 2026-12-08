@@ -93,7 +93,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use r2o_controller::portable_atomic::R2oAtomicU64;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 static R2O_CONTROLLER_STOP: AtomicBool = AtomicBool::new(false);
@@ -107,6 +107,20 @@ static R2O_DISCOVERY_WORKERS_JOINED: AtomicUsize = AtomicUsize::new(0);
 static R2O_DISCOVERY_WORKERS_START_FAILURES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(unix)]
 static R2O_DISCOVERY_WORKERS_JOIN_FAILURES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(unix)]
+static R2O_GROUP_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_GROUP_VERIFIED: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_GROUP_REJECTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_GROUP_TRANSFER_DEMOTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_GROUP_PROBES_SAVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_GROUP_FIRST_PLAN_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_GROUP_TOTALS_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// C `start_worker`: pthread stack явно 1 МиБ, иначе на musl (128 КиБ)
 /// глубокий измерительный стек может тихо испортить память.
 #[cfg(unix)]
@@ -2099,6 +2113,8 @@ fn r2o_is_ech_shape(shape: u8) -> bool {
 }
 
 fn shape_matches_plan(shape: u8, plan: &Plan) -> bool {
+    // Контексты 8–13 отличаются от базовой формы только TCP timestamp.
+    let shape = control::r2o_link_shape_tcp_base(shape);
     match shape {
         SHAPE_HTTP => plan.transport == 6 && plan.proto == PROTO_HTTP,
         SHAPE_MODERN | SHAPE_LEGACY | SHAPE_GRANDFATHER => plan.transport == 6 && plan.proto == 1,
@@ -4929,6 +4945,7 @@ fn catalog_commands_with_send_cap(
                     shape,
                     probe_path: binding.probe_path.clone(),
                     ech_origin: binding.ech_origin.clone(),
+                    ..GroupKey::default()
                 };
                 let Some(group) = domain_state.match_domain(&name, &key) else {
                     continue;
@@ -4950,14 +4967,14 @@ fn catalog_commands_with_send_cap(
             let operator_reject = observation.evidence & DOMAIN_OPERATOR_REJECT != 0;
             let failed_group_plan = observation.evidence & DOMAIN_PLAN_FAILED != 0
                 && (active_groups.iter().any(|group| {
-                    group.key == observation.key
+                    group.key.fits(&observation.key)
                         && group.plan_id == observation.plan_id
                         && domain_member(&observation.name, &group.suffix)
                 }) || domain_state.groups.iter().any(|group| {
                     // На первом синке active_groups ещё пуст: группа будет
                     // установлена ниже, но исключение обязано попасть в тот же
                     // пакет команд, иначе плохой общий план применяется снова.
-                    group.key == observation.key
+                    group.key.fits(&observation.key)
                         && group.plan_id == observation.plan_id
                         && domain_member(&observation.name, &group.suffix)
                 }))
@@ -5448,6 +5465,8 @@ fn r2o_group_record(
     ech_origin: &str,
     by_addr: bool,
     now: i64,
+    source: u8,
+    verified_by: u8,
 ) -> Result<bool, String> {
     if by_addr
         || target.host.parse::<std::net::IpAddr>().is_ok()
@@ -5468,9 +5487,20 @@ fn r2o_group_record(
                 shape,
                 probe_path: group_path(transport, probe_path).to_owned(),
                 ech_origin: ech_origin.to_owned(),
+                network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(
+                    &target.endpoint,
+                ),
+                client_profile: r2o_controller::network_scope::r2o_client_profile(
+                    target.tcp_profile(),
+                ),
             },
             evidence,
             at: now,
+            source,
+            verified_by,
+            cost_ms: 0,
+            probes: 0,
+            last_success: if evidence & (1 | 2) != 0 { now } else { 0 },
         })
         .map_err(|error| format!("catalog domain observation: {error}"))?;
     Ok(true)
@@ -5486,7 +5516,13 @@ fn r2o_group_record_confirmed(
     probe_path: &str,
     ech_origin: &str,
     now: i64,
+    verified_by: u8,
 ) -> Result<bool, String> {
+    let source = match verified_by {
+        R2O_VERBY_CLIENT => 3,
+        R2O_VERBY_REPLAY_HANDSHAKE => 2,
+        _ => 1,
+    };
     r2o_group_record(
         catalog,
         target,
@@ -5499,6 +5535,8 @@ fn r2o_group_record_confirmed(
         ech_origin,
         false,
         now,
+        source,
+        verified_by,
     )
 }
 
@@ -5535,6 +5573,8 @@ fn r2o_group_record_direct_clear(
         "",
         by_addr,
         now,
+        0,
+        0,
     )
 }
 
@@ -5565,6 +5605,8 @@ fn r2o_group_record_plan_failed(
         ech_origin,
         by_addr,
         now,
+        0,
+        0,
     )
 }
 
@@ -6055,11 +6097,9 @@ fn matching_domain_group<'a>(
         } else {
             target.shape
         },
-        probe_path: if transport == 17 || selected_path == "/" {
-            String::new()
-        } else {
-            selected_path
-        },
+        probe_path: group_path(transport, &selected_path).to_owned(),
+        network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+        client_profile: r2o_controller::network_scope::r2o_client_profile(target.tcp_profile()),
         ..GroupKey::default()
     };
     let domain_state = catalog.domain_state.as_ref()?;
@@ -6090,6 +6130,7 @@ fn matching_domain_group<'a>(
     {
         return None;
     }
+    R2O_GROUP_HITS.fetch_add(1, Ordering::Relaxed);
     Some(group)
 }
 
@@ -6141,39 +6182,120 @@ fn r2o_installed_family_group(
     Some(r2o_controller::live::LiveGroupKey::from(group))
 }
 
+/// Аварийный диагностический выключатель для A/B-замера: без него
+/// групповой кандидат не ставится, а групповая ветка recovery не выбирается.
+#[cfg(unix)]
+fn r2o_group_transfer_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("R2O_DISABLE_GROUP_TRANSFER").is_none())
+}
+
+/// Порядок наблюдений внутри группы: свежий клиентский опыт выше replay,
+/// replay выше probe. Нулевые cost_ms/probes означают «не измерено» и не
+/// выигрывают у измеренных значений; меньшее число проб и меньшая стоимость
+/// дают больший ранг.
+#[cfg(unix)]
+fn r2o_verified_by_rank(verified_by: u8) -> u8 {
+    match verified_by {
+        R2O_VERBY_CLIENT => 3,
+        R2O_VERBY_REPLAY_HANDSHAKE => 2,
+        0 => 0,
+        _ => 1,
+    }
+}
+
+#[cfg(unix)]
+fn r2o_group_candidate_rank(
+    observation: &r2o_controller::catalog::DomainObservation,
+) -> (u8, u8, i64, u16, u8) {
+    let cost = if observation.cost_ms == 0 {
+        0
+    } else {
+        u16::MAX - observation.cost_ms
+    };
+    let probes = if observation.probes == 0 {
+        0
+    } else {
+        u8::MAX - observation.probes
+    };
+    (
+        observation.source,
+        r2o_verified_by_rank(observation.verified_by),
+        observation.last_success,
+        cost,
+        probes,
+    )
+}
+
+/// Шестнадцатеричный ID плана для `Outcomes::Ranking::for_plan`.
+#[cfg(unix)]
+fn r2o_plan_id_text(id: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(32);
+    for byte in id {
+        let _ = write!(&mut text, "{byte:02x}");
+    }
+    text
+}
+
+/// Сортировка кандидатов: сначала групповой план, затем более высокий
+/// ранг `Outcomes::ranking`. При равном ранге сохраняется порядок,
+/// собранный по наблюдениям (`source`, `verified_by`, `last_success`,
+/// `cost_ms`, `probes`).
+#[cfg(unix)]
+fn r2o_sort_recovery_candidates(
+    candidates: &mut [R2oFamilyRecoveryCandidate],
+    ranking: Option<&discovery_outcomes::Ranking>,
+) {
+    let Some(ranking) = ranking else {
+        return;
+    };
+    candidates.sort_by_key(|candidate| {
+        let rank = ranking.for_plan(&r2o_plan_id_text(&candidate.plan_id), &candidate.plan_text);
+        (!candidate.group_plan, std::cmp::Reverse(rank))
+    });
+}
+
 #[cfg(unix)]
 fn matching_domain_recovery_candidates(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
+    ranking: Option<&discovery_outcomes::Ranking>,
 ) -> Vec<R2oFamilyRecoveryCandidate> {
     const MAX_CANDIDATES: usize = 8;
 
     if r2o_is_ru_host(&target.host) {
         return Vec::new();
     }
-    let Some(group) = matching_domain_group(catalog, target) else {
-        // Сначала пробуем уже подтверждённый план из каталога: он привязан
-        // к форме ClientHello и профилю TCP, а не к домену. Для похожей
-        // блокировки такой план подтверждается до базовой классификации,
-        // вместо полного перебора запасных кандидатов.
-        let generic = matching_generic_recovery_candidates(catalog, target);
-        if !generic.is_empty() {
-            return generic;
+    let group = r2o_group_transfer_enabled()
+        .then(|| matching_domain_group(catalog, target))
+        .flatten();
+    let Some(group) = group else {
+        // Сначала sibling: подтверждённый план того же сервиса полезнее
+        // generic-плана, который может прийти из чужой области.
+        let mut fallback = matching_sibling_recovery_candidates(catalog, target);
+        if fallback.is_empty() {
+            fallback = matching_generic_recovery_candidates(catalog, target);
         }
-        // Для эфемерных голосовых узлов вида *.discord.media группа ещё не
-        // успевает образоваться (Discord выдаёт новое имя на каждый регион),
-        // но план, подтверждённый на соседнем узле, почти наверняка подходит.
-        // Пробуем его сразу, не дожидаясь полной классификации.
-        return matching_sibling_recovery_candidates(catalog, target);
+        r2o_sort_recovery_candidates(&mut fallback, ranking);
+        return fallback;
     };
     let Some(state) = catalog.domain_state.as_ref() else {
         return Vec::new();
     };
+    // Внутри группы свежий клиентский опыт выше replay, replay выше probe.
+    // Нулевые cost_ms/probes означают «не измерено» и не выигрывают у
+    // измеренных значений. План самой группы по-прежнему идёт первым.
+    let mut observations: Vec<&r2o_controller::catalog::DomainObservation> =
+        state.observations.iter().collect();
+    observations
+        .sort_by_key(|observation| std::cmp::Reverse(r2o_group_candidate_rank(observation)));
     let mut candidates = Vec::new();
     for group_pass in [true, false] {
         // План группы сохраняет приоритет, а другая форма требует своей пробы.
         let group_plan = group_pass && group.key.shape == target.shape;
-        for observation in &state.observations {
+        for observation in &observations {
+            let observation = *observation;
             if observation.evidence & 1 == 0
                 || observation.evidence & (2 | 4) != 0
                 || observation.key != group.key
@@ -6238,10 +6360,30 @@ fn matching_domain_recovery_candidates(
                 break;
             }
             if candidates.len() == MAX_CANDIDATES {
+                r2o_sort_recovery_candidates(&mut candidates, ranking);
                 return candidates;
             }
         }
     }
+    if candidates.is_empty() {
+        // Группа есть, но её план не подходит текущей форме/профилю.
+        // Fallback сохраняет порядок group → sibling → generic; для
+        // неизвестного TCP-профиля generic не берём, иначе можно применить
+        // измеренный план к несовместимому клиенту.
+        R2O_GROUP_TRANSFER_DEMOTED.fetch_add(1, Ordering::Relaxed);
+        // Для неизвестного TCP-профиля не подставляем измеренные sibling/
+        // generic-планы: форма клиента ещё не подтверждена.
+        if target.tcp_profile() == 0 {
+            return Vec::new();
+        }
+        let mut fallback = matching_sibling_recovery_candidates(catalog, target);
+        if fallback.is_empty() {
+            fallback = matching_generic_recovery_candidates(catalog, target);
+        }
+        r2o_sort_recovery_candidates(&mut fallback, ranking);
+        return fallback;
+    }
+    r2o_sort_recovery_candidates(&mut candidates, ranking);
     candidates
 }
 
@@ -6431,6 +6573,292 @@ fn matching_generic_recovery_candidates(
 mod generic_recovery_tests {
     use super::*;
     use r2o_controller::discovery::DiscoveryTarget;
+
+    #[test]
+    fn group_candidate_order_prefers_client_evidence() {
+        use r2o_controller::catalog::DomainObservation;
+
+        let base = DomainObservation {
+            name: "x.example.com".into(),
+            plan_id: "plan".into(),
+            evidence: 1,
+            at: 1,
+            ..DomainObservation::default()
+        };
+        let probe = DomainObservation {
+            source: 1,
+            last_success: 100,
+            cost_ms: 40,
+            probes: 2,
+            ..base.clone()
+        };
+        let replay = DomainObservation {
+            source: 2,
+            cost_ms: 20,
+            probes: 1,
+            ..probe.clone()
+        };
+        let client = DomainObservation {
+            source: 3,
+            ..replay.clone()
+        };
+        assert!(r2o_group_candidate_rank(&client) > r2o_group_candidate_rank(&replay));
+        assert!(r2o_group_candidate_rank(&replay) > r2o_group_candidate_rank(&probe));
+        let verified_client = DomainObservation {
+            verified_by: R2O_VERBY_CLIENT,
+            ..client.clone()
+        };
+        let verified_probe = DomainObservation {
+            verified_by: R2O_VERBY_PROBE,
+            ..client.clone()
+        };
+        assert!(
+            r2o_group_candidate_rank(&verified_client) > r2o_group_candidate_rank(&verified_probe)
+        );
+        assert!(r2o_group_candidate_rank(&verified_probe) > r2o_group_candidate_rank(&client));
+        let measured = DomainObservation {
+            cost_ms: 10,
+            probes: 1,
+            ..base.clone()
+        };
+        let unmeasured = DomainObservation {
+            cost_ms: 0,
+            probes: 0,
+            ..base
+        };
+        assert!(r2o_group_candidate_rank(&measured) > r2o_group_candidate_rank(&unmeasured));
+    }
+
+    #[test]
+    fn recovery_candidates_follow_outcomes_ranking() {
+        use r2o_controller::discovery::outcomes::{
+            Completion, Evidence, Observation, Outcomes, ProbeScope, ResultKind,
+        };
+        use std::time::Duration;
+
+        let scope = ProbeScope {
+            path: [7; 16],
+            port: 443,
+            family: 4,
+            shape: SHAPE_MODERN,
+            profile: 2,
+        };
+        let target = DiscoveryTarget {
+            host: "b.example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let target_key = discovery_outcomes::target_key(&target);
+        let high_id = "22222222222222222222222222222222";
+        let high_text =
+            format!("r2o-plan 1 11\nid {high_id}\nproto tcp tls\nsplit sni_middle +2\n");
+        let low_id = "11111111111111111111111111111111";
+        let low_text = format!("r2o-plan 1 11\nid {low_id}\nproto tcp tls\nsplit sni_middle +1\n");
+        let mut outcomes = Outcomes::default();
+        Completion::new(Observation {
+            scope: Some(scope),
+            plan: discovery_outcomes::plan_key(high_id),
+            program: discovery_outcomes::program_key(&high_text),
+            target: target_key,
+            evidence: Evidence::new(ResultKind::Application, true, true),
+            probes: 1,
+            elapsed: Duration::from_millis(5),
+        })
+        .commit(&mut outcomes, 100);
+        let ranking = outcomes.ranking(scope, target_key, 101);
+        let mut candidates = vec![
+            R2oFamilyRecoveryCandidate {
+                plan_id: [0x11; 16],
+                prepared: None,
+                plan_text: low_text,
+                group_plan: false,
+                probe_path: "/".into(),
+            },
+            R2oFamilyRecoveryCandidate {
+                plan_id: [0x22; 16],
+                prepared: None,
+                plan_text: high_text,
+                group_plan: false,
+                probe_path: "/".into(),
+            },
+            R2oFamilyRecoveryCandidate {
+                plan_id: [0x33; 16],
+                prepared: None,
+                plan_text: "group".into(),
+                group_plan: true,
+                probe_path: "/".into(),
+            },
+        ];
+        r2o_sort_recovery_candidates(&mut candidates, Some(&ranking));
+        assert!(candidates[0].group_plan);
+        assert_eq!(candidates[1].plan_id, [0x22; 16]);
+        assert_eq!(candidates[2].plan_id, [0x11; 16]);
+    }
+
+    #[test]
+    fn learned_group_is_available_for_syn_candidate() {
+        use r2o_controller::catalog::{BoxRecord, Plan as SavedPlan};
+
+        let plan_id = "33333333333333333333333333333333";
+        let plan = SavedPlan {
+            id: plan_id.into(),
+            proto: "tls".into(),
+            text: format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n"),
+            enabled: true,
+            ..SavedPlan::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![plan],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        for name in ["a.example.com", "b.example.com", "media.example.com"] {
+            let target = DiscoveryTarget {
+                host: name.into(),
+                endpoint: "198.51.100.80:443".into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+                tcp_profile: 2,
+            };
+            assert!(
+                r2o_group_record_confirmed(
+                    &mut catalog,
+                    &target,
+                    plan_id,
+                    r2o_core::control::SHAPE_MODERN_TS,
+                    "/",
+                    "",
+                    100,
+                    R2O_VERBY_PROBE,
+                )
+                .unwrap()
+            );
+        }
+        let target = DiscoveryTarget {
+            host: "c.example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        assert!(matching_domain_group(&catalog, &target).is_some());
+        let candidate = r2o_group_syn_candidate(&catalog, &target)
+            .expect("learned group must be available for the first SYN");
+        assert_eq!(candidate.plan_id, [0x33; 16]);
+    }
+
+    #[test]
+    fn empty_group_falls_back_to_sibling_before_generic() {
+        use r2o_controller::catalog::{
+            Binding, BoxRecord, Catalog, DomainGroup, DomainState, GroupKey, Plan as SavedPlan,
+        };
+
+        let plan = |id: &str, split: u8| SavedPlan {
+            id: id.into(),
+            proto: "tls".into(),
+            text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +{split}\n"),
+            enabled: true,
+            ..SavedPlan::default()
+        };
+        let binding = |target: &str, plan_id: &str| Binding {
+            kind: "name".into(),
+            target: target.into(),
+            plan_id: plan_id.into(),
+            level: 3,
+            enabled: true,
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+            ..Binding::default()
+        };
+        let group_plan = plan("11111111111111111111111111111111", 1);
+        let sibling_plan = plan("22222222222222222222222222222222", 2);
+        let generic_plan = plan("33333333333333333333333333333333", 3);
+        let catalog = Catalog {
+            boxes: vec![
+                BoxRecord {
+                    plans: vec![group_plan.clone(), sibling_plan.clone()],
+                    bindings: vec![binding("old.example.com", &sibling_plan.id)],
+                    ..BoxRecord::default()
+                },
+                BoxRecord {
+                    plans: vec![generic_plan.clone()],
+                    bindings: vec![binding("other.example.net", &generic_plan.id)],
+                    ..BoxRecord::default()
+                },
+            ],
+            domain_state: Some(DomainState {
+                groups: vec![DomainGroup {
+                    suffix: "example.com".into(),
+                    plan_id: group_plan.id,
+                    key: GroupKey {
+                        transport: 6,
+                        family: 4,
+                        shape: SHAPE_MODERN,
+                        probe_path: "/".into(),
+                        ..GroupKey::default()
+                    },
+                    evidence_count: 1,
+                    at: 1,
+                    ..DomainGroup::default()
+                }],
+                ..DomainState::default()
+            }),
+            ..Catalog::default()
+        };
+        let target = DiscoveryTarget {
+            host: "new.example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let candidates = matching_domain_recovery_candidates(&catalog, &target, None);
+        let sibling_index = candidates
+            .iter()
+            .position(|candidate| candidate.plan_text == sibling_plan.text)
+            .expect("sibling-кандидат должен остаться после пустой группы");
+        let generic_index = candidates
+            .iter()
+            .position(|candidate| candidate.plan_text == generic_plan.text);
+        if let Some(generic_index) = generic_index {
+            assert!(sibling_index < generic_index);
+        }
+        assert!(!candidates[0].group_plan);
+    }
+
+    #[test]
+    fn sibling_is_preferred_before_generic_transfer() {
+        let path =
+            std::env::temp_dir().join(format!("r2o-sibling-order-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","fingerprint":{"method":0,"signals":[]},"plans":[
+{"id":"11111111111111111111111111111111","proto":"tls","text":"r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +1\n","added":"2026-10-18T00:00:00Z","successes":3,"enabled":true},
+{"id":"22222222222222222222222222222222","proto":"tls","text":"r2o-plan 1 11\nid 22222222222222222222222222222222\nproto tcp tls\nsplit sni_middle +2\n","added":"2026-10-18T00:00:00Z","successes":3,"enabled":true}],
+"bindings":[
+{"kind":"name","target":"a.example.com","plan_id":"11111111111111111111111111111111","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":1,"tcp_profile":2,"verified_by":1,"input":1},
+{"kind":"name","target":"other.test","plan_id":"22222222222222222222222222222222","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":1,"tcp_profile":2,"verified_by":1,"input":1}]}]}"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let target = DiscoveryTarget {
+            host: "b.example.com".into(),
+            endpoint: "143.20.64.192:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let candidates = matching_domain_recovery_candidates(&catalog, &target, None);
+        assert!(!candidates.is_empty());
+        assert!(candidates[0].plan_text.contains("split sni_middle +1"));
+    }
 
     #[test]
     fn confirmed_plan_is_reused_for_another_domain() {
@@ -11382,6 +11810,20 @@ fn r2o_family_recovery_run(
             outcome.applied,
             decision == R2oFamilyRecoveryDecision::Verified
         );
+        if candidate.group_plan {
+            if decision == R2oFamilyRecoveryDecision::Verified {
+                R2O_GROUP_VERIFIED.fetch_add(1, Ordering::Relaxed);
+                let elapsed = task.queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let _ = R2O_GROUP_FIRST_PLAN_MS.compare_exchange(
+                    0,
+                    elapsed,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            } else {
+                R2O_GROUP_REJECTED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if decision == R2oFamilyRecoveryDecision::Verified {
             if !candidate.group_plan {
                 outcome.temporary_candidate = Some(candidate);
@@ -12166,6 +12608,26 @@ fn r2o_outcome_wall_time() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Ранжирование сохранённого опыта для текущей цели. Один снимок
+/// `Outcomes::ranking` на цель; блокировка не удерживается во время проб.
+#[cfg(unix)]
+fn r2o_outcomes_ranking(
+    outcomes: Option<&std::sync::Arc<std::sync::Mutex<discovery_outcomes::Outcomes>>>,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    mark: Option<u32>,
+) -> Option<discovery_outcomes::Ranking> {
+    let outcomes = outcomes?;
+    let scope = r2o_local_probe_scope(target, mark)?;
+    let outcomes = outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(outcomes.ranking(
+        scope,
+        discovery_outcomes::target_key(target),
+        r2o_outcome_wall_time(),
+    ))
 }
 
 // One sample for ranking, then at most four pairs around candidate trials.
@@ -14769,7 +15231,9 @@ const R2O_SYN_PROBE_SLOTS: usize = 128;
 #[cfg(unix)]
 const R2O_SYN_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 #[cfg(unix)]
-const R2O_SYN_CANDIDATES: usize = 6;
+const R2O_SYN_CANDIDATES: usize = 7;
+#[cfg(unix)]
+const R2O_SYN_GROUP_CANDIDATE: usize = R2O_SYN_CANDIDATES - 1;
 
 #[cfg(unix)]
 struct R2oSynProbe {
@@ -14782,6 +15246,7 @@ struct R2oSynProbe {
     shape: u8,
     candidate: usize,
     rtc_only: bool,
+    installed_at: std::time::Instant,
     deadline: std::time::Instant,
 }
 
@@ -14824,6 +15289,27 @@ fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
         5 => r2o_syn_probe_seed(4, [0x73; 16]),
         _ => None,
     }
+}
+
+/// Подтверждённый групповой план для endpoint, у которого уже наблюдался
+/// ClientHello. План готовится под текущую форму/TCP-профиль, но не считается
+/// подтверждённым до APPLIED и ответа реального клиента.
+#[cfg(unix)]
+fn r2o_group_syn_candidate(
+    catalog: &Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> Option<PreparedCandidate> {
+    if target.host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let group = matching_domain_group(catalog, target)?;
+    let saved_plan = catalog
+        .boxes
+        .iter()
+        .flat_map(|box_record| &box_record.plans)
+        .find(|plan| plan.enabled && plan.id == group.plan_id && plan.proto == "tls")?;
+    let shape = control::r2o_link_shape_tcp_base(target.shape);
+    PreparedCandidate::prepare(&saved_plan.text, Some(shape)).ok()
 }
 
 struct DiscoveryOutcome {
@@ -15433,6 +15919,21 @@ const R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES: u8 = 2;
 // 5 property questions + 8 queued plans + 5 RX variants + 49 fallback arms.
 #[cfg(unix)]
 const R2O_DISCOVERY_PROBE_CAP: usize = 67;
+
+/// `probes_saved` учитывает фактически пропущенные SYN-кандидаты: каждый
+/// установленный групповой кандидат `#6` не перебирает кандидаты `0..5`.
+#[cfg(unix)]
+fn r2o_group_transfer_totals() -> r2o_controller::diagnostics::GroupTransferTotals {
+    let verified = R2O_GROUP_VERIFIED.load(Ordering::Relaxed);
+    r2o_controller::diagnostics::GroupTransferTotals {
+        group_hits: R2O_GROUP_HITS.load(Ordering::Relaxed),
+        group_verified: verified,
+        group_rejected: R2O_GROUP_REJECTED.load(Ordering::Relaxed),
+        transfer_demoted: R2O_GROUP_TRANSFER_DEMOTED.load(Ordering::Relaxed),
+        probes_saved: R2O_GROUP_PROBES_SAVED.load(Ordering::Relaxed),
+        time_to_first_plan_ms: R2O_GROUP_FIRST_PLAN_MS.load(Ordering::Relaxed),
+    }
+}
 
 #[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16175,11 +16676,35 @@ fn r2o_suspect_clean_handshake_suppressed(
 #[derive(Default)]
 struct R2oTcpHelloCache {
     entries: HashMap<[u8; r2o_core::control::KEY_LEN], (HelloEvent, std::time::Instant)>,
+    by_endpoint: HashMap<
+        std::net::SocketAddr,
+        (
+            r2o_controller::discovery::DiscoveryTarget,
+            std::time::Instant,
+        ),
+    >,
 }
 
 #[cfg(unix)]
 impl R2oTcpHelloCache {
     fn note(&mut self, hello: HelloEvent, now: std::time::Instant) {
+        if let Some(target) = r2o_controller::discovery::DiscoveryTarget::from_event(&hello)
+            && let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>()
+        {
+            self.by_endpoint.retain(|_, (_, seen)| {
+                now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL
+            });
+            if self.by_endpoint.len() >= R2O_TCP_HELLO_CAPACITY
+                && let Some(oldest) = self
+                    .by_endpoint
+                    .iter()
+                    .min_by_key(|(_, (_, seen))| *seen)
+                    .map(|(key, _)| *key)
+            {
+                self.by_endpoint.remove(&oldest);
+            }
+            self.by_endpoint.insert(endpoint, (target, now));
+        }
         self.entries
             .retain(|_, (_, seen)| now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL);
         if self.entries.len() >= R2O_TCP_HELLO_CAPACITY
@@ -16193,6 +16718,15 @@ impl R2oTcpHelloCache {
             self.entries.remove(&oldest);
         }
         self.entries.insert(hello.key, (hello, now));
+    }
+
+    fn target_for_endpoint(
+        &self,
+        endpoint: std::net::SocketAddr,
+        now: std::time::Instant,
+    ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
+        let (target, seen) = self.by_endpoint.get(&endpoint)?;
+        (now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL).then(|| target.clone())
     }
 
     #[cfg(test)]
@@ -29990,6 +30524,8 @@ fn r2o_exclude_failed_group_with_policy(
         shape: target.shape,
         probe_path: String::new(),
         ech_origin: String::new(),
+        network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
+        client_profile: r2o_controller::network_scope::r2o_client_profile(target.tcp_profile()),
     };
     let group = catalog
         .domain_state
@@ -30027,7 +30563,7 @@ fn r2o_exclude_failed_group_with_policy(
                     .iter()
                     .find(|observation| {
                         observation.name == target.host
-                            && observation.key == key
+                            && observation.key.fits(&key)
                             && !observation.plan_id.is_empty()
                     })
                     .map(|observation| observation.plan_id.clone())
@@ -30047,6 +30583,11 @@ fn r2o_exclude_failed_group_with_policy(
             DOMAIN_BLOCKED | DOMAIN_PLAN_FAILED
         },
         at: now.max(1),
+        source: 0,
+        verified_by: 0,
+        cost_ms: 0,
+        probes: 0,
+        last_success: 0,
     };
     catalog
         .domain_state
@@ -30060,6 +30601,8 @@ fn r2o_exclude_failed_group_with_policy(
             key,
             evidence_count: 0,
             at: now.max(1),
+            last_success: 0,
+            source: 0,
         }),
     )
 }
@@ -31568,6 +32111,34 @@ impl ControlClient {
                             if !searches.recipe_use.is_empty() {
                                 components.discovery_recipe_reuse = Some(searches.recipe_use);
                             }
+                            let group_transfer = r2o_group_transfer_totals();
+                            if group_transfer.group_hits != 0
+                                || group_transfer.group_verified != 0
+                                || group_transfer.group_rejected != 0
+                                || group_transfer.probes_saved != 0
+                            {
+                                let signature = group_transfer
+                                    .group_hits
+                                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                    ^ group_transfer.group_verified.rotate_left(13)
+                                    ^ group_transfer.group_rejected.rotate_left(29)
+                                    ^ group_transfer.probes_saved.rotate_left(41)
+                                    ^ group_transfer.time_to_first_plan_ms.rotate_left(53);
+                                if R2O_GROUP_TOTALS_LOGGED.swap(signature, Ordering::Relaxed)
+                                    != signature
+                                {
+                                    println!(
+                                        "групповой перенос: hit={} verified={} rejected={} demoted={} probes_saved={} first_plan_ms={}",
+                                        group_transfer.group_hits,
+                                        group_transfer.group_verified,
+                                        group_transfer.group_rejected,
+                                        group_transfer.transfer_demoted,
+                                        group_transfer.probes_saved,
+                                        group_transfer.time_to_first_plan_ms,
+                                    );
+                                }
+                            }
+                            components.discovery_group_transfer = Some(group_transfer);
                             components.tcp_order_experiments = Some(searches.tcp_order_experiments);
                             components.tcp_order_probes = Some(searches.tcp_order_probes);
                             components.tcp_order_confirmations =
@@ -34292,10 +34863,17 @@ impl ControlClient {
                             // задержку ответа в полный обрыв до следующего
                             // подтверждения. Привязку снимает только
                             // доказанный отказ (RX-проверка/RST-после-APPLIED).
+                            let mark = discovery.as_ref().and_then(|(_, _, _, mark)| *mark);
+                            let ranking =
+                                r2o_outcomes_ranking(outcome_stats.as_ref(), &target, mark);
                             let family_candidates = discovery
                                 .as_ref()
                                 .map(|(_, catalog, _, _)| {
-                                    matching_domain_recovery_candidates(catalog, &target)
+                                    matching_domain_recovery_candidates(
+                                        catalog,
+                                        &target,
+                                        ranking.as_ref(),
+                                    )
                                 })
                                 .unwrap_or_default();
                             let has_family_candidates = !family_candidates.is_empty();
@@ -34304,7 +34882,6 @@ impl ControlClient {
                                     .as_ref()
                                     .is_some_and(|worker| !worker.active.contains(&target))
                                 && {
-                                    let mark = discovery.as_ref().and_then(|(_, _, _, mark)| *mark);
                                     let snapshot = family_candidates
                                         .iter()
                                         .any(|candidate| !candidate.group_plan)
@@ -35751,6 +36328,7 @@ impl ControlClient {
                     if let Some((_, catalog, path, _)) = &mut discovery {
                         let _ = self.r2o_install_syn_probe(
                             &event,
+                            &tcp_hello_names,
                             catalog,
                             path,
                             catalog_persistence.as_mut(),
@@ -36566,8 +37144,18 @@ impl ControlClient {
             && !probe.rtc_only
         {
             let choice = choices.entry(probe.host.clone()).or_default();
-            if choice.confirmed.is_none() && choice.next == probe.candidate {
-                choice.next = (probe.candidate + 1) % R2O_SYN_CANDIDATES;
+            if choice.confirmed.is_none() {
+                if probe.candidate == R2O_SYN_GROUP_CANDIDATE {
+                    R2O_GROUP_REJECTED.fetch_add(1, Ordering::Relaxed);
+                    println!(
+                        "SYN {}: групповой план #6 не дал ответа за {} мс",
+                        probe.host,
+                        probe.installed_at.elapsed().as_millis()
+                    );
+                }
+                if choice.next == probe.candidate {
+                    choice.next = (probe.candidate + 1) % R2O_SYN_CANDIDATES;
+                }
             }
         }
     }
@@ -36585,7 +37173,29 @@ impl ControlClient {
             && !probe.rtc_only
         {
             let choice = choices.entry(probe.host.clone()).or_default();
-            choice.next = *choice.confirmed.get_or_insert(probe.candidate);
+            if choice.confirmed.is_none() {
+                if probe.candidate == R2O_SYN_GROUP_CANDIDATE {
+                    let elapsed = probe
+                        .installed_at
+                        .elapsed()
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64;
+                    R2O_GROUP_VERIFIED.fetch_add(1, Ordering::Relaxed);
+                    let _ = R2O_GROUP_FIRST_PLAN_MS.compare_exchange(
+                        0,
+                        elapsed,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    println!(
+                        "SYN {}: групповой план #6 подтверждён ServerHello за {} мс, probes_saved={}",
+                        probe.host,
+                        elapsed,
+                        R2O_GROUP_PROBES_SAVED.load(Ordering::Relaxed)
+                    );
+                }
+                choice.next = *choice.confirmed.get_or_insert(probe.candidate);
+            }
         }
     }
 
@@ -36621,9 +37231,63 @@ impl ControlClient {
         false
     }
 
+    /// Для endpoint уже есть подтверждённая именная привязка cached host.
+    /// Групповой кандидат не должен перехватывать поток раньше точного плана.
+    #[cfg(unix)]
+    fn r2o_catalog_has_exact_name_plan_for(
+        catalog: &Catalog,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+    ) -> bool {
+        let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
+        let shape = control::r2o_link_shape_tcp_base(target.shape);
+        let profile = target.tcp_profile();
+        catalog.boxes.iter().any(|box_record| {
+            box_record.bindings.iter().any(|binding| {
+                binding.enabled
+                    && binding.level >= 3
+                    && binding.recheck_since.is_none()
+                    && binding.kind == "name"
+                    && r2o_controller::domain::normalize(&binding.target)
+                        .is_ok_and(|name| name == target.host)
+                    && (binding.transport == transport || binding.transport == 0 && transport == 6)
+                    && (binding.family == target.family
+                        || binding.family == 0 && target.family == 4)
+                    && control::r2o_link_shape_tcp_base(binding.shape) == shape
+                    && r2o_controller::discovery::binding_matches_tcp_profile(binding, profile)
+                    && box_record
+                        .plans
+                        .iter()
+                        .any(|plan| plan.enabled && plan.id == binding.plan_id)
+            })
+        })
+    }
+
+    /// Для endpoint уже есть подтверждённая адресная привязка: SYN-проба
+    /// не должна перехватывать поток раньше точного плана.
+    #[cfg(unix)]
+    fn r2o_catalog_has_addr_plan_for(catalog: &Catalog, server: std::net::SocketAddr) -> bool {
+        let target = server.ip().to_string();
+        catalog.boxes.iter().any(|box_record| {
+            box_record.bindings.iter().any(|binding| {
+                binding.enabled
+                    && binding.level >= 3
+                    && binding.kind == "addr"
+                    && binding.target == target
+                    && (binding.port == 0 || binding.port == server.port())
+                    && (binding.family == 0
+                        || binding.family == if server.is_ipv4() { 4 } else { 6 })
+                    && box_record
+                        .plans
+                        .iter()
+                        .any(|plan| plan.enabled && plan.id == binding.plan_id)
+            })
+        })
+    }
+
     fn r2o_install_syn_probe(
         &mut self,
         event: &r2o_core::control::R2oTcpSynEvent,
+        hello_cache: &R2oTcpHelloCache,
         catalog: &mut Catalog,
         catalog_path: &std::path::Path,
         persistence: Option<&mut R2oCatalogPersistence>,
@@ -36642,29 +37306,73 @@ impl ControlClient {
             println!("SYN {server}: scoped-план уже есть, временная endpoint-проба не ставится");
             return false;
         }
+        if Self::r2o_catalog_has_addr_plan_for(catalog, server) {
+            println!(
+                "SYN {server}: адресная привязка уже есть, временная endpoint-проба не ставится"
+            );
+            return false;
+        }
         if !r2o_core::tls::is_discord_rtc_websocket_port(server.port()) {
             return false;
         }
         let host = server.to_string();
+        let now = std::time::Instant::now();
+        let cached_target = hello_cache.target_for_endpoint(server, now);
+        if let Some(target) = cached_target.as_ref()
+            && Self::r2o_catalog_has_exact_name_plan_for(catalog, target)
+        {
+            println!(
+                "SYN {server}: точная именная привязка для {} уже есть, временная проба не ставится",
+                target.host
+            );
+            return false;
+        }
+        let group_candidate = r2o_group_transfer_enabled()
+            .then(|| {
+                cached_target
+                    .as_ref()
+                    .and_then(|target| r2o_group_syn_candidate(catalog, target))
+            })
+            .flatten();
+        let group_host = cached_target.as_ref().map(|target| {
+            format!(
+                "{}|{}|{}|{}",
+                server,
+                target.host,
+                target.shape,
+                target.tcp_profile()
+            )
+        });
+        let choice_key = group_host.clone().unwrap_or_else(|| host.clone());
         // Верхняя половина лимита нужна адресам без своей ожидающей пробы.
         // В нижней половине датапат различает параллельные пробы по порту.
         if pending.len() >= R2O_SYN_PROBE_SLOTS
             || pending.iter().any(|probe| {
-                probe.host == host
+                probe.host == choice_key
                     && (pending.len() >= R2O_SYN_PROBE_SLOTS / 2 || probe.port == client.port())
             })
         {
             return false;
         }
-        let index = if server.port() == 443 {
+        let mut index = if server.port() == 443 {
             choices
-                .get(&host)
+                .get(&choice_key)
                 .map_or(0, |choice| choice.confirmed.unwrap_or(choice.next))
         } else {
             // На дополнительных RTC-портах начинаем со штатного ECH-кандидата,
             // подтверждённого полными WebSocket-проверками при восстановлении.
             1
         };
+        if index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_none() {
+            index = 0;
+        }
+        if server.port() == 443 && !choices.contains_key(&choice_key) && group_candidate.is_some() {
+            index = R2O_SYN_GROUP_CANDIDATE;
+        }
+        let group_selected = index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_some();
+        if let Some(slot) = candidates.get_mut(R2O_SYN_GROUP_CANDIDATE) {
+            *slot = group_candidate;
+        }
         let Some(slot) = candidates.get_mut(index) else {
             return false;
         };
@@ -36705,22 +37413,26 @@ impl ControlClient {
         // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
         let ack = receiver.try_recv();
         println!(
-            "SYN {server}: временная endpoint-проба #{index} source_port={} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} ack={ack:?}",
             client.port()
         );
         if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {
             return false;
         }
+        if group_selected {
+            R2O_GROUP_PROBES_SAVED.fetch_add(index as u64, Ordering::Relaxed);
+        }
         pending.push(R2oSynProbe {
             trial_id,
             plan_id: prepared.plan_id,
             flow_key: event.key,
-            host,
+            host: choice_key,
             family: event.key[0],
             port: client.port(),
             shape: 0,
             candidate: index,
             rtc_only: server.port() != 443,
+            installed_at: std::time::Instant::now(),
             deadline: std::time::Instant::now() + R2O_SYN_PROBE_TTL,
         });
         true
@@ -40219,6 +40931,7 @@ impl ControlClient {
                 measured_probe_path.unwrap_or(""),
                 ech_origin.as_deref().unwrap_or(""),
                 now,
+                verified_by.unwrap_or(0),
             )
         {
             eprintln!("группа для {} не записана: {error}", binding_target.host);
@@ -48331,6 +49044,7 @@ mod tests {
                     path,
                     ech_origin,
                     2000,
+                    1,
                 )
                 .unwrap();
             }
@@ -48387,6 +49101,8 @@ mod tests {
             "",
             false,
             2000,
+            1,
+            0,
         )
         .unwrap();
         scenarios.push(group_snapshot(catalog, "group_quic"));
@@ -49052,6 +49768,7 @@ mod tests {
             "/main.css",
             "",
             100,
+            1,
         )
         .unwrap();
         assert!(recorded);
@@ -49079,6 +49796,7 @@ mod tests {
                 "/main.css",
                 "",
                 101,
+                1,
             )
             .unwrap();
         }
@@ -49095,6 +49813,7 @@ mod tests {
             "",
             "",
             100,
+            1,
         )
         .unwrap();
         assert_eq!(
@@ -52598,6 +53317,7 @@ mod tests {
             shape: SHAPE_ECH_TCP,
             probe_path: String::new(),
             ech_origin: String::new(),
+            ..Default::default()
         };
         let plan_id = "a0479da26d1df262779028a171882465".to_owned();
         let mut state = DomainState::default();
@@ -52612,6 +53332,7 @@ mod tests {
                 key: key.clone(),
                 evidence: 1,
                 at: 1,
+                ..Default::default()
             });
         }
         state.restore().unwrap();
@@ -53385,6 +54106,7 @@ mod tests {
             shape: SHAPE_ECH_TCP,
             probe_path: String::new(),
             ech_origin: String::new(),
+            ..Default::default()
         };
         let plan_id = "a0479da26d1df262779028a171882465".to_owned();
         let mut catalog = Catalog {
@@ -53437,6 +54159,7 @@ mod tests {
                 key,
                 evidence: 1,
                 at: 20,
+                ..Default::default()
             })
             .unwrap();
         assert!(
@@ -54748,6 +55471,8 @@ mod tests {
             shape: SHAPE_MODERN,
             probe_path: "/".into(),
             ech_origin: String::new(),
+            network_id: 0,
+            client_profile: 0,
         };
         let compiled = CompiledCatalog {
             commands: vec![
@@ -65552,6 +66277,7 @@ group_block_proven: false,
                 },
                 evidence: 1,
                 at: 10,
+                ..Default::default()
             }
         }
 
@@ -65624,7 +66350,7 @@ group_block_proven: false,
             Some(group_plan.id.as_str())
         );
 
-        let candidates = matching_domain_recovery_candidates(&catalog, &target);
+        let candidates = matching_domain_recovery_candidates(&catalog, &target, None);
 
         assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].plan_id, [1; 16]);
@@ -65643,7 +66369,7 @@ group_block_proven: false,
             shape: SHAPE_ECH_TCP,
             ..target.clone()
         };
-        let ech_candidates = matching_domain_recovery_candidates(&catalog, &ech_target);
+        let ech_candidates = matching_domain_recovery_candidates(&catalog, &ech_target, None);
         assert_eq!(ech_candidates.len(), 3);
         assert_eq!(ech_candidates[0].plan_id, [1; 16]);
         assert!(!ech_candidates[0].group_plan);
@@ -65656,7 +66382,7 @@ group_block_proven: false,
                 binding.tcp_profile = 1;
             }
         }
-        assert!(matching_domain_recovery_candidates(&catalog, &target).is_empty());
+        assert!(matching_domain_recovery_candidates(&catalog, &target, None).is_empty());
     }
 
     #[cfg(unix)]
@@ -65705,6 +66431,7 @@ group_block_proven: false,
                     key: key.clone(),
                     evidence_count: 1,
                     at: 0,
+                    ..Default::default()
                 }],
                 observations: vec![DomainObservation {
                     name: "q.example.net".into(),
@@ -65712,6 +66439,7 @@ group_block_proven: false,
                     key,
                     evidence: 1,
                     at: 10,
+                    ..Default::default()
                 }],
                 ..DomainState::default()
             }),
@@ -65725,7 +66453,7 @@ group_block_proven: false,
             shape: SHAPE_QUIC,
         };
 
-        let candidates = matching_domain_recovery_candidates(&catalog, &target);
+        let candidates = matching_domain_recovery_candidates(&catalog, &target, None);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].plan_id, [0xAB; 16]);
         assert!(candidates[0].group_plan);
@@ -66783,12 +67511,14 @@ group_block_proven: false,
         let mut catalog = Catalog::default();
         let mut pending = Vec::new();
         let choices = std::collections::HashMap::new();
-        let mut candidates = [None];
+        let mut candidates = vec![None; super::R2O_SYN_CANDIDATES];
+        let hello_cache = super::R2oTcpHelloCache::default();
         let path = std::path::Path::new("catalog.json");
         let first = "192.0.2.10".parse().unwrap();
         let other = "192.0.2.11".parse().unwrap();
         assert!(!client.r2o_install_syn_probe(
             &event(first, 41_001),
+            &hello_cache,
             &mut catalog,
             path,
             None,
@@ -66799,6 +67529,7 @@ group_block_proven: false,
         assert!(pending.is_empty());
         assert!(client.r2o_install_syn_probe(
             &event(first, 41_002),
+            &hello_cache,
             &mut catalog,
             path,
             None,
@@ -66811,6 +67542,7 @@ group_block_proven: false,
         for duplicate in [event(first, 41_002), event(other, 41_002)] {
             assert!(!client.r2o_install_syn_probe(
                 &duplicate,
+                &hello_cache,
                 &mut catalog,
                 path,
                 None,
@@ -66822,6 +67554,7 @@ group_block_proven: false,
         assert!(
             client.r2o_install_syn_probe(
                 &event(first, 41_003),
+                &hello_cache,
                 &mut catalog,
                 path,
                 None,
@@ -66851,11 +67584,13 @@ group_block_proven: false,
                 shape: 0,
                 candidate: 0,
                 rtc_only: false,
+                installed_at: std::time::Instant::now(),
                 deadline: std::time::Instant::now() + super::R2O_SYN_PROBE_TTL,
             });
         }
         assert!(!client.r2o_install_syn_probe(
             &event(first, 41_004),
+            &hello_cache,
             &mut catalog,
             path,
             None,
@@ -66869,6 +67604,7 @@ group_block_proven: false,
         };
         assert!(client.r2o_install_syn_probe(
             &new_address,
+            &hello_cache,
             &mut catalog,
             path,
             None,
@@ -66885,6 +67621,83 @@ group_block_proven: false,
         );
         assert!(pending.iter().any(|probe| probe.trial_id == extra_trial));
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_name_binding_skips_temporary_syn_probe() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan as SavedPlan};
+        use std::time::Instant;
+
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = ControlClient {
+            socket,
+            send_maxlen: 0,
+            send_cap: Arc::new(AtomicUsize::new(0)),
+            input: Default::default(),
+            pending_events: Default::default(),
+            pending_applied_events: Default::default(),
+            dropped_events: Default::default(),
+            http_search_started: Default::default(),
+            http_acknowledged_bindings: Default::default(),
+        };
+        let server: std::net::SocketAddr = "198.51.100.80:443".parse().unwrap();
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "known.example.com".into(),
+            endpoint: server.to_string(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let plan_id = "44444444444444444444444444444444";
+        let plan = SavedPlan {
+            id: plan_id.into(),
+            proto: "tls".into(),
+            text: format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n"),
+            enabled: true,
+            ..SavedPlan::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![plan],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: target.host.clone(),
+                    plan_id: plan_id.into(),
+                    level: 3,
+                    enabled: true,
+                    transport: 6,
+                    family: 4,
+                    shape: r2o_core::control::SHAPE_MODERN_TS,
+                    tcp_profile: 2,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let mut hello_cache = super::R2oTcpHelloCache::default();
+        hello_cache
+            .by_endpoint
+            .insert(server, (target.clone(), Instant::now()));
+        let event = r2o_core::control::R2oTcpSynEvent {
+            key: super::r2o_ask_flow_key("192.0.2.10".parse().unwrap(), 52_000, server),
+            client_is_low: true,
+        };
+        let mut pending = Vec::new();
+        let choices = std::collections::HashMap::new();
+        let mut candidates = vec![None; super::R2O_SYN_CANDIDATES];
+        assert!(!client.r2o_install_syn_probe(
+            &event,
+            &hello_cache,
+            &mut catalog,
+            std::path::Path::new("catalog.json"),
+            None,
+            &mut pending,
+            &choices,
+            &mut candidates,
+        ));
+        assert!(pending.is_empty());
     }
 
     #[cfg(unix)]
@@ -66918,6 +67731,7 @@ group_block_proven: false,
             shape: 0,
             candidate: 1,
             rtc_only: false,
+            installed_at: Instant::now(),
             deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
         }];
         let exchange = super::control::R2oTcpExchangeEvent {
@@ -66986,6 +67800,7 @@ group_block_proven: false,
             shape: 0,
             candidate: 2,
             rtc_only: false,
+            installed_at: Instant::now(),
             deadline: Instant::now() + super::R2O_SYN_PROBE_TTL,
         };
         let later_key = later.flow_key;
@@ -79175,6 +79990,7 @@ mod tcp_profile_tests {
             },
             evidence: 1,
             at: 1,
+            ..Default::default()
         };
         let mut catalog = Catalog {
             boxes: vec![BoxRecord {
