@@ -191,10 +191,10 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
     let (early_dns_in, early_dns_out) = if early_dns {
         (
             format!(
-                "iifname != \"lo\" meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport {{ {dns_ports} }} ct direction original ct original packets 1-2 queue num {q4} bypass\n        iifname != \"lo\" meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport {{ {dns_ports} }} ct direction original ct original packets 1-2 queue num {q6} bypass"
+                "iifname != \"lo\" meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport {{ {dns_ports} }} ct direction original ct original packets 1-2 counter queue num {q4} bypass\n        iifname != \"lo\" meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport {{ {dns_ports} }} ct direction original ct original packets 1-2 counter queue num {q6} bypass"
             ),
             format!(
-                "meta nfproto ipv4 meta l4proto {{ tcp, udp }} th sport {{ {dns_ports} }} queue num {q4} bypass\n        meta nfproto ipv6 meta l4proto {{ tcp, udp }} th sport {{ {dns_ports} }} queue num {q6} bypass"
+                "meta nfproto ipv4 meta l4proto {{ tcp, udp }} th sport {{ {dns_ports} }} counter queue num {q4} bypass\n        meta nfproto ipv6 meta l4proto {{ tcp, udp }} th sport {{ {dns_ports} }} counter queue num {q6} bypass"
             ),
         )
     } else {

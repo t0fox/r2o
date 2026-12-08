@@ -1,6 +1,8 @@
 # Копировать только при первой установке; существующая конфигурация сохраняется при обновлении.
 SCHEMA=1
 MODE=apply
+# DNS-prewarm: первый SYN ждёт HTTPS-проверки exact/sibling-плана до ClientHello.
+R2O_EARLY_TCP_PREFLIGHT=1
 # RAW TCP включён по умолчанию; R2O_RAW_DISCOVERY=0 отключает его.
 STATE_DIR=/opt/r2o/state
 QUEUE_NUM=2000

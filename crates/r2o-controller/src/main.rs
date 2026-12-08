@@ -10363,9 +10363,15 @@ fn r2o_early_tcp_candidate(
     }
     let family = if endpoint.is_ipv4() { 4 } else { 6 };
     let endpoint_text = endpoint.to_string();
-    let mut best: Option<(u64, R2oEarlyTcpCandidate)> = None;
-    for (box_index, record) in catalog.boxes.iter().enumerate() {
-        for (binding_index, binding) in record.bindings.iter().enumerate() {
+    let suffix = r2o_controller::domain::registrable_domain(host);
+    let observations = catalog
+        .domain_state
+        .as_ref()
+        .map(|state| state.observations.as_slice())
+        .unwrap_or(&[]);
+    let mut best: Option<((u8, u8, u8, u8, u8, u8, u8, i32, i64), R2oEarlyTcpCandidate)> = None;
+    for record in &catalog.boxes {
+        for binding in &record.bindings {
             if !binding.enabled
                 || binding.level < 3
                 || r2o_catalog_binding_transport(binding) != 6
@@ -10374,15 +10380,20 @@ fn r2o_early_tcp_candidate(
             {
                 continue;
             }
-            let target_matches = match binding.kind.as_str() {
-                "name" => binding.target.eq_ignore_ascii_case(host),
-                "addr" => binding
+            let exact_name = binding.kind == "name" && binding.target.eq_ignore_ascii_case(host);
+            let exact_addr = binding.kind == "addr"
+                && binding
                     .target
                     .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address == endpoint.ip()),
-                _ => false,
-            };
-            if !target_matches {
+                    .is_ok_and(|address| address == endpoint.ip());
+            let sibling = binding.kind == "name"
+                && !exact_name
+                && binding.recheck_since.is_none()
+                && binding.ech_origin.is_empty()
+                && suffix.is_some()
+                && r2o_controller::domain::registrable_domain(&binding.target).as_deref()
+                    == suffix.as_deref();
+            if !exact_name && !exact_addr && !sibling {
                 continue;
             }
             let Some(plan) = record
@@ -10424,9 +10435,54 @@ fn r2o_early_tcp_candidate(
                 shape,
                 tcp_profile: binding.tcp_profile,
             };
-            let score = u64::from(binding.kind == "name") << 48
-                | (binding.level.clamp(0, 255) as u64) << 32
-                | (binding.confirmed.max(0) as u64 & 0xffff_ffff);
+            // Тот же приоритет, что и у sibling-слота: план, уже
+            // подтверждённый на этом имени с совместимой формой, важнее
+            // первого плана из каталога.
+            let target_observation = observations
+                .iter()
+                .filter(|observation| {
+                    observation.plan_id == binding.plan_id
+                        && observation.name.eq_ignore_ascii_case(host)
+                        && observation.evidence & 1 != 0
+                        && observation.evidence & (2 | 4) == 0
+                        && (observation.key.transport == 6 || observation.key.transport == 0)
+                        && (observation.key.family == family || observation.key.family == 0)
+                })
+                .max_by_key(|observation| {
+                    (
+                        u8::from(group_shape_fits(
+                            control::r2o_link_shape_tcp_base(observation.key.shape),
+                            control::SHAPE_MODERN,
+                        )),
+                        observation.source,
+                        r2o_verified_by_rank(observation.verified_by),
+                        observation.last_success,
+                    )
+                });
+            let target_shape_fits = target_observation.is_some_and(|observation| {
+                group_shape_fits(
+                    control::r2o_link_shape_tcp_base(observation.key.shape),
+                    control::SHAPE_MODERN,
+                )
+            });
+            let binding_observation = observations.iter().find(|observation| {
+                observation.plan_id == binding.plan_id
+                    && observation.name.eq_ignore_ascii_case(&binding.target)
+            });
+            let source = binding_observation
+                .map_or(0, |observation| observation.source)
+                .max(target_observation.map_or(0, |observation| observation.source));
+            let score = (
+                u8::from(exact_name),
+                u8::from(exact_addr),
+                u8::from(target_shape_fits),
+                u8::from(target_observation.is_some()),
+                u8::from(sibling),
+                source,
+                r2o_verified_by_rank(binding.verified_by),
+                binding.successes.max(0),
+                binding.confirmed.max(0),
+            );
             let candidate = R2oEarlyTcpCandidate {
                 target,
                 prepared,
@@ -10439,7 +10495,6 @@ fn r2o_early_tcp_candidate(
             {
                 best = Some((score, candidate));
             }
-            let _ = (box_index, binding_index);
         }
     }
     best.map(|(_, candidate)| candidate)
@@ -10602,11 +10657,7 @@ fn r2o_early_tcp_start(
         r2o_early_tcp_release(client, &event.key, false);
         return;
     };
-    let shape = if candidate.scoped {
-        candidate.target.shape
-    } else {
-        0
-    };
+    let shape = candidate.target.shape;
     let probe_key = if candidate.scoped {
         candidate.target.host.clone()
     } else {
@@ -10687,9 +10738,10 @@ fn r2o_early_tcp_finish(
         job.trial_id,
     );
     let accepted = result.as_ref().is_ok_and(|fetch| {
-        fetch.address == job.server
-            && (200..400).contains(&fetch.status)
-            && r2o_named_https_verified(fetch)
+        // 404 от служебного узла (например, rrN YouTube) — такой же
+        // состоявшийся TLS/HTTP-обмен, как 200. Проверка имени, полноты
+        // ответа и отсутствия блокировки остаётся в r2o_named_https_verified.
+        fetch.address == job.server && r2o_named_https_verified(fetch)
     });
     if !accepted {
         if let Err(error) = result {
@@ -10716,11 +10768,7 @@ fn r2o_early_tcp_finish(
         r2o_early_tcp_release(client, &job.key, false);
         return;
     };
-    let client_shape = if job.candidate.scoped {
-        job.candidate.target.shape
-    } else {
-        0
-    };
+    let client_shape = job.candidate.target.shape;
     let Some(ack) = r2o_early_tcp_install_probe(
         client,
         catalog,
@@ -10805,6 +10853,108 @@ mod early_tcp_preflight_tests {
         assert_eq!(
             candidate.prepared.plan_id, [0x11; 16],
             "the catalog plan id must be preserved"
+        );
+    }
+
+    #[test]
+    fn candidate_prefers_plan_observed_on_target_over_sibling() {
+        let plan_a = r2o_controller::catalog::Plan {
+            id: "11111111111111111111111111111111".into(),
+            proto: "tls".into(),
+            text: "r2o-plan 1 14\nid 11111111111111111111111111111111\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +0\norder forward\n".into(),
+            added: 1,
+            successes: 2,
+            enabled: true,
+        };
+        let plan_b = r2o_controller::catalog::Plan {
+            id: "22222222222222222222222222222222".into(),
+            proto: "tls".into(),
+            text: "r2o-plan 1 14\nid 22222222222222222222222222222222\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\nsplit sni_middle +1\norder forward\n".into(),
+            added: 1,
+            successes: 5,
+            enabled: true,
+        };
+        let binding = |target: &str,
+                       plan: &r2o_controller::catalog::Plan,
+                       shape: u8,
+                       verified_by: u8,
+                       successes: i32| {
+            r2o_controller::catalog::Binding {
+                kind: "name".into(),
+                target: target.into(),
+                plan_id: plan.id.clone(),
+                level: 5,
+                confirmed: 1,
+                successes,
+                enabled: true,
+                port: 443,
+                transport: 6,
+                family: 4,
+                shape,
+                tcp_profile: 2,
+                verified_by,
+                ..Default::default()
+            }
+        };
+        let observation = |plan: &r2o_controller::catalog::Plan, shape: u8, last_success: i64| {
+            r2o_controller::catalog::DomainObservation {
+                name: "rr4---sn-aj5go5-5i.c.youtube.com".into(),
+                plan_id: plan.id.clone(),
+                key: r2o_controller::catalog::GroupKey {
+                    transport: 6,
+                    family: 4,
+                    shape,
+                    probe_path: "/".into(),
+                    ..Default::default()
+                },
+                evidence: 1,
+                at: 1,
+                source: 1,
+                verified_by: 1,
+                last_success,
+                ..Default::default()
+            }
+        };
+        let catalog = Catalog {
+            boxes: vec![r2o_controller::catalog::BoxRecord {
+                id: "early".into(),
+                created: 1,
+                updated: 1,
+                fingerprint: Default::default(),
+                plans: vec![plan_a.clone(), plan_b.clone()],
+                bindings: vec![
+                    binding(
+                        "rr1---sn-5goeen7y.c.youtube.com",
+                        &plan_a,
+                        control::SHAPE_MODERN_TS,
+                        1,
+                        2,
+                    ),
+                    binding(
+                        "rr4---sn-aj5goc-5x.c.youtube.com",
+                        &plan_b,
+                        control::SHAPE_ECH_TS,
+                        6,
+                        5,
+                    ),
+                ],
+            }],
+            domain_state: Some(r2o_controller::catalog::DomainState {
+                observations: vec![
+                    observation(&plan_a, control::SHAPE_MODERN_TS, 10),
+                    observation(&plan_b, control::SHAPE_ECH_TS, 9),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let endpoint: std::net::SocketAddr = "173.194.160.164:443".parse().unwrap();
+        let candidate =
+            r2o_early_tcp_candidate(&catalog, "rr4---sn-aj5go5-5i.c.youtube.com", endpoint)
+                .unwrap();
+        assert_eq!(
+            candidate.prepared.plan_id, [0x11; 16],
+            "план, уже подтверждённый на цели, должен идти первым"
         );
     }
 

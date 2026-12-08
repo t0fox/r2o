@@ -157,6 +157,12 @@ impl EarlyTcpTable {
         if source_port != 53 && destination_port != 53 {
             return;
         }
+        if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
+            eprintln!(
+                "r2o-datapath: dns {}:{} -> {}:{}",
+                view.src, source_port, view.dst, destination_port
+            );
+        }
         let Some(payload) = view
             .udp_payload_range(packet)
             .and_then(|range| packet.get(range))
@@ -194,33 +200,51 @@ impl EarlyTcpTable {
         }
 
         let client = view.dst.as_ip_addr();
-        let Some(query) = self
+        // Ответ уже содержит вопрос и A/AAAA-записи. Если запрос не попал
+        // в NFQUEUE (клиент ходит в dnsmasq на самом роутере), имени из
+        // кэша запросов нет — разбираем вопрос из ответа. Это тот же
+        // DNS-ответ локального прокси, без второго источника имён.
+        let (name, query_prefix) = if let Some(query) = self
             .dns_queries
             .iter()
             .find(|query| query.client == client && query.id == id && query.expires > now)
             .cloned()
-        else {
-            return;
+        {
+            (query.name, query.query)
+        } else {
+            let mut probe = payload.to_vec();
+            if probe.len() < 3 {
+                return;
+            }
+            probe[2] &= 0x7f;
+            let Some((name, prefix)) = observed_address_question(&probe) else {
+                return;
+            };
+            let mut name = name.into_bytes();
+            name.make_ascii_lowercase();
+            (name, prefix.to_vec())
         };
-        let Ok(answers) = parse_address_reply_with_ttl(
-            payload,
-            &query.query,
-            &String::from_utf8_lossy(&query.name),
-        ) else {
+        let Ok(answers) =
+            parse_address_reply_with_ttl(payload, &query_prefix, &String::from_utf8_lossy(&name))
+        else {
             self.stats.dns_rejected = self.stats.dns_rejected.saturating_add(1);
             return;
         };
+        if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some() {
+            eprintln!(
+                "r2o-datapath: dns answer id={id} name={:?} answers={answers:?}",
+                String::from_utf8_lossy(&name)
+            );
+        }
         self.stats.dns_answers = self.stats.dns_answers.saturating_add(1);
         for (address, ttl) in answers {
             let ttl = Duration::from_secs(u64::from(ttl)).min(DNS_NAME_MAX_TTL);
             if ttl.is_zero() {
                 continue;
             }
-            self.dns_names.retain(|name| {
-                name.expires > now
-                    && !(name.client == client
-                        && name.address == address
-                        && name.name == query.name)
+            self.dns_names.retain(|known| {
+                known.expires > now
+                    && !(known.client == client && known.address == address && known.name == name)
             });
             if self.dns_names.len() >= DNS_NAME_SLOTS {
                 self.dns_names.remove(0);
@@ -232,7 +256,7 @@ impl EarlyTcpTable {
             self.dns_names.push(DnsName {
                 client,
                 address,
-                name: query.name.clone(),
+                name: name.clone(),
                 expires: now + ttl,
             });
         }
@@ -633,6 +657,41 @@ mod tests {
                 now
             ),
             b""
+        );
+    }
+
+    #[test]
+    fn dns_answer_without_query_still_teaches_name() {
+        let mut table = EarlyTcpTable::new();
+        let now = Instant::now();
+        let mut answer = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in ["example", "test"] {
+            answer.push(label.len() as u8);
+            answer.extend_from_slice(label.as_bytes());
+        }
+        answer.extend_from_slice(&[0, 0, 1, 0, 1]);
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 20]);
+        let packet_len = 20 + 8 + answer.len();
+        let mut packet = vec![0_u8; packet_len];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(packet_len as u16).to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[192, 0, 2, 53]);
+        packet[16..20].copy_from_slice(&[192, 0, 2, 10]);
+        packet[20..22].copy_from_slice(&53_u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&40_000_u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + answer.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(&answer);
+        table.observe_dns(&packet, now);
+        assert_eq!(
+            table.dns_name(
+                IpAddr::V4([192, 0, 2, 10].into()),
+                IpAddr::V4([198, 51, 100, 20].into()),
+                now
+            ),
+            b"example.test"
         );
     }
 }

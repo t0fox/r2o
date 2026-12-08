@@ -82,6 +82,10 @@ META_DNS_PID=$RUN/meta-dns-scheduler.pid
 R2O_GATE=${R2O_GATE-${D2K_GATE:-}}
 R2O_RAW_DISCOVERY=${R2O_RAW_DISCOVERY:-1}
 export R2O_RAW_DISCOVERY
+# DNS-prewarm: первый SYN удерживается до HTTPS-проверки exact/sibling-плана.
+R2O_EARLY_TCP_PREFLIGHT=${R2O_EARLY_TCP_PREFLIGHT:-1}
+export R2O_EARLY_TCP_PREFLIGHT
+export R2O_EARLY_TCP_DEBUG
 export R2O_GITHUB_MIRRORS
 FIREWALL=${R2O_FIREWALL:-$SCRIPT_DIR/r2o-firewall.sh}
 STATE=${STATE_DIR:-$ROOT/state}

@@ -3026,6 +3026,18 @@ mod app {
                     let now = Instant::now();
                     let controller_probe = r2o_is_controller_probe(packet.mark, options.probe_mark);
                     let original_from_queue = r2o_datapath_payload(&packet, options.mark);
+                    // DNS-ответ локального прокси может быть помечен raw-меткой
+                    // или отсечён route-skip до основного разбора. Для
+                    // preflight он всё равно нужен: имя+IP должны быть
+                    // известны до первого SYN.
+                    if early_tcp_enabled
+                        && !packet.truncated
+                        && let Some(bytes) = packet.payload
+                        && r2o_core::packet::PacketView::parse(bytes)
+                            .is_some_and(|view| view.protocol == 17)
+                    {
+                        early_tcp.observe_dns(bytes, now);
+                    }
                     let outbound = matches!(
                         queue_hook,
                         Some(

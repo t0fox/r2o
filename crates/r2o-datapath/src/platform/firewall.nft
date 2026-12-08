@@ -22,6 +22,7 @@ table inet r2o {
     }
     chain dns_output {
         type filter hook output priority dstnat + 10; policy accept;
+        @EARLY_DNS_OUT@
         meta mark @MARK@ return
         @MEASURE@
         oifname "lo" return
@@ -49,7 +50,6 @@ table inet r2o {
         ct status != dnat ip daddr . udp dport . meta skuid @dns_h3_route4 return
         ct status != dnat ip6 daddr . udp dport . meta skuid @dns_h3_route6 return
         ct status dnat return
-        @EARLY_DNS_OUT@
 @PLAIN_OUT@
         meta l4proto { tcp, udp } th sport { @DNS_PORTS@ } return
         meta l4proto { tcp, udp } th dport { @DNS_PORTS@ } return
@@ -96,11 +96,11 @@ table inet r2o {
     }
     chain input {
         type filter hook input priority mangle; policy accept;
+        @EARLY_DNS_IN@
         ct status dnat return
 @PLAIN_REPLY@
         iifname != "lo" ct status != dnat meta l4proto { tcp, udp } ip saddr . meta l4proto . th sport @dns_route4 ct direction reply ct reply packets @WINDOW@ counter queue num @QUEUE4@ bypass
         iifname != "lo" ct status != dnat meta l4proto { tcp, udp } ip6 saddr . meta l4proto . th sport @dns_route6 ct direction reply ct reply packets @WINDOW@ counter queue num @QUEUE6@ bypass
-        @EARLY_DNS_IN@
         jump in_rules
     }
     chain nat_post {

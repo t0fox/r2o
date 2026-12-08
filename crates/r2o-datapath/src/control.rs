@@ -221,6 +221,17 @@ enum ExactVictim {
     Probe(NameProbeKey),
 }
 
+/// Последние два ярлыка имени. Для `rr1---sn-aj5go5-5i.c.youtube.com`
+/// это `youtube.com`; так early preflight видит план соседнего узла, не
+/// получая отдельного хранилища суффиксов.
+fn r2o_suffix_two(host: &str) -> Option<&str> {
+    let host = host.trim_end_matches('.');
+    let last_dot = host.rfind('.')?;
+    let before = &host[..last_dot];
+    let second_dot = before.rfind('.')?;
+    Some(&host[second_dot + 1..])
+}
+
 impl Default for NamePlans {
     fn default() -> Self {
         Self::with_capacity(MAX_NAME_PLANS)
@@ -1265,6 +1276,7 @@ impl NamePlans {
                     source_port,
                     destination_port,
                 ) || self.has_tls_candidate_target(Some(name), None, family, source_port)
+                    || self.has_sibling_tls_candidate(name, family)
             }
             None => self.has_tls_candidate_target_endpoint(
                 None,
@@ -1274,6 +1286,28 @@ impl NamePlans {
                 destination_port,
             ),
         }
+    }
+
+    /// План того же двухкомпонентного суффикса уже установлен для другого
+    /// узла. Этого достаточно, чтобы удержать первый SYN и дать controller
+    /// выбрать exact/sibling-кандидат; сам план проверяется preflight-ом.
+    fn has_sibling_tls_candidate(&self, name: &[u8], family: u8) -> bool {
+        let Ok(name) = std::str::from_utf8(name) else {
+            return false;
+        };
+        if name.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        let Some(suffix) = r2o_suffix_two(name) else {
+            return false;
+        };
+        self.plans.iter().any(|(key, entry)| {
+            key.family == family
+                && key.shape != SHAPE_HTTP
+                && !key.host.starts_with('@')
+                && entry.plan.stream_input()
+                && r2o_suffix_two(&key.host).is_some_and(|other| other.eq_ignore_ascii_case(suffix))
+        })
     }
 
     pub fn has_tls_candidate(&self, family: u8) -> bool {
@@ -4697,6 +4731,23 @@ mod tests {
     use r2o_core::plan::Plan;
     use std::io::Write;
     use std::os::unix::fs::FileTypeExt;
+
+    #[test]
+    fn suffix_two_matches_youtube_siblings_but_not_other_services() {
+        assert_eq!(
+            super::r2o_suffix_two("rr1---sn-aj5go5-5i.c.youtube.com"),
+            Some("youtube.com")
+        );
+        assert_eq!(
+            super::r2o_suffix_two("rr1---sn-5goeen7y.c.youtube.com"),
+            Some("youtube.com")
+        );
+        assert_eq!(
+            super::r2o_suffix_two("rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com"),
+            Some("googlevideo.com")
+        );
+        assert_eq!(super::r2o_suffix_two("discord.com"), None);
+    }
 
     fn plan_header(minexec: u16, records: u16) -> Vec<u8> {
         let mut bytes = super::PLAN_MAGIC.to_vec();
