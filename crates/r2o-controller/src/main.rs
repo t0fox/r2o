@@ -6150,6 +6150,14 @@ fn matching_domain_recovery_candidates(
         return Vec::new();
     }
     let Some(group) = matching_domain_group(catalog, target) else {
+        // Сначала пробуем уже подтверждённый план из каталога: он привязан
+        // к форме ClientHello и профилю TCP, а не к домену. Для похожей
+        // блокировки такой план подтверждается до базовой классификации,
+        // вместо полного перебора запасных кандидатов.
+        let generic = matching_generic_recovery_candidates(catalog, target);
+        if !generic.is_empty() {
+            return generic;
+        }
         // Для эфемерных голосовых узлов вида *.discord.media группа ещё не
         // успевает образоваться (Discord выдаёт новое имя на каждый регион),
         // но план, подтверждённый на соседнем узле, почти наверняка подходит.
@@ -6323,6 +6331,124 @@ fn matching_sibling_recovery_candidates(
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Vec<R2oFamilyRecoveryCandidate> {
     select_sibling_recovery_candidates(catalog, target, false)
+}
+
+/// Подтверждённый план из каталога для домена, которого ещё нет в опыте.
+/// План привязан к форме ClientHello и профилю TCP, а не к конкретному
+/// домену, поэтому его можно проверить до базовой классификации. Отказ
+/// фиксируется обычным путём и не блокирует последующий полный перебор.
+#[cfg(unix)]
+fn matching_generic_recovery_candidates(
+    catalog: &Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> Vec<R2oFamilyRecoveryCandidate> {
+    if target.shape == SHAPE_QUIC {
+        return Vec::new();
+    }
+    let target_shape = control::r2o_link_shape_tcp_base(target.shape);
+    let target_profile = target.tcp_profile();
+    // Один и тот же текст плана часто подтверждён на нескольких доменах.
+    // Для переноса важнее число разных целей, а не successes одной привязки.
+    let mut best: Option<(&r2o_controller::catalog::Plan, PreparedCandidate, usize, u32)> = None;
+    for box_record in &catalog.boxes {
+        for saved_plan in &box_record.plans {
+            if !saved_plan.enabled || saved_plan.proto != "tls" || saved_plan.text.len() >= 4096 {
+                continue;
+            }
+            let mut targets: Vec<&str> = Vec::new();
+            let mut successes = 0u32;
+            for binding in &box_record.bindings {
+                if !binding.enabled
+                    || binding.level < 3
+                    || binding.kind != "name"
+                    || !binding.ech_origin.is_empty()
+                    || r2o_catalog_binding_is_weak(binding)
+                    || binding.plan_id != saved_plan.id
+                {
+                    continue;
+                }
+                let transport = if binding.transport == 0 {
+                    6
+                } else {
+                    binding.transport
+                };
+                let family = if binding.family == 0 {
+                    4
+                } else {
+                    binding.family
+                };
+                if transport != 6
+                    || family != target.family
+                    || !r2o_controller::discovery::binding_matches_tcp_profile(
+                        binding,
+                        target_profile,
+                    )
+                    || group_path(transport, &binding.probe_path) != "/"
+                {
+                    continue;
+                }
+                if !targets.contains(&binding.target.as_str()) {
+                    targets.push(&binding.target);
+                }
+                successes = successes.saturating_add(binding.successes.max(0) as u32);
+            }
+            if targets.is_empty() {
+                continue;
+            }
+            let rank = (targets.len(), successes);
+            let outranks = best
+                .as_ref()
+                .is_none_or(|(_, _, best_targets, best_successes)| {
+                    rank > (*best_targets, *best_successes)
+                });
+            if outranks
+                && let Ok(prepared) =
+                    PreparedCandidate::prepare(&saved_plan.text, Some(target_shape))
+            {
+                best = Some((saved_plan, prepared, targets.len(), successes));
+            }
+        }
+    }
+    best.map(|(plan, prepared, _, _)| R2oFamilyRecoveryCandidate {
+        plan_id: prepared.plan_id,
+        prepared: Some(prepared),
+        plan_text: plan.text.clone(),
+        group_plan: false,
+        probe_path: "/".into(),
+    })
+    .into_iter()
+    .collect()
+}
+
+#[cfg(all(test, unix))]
+mod generic_recovery_tests {
+    use super::*;
+    use r2o_controller::discovery::DiscoveryTarget;
+
+    #[test]
+    fn confirmed_plan_is_reused_for_another_domain() {
+        let path = std::env::temp_dir().join(format!(
+            "r2o-generic-recovery-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","fingerprint":{"method":0,"signals":[]},"plans":[{"id":"7725a8be398f137a9ce28b1779b37831","proto":"tls","text":"r2o-plan 1 5\nid 7725a8be398f137a9ce28b1779b37831\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\npayload-pad64 2 391 15\nseqovl payload=2 poison=0\norder forward\n","added":"2026-10-18T00:00:00Z","successes":3,"enabled":true}],"bindings":[{"kind":"name","target":"discord.com","plan_id":"7725a8be398f137a9ce28b1779b37831","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":12,"tcp_profile":2,"verified_by":1,"input":1}]}]}"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let target = DiscoveryTarget {
+            host: "rutracker.org".into(),
+            endpoint: "143.20.64.192:443".into(),
+            family: 4,
+            shape: control::SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let candidates = matching_generic_recovery_candidates(&catalog, &target);
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].plan_text.contains("seqovl"));
+    }
 }
 
 #[cfg(unix)]
