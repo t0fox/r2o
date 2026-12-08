@@ -118,7 +118,15 @@ static R2O_GROUP_TRANSFER_DEMOTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 static R2O_GROUP_PROBES_SAVED: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
-static R2O_GROUP_FIRST_PLAN_MS: AtomicU64 = AtomicU64::new(0);
+static R2O_FIRST_PLAN_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_SIBLING_SYN_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_FAST_FAMILY_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_PROBES_SAVED_FAMILY: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+static R2O_FALSE_BINDING_DEMOTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 static R2O_GROUP_TOTALS_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// C `start_worker`: pthread stack явно 1 МиБ, иначе на musl (128 КиБ)
@@ -6858,6 +6866,17 @@ mod generic_recovery_tests {
         let candidates = matching_domain_recovery_candidates(&catalog, &target, None);
         assert!(!candidates.is_empty());
         assert!(candidates[0].plan_text.contains("split sni_middle +1"));
+        assert!(r2o_sibling_syn_candidate(&catalog, &target).is_some());
+    }
+
+    #[test]
+    fn fast_family_failure_waits_for_evidence() {
+        assert_eq!(
+            r2o_family_recovery_failure_action(R2oFamilyRecoveryMode::Fast(
+                std::time::Instant::now()
+            )),
+            R2oFamilyRecoveryFailureAction::WaitForEvidence
+        );
     }
 
     #[test]
@@ -10028,11 +10047,16 @@ const R2O_FAMILY_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::fro
 const R2O_FAMILY_RECOVERY_WORKERS: usize = 2;
 #[cfg(unix)]
 const R2O_FAMILY_RECOVERY_QUEUE: usize = 8;
+#[cfg(unix)]
+const R2O_FAST_FAMILY_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
+#[cfg(unix)]
+const R2O_FAST_FAMILY_CAP: usize = 128;
 
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum R2oFamilyRecoveryMode {
     Discovery,
+    Fast(std::time::Instant),
     PlanNews(std::time::Instant),
     RtcRecheck(std::time::Instant),
 }
@@ -10791,6 +10815,7 @@ struct R2oFamilyRecoveryWorker {
     confirm_mark: Option<u32>,
     cancel: Arc<AtomicBool>,
     active: HashSet<r2o_controller::discovery::DiscoveryTarget>,
+    fast_attempted: HashSet<r2o_controller::discovery::DiscoveryTarget>,
     worker_live: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -10816,6 +10841,7 @@ impl R2oFamilyRecoveryWorker {
             confirm_mark,
             cancel: Arc::new(AtomicBool::new(false)),
             active: HashSet::new(),
+            fast_attempted: HashSet::new(),
             worker_live: Arc::new(AtomicUsize::new(0)),
             threads: Vec::new(),
         };
@@ -10902,6 +10928,35 @@ impl R2oFamilyRecoveryWorker {
         )
     }
 
+    /// Короткая проверка одного кандидата сразу после первого ClientHello.
+    /// Полная family-фаза на TCP silence остаётся без изменений.
+    fn queue_fast(
+        &mut self,
+        target: r2o_controller::discovery::DiscoveryTarget,
+        candidates: Vec<R2oFamilyRecoveryCandidate>,
+        mark: Option<u32>,
+        client_hello: Option<Vec<u8>>,
+    ) -> bool {
+        if candidates.is_empty() || self.fast_attempted.len() >= R2O_FAST_FAMILY_CAP {
+            return false;
+        }
+        if !self.fast_attempted.insert(target.clone()) {
+            return false;
+        }
+        let queued = self.queue_task(
+            target.clone(),
+            candidates,
+            mark,
+            false,
+            client_hello,
+            R2oFamilyRecoveryMode::Fast(std::time::Instant::now() + R2O_FAST_FAMILY_BUDGET),
+        );
+        if !queued {
+            self.fast_attempted.remove(&target);
+        }
+        queued
+    }
+
     fn queue_task(
         &mut self,
         target: r2o_controller::discovery::DiscoveryTarget,
@@ -10952,7 +11007,8 @@ impl R2oFamilyRecoveryWorker {
             queued_at,
             deadline: match mode {
                 R2oFamilyRecoveryMode::Discovery => queued_at + R2O_FAMILY_RECOVERY_BUDGET,
-                R2oFamilyRecoveryMode::PlanNews(deadline)
+                R2oFamilyRecoveryMode::Fast(deadline)
+                | R2oFamilyRecoveryMode::PlanNews(deadline)
                 | R2oFamilyRecoveryMode::RtcRecheck(deadline) => deadline,
             },
         });
@@ -11044,9 +11100,9 @@ fn r2o_family_recovery_failure_action(
 ) -> R2oFamilyRecoveryFailureAction {
     match mode {
         R2oFamilyRecoveryMode::Discovery => R2oFamilyRecoveryFailureAction::FullClassifier,
-        R2oFamilyRecoveryMode::PlanNews(_) | R2oFamilyRecoveryMode::RtcRecheck(_) => {
-            R2oFamilyRecoveryFailureAction::WaitForEvidence
-        }
+        R2oFamilyRecoveryMode::Fast(_)
+        | R2oFamilyRecoveryMode::PlanNews(_)
+        | R2oFamilyRecoveryMode::RtcRecheck(_) => R2oFamilyRecoveryFailureAction::WaitForEvidence,
     }
 }
 
@@ -11698,6 +11754,7 @@ fn r2o_family_recovery_run(
         _ => R2oRtcProbe::Disabled,
     };
 
+    let candidate_count = task.candidates.len();
     for (index, candidate) in task.candidates.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             outcome.result = Err("проверка семейного плана отменена".to_owned());
@@ -11813,15 +11870,30 @@ fn r2o_family_recovery_run(
         if candidate.group_plan {
             if decision == R2oFamilyRecoveryDecision::Verified {
                 R2O_GROUP_VERIFIED.fetch_add(1, Ordering::Relaxed);
-                let elapsed = task.queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let _ = R2O_GROUP_FIRST_PLAN_MS.compare_exchange(
-                    0,
-                    elapsed,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
             } else {
                 R2O_GROUP_REJECTED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if decision == R2oFamilyRecoveryDecision::Verified {
+            let elapsed = task.queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let _ = R2O_FIRST_PLAN_MS.compare_exchange(
+                0,
+                elapsed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            if matches!(task.mode, R2oFamilyRecoveryMode::Fast(_)) {
+                R2O_FAST_FAMILY_HITS.fetch_add(1, Ordering::Relaxed);
+                R2O_PROBES_SAVED_FAMILY.fetch_add(
+                    candidate_count.saturating_sub(index + 1) as u64,
+                    Ordering::Relaxed,
+                );
+                println!(
+                    "быстрый семейный план {}: first_plan_ms={} probes_saved_family={}",
+                    task.target.host,
+                    elapsed,
+                    R2O_PROBES_SAVED_FAMILY.load(Ordering::Relaxed)
+                );
             }
         }
         if decision == R2oFamilyRecoveryDecision::Verified {
@@ -15231,7 +15303,9 @@ const R2O_SYN_PROBE_SLOTS: usize = 128;
 #[cfg(unix)]
 const R2O_SYN_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 #[cfg(unix)]
-const R2O_SYN_CANDIDATES: usize = 7;
+const R2O_SYN_CANDIDATES: usize = 8;
+#[cfg(unix)]
+const R2O_SYN_SIBLING_CANDIDATE: usize = R2O_SYN_CANDIDATES - 2;
 #[cfg(unix)]
 const R2O_SYN_GROUP_CANDIDATE: usize = R2O_SYN_CANDIDATES - 1;
 
@@ -15310,6 +15384,16 @@ fn r2o_group_syn_candidate(
         .find(|plan| plan.enabled && plan.id == group.plan_id && plan.proto == "tls")?;
     let shape = control::r2o_link_shape_tcp_base(target.shape);
     PreparedCandidate::prepare(&saved_plan.text, Some(shape)).ok()
+}
+
+#[cfg(unix)]
+fn r2o_sibling_syn_candidate(
+    catalog: &Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> Option<PreparedCandidate> {
+    matching_sibling_recovery_candidates(catalog, target)
+        .into_iter()
+        .find_map(|candidate| candidate.prepared)
 }
 
 struct DiscoveryOutcome {
@@ -15931,7 +16015,11 @@ fn r2o_group_transfer_totals() -> r2o_controller::diagnostics::GroupTransferTota
         group_rejected: R2O_GROUP_REJECTED.load(Ordering::Relaxed),
         transfer_demoted: R2O_GROUP_TRANSFER_DEMOTED.load(Ordering::Relaxed),
         probes_saved: R2O_GROUP_PROBES_SAVED.load(Ordering::Relaxed),
-        time_to_first_plan_ms: R2O_GROUP_FIRST_PLAN_MS.load(Ordering::Relaxed),
+        probes_saved_family: R2O_PROBES_SAVED_FAMILY.load(Ordering::Relaxed),
+        fast_family_hits: R2O_FAST_FAMILY_HITS.load(Ordering::Relaxed),
+        sibling_syn_hits: R2O_SIBLING_SYN_HITS.load(Ordering::Relaxed),
+        false_binding_demoted: R2O_FALSE_BINDING_DEMOTED.load(Ordering::Relaxed),
+        time_to_first_plan_ms: R2O_FIRST_PLAN_MS.load(Ordering::Relaxed),
     }
 }
 
@@ -16289,6 +16377,10 @@ impl R2oDiscoveryVolumeSearchCache {
 const R2O_CLEAN_HANDSHAKE_CAPACITY: usize = 16;
 #[cfg(unix)]
 const R2O_CLEAN_HANDSHAKE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Target для endpoint переиспользуется дольше payload: видео-сегменты и
+/// новые `rrN` приходят через минуты, а не секунды. Ёмкость общая 128.
+#[cfg(unix)]
+const R2O_ENDPOINT_TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 #[cfg(unix)]
 const R2O_TCP_HELLO_CAPACITY: usize = 128;
 #[cfg(unix)]
@@ -16692,7 +16784,7 @@ impl R2oTcpHelloCache {
             && let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>()
         {
             self.by_endpoint.retain(|_, (_, seen)| {
-                now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL
+                now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL
             });
             if self.by_endpoint.len() >= R2O_TCP_HELLO_CAPACITY
                 && let Some(oldest) = self
@@ -16726,7 +16818,7 @@ impl R2oTcpHelloCache {
         now: std::time::Instant,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
         let (target, seen) = self.by_endpoint.get(&endpoint)?;
-        (now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL).then(|| target.clone())
+        (now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL).then(|| target.clone())
     }
 
     #[cfg(test)]
@@ -32116,6 +32208,8 @@ impl ControlClient {
                                 || group_transfer.group_verified != 0
                                 || group_transfer.group_rejected != 0
                                 || group_transfer.probes_saved != 0
+                                || group_transfer.fast_family_hits != 0
+                                || group_transfer.sibling_syn_hits != 0
                             {
                                 let signature = group_transfer
                                     .group_hits
@@ -32123,17 +32217,22 @@ impl ControlClient {
                                     ^ group_transfer.group_verified.rotate_left(13)
                                     ^ group_transfer.group_rejected.rotate_left(29)
                                     ^ group_transfer.probes_saved.rotate_left(41)
+                                    ^ group_transfer.fast_family_hits.rotate_left(47)
+                                    ^ group_transfer.sibling_syn_hits.rotate_left(51)
                                     ^ group_transfer.time_to_first_plan_ms.rotate_left(53);
                                 if R2O_GROUP_TOTALS_LOGGED.swap(signature, Ordering::Relaxed)
                                     != signature
                                 {
                                     println!(
-                                        "групповой перенос: hit={} verified={} rejected={} demoted={} probes_saved={} first_plan_ms={}",
+                                        "групповой перенос: hit={} verified={} rejected={} demoted={} probes_saved={} probes_saved_family={} fast_family={} sibling_syn={} first_plan_ms={}",
                                         group_transfer.group_hits,
                                         group_transfer.group_verified,
                                         group_transfer.group_rejected,
                                         group_transfer.transfer_demoted,
                                         group_transfer.probes_saved,
+                                        group_transfer.probes_saved_family,
+                                        group_transfer.fast_family_hits,
+                                        group_transfer.sibling_syn_hits,
                                         group_transfer.time_to_first_plan_ms,
                                     );
                                 }
@@ -36576,10 +36675,43 @@ impl ControlClient {
                         "наблюдение {protocol_name}: IPv{family}, форма={shape_name}, SNI отсутствует",
                     );
                 }
-                if let Some((_, catalog, _, _)) = &mut discovery
+                if let Some((worker, catalog, _, mark)) = &mut discovery
                     && let Some(target) =
                         r2o_controller::discovery::DiscoveryTarget::from_event(&hello)
                 {
+                    let covered = r2o_controller::discovery::has_usable_binding(catalog, &target)
+                        || r2o_controller::discovery::has_covering_binding(catalog, &target);
+                    if !covered
+                        && mark.is_some()
+                        && let Some(family) = family_recovery.as_mut()
+                    {
+                        let ranking = r2o_outcomes_ranking(outcome_stats.as_ref(), &target, *mark);
+                        let mut candidates = if matching_domain_group(catalog, &target).is_some() {
+                            matching_domain_recovery_candidates(catalog, &target, ranking.as_ref())
+                        } else {
+                            let mut sibling =
+                                matching_sibling_recovery_candidates(catalog, &target);
+                            r2o_sort_recovery_candidates(&mut sibling, ranking.as_ref());
+                            sibling
+                        };
+                        candidates.truncate(1);
+                        if !candidates.is_empty() {
+                            let client_hello = if r2o_is_ech_shape(target.shape) {
+                                worker.family_client_hello_or_capture(&target, || {
+                                    self.r2o_capture_client_shape(&target).ok().flatten()
+                                })
+                            } else {
+                                None
+                            };
+                            if family.queue_fast(target.clone(), candidates, *mark, client_hello) {
+                                println!(
+                                    "быстрая семейная проверка {}: один кандидат, бюджет {} мс",
+                                    target.host,
+                                    R2O_FAST_FAMILY_BUDGET.as_millis()
+                                );
+                            }
+                        }
+                    }
                     if r2o_controller::discovery::has_usable_profile_binding(catalog, &target) {
                         println!(
                             "каталог покрывает {}, но привязка измерена профилем; жду полный снимок ClientHello",
@@ -37147,9 +37279,20 @@ impl ControlClient {
             if choice.confirmed.is_none() {
                 if probe.candidate == R2O_SYN_GROUP_CANDIDATE {
                     R2O_GROUP_REJECTED.fetch_add(1, Ordering::Relaxed);
+                    R2O_FALSE_BINDING_DEMOTED.fetch_add(1, Ordering::Relaxed);
                     println!(
-                        "SYN {}: групповой план #6 не дал ответа за {} мс",
+                        "SYN {}: групповой план #{} не дал ответа за {} мс",
                         probe.host,
+                        probe.candidate,
+                        probe.installed_at.elapsed().as_millis()
+                    );
+                }
+                if probe.candidate == R2O_SYN_SIBLING_CANDIDATE {
+                    R2O_FALSE_BINDING_DEMOTED.fetch_add(1, Ordering::Relaxed);
+                    println!(
+                        "SYN {}: sibling-план #{} не дал ответа за {} мс",
+                        probe.host,
+                        probe.candidate,
                         probe.installed_at.elapsed().as_millis()
                     );
                 }
@@ -37174,22 +37317,34 @@ impl ControlClient {
         {
             let choice = choices.entry(probe.host.clone()).or_default();
             if choice.confirmed.is_none() {
-                if probe.candidate == R2O_SYN_GROUP_CANDIDATE {
+                if probe.candidate == R2O_SYN_GROUP_CANDIDATE
+                    || probe.candidate == R2O_SYN_SIBLING_CANDIDATE
+                {
                     let elapsed = probe
                         .installed_at
                         .elapsed()
                         .as_millis()
                         .min(u64::MAX as u128) as u64;
-                    R2O_GROUP_VERIFIED.fetch_add(1, Ordering::Relaxed);
-                    let _ = R2O_GROUP_FIRST_PLAN_MS.compare_exchange(
+                    if probe.candidate == R2O_SYN_GROUP_CANDIDATE {
+                        R2O_GROUP_VERIFIED.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        R2O_SIBLING_SYN_HITS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = R2O_FIRST_PLAN_MS.compare_exchange(
                         0,
                         elapsed,
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                     );
                     println!(
-                        "SYN {}: групповой план #6 подтверждён ServerHello за {} мс, probes_saved={}",
+                        "SYN {}: {} #{} подтверждён ServerHello за {} мс, probes_saved={}",
                         probe.host,
+                        if probe.candidate == R2O_SYN_GROUP_CANDIDATE {
+                            "групповой план"
+                        } else {
+                            "sibling-план"
+                        },
+                        probe.candidate,
                         elapsed,
                         R2O_GROUP_PROBES_SAVED.load(Ordering::Relaxed)
                     );
@@ -37231,19 +37386,19 @@ impl ControlClient {
         false
     }
 
-    /// Для endpoint уже есть подтверждённая именная привязка cached host.
-    /// Групповой кандидат не должен перехватывать поток раньше точного плана.
+    /// Подтверждённый именной план cached host как SYN-кандидат.
+    /// План host-agnostic; он всё равно проверяется реальным ClientHello.
     #[cfg(unix)]
-    fn r2o_catalog_has_exact_name_plan_for(
+    fn r2o_exact_name_syn_candidate(
         catalog: &Catalog,
         target: &r2o_controller::discovery::DiscoveryTarget,
-    ) -> bool {
+    ) -> Option<PreparedCandidate> {
         let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
         let shape = control::r2o_link_shape_tcp_base(target.shape);
         let profile = target.tcp_profile();
-        catalog.boxes.iter().any(|box_record| {
-            box_record.bindings.iter().any(|binding| {
-                binding.enabled
+        catalog.boxes.iter().find_map(|box_record| {
+            box_record.bindings.iter().find_map(|binding| {
+                if !(binding.enabled
                     && binding.level >= 3
                     && binding.recheck_since.is_none()
                     && binding.kind == "name"
@@ -37253,11 +37408,15 @@ impl ControlClient {
                     && (binding.family == target.family
                         || binding.family == 0 && target.family == 4)
                     && control::r2o_link_shape_tcp_base(binding.shape) == shape
-                    && r2o_controller::discovery::binding_matches_tcp_profile(binding, profile)
-                    && box_record
-                        .plans
-                        .iter()
-                        .any(|plan| plan.enabled && plan.id == binding.plan_id)
+                    && r2o_controller::discovery::binding_matches_tcp_profile(binding, profile))
+                {
+                    return None;
+                }
+                let plan = box_record
+                    .plans
+                    .iter()
+                    .find(|plan| plan.enabled && plan.id == binding.plan_id)?;
+                PreparedCandidate::prepare(&plan.text, Some(target.shape)).ok()
             })
         })
     }
@@ -37318,15 +37477,21 @@ impl ControlClient {
         let host = server.to_string();
         let now = std::time::Instant::now();
         let cached_target = hello_cache.target_for_endpoint(server, now);
-        if let Some(target) = cached_target.as_ref()
-            && Self::r2o_catalog_has_exact_name_plan_for(catalog, target)
-        {
+        let exact_candidate = cached_target
+            .as_ref()
+            .and_then(|target| Self::r2o_exact_name_syn_candidate(catalog, target));
+        let exact_selected = exact_candidate.is_some();
+        if exact_selected {
             println!(
-                "SYN {server}: точная именная привязка для {} уже есть, временная проба не ставится",
-                target.host
+                "SYN {server}: точная именная привязка для {} уже есть, ставлю её кандидатом #0",
+                cached_target
+                    .as_ref()
+                    .map_or("", |target| target.host.as_str())
             );
-            return false;
         }
+        let sibling_candidate = cached_target
+            .as_ref()
+            .and_then(|target| r2o_sibling_syn_candidate(catalog, target));
         let group_candidate = r2o_group_transfer_enabled()
             .then(|| {
                 cached_target
@@ -37355,9 +37520,13 @@ impl ControlClient {
             return false;
         }
         let mut index = if server.port() == 443 {
-            choices
-                .get(&choice_key)
-                .map_or(0, |choice| choice.confirmed.unwrap_or(choice.next))
+            match choices.get(&choice_key) {
+                Some(choice) => choice.confirmed.unwrap_or(choice.next),
+                None if exact_selected => 0,
+                None if group_candidate.is_some() => R2O_SYN_GROUP_CANDIDATE,
+                None if sibling_candidate.is_some() => R2O_SYN_SIBLING_CANDIDATE,
+                None => 0,
+            }
         } else {
             // На дополнительных RTC-портах начинаем со штатного ECH-кандидата,
             // подтверждённого полными WebSocket-проверками при восстановлении.
@@ -37366,10 +37535,17 @@ impl ControlClient {
         if index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_none() {
             index = 0;
         }
-        if server.port() == 443 && !choices.contains_key(&choice_key) && group_candidate.is_some() {
-            index = R2O_SYN_GROUP_CANDIDATE;
+        if index == R2O_SYN_SIBLING_CANDIDATE && sibling_candidate.is_none() {
+            index = 0;
         }
         let group_selected = index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_some();
+        let sibling_selected = index == R2O_SYN_SIBLING_CANDIDATE && sibling_candidate.is_some();
+        if exact_selected && let Some(slot) = candidates.get_mut(0) {
+            *slot = exact_candidate;
+        }
+        if let Some(slot) = candidates.get_mut(R2O_SYN_SIBLING_CANDIDATE) {
+            *slot = sibling_candidate;
+        }
         if let Some(slot) = candidates.get_mut(R2O_SYN_GROUP_CANDIDATE) {
             *slot = group_candidate;
         }
@@ -37413,13 +37589,17 @@ impl ControlClient {
         // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
         let ack = receiver.try_recv();
         println!(
-            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} ack={ack:?}",
             client.port()
         );
         if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {
             return false;
         }
         if group_selected {
+            R2O_GROUP_PROBES_SAVED.fetch_add(index as u64, Ordering::Relaxed);
+        }
+        if sibling_selected {
+            R2O_SIBLING_SYN_HITS.fetch_add(1, Ordering::Relaxed);
             R2O_GROUP_PROBES_SAVED.fetch_add(index as u64, Ordering::Relaxed);
         }
         pending.push(R2oSynProbe {
@@ -43763,7 +43943,7 @@ mod tests {
                 tcp_client_is_low: None,
             };
             peer.write_all(
-                &super::encode_frame(EVENT_CLIENT_SHAPE, &wrong.event_body().unwrap()).unwrap(),
+                &encode_frame(EVENT_CLIENT_SHAPE, &wrong.event_body().unwrap()).unwrap(),
             )
             .unwrap();
             let right = ClientShapeEvent {
@@ -43780,12 +43960,12 @@ mod tests {
                 ..right.clone()
             };
             peer.write_all(
-                &super::encode_frame(EVENT_CLIENT_SHAPE, &different_profile.event_body().unwrap())
+                &encode_frame(EVENT_CLIENT_SHAPE, &different_profile.event_body().unwrap())
                     .unwrap(),
             )
             .unwrap();
             peer.write_all(
-                &super::encode_frame(EVENT_CLIENT_SHAPE, &right.event_body().unwrap()).unwrap(),
+                &encode_frame(EVENT_CLIENT_SHAPE, &right.event_body().unwrap()).unwrap(),
             )
             .unwrap();
             std::thread::sleep(Duration::from_millis(300));
@@ -54261,7 +54441,7 @@ mod tests {
             peer.write_all(&area_ack(stale_id)).unwrap();
             std::thread::sleep(Duration::from_millis(300));
             peer.write_all(&area_ack(area_id)).unwrap();
-            super::encode_frame(command.kind, &command.body).unwrap()
+            encode_frame(command.kind, &command.body).unwrap()
         });
 
         let mut catalog = Catalog::parse(include_bytes!(
@@ -54410,7 +54590,7 @@ mod tests {
             assert_eq!(install.kind, r2o_core::control::COMMAND_SET_SUFFIX);
             let delete = read_frame(&mut peer).unwrap();
             assert_eq!(delete.kind, r2o_core::control::COMMAND_DEL_SUFFIX);
-            super::encode_frame(delete.kind, &delete.body).unwrap()
+            encode_frame(delete.kind, &delete.body).unwrap()
         });
 
         let directory = std::env::temp_dir().join(format!(
@@ -54526,7 +54706,7 @@ mod tests {
                     let name = std::str::from_utf8(&frame.body[1..1 + name_len]).unwrap();
                     deletes.push((
                         name.to_owned(),
-                        super::encode_frame(frame.kind, &frame.body).unwrap(),
+                        encode_frame(frame.kind, &frame.body).unwrap(),
                     ));
                 }
                 let area_id: [u8; 16] = frame.body[frame.body.len() - 16..].try_into().unwrap();
@@ -58068,6 +58248,31 @@ mod tests {
         assert!(
             output.contains("own_probe_flow_v6 state=watching report=-"),
             "{output}"
+        );
+    }
+
+    #[test]
+    fn endpoint_target_outlives_client_hello_payload() {
+        let server: std::net::SocketAddr = "198.51.100.80:443".parse().unwrap();
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "rr1---sn-test.c.youtube.com".into(),
+            endpoint: server.to_string(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let now = std::time::Instant::now();
+        let mut cache = super::R2oTcpHelloCache::default();
+        cache.by_endpoint.insert(server, (target.clone(), now));
+        assert!(
+            cache
+                .target_for_endpoint(server, now + std::time::Duration::from_secs(120))
+                .is_some()
+        );
+        assert!(
+            cache
+                .target_for_endpoint(server, now + std::time::Duration::from_secs(601))
+                .is_none()
         );
     }
 
@@ -67625,11 +67830,22 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    fn exact_name_binding_skips_temporary_syn_probe() {
+    fn exact_name_binding_uses_exact_plan_as_first_syn_candidate() {
         use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan as SavedPlan};
-        use std::time::Instant;
+        use r2o_core::control::{encode_ack_for_trial, encode_frame, read_frame};
+        use std::io::Write;
+        use std::time::{Duration, Instant};
 
-        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let frame = read_frame(&mut peer).unwrap();
+            assert_eq!(frame.kind, r2o_core::control::COMMAND_SET_NAME_PROBE);
+            let command = encode_frame(frame.kind, &frame.body).unwrap();
+            let trial_id = super::control_command_trial_id(&command, frame.kind).unwrap();
+            peer.write_all(&encode_ack_for_trial(frame.kind, true, 0, Some(trial_id)).unwrap())
+                .unwrap();
+        });
         let mut client = ControlClient {
             socket,
             send_maxlen: 0,
@@ -67687,7 +67903,7 @@ group_block_proven: false,
         let mut pending = Vec::new();
         let choices = std::collections::HashMap::new();
         let mut candidates = vec![None; super::R2O_SYN_CANDIDATES];
-        assert!(!client.r2o_install_syn_probe(
+        assert!(client.r2o_install_syn_probe(
             &event,
             &hello_cache,
             &mut catalog,
@@ -67697,7 +67913,10 @@ group_block_proven: false,
             &choices,
             &mut candidates,
         ));
-        assert!(pending.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].candidate, 0);
+        assert!(candidates[0].is_some());
+        server_thread.join().unwrap();
     }
 
     #[cfg(unix)]
@@ -79337,7 +79556,7 @@ group_block_proven: false,
             stream
                 .write_all(&encode_greeting(u16::MAX as u32).unwrap())
                 .unwrap();
-            let permanent = super::read_frame(&mut stream).unwrap();
+            let permanent = read_frame(&mut stream).unwrap();
             assert_eq!(permanent.kind, r2o_core::control::COMMAND_SET_ENDPOINT);
             assert_eq!(
                 r2o_core::control::decode_endpoint_key(
@@ -79348,7 +79567,7 @@ group_block_proven: false,
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(1)))
                 .unwrap();
-            let remove = super::read_frame(&mut stream).unwrap();
+            let remove = read_frame(&mut stream).unwrap();
             stream
                 .write_all(&encode_ack(permanent.kind, true, 0).unwrap())
                 .unwrap();
@@ -79457,7 +79676,7 @@ group_block_proven: false,
         assert_eq!(fallback_compiled.skipped, 0);
         assert_eq!(fallback_compiled.commands.len(), 1);
         let fallback_reapplied =
-            super::read_frame(&mut std::io::Cursor::new(&fallback_compiled.commands[0].1)).unwrap();
+            read_frame(&mut std::io::Cursor::new(&fallback_compiled.commands[0].1)).unwrap();
         assert_eq!(
             fallback_reapplied.kind,
             r2o_core::control::COMMAND_SET_ENDPOINT

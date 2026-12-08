@@ -25,6 +25,10 @@ pub struct GroupTransferTotals {
     pub group_rejected: u64,
     pub transfer_demoted: u64,
     pub probes_saved: u64,
+    pub probes_saved_family: u64,
+    pub fast_family_hits: u64,
+    pub sibling_syn_hits: u64,
+    pub false_binding_demoted: u64,
     /// 0 означает «ещё не измерено».
     pub time_to_first_plan_ms: u64,
 }
