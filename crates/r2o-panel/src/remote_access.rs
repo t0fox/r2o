@@ -1,15 +1,14 @@
 use super::{
     Config, Request, Response, json_response, local_proxy_connection,
-    read_regular_file_with_metadata, same_origin, static_asset, text_response, warp,
+    read_regular_file_with_metadata, route_request, same_origin, static_asset, text_response, warp,
 };
-use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use pbkdf2::pbkdf2_hmac_array;
+use serde_json::{Map, Value, json};
+use sha2::Sha256;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io;
 use std::net::TcpStream;
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -20,19 +19,22 @@ const COOKIE: &str = "__Host-r2o-panel";
 const MAX_AGE: u64 = 8 * 60 * 60;
 const MAX_SESSIONS: usize = 8;
 const MAX_BODY: usize = 1024;
-const ITERATIONS: NonZeroU32 = NonZeroU32::new(600_000).unwrap();
+const ITERATIONS: u32 = 600_000;
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Access {
     host: String,
     password: Option<Password>,
 }
 
-#[derive(Deserialize, Serialize)]
 struct Password {
     salt: [u8; 16],
     digest: [u8; 32],
+}
+
+impl Password {
+    fn derive(password: &str, salt: &[u8; 16]) -> [u8; 32] {
+        pbkdf2_hmac_array::<Sha256, 32>(password.as_bytes(), salt, ITERATIONS)
+    }
 }
 
 struct Session {
@@ -74,11 +76,24 @@ impl Access {
         }
         #[cfg(not(unix))]
         let _ = metadata;
-        let access: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if !valid_host(&access.host) {
-            return Err(io::Error::other("некорректный домен KeenDNS"));
-        }
-        Ok(Some(access))
+        let value: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let invalid = || io::Error::other("некорректные настройки KeenDNS");
+        let host = value["host"]
+            .as_str()
+            .filter(|host| valid_host(host))
+            .ok_or_else(invalid)?;
+        let password = match value.get("password") {
+            Some(Value::Null) => None,
+            Some(record) => Some(Password {
+                salt: read_byte_array(&record["salt"]).ok_or_else(invalid)?,
+                digest: read_byte_array(&record["digest"]).ok_or_else(invalid)?,
+            }),
+            None => return Err(invalid()),
+        };
+        Ok(Some(Self {
+            host: host.to_owned(),
+            password,
+        }))
     }
 
     fn save(&self, config: &Config) -> io::Result<()> {
@@ -97,12 +112,18 @@ impl Access {
         }
         let mut file = options.open(&temp)?;
         let result = (|| {
-            file.write_all(&serde_json::to_vec(self).map_err(io::Error::other)?)?;
+            let password = self.password.as_ref().map(|password| {
+                json!({
+                    "salt": password.salt.as_slice(),
+                    "digest": password.digest.as_slice(),
+                })
+            });
+            serde_json::to_writer(&mut file, &json!({"host": self.host, "password": password}))?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temp, &path)?;
             #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
+            fs::File::open(dir)?.sync_all()?;
             Ok(())
         })();
         if result.is_err() {
@@ -110,6 +131,18 @@ impl Access {
         }
         result
     }
+}
+
+fn read_byte_array<const N: usize>(value: &Value) -> Option<[u8; N]> {
+    let values = value.as_array()?;
+    if values.len() != N {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (byte, value) in bytes.iter_mut().zip(values) {
+        *byte = u8::try_from(value.as_u64()?).ok()?;
+    }
+    Some(bytes)
 }
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
@@ -124,7 +157,7 @@ fn valid_host(host: &str) -> bool {
     r2o_core::telegram_cf::valid_proxy_domain(host)
 }
 
-pub(super) fn private(response: Response) -> Response {
+fn private(response: Response) -> Response {
     let mut response = response;
     response
         .headers
@@ -136,7 +169,20 @@ fn error(status: u16, message: &str) -> Response {
     private(json_response(status, &json!({"message":message})))
 }
 
-pub(super) fn restrict(
+pub(super) fn route(
+    config: &Config,
+    mut request: Request<'_>,
+    stream: Option<&TcpStream>,
+) -> Response {
+    if let Some(response) = restrict(config, &mut request, stream) {
+        return response;
+    }
+    let proxied = request.keendns_proxy;
+    let response = route_request(config, request, stream);
+    if proxied { private(response) } else { response }
+}
+
+fn restrict(
     config: &Config,
     request: &mut Request<'_>,
     stream: Option<&TcpStream>,
@@ -227,13 +273,6 @@ pub(super) fn restrict(
     })
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SettingsRequest {
-    Enable { host: String, password: String },
-    Disable { disable: bool },
-}
-
 fn settings(config: &Config, request: &Request<'_>, stream: Option<&TcpStream>) -> Response {
     if !config.keenetic {
         return text_response(404, "not found\n");
@@ -260,14 +299,19 @@ fn settings(config: &Config, request: &Request<'_>, stream: Option<&TcpStream>) 
     if !same_origin(request) {
         return error(403, "Настройки доступны только из этой панели");
     }
-    let Ok(input) = json_input::<SettingsRequest>(request) else {
+    let Some(input) = json_input(request) else {
         return error(400, "Некорректные настройки удалённого доступа");
     };
     let mut sessions = config.remote_sessions.lock().expect("сеансы KeenDNS");
-    let next = match input {
-        SettingsRequest::Enable { host, password } => {
+    let next = match (
+        input.len(),
+        input.get("host"),
+        input.get("password"),
+        input.get("disable"),
+    ) {
+        (2, Some(Value::String(host)), Some(Value::String(password)), None) => {
             let host = host.trim().to_ascii_lowercase();
-            if !valid_host(&host) || !valid_password(&password) {
+            if !valid_host(&host) || !valid_password(password) {
                 return error(
                     400,
                     "Укажите домен KeenDNS и пароль от 12 символов (до 128 байт)",
@@ -276,20 +320,15 @@ fn settings(config: &Config, request: &Request<'_>, stream: Option<&TcpStream>) 
             let Ok(salt) = random() else {
                 return error(500, "Не удалось подготовить пароль");
             };
-            let mut digest = [0; 32];
-            pbkdf2::derive(
-                PBKDF2_HMAC_SHA256,
-                ITERATIONS,
-                &salt,
-                password.as_bytes(),
-                &mut digest,
-            );
             Access {
                 host,
-                password: Some(Password { salt, digest }),
+                password: Some(Password {
+                    salt,
+                    digest: Password::derive(password, &salt),
+                }),
             }
         }
-        SettingsRequest::Disable { disable: true } => {
+        (1, None, None, Some(Value::Bool(true))) => {
             let Some(access) = access else {
                 return settings_response(None);
             };
@@ -298,7 +337,7 @@ fn settings(config: &Config, request: &Request<'_>, stream: Option<&TcpStream>) 
                 ..access
             }
         }
-        SettingsRequest::Disable { disable: false } => return error(400, "Некорректное действие"),
+        _ => return error(400, "Некорректное действие"),
     };
     if next.save(config).is_err() {
         return error(500, "Не удалось сохранить настройки KeenDNS");
@@ -317,28 +356,25 @@ fn settings_response(access: Option<&Access>) -> Response {
     ))
 }
 
-fn json_input<T: serde::de::DeserializeOwned>(request: &Request<'_>) -> Result<T, ()> {
+fn json_input(request: &Request<'_>) -> Option<Map<String, Value>> {
     if request.body.len() > MAX_BODY
         || request.query_present
         || !request
             .unique_header("Content-Type")
             .is_some_and(|value| value.split(';').next() == Some("application/json"))
     {
-        return Err(());
+        return None;
     }
-    serde_json::from_slice(request.body).map_err(|_| ())
+    match serde_json::from_slice(request.body).ok()? {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
 }
 
 fn valid_password(password: &str) -> bool {
     password.len() <= 128
         && password.chars().count() >= 12
         && !password.chars().any(char::is_control)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Login {
-    password: String,
 }
 
 fn login(config: &Config, request: &Request<'_>, password: &Password) -> Response {
@@ -348,7 +384,14 @@ fn login(config: &Config, request: &Request<'_>, password: &Password) -> Respons
     if !same_origin(request) {
         return error(403, "Откройте панель по её HTTPS-адресу KeenDNS");
     }
-    let Ok(input) = json_input::<Login>(request) else {
+    let Some(input) = json_input(request) else {
+        return error(400, "Некорректный запрос входа");
+    };
+    let Some(candidate) = input
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|_| input.len() == 1)
+    else {
         return error(400, "Некорректный запрос входа");
     };
     let now = Instant::now();
@@ -358,15 +401,8 @@ fn login(config: &Config, request: &Request<'_>, password: &Password) -> Respons
     }
     sessions.next_attempt = Some(now + Duration::from_secs(3));
     drop(sessions);
-    if !valid_password(&input.password)
-        || pbkdf2::verify(
-            PBKDF2_HMAC_SHA256,
-            ITERATIONS,
-            &password.salt,
-            input.password.as_bytes(),
-            &password.digest,
-        )
-        .is_err()
+    if !valid_password(candidate)
+        || !bool::from(Password::derive(candidate, &password.salt).ct_eq(&password.digest))
     {
         return error(401, "Неверный пароль");
     }
@@ -419,4 +455,13 @@ fn authenticated(config: &Config, request: &Request<'_>, password: &Password) ->
                 && session.salt == password.salt
                 && session.token.ct_eq(&token).into()
         })
+}
+
+#[test]
+fn password_digest_is_compatible_with_pbkdf2_sha256() {
+    let digest = Password::derive("keendns-test-password", b"0123456789abcdef");
+    assert_eq!(
+        hex::encode(digest),
+        "7ccc5772ebc4aae2642f4de7ec6655e6fa9909bbef151a9bfefc5a4ff94d8090"
+    );
 }

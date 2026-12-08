@@ -31,6 +31,7 @@ static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
 #[path = "process_memory.rs"]
 mod process_memory;
+#[cfg(feature = "keendns")]
 #[path = "remote_access.rs"]
 mod remote_access;
 #[path = "telegram_proxy.rs"]
@@ -60,6 +61,7 @@ pub struct Config {
     pub telegram_stats_path: PathBuf,
     pub mode: String,
     pub panel_listen: String,
+    #[cfg(feature = "keendns")]
     pub keenetic: bool,
     pub version: String,
     pub commit: String,
@@ -93,6 +95,7 @@ pub struct Config {
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
     process_memory: Arc<Mutex<process_memory::Cache>>,
+    #[cfg(feature = "keendns")]
     remote_sessions: Arc<Mutex<remote_access::Sessions>>,
     warp_work: Arc<Mutex<warp::Work>>,
 }
@@ -120,6 +123,7 @@ impl Default for Config {
             telegram_stats_path: "/opt/r2o/state/telegram.stats.sock".into(),
             mode: "observe".into(),
             panel_listen: "127.0.0.1:8090".into(),
+            #[cfg(feature = "keendns")]
             keenetic: false,
             version: "dev".into(),
             commit: String::new(),
@@ -153,6 +157,7 @@ impl Default for Config {
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
             process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
+            #[cfg(feature = "keendns")]
             remote_sessions: Arc::new(Mutex::new(remote_access::Sessions::default())),
             warp_work: Arc::new(Mutex::new(warp::Work::default())),
         }
@@ -357,21 +362,15 @@ pub fn handle_request(config: &Config, raw: &[u8]) -> Response {
 }
 
 fn handle_request_at(config: &Config, raw: &[u8], stream: Option<&TcpStream>) -> Response {
-    let mut request = match Request::parse(raw) {
+    let request = match Request::parse(raw) {
         Ok(request) => request,
         Err(431) => return text_response(431, "request too large\n"),
         Err(_) => return text_response(400, "bad request\n"),
     };
-    if let Some(response) = remote_access::restrict(config, &mut request, stream) {
-        return response;
-    }
-    let private = request.keendns_proxy;
-    let response = route_request(config, request, stream);
-    if private {
-        remote_access::private(response)
-    } else {
-        response
-    }
+    #[cfg(feature = "keendns")]
+    return remote_access::route(config, request, stream);
+    #[cfg(not(feature = "keendns"))]
+    route_request(config, request, stream)
 }
 
 fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStream>) -> Response {
@@ -2364,6 +2363,7 @@ fn same_origin(request: &Request<'_>) -> bool {
         .is_some_and(|authority| !authority.is_empty() && authority == host)
 }
 
+#[cfg(feature = "keendns")]
 fn local_proxy_connection(stream: &TcpStream) -> bool {
     let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
         return false;
@@ -3543,6 +3543,7 @@ mod http_tests {
     use super::*;
     use std::time::Instant;
 
+    #[cfg(feature = "keendns")]
     #[test]
     fn keendns_requires_keenetic_local_configuration_and_a_password_session() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

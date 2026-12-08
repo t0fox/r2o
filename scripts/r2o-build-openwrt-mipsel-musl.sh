@@ -82,8 +82,9 @@ cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
     "$@" --exclude r2o-panel --release --locked --target "$TARGET"
 # OpenWrt MIPSEL использует страницы по 4 КиБ и тот же предел при сборке пакетов.
 PANEL_RUSTFLAGS="${CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-} -Clink-arg=-Wl,-z,max-page-size=4096"
+# Этот ABI ставится только на OpenWrt. Общие с Keenetic ABI сохраняют KeenDNS.
 CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$PANEL_RUSTFLAGS" \
-    sh "$SCRIPT_DIR/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET"
+    sh "$SCRIPT_DIR/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET" --no-default-features
 
 BIN_DIR="$TARGET_DIR/$TARGET/release"
 for component in r2o-datapath r2o-controller r2o-telegram r2o-panel r2o-manager r2o-fetch; do
