@@ -273,6 +273,16 @@ impl MetaNetwork for DirectMetaNetwork {
                             }
                             protected = Some(answers);
                         }
+                        // Сохранённый адрес полезен при отказе DNS, но всё равно
+                        // должен подтвердить сертификат исходного сервиса.
+                        for (address, _) in &addresses {
+                            if is_meta_ip(&self.prefixes, *address)
+                                && self.verify(&host, *address).await
+                            {
+                                return Some((host, addresses));
+                            }
+                        }
+                        addresses.clear();
                         let ips: Vec<_> = replies
                             .iter()
                             .flat_map(|(_, answer)| &answer.addresses)
@@ -301,15 +311,12 @@ impl MetaNetwork for DirectMetaNetwork {
                             crate::cf_proxy_doh::is_usable_edge_ip(ip)
                                 && is_meta_ip(&self.prefixes, *ip)
                         }) {
-                            if let Some((_, source)) =
-                                addresses.iter_mut().find(|(known, _)| *known == ip)
-                            {
-                                *source = "системный DNS";
-                            } else if addresses
-                                .iter()
-                                .filter(|(known, _)| known.is_ipv6() == ip.is_ipv6())
-                                .count()
-                                < MAX_PROBE_CANDIDATES
+                            if !addresses.iter().any(|(known, _)| *known == ip)
+                                && addresses
+                                    .iter()
+                                    .filter(|(known, _)| known.is_ipv6() == ip.is_ipv6())
+                                    .count()
+                                    < MAX_PROBE_CANDIDATES
                             {
                                 addresses.push((ip, "системный DNS"));
                             }
@@ -320,31 +327,11 @@ impl MetaNetwork for DirectMetaNetwork {
                                 candidates.insert((host.clone(), *ip), (*source).into());
                             }
                         }
-                        // Сохранённый адрес полезен при отказе DNS, но всё равно
-                        // должен подтвердить сертификат исходного сервиса.
-                        let mut saved_verified = false;
-                        for (address, source) in &addresses {
-                            if *source == "сохранённый адрес"
-                                && is_meta_ip(&self.prefixes, *address)
-                                && self.verify(&host, *address).await
-                            {
-                                saved_verified = true;
-                                break;
-                            }
-                        }
-                        if saved_verified {
-                            return Some((host, addresses));
-                        }
-                        let mut fresh_verified = false;
                         for (address, source) in &addresses {
                             if *source == "системный DNS" && self.verify(&host, *address).await
                             {
-                                fresh_verified = true;
-                                break;
+                                return Some((host, addresses));
                             }
-                        }
-                        if fresh_verified {
-                            return Some((host, addresses));
                         }
                         addresses.clear();
                         if let Some(tls) = tls {
