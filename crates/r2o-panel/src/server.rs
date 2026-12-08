@@ -1501,6 +1501,9 @@ fn merge_live_dns(primary: &mut Value, extra: &Value) {
                 if row["shared_listener_observed"] == true {
                     current["shared_listener_observed"] = json!(true);
                 }
+                if row["parallel"] == true {
+                    current["parallel"] = json!(true);
+                }
                 merge_dns_connections(current, row);
             }
         }
