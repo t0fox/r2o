@@ -1,4 +1,4 @@
-use r2o_core::plan::{
+use crate::plan::{
     PLAN_MAGIC, Plan, PlanError, REC_TCP_ORDER, REC_TLS_RECORD_SPLIT, TcpOrder, TlsRecordSplit,
 };
 
@@ -28,13 +28,13 @@ const REC_QSPLIT: u16 = 0x010f;
 const REC_QDENY: u16 = 0x0110;
 const REC_AUTOTTL: u16 = 0x0111;
 
-pub(crate) const MAX_DIRECTIVES: usize = 8;
-pub(crate) const MAX_LINE_BYTES: usize = 8191;
+pub const MAX_DIRECTIVES: usize = 8;
+pub const MAX_LINE_BYTES: usize = 8191;
 const MAX_PLAN_BYTES: usize = 65_000;
-pub(crate) const MAX_PAYLOADS: usize = 8;
-pub(crate) const MAX_POISONS: usize = 8;
-pub(crate) const MAX_SPLITS: usize = 8;
-pub(crate) const MAX_FAKES: usize = 8;
+pub const MAX_PAYLOADS: usize = 8;
+pub const MAX_POISONS: usize = 8;
+pub const MAX_SPLITS: usize = 8;
+pub const MAX_FAKES: usize = 8;
 const MAX_SEQOVLS: usize = 4;
 
 #[derive(Default)]
@@ -281,7 +281,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
                 if fields.len() == 2 && fields[1] == "tls-sni" {
                     plan.input_tls = true;
                 } else if fields.len() == 3 && fields[1] == "tcp-flags" {
-                    let flags = crate::geneva::tcp_flags_parse(fields[2])
+                    let flags = tcp_flags_parse(fields[2])
                         .ok_or_else(|| parse_error("неверные флаги TCP"))?;
                     if plan.input_tcp_flags.replace(flags).is_some() {
                         return Err(parse_error("повторное условие TCP-флагов"));
@@ -393,7 +393,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
                             return Err(parse_error("tcp_flags may be specified only once"));
                         }
                         tcp_flags =
-                            Some(crate::geneva::tcp_flags_parse(value).ok_or_else(|| {
+                            Some(tcp_flags_parse(value).ok_or_else(|| {
                                 parse_error("tcp_flags must be letters or 0..511")
                             })?);
                     } else if let Some(value) = field.strip_prefix("ack=") {
@@ -601,7 +601,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
                         plan.permutation = Some(
                             word.split(',')
                                 .map(|part| {
-                                    number(part, r2o_core::plan::TCP_ORDER_MAX_PARTS as u64)
+                                    number(part, crate::plan::TCP_ORDER_MAX_PARTS as u64)
                                         .map(|index| index as u8)
                                         .map_err(|_| parse_error("invalid TCP order index"))
                                 })
@@ -617,7 +617,7 @@ pub fn compile_plan(text: &str) -> Result<CompiledPlan, String> {
                 let endpoint: std::net::SocketAddr = fields[1]
                     .parse()
                     .map_err(|_| parse_error("invalid TCP order endpoint"))?;
-                let host = crate::domain::normalize(fields[2])
+                let host = normalize_domain(fields[2])
                     .map_err(|_| parse_error("invalid TCP order SNI"))?;
                 if endpoint.to_string() != fields[1]
                     || host != fields[2]
@@ -951,7 +951,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn anchor(value: &str) -> Option<u16> {
+pub fn anchor(value: &str) -> Option<u16> {
     match value {
         "payload_start" => Some(0),
         "sni_start" => Some(1),
@@ -969,6 +969,91 @@ fn push_u16(output: &mut Vec<u8>, value: u16) {
 
 fn push_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Разбор TCP-флагов в тексте плана: число 0..=511 или буквы FSRPAUECN.
+/// Повторяет `tcp_flags_parse` классификатора, чтобы компилятор планов не
+/// зависел от контроллера.
+fn tcp_flags_parse(text: &str) -> Option<u16> {
+    if let Some(value) = parse_i64_c(text) {
+        if !(0..=0x1ff).contains(&value) {
+            return None;
+        }
+        return Some(value as u16);
+    }
+    const LETTERS: &str = "FSRPAUECN";
+    let mut flags = 0u16;
+    for byte in text.bytes() {
+        let index = LETTERS.bytes().position(|letter| letter == byte)?;
+        flags |= 1 << index;
+    }
+    Some(flags)
+}
+
+fn parse_i64_c(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let start = index;
+    if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+        index += 1;
+    }
+    let digits = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits || index != bytes.len() {
+        return None;
+    }
+    text[start..].parse::<i64>().ok()
+}
+
+/// Строгая нормализация имени для `scope`: ASCII, нижний регистр, без
+/// IP-литералов. Повторяет `domain::normalize` контроллера.
+fn normalize_domain(name: &str) -> Result<String, &'static str> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > 253 {
+        return Err("domain name length is invalid");
+    }
+    let mut label_len = 0;
+    let mut has_non_digit = false;
+    let mut previous = None;
+    let mut normalized = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        let byte = byte.to_ascii_lowercase();
+        match byte {
+            b'.' => {
+                if label_len == 0 || previous == Some(b'-') {
+                    return Err("domain name contains an invalid label");
+                }
+                label_len = 0;
+                previous = Some(byte);
+                normalized.push('.');
+            }
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => {
+                if label_len == 0 && byte == b'-' {
+                    return Err("domain label starts with a hyphen");
+                }
+                label_len += 1;
+                if label_len > 63 {
+                    return Err("domain label exceeds 63 bytes");
+                }
+                has_non_digit |= !byte.is_ascii_digit();
+                previous = Some(byte);
+                normalized.push(char::from(byte));
+            }
+            _ => return Err("domain name must contain only ASCII DNS characters"),
+        }
+    }
+    if label_len == 0 || previous == Some(b'-') {
+        return Err("domain name contains an invalid final label");
+    }
+    if !has_non_digit {
+        return Err("numeric IP literals are not domain names");
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -1038,7 +1123,7 @@ mod big_endian_tests {
 #[cfg(test)]
 mod dataofs_tests {
     use super::compile_text;
-    use r2o_core::plan::Plan;
+    use crate::plan::Plan;
 
     #[test]
     fn dataofs_compiles_and_is_read_back() {
@@ -1069,7 +1154,7 @@ mod dataofs_tests {
 #[cfg(test)]
 mod tcp_fields_tests {
     use super::compile_text;
-    use r2o_core::plan::Plan;
+    use crate::plan::Plan;
 
     fn text(poison: &str) -> String {
         format!(
@@ -1120,7 +1205,7 @@ mod tcp_fields_tests {
 #[cfg(test)]
 mod fake_placement_tests {
     use super::compile_text;
-    use r2o_core::plan::Plan;
+    use crate::plan::Plan;
 
     fn text(minexec: u16, placement: &str) -> String {
         format!(

@@ -49,6 +49,21 @@ impl Host {
                 .any(|address| address.pinned || address.verified_at != 0)
     }
 
+    /// Имя подтверждено как HTTPS-сервис: входит в базовый список, наблюдалось
+    /// в SNI/QUIC или уже имело проверенный адрес. Имена, полученные только из
+    /// списков и сертификатов, остаются кандидатами и не окрашивают семейство.
+    pub fn is_primary_service(&self, name: &str) -> bool {
+        META_HOSTS.contains(&name)
+            || self
+                .sources
+                .iter()
+                .any(|source| matches!(source.as_str(), "tls-sni" | "quic-sni"))
+            || self
+                .addresses
+                .iter()
+                .any(|address| address.verified_at != 0 || address.pinned)
+    }
+
     fn is_rejected_observation(&self) -> bool {
         // Одно наблюдение SNI или DNS не подтверждает, что имя обслуживает HTTPS.
         let Some(failure) = self.last_failure.as_deref() else {
@@ -241,7 +256,9 @@ impl Knowledge {
         let alias_only = self.alias_only();
         let families: Vec<_> = r2o_core::meta::PRODUCTS.iter().map(|family| {
             let hosts: Vec<_> = self.hosts.iter().filter(|(name, host)| host.product == *family && !alias_only.contains(*name)).collect();
-            let services: Vec<_> = hosts.iter().copied().filter(|(_, host)| !host.is_rejected_observation()).collect();
+            let services: Vec<_> = hosts.iter().copied().filter(|(name, host)| {
+                host.is_primary_service(name) && !host.is_rejected_observation()
+            }).collect();
             let dns_aliases: Vec<_> = hosts.iter().flat_map(|(name, host)| {
                 host.dns_aliases.iter().filter(|path| !path.targets.is_empty()).map(move |path| json!({
                     "service":name, "family":if path.ipv6 { 6 } else { 4 }, "targets":path.targets,

@@ -26,7 +26,7 @@ pub mod http_search;
 pub mod https_probe;
 pub mod live;
 pub mod now_ms;
-pub mod plan_text;
+pub use r2o_core::plan_text;
 pub mod portable_atomic;
 pub mod quic_props;
 pub mod quic_replay;

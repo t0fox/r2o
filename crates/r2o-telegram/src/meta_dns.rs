@@ -81,6 +81,7 @@ pub struct DirectMetaNetwork {
     dns_aliases: std::sync::Mutex<BTreeMap<String, Vec<DnsAliasPath>>>,
     attempted: std::sync::Mutex<BTreeSet<String>>,
     deadline: tokio::time::Instant,
+    plans: std::sync::Mutex<BTreeMap<String, Option<std::sync::Arc<r2o_core::plan::Plan>>>>,
 }
 
 impl DirectMetaNetwork {
@@ -102,6 +103,7 @@ impl DirectMetaNetwork {
             dns_aliases: Default::default(),
             attempted: Default::default(),
             deadline: tokio::time::Instant::now() + REFRESH_BUDGET,
+            plans: Default::default(),
         }
     }
 
@@ -448,11 +450,12 @@ impl MetaNetwork for DirectMetaNetwork {
                 .lock()
                 .expect("поток Meta DNS")
                 .insert(host.to_owned());
+            let plan = self.meta_plan(host);
             let result = match self
                 .tls
                 .get_or_init(|| MetaTls::new(self.ca_bundle.as_deref()))
             {
-                Ok(tls) => tls.verify(host, address).await,
+                Ok(tls) => tls.verify(host, address, plan.as_deref()).await,
                 Err(error) => Err(error.clone()),
             };
             let verified = result.is_ok();
@@ -470,6 +473,112 @@ impl MetaNetwork for DirectMetaNetwork {
             verified
         })
     }
+}
+
+impl DirectMetaNetwork {
+    fn meta_plan(&self, host: &str) -> Option<std::sync::Arc<r2o_core::plan::Plan>> {
+        if let Some(cached) = self.plans.lock().expect("поток Meta plan").get(host) {
+            return cached.clone();
+        }
+        let plan = Self::catalog_meta_plan(host);
+        self.plans
+            .lock()
+            .expect("поток Meta plan")
+            .insert(host.to_owned(), plan.clone());
+        plan
+    }
+
+    /// Берёт план, уже подтверждённый каталогом для этого имени. Каталог
+    /// обновляет Discovery, поэтому проверка не запускает классификатор и не
+    /// зависит от его тайм-аута.
+    fn catalog_meta_plan(host: &str) -> Option<std::sync::Arc<r2o_core::plan::Plan>> {
+        let r2o_dir = std::env::var_os("R2O_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/r2o"));
+        let path = r2o_dir.join("state/catalog.json");
+        let bytes = std::fs::read(&path).ok()?;
+        let catalog: CatalogFile = serde_json::from_slice(&bytes).ok()?;
+        let mut best: Option<(&CatalogPlan, &CatalogBinding)> = None;
+        for record in &catalog.boxes {
+            for binding in &record.bindings {
+                if !binding.enabled
+                    || binding.kind != "name"
+                    || !binding.target.eq_ignore_ascii_case(host)
+                {
+                    continue;
+                }
+                let Some(plan) = record
+                    .plans
+                    .iter()
+                    .find(|plan| plan.enabled && plan.id == binding.plan_id)
+                else {
+                    continue;
+                };
+                let rank = |binding: &CatalogBinding, plan: &CatalogPlan| {
+                    (
+                        binding.level,
+                        binding.confirmed.clone(),
+                        binding.successes,
+                        plan.successes,
+                    )
+                };
+                if best.is_none_or(|(old_plan, old_binding)| {
+                    rank(binding, plan) > rank(old_binding, old_plan)
+                }) {
+                    best = Some((plan, binding));
+                }
+            }
+        }
+        let (plan, _) = best?;
+        let bytes = r2o_core::plan_text::compile_text(&plan.text).ok()?;
+        r2o_core::plan::Plan::parse(&bytes)
+            .ok()
+            .map(std::sync::Arc::new)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogFile {
+    #[serde(default)]
+    boxes: Vec<CatalogBox>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogBox {
+    #[serde(default)]
+    plans: Vec<CatalogPlan>,
+    #[serde(default)]
+    bindings: Vec<CatalogBinding>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogPlan {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    successes: i32,
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogBinding {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    plan_id: String,
+    #[serde(default)]
+    level: i32,
+    #[serde(default)]
+    confirmed: String,
+    #[serde(default)]
+    successes: i32,
+    #[serde(default)]
+    enabled: bool,
 }
 
 fn local_dns_resolver() -> Option<std::net::SocketAddr> {

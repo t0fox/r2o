@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::sync::Arc;
@@ -11,11 +11,10 @@ use std::time::Duration;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use rustls::{ClientConnection, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,7 +70,7 @@ pub async fn check_meta_edge(
     let peer = SocketAddr::V4(SocketAddrV4::new(address, 443));
     timeout(
         TOTAL_TIMEOUT,
-        check_meta_edge_at(verify_name, peer, ca_bundle),
+        check_meta_edge_at(verify_name, peer, ca_bundle, None),
     )
     .await
     .map_err(|_| "истёк тайм-аут проверки Meta через TLS".to_string())?
@@ -96,17 +95,22 @@ impl MetaTls {
         })
     }
 
-    pub async fn check(&self, service: &str, peer: SocketAddr) -> Result<MetaEdgeEvidence, String> {
+    pub async fn check(
+        &self,
+        service: &str,
+        peer: SocketAddr,
+        plan: Option<&r2o_core::plan::Plan>,
+    ) -> Result<MetaEdgeEvidence, String> {
         // На сетях с DPI точный SNI режется, а сертификат можно проверить и
         // с нейтральным SNI, привязав его к точному имени. Нейтральная
         // проверка идёт первой, точный SNI остаётся запасным путём.
         match self
-            .check_with(service, peer, NEUTRAL_SNI, Some(service))
+            .check_with(service, peer, NEUTRAL_SNI, Some(service), plan)
             .await
         {
             Ok(evidence) => Ok(evidence),
             Err(neutral) => self
-                .check_with(service, peer, service, None)
+                .check_with(service, peer, service, None, plan)
                 .await
                 .map_err(|exact| format!("{neutral}; проверка с точным SNI: {exact}")),
         }
@@ -118,27 +122,13 @@ impl MetaTls {
         peer: SocketAddr,
         sni: &str,
         bound_name: Option<&str>,
+        plan: Option<&r2o_core::plan::Plan>,
     ) -> Result<MetaEdgeEvidence, String> {
-        let config = tls_config_optional(self.ca_bundle.as_deref(), bound_name)?;
+        let config = Arc::new(tls_config_optional(self.ca_bundle.as_deref(), bound_name)?);
         let name = ServerName::try_from(sni.to_owned())
             .map_err(|error| format!("недопустимое имя Meta: {error}"))?;
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(peer))
-            .await
-            .map_err(|_| "TCP: тайм-аут".to_string())?
-            .map_err(|error| format!("TCP: {error}"))?;
-        stream
-            .set_nodelay(true)
-            .map_err(|error| format!("TCP: {error}"))?;
-        let mut tls = timeout(
-            TOTAL_TIMEOUT - CONNECT_TIMEOUT,
-            TlsConnector::from(Arc::new(config)).connect(name, stream),
-        )
-        .await
-        .map_err(|_| "TLS: тайм-аут".to_string())?
-        .map_err(|error| format!("TLS: {error}"))?;
-        let names = tls
-            .get_ref()
-            .1
+        let (mut tls, mut conn) = split_tls_handshake(config, name, peer, plan).await?;
+        let names = conn
             .peer_certificates()
             .and_then(|certs| certs.first())
             .and_then(|cert| {
@@ -162,31 +152,49 @@ impl MetaTls {
         // Проверяется только ответ HTTP. Нативная авторизация и медиасеансы
         // требуют клиента, поэтому рукопожатие остаётся отдельным результатом.
         let request = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        conn.writer()
+            .write_all(request.as_bytes())
+            .map_err(|error| format!("TLS: {error}"))?;
         let http_status = timeout(Duration::from_millis(800), async {
-            tls.write_all(request.as_bytes()).await.ok()?;
-            let mut buffer = [0u8; 256];
-            let mut used = 0;
-            while used < buffer.len() {
-                let n = tls.read(&mut buffer[used..]).await.ok()?;
-                if n == 0 {
+            while conn.wants_write() {
+                let mut pending = Vec::new();
+                conn.write_tls(&mut pending).ok()?;
+                if pending.is_empty() {
                     break;
                 }
-                used += n;
-                if let Some(end) = buffer[..used].iter().position(|&byte| byte == b'\n') {
-                    let line = std::str::from_utf8(&buffer[..end]).ok()?.trim_end();
-                    let (version, status) = line.split_once(' ')?;
-                    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-                        return None;
-                    }
-                    return status
-                        .split_ascii_whitespace()
-                        .next()?
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|code| (100..=599).contains(code));
-                }
+                tls.write_all(&pending).await.ok()?;
             }
-            None
+            let mut buffer = [0u8; 256];
+            let mut used = 0;
+            let mut wire = [0u8; 4096];
+            while used < buffer.len() {
+                let plain = conn.reader().read(&mut buffer[used..]).unwrap_or(0);
+                used += plain;
+                if used > 0 && buffer[..used].contains(&b'\n') {
+                    break;
+                }
+                if used == buffer.len() {
+                    break;
+                }
+                let read = tls.read(&mut wire).await.ok()?;
+                if read == 0 {
+                    break;
+                }
+                conn.read_tls(&mut &wire[..read]).ok()?;
+                conn.process_new_packets().ok()?;
+            }
+            let end = buffer[..used].iter().position(|&byte| byte == b'\n')?;
+            let line = std::str::from_utf8(&buffer[..end]).ok()?.trim_end();
+            let (version, status) = line.split_once(' ')?;
+            if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+                return None;
+            }
+            status
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<u16>()
+                .ok()
+                .filter(|code| (100..=599).contains(code))
         })
         .await
         .ok()
@@ -197,8 +205,13 @@ impl MetaTls {
         })
     }
 
-    pub async fn verify(&self, host: &str, ip: IpAddr) -> Result<MetaEdgeEvidence, String> {
-        self.check(host, SocketAddr::new(ip, 443)).await
+    pub async fn verify(
+        &self,
+        host: &str,
+        ip: IpAddr,
+        plan: Option<&r2o_core::plan::Plan>,
+    ) -> Result<MetaEdgeEvidence, String> {
+        self.check(host, SocketAddr::new(ip, 443), plan).await
     }
 }
 
@@ -206,24 +219,126 @@ async fn check_meta_edge_at(
     verify_name: &str,
     peer: SocketAddr,
     ca_bundle: &Path,
+    plan: Option<&r2o_core::plan::Plan>,
 ) -> Result<(), String> {
-    let tls_config = tls_config(ca_bundle, verify_name)?;
-    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(peer))
-        .await
-        .map_err(|_| "истёк тайм-аут подключения TCP к Meta".to_string())?
-        .map_err(|error| format!("не удалось подключиться к Meta по TCP: {error}"))?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| format!("не удалось настроить TCP для Meta: {error}"))?;
-
-    let connector = TlsConnector::from(Arc::new(tls_config));
+    let config = Arc::new(tls_config(ca_bundle, verify_name)?);
     let server_name = ServerName::try_from(NEUTRAL_SNI.to_string())
         .map_err(|error| format!("недопустимое нейтральное имя SNI: {error}"))?;
-    timeout(TOTAL_TIMEOUT, connector.connect(server_name, stream))
+    split_tls_handshake(config, server_name, peer, plan)
         .await
-        .map_err(|_| "истёк тайм-аут рукопожатия TLS с Meta".to_string())?
         .map(|_| ())
         .map_err(|error| format!("проверка TLS-сертификата Meta не пройдена: {error}"))
+}
+
+async fn split_tls_handshake(
+    config: Arc<rustls::ClientConfig>,
+    name: ServerName<'static>,
+    peer: SocketAddr,
+    plan: Option<&r2o_core::plan::Plan>,
+) -> Result<(TcpStream, ClientConnection), String> {
+    let mut conn = ClientConnection::new(config, name).map_err(|error| format!("TLS: {error}"))?;
+    let mut hello = Vec::new();
+    conn.write_tls(&mut hello)
+        .map_err(|error| format!("TLS: {error}"))?;
+    let mut send = match plan.and_then(|plan| stream_plan_segments(plan, &hello)) {
+        Some(segments) => segments,
+        None => vec![hello.clone()],
+    };
+    if send.is_empty() {
+        send.push(hello.clone());
+    }
+    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(peer))
+        .await
+        .map_err(|_| "TCP: тайм-аут".to_string())?
+        .map_err(|error| format!("TCP: {error}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| format!("TCP: {error}"))?;
+    timeout(TOTAL_TIMEOUT - CONNECT_TIMEOUT, async {
+        for segment in &send {
+            stream
+                .write_all(segment)
+                .await
+                .map_err(|error| format!("TCP: {error}"))?;
+        }
+        let mut buffer = [0u8; 4096];
+        loop {
+            while conn.wants_write() {
+                let mut pending = Vec::new();
+                conn.write_tls(&mut pending)
+                    .map_err(|error| format!("TLS: {error}"))?;
+                if pending.is_empty() {
+                    break;
+                }
+                stream
+                    .write_all(&pending)
+                    .await
+                    .map_err(|error| format!("TCP: {error}"))?;
+            }
+            if !conn.is_handshaking() {
+                break;
+            }
+            let read = stream
+                .read(&mut buffer)
+                .await
+                .map_err(|error| format!("TCP: {error}"))?;
+            if read == 0 {
+                return Err("TLS: соединение закрыто".to_string());
+            }
+            conn.read_tls(&mut &buffer[..read])
+                .map_err(|error| format!("TLS: {error}"))?;
+            conn.process_new_packets()
+                .map_err(|error| format!("TLS: {error}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "TLS: тайм-аут".to_string())??;
+    Ok((stream, conn))
+}
+
+/// Превращает план в последовательность TCP-записей, только если он делит
+/// исходный ClientHello без подмены байтов. Seqovl, фальшивки и tcpord
+/// требуют сырых пакетов с чужими sequence number и через обычный сокет
+/// исказили бы рукопожатие.
+fn stream_plan_segments(plan: &r2o_core::plan::Plan, hello: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let parsed = r2o_core::tls::parse(hello);
+    let sni = r2o_core::tls::complete_sni(hello);
+    let mut input = r2o_core::plan::PacketInput::new(hello, 0);
+    if let Some(sni) = sni {
+        input.have_sni = true;
+        input.sni_off = sni.start;
+        input.sni_len = sni.len();
+    }
+    input.is_tls13 = parsed.is_tls13;
+    input.segment_cap = 1400;
+    let actions = plan.apply(&input).ok()?;
+    let mut segments = Vec::new();
+    let mut expected = 0usize;
+    let mut total = 0usize;
+    for emission in actions.emits {
+        if emission.kind != r2o_core::plan::EmitKind::Payload
+            || !emission.prefix.is_empty()
+            || emission.poison != 0
+            || emission.ttl != 0
+            || emission.urgent
+            || emission.ipfrag != 0
+            || emission.seq as usize != expected
+        {
+            return None;
+        }
+        expected = expected.checked_add(emission.bytes.len())?;
+        total = total.checked_add(emission.bytes.len())?;
+        segments.push(emission.bytes);
+    }
+    if total != hello.len() {
+        return None;
+    }
+    let mut joined = Vec::with_capacity(hello.len());
+    for segment in &segments {
+        joined.extend_from_slice(segment);
+    }
+    (joined == hello).then_some(segments)
 }
 
 fn root_certs(ca_bundle: &Path) -> Result<RootCertStore, String> {
@@ -380,6 +495,38 @@ mod tests {
         assert_eq!(certificate_name("Instagram.com"), None);
     }
 
+    fn compiled_plan(text: &str) -> r2o_core::plan::Plan {
+        let bytes = r2o_core::plan_text::compile_text(text).unwrap();
+        r2o_core::plan::Plan::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn план_делит_hello_только_без_подмены_байтов() {
+        let hello = b"abcdefgh";
+        let split = compiled_plan(
+            "r2o-plan 1 1\n\
+             id 00000000000000000000000000000000\n\
+             proto tcp tls\n\
+             split payload_start +1\n\
+             order forward\n",
+        );
+        assert_eq!(
+            stream_plan_segments(&split, hello).unwrap(),
+            vec![b"a".to_vec(), b"bcdefgh".to_vec()]
+        );
+
+        let overlay = compiled_plan(
+            "r2o-plan 1 5\n\
+             id 00000000000000000000000000000000\n\
+             proto tcp tls\n\
+             wire detect-tcp-v1\n\
+             payload-pad64 2 4 15\n\
+             seqovl payload=2 poison=0\n\
+             order forward\n",
+        );
+        assert!(stream_plan_segments(&overlay, hello).is_none());
+    }
+
     #[tokio::test]
     async fn neutral_sni_still_requires_the_requested_certificate_name() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -400,7 +547,7 @@ mod tests {
             tls.get_ref().1.server_name().map(str::to_owned)
         });
 
-        check_meta_edge_at("instagram.com", address, &ca_path)
+        check_meta_edge_at("instagram.com", address, &ca_path, None)
             .await
             .unwrap();
         assert_eq!(server.await.unwrap().as_deref(), Some(NEUTRAL_SNI));
@@ -449,14 +596,17 @@ mod tests {
         let client = MetaTls::new(Some(&ca)).unwrap();
         for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
             let (endpoint, sni) = sni_capture_server(config.clone(), ip, 1).await;
-            client.check("www.threads.com", endpoint).await.unwrap();
+            client
+                .check("www.threads.com", endpoint, None)
+                .await
+                .unwrap();
             assert_eq!(sni.await.unwrap(), [NEUTRAL_SNI]);
 
             // Доверенный сертификат покрывает другое имя, поэтому оба прохода
             // должны отвергнуть его для исходного HTTPS-сервиса.
             let (endpoint, sni) = sni_capture_server(config.clone(), ip, 2).await;
             let error = client
-                .check("www.threads.net", endpoint)
+                .check("www.threads.net", endpoint, None)
                 .await
                 .err()
                 .unwrap();
@@ -483,7 +633,7 @@ mod tests {
         });
 
         assert!(
-            check_meta_edge_at("instagram.com", address, &ca_path)
+            check_meta_edge_at("instagram.com", address, &ca_path, None)
                 .await
                 .is_err()
         );

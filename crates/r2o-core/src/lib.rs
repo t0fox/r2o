@@ -9,6 +9,7 @@ pub mod http_response;
 pub mod httpup;
 pub mod packet;
 pub mod plan;
+pub mod plan_text;
 pub mod quic;
 pub mod quic_ranges;
 pub mod quic_snapshot;
