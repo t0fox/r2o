@@ -1028,7 +1028,7 @@ fn status_merges_independent_controller_live_snapshots() {
                     "profile_id":"c", "scope":"router", "configured":true, "service_active":true,
                     "host":"resolver.example", "resolved_ip":"2001:db8::8", "failure":"no_route",
                     "availability":"unavailable", "checked_at":recent,
-                    "shared_listener_observed":true,
+                    "shared_listener_observed":true, "parallel":true,
                 }),
                 profile(
                     "obsolete",
@@ -1095,6 +1095,7 @@ fn status_merges_independent_controller_live_snapshots() {
     assert_eq!(dns[2]["connections"][0]["family"], 4);
     assert_eq!(dns[2]["connections"][0]["state"], "failed");
     assert_eq!(dns[2]["shared_listener_observed"], true);
+    assert_eq!(dns[2]["parallel"], true);
     assert!(dns[2]["usage_observed"].is_null());
     assert!(dns[2]["requests_sent"].is_null());
     let revision = value["catalog_revision"].as_str().unwrap();

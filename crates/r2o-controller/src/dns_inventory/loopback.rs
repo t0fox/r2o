@@ -299,6 +299,7 @@ mod tests {
             pid: None,
             upstreams: vec![service.clone()],
             listeners: vec![listener],
+            parallel: false,
         }
     }
 

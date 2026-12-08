@@ -3080,6 +3080,7 @@ impl R2oDnsServices {
                 self.update_dns_evidence(index, None, None, false, false);
                 self.live[index].requests_sent = None;
                 self.live[index].shared_listener_seen_at = None;
+                self.live[index].parallel = false;
             }
             self.publish_recovery_services();
             return "unknown";
@@ -3124,6 +3125,7 @@ impl R2oDnsServices {
             };
             self.update_dns_evidence(index, active, evidence, true, snapshot.journal_available);
             let live = &mut self.live[index];
+            live.parallel = snapshot.parallel.get(index).copied().unwrap_or(false);
             live.requests_sent = sent;
             live.shared_listener_seen_at =
                 if active == Some(true) && snapshot.passive_activity_available {
@@ -43431,6 +43433,7 @@ mod tests {
         let snapshot = |active, observed, journal_available| Snapshot {
             services: vec![resolver.clone()],
             active: vec![active],
+            parallel: vec![false],
             observed: vec![observed],
             requests_sent: vec![],
             passive_activity_available: false,
@@ -43486,6 +43489,7 @@ mod tests {
             Some(Snapshot {
                 services: vec![],
                 active: vec![],
+                parallel: vec![],
                 observed: vec![],
                 requests_sent: vec![],
                 passive_activity_available: false,
@@ -43507,6 +43511,7 @@ mod tests {
         let snapshot = |active, observed, same_inventory| super::dns_inventory::Snapshot {
             services: vec![resolver.clone()],
             active: vec![Some(active)],
+            parallel: vec![false],
             observed: vec![false],
             requests_sent: vec![],
             passive_activity_available: true,
@@ -43543,6 +43548,7 @@ mod tests {
         let snapshot = |counts: [u64; 3]| super::dns_inventory::Snapshot {
             services: services.to_vec(),
             active: vec![Some(true); 3],
+            parallel: vec![false; 3],
             observed: vec![false; 3],
             requests_sent: counts.map(Some).to_vec(),
             passive_activity_available: false,
@@ -43593,6 +43599,7 @@ mod tests {
                 Some(super::dns_inventory::Snapshot {
                     services: vec![service],
                     active: vec![Some(true)],
+                    parallel: vec![false],
                     observed: vec![true],
                     requests_sent: vec![],
                     passive_activity_available: false,
@@ -43697,6 +43704,7 @@ mod tests {
                     Some(super::dns_inventory::Snapshot {
                         services: vec![service.clone()],
                         active: vec![Some(true)],
+                        parallel: vec![false],
                         observed: vec![false],
                         requests_sent: vec![],
                         passive_activity_available: false,
@@ -43745,6 +43753,7 @@ mod tests {
             Some(super::dns_inventory::Snapshot {
                 services: vec![resolver],
                 active: vec![Some(true)],
+                parallel: vec![false],
                 observed: vec![true],
                 requests_sent: vec![],
                 passive_activity_available: false,

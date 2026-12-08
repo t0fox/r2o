@@ -5441,7 +5441,8 @@
       add(body, paths, details([
         ["Настройка", inventory && row.configured === true ? "Настроен" : "Неизвестно"],
         ["Запросы", sent > 0 ? "Отправлено " + str(sent) : usage === true ? "Подтверждены"
-          : sharedListenerUsed ? "Видны на общем входе прокси" : usage === false ? "Не замечены" : "Неизвестно"]
+          : sharedListenerUsed ? "Видны на общем входе прокси" : usage === false ? "Не замечены"
+          : row.parallel === true ? "Параллельный режим" : "Неизвестно"]
       ]));
       disclosure.appendChild(body);
       item.appendChild(disclosure);

@@ -1429,6 +1429,7 @@ fn normalize_dns_profiles(snapshot: &mut Value) {
                 "scope",
                 "configured",
                 "service_active",
+                "parallel",
                 "usage_observed",
                 "requests_sent",
                 "shared_listener_observed",

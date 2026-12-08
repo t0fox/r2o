@@ -15,6 +15,7 @@ use super::{r2o_ndmc_path, r2o_read_dns_config_file, r2o_read_ndmc_output, r2o_r
 pub(super) struct Snapshot {
     pub services: Vec<DnsService>,
     pub active: Vec<Option<bool>>,
+    pub parallel: Vec<bool>,
     pub journal_available: bool,
     pub passive_activity_available: bool,
     pub keep_observed: bool,
@@ -55,6 +56,14 @@ impl Inventory {
             self.services.clone_from(&services);
             self.instances = instances;
         }
+        let parallel = services
+            .iter()
+            .map(|service| {
+                self.instances
+                    .iter()
+                    .any(|instance| instance.parallel && instance.matches(service))
+            })
+            .collect();
         let mut observed = vec![false; services.len()];
         #[cfg(target_os = "linux")]
         let mut shared_listener_observed = vec![false; services.len()];
@@ -100,6 +109,7 @@ impl Inventory {
         Some(Snapshot {
             services,
             active,
+            parallel,
             journal_available,
             passive_activity_available,
             keep_observed,
@@ -209,6 +219,7 @@ fn keenetic_resolvers() -> Option<ResolverSnapshot> {
                 pid: Some(pid),
                 upstreams: candidates.clone(),
                 listeners: listener.into_iter().collect(),
+                parallel: false,
             });
         }
         services.extend(
@@ -394,6 +405,9 @@ struct Instance {
     pid: Option<u64>,
     upstreams: Vec<DnsService>,
     listeners: Vec<SocketAddr>,
+    /// dnsproxy `--upstream-mode parallel`: запрос уходит в общий вход,
+    /// а выбор профиля остаётся внутри службы.
+    parallel: bool,
 }
 
 impl Instance {
@@ -436,6 +450,7 @@ fn procd_instance(instance: &Value) -> Option<Instance> {
     let executable = command.first()?.as_str()?.rsplit('/').next()?;
     let mut upstreams = Vec::new();
     let mut unrecognized_upstream = false;
+    let mut parallel = false;
     let mut listen_addresses = Vec::new();
     let mut listen_address_specified = false;
     let mut listen_ports = Vec::new();
@@ -453,6 +468,9 @@ fn procd_instance(instance: &Value) -> Option<Instance> {
             }
             ("https-dns-proxy" | "dnsproxy", "-p" | "--port", Some(value)) => {
                 listen_ports.extend(value.parse::<u16>().ok());
+            }
+            ("dnsproxy", "--upstream-mode", Some(value)) => {
+                parallel = value.eq_ignore_ascii_case("parallel");
             }
             _ => {}
         }
@@ -526,6 +544,7 @@ fn procd_instance(instance: &Value) -> Option<Instance> {
         pid: Some(pid),
         upstreams,
         listeners,
+        parallel,
     })
 }
 
@@ -1007,6 +1026,19 @@ mod tests {
         let dot = &instances[0].upstreams[0];
         let unspecified = Record::new(None, "", "dnsproxy[80]", 'W', "DNS query failed");
         assert!(!unspecified.observes(dot, Some(&instances)));
+    }
+
+    #[test]
+    fn dnsproxy_parallel_mode_comes_from_the_running_command() {
+        let parallel = r#"{"dnsproxy":{"instances":{"dnsproxy":{"running":true,"pid":80,"command":["/usr/bin/dnsproxy","--upstream","https://doh.example/dns-query","--upstream","tls://dot.example","--upstream-mode","parallel"]}}}}"#;
+        let instances = procd_instances("dnsproxy", parallel).unwrap();
+        assert!(instances[0].parallel);
+        assert_eq!(instances[0].upstreams.len(), 2);
+
+        let sequential = parallel.replace("\"parallel\"", "\"load_balance\"");
+        let instances = procd_instances("dnsproxy", &sequential).unwrap();
+        assert!(!instances[0].parallel);
+        assert!(!instances[0].upstreams.is_empty());
     }
 
     #[test]

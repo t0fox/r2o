@@ -832,6 +832,13 @@ esac
       && !card.querySelector('.dns-service-connections').textContent.includes('Настройка')
       && card.querySelector('.meta-chip').textContent === 'Доступен';
   })()`), "оба семейства одного профиля и отдельные подробности диагностики");
+  dot.parallel = true;
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await waitFor(() => evaluate(`document.querySelector('#dns-protection-list > li .dns-service-diagnostics')
+    .textContent.includes('ЗапросыПараллельный режим')`),
+  "параллельный режим dnsproxy не показывается как неизвестное состояние запросов");
+  delete dot.parallel;
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
   assert.equal(await evaluate("document.querySelectorAll('#dns-protection-list > li').length"), 3, "дополнительное семейство не создаёт карточку");
   assert.equal(await evaluate("document.querySelector('#dns-protection-extra .meta-chip').textContent"), "Недоступен");
   assert.equal(await evaluate("document.querySelector('#dns-protection-extra').textContent.includes('[2001:db8::54]:853')"), true);
