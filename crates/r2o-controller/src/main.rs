@@ -6880,6 +6880,65 @@ mod generic_recovery_tests {
     }
 
     #[test]
+    fn sibling_syn_prefers_same_zone_over_foreign_zone() {
+        let path =
+            std::env::temp_dir().join(format!("r2o-sibling-rank-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","plans":[
+{"id":"11111111111111111111111111111111","proto":"tls","text":"r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +1\n","added":"2026-10-18T00:00:00Z","successes":2,"enabled":true},
+{"id":"22222222222222222222222222222222","proto":"tls","text":"r2o-plan 1 11\nid 22222222222222222222222222222222\nproto tcp tls\nsplit sni_middle +2\n","added":"2026-10-18T00:00:00Z","successes":5,"enabled":true}],
+"bindings":[
+{"kind":"name","target":"rr1---sn-5goeen7y.c.youtube.com","plan_id":"11111111111111111111111111111111","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":11,"tcp_profile":2,"verified_by":1,"input":1},
+{"kind":"name","target":"rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com","plan_id":"22222222222222222222222222222222","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":5,"enabled":true,"transport":6,"family":4,"shape":13,"tcp_profile":2,"verified_by":6,"input":1}]}]}"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let target = DiscoveryTarget {
+            host: "rr4---sn-aj5go5-5i.c.youtube.com".into(),
+            endpoint: "173.194.160.164:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let candidates = matching_sibling_recovery_candidates(&catalog, &target);
+        assert!(!candidates.is_empty());
+        assert!(candidates[0].plan_text.contains("split sni_middle +1"));
+    }
+
+    #[test]
+    fn sibling_syn_prefers_plan_observed_on_target() {
+        let path =
+            std::env::temp_dir().join(format!("r2o-sibling-target-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","plans":[
+{"id":"11111111111111111111111111111111","proto":"tls","text":"r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +1\n","added":"2026-10-18T00:00:00Z","successes":2,"enabled":true},
+{"id":"22222222222222222222222222222222","proto":"tls","text":"r2o-plan 1 11\nid 22222222222222222222222222222222\nproto tcp tls\nsplit sni_middle +2\n","added":"2026-10-18T00:00:00Z","successes":5,"enabled":true}],
+"bindings":[
+{"kind":"name","target":"rr1---sn-5goeen7y.c.youtube.com","plan_id":"11111111111111111111111111111111","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":11,"tcp_profile":2,"verified_by":1,"input":1},
+{"kind":"name","target":"rr4---sn-aj5goc-5x.c.youtube.com","plan_id":"22222222222222222222222222222222","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":5,"enabled":true,"transport":6,"family":4,"shape":13,"tcp_profile":2,"verified_by":6,"input":1}]}],
+"domain_observations":[
+{"name":"rr4---sn-aj5go5-5i.c.youtube.com","plan_id":"11111111111111111111111111111111","transport":6,"family":4,"shape":11,"probe_path":"/","ech_origin":"","network_id":13515433243184042656,"client_profile":2,"evidence":1,"at":"2026-12-08T16:28:51Z","source":1,"verified_by":1,"last_success":1796751267},
+{"name":"rr4---sn-aj5go5-5i.c.youtube.com","plan_id":"22222222222222222222222222222222","transport":6,"family":4,"shape":13,"probe_path":"/","ech_origin":"","network_id":13515433243184042656,"client_profile":2,"evidence":1,"at":"2026-12-08T16:28:53Z","source":1,"verified_by":6,"last_success":1796751187}]}"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let target = DiscoveryTarget {
+            host: "rr4---sn-aj5go5-5i.c.youtube.com".into(),
+            endpoint: "173.194.160.164:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let candidates = matching_sibling_recovery_candidates(&catalog, &target);
+        assert!(!candidates.is_empty());
+        assert!(candidates[0].plan_text.contains("split sni_middle +1"));
+    }
+
+    #[test]
     fn confirmed_plan_is_reused_for_another_domain() {
         let path =
             std::env::temp_dir().join(format!("r2o-generic-recovery-{}.json", std::process::id()));
@@ -6924,7 +6983,15 @@ fn select_sibling_recovery_candidates(
     }
     let target_shape = control::r2o_link_shape_tcp_base(target.shape);
     let target_profile = target.tcp_profile();
-    let mut candidates = Vec::new();
+    let observations = catalog
+        .domain_state
+        .as_ref()
+        .map(|state| state.observations.as_slice())
+        .unwrap_or(&[]);
+    let mut ranked: Vec<(
+        (u8, u8, u8, u8, u8, u32, u8, i64),
+        R2oFamilyRecoveryCandidate,
+    )> = Vec::new();
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
@@ -6995,30 +7062,88 @@ fn select_sibling_recovery_candidates(
             if saved_plan.proto != "tls" || saved_plan.text.len() >= 4096 {
                 continue;
             }
-            if candidates
-                .iter()
-                .any(|candidate: &R2oFamilyRecoveryCandidate| {
-                    candidate.plan_text == saved_plan.text
-                })
-            {
+            if ranked.iter().any(
+                |(_, candidate): &(
+                    (u8, u8, u8, u8, u8, u32, u8, i64),
+                    R2oFamilyRecoveryCandidate,
+                )| { candidate.plan_text == saved_plan.text },
+            ) {
                 continue;
             }
             let Ok(prepared) = PreparedCandidate::prepare(&saved_plan.text, Some(target_shape))
             else {
                 continue;
             };
-            candidates.push(R2oFamilyRecoveryCandidate {
-                plan_id: prepared.plan_id,
-                prepared: Some(prepared),
-                plan_text: saved_plan.text.clone(),
-                group_plan: false,
-                probe_path: "/".into(),
+            let observation = observations.iter().find(|observation| {
+                observation.name == name && observation.plan_id == binding.plan_id
             });
-            if candidates.len() == max_candidates {
-                return candidates;
-            }
+            // План мог быть подтверждён на самом целевом имени под другой
+            // формой ClientHello. Такое наблюдение важнее чужого sibling:
+            // оно доказывает, что план уже работал именно на этом узле.
+            let target_observation = observations
+                .iter()
+                .filter(|observation| {
+                    observation.plan_id == binding.plan_id
+                        && observation.name == target.host
+                        && observation.evidence & 1 != 0
+                        && observation.evidence & (2 | 4) == 0
+                        && (observation.key.transport == 6 || observation.key.transport == 0)
+                        && (observation.key.family == target.family || observation.key.family == 0)
+                })
+                .max_by_key(|observation| {
+                    (
+                        u8::from(group_shape_fits(
+                            control::r2o_link_shape_tcp_base(observation.key.shape),
+                            target_shape,
+                        )),
+                        observation.source,
+                        r2o_verified_by_rank(observation.verified_by),
+                        observation.last_success,
+                    )
+                });
+            let target_shape_fits = target_observation.is_some_and(|observation| {
+                group_shape_fits(
+                    control::r2o_link_shape_tcp_base(observation.key.shape),
+                    target_shape,
+                )
+            });
+            let source = observation
+                .map_or(0, |observation| observation.source)
+                .max(target_observation.map_or(0, |observation| observation.source));
+            let last_success = observation
+                .map_or(0, |observation| observation.last_success)
+                .max(target_observation.map_or(0, |observation| observation.last_success));
+            let same_registrable = suffix.is_some()
+                && r2o_controller::domain::registrable_domain(&name).as_deref()
+                    == suffix.as_deref();
+            let score = (
+                u8::from(target_shape_fits),
+                u8::from(target_observation.is_some()),
+                u8::from(same_registrable || name == target.host),
+                source,
+                r2o_verified_by_rank(binding.verified_by),
+                binding.successes.max(0) as u32,
+                u8::from(binding_shape == target_shape),
+                last_success,
+            );
+            ranked.push((
+                score,
+                R2oFamilyRecoveryCandidate {
+                    plan_id: prepared.plan_id,
+                    prepared: Some(prepared),
+                    plan_text: saved_plan.text.clone(),
+                    group_plan: false,
+                    probe_path: "/".into(),
+                },
+            ));
         }
     }
+    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let mut candidates: Vec<R2oFamilyRecoveryCandidate> = ranked
+        .into_iter()
+        .take(max_candidates)
+        .map(|(_, candidate)| candidate)
+        .collect();
     let plan_shape = r2o_discovery_plan_shape(target_shape);
     let allow_seed = if early_rtc {
         candidates.is_empty()
