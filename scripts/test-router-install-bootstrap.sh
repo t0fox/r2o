@@ -645,13 +645,39 @@ grep -q '^iptables-mod-nfqueue$' "$CASE/packages.log" || fail 'OpenWrt did not r
 
 new_case clean-keenetic
 prepare_entware_fixture
+chmod 0775 "$CASE/opt/etc/ndm/netfilter.d"
 TEST_OPENWRT_RELEASE="$CASE/no-openwrt-release" TEST_ENTWARE_KERNEL=1 run_entware > "$CASE/out" 2>&1 ||
     { cat "$CASE/out" >&2; fail 'clean Keenetic installation did not start'; }
 [ -f "$CASE/opt/etc/ndm/netfilter.d/001-r2o.sh" ] || fail 'Keenetic did not install the NDM hook'
+[ "$(stat -c %a "$CASE/opt/etc/ndm/netfilter.d")" = 755 ] || fail 'Keenetic left the NDM hook directory group-writable'
 [ ! -e "$CASE/etc/init.d/r2o" ] || fail 'Keenetic installed an OpenWrt init script'
 grep -Fxq 'apply 1' "$CASE/probes.log" || fail 'Keenetic failed to check IPv6 without optional NAT6'
 
 ! grep -q dnsmasq "$CASE/packages.log" || fail 'чистый Keenetic установил dnsmasq для удалённой подсистемы'
+
+if [ "$(id -u)" = 0 ]; then
+    new_case keenetic-ndm-owner-1001
+    prepare_entware_fixture
+    printf '# local hook\n' > "$CASE/opt/etc/ndm/netfilter.d/090-local.sh"
+    chown 1001:1001 "$CASE/opt/etc/ndm/netfilter.d" "$CASE/opt/etc/ndm/netfilter.d/090-local.sh"
+    chmod 0755 "$CASE/opt/etc/ndm/netfilter.d"
+    TEST_OPENWRT_RELEASE="$CASE/no-openwrt-release" TEST_ENTWARE_KERNEL=1 run_entware > "$CASE/out" 2>&1 ||
+        { cat "$CASE/out" >&2; fail 'Keenetic did not repair the reported UID 1001 directory'; }
+    [ "$(stat -c '%u:%g %a' "$CASE/opt/etc/ndm/netfilter.d")" = '0:0 755' ] || fail 'NDM directory owner or mode was not repaired'
+    [ -x "$CASE/opt/etc/ndm/netfilter.d/001-r2o.sh" ] || fail 'Keenetic did not install its hook after repair'
+    [ "$(stat -c '%u:%g' "$CASE/opt/etc/ndm/netfilter.d/090-local.sh")" = '1001:1001' ] || fail 'installer changed ownership of a foreign hook'
+    grep -qx '# local hook' "$CASE/opt/etc/ndm/netfilter.d/090-local.sh" || fail 'installer changed a foreign hook'
+fi
+
+new_case keenetic-untrusted-ndm-parent
+prepare_entware_fixture
+chmod 0775 "$CASE/opt/etc/ndm" "$CASE/opt/etc/ndm/netfilter.d"
+if TEST_OPENWRT_RELEASE="$CASE/no-openwrt-release" TEST_ENTWARE_KERNEL=1 run_entware > "$CASE/out" 2>&1; then
+    fail 'Keenetic accepted an NDM directory under a writable parent'
+fi
+grep -q 'небезопасный каталог хуков NDM' "$CASE/out" || { cat "$CASE/out" >&2; fail 'NDM directory failure not diagnosed'; }
+[ "$(stat -c %a "$CASE/opt/etc/ndm/netfilter.d")" = 775 ] || fail 'installer changed an untrusted NDM directory'
+[ ! -e "$CASE/opt/etc/ndm/netfilter.d/001-r2o.sh" ] || fail 'installer wrote an NDM hook under a writable parent'
 
 new_case keenetic-transient-xtables-lock
 prepare_entware_fixture

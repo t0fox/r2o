@@ -37,6 +37,30 @@ check_owned_file() (
     fi
 )
 
+prepare_ndm_hook_directory() (
+    integration_directory "$NDM_DIR" && return 0
+    case "$NDM_DIR" in */opt/etc/ndm/netfilter.d) ;; *) return 1 ;; esac
+    [ ! -L "$NDM_DIR" ] && [ -d "$NDM_DIR" ] || return 1
+    ndm_parent=${NDM_DIR%/*}
+    etc_parent=${ndm_parent%/*}
+    integration_directory "$ndm_parent" && integration_directory "$etc_parent" &&
+        integration_directory "${etc_parent%/*}" || return 1
+    ndm_metadata=$(LC_ALL=C ls -ldn -- "$NDM_DIR") || return 1
+    read -r ndm_mode _ndm_links ndm_uid _ <<EOF
+$ndm_metadata
+EOF
+    case "$ndm_mode" in drwxr-xr-x|drwxrwxr-x) ;; *) return 1 ;; esac
+    installer_uid=$(id -u) || return 1
+    if [ "$ndm_uid" != "$installer_uid" ]; then
+        [ "$installer_uid" = 0 ] || return 1
+        # Родительские каталоги защищены, поэтому прежний владелец не может подменить путь.
+        chown 0:0 "$NDM_DIR" || return 1
+    fi
+    # NDM запускает эти скрипты от root. Защищаем каталог перед установкой хука.
+    chmod g-w "$NDM_DIR" && integration_directory "$NDM_DIR" || return 1
+    echo "r2o: восстановлены владелец и права каталога хуков NDM: $NDM_DIR"
+)
+
 # shellcheck disable=SC2015 # fail unless both validations succeed
 [ -d "$BUNDLE" ] && [ ! -L "$BUNDLE" ] || { echo "каталог выпуска должен быть обычным каталогом" >&2; exit 2; }
 # shellcheck disable=SC2015 # fail unless both validations succeed
@@ -98,6 +122,12 @@ PLATFORM=${R2O_PLATFORM:-}
 if [ -z "$PLATFORM" ] && [ -f "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] &&
     ! { [ -d /opt/etc/ndm ] && [ -x /opt/bin/opkg ]; }; then
     PLATFORM=openwrt
+fi
+if [ "$PLATFORM" = keenetic ] && [ "$INSTALL_NDM_HOOK" = 1 ]; then
+    prepare_ndm_hook_directory || {
+        echo "небезопасный каталог хуков NDM: $NDM_DIR; требуется каталог root без записи для группы и остальных" >&2
+        exit 2
+    }
 fi
 if [ "$PLATFORM" = openwrt ]; then
     if [ -L "$OPENWRT_INIT_DIR" ] || [ ! -d "$OPENWRT_INIT_DIR" ]; then
@@ -185,8 +215,10 @@ INTEGRATION_FILES='S99r2o.shim r2o-firewall-fw3-include.sh'
 for name in $INTEGRATION_FILES; do
     destination=$(integration_destination "$name")
     source=$BUNDLE/router/$name
-    integration_directory "${destination%/*}" && integration_regular "$source" ||
-        { echo "небезопасный путь интеграции: $destination" >&2; exit 2; }
+    integration_directory "${destination%/*}" ||
+        { echo "небезопасный каталог интеграции: ${destination%/*}" >&2; exit 2; }
+    integration_regular "$source" ||
+        { echo "небезопасный файл в распакованном выпуске: $source" >&2; exit 2; }
     check_owned_file "$destination" "$source" "$name"
     if integration_exists "$destination"; then
         cp -p "$destination" "$INTEGRATION_STAGE/$name.old"
