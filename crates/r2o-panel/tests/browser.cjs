@@ -1277,6 +1277,12 @@ esac
   })()`), true, "подтверждение, уровень и подробный ответ помещены в карточку плана");
   assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved] summary').textContent.includes('Разделяет TLS-приветствие')"), true);
   assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved]').textContent.toLowerCase().includes('d2o')"), false, "старые снимки отображаются без имени донора");
+  const expireSearchResults = async (...searches) => {
+    const expiredAt = new Date(Date.now() - 120_000).toISOString();
+    for (const search of searches) search.completed_at = expiredAt;
+    fs.writeFileSync(livePath, JSON.stringify(liveState));
+    await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+  };
   if (captureDir) {
     await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await waitFor(() => evaluate("document.querySelector('.search[data-outcome=saved] .track-step:last-child').dataset.state === 'now'"), "маркер дошёл до итога");
@@ -1284,17 +1290,19 @@ esac
     const screenshot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(captureDir, "discovery-result.png"), Buffer.from(screenshot.data, "base64"));
   }
+  await expireSearchResults(resolved, closed);
   await waitFor(() => evaluate(`(() => {
     const row = document.querySelector('#searches .search:first-child[data-outcome=saved]');
     if (!row) return false;
     const style = getComputedStyle(row);
     return +style.opacity > 0 && +style.opacity < 1 && new DOMMatrixReadOnly(style.transform).m42 < 0;
   })()`), "готовый результат гаснет и уходит вверх с первой позиции");
-  await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=saved]')"), "завершённая карточка удалена из списка");
+  await waitFor(() => evaluate("!document.querySelector('#searches .search:is([data-outcome=saved], [data-outcome=closed])')"), "завершённые карточки удалены из списка");
   Object.assign(closed, { completed_at: new Date().toISOString() });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=closed]') !== null"), "неудачный поиск показывается как свежий результат");
+  await expireSearchResults(closed);
   await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=closed]')"), "неудачный поиск скрывается после завершения, а не остаётся навсегда");
   assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 2, "оставшиеся активные карточки видны");
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
@@ -1335,6 +1343,7 @@ esac
   fs.writeFileSync(livePath, JSON.stringify(liveState));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelectorAll('#searches .search[data-outcome=saved]').length === 1"), "финальная карточка показывается с уменьшенным движением");
+  await expireSearchResults(resolved);
   await waitFor(() => evaluate("document.querySelector('#searches .quiet') !== null"), "после ухода последней карточки появляется пустой список");
   assert.equal(await evaluate("document.querySelector('#searches .quiet').textContent"), "Результаты для сайтов сохраняются в каталоге, для DNS отображаются в карточке сервера.", "пустой список показывает, где появятся результаты, независимо от счётчика замеров");
   await waitFor(() => evaluate("!!document.querySelector('#telegram-body')?.dataset.state"), "обновление статуса Telegram");
