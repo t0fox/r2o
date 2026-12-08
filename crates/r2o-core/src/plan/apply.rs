@@ -530,34 +530,58 @@ impl Plan {
         input: &PacketInput<'_>,
         order: &super::TcpOrder,
     ) -> Result<Actions, ApplyError> {
-        let compatible = input.payload.len() == self.input_len as usize
-            && input
-                .tcp_flags
-                .is_some_and(|flags| matches!(flags, 0x10 | 0x18))
-            && crate::tls::complete_sni(input.payload).is_some_and(|range| {
-                range.start == self.input_sni_off as usize
-                    && range.len() == self.input_sni_len as usize
-                    && input.payload[range].eq_ignore_ascii_case(order.host.as_bytes())
-            });
+        let recipe = self.input_len == 0;
+        let sni = crate::tls::complete_sni(input.payload);
+        let compatible = input
+            .tcp_flags
+            .is_some_and(|flags| matches!(flags, 0x10 | 0x18))
+            && if recipe {
+                input.payload.len() <= 16_384
+                    && sni.as_ref().is_some_and(|range| {
+                        input.payload[range.clone()].eq_ignore_ascii_case(order.host.as_bytes())
+                    })
+            } else {
+                input.payload.len() == self.input_len as usize
+                    && sni.as_ref().is_some_and(|range| {
+                        range.start == self.input_sni_off as usize
+                            && range.len() == self.input_sni_len as usize
+                            && input.payload[range.clone()].eq_ignore_ascii_case(order.host.as_bytes())
+                    })
+            };
         if !compatible {
             return Err(ApplyError::new(
-                "mixed-input",
-                "перестановка TCP измерена для другого ClientHello",
+                if recipe {
+                    "recipe-input"
+                } else {
+                    "mixed-input"
+                },
+                if recipe {
+                    "рецепт перестановки не совпал с TLS-входом"
+                } else {
+                    "перестановка TCP измерена для другого ClientHello"
+                },
             ));
         }
+        let points = if recipe {
+            recipe_split_points(self, input, sni.as_ref().expect("SNI проверен выше"))?
+        } else {
+            self.splits
+                .iter()
+                .map(|split| split.offset as usize)
+                .collect()
+        };
         let mut limit = self.segment_size as usize;
         if input.segment_cap != 0 {
             limit = limit.min(input.segment_cap);
         }
         let range = |part: u8| {
             let i = usize::from(part) - 1;
-            let start = i
-                .checked_sub(1)
-                .map_or(0, |index| self.splits[index].offset as usize);
-            let end = self
-                .splits
-                .get(i)
-                .map_or(input.payload.len(), |split| split.offset as usize);
+            let start = if i == 0 {
+                0
+            } else {
+                points[i - 1]
+            };
+            let end = points.get(i).copied().unwrap_or(input.payload.len());
             start..end
         };
         let count = order
@@ -1007,6 +1031,48 @@ fn validate_measured_input(plan: &Plan, input: &PacketInput<'_>) -> Result<(), A
         }
     }
     Ok(())
+}
+
+/// Пересчитывает разрезы рецепта от фактического SNI. Порядок частей в
+/// `order.segments` относится к разрезам после сортировки по позиции.
+fn recipe_split_points(
+    plan: &Plan,
+    input: &PacketInput<'_>,
+    sni: &std::ops::Range<usize>,
+) -> Result<Vec<usize>, ApplyError> {
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(plan.splits.len())
+        .map_err(|_| ApplyError::new("out-of-memory", "нет памяти на разрезы рецепта"))?;
+    for split in &plan.splits {
+        let base = match split.anchor {
+            1 => sni.start,
+            2 => sni.end,
+            5 => sni.start + sni.len() / 2,
+            _ => {
+                return Err(ApplyError::new(
+                    "recipe-anchor",
+                    "рецепт содержит якорь, не привязанный к SNI",
+                ));
+            }
+        };
+        let point = i128::try_from(base).unwrap_or(i128::MAX) + i128::from(split.offset);
+        if point <= 0 || point >= input.payload.len() as i128 {
+            return Err(ApplyError::new(
+                "recipe-cut",
+                "разрез рецепта вышел за пределы ClientHello",
+            ));
+        }
+        points.push(point as usize);
+    }
+    points.sort_unstable();
+    if points.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ApplyError::new(
+            "recipe-cut",
+            "рецепт дал совпадающие разрезы",
+        ));
+    }
+    Ok(points)
 }
 
 fn anchor_offset(input: &PacketInput<'_>, anchor: u16) -> Result<usize, ApplyError> {

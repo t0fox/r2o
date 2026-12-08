@@ -1122,6 +1122,106 @@ pub(crate) fn probe_neutral_ack(
     }
 }
 
+/// Исход проверки, что сервер подтвердил именно ClientHello, а не любой байт.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientHelloAck {
+    Acked,
+    NotAcked,
+}
+
+/// Отправить настоящий ClientHello и дождаться, пока TCP-очередь отправки
+/// опустеет. Это не завершает TLS-рукопожатие и не читает ответ: важен только
+/// ACK данных сервером. `NotAcked` — таймаут, а не ошибка транспорта.
+pub(crate) fn probe_client_hello_ack(
+    target: &ProbeTarget,
+    hello: &[u8],
+    timeout: Duration,
+    mark: Option<u32>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ClientHelloAck, ProbeError> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (target, hello, timeout, mark, cancel);
+        return Err(ProbeError::Unsupported(
+            "подтверждение ACK ClientHello не наблюдается на этой платформе".into(),
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if hello.is_empty() {
+            return Err(ProbeError::Local("пустой ClientHello для ACK-пробы".into()));
+        }
+        let (socket, _) = dial_probe_target(target, timeout, mark, cancel)?;
+        let fd = socket.as_raw_fd();
+        unacked_bytes(fd)
+            .map_err(|error| ProbeError::Local(format!("очередь отправки не читается: {error}")))?;
+        let deadline = Instant::now() + timeout;
+        let mut sent = 0;
+        while sent < hello.len() {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                return Err(ProbeError::Local("context canceled".into()));
+            }
+            let count = unsafe {
+                libc::send(
+                    fd,
+                    hello[sent..].as_ptr().cast(),
+                    hello.len() - sent,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if count > 0 {
+                sent += count as usize;
+                continue;
+            }
+            if count == 0 {
+                return Err(ProbeError::Transport(
+                    "send ClientHello завершился без передачи данных".into(),
+                ));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if !would_block(&error) {
+                return Err(ProbeError::Transport(format!("write: {error}")));
+            }
+            match poll_once(fd, libc::POLLOUT, deadline) {
+                Ok(true) => {}
+                Ok(false) => return Ok(ClientHelloAck::NotAcked),
+                Err(error) => {
+                    return Err(ProbeError::Transport(format!("write: {error}")));
+                }
+            }
+        }
+        loop {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                return Err(ProbeError::Local("context canceled".into()));
+            }
+            if unacked_bytes(fd).map_err(|error| {
+                ProbeError::Local(format!("очередь отправки не читается: {error}"))
+            })? == 0
+            {
+                return Ok(ClientHelloAck::Acked);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(ClientHelloAck::NotAcked);
+            }
+            if poll_until(
+                fd,
+                libc::POLLIN,
+                Instant::now() + remaining.min(Duration::from_millis(20)),
+                None,
+            )
+            .map_err(|error| {
+                ProbeError::Local(format!("ошибка ожидания ACK ClientHello: {error}"))
+            })? {
+                return Ok(ClientHelloAck::Acked);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn unacked_bytes(fd: libc::c_int) -> io::Result<libc::c_int> {
     let mut bytes = 0;

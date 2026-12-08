@@ -160,7 +160,7 @@ pub struct SeqOverlay {
     pub poison_id: u16,
 }
 
-/// Permutation of the ascending, one-based payload ranges before MTU slicing.
+/// Перестановка возрастающих диапазонов полезной нагрузки с единицы перед нарезкой по MTU.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TcpOrder {
     pub segments: Vec<u8>,
@@ -967,6 +967,32 @@ impl Plan {
                     used |= 1 << (part - 1);
                     true
                 });
+            // Измеренный план хранит точную длину ClientHello и offset SNI.
+            // Рецепт без `input` пересчитывает разрезы от фактического SNI:
+            // Chrome/Edge меняет длину и порядок расширений между
+            // соединениями, поэтому абсолютные позиции для ECH непригодны.
+            let recipe = self.input_len == 0;
+            let measured_invalid = !recipe
+                && (self.input_len > 16_384
+                    || self.input_sni_off == 0
+                    || self.input_sni_len as usize != order.host.len()
+                    || self.input_sni_off.saturating_add(self.input_sni_len) > self.input_len
+                    || self.splits.iter().any(|split| {
+                        split.anchor != 0
+                            || split.offset <= 0
+                            || split.offset as u32 >= self.input_len
+                    })
+                    || self
+                        .splits
+                        .windows(2)
+                        .any(|pair| pair[0].offset >= pair[1].offset));
+            let recipe_invalid = recipe
+                && (self.input_sni_off != 0
+                    || self.input_sni_len != 0
+                    || self
+                        .splits
+                        .iter()
+                        .any(|split| !matches!(split.anchor, 1 | 2 | 5)));
             if self.minexec < TCP_ORDER_EXEC
                 || self.order != ORDER_FORWARD
                 || !(2..=TCP_ORDER_MAX_PARTS).contains(&count)
@@ -974,11 +1000,6 @@ impl Plan {
                 || self.transport != 6
                 || self.proto != 1
                 || !self.input_tls
-                || self.input_len == 0
-                || self.input_len > 16_384
-                || self.input_sni_off == 0
-                || self.input_sni_len as usize != order.host.len()
-                || self.input_sni_off.saturating_add(self.input_sni_len) > self.input_len
                 || self.segment_size == 0
                 || self.segment_size > 16_384
                 || self.wire_profile != WIRE_TCP_TEMPLATE
@@ -991,17 +1012,14 @@ impl Plan {
                 || self.delay_us != 0
                 || !self.fakes.is_empty()
                 || !self.seq_overlays.is_empty()
-                || self.splits.iter().any(|split| {
-                    split.anchor != 0 || split.offset <= 0 || split.offset as u32 >= self.input_len
-                })
-                || self
-                    .splits
-                    .windows(2)
-                    .any(|pair| pair[0].offset >= pair[1].offset)
+                || measured_invalid
+                || recipe_invalid
             {
-                return Err(PlanError::new(
-                    "перестановка требует полного измеренного TLS-входа и точного разбиения TCP",
-                ));
+                return Err(PlanError::new(if recipe {
+                    "рецепт перестановки TCP требует TLS-входа и разрезов от SNI"
+                } else {
+                    "перестановка требует полного измеренного TLS-входа и точного разбиения TCP"
+                }));
             }
         }
         if self.seq_overlays.len() > 1 {

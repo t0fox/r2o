@@ -5,7 +5,7 @@ use crate::tls_record::RecordSequence;
 use r2o_core::control::AppliedEvent;
 use r2o_core::packet::PacketView;
 use r2o_core::plan::TlsRecordSplit;
-use r2o_core::tls::{ClientHelloRecordSplit, complete_sni};
+use r2o_core::tls::{ClientHelloRecordSplit, complete_sni, parse};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -169,15 +169,19 @@ impl RecordFlows {
             return false;
         };
         let hello = &packet[tcp.payload];
-        let Some(layout) = ClientHelloRecordSplit::near_end(hello, plan.tail) else {
+        let Some(layout) = ClientHelloRecordSplit::near_end(hello, plan.tail)
+            .or_else(|| ClientHelloRecordSplit::at_prefix(hello))
+        else {
             return refused("записи TLS: нет подходящей полной записи ClientHello");
         };
         let original = tuple_from_packet(packet).expect("пакет TCP уже разобран");
+        let sni = complete_sni(&hello[..layout.end.min(hello.len())])
+            .or_else(|| parse(hello).sni_range)
+            .filter(|range| range.end <= hello.len());
         if tcp.sequence != sequence_start
             || tcp.flags & 0x17 != 0x10
             || SocketAddr::new(view.dst.as_ip_addr(), tcp.destination_port) != plan.endpoint
-            || !complete_sni(&hello[..layout.end])
-                .is_some_and(|name| hello[name].eq_ignore_ascii_case(plan.host.as_bytes()))
+            || !sni.is_some_and(|range| hello[range].eq_ignore_ascii_case(plan.host.as_bytes()))
             || self.originals.contains_key(&original)
             || self.flows.len() >= CAPACITY
         {

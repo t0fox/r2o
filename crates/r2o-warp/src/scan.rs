@@ -57,8 +57,7 @@ const WG_NETWORKS_V4: [[u8; 3]; 15] = [
 const WG_NETWORKS_V6: [u16; 3] = [0xd0, 0xd1, 0x100];
 const MASQUE_PORTS: [u16; 7] = [443, 500, 1701, 4500, 4443, 8443, 8095];
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ExitPolicy {
     Any,
     Foreign,

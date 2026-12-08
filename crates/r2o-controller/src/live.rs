@@ -520,6 +520,13 @@ pub fn snapshot_with_areas_and_dns(
             .unwrap_or_default();
         for signal in &mut signals {
             if let Some(signal_object) = signal.as_object_mut() {
+                if signal_object
+                    .get("human")
+                    .and_then(Value::as_str)
+                    .is_some_and(|human| !human.is_empty())
+                {
+                    continue;
+                }
                 let kind = signal_object
                     .get("kind")
                     .and_then(Value::as_str)
@@ -609,6 +616,28 @@ pub fn snapshot_with_areas_and_dns(
                 binding.insert("level_name".into(), Value::String(level_name(level).into()));
                 binding.insert("recheck".into(), Value::Bool(recheck));
             }
+        }
+        // Общая коробка объединяет цели с разными формами TLS и не имеет
+        // одной измеренной приметы. Не выдаём это за классификацию: явно
+        // говорим, что поведение соединения не измерено.
+        if signals.is_empty()
+            && object.get("id").and_then(Value::as_str) == Some("box-без-приметы")
+        {
+            let targets = object
+                .get("bindings")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let plans = object
+                .get("plans")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            signals.push(json!({
+                "kind": "aggregate",
+                "human": format!(
+                    "общая коробка: {targets} целей и {plans} планов; единое поведение соединения не измерено — смотрите привязки и планы"
+                ),
+                "seen": 1
+            }));
         }
         object.insert("signals".into(), Value::Array(signals));
         boxes.push(value);
@@ -1685,17 +1714,26 @@ fn level_name(level: i32) -> &'static str {
 }
 
 fn signal_human(kind: &str, volume: i32, ttl: u8, ttl_delta: i32, tos: u8, ipid: u16) -> String {
+    // Wiki: Zapret/Blockcheck.md — «обрыв после 16 КБ» и «соединение сбрасывают»;
+    // DPI/googlevideo-pcap-analysis-ttk-october-2026.md — повторные передачи
+    // ClientHello; DPI/tspu-tls-ip-filter-tcp-window-october-2026.md — ответ
+    // сервера читается только в пределах объявленного TCP-окна.
+    // Тексты описывают наблюдаемое поведение соединения, а не называют причину.
     match kind {
         "rst" => format!(
-            "подделанный сброс, TTL {ttl} (на {ttl_delta} от сервера), ToS 0x{tos:02x}, ip id {ipid}"
+            "соединение сброшено RST, TTL {ttl} (на {ttl_delta} от сервера), ToS 0x{tos:02x}, ip id {ipid} — признак поддельного сброса"
         ),
-        "volume" => format!("обрыв по объёму около {volume} КБ"),
-        "rx-volume" => format!("identity-ответ стабильно оборвался около {volume} КБ"),
-        "rx-volume-wire" => {
-            format!("TLS-запись дважды оборвалась около {volume} КБ RX; меньший gzip дошёл")
-        }
-        "silent" => "ответа на приветствие не было".into(),
-        "repeat" => "приветствие повторено".into(),
+        "volume" => format!(
+            "обрыв на {volume} КБ: соединение открылось, но передача данных прекратилась после {volume} КБ; BlockCheck относит это к классу «обрыв после 16 КБ»"
+        ),
+        "rx-volume" => format!(
+            "ответ оборвался около {volume} КБ: сервер перестал отдавать данные после {volume} КБ — обрыв ответа, а не приветствия"
+        ),
+        "rx-volume-wire" => format!(
+            "TLS-поток оборвался около {volume} КБ: меньший gzip проходит, значит обрыв зависит от объёма TLS-данных"
+        ),
+        "silent" => "ответа на ClientHello не было: приветствие осталось без ответа".into(),
+        "repeat" => "клиент повторяет ClientHello: ServerHello не пришёл, TCP повторяет сегменты — молчаливый обрыв рукопожатия".into(),
         _ => kind.to_owned(),
     }
 }
@@ -1707,6 +1745,65 @@ mod tests {
 
     fn recipes_snapshot(catalog: &Catalog, outcomes: &Outcomes, now: u64) -> Value {
         ExperienceSnapshot::capture(outcomes, now).into_json(catalog)
+    }
+
+    #[test]
+    fn catch_all_box_explains_missing_behavior() {
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-без-приметы".into(),
+                plans: vec![Plan {
+                    id: "plan-1".into(),
+                    text: "r2o-plan 1 5\nid plan-1\n".into(),
+                    enabled: true,
+                    ..Plan::default()
+                }],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: "a.example.com".into(),
+                    plan_id: "plan-1".into(),
+                    level: 3,
+                    enabled: true,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let live = snapshot(
+            &catalog,
+            std::path::Path::new("/tmp/catalog.json"),
+            &std::collections::HashSet::new(),
+            Vec::new(),
+            json!({}),
+            DiscoveryStatus::default(),
+        )
+        .unwrap();
+        let signals = live["boxes"][0]["signals"].as_array().unwrap();
+        assert_eq!(signals.len(), 1);
+        let human = signals[0]["human"].as_str().unwrap();
+        assert!(human.contains("общая коробка"));
+        assert!(human.contains("1 целей"));
+        assert!(human.contains("1 планов"));
+    }
+
+    #[test]
+    fn signal_human_explains_wiki_behavior() {
+        let volume = signal_human("volume", 16, 0, 0, 0, 0);
+        assert!(volume.contains("обрыв на 16 КБ"));
+        assert!(volume.contains("BlockCheck"));
+        assert!(!volume.contains("DPI"));
+        let repeat = signal_human("repeat", 0, 0, 0, 0, 0);
+        assert!(repeat.contains("ClientHello"));
+        assert!(repeat.contains("ServerHello"));
+        assert!(!repeat.contains("DPI"));
+        let silent = signal_human("silent", 0, 0, 0, 0, 0);
+        assert!(silent.contains("ответа"));
+        assert!(!silent.contains("DPI"));
+        let response = signal_human("rx-volume", 24, 0, 0, 0, 0);
+        assert!(response.contains("оборвался около 24 КБ"));
+        assert!(response.contains("ответ"));
+        assert!(!response.contains("DPI"));
     }
 
     #[test]
@@ -2218,9 +2315,11 @@ mod tests {
         assert_eq!(live["linked"], true);
         assert_eq!(live["targets"], 1);
         assert_eq!(live["confirms"], 1);
-        assert_eq!(
-            live["boxes"][0]["signals"][0]["human"],
-            "обрыв по объёму около 40 КБ"
+        assert!(
+            live["boxes"][0]["signals"][0]["human"]
+                .as_str()
+                .unwrap()
+                .contains("обрыв на 40 КБ")
         );
         assert_eq!(
             live["boxes"][0]["bindings"][0]["level_name"],

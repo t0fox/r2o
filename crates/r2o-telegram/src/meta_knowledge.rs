@@ -42,18 +42,11 @@ pub(crate) struct Host {
 impl Host {
     pub fn allows_family_fallback(&self, name: &str) -> bool {
         META_HOSTS.contains(&name)
-            || self.has_observed_or_verified_https()
             || self.sources.iter().any(|source| source == "certificate")
-    }
-
-    fn has_observed_or_verified_https(&self) -> bool {
-        self.sources
-            .iter()
-            .any(|source| matches!(source.as_str(), "tls-sni" | "quic-sni"))
             || self
                 .addresses
                 .iter()
-                .any(|address| address.verified_at != 0)
+                .any(|address| address.pinned || address.verified_at != 0)
     }
 
     fn is_rejected_observation(&self) -> bool {
@@ -140,7 +133,15 @@ impl Knowledge {
             .chain(
                 self.hosts
                     .iter()
-                    .filter(|(_, host)| host.has_observed_or_verified_https())
+                    .filter(|(_, host)| {
+                        host.sources
+                            .iter()
+                            .any(|source| matches!(source.as_str(), "tls-sni" | "quic-sni"))
+                            || host
+                                .addresses
+                                .iter()
+                                .any(|address| address.verified_at != 0)
+                    })
                     .map(|(name, _)| name.clone()),
             )
             .collect()
@@ -240,9 +241,7 @@ impl Knowledge {
         let alias_only = self.alias_only();
         let families: Vec<_> = r2o_core::meta::PRODUCTS.iter().map(|family| {
             let hosts: Vec<_> = self.hosts.iter().filter(|(name, host)| host.product == *family && !alias_only.contains(*name)).collect();
-            let services: Vec<_> = hosts.iter().copied().filter(|(name, host)| {
-                host.allows_family_fallback(name) && !host.is_rejected_observation()
-            }).collect();
+            let services: Vec<_> = hosts.iter().copied().filter(|(_, host)| !host.is_rejected_observation()).collect();
             let dns_aliases: Vec<_> = hosts.iter().flat_map(|(name, host)| {
                 host.dns_aliases.iter().filter(|path| !path.targets.is_empty()).map(move |path| json!({
                     "service":name, "family":if path.ipv6 { 6 } else { 4 }, "targets":path.targets,
@@ -264,7 +263,6 @@ impl Knowledge {
                 .map(|a| a.ip).collect::<std::collections::BTreeSet<_>>().len();
             let local_dns = services.iter().filter(|(_, host)| !host.local_dns.is_empty()).max_by_key(|(_, host)| host.checked_at)
                 .map(|(name, host)| json!({"host":name,"status":host.local_dns}));
-            let pinned = hosts.iter().flat_map(|(_, host)| &host.addresses).filter(|address| address.pinned).count();
             json!({
                 "product":family,"local_dns":local_dns, "domains":hosts.len(),
                 "observed":hosts.iter().filter(|(_, host)| host.observed_at != 0).count(),
@@ -275,7 +273,7 @@ impl Knowledge {
                 "verified_domains":services.iter().filter(|(_, host)| host.addresses.iter().any(verified)).count(),
                 "ipv4":unique(false, true), "ipv6":unique(true, true),
                 "unverified":unique(false, false) + unique(true, false),
-                "pinned":pinned,
+                "pinned":ips.iter().filter(|ip| ip.pinned).count(),
                 "last_failure":last_failure, "sample":samples, "dns_aliases":dns_aliases,
                 "checked_at":hosts.iter().map(|(_, host)| host.checked_at).max().unwrap_or_default(),
             })
@@ -571,38 +569,6 @@ mod tests {
         observed.addresses[0].verified_at = 0;
         observed.last_failure = Some("TLS: тайм-аут".into());
         assert!(!observed.is_rejected_observation());
-    }
-
-    #[test]
-    fn dns_infrastructure_is_kept_in_knowledge_and_excluded_from_https_summary() {
-        let mut kb = Knowledge::default();
-        for (host, source) in [
-            ("b.ns.whatsapp.net", "dns"),
-            ("c.ns.whatsapp.net", "meta-whatsapp"),
-        ] {
-            kb.add_host(host, source, 10);
-            let entry = kb.hosts.get_mut(host).unwrap();
-            entry.checked_at = 10;
-            entry.dns_addresses = 1;
-            entry.last_failure = Some("несовпадение имени в сертификате".into());
-        }
-
-        let kb: Knowledge = serde_json::from_slice(&serde_json::to_vec(&kb).unwrap()).unwrap();
-        assert_eq!(
-            kb.due(10, true, |_| true),
-            ["b.ns.whatsapp.net", "c.ns.whatsapp.net"]
-        );
-        let report = kb.summary();
-        let row = report["families"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["product"] == "whatsapp")
-            .unwrap();
-        assert_eq!(row["domains"], 2);
-        assert_eq!(row["dns_ok"], 2);
-        assert_eq!(row["checked"], 0);
-        assert!(row["last_failure"].is_null());
     }
 
     #[test]

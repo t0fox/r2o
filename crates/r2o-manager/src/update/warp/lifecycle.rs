@@ -188,8 +188,7 @@ impl Layout {
             run_bounded(
                 Command::new(self.slots().join(&slot.release_id).join(BINARY))
                     .arg("stop")
-                    .arg(&self.state)
-                    .env("R2O_WARP_PRESERVE_CONNECTION", "1"),
+                    .arg(&self.state),
                 STOP_TIMEOUT,
                 "остановка WARP",
             )?;

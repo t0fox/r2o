@@ -10,7 +10,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::response::{
-    ResponseOptions, ResponseResult, ResponseVerdict, probe_response_cancellable,
+    ClientHelloAck, ResponseOptions, ResponseResult, ResponseVerdict, probe_response_cancellable,
 };
 
 const TRACE_MAX: usize = 512;
@@ -1106,6 +1106,19 @@ pub trait ProbeBackend {
         ))
     }
 
+    fn client_hello_ack(
+        &mut self,
+        _target: &ProbeTarget,
+        _hello: &[u8],
+        _timeout: Duration,
+        _mark: Option<u32>,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<ClientHelloAck, ProbeError> {
+        Err(ProbeError::Unsupported(
+            "подтверждение ACK ClientHello не наблюдается на этой платформе".into(),
+        ))
+    }
+
     fn raw_supported(&self) -> bool {
         false
     }
@@ -1162,6 +1175,17 @@ impl ProbeBackend for TcpProbeBackend {
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, ProbeError> {
         crate::response::probe_neutral_ack(target, timeout, mark, cancel)
+    }
+
+    fn client_hello_ack(
+        &mut self,
+        target: &ProbeTarget,
+        hello: &[u8],
+        timeout: Duration,
+        mark: Option<u32>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ClientHelloAck, ProbeError> {
+        crate::response::probe_client_hello_ack(target, hello, timeout, mark, cancel)
     }
 
     fn tcp_control_peer(
@@ -2509,6 +2533,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                     result.trace[index].fail,
                 );
             }
+            let neutral_ack_passed = observed && result.trace[index].pass > 0;
             let ack = &result.trace[index];
             if observed && ack.pass == 0 && ack.fail == options.repeats {
                 result.verdict = Verdict::Address;
@@ -2518,6 +2543,50 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                 );
                 finish(&mut result, &options, start);
                 return result;
+            }
+            // Нейтральный байт подтверждён, но контрольное имя молчит. Это
+            // может быть как блокировка содержимого, так и фильтр ответа:
+            // отличаем по ACK настоящего ClientHello. Проба не завершает
+            // handshake и не добавляет TLS-ответ, поэтому подтверждённый ACK
+            // при молчащем ответе — именно `Response`, а не `Inconclusive`.
+            if neutral_ack_passed
+                && result.probes < options.probe_limit
+                && !trigger.payload.is_empty()
+            {
+                let parsed = r2o_core::tls::parse(&trigger.payload);
+                if parsed.is_client_hello && parsed.record_end == Some(trigger.payload.len()) {
+                    let hello_index = add_observation(&mut result, "hello-ack", &[], Duration::ZERO);
+                    progress("hello-ack", result.probes, 0, 0);
+                    match backend.client_hello_ack(
+                        &target,
+                        &trigger.payload,
+                        options.timeout,
+                        options.mark,
+                        options.cancel.as_deref(),
+                    ) {
+                        Ok(ClientHelloAck::Acked) => {
+                            result.probes += 1;
+                            result.trace[hello_index].pass += 1;
+                            progress("hello-ack", result.probes, 1, 0);
+                            result.verdict = Verdict::Response;
+                            result.reason = "сервер подтвердил ClientHello, но ответ TLS не пришёл: это фильтр ответа или адреса, а не запроса — разрез приветствия не поможет".into();
+                            finish(&mut result, &options, start);
+                            return result;
+                        }
+                        Ok(ClientHelloAck::NotAcked) => {
+                            result.probes += 1;
+                            result.trace[hello_index].fail += 1;
+                            progress("hello-ack", result.probes, 0, 1);
+                        }
+                        Err(error) => {
+                            result.trace[hello_index].error = Some(error.message().to_owned());
+                            if !error.is_unsupported() {
+                                result.probes += 1;
+                                result.trace[hello_index].fail += 1;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -4408,5 +4477,91 @@ mod progress_seen_tests {
         );
         assert_eq!(notes, vec![("whole".to_owned(), 0, 0, 0)]);
         assert_eq!(tally.pass, 1);
+    }
+}
+
+#[cfg(test)]
+mod hello_ack_tests {
+    use super::{
+        ClassifyOptions, ProbeBackend, ProbeError, ProbeOutcome, ProbeRequest, ProbeTarget,
+        Trigger, Verdict,
+    };
+    use crate::response::ClientHelloAck;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct HelloAckBackend {
+        acked: bool,
+        hello_len: usize,
+    }
+
+    impl ProbeBackend for HelloAckBackend {
+        fn probe(&mut self, _request: ProbeRequest<'_>) -> Result<bool, ProbeError> {
+            Ok(false)
+        }
+
+        fn probe_outcome(
+            &mut self,
+            _request: ProbeRequest<'_>,
+        ) -> Result<ProbeOutcome, ProbeError> {
+            Ok(ProbeOutcome::Rejected)
+        }
+
+        fn neutral_ack(
+            &mut self,
+            _target: &ProbeTarget,
+            _timeout: Duration,
+            _mark: Option<u32>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<bool, ProbeError> {
+            Ok(true)
+        }
+
+        fn client_hello_ack(
+            &mut self,
+            _target: &ProbeTarget,
+            hello: &[u8],
+            _timeout: Duration,
+            _mark: Option<u32>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<ClientHelloAck, ProbeError> {
+            self.hello_len = hello.len();
+            Ok(if self.acked {
+                ClientHelloAck::Acked
+            } else {
+                ClientHelloAck::NotAcked
+            })
+        }
+    }
+
+    #[test]
+    fn hello_ack_turns_silent_response_into_response_verdict() {
+        let trigger = Trigger::tls("example.com").unwrap();
+        let control = Trigger::tls("control.example").unwrap();
+        let options = ClassifyOptions {
+            repeats: 1,
+            timeout: Duration::from_millis(50),
+            mark: Some(0x2d),
+            control: Some(control),
+            no_raw: true,
+            ..ClassifyOptions::default()
+        };
+        let mut acked = HelloAckBackend {
+            acked: true,
+            hello_len: 0,
+        };
+        let result =
+            super::run_with_backend("192.0.2.20:443", &trigger, options.clone(), &mut acked);
+        assert_eq!(result.verdict, Verdict::Response);
+        assert!(result.reason.contains("подтвердил ClientHello"));
+        assert_eq!(acked.hello_len, trigger.payload.len());
+
+        let mut silent = HelloAckBackend {
+            acked: false,
+            hello_len: 0,
+        };
+        let result = super::run_with_backend("192.0.2.20:443", &trigger, options, &mut silent);
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert_eq!(silent.hello_len, trigger.payload.len());
     }
 }

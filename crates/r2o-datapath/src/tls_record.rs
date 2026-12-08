@@ -357,4 +357,74 @@ mod tests {
         assert_eq!(tcp.window, 13);
         assert!(tcp_checksum_ok(&output));
     }
+
+    fn decode_hex(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut high = None;
+        for byte in text.bytes() {
+            let value = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => continue,
+            };
+            match high.take() {
+                Some(left) => bytes.push((left << 4) | value),
+                None => high = Some(value),
+            }
+        }
+        bytes
+    }
+
+    fn modern_hello() -> Vec<u8> {
+        let text: String =
+            include_str!("../../r2o-controller/src/profiles/modern.hex")
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .collect();
+        let mut hello = decode_hex(&text);
+        let at = hello
+            .windows(7)
+            .position(|window| window == b"__SNI__")
+            .expect("profile placeholder");
+        hello[at..at + 7].copy_from_slice(b"ab.test");
+        hello
+    }
+
+    #[test]
+    fn prefix_split_for_post_quantum_hello_inserts_header_at_segment_boundary() {
+        let hello = modern_hello();
+        assert!(hello.len() > 1440);
+        let split = ClientHelloRecordSplit::at_prefix(&hello[..1440]).unwrap();
+        let start = 100;
+        let map = RecordSequence::new(start, split, 0);
+        let mut output = Vec::new();
+
+        map.rewrite(&packet(4, start, 8, &[], &hello[..1440]), false, &mut output)
+            .unwrap();
+        let tcp = PacketView::parse(&output)
+            .unwrap()
+            .tcp_segment(&output)
+            .unwrap();
+        let first = output[tcp.payload.clone()].to_vec();
+        assert_eq!(first.len(), 1440);
+        assert_eq!(&first[5..], &hello[5..1440]);
+        assert_eq!(u16::from_be_bytes([first[3], first[4]]), 1435);
+        assert!(tcp_checksum_ok(&output));
+
+        map.rewrite(
+            &packet(4, start + 1440, 8, &[], &hello[1440..]),
+            false,
+            &mut output,
+        )
+        .unwrap();
+        let tcp = PacketView::parse(&output)
+            .unwrap()
+            .tcp_segment(&output)
+            .unwrap();
+        let second = output[tcp.payload.clone()].to_vec();
+        assert_eq!(&second[..5], &split.second_header);
+        assert_eq!(&second[5..], &hello[1440..]);
+        assert!(tcp_checksum_ok(&output));
+    }
 }

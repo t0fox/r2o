@@ -74,9 +74,6 @@ UPD_PID=$RUN/update-scheduler.pid
 LOG_WORKER=${R2O_LOG_MAINTENANCE:-$SCRIPT_DIR/r2o-log-maintenance.sh}
 LM_PID=$RUN/r2o-log-maintenance.pid
 META_DNS_PID=$RUN/meta-dns-scheduler.pid
-WARP_BIN=$ROOT/modules/warp/current/r2o-warp
-WARP_STATE=$ROOT/state/warp
-WARP_PID=$RUNTIME/warp-resume.pid
 # shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
 [ ! -r "$CONF" ] || . "$CONF"
 # Пустой список перекрывает старое окружение, а прокси принимает только корректные домены.
@@ -1353,20 +1350,6 @@ heal() {
 
 panel_stop() { stop_component r2o-panel "$PN_PID"; }
 
-warp_resume() {
-    [ -x "$WARP_BIN" ] && [ -f "$WARP_STATE/connect-request.json" ] || return 0
-    warp_exe=$(readlink -f "$WARP_BIN") || return 1
-    [ "$(process_path "$WARP_PID")" != "$warp_exe" ] || return 0
-    spawn_logged "$WARP_PID" "$LOG/warp.log" env "R2O_WARP_RUNTIME_DIR=$RUNTIME/warp" \
-        "$WARP_BIN" resume "$WARP_STATE"
-}
-
-warp_suspend() {
-    [ -x "$WARP_BIN" ] && [ -f "$WARP_STATE/connect-request.json" ] || return 0
-    R2O_WARP_RUNTIME_DIR="$RUNTIME/warp" R2O_WARP_PRESERVE_CONNECTION=1 \
-        "$WARP_BIN" stop "$WARP_STATE" >> "$LOG/warp.log" 2>&1
-}
-
 panel_start() {
     prepare_dirs
     log_maintenance_start || say "ротация журналов не запустилась"
@@ -1403,7 +1386,6 @@ start() {
     engine_start || return 1
     telegram_start || say "Telegram не запущен; см. $LOG/telegram.log и $TG_STATUS"
     panel_start || say "панель не запущена; datapath продолжает работу"
-    warp_resume || say "не удалось запустить восстановление WARP; см. $LOG/warp.log"
     if ! meta_protection_enabled; then
         meta_protection_disable || say "не удалось снять принадлежащие R2O записи Meta DNS"
     else
@@ -1415,7 +1397,6 @@ start() {
 stop() {
     stop_rc=0
     disable_supervisor || stop_failure "не удалось отключить автоматическое восстановление" "${1:-}"
-    warp_suspend || stop_failure "не удалось остановить WARP; см. $LOG/warp.log" "${1:-}"
     meta_dns_scheduler_stop || stop_failure "не удалось остановить планировщик Meta DNS" "${1:-}"
     update_scheduler_stop || stop_failure "не удалось остановить планировщик обновлений" "${1:-}"
     if [ "${1:-}" = uninstall ]; then

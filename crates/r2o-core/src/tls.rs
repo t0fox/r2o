@@ -216,10 +216,10 @@ impl ClientHelloRecordSplit {
             return None;
         }
         let record = bytes.get(..end)?;
+        // ECH GREASE допустим, если публичное SNI видно полностью: привязка
+        // плана проверяет его по имени, а границы TLS-записей не меняют
+        // рукопожатие. Настоящий ECH без видимого SNI сюда не доходит.
         complete_sni(record)?;
-        if parse(record).ech_offer {
-            return None;
-        }
         let cut = end.checked_sub(usize::from(tail))?;
         if !(RECORD_HEADER + HANDSHAKE_HEADER..end).contains(&cut) {
             return None;
@@ -230,6 +230,50 @@ impl ClientHelloRecordSplit {
             end,
             first_length: ((cut - RECORD_HEADER) as u16).to_be_bytes(),
             second_header: [TLS_HANDSHAKE, 3, bytes[2], high, low],
+        })
+    }
+
+    /// Разрезать запись по границе уже полученного префикса.
+    ///
+    /// Нужен для постквантового ClientHello, который не помещается в один
+    /// TCP-сегмент: длина всей записи известна из её заголовка, а SNI Chrome
+    /// присылает в начале. Полная запись для этого не требуется.
+    pub fn at_prefix(prefix: &[u8]) -> Option<Self> {
+        if prefix.len() < RECORD_HEADER + HANDSHAKE_HEADER
+            || *prefix.first()? != TLS_HANDSHAKE
+            || !matches!(*prefix.get(2)?, 1 | 3)
+        {
+            return None;
+        }
+        let end = RECORD_HEADER + read_u16(prefix, 3)?;
+        if end <= prefix.len() || end > RECORD_HEADER + 16_384 {
+            return None;
+        }
+        let handshake_length = read_u24(prefix, 6)?;
+        if RECORD_HEADER + HANDSHAKE_HEADER + handshake_length != end {
+            return None;
+        }
+        let parsed = parse(prefix);
+        if !parsed.is_client_hello {
+            return None;
+        }
+        // ECH GREASE с видимым SNI режется так же, как обычный ClientHello:
+        // план привязан к имени, а не к позиции расширения.
+        let sni = parsed.sni_range?;
+        if sni.end > prefix.len() {
+            return None;
+        }
+        let cut = prefix.len();
+        if cut < RECORD_HEADER + HANDSHAKE_HEADER || cut >= end {
+            return None;
+        }
+        let second_length = end - cut;
+        let [high, low] = (second_length as u16).to_be_bytes();
+        Some(Self {
+            cut,
+            end,
+            first_length: ((cut - RECORD_HEADER) as u16).to_be_bytes(),
+            second_header: [TLS_HANDSHAKE, 3, prefix[2], high, low],
         })
     }
 }
@@ -423,7 +467,7 @@ fn find_sni(bytes: &[u8], mut offset: usize, end: usize) -> Option<Range<usize>>
 
 #[cfg(test)]
 mod tests {
-    use super::{RECORD_HEADER, TlsInfo, parse};
+    use super::{ClientHelloRecordSplit, RECORD_HEADER, TlsInfo, parse};
 
     fn extension(kind: u16, data: &[u8]) -> Vec<u8> {
         let mut result = Vec::with_capacity(4 + data.len());
@@ -440,6 +484,13 @@ mod tests {
         data.extend_from_slice(&(name.len() as u16).to_be_bytes());
         data.extend_from_slice(name);
         extension(0, &data)
+    }
+
+    fn ech_offer() -> Vec<u8> {
+        extension(
+            EXT_ENCRYPTED_CLIENT_HELLO,
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0xaa, 0xbb],
+        )
     }
 
     fn client_hello(extensions: &[u8]) -> Vec<u8> {
@@ -464,6 +515,74 @@ mod tests {
         record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[test]
+    fn splits_a_prefix_of_a_post_quantum_client_hello() {
+        let name = b"rr1---sn-test.googlevideo.com";
+        let mut extensions = server_name(name);
+        extensions.extend(extension(EXT_SUPPORTED_VERSIONS, &[2, 3, 4]));
+        extensions.extend(extension(EXT_KEY_SHARE, &[0x22; 1400]));
+        let hello = client_hello(&extensions);
+        assert!(hello.len() > 1440);
+
+        let prefix = &hello[..1440];
+        let split = ClientHelloRecordSplit::at_prefix(prefix).expect("prefix split");
+        assert_eq!(split.cut, 1440);
+        assert_eq!(split.end, hello.len());
+        assert_eq!(
+            u16::from_be_bytes(split.first_length),
+            (1440 - RECORD_HEADER) as u16
+        );
+        assert_eq!(
+            u16::from_be_bytes([split.second_header[3], split.second_header[4]]),
+            (hello.len() - 1440) as u16
+        );
+        assert_eq!(split.second_header[..3], [0x16, 0x03, hello[2]]);
+        assert_eq!(&hello[5..1440], &prefix[5..]);
+
+        assert!(ClientHelloRecordSplit::at_prefix(&hello).is_none());
+        assert!(ClientHelloRecordSplit::at_prefix(&hello[..10]).is_none());
+        assert!(ClientHelloRecordSplit::at_prefix(&hello[5..1440]).is_none());
+        let mut bad = hello.clone();
+        bad[8] = bad[8].wrapping_add(1);
+        assert!(ClientHelloRecordSplit::at_prefix(&bad[..1440]).is_none());
+    }
+
+    #[test]
+    fn prefix_split_accepts_ech_with_visible_sni() {
+        let mut extensions = server_name(b"example.test");
+        extensions.extend(extension(EXT_SUPPORTED_VERSIONS, &[2, 3, 4]));
+        extensions.extend(ech_offer());
+        extensions.extend(extension(EXT_KEY_SHARE, &[0x22; 1400]));
+        let hello = client_hello(&extensions);
+        assert!(hello.len() > 1440);
+        let split = ClientHelloRecordSplit::at_prefix(&hello[..1440])
+            .expect("ECH GREASE с видимым SNI должен резаться");
+        assert_eq!(split.cut, 1440);
+        assert_eq!(split.end, hello.len());
+    }
+
+    #[test]
+    fn prefix_split_rejects_ech_without_visible_sni() {
+        let mut extensions = extension(EXT_SUPPORTED_VERSIONS, &[2, 3, 4]);
+        extensions.extend(ech_offer());
+        extensions.extend(extension(EXT_KEY_SHARE, &[0x22; 1400]));
+        let hello = client_hello(&extensions);
+        assert!(hello.len() > 1440);
+        assert!(ClientHelloRecordSplit::at_prefix(&hello[..1440]).is_none());
+    }
+
+    #[test]
+    fn near_end_accepts_ech_with_visible_sni() {
+        let mut extensions = server_name(b"example.test");
+        extensions.extend(extension(EXT_SUPPORTED_VERSIONS, &[2, 3, 4]));
+        extensions.extend(ech_offer());
+        let hello = client_hello(&extensions);
+        let split = ClientHelloRecordSplit::near_end(&hello, 10)
+            .expect("ECH GREASE с видимым SNI должен резаться у конца записи");
+        assert_eq!(split.cut, hello.len() - 10);
+        assert_eq!(u16::from_be_bytes(split.first_length), split.cut as u16 - 5);
     }
 
     #[test]

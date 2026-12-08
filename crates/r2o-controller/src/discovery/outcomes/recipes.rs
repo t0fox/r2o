@@ -181,18 +181,28 @@ impl Outcomes {
         for rows in &mut self.parameter_rows {
             *rows &= !bit;
         }
-        let Some(parameters) = self.entries[row].recipe.get() else {
+        self.multicut_rows &= !bit;
+        let parameters = self.entries[row].recipe.get();
+        let multicut = !self.multicuts[row].is_empty();
+        if parameters.is_none() && !multicut {
             return false;
-        };
-        let class = if self.entries[row].scope.shape == super::GREASE_HISTORY_SHAPE {
-            GREASE
-        } else if queue_recipe(parameters) {
-            GENERATED
-        } else {
-            MEASURED
-        };
-        self.parameter_rows[class] |= bit;
-        let rows = self.parameterized_rows();
+        }
+        if let Some(parameters) = parameters {
+            let class = if self.entries[row].scope.shape == super::GREASE_HISTORY_SHAPE {
+                GREASE
+            } else if queue_recipe(parameters) {
+                GENERATED
+            } else {
+                MEASURED
+            };
+            self.parameter_rows[class] |= bit;
+        }
+        if multicut {
+            self.multicut_rows |= bit;
+        }
+        // Один общий бюджет на восемь подсказок: одиночный и
+        // многоразрезный рецепт одной строки занимают одну позицию.
+        let rows = self.parameterized_rows() | self.multicut_rows;
         if rows.count_ones() as usize <= LIMIT {
             return false;
         }
@@ -205,7 +215,9 @@ impl Outcomes {
         for rows in &mut self.parameter_rows {
             *rows &= !(1_u64 << evicted);
         }
+        self.multicut_rows &= !(1_u64 << evicted);
         self.entries[evicted].recipe = Slot::EMPTY;
+        self.multicuts[evicted] = super::MultiCutOrder::EMPTY;
         true
     }
 
@@ -243,6 +255,27 @@ impl Outcomes {
         })
     }
 
+    pub fn has_multicut_recipes(&self) -> bool {
+        self.multicut_rows != 0
+    }
+
+    /// Проверка параметров цели перед обращением к таблице многоразрезных
+    /// подсказок. Ограничения те же, что у одиночного рецепта.
+    pub fn has_multicut_recipe_for(&self, target: &DiscoveryTarget) -> bool {
+        if self.multicut_rows == 0 {
+            return false;
+        }
+        let Ok(endpoint) = target.endpoint.parse::<std::net::SocketAddr>() else {
+            return false;
+        };
+        let profile = target.tcp_profile();
+        row_indices(self.multicut_rows).any(|index| {
+            let scope = self.entries[index].scope;
+            (scope.port, scope.family, scope.shape, scope.profile)
+                == (endpoint.port(), target.family, target.shape, profile)
+        })
+    }
+
     /// Чтение измеренного рецепта без увеличения счётчика назначенных проб.
     pub fn preferred_recipe(
         &mut self,
@@ -274,6 +307,147 @@ impl Outcomes {
         apply: impl FnMut(PlanParameters) -> Option<T>,
     ) -> Result<(PlanParameters, T), RecipeRejection> {
         self.preferred_recipe_inner(scope, target, now, apply, true, true)
+    }
+
+    /// Свежая многоразрезная подсказка для текущей области проверки.
+    pub fn preferred_multicut_recipe(
+        &mut self,
+        scope: Option<ProbeScope>,
+        target: u64,
+        now: u64,
+    ) -> Result<super::MultiCutOrder, RecipeRejection> {
+        self.preferred_multicut_inner(scope, target, now, Some, false)
+            .map(|(recipe, _)| recipe)
+    }
+
+    /// Выбрать свежий многоразрезный рецепт, для которого `apply` подготовил
+    /// план на текущем ClientHello. Запрет и отказ по цели учитываются так же,
+    /// как у одиночного рецепта.
+    pub fn preferred_multicut_recipe_with<T>(
+        &mut self,
+        scope: Option<ProbeScope>,
+        target: u64,
+        now: u64,
+        apply: impl FnMut(super::MultiCutOrder) -> Option<T>,
+    ) -> Result<(super::MultiCutOrder, T), RecipeRejection> {
+        self.preferred_multicut_inner(scope, target, now, apply, true)
+    }
+
+    fn preferred_multicut_inner<T>(
+        &mut self,
+        scope: Option<ProbeScope>,
+        target: u64,
+        now: u64,
+        mut apply: impl FnMut(super::MultiCutOrder) -> Option<T>,
+        count_selected: bool,
+    ) -> Result<(super::MultiCutOrder, T), RecipeRejection> {
+        let started = Instant::now();
+        let rows = self.multicut_rows;
+        let d = &mut self.diagnostics.recipe;
+        d.lookups = d.lookups.saturating_add(1);
+        d.last_rows = 0;
+        d.last_candidates = 0;
+        d.last_applicable = 0;
+        let result = (|| {
+            if rows == 0 {
+                return Err(RecipeRejection::Empty);
+            }
+            let scope = scope.ok_or(RecipeRejection::UnknownRoute)?;
+            if scope.shape == super::GREASE_HISTORY_SHAPE {
+                return Err(RecipeRejection::IncompatibleScope);
+            }
+            type Rank = (u32, u64, u64);
+            let mut blocked = [0; LIMIT];
+            let mut eligible: [Option<(Rank, super::MultiCutOrder)>; LIMIT] = [None; LIMIT];
+            let mut blocked_count = 0;
+            let mut eligible_count = 0;
+            for index in row_indices(rows) {
+                let e = &self.entries[index];
+                if e.scope != scope {
+                    continue;
+                }
+                d.last_rows += 1;
+                let recipe = self.multicuts[index];
+                if recipe.is_empty() {
+                    continue;
+                }
+                let key = recipe.key();
+                if e.rejected_here(target, now) {
+                    blocked[blocked_count] = key;
+                    blocked_count += 1;
+                }
+                if !recipe.vetoed() && e.fresh_success(now) {
+                    let rank = (evidence_rank(e, now), e.success_at, key);
+                    if let Some(index) = eligible[..eligible_count]
+                        .iter()
+                        .position(|slot| slot.is_some_and(|(existing, _)| existing.2 == key))
+                    {
+                        if eligible[index].is_some_and(|(existing, _)| rank > existing) {
+                            eligible[index] = Some((rank, recipe));
+                        }
+                    } else if eligible_count < LIMIT {
+                        eligible[eligible_count] = Some((rank, recipe));
+                        eligible_count += 1;
+                    }
+                }
+            }
+            d.last_candidates = eligible_count as u8;
+            if d.last_rows == 0 {
+                return Err(RecipeRejection::IncompatibleScope);
+            }
+            if eligible_count == 0 {
+                return Err(RecipeRejection::NoFreshSuccess);
+            }
+            let eligible = &mut eligible[..eligible_count];
+            if blocked_count != 0 {
+                for candidate in eligible.iter_mut() {
+                    if candidate
+                        .is_some_and(|(_, recipe)| blocked[..blocked_count].contains(&recipe.key()))
+                    {
+                        *candidate = None;
+                    }
+                }
+            }
+            let (best, _) = eligible
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| candidate.map(|(rank, _)| (index, rank)))
+                .max_by_key(|&(_, rank)| rank)
+                .ok_or(RecipeRejection::NegativeEvidence)?;
+            eligible.swap(0, best);
+            for index in 0..eligible.len() {
+                let Some((_, recipe)) = eligible[index] else {
+                    break;
+                };
+                if let Some(value) = apply(recipe) {
+                    d.last_applicable = 1;
+                    if count_selected {
+                        d.selected = d.selected.saturating_add(1);
+                    }
+                    return Ok((recipe, value));
+                }
+                if index == 0 {
+                    eligible[1..]
+                        .sort_unstable_by_key(|candidate| Reverse(candidate.map(|(rank, _)| rank)));
+                }
+            }
+            Err(RecipeRejection::Inapplicable)
+        })();
+        d.last_rejection = result.as_ref().err().copied();
+        if let Err(reason) = result {
+            let counts = &mut d.rejections;
+            let counter = match reason {
+                RecipeRejection::Empty => &mut counts.empty,
+                RecipeRejection::UnknownRoute => &mut counts.unknown_route,
+                RecipeRejection::IncompatibleScope => &mut counts.incompatible_scope,
+                RecipeRejection::NoFreshSuccess => &mut counts.no_fresh_success,
+                RecipeRejection::NegativeEvidence => &mut counts.negative_evidence,
+                RecipeRejection::Inapplicable => &mut counts.inapplicable,
+            };
+            *counter = counter.saturating_add(1);
+        }
+        d.last_ns = started.elapsed().as_nanos().min(u64::MAX.into()) as u64;
+        result
     }
 
     fn preferred_recipe_inner<T>(
@@ -398,8 +572,9 @@ impl Outcomes {
     }
     pub(super) fn rebuild_recipe_index(&mut self) {
         self.parameter_rows = [0; 3];
+        self.multicut_rows = 0;
         for i in 0..self.entries.len() {
-            if self.entries[i].recipe.get().is_some() {
+            if self.entries[i].recipe.get().is_some() || !self.multicuts[i].is_empty() {
                 self.update_plan_parameters(i);
             }
         }

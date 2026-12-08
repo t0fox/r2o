@@ -210,7 +210,8 @@ fn tcp_order_nfq_lifecycle() {
              probes: usize,
              started: Instant,
              route: Option<discovery_outcomes::ProbeScope>,
-             recipe: Option<r2o_controller::discovery::plan_model::PlanParameters>| {
+             recipe: Option<r2o_controller::discovery::plan_model::PlanParameters>,
+             multicut: Option<r2o_controller::tcp_order::MultiCutOrder>| {
                 let result = r2o_discovery_attempt_result(fetch, applied, evidence, true);
                 let scope = routes.confirm(route, lookup_route);
                 let id = r2o_catalog_plan_id(text).unwrap();
@@ -230,6 +231,7 @@ fn tcp_order_nfq_lifecycle() {
                     control::r2o_link_shape_tcp_context(target.shape, target.tcp_profile()),
                 )
                 .with_recipe(recipe)
+                .with_multicut_recipe(multicut)
                 .commit(&mut outcomes.lock().unwrap(), r2o_outcome_wall_time());
             };
         let mut saved_selection = recipe_use::Selection::default();
@@ -299,6 +301,7 @@ fn tcp_order_nfq_lifecycle() {
                 started,
                 Some(route),
                 Some(recipe),
+                None,
             );
             drop(commands);
             return Some((text, fetch.unwrap(), service.join().unwrap()));

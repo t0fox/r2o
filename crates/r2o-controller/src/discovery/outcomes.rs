@@ -5,6 +5,7 @@ mod client;
 mod recipe_tests;
 mod recipes;
 use crate::discovery::plan_model::PlanParameters;
+use crate::tcp_order::MultiCutOrder;
 pub use client::{ClientDiagnostics, applies_to_client_tls};
 use recipes::Slot;
 pub use recipes::{RecipeDiagnostics, RecipeRejection};
@@ -112,7 +113,7 @@ impl PlanFamily {
     }
 
     pub(crate) fn history_ranks_plans(self) -> bool {
-        // TCP-order uses an exact tcpord binding and its own recipe path.
+        // TCP-order использует точную привязку tcpord и собственный путь рецепта.
         self.history() == FamilyHistory::ScopedTcp
             && !matches!(self, Self::TcpOrder | Self::TlsRecord)
     }
@@ -483,17 +484,34 @@ fn blend_cost(average: u16, sample: u16, fraction: u8, previous_weight: i32) -> 
     (((weighted + 8) / 16) as u16, (weighted & 15) as u8)
 }
 
-#[derive(Default)]
 pub struct Outcomes {
     entries: Vec<Entry>,
     // Номера строк с параметрами по трём существующим режимам подготовки плана.
     parameter_rows: [u64; 3],
+    // Многоразрезные рецепты хранятся отдельно от Copy-строки истории:
+    // дескриптор слишком велик, чтобы уложиться в прежний бюджет памяти.
+    multicuts: [MultiCutOrder; CAPACITY],
+    multicut_rows: u64,
     client: client::ClientFlows,
     diagnostics: Diagnostics,
     dirty: bool,
 }
 
-/// Correlated verifier result and independently observed execution and transport.
+impl Default for Outcomes {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            parameter_rows: [0; 3],
+            multicuts: [MultiCutOrder::EMPTY; CAPACITY],
+            multicut_rows: 0,
+            client: client::ClientFlows::default(),
+            diagnostics: Diagnostics::default(),
+            dirty: false,
+        }
+    }
+}
+
+/// Согласованный результат верификатора и независимо наблюдаемые исполнение и транспорт.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Evidence {
     pub result: ResultKind,
@@ -535,12 +553,13 @@ impl Observation {
     }
 }
 
-/// A candidate (including its internal retries) has one terminal result.
-/// The worker hands it off once. IPC events never write directly into history.
+/// У кандидата, включая его внутренние повторы, один терминальный результат.
+/// Воркер передаёт его один раз. События IPC никогда не пишут в историю напрямую.
 #[derive(Default)]
 pub struct Completion {
     observation: Option<Observation>,
     recipe: Option<PlanParameters>,
+    multicut: Option<MultiCutOrder>,
     family: PlanFamily,
     recipe_skip: Option<RecipeSkip>,
     tls_mode: Option<TlsEvidenceMode>,
@@ -556,8 +575,8 @@ impl Completion {
         }
     }
 
-    /// Use the same canonical program for attribution to the catalog and for
-    /// matching persisted history. Session-only outcomes need no history key.
+    /// Использовать ту же каноническую программу для привязки к каталогу и для
+    /// сопоставления с сохранённой историей. Результатам сессии ключ истории не нужен.
     pub fn for_candidate(
         mut observation: Observation,
         id: &str,
@@ -570,21 +589,8 @@ impl Completion {
         }
         let model = super::plan_model::PlanModel::compact(text);
         let legacy = plan_key(text);
-        (observation.plan, observation.program) = if id == "00000000000000000000000000000000" {
-            super::canonical_plan_text(text).map_or((legacy, legacy), |program| {
-                (
-                    plan_key(&super::stable_plan_id(
-                        target.family,
-                        catalog_shape,
-                        &program,
-                    )),
-                    plan_key(&program),
-                )
-            })
-        } else {
-            (plan_key(id), canonical_program_key(text).unwrap_or(legacy))
-        };
-        observation.target = target_key(target);
+        (observation.plan, observation.program, observation.target) =
+            candidate_keys(id, text, target, catalog_shape);
         Self {
             observation: Some(observation),
             family: model.family,
@@ -600,6 +606,13 @@ impl Completion {
 
     pub fn with_recipe(mut self, recipe: Option<PlanParameters>) -> Self {
         self.recipe = recipe;
+        self
+    }
+
+    /// Многоразрезный дескриптор подтверждённого порядка. Хранится
+    /// параллельно строке истории и не меняет формат прежних `recipe_hint`.
+    pub fn with_multicut_recipe(mut self, recipe: Option<MultiCutOrder>) -> Self {
+        self.multicut = recipe;
         self
     }
 
@@ -642,6 +655,7 @@ impl Completion {
             outcomes.record(
                 observation,
                 self.recipe.take(),
+                self.multicut.take(),
                 self.family,
                 self.recipe_skip.take(),
                 self.legacy_program.take(),
@@ -709,6 +723,33 @@ pub fn target_key(target: &super::DiscoveryTarget) -> u64 {
     plan_key(&target.host) ^ plan_key(&target.endpoint).rotate_left(19)
 }
 
+/// Ключи строки истории для кандидата. Используются и при записи исхода,
+/// и при отдельном добавлении многоразрезного дескриптора к уже записанной
+/// строке.
+pub fn candidate_keys(
+    id: &str,
+    text: &str,
+    target: &super::DiscoveryTarget,
+    catalog_shape: u8,
+) -> (u64, u64, u64) {
+    let legacy = plan_key(text);
+    let (plan, program) = if id == "00000000000000000000000000000000" {
+        super::canonical_plan_text(text).map_or((legacy, legacy), |program| {
+            (
+                plan_key(&super::stable_plan_id(
+                    target.family,
+                    catalog_shape,
+                    &program,
+                )),
+                plan_key(&program),
+            )
+        })
+    } else {
+        (plan_key(id), canonical_program_key(text).unwrap_or(legacy))
+    };
+    (plan, program, target_key(target))
+}
+
 fn fresh(at: u64, now: u64) -> bool {
     at != 0 && at <= now && now - at <= MAX_AGE
 }
@@ -734,8 +775,8 @@ fn evidence_rank(entry: &Entry, now: u64) -> u32 {
 }
 
 impl Outcomes {
-    /// Terminal protocol results without a TCP ranking key. Supply a probe
-    /// count only when the verifier reports it.
+    /// Терминальные результаты протокола без ключа ранжирования TCP. Счётчик
+    /// проб передаётся только тогда, когда его сообщает верификатор.
     pub fn record_session(&mut self, family: PlanFamily, evidence: Evidence, probes: usize) {
         self.record_diagnostics(family, evidence, probes);
     }
@@ -769,6 +810,7 @@ impl Outcomes {
         &mut self,
         observation: Observation,
         recipe: Option<PlanParameters>,
+        multicut: Option<MultiCutOrder>,
         family: PlanFamily,
         recipe_skip: Option<RecipeSkip>,
         legacy_program: Option<u64>,
@@ -778,6 +820,13 @@ impl Outcomes {
         use ResultKind::{Application, Rejected};
         self.record_diagnostics(family, observation.evidence, observation.probes);
         let result = observation.evidence.result;
+        let has_multicut = multicut.is_some_and(|recipe| {
+            !recipe.is_empty()
+                && observation.evidence.transport_established
+                && observation
+                    .scope
+                    .is_some_and(|scope| recipes::compatible(scope))
+        });
         let d = &mut self.diagnostics;
         d.unknown_path = d
             .unknown_path
@@ -796,6 +845,9 @@ impl Outcomes {
                 return (!observation.evidence.transport_established
                     || !matches_recipe_model(recipe, family, plan_model))
                 .then_some(RecipeSkip::InvalidDescriptor);
+            }
+            if has_multicut {
+                return None;
             }
             Some(if family.supports_recipe() {
                 RecipeSkip::InvalidDescriptor
@@ -830,9 +882,12 @@ impl Outcomes {
                 eviction = (index, priority);
             }
         }
-        let mut entry = found
+        let fresh_found = found.filter(|&index| fresh(self.entries[index].recent(), now));
+        let previous_multicut = fresh_found
+            .map(|index| self.multicuts[index])
+            .unwrap_or(MultiCutOrder::EMPTY);
+        let mut entry = fresh_found
             .map(|index| self.entries[index])
-            .filter(|entry| fresh(entry.recent(), now))
             .unwrap_or(Entry {
                 scope,
                 plan: observation.plan,
@@ -864,6 +919,13 @@ impl Outcomes {
                         .get()
                         .is_none_or(|existing| existing.generated().is_some()))
         });
+        let multicut = multicut.filter(|recipe| {
+            observation.evidence.transport_established
+                && !recipe.is_empty()
+                && scope.shape != GREASE_HISTORY_SHAPE
+                && recipes::compatible(scope)
+        });
+        let mut stored_multicut = previous_multicut;
         if result == Application {
             if let Some(r) = recipe {
                 entry.recipe = Slot::valid(r);
@@ -881,11 +943,23 @@ impl Outcomes {
                     Slot::EMPTY
                 };
             }
-        } else if let Some(r) = recipe
-            && entry.recipe.confirmed() != Some(r)
+            if let Some(r) = multicut {
+                stored_multicut = r.with_veto(false);
+            } else if !previous_multicut.is_empty() && !fresh(entry.success_at, now) {
+                stored_multicut = if (entry.rejected_target != observation.target
+                    && fresh(entry.rejected_at, now))
+                    || entry.client_strike.is_some_and(|strike| strike.fresh(now))
+                {
+                    previous_multicut.with_veto(true)
+                } else {
+                    MultiCutOrder::EMPTY
+                };
+            }
+        } else if let Some(r) = multicut
+            && previous_multicut != r
         {
-            // This rejection must never borrow a prior unlabeled success.
-            entry.recipe = Slot::veto(r);
+            // Этот отказ не должен заимствовать прежний успех без дескриптора.
+            stored_multicut = r.with_veto(true);
         }
         match result {
             Application => {
@@ -917,10 +991,46 @@ impl Outcomes {
             self.entries.push(entry);
             self.entries.len() - 1
         };
+        self.multicuts[index] = stored_multicut;
         if self.update_plan_parameters(index) {
             self.diagnostics.recipe.evicted = self.diagnostics.recipe.evicted.saturating_add(1);
         }
         self.dirty = true;
+    }
+
+    /// Добавляет многоразрезный дескриптор к уже записанной строке истории.
+    /// Сам исход записывается прежним путём, поэтому успех и стоимость не
+    /// учитываются дважды.
+    pub fn attach_multicut_recipe(
+        &mut self,
+        scope: ProbeScope,
+        plan: u64,
+        program: u64,
+        recipe: MultiCutOrder,
+        rejected: bool,
+    ) -> bool {
+        if recipe.is_empty() || scope.shape == GREASE_HISTORY_SHAPE || !recipes::compatible(scope) {
+            return false;
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.scope == scope && entry.plan == plan && entry.program == program
+        }) else {
+            return false;
+        };
+        // Отказ по одной цели не запрещает тот же дескриптор для другой цели:
+        // цель уже записана в `rejected_target` строки истории.
+        if rejected
+            && !self.multicuts[index].is_empty()
+            && self.multicuts[index].with_veto(false) == recipe.with_veto(false)
+        {
+            return false;
+        }
+        self.multicuts[index] = recipe.with_veto(rejected);
+        if self.update_plan_parameters(index) {
+            self.diagnostics.recipe.evicted = self.diagnostics.recipe.evicted.saturating_add(1);
+        }
+        self.dirty = true;
+        true
     }
 
     pub fn ranking(&self, scope: ProbeScope, target: u64, now: u64) -> Ranking {
@@ -998,6 +1108,8 @@ fn matches_recipe_model(recipe: PlanParameters, family: PlanFamily, tag: u16) ->
 /// прежний массив с целочисленными оценками.
 struct Snapshot<'a> {
     entries: &'a [Entry],
+    multicuts: &'a [MultiCutOrder],
+    include_multicut: bool,
     models: Option<String>,
     cost_fractions: Option<String>,
     generated: Option<String>,
@@ -1006,10 +1118,17 @@ struct Snapshot<'a> {
 }
 
 impl<'a> Snapshot<'a> {
+    #[cfg(test)]
     fn new(entries: &'a [Entry]) -> Self {
+        Self::with_multicuts(entries, &[])
+    }
+
+    fn with_multicuts(entries: &'a [Entry], multicuts: &'a [MultiCutOrder]) -> Self {
         let [generated, measured_overlap, grease] = encode_generated(entries);
         Self {
             entries,
+            multicuts,
+            include_multicut: true,
             models: encode_models(entries),
             cost_fractions: encode_cost_fractions(entries),
             generated,
@@ -1030,13 +1149,19 @@ impl<'a> Snapshot<'a> {
             (result, limit_reached)
         };
 
-        let (result, limit_reached) = write(&self);
+        let (mut result, mut limit_reached) = write(&self);
         // При заполненном файле приоритет имеют строки истории и целые оценки.
         if limit_reached && self.cost_fractions.take().is_some() {
-            write(&self).0
-        } else {
-            result
+            (result, limit_reached) = write(&self);
         }
+        // Многоразрезные подсказки — восстановимые данные. Если даже после
+        // удаления дробных оценок снимок не помещается, снимаем их, а не
+        // отказываемся загружать историю.
+        if limit_reached && self.include_multicut {
+            self.include_multicut = false;
+            result = write(&self).0;
+        }
+        result
     }
 }
 
@@ -1045,20 +1170,29 @@ impl Serialize for Snapshot<'_> {
         use serde::ser::SerializeSeq;
         let mut sequence = serializer.serialize_seq(Some(self.entries.len()))?;
         for (index, entry) in self.entries.iter().enumerate() {
-            if index == 0
+            let r2v = self
+                .multicuts
+                .get(index)
+                .filter(|recipe| !recipe.is_empty() && self.include_multicut);
+            let metadata = index == 0
                 && (self.models.is_some()
                     || self.cost_fractions.is_some()
                     || self.generated.is_some()
                     || self.measured_overlap.is_some()
-                    || self.grease.is_some())
-            {
+                    || self.grease.is_some());
+            if metadata || r2v.is_some() {
                 sequence.serialize_element(&SnapshotEntry {
                     entry,
-                    pm: self.models.as_deref(),
-                    cf: self.cost_fractions.as_deref(),
-                    gr: self.generated.as_deref(),
-                    mo: self.measured_overlap.as_deref(),
-                    gg: self.grease.as_deref(),
+                    pm: (index == 0).then_some(self.models.as_deref()).flatten(),
+                    cf: (index == 0)
+                        .then_some(self.cost_fractions.as_deref())
+                        .flatten(),
+                    gr: (index == 0).then_some(self.generated.as_deref()).flatten(),
+                    mo: (index == 0)
+                        .then_some(self.measured_overlap.as_deref())
+                        .flatten(),
+                    gg: (index == 0).then_some(self.grease.as_deref()).flatten(),
+                    r2v,
                 })?;
             } else {
                 sequence.serialize_element(entry)?;
@@ -1082,6 +1216,8 @@ struct SnapshotEntry<'a> {
     mo: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gg: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    r2v: Option<&'a MultiCutOrder>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1251,14 +1387,27 @@ fn apply_cost_fractions(entries: &mut [Entry], encoded: &str) {
 }
 
 /// Ограничивает число строк при чтении, включая повреждённые снимки.
+#[cfg(test)]
 fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
+    decode_snapshot_with_multicuts(bytes).map(|(entries, _, invalid)| (entries, invalid))
+}
+
+fn decode_snapshot_with_multicuts(
+    bytes: &[u8],
+) -> serde_json::Result<(Vec<Entry>, Vec<MultiCutOrder>, bool)> {
     use serde::Deserializer;
     use serde::de::{Error, SeqAccess, Visitor};
+
+    #[derive(Default, Deserialize)]
+    struct WireR2v {
+        #[serde(default, rename = "r2v")]
+        r2v: MultiCutOrder,
+    }
 
     struct Entries;
 
     impl<'de> Visitor<'de> for Entries {
-        type Value = (Vec<Entry>, bool);
+        type Value = (Vec<Entry>, Vec<MultiCutOrder>, bool);
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(formatter, "at most {CAPACITY} Discovery outcomes")
@@ -1267,17 +1416,21 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             use serde_json::value::RawValue;
             let mut entries = Vec::new();
+            let mut multicuts = Vec::new();
             let mut metadata = WireMetadata::default();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 if entries.len() == CAPACITY {
                     return Err(A::Error::invalid_length(CAPACITY + 1, &self));
                 }
                 let entry: Entry = serde_json::from_str(raw.get()).map_err(A::Error::custom)?;
+                let r2v: WireR2v = serde_json::from_str(raw.get()).unwrap_or_default();
                 if entries.is_empty() {
                     metadata = serde_json::from_str(raw.get()).unwrap_or_default();
                     entries.reserve_exact(CAPACITY);
+                    multicuts.reserve_exact(CAPACITY);
                 }
                 entries.push(entry);
+                multicuts.push(r2v.r2v);
             }
             if let Some(raw) = metadata.pm
                 && let Ok(models) = serde_json::from_str::<String>(raw.get())
@@ -1300,7 +1453,7 @@ fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<(Vec<Entry>, bool)> {
             {
                 apply_cost_fractions(&mut entries, &fractions);
             }
-            Ok((entries, invalid_generated))
+            Ok((entries, multicuts, invalid_generated))
         }
     }
 
@@ -1337,7 +1490,7 @@ impl Persistence {
                 if bytes.len() as u64 > MAX_FILE_BYTES {
                     return Err("снимок опыта превышает допустимый размер".into());
                 }
-                decode_snapshot(&bytes)
+                decode_snapshot_with_multicuts(&bytes)
                     .map(Some)
                     .map_err(|error| error.to_string())
             })(),
@@ -1345,7 +1498,7 @@ impl Persistence {
             Err(error) => Err(error.to_string()),
         };
         let load_error = match snapshot {
-            Ok(Some((mut entries, invalid_generated))) => {
+            Ok(Some((mut entries, mut multicuts, invalid_generated))) => {
                 // При неоднозначном запрете не восстанавливаем положительные подсказки.
                 let invalid = entries
                     .iter()
@@ -1356,36 +1509,74 @@ impl Persistence {
                             })
                     })
                     .count();
-                let excess =
-                    entries.iter().filter(|e| e.recipe.get().is_some()).count() > recipes::LIMIT;
+                let invalid_multicut = entries
+                    .iter()
+                    .zip(&multicuts)
+                    .filter(|(entry, recipe)| {
+                        !recipe.is_empty()
+                            && (entry.scope.shape == GREASE_HISTORY_SHAPE
+                                || !recipes::compatible(entry.scope))
+                    })
+                    .count();
+                let excess = entries
+                    .iter()
+                    .zip(&multicuts)
+                    .filter(|(entry, recipe)| entry.recipe.get().is_some() || !recipe.is_empty())
+                    .count()
+                    > recipes::LIMIT;
                 outcomes.diagnostics.recipe.invalid_descriptors =
-                    invalid as u32 + u32::from(invalid_generated);
+                    invalid as u32 + invalid_multicut as u32 + u32::from(invalid_generated);
                 outcomes.diagnostics.recipe.excess_snapshots = u32::from(excess);
-                entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.recent()));
+                // Сортировка истории и параллельного массива подсказок должна
+                // быть одинаковой, иначе рецепт переедет на чужую строку.
+                let mut order: Vec<usize> = (0..entries.len()).collect();
+                order.sort_unstable_by_key(|&index| std::cmp::Reverse(entries[index].recent()));
+                let sorted_entries: Vec<_> = order.iter().map(|&index| entries[index]).collect();
+                let sorted_multicuts: Vec<_> =
+                    order.iter().map(|&index| multicuts[index]).collect();
+                entries = sorted_entries;
+                multicuts = sorted_multicuts;
                 let mut kept = 0;
                 let mut ambiguous = false;
                 for i in 0..entries.len() {
                     let e = &entries[i];
                     if let Some(other) = entries[..kept]
                         .iter()
-                        .find(|v| (v.scope, v.plan, v.program) == (e.scope, e.plan, e.program))
+                        .zip(&multicuts[..kept])
+                        .find(|(v, _)| (v.scope, v.plan, v.program) == (e.scope, e.plan, e.program))
                     {
-                        ambiguous |= !e.recipe.empty() || !other.recipe.empty();
+                        ambiguous |= !e.recipe.empty()
+                            || !other.0.recipe.empty()
+                            || !multicuts[i].is_empty()
+                            || !other.1.is_empty();
                     } else {
                         entries.swap(kept, i);
+                        multicuts.swap(kept, i);
                         kept += 1;
                     }
                 }
                 let duplicates = entries.len() - kept;
                 entries.truncate(kept);
+                multicuts.truncate(kept);
                 outcomes.diagnostics.recipe.duplicate_snapshots = u32::from(ambiguous);
-                if invalid != 0 || excess || ambiguous {
+                if invalid != 0 || invalid_multicut != 0 || excess || ambiguous {
                     for e in &mut entries {
                         e.recipe = Slot::EMPTY;
                     }
+                    for recipe in &mut multicuts {
+                        *recipe = MultiCutOrder::EMPTY;
+                    }
                 }
-                outcomes.dirty = duplicates != 0 || invalid != 0 || invalid_generated || excess;
+                outcomes.dirty = duplicates != 0
+                    || invalid != 0
+                    || invalid_multicut != 0
+                    || invalid_generated
+                    || excess;
                 outcomes.entries = entries;
+                outcomes.multicuts = [MultiCutOrder::EMPTY; CAPACITY];
+                for (slot, recipe) in outcomes.multicuts.iter_mut().zip(multicuts) {
+                    *slot = recipe;
+                }
                 outcomes.rebuild_recipe_index();
                 None
             }
@@ -1434,21 +1625,29 @@ impl Persistence {
                 )));
             }
             let previous_len = outcomes.entries.len();
-            outcomes.entries.retain(|entry| {
+            let mut kept_entries = Vec::with_capacity(previous_len);
+            let mut kept_multicuts = [MultiCutOrder::EMPTY; CAPACITY];
+            for (index, entry) in outcomes.entries.iter().enumerate() {
                 let recent = entry.recent();
-                recent != 0 && wall.saturating_sub(recent) <= MAX_AGE
-            });
-            let removed = outcomes.entries.len() != previous_len;
+                if recent != 0 && wall.saturating_sub(recent) <= MAX_AGE {
+                    kept_multicuts[kept_entries.len()] = outcomes.multicuts[index];
+                    kept_entries.push(*entry);
+                }
+            }
+            let removed = kept_entries.len() != previous_len;
             if removed {
+                outcomes.entries = kept_entries;
+                outcomes.multicuts = kept_multicuts;
                 outcomes.rebuild_recipe_index();
             }
             if !removed && !outcomes.dirty {
                 return Ok(());
             }
             outcomes.dirty = false;
-            outcomes.entries.clone()
+            (outcomes.entries.clone(), outcomes.multicuts)
         };
-        let result = Snapshot::new(&entries).persist(&self.path);
+        let (entries, multicuts) = entries;
+        let result = Snapshot::with_multicuts(&entries, &multicuts).persist(&self.path);
         let mut outcomes = outcomes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2245,5 +2444,211 @@ mod tests {
             OwnFirstBatches::with_experience(&equal, &target, false, None, &[], &[], Some(&single))
                 .first_reordered
         );
+    }
+
+    fn multicut() -> MultiCutOrder {
+        MultiCutOrder::new(120, &[(1, 2), (2, -1)], &[2, 1, 3]).unwrap()
+    }
+
+    #[test]
+    fn multicut_selector_honors_scope_freshness_veto_and_target_rejection() {
+        let recipe = multicut();
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application))
+            .with_multicut_recipe(Some(recipe))
+            .commit(&mut outcomes, 100);
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 1, 100),
+            Ok(recipe)
+        );
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(
+                Some(ProbeScope {
+                    path: [8; 16],
+                    ..SCOPE
+                }),
+                1,
+                100
+            ),
+            Err(RecipeRejection::IncompatibleScope)
+        );
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 1, 100 + MAX_AGE + 1),
+            Err(RecipeRejection::NoFreshSuccess)
+        );
+
+        // Отказ по цели снимает предпочтение только для этой цели.
+        Completion::new(Observation {
+            evidence: Evidence::new(ResultKind::Rejected, true, true),
+            ..observation(ResultKind::Application)
+        })
+        .with_multicut_recipe(Some(recipe))
+        .commit(&mut outcomes, 101);
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 1, 101),
+            Err(RecipeRejection::NegativeEvidence)
+        );
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 2, 101),
+            Ok(recipe)
+        );
+
+        // Явный запрет другого дескриптора не должен оставлять прежний.
+        let other = MultiCutOrder::new(0, &[(1, 3)], &[1, 2]).unwrap();
+        Completion::new(Observation {
+            evidence: Evidence::new(ResultKind::Rejected, true, true),
+            ..observation(ResultKind::Application)
+        })
+        .with_multicut_recipe(Some(other))
+        .commit(&mut outcomes, 102);
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 2, 102),
+            Err(RecipeRejection::NoFreshSuccess)
+        );
+    }
+
+    #[test]
+    fn multicut_selector_applies_materializer_and_reports_inapplicable() {
+        let recipe = multicut();
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application))
+            .with_multicut_recipe(Some(recipe))
+            .commit(&mut outcomes, 100);
+        assert_eq!(
+            outcomes.preferred_multicut_recipe_with(Some(SCOPE), 1, 100, |selected| {
+                (selected == recipe).then_some("plan")
+            }),
+            Ok((recipe, "plan"))
+        );
+        assert_eq!(
+            outcomes.preferred_multicut_recipe_with(Some(SCOPE), 1, 100, |_| None::<()>),
+            Err(RecipeRejection::Inapplicable)
+        );
+    }
+
+    #[test]
+    fn attaching_multicut_to_an_existing_row_does_not_double_count_success() {
+        let mut outcomes = Outcomes::default();
+        let observation = observation(ResultKind::Application);
+        Completion::new(observation).commit(&mut outcomes, 100);
+        let recipe = multicut();
+        assert!(outcomes.attach_multicut_recipe(
+            SCOPE,
+            observation.plan,
+            observation.program,
+            recipe,
+            false
+        ));
+        assert_eq!(outcomes.entries[0].successes, 1);
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 1, 100),
+            Ok(recipe)
+        );
+        let other = MultiCutOrder::new(0, &[(1, 3)], &[1, 2]).unwrap();
+        assert!(outcomes.attach_multicut_recipe(
+            SCOPE,
+            observation.plan,
+            observation.program,
+            other,
+            true
+        ));
+        assert_eq!(
+            outcomes.preferred_multicut_recipe(Some(SCOPE), 1, 100),
+            Err(RecipeRejection::NoFreshSuccess)
+        );
+    }
+
+    #[test]
+    fn multicut_recipe_survives_snapshot_and_old_readers_ignore_r2v() {
+        let recipe = multicut();
+        let mut outcomes = Outcomes::default();
+        Completion::new(observation(ResultKind::Application))
+            .with_multicut_recipe(Some(recipe))
+            .commit(&mut outcomes, 100);
+        let bytes = serde_json::to_vec(&Snapshot::with_multicuts(
+            &outcomes.entries,
+            &outcomes.multicuts,
+        ))
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value[0].get("r2v").is_some());
+        let (entries, multicuts, invalid) = decode_snapshot_with_multicuts(&bytes).unwrap();
+        assert_eq!((entries.len(), invalid), (1, false));
+        assert_eq!(multicuts[0], recipe);
+
+        // Прежний читатель не знает `r2v`, но строка истории загружается.
+        assert_eq!(decode_snapshot(&bytes).unwrap().0.len(), 1);
+
+        let mut without = value.clone();
+        without[0].as_object_mut().unwrap().remove("r2v");
+        let without = serde_json::to_vec(&without).unwrap();
+        let (entries, multicuts, invalid) = decode_snapshot_with_multicuts(&without).unwrap();
+        assert_eq!((entries.len(), invalid), (1, false));
+        assert!(multicuts[0].is_empty());
+        let restored = Outcomes {
+            entries,
+            multicuts: {
+                let mut array = [MultiCutOrder::EMPTY; CAPACITY];
+                array[0] = multicuts[0];
+                array
+            },
+            ..Outcomes::default()
+        };
+        assert!(!restored.has_multicut_recipes());
+
+        let mut damaged = value;
+        damaged[0]["r2v"] = serde_json::json!({"bad": true});
+        let (_, multicuts, invalid) =
+            decode_snapshot_with_multicuts(&serde_json::to_vec(&damaged).unwrap()).unwrap();
+        assert!(!invalid);
+        assert!(multicuts[0].is_empty());
+    }
+
+    #[test]
+    fn oversized_multicut_snapshot_drops_r2v_instead_of_history() {
+        let dir =
+            std::env::temp_dir().join(format!("r2o-outcomes-multicut-size-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("outcomes.json");
+        let scope = ProbeScope {
+            path: [255; 16],
+            ..SCOPE
+        };
+        let mut outcomes = Outcomes::default();
+        for plan in 1..=CAPACITY as u64 {
+            Completion::new(Observation {
+                scope: Some(scope),
+                plan,
+                program: plan,
+                ..observation(ResultKind::Application)
+            })
+            .commit(&mut outcomes, plan);
+        }
+        // Насыщенные числовые поля приближают снимок к пределу 24 КиБ,
+        // чтобы проверить именно вытеснение `r2v`, а не отказ записи.
+        for (index, entry) in outcomes.entries.iter_mut().enumerate() {
+            let saturated = u64::MAX - index as u64;
+            entry.plan = saturated;
+            entry.program = saturated;
+            entry.successes = u16::MAX;
+            entry.success_at = saturated;
+            entry.average_ms = u16::MAX;
+            entry.average_probes = u8::MAX;
+            entry.rejected_at = saturated;
+            entry.rejected_target = saturated;
+        }
+        let multicuts = [multicut(); CAPACITY];
+        Snapshot::with_multicuts(&outcomes.entries, &multicuts)
+            .persist(&path)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() as u64 <= MAX_FILE_BYTES);
+        assert!(!String::from_utf8_lossy(&bytes).contains("\"r2v\""));
+        let (entries, restored, invalid) = decode_snapshot_with_multicuts(&bytes).unwrap();
+        assert_eq!(entries.len(), CAPACITY);
+        assert!(restored.iter().all(|recipe| recipe.is_empty()));
+        assert!(!invalid);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

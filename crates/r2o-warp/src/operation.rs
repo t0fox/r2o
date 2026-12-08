@@ -11,14 +11,6 @@ use std::time::{Duration, Instant};
 
 const ACTIVE: &str = "operation.json";
 const STOP: &str = "stop.request";
-pub(crate) const CONNECT_REQUEST: &str = "connect-request.json";
-
-pub(crate) fn forget_connection(dir: &Path) -> io::Result<()> {
-    match state::remove(&dir.join(CONNECT_REQUEST)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
 
 #[derive(Serialize)]
 pub(crate) struct Operation {
@@ -106,24 +98,17 @@ pub(crate) fn status(dir: &Path) -> Value {
     })
 }
 
-pub(crate) fn stop(dir: &Path, keep_connection: bool) -> io::Result<()> {
+pub(crate) fn stop(dir: &Path) -> io::Result<()> {
     match dir.symlink_metadata() {
         Ok(_) => state::prepare(dir)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
-    }
-    if !keep_connection {
-        forget_connection(dir)?;
     }
     let deadline = Instant::now() + Duration::from_secs(22);
     let mut signalled = false;
     loop {
         match state::lock(dir) {
             Ok(_lock) => {
-                if !keep_connection {
-                    // Запуск мог подтвердить туннель, пока stop ждал блокировку.
-                    forget_connection(dir)?;
-                }
                 let active = dir.join(ACTIVE);
                 #[cfg(target_os = "linux")]
                 if state::read(&active, 2048)

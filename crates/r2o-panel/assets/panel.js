@@ -4,7 +4,9 @@
   "use strict";
 
   var POLL_MS = 2000;
-  var SEARCH_RESULT_MS = 5000;
+  /* Итог поиска — тоже результат: держим его в «Живых поисках» две минуты,
+     чтобы карточка не исчезала через пять секунд после завершения. */
+  var SEARCH_RESULT_MS = 120000;
   var IDLE_POLL_MS = 6000;
   var UPDATE_IDLE_POLL_MS = 60000;
   var STALE_MS = 9000;
@@ -95,6 +97,9 @@
        карточку без дорожки: узнаём этап по ключевому слову. */
     var text = str(phase).toLowerCase();
     var rules = [
+      /* Отрицание важнее слова «подтверждено»: «установка плана не
+         подтверждена» — это провал проверки, а не пройденный этап. */
+      [/не подтвержд|не подтвердил|не удалось|недоступ|таймаут|истёк срок|обрыв|закрыт/, 5],
       [/подтвержд/, 6],
       [/провер/, 5],
       [/свойств/, 3],
@@ -3840,8 +3845,12 @@
 
     var savedResult = s.outcome === "saved", partialResult = s.outcome === "partial", failedResult = s.outcome === "closed";
     var verifiedLevel = s.verified ? num(s.verify_level) : null;
+    /* Прямой отказ TCP — это недоступный узел, а не неудачный обход:
+       план не мог проявиться, если соединение вообще не установилось. */
+    var unreachable = failedResult && /i\/o timeout|timed out|истёк срок соединения|не удалось подключить|не установили TCP/i.test(
+      str(s.last_result) + " " + str(s.application));
     var phaseText = savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
-      partialResult ? "Проверено частично" : failedResult ? "Обход не подтверждён" :
+      partialResult ? "Проверено частично" : failedResult ? (unreachable ? "Узел не отвечает" : "Обход не подтверждён") :
       phase === "проверяем рецепт синтеза" ? "Проверяем план по сохранённым параметрам" :
       phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
     if (p.phase.textContent !== phaseText) {
@@ -3867,6 +3876,7 @@
     var findings = [
       ["Применение", exactApplied ? "Применён для проверки" :
         s.probe_applied === false && (s.completed_at || candidate || application) ? "Не подтверждено" : ""],
+      ["Прямое подключение", unreachable ? "не установилось" : ""],
       ["Результат проверки", reportedResult || checked[verifiedLevel]],
       ["Состояние пробы", application === reportedResult ? "" : application],
       ["Подробности зонда", reportedResult || lastResult === application ? "" : lastResult]
@@ -3921,7 +3931,9 @@
     if (savedResult) tr = { steps: TRACK, at: TRACK.length - 1, voice: false };
     if (partialResult) tr = { steps: TRACK, at: TRACK.length - 2, voice: false };
     if (failedResult && (!tr || /^подбор заверш/i.test(phase) || (tr.steps === TRACK && tr.at === TRACK.length - 1))) {
-      tr = p.lastTrack || null;
+      /* Провал не должен выглядеть как дойденное «Подтверждено»: без
+         сохранённого этапа показываем последнюю реальную проверку. */
+      tr = p.lastTrack || { steps: TRACK, at: 5, voice: false };
     }
     p.lastTrack = tr;
     var stageKey = tr ? (tr.voice ? "voice" : String(tr.at)) : "idle";

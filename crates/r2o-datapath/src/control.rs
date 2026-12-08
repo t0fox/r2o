@@ -1050,11 +1050,8 @@ impl NamePlans {
                 fallback_shape
                     .and_then(|fallback| self.find_in_domain(sni, view.family, fallback, 6))
             })
-            .or_else(|| self.find_addr_fallback(view.dst, Some(sni), view.family, shape, 6))
-            .or_else(|| self.find_addr_fallback(view.dst, Some(sni), view.family, bridge_shape, 6))
-            .or_else(|| self.find_addr_shape_fits(view.dst, shape))
             .or_else(|| {
-                if !self.has_tcp_order || !tcp_order_shape(shape) {
+                if !self.has_tcp_order {
                     return None;
                 }
                 let host = control::tcp_order_plan_key(
@@ -1062,7 +1059,18 @@ impl NamePlans {
                     sni,
                 )?;
                 self.find_exact(host.as_bytes(), view.family, shape)
-            });
+                    .or_else(|| {
+                        self.plans.iter().find_map(|(key, entry)| {
+                            (key.host == host
+                                && key.family == view.family
+                                && entry.plan.scoped_tls_target().is_some())
+                            .then_some(&entry.plan)
+                        })
+                    })
+            })
+            .or_else(|| self.find_addr_fallback(view.dst, Some(sni), view.family, shape, 6))
+            .or_else(|| self.find_addr_fallback(view.dst, Some(sni), view.family, bridge_shape, 6))
+            .or_else(|| self.find_addr_shape_fits(view.dst, shape));
         if let Some(plan) = plan {
             return Some(plan);
         }
@@ -1770,7 +1778,13 @@ impl NamePlans {
         };
         let plan = match Plan::parse_wire(&body[fields_end..]) {
             Ok(plan) => plan,
-            Err(_) => return (false, control::ACK_BAD_PLAN),
+            Err(error) => {
+                eprintln!(
+                    "r2o-datapath: SET_NAME отклонён: разбор плана для {:?} shape={shape} family={family}: {error}",
+                    String::from_utf8_lossy(name)
+                );
+                return (false, control::ACK_BAD_PLAN);
+            }
         };
         let scoped = control::tcp_order_plan_endpoint(name);
         match (scoped, plan.scoped_tls_target()) {
@@ -1783,7 +1797,15 @@ impl NamePlans {
                     && (plan.tls_record_split.is_none() || self.tls_record_available)
                     && control::tcp_order_plan_key(endpoint, host.as_bytes()).as_deref()
                         == Some(key.host.as_str()) => {}
-            _ => return (false, control::ACK_BAD_PLAN),
+            _ => {
+                eprintln!(
+                    "r2o-datapath: SET_NAME отклонён: область плана для {:?} shape={shape} family={family} scoped={scoped:?} plan={:?} tls_record_available={}",
+                    String::from_utf8_lossy(name),
+                    plan.scoped_tls_target(),
+                    self.tls_record_available
+                );
+                return (false, control::ACK_BAD_PLAN);
+            }
         }
         let compatible = match shape {
             SHAPE_HTTP => plan.transport == 6 && plan.proto == PROTO_HTTP,
@@ -1796,6 +1818,14 @@ impl NamePlans {
             _ => false,
         };
         if !compatible || !self.r2o_plan_valid(&plan) {
+            eprintln!(
+                "r2o-datapath: SET_NAME отклонён: план для {:?} shape={shape} family={family} compatible={compatible} proto={} transport={} max_emit={} send_maxlen={}",
+                String::from_utf8_lossy(name),
+                plan.proto,
+                plan.transport,
+                plan.max_emit(),
+                self.send_maxlen
+            );
             return (false, control::ACK_BAD_PLAN);
         }
         if dns_scope {
@@ -3722,8 +3752,12 @@ fn canonical_plan_name(bytes: &[u8], shape: u8) -> Option<String> {
 }
 
 fn tcp_order_shape(shape: u8) -> bool {
-    is_tcp_context_shape(shape)
-        && matches!(r2o_link_shape_tcp_base(shape), SHAPE_MODERN | SHAPE_LEGACY)
+    shape == SHAPE_ECH_TCP
+        || (is_tcp_context_shape(shape)
+            && matches!(
+                r2o_link_shape_tcp_base(shape),
+                SHAPE_MODERN | SHAPE_LEGACY | SHAPE_ECH_TCP
+            ))
 }
 
 fn dns_bound_name(name: &[u8], family: u8, shape: u8) -> Option<String> {

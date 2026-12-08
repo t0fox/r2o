@@ -1,4 +1,7 @@
-use r2o_core::plan::{EmitKind, OriginalFate, PLAN_MAGIC, POISON_TS_UP, PacketInput, Plan};
+use r2o_core::plan::{
+    EmitKind, OriginalFate, PLAN_MAGIC, POISON_TS_UP, PacketInput, Plan, TCP_ORDER_EXEC,
+    TcpOrder, WIRE_TCP_TEMPLATE,
+};
 
 #[test]
 fn no_action_plan_passes_original_and_fake_only_plan_keeps_original() {
@@ -649,6 +652,100 @@ fn max_emit_counts_udp_tcp_options_seq_overlay_and_udplen() {
     ))
     .unwrap();
     assert_eq!(plain_udplen.max_emit(), 20 + 8 + 1 + 100);
+}
+
+#[test]
+fn tcp_order_recipe_recomputes_sni_cuts_for_different_hello_layouts() {
+    let host = "www.iana.org";
+    let order = TcpOrder {
+        segments: vec![1, 3, 2],
+        endpoint: "198.51.100.1:443".parse().unwrap(),
+        host: host.into(),
+    };
+    let plan = Plan::parse(&plan(
+        TCP_ORDER_EXEC,
+        8,
+        &[
+            tlv(0x0002, &[6, 1]),
+            tlv(0x0103, &[0]),
+            tlv(0x010a, &[]),
+            tlv(0x0108, &1400_u32.to_be_bytes()),
+            tlv(0x0109, &[WIRE_TCP_TEMPLATE]),
+            tlv(0x0113, &order.record()),
+            tlv(0x0100, &[0, 1, 0, 0]),
+            tlv(0x0100, &[0, 2, 0, 0]),
+        ],
+    ))
+    .unwrap();
+
+    for padding in [0_usize, 96] {
+        let hello = recipe_client_hello(host, padding);
+        let sni = r2o_core::tls::complete_sni(&hello).unwrap();
+        let mut input = PacketInput::new(&hello, 1000);
+        input.have_sni = true;
+        input.sni_off = sni.start;
+        input.sni_len = sni.len();
+        input.is_tls13 = true;
+        input.tcp_flags = Some(0x18);
+        let actions = plan.apply(&input).unwrap();
+        assert_eq!(actions.fate, OriginalFate::Drop);
+        assert_eq!(actions.emits.len(), 3, "padding={padding}");
+        assert_eq!(actions.emits[0].seq, 1000);
+        assert_eq!(actions.emits[0].bytes.len(), sni.start);
+        assert_eq!(actions.emits[1].seq, 1000 + sni.end as u32);
+        assert_eq!(actions.emits[1].bytes.len(), hello.len() - sni.end);
+        assert_eq!(actions.emits[2].seq, 1000 + sni.start as u32);
+        assert_eq!(actions.emits[2].bytes, hello[sni.clone()]);
+
+        let mut parts = actions
+            .emits
+            .iter()
+            .map(|emit| (emit.seq, emit.bytes.clone()))
+            .collect::<Vec<_>>();
+        parts.sort_by_key(|(seq, _)| *seq);
+        let joined = parts
+            .into_iter()
+            .flat_map(|(_, bytes)| bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(joined, hello, "padding={padding}");
+    }
+}
+
+fn recipe_client_hello(host: &str, padding: usize) -> Vec<u8> {
+    let mut extensions = Vec::new();
+    if padding != 0 {
+        let mut pad = vec![0x00, 0x15];
+        pad.extend_from_slice(&(padding as u16).to_be_bytes());
+        pad.extend(std::iter::repeat_n(0_u8, padding));
+        extensions.extend_from_slice(&pad);
+    }
+    let mut name = Vec::with_capacity(host.len() + 5);
+    name.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+    name.push(0);
+    name.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    name.extend_from_slice(host.as_bytes());
+    extensions.extend_from_slice(&0_u16.to_be_bytes());
+    extensions.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&name);
+    // Расширение после SNI делает конец имени отличимым от конца записи,
+    // как в браузерном ClientHello.
+    extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x22; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0, 2, 0x13, 0x01]);
+    body.extend_from_slice(&[1, 0]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let mut handshake = vec![1];
+    handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x03];
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
 }
 
 fn tlv(kind: u16, value: &[u8]) -> Vec<u8> {
