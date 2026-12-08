@@ -10402,6 +10402,13 @@ fn r2o_early_tcp_candidate(
             if !exact_name && !exact_addr && !sibling {
                 continue;
             }
+            // Точная привязка уже имеет быстрый путь S4/ClientHello. Полная
+            // HTTPS-проба перед SYN для неё только добавляет задержку
+            // быстрым origin-ам (Discord) и лишнюю нагрузку. Preflight нужен
+            // для sibling/role-переноса, где иначе была бы полная проверка.
+            if exact_name || exact_addr {
+                continue;
+            }
             let Some(plan) = record
                 .plans
                 .iter()
