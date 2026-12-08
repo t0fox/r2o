@@ -273,16 +273,6 @@ impl MetaNetwork for DirectMetaNetwork {
                             }
                             protected = Some(answers);
                         }
-                        // Сохранённый адрес полезен при отказе DNS, но всё равно
-                        // должен подтвердить сертификат исходного сервиса.
-                        for (address, _) in &addresses {
-                            if is_meta_ip(&self.prefixes, *address)
-                                && self.verify(&host, *address).await
-                            {
-                                return Some((host, addresses));
-                            }
-                        }
-                        addresses.clear();
                         let ips: Vec<_> = replies
                             .iter()
                             .flat_map(|(_, answer)| &answer.addresses)
@@ -326,6 +316,21 @@ impl MetaNetwork for DirectMetaNetwork {
                             for (ip, source) in &addresses {
                                 candidates.insert((host.clone(), *ip), (*source).into());
                             }
+                        }
+                        // Сохранённый адрес полезен при отказе DNS, но всё равно
+                        // должен подтвердить сертификат исходного сервиса.
+                        let mut saved_verified = false;
+                        for (address, source) in &addresses {
+                            if *source == "сохранённый адрес"
+                                && is_meta_ip(&self.prefixes, *address)
+                                && self.verify(&host, *address).await
+                            {
+                                saved_verified = true;
+                                break;
+                            }
+                        }
+                        if saved_verified {
+                            return Some((host, addresses));
                         }
                         for (address, source) in &addresses {
                             if *source == "системный DNS" && self.verify(&host, *address).await
