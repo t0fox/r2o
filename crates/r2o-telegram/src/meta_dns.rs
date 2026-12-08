@@ -301,12 +301,15 @@ impl MetaNetwork for DirectMetaNetwork {
                             crate::cf_proxy_doh::is_usable_edge_ip(ip)
                                 && is_meta_ip(&self.prefixes, *ip)
                         }) {
-                            if !addresses.iter().any(|(known, _)| *known == ip)
-                                && addresses
-                                    .iter()
-                                    .filter(|(known, _)| known.is_ipv6() == ip.is_ipv6())
-                                    .count()
-                                    < MAX_PROBE_CANDIDATES
+                            if let Some((_, source)) =
+                                addresses.iter_mut().find(|(known, _)| *known == ip)
+                            {
+                                *source = "системный DNS";
+                            } else if addresses
+                                .iter()
+                                .filter(|(known, _)| known.is_ipv6() == ip.is_ipv6())
+                                .count()
+                                < MAX_PROBE_CANDIDATES
                             {
                                 addresses.push((ip, "системный DNS"));
                             }
@@ -332,11 +335,16 @@ impl MetaNetwork for DirectMetaNetwork {
                         if saved_verified {
                             return Some((host, addresses));
                         }
+                        let mut fresh_verified = false;
                         for (address, source) in &addresses {
                             if *source == "системный DNS" && self.verify(&host, *address).await
                             {
-                                return Some((host, addresses));
+                                fresh_verified = true;
+                                break;
                             }
+                        }
+                        if fresh_verified {
+                            return Some((host, addresses));
                         }
                         addresses.clear();
                         if let Some(tls) = tls {
