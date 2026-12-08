@@ -9464,7 +9464,7 @@ fn r2o_late_rx_is_covered_by_catalog(
 }
 
 #[cfg(unix)]
-const R2O_FAMILY_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+const R2O_FAMILY_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(unix)]
 const R2O_FAMILY_RECOVERY_WORKERS: usize = 2;
 #[cfg(unix)]
@@ -15217,7 +15217,7 @@ const R2O_DISCOVERY_TASK_REST: std::time::Duration = std::time::Duration::from_s
 // Бюджет одной задачи. Одна цель не должна держать общую очередь десять
 // минут: приоритетные пробы дают результат меньше чем за минуту, а
 // остаток лучше повторить отдельной задачей.
-const R2O_DISCOVERY_TASK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(240);
+const R2O_DISCOVERY_TASK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(unix)]
 fn r2o_discovery_trial_time_available(elapsed: std::time::Duration) -> bool {
     r2o_controller::quic_replay::r2o_quic_budget_left_elapsed(elapsed, R2O_DISCOVERY_TASK_LIFETIME)
@@ -15298,10 +15298,10 @@ fn r2o_discovery_late_trigger(signal_code: Option<u8>) -> bool {
     matches!(signal_code, Some(5 | 6 | 8))
 }
 #[cfg(unix)]
-const R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES: u8 = 2;
-// 5 property questions + 8 queued plans + 5 RX variants + 49 fallback arms.
+const R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES: u8 = 1;
+// 5 property questions + 8 queued plans + 5 RX variants + 6 fallback arms.
 #[cfg(unix)]
-const R2O_DISCOVERY_PROBE_CAP: usize = 67;
+const R2O_DISCOVERY_PROBE_CAP: usize = 24;
 
 #[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71072,7 +71072,13 @@ group_block_proven: false,
         if let Ok(path) = std::env::var("R2O_OWN_BUDGET_DIFF_OUTPUT") {
             std::fs::write(path, &output).unwrap();
         }
-        assert_eq!(output, "raw=10 candidates=0 remaining=67\n");
+        assert_eq!(
+            output,
+            format!(
+                "raw=10 candidates=0 remaining={}\n",
+                super::R2O_DISCOVERY_PROBE_CAP
+            )
+        );
     }
 
     #[cfg(unix)]
