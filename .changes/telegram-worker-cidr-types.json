@@ -1,6 +1,0 @@
-{
-  "component": "Telegram",
-  "notes": [
-    "Исправлены две ошибки проверки типов в редакторе Cloudflare при вставке кода Telegram Worker из руководства R2O."
-  ]
-}
