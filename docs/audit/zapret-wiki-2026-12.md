@@ -1093,3 +1093,30 @@ Wiki (Markdown, локальные копии в
 - `crates/r2o-controller/src/main.rs:6264-6352` — соседние планы Discord.
 - `crates/r2o-controller/src/voice_discovery.rs:6-35,56-100` — голос.
 - `docs/discovery-roadmap.md` — Stage 2–4, baseline QEMU, бюджеты.
+
+## Итог проверки 2026-12-08
+
+Playwright CLI: `@playwright/test 1.49.1`, канал `msedge`. Команда
+`npx playwright test` дала `6 passed, 2 skipped`; пропущены только ручные
+проверки авторизованного Edge (x.com и Discord voice/stream). Времена:
+YouTube 2,145 с, Discord UI 2,088 с, rutracker 21,240 с, rutor 1,366 с,
+nnmclub 1,515 с, YouTube-видео 2,233 с загрузки и +29,955 с playback.
+
+Холодная матрица стартовала с `0 targets / 0 bindings / 0 plans` и
+`probes=0`; до первого замера фон добавил 2 привязки. YouTube 1,551 с,
+видео 2,339 с и +30,01 с, Discord UI 0,988 с с SSL-ошибкой, x.com 1,273 с
+с HTTP-отказом, rutracker 21,516 с, rutor 20,709 с, nnmclub 20,644 с.
+После прогона 14 привязок и 2 общих плана; `tcpord`-рецепта
+`sni_start/sni_end` нет.
+
+Полевые seed-тесты: `name` seed для example.com не сохранил рецепт;
+`tcpord` seed `ffff…` применился (`plan_ID=[ff…]`) и после снятия
+временного блока дал 200, но Discovery новый рецепт не сохранила;
+`tcpord` seed `abab…` для x.com установился, headless-заход дал таймаут,
+нового рецепта также нет. Временное nft-правило снято.
+
+Итог: unit-тест aarch64 подтверждает генерацию и сохранение ECH-рецепта,
+но полевой цикл на синтетическом блоке не воспроизводится. Для закрытия
+нужен реально блокируемый ECH-ресурс и изолированный клиент или пауза
+фона; x.com и Discord voice/stream требуют ручного тайминга в
+авторизованном Edge.
