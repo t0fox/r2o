@@ -5740,9 +5740,70 @@
     sync();
   }
 
+  function initKeenDns(doc) {
+    var section = doc.getElementById("keendns-settings");
+    if (!section || !global.fetch) return;
+    var dialog = doc.getElementById("keendns-dialog");
+    var form = doc.getElementById("keendns-form");
+    var input = doc.getElementById("keendns-host");
+    var password = doc.getElementById("keendns-password");
+    var message = doc.getElementById("keendns-message");
+    var save = doc.getElementById("keendns-save");
+    var disable = doc.getElementById("keendns-disable");
+    var link = doc.getElementById("keendns-link");
+    var busy = false;
+    var path = "/api/panel/keendns";
+
+    function render(state) {
+      input.value = state.host || "";
+      disable.hidden = !state.enabled;
+      save.textContent = state.enabled ? "Сохранить новый пароль" : "Включить с паролем";
+      doc.getElementById("keendns-status").textContent = state.enabled ? "Доступ включён" : "Доступ выключен";
+      link.hidden = !state.enabled;
+      if (state.enabled) link.href = "https://" + state.host;
+      else link.removeAttribute("href");
+      section.hidden = false;
+    }
+
+    async function change(body) {
+      if (busy) return;
+      busy = save.disabled = disable.disabled = true;
+      message.textContent = "Сохраняем…";
+      try {
+        var reply = await global.fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        var state = await reply.json();
+        if (!reply.ok) throw new Error(state.message || "Не удалось сохранить настройки");
+        render(state);
+        dialog.close();
+      } catch (error) {
+        message.textContent = error.message || "Не удалось сохранить настройки";
+      } finally {
+        busy = save.disabled = disable.disabled = false;
+      }
+    }
+
+    doc.getElementById("keendns-open").addEventListener("click", function () { dialog.showModal(); });
+    doc.getElementById("keendns-close").addEventListener("click", function () { if (!busy) dialog.close(); });
+    dialog.addEventListener("cancel", function (event) { if (busy) event.preventDefault(); });
+    dialog.addEventListener("close", function () { password.value = ""; message.textContent = ""; });
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      change({ host: input.value, password: password.value });
+    });
+    disable.addEventListener("click", function () { change({ disable: true }); });
+    global.fetch(path, { cache: "no-store" }).then(function (reply) {
+      return reply.ok ? reply.json() : null;
+    }).then(function (state) { if (state) render(state); }).catch(function () {});
+  }
+
   if (global && global.document && global.document.getElementById) {
     var boot = function () {
       var doc = global.document;
+      initKeenDns(doc);
       doc.querySelectorAll(".panel-select:not([data-native-select])").forEach(function (select) { styleSelect(select, doc); });
       doc.querySelectorAll("button.brand, button.mast-brand").forEach(function (button) {
         button.addEventListener("click", async function () {

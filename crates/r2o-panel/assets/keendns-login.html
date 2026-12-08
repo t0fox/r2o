@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Вход в R2O</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/keendns-login.js" defer></script>
+</head>
+<body>
+  <main class="keendns-login">
+    <h1>Вход в R2O</h1>
+    <form id="keendns-login-form" class="keendns-form">
+      <label for="keendns-login-password">Пароль удалённого доступа</label>
+      <input id="keendns-login-password" type="password" autocomplete="current-password" required maxlength="128" autofocus>
+      <button class="btn" data-variant="primary" type="submit" disabled>Войти</button>
+      <p id="keendns-login-message" role="status" aria-live="polite"></p>
+    </form>
+  </main>
+</body>
+</html>

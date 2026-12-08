@@ -510,16 +510,18 @@ fn is_transport(protocol: &str) -> bool {
     )
 }
 
-fn panel_host(config: &Config, request: &Request<'_>, stream: Option<&TcpStream>) -> bool {
-    let mut hosts = request
-        .headers
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("Host"))
-        .map(|(_, value)| *value);
-    let Some(host) = hosts.next() else {
+pub(super) fn panel_host(
+    config: &Config,
+    request: &Request<'_>,
+    stream: Option<&TcpStream>,
+) -> bool {
+    if request.keendns_proxy {
+        return true;
+    }
+    let Some(host) = request.unique_header("Host") else {
         return false;
     };
-    if hosts.next().is_some() || host.is_empty() {
+    if host.is_empty() {
         return false;
     }
     // Сверяем Host с адресом слушателя, чтобы отвергать DNS rebinding для операций WARP.

@@ -477,6 +477,20 @@
             </div>
           </div>
         </section>
+        <section class="diag-history" id="keendns-settings" aria-labelledby="keendns-settings-title" hidden>
+          <div class="diag-collector">
+            <div class="diag-history-head">
+              <div>
+                <h3 id="keendns-settings-title">Удалённый доступ</h3>
+                <p class="diag-history-note" id="keendns-status" role="status"></p>
+                <a id="keendns-link" hidden>Открыть панель через KeenDNS</a>
+              </div>
+            </div>
+            <div class="diag-history-actions">
+              <button class="btn" id="keendns-open" type="button" aria-haspopup="dialog">Настроить KeenDNS</button>
+            </div>
+          </div>
+        </section>
         <section class="diag-history" aria-labelledby="diagnostic-history-title">
           <header class="diag-collector">
             <div class="diag-history-head">
@@ -709,6 +723,23 @@
       <span>Поиск идёт по разделам, семействам и коробкам</span>
     </div>
   </div>
+</dialog>
+
+<dialog class="tg-worker-dialog tg-proxy-dialog" id="keendns-dialog" aria-labelledby="keendns-dialog-title">
+  <h2 id="keendns-dialog-title">Доступ через KeenDNS</h2>
+  <form class="keendns-form" id="keendns-form">
+    <label for="keendns-host">Домен HTTPS-приложения KeenDNS</label>
+    <input id="keendns-host" type="text" placeholder="r2o.example.keenetic.pro" required maxlength="253" autocomplete="off" autocapitalize="none" spellcheck="false">
+    <label for="keendns-password">Пароль панели</label>
+    <input id="keendns-password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" aria-describedby="keendns-password-note">
+    <p id="keendns-password-note">Не менее 12 символов.</p>
+    <p id="keendns-message" role="status" aria-live="polite"></p>
+    <div class="tg-worker-footer">
+      <button class="btn" data-variant="primary" id="keendns-save" type="submit">Включить с паролем</button>
+      <button class="btn" id="keendns-disable" type="button" hidden>Отключить</button>
+      <button class="btn" id="keendns-close" type="button">Закрыть</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog class="ask" id="ask" aria-labelledby="ask-title" aria-describedby="ask-text">

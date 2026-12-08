@@ -31,6 +31,8 @@ static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
 #[path = "process_memory.rs"]
 mod process_memory;
+#[path = "remote_access.rs"]
+mod remote_access;
 #[path = "telegram_proxy.rs"]
 mod telegram_proxy;
 #[path = "warp.rs"]
@@ -58,6 +60,7 @@ pub struct Config {
     pub telegram_stats_path: PathBuf,
     pub mode: String,
     pub panel_listen: String,
+    pub keenetic: bool,
     pub version: String,
     pub commit: String,
     pub built: String,
@@ -90,6 +93,7 @@ pub struct Config {
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
     process_memory: Arc<Mutex<process_memory::Cache>>,
+    remote_sessions: Arc<Mutex<remote_access::Sessions>>,
     warp_work: Arc<Mutex<warp::Work>>,
 }
 
@@ -116,6 +120,7 @@ impl Default for Config {
             telegram_stats_path: "/opt/r2o/state/telegram.stats.sock".into(),
             mode: "observe".into(),
             panel_listen: "127.0.0.1:8090".into(),
+            keenetic: false,
             version: "dev".into(),
             commit: String::new(),
             built: String::new(),
@@ -148,6 +153,7 @@ impl Default for Config {
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
             process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
+            remote_sessions: Arc::new(Mutex::new(remote_access::Sessions::default())),
             warp_work: Arc::new(Mutex::new(warp::Work::default())),
         }
     }
@@ -194,11 +200,13 @@ impl Response {
             202 => "Accepted",
             304 => "Not Modified",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             408 => "Request Timeout",
             415 => "Unsupported Media Type",
+            429 => "Too Many Requests",
             431 => "Request Header Fields Too Large",
             409 => "Conflict",
             500 => "Internal Server Error",
@@ -280,6 +288,7 @@ struct Request<'a> {
     query_present: bool,
     headers: Vec<(&'a str, &'a str)>,
     body: &'a [u8],
+    keendns_proxy: bool,
 }
 
 impl<'a> Request<'a> {
@@ -321,6 +330,7 @@ impl<'a> Request<'a> {
             query_present,
             headers,
             body: &raw[end + 4..],
+            keendns_proxy: false,
         })
     }
 
@@ -330,6 +340,16 @@ impl<'a> Request<'a> {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| *value)
     }
+
+    fn unique_header(&self, name: &str) -> Option<&'a str> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value);
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    }
 }
 
 pub fn handle_request(config: &Config, raw: &[u8]) -> Response {
@@ -337,11 +357,24 @@ pub fn handle_request(config: &Config, raw: &[u8]) -> Response {
 }
 
 fn handle_request_at(config: &Config, raw: &[u8], stream: Option<&TcpStream>) -> Response {
-    let request = match Request::parse(raw) {
+    let mut request = match Request::parse(raw) {
         Ok(request) => request,
         Err(431) => return text_response(431, "request too large\n"),
         Err(_) => return text_response(400, "bad request\n"),
     };
+    if let Some(response) = remote_access::restrict(config, &mut request, stream) {
+        return response;
+    }
+    let private = request.keendns_proxy;
+    let response = route_request(config, request, stream);
+    if private {
+        remote_access::private(response)
+    } else {
+        response
+    }
+}
+
+fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStream>) -> Response {
     if request.path.starts_with("/assets/warp/") {
         return warp::asset(config, &request, stream);
     }
@@ -2312,12 +2345,31 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
 }
 
 fn same_origin(request: &Request<'_>) -> bool {
-    let (Some(host), Some(origin)) = (request.header("Host"), request.header("Origin")) else {
+    let (Some(host), Some(origin)) = (
+        request.unique_header("Host"),
+        request.unique_header("Origin"),
+    ) else {
         return false;
     };
+    if request.keendns_proxy {
+        return request
+            .header("Sec-Fetch-Site")
+            .is_none_or(|site| site == "same-origin")
+            && origin.strip_prefix("https://").is_some_and(|authority| {
+                authority.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
+            });
+    }
     origin
         .strip_prefix("http://")
         .is_some_and(|authority| !authority.is_empty() && authority == host)
+}
+
+fn local_proxy_connection(stream: &TcpStream) -> bool {
+    let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
+        return false;
+    };
+    let peer = peer.ip().to_canonical();
+    peer.is_loopback() || peer == local.ip().to_canonical()
 }
 
 #[derive(Debug)]
@@ -3491,6 +3543,112 @@ mod http_tests {
     use super::*;
     use std::time::Instant;
 
+    #[test]
+    fn keendns_requires_keenetic_local_configuration_and_a_password_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (proxy, _) = listener.accept().unwrap();
+        let mut nonce = [0; 8];
+        assert!(r2o_core::random::fill_exact(&mut nonce));
+        let root = std::env::temp_dir().join(format!("r2o-keendns-{}", hex::encode(nonce)));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let mut config = Config {
+            mode: "off".into(),
+            control_enabled: true,
+            manager_root: root.clone(),
+            ..Config::default()
+        };
+        let setup = b"GET /api/panel/keendns HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n\r\n";
+        assert_eq!(handle_request(&config, setup).status, 404);
+        config.keenetic = true;
+        assert_eq!(handle_request(&config, setup).status, 200);
+        assert_eq!(handle_request_at(&config, setup, Some(&proxy)).status, 403);
+        let remote = b"GET / HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\n\r\n";
+        assert_eq!(handle_request_at(&config, remote, Some(&proxy)).status, 403);
+        let rewritten =
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Forwarded-Proto: https\r\n\r\n";
+        assert_eq!(
+            handle_request_at(&config, rewritten, Some(&proxy)).status,
+            403
+        );
+        let enable = b"POST /api/panel/keendns HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nOrigin: http://127.0.0.1:8090\r\nContent-Type: application/json\r\n\r\n{\"host\":\"r2o.home.keenetic.pro\",\"password\":\"long-password-129\"}";
+        assert_eq!(handle_request(&config, enable).status, 200);
+        let record = fs::read_to_string(root.join("state/panel-keendns.json")).unwrap();
+        assert!(!record.contains("long-password-129"));
+        assert_eq!(handle_request(&config, remote).status, 403);
+        assert_eq!(handle_request_at(&config, remote, Some(&proxy)).status, 200);
+        let warp = b"GET /api/warp?summary HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\n\r\n";
+        assert_eq!(handle_request_at(&config, warp, Some(&proxy)).status, 401);
+        let login = |origin: &str, password: &str| {
+            format!(
+                "POST /api/panel/keendns/login HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n\r\n{{\"password\":\"{password}\"}}"
+            )
+        };
+        assert_eq!(
+            handle_request_at(
+                &config,
+                login("http://r2o.home.keenetic.pro", "long-password-129").as_bytes(),
+                Some(&proxy)
+            )
+            .status,
+            403
+        );
+        let success = handle_request_at(
+            &config,
+            login("https://r2o.home.keenetic.pro", "long-password-129").as_bytes(),
+            Some(&proxy),
+        );
+        assert_eq!(success.status, 200);
+        let cookie = success
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Set-Cookie")
+            .unwrap()
+            .1
+            .as_str();
+        assert!(cookie.contains("; Secure; HttpOnly; SameSite=Strict"));
+        let cookie = cookie.split(';').next().unwrap();
+
+        for headers in [
+            "Origin: http://r2o.home.keenetic.pro\r\n",
+            "Origin: https://other.home.keenetic.pro\r\n",
+            "Origin: https://r2o.home.keenetic.pro\r\nSec-Fetch-Site: cross-site\r\n",
+            "Origin: https://r2o.home.keenetic.pro\r\nOrigin: https://other.example\r\n",
+            "Origin: https://r2o.home.keenetic.pro\r\nHost: other.example\r\n",
+        ] {
+            let raw = format!(
+                "POST /api/control/start HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\nCookie: {cookie}\r\n{headers}\r\n"
+            );
+            assert_eq!(
+                handle_request_at(&config, raw.as_bytes(), Some(&proxy)).status,
+                if headers.contains("Host:") { 400 } else { 403 }
+            );
+        }
+        let control = format!(
+            "POST /api/control/start HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\nCookie: {cookie}\r\nOrigin: https://r2o.home.keenetic.pro\r\n\r\n"
+        );
+        // MODE=off reaches the control handler without starting a service in this test.
+        assert_eq!(
+            handle_request_at(&config, control.as_bytes(), Some(&proxy)).status,
+            409
+        );
+        let warp = format!(
+            "GET /api/warp?summary HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\nCookie: {cookie}\r\n\r\n"
+        );
+        let response = handle_request_at(&config, warp.as_bytes(), Some(&proxy));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap()["controls"],
+            true
+        );
+        let disable = b"POST /api/panel/keendns HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nOrigin: http://127.0.0.1:8090\r\nContent-Type: application/json\r\n\r\n{\"disable\":true}";
+        assert_eq!(handle_request(&config, disable).status, 200);
+        assert_eq!(
+            handle_request_at(&config, warp.as_bytes(), Some(&proxy)).status,
+            403
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn response_send_honors_absolute_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -2202,6 +2202,21 @@ main { min-width: 0; }
 .tg-diagnostic-actions:empty { display: none; }
 .tg-proxy-dialog { width: min(94vw, 560px); max-height: 88dvh; overflow-y: auto; }
 .tg-proxy-dialog h2 { margin-bottom: 14px; }
+.keendns-form { display: grid; gap: 8px; }
+.keendns-form label { color: var(--ink); font-weight: 600; }
+.keendns-form input {
+  min-width: 0;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+}
+.keendns-form p { margin: 0; }
+.keendns-login { width: min(90vw, 420px); margin: 12vh auto 0; }
+.keendns-login h1 { margin-bottom: 20px; }
 .tg-proxy-form { display: grid; gap: 10px; }
 .tg-proxy-mode {
   display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center;

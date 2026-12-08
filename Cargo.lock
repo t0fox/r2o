@@ -2741,6 +2741,7 @@ name = "r2o-panel"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "hex",
  "libc",
  "miniz_oxide",
  "oxc_allocator",
@@ -2749,7 +2750,10 @@ dependencies = [
  "oxc_parser",
  "oxc_span",
  "r2o-core",
+ "ring",
+ "serde",
  "serde_json",
+ "subtle",
  "time",
  "zopfli",
 ]

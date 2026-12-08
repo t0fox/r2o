@@ -1357,7 +1357,13 @@ panel_start() {
     [ -x "$MANAGER" ] || return 1
     if component_running r2o-panel "$PN_PID"; then return 0; fi
     rm -f "$RUNTIME/r2o-panel.health"
-    spawn_component r2o-panel "$PN_PID" "$LOG/panel.log" serve \
+    panel_platform=$(
+        [ -r "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh" ] || exit 1
+        # shellcheck source=router/r2o-openwrt-usb-rps.sh
+        . "$SCRIPT_DIR/r2o-openwrt-usb-rps.sh"
+        usb_rps_platform "${R2O_NDM_PLATFORM_DIR:-/opt/etc/ndm}"
+    ) || panel_platform=
+    R2O_PANEL_PLATFORM=$panel_platform spawn_component r2o-panel "$PN_PID" "$LOG/panel.log" serve \
         --health-file "$RUNTIME/r2o-panel.health" --config "$CONF" \
         --live "$RUNTIME/live4.json" --live-extra "$RUNTIME/live6.json" \
         --assets "$ROOT/panel" --listen "$PANEL_LISTEN" \
