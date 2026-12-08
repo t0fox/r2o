@@ -6349,7 +6349,12 @@ fn matching_generic_recovery_candidates(
     let target_profile = target.tcp_profile();
     // Один и тот же текст плана часто подтверждён на нескольких доменах.
     // Для переноса важнее число разных целей, а не successes одной привязки.
-    let mut best: Option<(&r2o_controller::catalog::Plan, PreparedCandidate, usize, u32)> = None;
+    let mut best: Option<(
+        &r2o_controller::catalog::Plan,
+        PreparedCandidate,
+        usize,
+        u32,
+    )> = None;
     for box_record in &catalog.boxes {
         for saved_plan in &box_record.plans {
             if !saved_plan.enabled || saved_plan.proto != "tls" || saved_plan.text.len() >= 4096 {
@@ -6427,10 +6432,8 @@ mod generic_recovery_tests {
 
     #[test]
     fn confirmed_plan_is_reused_for_another_domain() {
-        let path = std::env::temp_dir().join(format!(
-            "r2o-generic-recovery-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("r2o-generic-recovery-{}.json", std::process::id()));
         std::fs::write(
             &path,
             r#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","fingerprint":{"method":0,"signals":[]},"plans":[{"id":"7725a8be398f137a9ce28b1779b37831","proto":"tls","text":"r2o-plan 1 5\nid 7725a8be398f137a9ce28b1779b37831\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\npayload-pad64 2 391 15\nseqovl payload=2 poison=0\norder forward\n","added":"2026-10-18T00:00:00Z","successes":3,"enabled":true}],"bindings":[{"kind":"name","target":"discord.com","plan_id":"7725a8be398f137a9ce28b1779b37831","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":12,"tcp_profile":2,"verified_by":1,"input":1}]}]}"#,
