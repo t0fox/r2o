@@ -680,6 +680,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cluster_scopes_group_votes_and_zero_is_wildcard() {
+        let plan = "plan";
+        let mut cluster7 = key(1);
+        cluster7.cluster_id = 7;
+        let mut cluster8 = key(1);
+        cluster8.cluster_id = 8;
+        let wildcard = key(1);
+        let mut state = state(vec![
+            observation("a.youtube.com", plan, BLOCKED, 10, &cluster7),
+            observation("b.youtube.com", plan, BLOCKED, 10, &cluster7),
+            observation("c.youtube.com", plan, BLOCKED, 10, &cluster8),
+        ]);
+        rebuild(&mut state);
+        assert!(
+            state.groups.is_empty(),
+            "два голоса cluster 7 и один cluster 8 не образуют группу"
+        );
+
+        state
+            .observations
+            .push(observation("d.youtube.com", plan, BLOCKED, 10, &wildcard));
+        rebuild(&mut state);
+        assert_eq!(state.groups.len(), 1);
+        assert_eq!(state.groups[0].key.cluster_id, 7);
+        assert!(state.groups[0].key.fits(&cluster7));
+        assert!(!state.groups[0].key.fits(&cluster8));
+        assert!(state.groups[0].key.fits(&wildcard));
+        assert!(match_domain(&state, "new.youtube.com", &cluster7).is_some());
+        assert!(match_domain(&state, "new.youtube.com", &cluster8).is_none());
+        assert!(match_domain(&state, "new.youtube.com", &wildcard).is_some());
+    }
+
     fn trace_state(tag: &str, rc: i32, state: &DomainState) -> String {
         let mut out = format!(
             "scenario {tag} rc={rc} n_obs={} n_groups={} frozen={} disabled={} disabled_at={}\n",

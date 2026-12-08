@@ -3033,8 +3033,6 @@ mod app {
                     if early_tcp_enabled
                         && !packet.truncated
                         && let Some(bytes) = packet.payload
-                        && r2o_core::packet::PacketView::parse(bytes)
-                            .is_some_and(|view| view.protocol == 17)
                     {
                         early_tcp.observe_dns(bytes, now);
                     }

@@ -5501,6 +5501,12 @@ fn r2o_group_record(
                 client_profile: r2o_controller::network_scope::r2o_client_profile(
                     target.tcp_profile(),
                 ),
+                cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
+                    &target.endpoint,
+                    if transport == 17 { "quic" } else { "tls" },
+                    shape,
+                    target.tcp_profile(),
+                ),
             },
             evidence,
             at: now,
@@ -10465,6 +10471,13 @@ fn r2o_early_tcp_candidate(
                     control::SHAPE_MODERN,
                 )
             });
+            // Sibling без наблюдения именно на цели — это гадание, которое
+            // тянет полноценную HTTPS-пробу на каждый новый CDN-узел.
+            // Оставляем его обычному SYN/family-пути; preflight пробует
+            // sibling только когда план уже подтверждался на этом имени.
+            if sibling && target_observation.is_none() {
+                continue;
+            }
             let binding_observation = observations.iter().find(|observation| {
                 observation.plan_id == binding.plan_id
                     && observation.name.eq_ignore_ascii_case(&binding.target)
@@ -30893,6 +30906,16 @@ fn r2o_exclude_failed_group_with_policy(
         ech_origin: String::new(),
         network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
         client_profile: r2o_controller::network_scope::r2o_client_profile(target.tcp_profile()),
+        cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
+            &target.endpoint,
+            if target.shape == SHAPE_QUIC {
+                "quic"
+            } else {
+                "tls"
+            },
+            target.shape,
+            target.tcp_profile(),
+        ),
     };
     let group = catalog
         .domain_state

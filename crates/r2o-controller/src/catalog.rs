@@ -377,6 +377,11 @@ pub struct GroupKey {
     /// добавить JA4-класс без изменения формата.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub client_profile: u16,
+    /// Необязательный CDN-кластер: /24 (IPv4) или /64 (IPv6) вместе с
+    /// семейством плана, формой и профилем. 0 — wildcard, в том числе для
+    /// старых записей каталога без этого поля.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cluster_id: u32,
 }
 
 impl GroupKey {
@@ -421,7 +426,37 @@ impl GroupKey {
             && (self.client_profile == 0
                 || observed.client_profile == 0
                 || self.client_profile == observed.client_profile)
+            && (self.cluster_id == 0
+                || observed.cluster_id == 0
+                || self.cluster_id == observed.cluster_id)
     }
+}
+
+/// Компактный cluster_id для CDN-узла. Использует только уже известные
+/// признаки: /24 (IPv4) или /64 (IPv6), семейство плана, форму и профиль.
+/// Если endpoint не является IP:port или семейство плана неизвестно,
+/// возвращается 0 — wildcard, старые записи читаются так же.
+pub fn cluster_id_for_endpoint(endpoint: &str, plan_family: &str, shape: u8, profile: u8) -> u32 {
+    if plan_family.is_empty() {
+        return 0;
+    }
+    let Ok(endpoint) = endpoint.parse::<std::net::SocketAddr>() else {
+        return 0;
+    };
+    let mut hash = 0x811c_9dc5_u32;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+    };
+    match endpoint.ip() {
+        std::net::IpAddr::V4(ip) => feed(&ip.octets()[..3]),
+        std::net::IpAddr::V6(ip) => feed(&ip.octets()[..8]),
+    }
+    feed(plan_family.as_bytes());
+    feed(&[shape, profile]);
+    hash.max(1)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1635,9 +1670,11 @@ fn legacy_group_key_reads_as_network_and_profile_wildcard() {
     .unwrap();
     assert_eq!(legacy.network_id, 0);
     assert_eq!(legacy.client_profile, 0);
+    assert_eq!(legacy.cluster_id, 0);
     let current = GroupKey {
         network_id: 42,
         client_profile: 2,
+        cluster_id: 7,
         ..legacy.clone()
     };
     assert!(legacy.fits(&current));
@@ -1668,6 +1705,49 @@ fn legacy_group_key_reads_as_network_and_profile_wildcard() {
         ..current.clone()
     };
     assert!(!current.fits(&other_network));
+    let other_cluster = GroupKey {
+        cluster_id: 8,
+        ..current.clone()
+    };
+    assert!(!current.fits(&other_cluster));
+    let unknown_cluster = GroupKey {
+        cluster_id: 0,
+        ..current.clone()
+    };
+    assert!(current.fits(&unknown_cluster));
+    assert!(unknown_cluster.fits(&current));
+}
+
+#[cfg(test)]
+#[test]
+fn cluster_id_uses_ip_prefix_family_and_profile() {
+    let base = cluster_id_for_endpoint("173.194.160.161:443", "tls", 11, 2);
+    assert_ne!(base, 0);
+    assert_eq!(
+        base,
+        cluster_id_for_endpoint("173.194.160.164:443", "tls", 11, 2)
+    );
+    assert_ne!(
+        base,
+        cluster_id_for_endpoint("173.194.161.161:443", "tls", 11, 2)
+    );
+    assert_ne!(
+        base,
+        cluster_id_for_endpoint("173.194.160.161:443", "quic", 11, 2)
+    );
+    assert_ne!(
+        base,
+        cluster_id_for_endpoint("173.194.160.161:443", "tls", 13, 2)
+    );
+    assert_ne!(
+        base,
+        cluster_id_for_endpoint("173.194.160.161:443", "tls", 11, 1)
+    );
+    assert_eq!(
+        cluster_id_for_endpoint("rr1---sn-aj5go5-5i.c.youtube.com:443", "tls", 11, 2),
+        0
+    );
+    assert_eq!(cluster_id_for_endpoint("173.194.160.161:443", "", 11, 2), 0);
 }
 
 struct Timestamp(i64);

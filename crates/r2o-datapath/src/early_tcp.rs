@@ -23,6 +23,58 @@ const DNS_NAME_SLOTS: usize = 512;
 const DNS_QUERY_TTL: Duration = Duration::from_secs(10);
 const DNS_NAME_MAX_TTL: Duration = Duration::from_secs(600);
 
+/// Дешёвая проверка до полного разбора: только DNS-порты. Вызывается для
+/// каждого пакета, поэтому не должна выделять память и ходить по цепочке
+/// расширений IPv6.
+fn dns_packet_hint(packet: &[u8]) -> bool {
+    let Some(version) = packet.first().map(|byte| byte >> 4) else {
+        return false;
+    };
+    match version {
+        4 if packet.len() >= 28 && packet[9] == 17 => {
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 4 {
+                return false;
+            }
+            let source = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+            let destination = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+            matches!(source, 53 | 853) || matches!(destination, 53 | 853)
+        }
+        6 if packet.len() >= 44 && packet[6] == 17 => {
+            let source = u16::from_be_bytes([packet[40], packet[41]]);
+            let destination = u16::from_be_bytes([packet[42], packet[43]]);
+            matches!(source, 53 | 853) || matches!(destination, 53 | 853)
+        }
+        _ => false,
+    }
+}
+
+/// Дешёвый фильтр до полного разбора: early preflight интересуют только
+/// TCP-пакеты, у которых один из портов 443. Всё остальное не может быть
+/// удержанным SYN или его продолжением.
+fn tcp_443_hint(packet: &[u8]) -> bool {
+    let Some(version) = packet.first().map(|byte| byte >> 4) else {
+        return false;
+    };
+    match version {
+        4 if packet.len() >= 24 && packet[9] == 6 => {
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl + 4 {
+                return false;
+            }
+            let source = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+            let destination = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+            source == 443 || destination == 443
+        }
+        6 if packet.len() >= 44 && packet[6] == 6 => {
+            let source = u16::from_be_bytes([packet[40], packet[41]]);
+            let destination = u16::from_be_bytes([packet[42], packet[43]]);
+            source == 443 || destination == 443
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EarlyVerdict {
     /// The packet belongs to the ordinary datapath.
@@ -106,6 +158,7 @@ pub struct EarlyTcpTable {
     dns_queries: Vec<DnsQuery>,
     dns_names: Vec<DnsName>,
     stats: EarlyTcpStats,
+    next_deadline: Option<Instant>,
 }
 
 impl Default for EarlyTcpTable {
@@ -121,7 +174,12 @@ impl EarlyTcpTable {
             dns_queries: Vec::with_capacity(DNS_QUERY_SLOTS),
             dns_names: Vec::with_capacity(DNS_NAME_SLOTS),
             stats: EarlyTcpStats::default(),
+            next_deadline: None,
         }
+    }
+
+    fn refresh_deadline(&mut self) {
+        self.next_deadline = self.held.iter().map(|entry| entry.deadline).min();
     }
 
     pub fn stats(&self) -> EarlyTcpStats {
@@ -133,12 +191,32 @@ impl EarlyTcpTable {
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.held.iter().map(|entry| entry.deadline).min()
+        self.next_deadline
     }
 
     /// Correlates a plain DNS A/AAAA answer with the client that asked it.
     /// Only complete, validated answers update the cache.
     pub fn observe_dns(&mut self, packet: &[u8], now: Instant) {
+        if std::env::var_os("R2O_EARLY_TCP_DEBUG").is_some()
+            && packet.len() >= 28
+            && packet[0] >> 4 == 4
+            && packet[9] == 17
+        {
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl >= 20 && packet.len() >= ihl + 4 {
+                let source = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+                let destination = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+                if matches!(source, 53 | 853) || matches!(destination, 53 | 853) {
+                    eprintln!(
+                        "r2o-datapath: dns reached {source} -> {destination} len={}",
+                        packet.len()
+                    );
+                }
+            }
+        }
+        if !dns_packet_hint(packet) {
+            return;
+        }
         let Some(view) = PacketView::parse(packet) else {
             return;
         };
@@ -281,8 +359,15 @@ impl EarlyTcpTable {
         hold_enabled: bool,
         mut eligible: impl FnMut(&R2oEarlyTcpEvent) -> bool,
     ) -> EarlyFeed {
-        let mut released = self.sweep(now);
+        let mut released = if self.next_deadline.is_some_and(|deadline| now >= deadline) {
+            self.sweep(now)
+        } else {
+            Vec::new()
+        };
         self.observe_dns(packet, now);
+        if !tcp_443_hint(packet) {
+            return EarlyFeed::pass(released);
+        }
         let Some(view) = PacketView::parse(packet) else {
             return EarlyFeed::pass(released);
         };
@@ -346,6 +431,7 @@ impl EarlyTcpTable {
                 seen: now,
                 duplicates: 0,
             });
+            self.refresh_deadline();
             return EarlyFeed {
                 verdict: Some(EarlyVerdict::Hold),
                 released,
@@ -372,6 +458,7 @@ impl EarlyTcpTable {
             // The client aborted before the SYN was released. Drop the saved
             // original; the RST itself follows the ordinary path.
             let entry = self.held.remove(index);
+            self.refresh_deadline();
             self.stats.cancelled = self.stats.cancelled.saturating_add(1);
             released.push(entry.packet_id);
             return EarlyFeed::pass(released);
@@ -389,6 +476,7 @@ impl EarlyTcpTable {
             // A new connection generation on the same tuple: drop the old
             // original and hold the new SYN only when it is eligible.
             let old = self.held.remove(index);
+            self.refresh_deadline();
             self.stats.cancelled = self.stats.cancelled.saturating_add(1);
             released.push(old.packet_id);
             if !hold_enabled
@@ -418,6 +506,7 @@ impl EarlyTcpTable {
                 seen: now,
                 duplicates: 0,
             });
+            self.refresh_deadline();
             return EarlyFeed {
                 verdict: Some(EarlyVerdict::Hold),
                 released,
@@ -428,6 +517,7 @@ impl EarlyTcpTable {
         // part of this handshake. Release the original once and let the
         // existing TCP state machine decide the current packet.
         let entry = self.held.remove(index);
+        self.refresh_deadline();
         self.stats.cancelled = self.stats.cancelled.saturating_add(1);
         released.push(entry.packet_id);
         EarlyFeed::pass(released)
@@ -443,6 +533,7 @@ impl EarlyTcpTable {
             return Vec::new();
         };
         let entry = self.held.remove(index);
+        self.refresh_deadline();
         self.stats.released = self.stats.released.saturating_add(1);
         vec![entry.packet_id]
     }
@@ -457,6 +548,7 @@ impl EarlyTcpTable {
             return Vec::new();
         };
         let entry = self.held.remove(index);
+        self.refresh_deadline();
         self.stats.cancelled = self.stats.cancelled.saturating_add(1);
         vec![entry.packet_id]
     }
@@ -474,6 +566,7 @@ impl EarlyTcpTable {
                 index += 1;
             }
         }
+        self.refresh_deadline();
         self.dns_queries.retain(|query| query.expires > now);
         self.dns_names.retain(|name| name.expires > now);
         released
@@ -482,6 +575,7 @@ impl EarlyTcpTable {
     /// Release all held SYNs, used on shutdown and control disconnect.
     pub fn flush(&mut self) -> Vec<u32> {
         let released = self.held.drain(..).map(|entry| entry.packet_id).collect();
+        self.next_deadline = None;
         self.dns_queries.clear();
         self.dns_names.clear();
         released
@@ -574,6 +668,27 @@ mod tests {
             Some(EarlyVerdict::Hold)
         );
         assert_eq!(table.flush(), vec![22]);
+    }
+
+    #[test]
+    fn tcp_443_hint_accepts_only_https_tcp() {
+        let https = syn([192, 0, 2, 10], 40_004, [198, 51, 100, 24], 443);
+        assert!(tcp_443_hint(&https));
+        let http = syn([192, 0, 2, 10], 40_005, [198, 51, 100, 24], 80);
+        assert!(!tcp_443_hint(&http));
+        assert!(!tcp_443_hint(&[0x45; 10]));
+    }
+
+    #[test]
+    fn next_deadline_tracks_hold_and_release() {
+        let now = Instant::now();
+        let mut table = EarlyTcpTable::new();
+        let packet = syn([192, 0, 2, 10], 40_003, [198, 51, 100, 23], 443);
+        let feed = table.feed(41, &packet, now, true, |_| true);
+        let key = feed.event.expect("held event").key;
+        assert_eq!(table.next_deadline(), Some(now + EARLY_SYN_HOLD));
+        assert_eq!(table.release(&key), vec![41]);
+        assert_eq!(table.next_deadline(), None);
     }
 
     #[test]

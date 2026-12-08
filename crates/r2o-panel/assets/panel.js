@@ -6,7 +6,10 @@
   var POLL_MS = 2000;
   /* Итог поиска — тоже результат: держим его в «Живых поисках» две минуты,
      чтобы карточка не исчезала через пять секунд после завершения. */
-  var SEARCH_RESULT_MS = 120000;
+  /* Результат живёт 30 секунд после завершения: этого хватает, чтобы
+     прочитать сводку; наведение, фокус или раскрытые подробности
+     продлевают жизнь карточки. */
+  var SEARCH_RESULT_MS = 30000;
   var IDLE_POLL_MS = 6000;
   var UPDATE_IDLE_POLL_MS = 60000;
   var STALE_MS = 9000;
@@ -3047,7 +3050,16 @@
       resizeList(outgoing);
     }
     var now = this.serverNow();
+    var keepRows = new Map();
+    for (var ci = 0; ci < listNode.children.length; ci++) {
+      var child = listNode.children[ci];
+      if (child.__r2oKey && (child.__hover || child.__focus || child.__pinned ||
+          (child.__resultAt && now - child.__resultAt < SEARCH_RESULT_MS))) {
+        keepRows.set(child.__r2oKey, true);
+      }
+    }
     var running = m.running.filter(function (s) {
+      if (keepRows.has(searchKey(s))) return true;
       var resultAt = searchResultTime(s);
       return !resultAt || now - resultAt < SEARCH_RESULT_MS;
     }).sort(function (a, b) { return (searchResultTime(b) || 0) - (searchResultTime(a) || 0); });
@@ -3712,7 +3724,7 @@
   }
 
   App.prototype.searchRow = function () {
-    var doc = this.doc;
+    var doc = this.doc, self = this;
     var li = el(doc, "li", "search");
     li.__parts = {
       visual: searchVisual(doc),
@@ -3747,6 +3759,18 @@
     callFill.setAttribute("aria-hidden", "true");
     p.call.append(callFill, p.callIcon, p.phase, p.clock, p.question);
     add(li, p.visual, p.target, p.meta, p.call, p.plan, p.sweep, p.track, p.trackNote);
+    function releaseHold() {
+      if (li.__hover || li.__focus || li.__pinned) return;
+      if (li.__resultAt) li.__resultAt = self.serverNow();
+    }
+    li.addEventListener("mouseenter", function () { li.__hover = true; });
+    li.addEventListener("mouseleave", function () { li.__hover = false; releaseHold(); });
+    li.addEventListener("focusin", function () { li.__focus = true; });
+    li.addEventListener("focusout", function () { li.__focus = false; releaseHold(); });
+    p.plan.addEventListener("toggle", function () {
+      li.__pinned = p.plan.open;
+      if (!li.__pinned) releaseHold();
+    });
     return li;
   };
 
@@ -3836,7 +3860,8 @@
     }
     else if (since) li.__since = li.__since ? Math.min(li.__since, since) : since;
     li.__finished = parseTime(s.completed_at);
-    li.__resultAt = searchResultTime(s);
+    var nextResultAt = searchResultTime(s);
+    if (nextResultAt && (!li.__resultAt || nextResultAt > li.__resultAt)) li.__resultAt = nextResultAt;
     var counters = [];
     if (num(s.attempts)) counters.push(count(s.attempts, "кандидат", "кандидата", "кандидатов"));
     if (num(s.probes)) counters.push(count(s.probes, "зонд", "зонда", "зондов"));
@@ -4005,7 +4030,8 @@
     var rows = this.$("searches").children;
     var now = this.serverNow(), expired = false;
     for (var i = 0; i < rows.length; i++) {
-      if (!rows[i].__leaving && rows[i].__resultAt && now - rows[i].__resultAt >= SEARCH_RESULT_MS) expired = true;
+      if (!rows[i].__leaving && rows[i].__resultAt && !rows[i].__hover && !rows[i].__focus && !rows[i].__pinned &&
+          now - rows[i].__resultAt >= SEARCH_RESULT_MS) expired = true;
       if (rows[i].__parts) this.updateClock(rows[i]);
       else if (rows[i].__r2oKey === "queue") this.updateQueue(rows[i], this.m ? this.m.queued : []);
     }

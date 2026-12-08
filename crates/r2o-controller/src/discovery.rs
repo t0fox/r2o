@@ -2289,6 +2289,12 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
                     shape: target.shape,
                     network_id: crate::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
                     client_profile: crate::network_scope::r2o_client_profile(target.tcp_profile()),
+                    cluster_id: crate::catalog::cluster_id_for_endpoint(
+                        &target.endpoint,
+                        proto,
+                        target.shape,
+                        target.tcp_profile(),
+                    ),
                     ..GroupKey::default()
                 },
                 evidence: 1,
