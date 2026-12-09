@@ -1322,14 +1322,14 @@ esac
     if (!row) return true;
     const style = getComputedStyle(row);
     return +style.opacity > 0 && +style.opacity < 1 && new DOMMatrixReadOnly(style.transform).m42 < 0;
-  })()`), "готовый результат гаснет и уходит вверх с первой позиции");
-  await waitFor(() => evaluate("!document.querySelector('#searches .search:is([data-outcome=saved], [data-outcome=closed])')"), "завершённые карточки удалены из списка");
+  })()`), "готовый результат гаснет и уходит вверх с первой позиции", 400);
+  await waitFor(() => evaluate("!document.querySelector('#searches .search:is([data-outcome=saved], [data-outcome=closed])')"), "завершённые карточки удалены из списка", 400);
   Object.assign(closed, { completed_at: new Date().toISOString() });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=closed]') !== null"), "неудачный поиск показывается как свежий результат");
   await expireSearchResults(closed);
-  await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=closed]')"), "неудачный поиск скрывается после завершения, а не остаётся навсегда");
+  await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=closed]')"), "неудачный поиск скрывается после завершения, а не остаётся навсегда", 400);
   assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 2, "оставшиеся активные карточки видны");
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   for (const [name, width, height] of [

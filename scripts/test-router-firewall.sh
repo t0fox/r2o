@@ -37,7 +37,8 @@ queue_bypass='queue (num 34000 bypass|flags bypass to 34000)'
 nft list chain inet r2o out | grep -Eq "443.*ct original packets 1-8.*$queue_bypass"
 nft list chain inet r2o out | grep -Eq "443.*ct original packets 9-.*rst.*$queue_bypass"
 nft list chain inet r2o in_rules | grep -Eq "443.*ct reply packets 9-.*fin.*$queue_bypass"
-nft list chain inet r2o out | grep -q 'meta mark 0x0000002f return'
+nft list chain inet r2o out | grep -q 'meta mark 0x0000002f ct mark set meta mark return'
+nft list chain inet r2o in_rules | grep -q 'ct mark 0x0000002f return'
 nft list chain inet r2o_rst output | grep -q '@rst4 drop'
 nft insert rule inet r2o out tcp dport 444 return
 if sh "$FIREWALL" status; then exit 1; fi
