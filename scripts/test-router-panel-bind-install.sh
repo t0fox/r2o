@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 022
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 TEMP=$(mktemp -d "${TMPDIR:-/tmp}/r2o-panel-bind.XXXXXX")

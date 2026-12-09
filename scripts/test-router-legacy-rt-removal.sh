@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 022
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 exec python3 - "$ROOT/router/r2o-remove-legacy-rt.sh" <<'PY'
@@ -187,7 +188,7 @@ with tempfile.TemporaryDirectory(prefix="r2o-legacy-rt-test.") as tmp:
     for adapter in ("001-r2o.sh", "config.default", "r2o-firewall-fw3-include.sh",
                     "integration.sh", "r2o-policy-mark.sh", "r2o-ppe-deoffload.sh",
                     "select-panel-ip.sh", helper.name):
-        shutil.copy2(helper.parent / adapter, bundle / "router" / adapter)
+        shutil.copyfile(helper.parent / adapter, bundle / "router" / adapter)
     shim = bundle / "router/S99r2o.shim"
     shim.write_text("#!/bin/sh\nexit 0\n")
     manager = bundle / "builds/r2o-manager-linux-mipsel"

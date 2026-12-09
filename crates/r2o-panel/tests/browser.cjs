@@ -1426,8 +1426,15 @@ esac
   assert.equal(await evaluate("document.querySelector('[data-control=telegram-check-extended]')?.textContent"), "С проверкой публичных доменов", "расширенная проверка явно указывает публичный пул");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('всего до resPQ 14 мс')"), true, "показано полное время до MTProto-ответа");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('расширенная проверка')"), true, "таймаут публичного пула помечен как результат расширенной проверки");
-  assert.equal(await evaluate("[...document.querySelectorAll('#telegram-body button')].some(button => button.textContent.includes('Запустить прокси'))"), true, "остановленный прокси предлагает запуск");
-  assert.equal(await evaluate("[...document.querySelectorAll('#telegram-body button')].some(button => button.textContent.includes('Остановить прокси'))"), false, "остановленный прокси не предлагает остановку");
+  assert.deepEqual(await evaluate(`(() => {
+    const transparent = document.querySelector('[data-tg-mode-transparent]');
+    const mtproto = document.querySelector('[data-tg-mode-mtproto]');
+    return {
+      transparent: transparent.checked && !transparent.disabled,
+      mtproto: !mtproto.checked && !mtproto.disabled,
+      sharesLink: !document.querySelector('[data-tg-mode-share]').hidden,
+    };
+  })()`), { transparent: true, mtproto: true, sharesLink: false }, "переключатели показывают настройки каждого входа, QR выключен");
   assert.equal(await evaluate("document.querySelector('[data-tg-state-badge]').textContent"), "Остановлен", "состояние прокси показано явно");
 
   await call("Emulation.setDeviceMetricsOverride", {
