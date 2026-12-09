@@ -380,7 +380,17 @@ fn mangle(
     }
     rules.push("R2O_DNS_OUT", format!("-m mark --mark {raw} -j RETURN"));
     if measure != 0 {
+        rules.push(
+            "R2O_DNS_OUT",
+            format!(
+                "-m mark --mark {measure} -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff"
+            ),
+        );
         rules.push("R2O_DNS_OUT", format!("-m mark --mark {measure} -j RETURN"));
+        rules.push(
+            "R2O_DNS_IN",
+            format!("-m connmark --mark {measure} -j RETURN"),
+        );
     }
     for set in sets {
         let name = set.name(version);
@@ -443,8 +453,17 @@ fn mangle(
             rules.push(chain, format!("-d {multicast} -j RETURN"));
             rules.push(chain, format!("-m mark --mark {raw} -j RETURN"));
             if measure != 0 {
+                rules.push(
+                    chain,
+                    format!(
+                        "-m mark --mark {measure} -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff"
+                    ),
+                );
                 rules.push(chain, format!("-m mark --mark {measure} -j RETURN"));
             }
+        }
+        if chain == "R2O_IN" && measure != 0 {
+            rules.push(chain, format!("-m connmark --mark {measure} -j RETURN"));
         }
         for proto in ["tcp", "udp"] {
             let except_probe = if chain == "R2O_OUT" {
@@ -1269,6 +1288,43 @@ mod tests {
                     kind == Kind::Keenetic
                 );
             }
+        }
+    }
+
+    #[test]
+    fn measurement_mark_is_saved_and_restored_for_replies() {
+        let mut platform = Platform::detect().unwrap();
+        platform.measure = 47;
+        for version in [4, 6] {
+            let rules = mangle(
+                &platform,
+                version,
+                "",
+                &BTreeSet::new(),
+                &[],
+                OptionalMatches {
+                    ppe: false,
+                    late_stun: false,
+                },
+                &BTreeMap::new(),
+            );
+            let out = &rules.chains["R2O_OUT"];
+            assert!(
+                out.iter()
+                    .any(|rule| { rule.contains("-m mark --mark 47 -j CONNMARK --save-mark") })
+            );
+            let input = &rules.chains["R2O_IN"];
+            assert!(
+                input
+                    .iter()
+                    .any(|rule| rule == "-m connmark --mark 47 -j RETURN"),
+                "IPv{version}: measurement replies must skip NFQUEUE"
+            );
+            assert!(
+                rules.chains["R2O_DNS_IN"]
+                    .iter()
+                    .any(|rule| rule == "-m connmark --mark 47 -j RETURN")
+            );
         }
     }
 

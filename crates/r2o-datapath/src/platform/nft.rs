@@ -179,10 +179,19 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
         gate_out = format!("ip daddr {ip} tcp dport {port} return");
         gate_in = format!("ip saddr {ip} tcp sport {port} return");
     }
-    let measure = if platform.measure == 0 {
-        String::new()
+    // Метка измерения ставится на исходящий сокет. Сохраняем её в conntrack,
+    // чтобы ответные пакеты зонда тоже не проходили через NFQUEUE: измерение
+    // читает свой сокет напрямую, а копия ответа в userspace только жжёт CPU.
+    let (measure, measure_reply) = if platform.measure == 0 {
+        (String::new(), String::new())
     } else {
-        format!("meta mark {} return", platform.measure)
+        (
+            format!(
+                "meta mark {} ct mark set meta mark return",
+                platform.measure
+            ),
+            format!("ct mark {} return", platform.measure),
+        )
     };
     let q4 = platform.queue(4).to_string();
     let q6 = platform.queue(6).to_string();
@@ -220,6 +229,7 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
         ("@QUEUE4@", q4),
         ("@QUEUE6@", q6.clone()),
         ("@MEASURE@", measure),
+        ("@MEASURE_REPLY@", measure_reply),
         ("@PLAIN_OUT@", plain_out),
         ("@PLAIN_REPLY@", plain_reply),
         ("@GATE_OUT@", gate_out),
@@ -486,6 +496,41 @@ mod tests {
             )
         );
         assert!(flowtable_definition("table inet fw4 {\n}").is_none());
+    }
+
+    #[test]
+    fn measurement_mark_bypasses_both_directions() {
+        let platform = Platform {
+            kind: Kind::OpenWrt,
+            backend: Backend::Nft,
+            run: PathBuf::new(),
+            proc: PathBuf::new(),
+            ipv6: false,
+            queues: [2000, 2001],
+            raw: 45,
+            probe: 46,
+            measure: 47,
+            ports: "443".into(),
+            voice: "50000-50099".into(),
+            http: "80".into(),
+            dns: "53, 853".into(),
+            early: 8,
+            voice_window: (0, 4),
+            plain: Vec::new(),
+            gate: None,
+            software_path: Vec::new(),
+            ppe_ports: None,
+            interval: Duration::from_secs(60),
+        };
+        let text = rules(&platform, false);
+        assert!(
+            text.contains("meta mark 47 ct mark set meta mark return"),
+            "measurement request must save its mark in conntrack"
+        );
+        assert!(
+            text.contains("ct mark 47 return"),
+            "measurement replies must bypass NFQUEUE"
+        );
     }
 
     #[test]
