@@ -1313,8 +1313,13 @@ esac
      останется в списке и сломает ожидание очистки. */
   await evaluate(`(() => {
     const details = document.querySelector('#searches .search[data-outcome=closed] .search-plan-details');
-    if (details) details.open = false;
+    if (details) {
+      details.open = false;
+      details.dispatchEvent(new Event('toggle'));
+    }
   })()`);
+  /* Удаление не должно зависеть от rAF headless-вкладки. */
+  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await expireSearchResults(resolved, closed);
   await waitFor(() => evaluate(`(() => {
     const row = document.querySelector('#searches .search[data-outcome=saved]');
