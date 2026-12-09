@@ -84,10 +84,10 @@ table inet r2o {
         meta nfproto ipv6 meta l4proto udp th sport { @VOICE_PORTS@ } ct direction reply ct reply packets @VOICE_WINDOW@ queue num @QUEUE6@ bypass
         meta nfproto ipv4 meta l4proto tcp th sport { @PORTS@ } ct direction reply ct reply packets @LATE_WINDOW@ tcp flags & rst == rst queue num @QUEUE4@ bypass
         meta nfproto ipv4 meta l4proto tcp th sport { @PORTS@ } ct direction reply ct reply packets @LATE_WINDOW@ tcp flags & fin == fin queue num @QUEUE4@ bypass
-        meta nfproto ipv4 meta l4proto tcp th sport { @HTTP_PORTS@ } ct direction reply ct reply packets @LATE_WINDOW@ queue num @QUEUE4@ bypass
+        meta nfproto ipv4 meta l4proto tcp th sport { @HTTP_PORTS@ } ct direction reply ct reply packets @HTTP_LATE_WINDOW@ queue num @QUEUE4@ bypass
         meta nfproto ipv6 meta l4proto tcp th sport { @PORTS@ } ct direction reply ct reply packets @LATE_WINDOW@ tcp flags & rst == rst queue num @QUEUE6@ bypass
         meta nfproto ipv6 meta l4proto tcp th sport { @PORTS@ } ct direction reply ct reply packets @LATE_WINDOW@ tcp flags & fin == fin queue num @QUEUE6@ bypass
-        meta nfproto ipv6 meta l4proto tcp th sport { @HTTP_PORTS@ } ct direction reply ct reply packets @LATE_WINDOW@ queue num @QUEUE6@ bypass
+        meta nfproto ipv6 meta l4proto tcp th sport { @HTTP_PORTS@ } ct direction reply ct reply packets @HTTP_LATE_WINDOW@ queue num @QUEUE6@ bypass
         icmp type time-exceeded icmp code 0 queue num @QUEUE4@ bypass
         icmpv6 type time-exceeded icmpv6 code 0 queue num @QUEUE6@ bypass
     }

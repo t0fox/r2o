@@ -334,6 +334,13 @@ fn mangle(
     let early = format!("0:{}", platform.early);
     let voice = format!("{}:{}", platform.voice_window.0, platform.voice_window.1);
     let late = format!("{}:", u32::from(platform.early) + 1);
+    // HTTP keepalive/portal inspected for the first late packets only; a
+    // download body after them must not consume the single NFQUEUE thread.
+    let late_http = format!(
+        "{}:{}",
+        u32::from(platform.early) + 1,
+        u32::from(platform.early) + 8
+    );
     for endpoint in platform
         .plain
         .iter()
@@ -500,7 +507,15 @@ fn mangle(
                 ),
             );
         }
-        rules.push(chain, capture("tcp", &platform.http, &late, ""));
+        // Запросный HTTP-хвост остаётся полным: он мелкий и нужен для
+        // keepalive/portal. Ограничиваем только ответный поток — именно в нём
+        // идёт тело скачивания.
+        let http_window = if chain == "R2O_OUT" {
+            &late
+        } else {
+            &late_http
+        };
+        rules.push(chain, capture("tcp", &platform.http, http_window, ""));
     }
     let icmp = if version == 4 {
         "-p icmp --icmp-type 11/0"
@@ -1309,6 +1324,41 @@ mod tests {
                     .iter()
                     .any(|rule| rule == "-m connmark --mark 47 -j RETURN"),
                 "IPv{version}: measurement replies must skip NFQUEUE"
+            );
+        }
+    }
+
+    #[test]
+    fn http_late_window_stops_after_eight_packets() {
+        let platform = Platform::detect().unwrap();
+        for version in [4, 6] {
+            let rules = mangle(
+                &platform,
+                version,
+                "",
+                &BTreeSet::new(),
+                &[],
+                OptionalMatches {
+                    ppe: false,
+                    late_stun: false,
+                },
+                &BTreeMap::new(),
+            );
+            assert!(
+                rules.chains["R2O_OUT"].iter().any(|rule| {
+                    rule.contains("--dports 80 ")
+                        && rule.contains("--connbytes 9: ")
+                        && rule.contains(" -j NFQUEUE ")
+                }),
+                "HTTP request tail must stay fully inspected"
+            );
+            assert!(
+                rules.chains["R2O_IN"].iter().any(|rule| {
+                    rule.contains("--sports 80 ")
+                        && rule.contains("--connbytes 9:16 ")
+                        && rule.contains(" -j NFQUEUE ")
+                }),
+                "HTTP response body must leave NFQUEUE after 8 late packets"
             );
         }
     }

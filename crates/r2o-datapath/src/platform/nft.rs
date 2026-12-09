@@ -219,6 +219,13 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
             format!("{}-18446744073709551615", u32::from(platform.early) + 1),
         ),
         (
+            "@HTTP_LATE_WINDOW@",
+            interval(
+                platform.early.saturating_add(1),
+                platform.early.saturating_add(8),
+            ),
+        ),
+        (
             "@VOICE_WINDOW@",
             interval(platform.voice_window.0, platform.voice_window.1),
         ),
@@ -530,6 +537,16 @@ mod tests {
         assert!(
             text.contains("ct mark 47 return"),
             "measurement replies must bypass NFQUEUE"
+        );
+        assert!(
+            text.contains(
+                "th dport { 80 } ct direction original ct original packets 9-18446744073709551615 queue"
+            ),
+            "HTTP request tail must stay fully inspected"
+        );
+        assert!(
+            text.contains("th sport { 80 } ct direction reply ct reply packets 9-16 queue"),
+            "HTTP response body must leave NFQUEUE after 8 late packets"
         );
     }
 
