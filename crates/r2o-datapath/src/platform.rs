@@ -10,6 +10,7 @@ use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod iptables;
@@ -218,6 +219,7 @@ struct Platform {
     software_path: Vec<Endpoint>,
     ppe_ports: Option<iptables::PpePorts>,
     interval: Duration,
+    ndm_dns: Mutex<keenetic::DnsExclusionsCache>,
 }
 
 impl Kind {
@@ -318,6 +320,10 @@ impl Platform {
             .ok()
             .filter(|n| (1..=3600).contains(n))
             .unwrap_or(60);
+        let ndm_dns_ttl = number::<u64>(&value("R2O_NDM_DNS_TTL", "15"))
+            .ok()
+            .filter(|seconds| (1..=3600).contains(seconds))
+            .unwrap_or(15);
         let capture_ports = ports(&value("PORTS", "0:65535"))?;
         let http = ports(&value("HTTP_KEEPALIVE_PORTS", "80"))?;
         let ppe_ports = (kind == Kind::Keenetic && backend == Backend::Iptables)
@@ -347,6 +353,9 @@ impl Platform {
             software_path: Endpoint::targets(&value("R2O_SOFTWARE_PATH_ENDPOINTS", ""))?,
             ppe_ports,
             interval: Duration::from_secs(interval),
+            ndm_dns: Mutex::new(keenetic::DnsExclusionsCache::new(Duration::from_secs(
+                ndm_dns_ttl,
+            ))),
         })
     }
 
@@ -567,23 +576,57 @@ impl Platform {
         atomic(&self.run.join(RULES), &self.fingerprint(ipv6)?)
     }
 
+    fn ndm_dns_stale(&self) -> bool {
+        self.ndm_dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stale(Instant::now())
+    }
+
+    fn invalidate_ndm_dns(&self) {
+        self.ndm_dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+
+    fn ndm_dns_sample(&self, previous: &str, force: bool) -> Result<(String, bool)> {
+        self.ndm_dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample(previous, Instant::now(), force)
+    }
+
+    fn ndm_dns_stats(&self) -> (u64, u64) {
+        self.ndm_dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
+    }
+
     fn reconcile(&self, start: bool, refresh_dns: bool) -> Result<Option<&'static str>> {
         let active_path = self.run.join(ACTIVE);
         let exclusions_path = self.run.join("dns-excl");
-        let dns_sample =
-            if self.kind == Kind::Keenetic && self.backend == Backend::Iptables && refresh_dns {
-                // ndmc и bootstrap могут ждать сеть дольше, чем down ждёт flock.
-                // Открытый маркер отличает этот запуск от последующего down/up.
-                let activation = File::open(&active_path).ok();
-                if !start && activation.is_none() {
-                    return Ok(None);
-                }
-                let previous = optional(&exclusions_path)?.unwrap_or_default();
-                let sample = keenetic::dns_exclusions(&previous);
-                Some((activation, previous, sample))
-            } else {
-                None
-            };
+        // ndmc и bootstrap могут ждать сеть дольше, чем down ждёт flock.
+        // Открытый маркер отличает этот запуск от последующего down/up.
+        let activation = File::open(&active_path).ok();
+        if !start && activation.is_none() {
+            return Ok(None);
+        }
+        // NDM присылает событие на каждую транзакцию netfilter, а DNS upstream
+        // меняется гораздо реже. Не создаём ndmc-сессию на каждое событие:
+        // читаем NDM при старте, после истечения TTL и после смены линка/правил.
+        let dns_due = self.kind == Kind::Keenetic
+            && self.backend == Backend::Iptables
+            && refresh_dns
+            && (start || self.ndm_dns_stale());
+        let dns_sample = if dns_due {
+            let previous = optional(&exclusions_path)?.unwrap_or_default();
+            let sample = self.ndm_dns_sample(&previous, start);
+            Some((activation, previous, sample))
+        } else {
+            None
+        };
         let _lock = self.lock()?;
         if !start && !active_path.is_file() {
             return Ok(None);
@@ -606,12 +649,13 @@ impl Platform {
         let exclusions = optional(&exclusions_path)?.unwrap_or_default();
         let desired = if let Some((activation, previous, sample)) = dns_sample
             && previous == exclusions
-            && activation
-                .and_then(|file| file.metadata().ok())
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-                == fs::metadata(&active_path)
-                    .ok()
+            && (start && activation.is_none()
+                || activation
+                    .and_then(|file| file.metadata().ok())
                     .map(|metadata| (metadata.dev(), metadata.ino()))
+                    == fs::metadata(&active_path)
+                        .ok()
+                        .map(|metadata| (metadata.dev(), metadata.ino())))
         {
             let health = self.run.join("platform.dns-excl-degraded");
             match sample {
@@ -718,6 +762,7 @@ impl Platform {
                 .flatten()
                 .map(|s| limit_health_error(&s));
             let fastnat_error = optional(&self.run.join(FASTNAT_ERROR)).ok().flatten();
+            let (ndm_dns_samples, _) = self.ndm_dns_stats();
             let firewall = json!({
                 "platform": match self.kind { Kind::Keenetic => "keenetic", Kind::OpenWrt => "openwrt", Kind::Linux => "linux" },
                 "backend": match self.backend { Backend::Iptables => "iptables", Backend::Nft => "nft" },
@@ -727,6 +772,7 @@ impl Platform {
                 "adapter_error": result.as_ref().err().map(|error| limit_health_error(&error.to_string())),
                 "offload_error": offload_error.or_else(|| fastnat_error.map(|s| limit_health_error(&s))),
                 "dns_adapter_error": optional(&self.run.join("platform.dns-excl-degraded")).ok().flatten().map(|s| limit_health_error(&s)),
+                "ndm_dns_samples": ndm_dns_samples,
                 "fastnat": keenetic::fastnat(self).ok().flatten(),
                 "rules": (self.backend == Backend::Iptables).then(|| {
                     let evidence = |family| iptables::diagnostic_counters(self, family);
@@ -981,6 +1027,9 @@ fn invoke_before(
 ) -> Result<Output> {
     let mut command = Command::new(binary);
     if binary == "ndmc" {
+        if env::var("R2O_NDM_TRACE").as_deref() == Ok("1") {
+            eprintln!("r2o-platform: ndmc {}", args.join(" "));
+        }
         command
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD");
@@ -1065,9 +1114,14 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
         Some("up") => platform.reconcile_reported(true, true)?,
         Some("down") => platform.down()?,
-        Some("event" | "dns-ensure" | "flowoffload-ensure") => {
+        Some(kind @ ("event" | "dns-ensure" | "flowoffload-ensure")) => {
+            let message: &[u8] = if kind == "dns-ensure" {
+                b"dns"
+            } else {
+                b"event"
+            };
             let socket = UnixDatagram::unbound()?;
-            match socket.send_to(b"event", platform.run.join(EVENT)) {
+            match socket.send_to(message, platform.run.join(EVENT)) {
                 Ok(_) => (),
                 Err(err)
                     if matches!(
@@ -1289,7 +1343,8 @@ impl Worker {
     }
 
     pub fn notify(&self) {
-        let _ = self.0.send(b"event");
+        // Смена адреса, линка или правил RPDB может изменить DNS upstream NDM.
+        let _ = self.0.send(b"dns");
     }
 }
 
@@ -1315,16 +1370,24 @@ fn run_worker(platform: &Platform, listener: &UnixDatagram) {
             return;
         }
         match listener.recv(&mut bytes) {
-            Ok(_) => {
+            Ok(count) => {
+                if &bytes[..count] == b"dns" {
+                    platform.invalidate_ndm_dns();
+                }
                 // NDM шлёт несколько событий за одну смену WAN. Ограничиваем задержку
                 // даже при непрерывном потоке уведомлений.
                 let deadline = Instant::now() + Duration::from_millis(400);
                 while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                    if remaining.is_zero()
-                        || listener.set_read_timeout(Some(remaining)).is_err()
-                        || listener.recv(&mut bytes).is_err()
-                    {
+                    if remaining.is_zero() || listener.set_read_timeout(Some(remaining)).is_err() {
                         break;
+                    }
+                    match listener.recv(&mut bytes) {
+                        Ok(count) => {
+                            if &bytes[..count] == b"dns" {
+                                platform.invalidate_ndm_dns();
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             }

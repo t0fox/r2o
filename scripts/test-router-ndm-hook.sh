@@ -18,7 +18,7 @@ table=mangle R2O_INIT="$SERVICE" sh "$ROOT/router/001-r2o.sh"
 table=filter R2O_INIT="$SERVICE" sh "$ROOT/router/001-r2o.sh"
 table=raw R2O_INIT="$SERVICE" sh "$ROOT/router/001-r2o.sh"
 expected=$TEMP/expected
-printf 'heal\nheal\n' > "$expected"
+printf 'ndm-heal\nndm-heal\n' > "$expected"
 cmp "$expected" "$EVENTS"
 echo "NDM hook запускает восстановление R2O только после nat/mangle"
 

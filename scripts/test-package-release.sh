@@ -41,6 +41,7 @@ printf '%s\n' \
     router/r2o-openwrt-usb-rps.sh \
     router/r2o-ndm-usb-rps.sh \
     router/001-r2o.sh \
+    router/r2o-policy-mark.sh \
     router/select-panel-ip.sh | sort > "$TEMP/expected"
 printf '%s\n' router/uninstall.sh router/integration.sh router/update-schema router/update-sequence router/update-r2 \
     router/controller-applets router/diagnostic-manifest.json >> "$TEMP/expected"

@@ -528,6 +528,7 @@ mod tests {
             software_path: Vec::new(),
             ppe_ports: None,
             interval: Duration::from_secs(60),
+            ndm_dns: Mutex::new(keenetic::DnsExclusionsCache::new(Duration::from_secs(15))),
         };
         let text = rules(&platform, false);
         assert!(

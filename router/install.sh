@@ -67,7 +67,7 @@ EOF
 [ -x "$MANAGER" ] && [ ! -L "$MANAGER" ] || { echo "в выпуске нет исполняемого менеджера для $ARCH" >&2; exit 2; }
 # shellcheck disable=SC2015 # fail unless both required files exist
 [ -f "$BUNDLE/router/S99r2o.shim" ] && [ -f "$BUNDLE/router/r2o-firewall-fw3-include.sh" ] \
-    && [ -f "$BUNDLE/router/config.default" ] || {
+    && [ -f "$BUNDLE/router/r2o-policy-mark.sh" ] && [ -f "$BUNDLE/router/config.default" ] || {
     echo "в выпуске отсутствуют файлы адаптера роутера" >&2
     exit 2
 }

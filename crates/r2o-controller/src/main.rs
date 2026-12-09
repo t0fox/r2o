@@ -2976,6 +2976,12 @@ fn r2o_ndmc_path() -> Option<&'static str> {
 fn r2o_read_ndmc_status() -> Option<String> {
     use std::process::{Command, Stdio};
 
+    if let Some(status) = r2o_cached_ndmc_status() {
+        return Some(status);
+    }
+    if std::env::var("R2O_NDM_TRACE").as_deref() == Ok("1") {
+        eprintln!("r2o-controller: ndmc show dns-proxy");
+    }
     let child = Command::new(r2o_ndmc_path()?)
         .arg("-c")
         .arg("show dns-proxy")
@@ -2986,19 +2992,44 @@ fn r2o_read_ndmc_status() -> Option<String> {
         .spawn()
         .ok()?;
     let status = r2o_read_ndmc_output(child)?;
-    status
-        .lines()
-        .any(|line| {
-            matches!(
-                line.trim(),
-                "proxy-status:"
-                    | "proxy-tls:"
-                    | "proxy-https:"
-                    | "proxy-tls-filters:"
-                    | "proxy-https-filters:"
-            )
-        })
-        .then_some(status)
+    r2o_ndmc_status_usable(&status).then_some(status)
+}
+
+/// Datapath уже прочитал NDM для DNS-исключений. Переиспользуем этот ответ,
+/// чтобы инвентаризация контроллера не открывала вторую сессию ndmc.
+#[cfg(unix)]
+fn r2o_cached_ndmc_status() -> Option<String> {
+    let run = std::env::var_os("R2O_RUN_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("R2O_DIR").map(|root| PathBuf::from(root).join("run")))
+        .unwrap_or_else(|| PathBuf::from("/opt/r2o/run"));
+    let path = run.join("ndm-dns-proxy.cache"); // совпадает с platform::keenetic::NDM_DNS_CACHE
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    let ttl = std::env::var("R2O_NDM_DNS_TTL")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (1..=3600).contains(seconds))
+        .unwrap_or(15);
+    if age > Duration::from_secs(ttl.saturating_add(5)) {
+        return None;
+    }
+    let status = r2o_read_dns_config_file(path.to_str()?).ok()??;
+    r2o_ndmc_status_usable(&status).then_some(status)
+}
+
+#[cfg(unix)]
+fn r2o_ndmc_status_usable(status: &str) -> bool {
+    status.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "proxy-status:"
+                | "proxy-tls:"
+                | "proxy-https:"
+                | "proxy-tls-filters:"
+                | "proxy-https-filters:"
+        )
+    })
 }
 
 #[cfg(unix)]

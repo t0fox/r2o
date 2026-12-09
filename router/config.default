@@ -29,6 +29,11 @@ DNS_PORTS=53,853
 DNS_DISCOVERY_ENDPOINTS=
 R2O_GATE=
 PANEL_LISTEN=127.0.0.1:8090
+# Keenetic: кеш ответа NDM о DNS upstream и метки политики, секунды.
+# R2O_NDM_DNS_TTL=15
+# R2O_KEENETIC_POLICY_TTL=60
+# Диагностика: 1 печатает каждый запуск ndmc в журнал компонента.
+# R2O_NDM_TRACE=1
 TG_ENABLED=1
 TG_MODE=local
 TG_PORT=1443

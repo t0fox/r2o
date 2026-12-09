@@ -18,6 +18,15 @@ clear_inherited_release_paths() {
 }
 clear_inherited_release_paths
 
+# NDM вызывает netfilter-hook на каждую транзакцию. Полный heal с повторным
+# применением Telegram здесь не нужен и может сам порождать новые транзакции:
+# событие принимает datapath, а Telegram firewall восстанавливает отдельный
+# watchdog. Быстрый путь не читает config, не ищет метку политики через ndmc
+# и не запускает backend-пробу.
+if [ "${1:-}" = firewall-heal ] && [ -z "${R2O_FIREWALL:-}" ]; then
+    exec "$SCRIPT_DIR/r2o-firewall.sh" event
+fi
+
 CONF=${R2O_CONFIG:-$ROOT/config}
 INIT=${R2O_INIT:-/opt/etc/init.d/S99r2o}
 PROC=${R2O_PROC:-/proc}
@@ -138,7 +147,7 @@ export R2O_META_STATE_DIR="$STATE" R2O_MANAGER="$MANAGER"
 export R2O_META_BUNDLED_RANGES="$SCRIPT_DIR/files/meta-ranges.txt"
 export R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" R2O_PPE_ADAPTER="$PPE_ADAPTER" \
     R2O_RUNTIME_DIR="$RUNTIME" R2O_FIREWALL="$FIREWALL" R2O_DNS_MODE="$MODE" \
-    R2O_MEASUREMENT_LIMIT \
+    R2O_MEASUREMENT_LIMIT R2O_NDM_DNS_TTL R2O_KEENETIC_POLICY_TTL R2O_NDM_TRACE \
     R2O_META_RANGES R2O_INSTAGRAM_SCHED_ATTEMPT DNS_DISCOVERY_ENDPOINTS
 
 if [ "${ACTION:-}" = includes ] || [ "${1:-}" = firewall-heal ]; then
@@ -164,6 +173,12 @@ r2o_usb_rps_action() (
 
 case "${1:-}" in
     usb-rps-refresh) r2o_usb_rps_action refresh || true; exit 0 ;;
+    ndm-heal)
+        # NDM netfilter hook: обновить USB RPS и разбудить datapath, не запуская
+        # полный heal с повторным применением Telegram.
+        r2o_usb_rps_action refresh || true
+        exec "$FIREWALL" event
+        ;;
     heal) r2o_usb_rps_action refresh || true ;;
 esac
 
@@ -315,7 +330,13 @@ PROBE_MARK=$(r2o_normalize_mark "$PROBE_MARK") || die "неверный PROBE_MA
 MEASURE_MARK=$(r2o_normalize_mark "$MEASURE_MARK") || die "неверный MEASURE_MARK"
 [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$MARK" ] || die "MEASURE_MARK и MARK должны различаться"
 [ "$PROBE_MARK" = 0 ] || [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$PROBE_MARK" ] || die "MEASURE_MARK и PROBE_MARK должны различаться"
-if [ -z "$ONLY_MARK" ] && [ -n "${KEENETIC_POLICY:-}" ]; then
+ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
+
+# Метку политики Keenetic запрашиваем только перед запуском datapath.
+# NDM hook, heal и status не должны создавать сессию ndmc.
+resolve_keenetic_policy_mark() {
+    [ -z "$ONLY_MARK" ] && [ -n "${KEENETIC_POLICY:-}" ] || return 0
+    command -v r2o_keenetic_policy_mark >/dev/null 2>&1 || return 0
     keenetic_mark=$(r2o_keenetic_policy_mark "$KEENETIC_POLICY")
     case "$keenetic_mark" in
         ''|*[!0-9a-fA-F]*)
@@ -327,8 +348,8 @@ if [ -z "$ONLY_MARK" ] && [ -n "${KEENETIC_POLICY:-}" ]; then
             echo "r2o: только политика Keenetic «$KEENETIC_POLICY» (метка 0x$keenetic_mark); остальные устройства идут как без R2O" >&2
             ;;
     esac
-fi
-ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
+    ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
+}
 
 prepare_dirs() {
     [ ! -L "$RUN" ] || die "каталог run не должен быть ссылкой"
@@ -704,6 +725,7 @@ engine_start() {
     # Nonzero PROBE_MARK sends controller verifier traffic through NFQUEUE.
     controller_mark=$mark
     [ "$PROBE_MARK" = 0 ] || controller_mark=$PROBE_MARK
+    resolve_keenetic_policy_mark
     if [ "$SPLIT_RUNTIME" = 1 ]; then
         say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
     elif start_engine_merged "$controller_mark"; then
@@ -1491,7 +1513,7 @@ status() {
 }
 
 case "${1:-}" in
-    "") echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    "") echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
     start)
         if [ -e "$ROOT/state/update-pending.json" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
@@ -1581,5 +1603,5 @@ case "${1:-}" in
     heal) heal ;;
     tg-heal) telegram_reapply ;;
     tg-stop-rules) "$TG_FIREWALL" stop ;;
-    *) echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    *) echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
 esac

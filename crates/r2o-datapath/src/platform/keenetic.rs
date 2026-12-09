@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 
 const FASTNAT: &str = "sys/net/netfilter/nf_conntrack_fastnat";
 const FASTNAT_SAVED: &str = "fastnat.saved";
+const NDM_DNS_CACHE: &str = "ndm-dns-proxy.cache";
+const NDM_DNS_CACHE_MAX: usize = 65_536;
 
 pub(super) fn fastnat(platform: &Platform) -> Result<Option<u32>> {
     optional(&platform.proc.join(FASTNAT))?
@@ -282,11 +284,121 @@ fn addresses(text: &str) -> BTreeSet<IpAddr> {
     result
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DnsSample {
+    text: String,
+    degraded: bool,
+}
+
+/// Кеш ответа NDM о DNS upstream.
+///
+/// Событие netfilter приходит на каждую транзакцию, но DNS upstream меняется
+/// гораздо реже. Повторные вызовы `ndmc show dns-proxy` создают лишние сессии
+/// NDM, поэтому результат переиспользуется в пределах TTL. Ошибка также
+/// удерживается до истечения TTL, чтобы недоступный NDM не опрашивался на
+/// каждое событие; при этом прежние исключения остаются в правилах.
+#[derive(Debug)]
+pub(super) struct DnsExclusionsCache {
+    ttl: Duration,
+    checked_at: Option<Instant>,
+    sample: Option<DnsSample>,
+    error: Option<String>,
+    samples: u64,
+    hits: u64,
+}
+
+impl DnsExclusionsCache {
+    pub(super) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            checked_at: None,
+            sample: None,
+            error: None,
+            samples: 0,
+            hits: 0,
+        }
+    }
+
+    pub(super) fn stale(&self, now: Instant) -> bool {
+        self.checked_at
+            .is_none_or(|checked| now.saturating_duration_since(checked) >= self.ttl)
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.checked_at = None;
+        self.sample = None;
+        self.error = None;
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        previous: &str,
+        now: Instant,
+        force: bool,
+    ) -> Result<(String, bool)> {
+        self.sample_with(now, force, || dns_exclusions(previous))
+    }
+
+    fn sample_with(
+        &mut self,
+        now: Instant,
+        force: bool,
+        mut fetch: impl FnMut() -> Result<(String, bool)>,
+    ) -> Result<(String, bool)> {
+        if !force && !self.stale(now) {
+            self.hits = self.hits.saturating_add(1);
+            if let Some(message) = &self.error {
+                return Err(error(message.clone()));
+            }
+            if let Some(sample) = &self.sample {
+                return Ok((sample.text.clone(), sample.degraded));
+            }
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.checked_at = Some(now);
+        match fetch() {
+            Ok((text, degraded)) => {
+                self.sample = Some(DnsSample {
+                    text: text.clone(),
+                    degraded,
+                });
+                self.error = None;
+                Ok((text, degraded))
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn stats(&self) -> (u64, u64) {
+        (self.samples, self.hits)
+    }
+}
+
+fn cache_ndm_dns(text: &str) {
+    if text.len() > NDM_DNS_CACHE_MAX {
+        return;
+    }
+    let run = std::env::var_os("R2O_RUN_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("R2O_DIR").map(|root| PathBuf::from(root).join("run")));
+    let Some(run) = run else { return };
+    if !run.is_dir() {
+        return;
+    }
+    let _ = atomic(&run.join(NDM_DNS_CACHE), text);
+}
+
 pub(super) fn dns_exclusions(previous: &str) -> Result<(String, bool)> {
     let show = command("ndmc", &["-c", "show dns-proxy"], None).and_then(|text| {
         upstreams(&text)?;
         Ok(text)
     });
+    if let Ok(text) = &show {
+        cache_ndm_dns(text);
+    }
     let fallback = show
         .as_ref()
         .map_or(true, |dump| secure_config_omitted(dump));
@@ -466,5 +578,150 @@ mod tests {
         assert!(secure_config_omitted(
             "proxy-config:\ndns_server = 127.0.0.1:40500 .\n"
         ));
+    }
+
+    #[test]
+    fn ndm_dns_cache_reuses_the_sample_within_ttl() {
+        let start = Instant::now();
+        let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
+        let mut calls = 0;
+        let query = |cache: &mut DnsExclusionsCache, calls: &mut u64, at, force| {
+            cache.sample_with(at, force, || {
+                *calls += 1;
+                Ok((format!("sample-{}\n", *calls), false))
+            })
+        };
+
+        assert_eq!(
+            query(&mut cache, &mut calls, start, false).unwrap().0,
+            "sample-1\n"
+        );
+        assert_eq!(
+            query(
+                &mut cache,
+                &mut calls,
+                start + Duration::from_secs(5),
+                false
+            )
+            .unwrap()
+            .0,
+            "sample-1\n"
+        );
+        assert_eq!(
+            query(
+                &mut cache,
+                &mut calls,
+                start + Duration::from_secs(14),
+                false
+            )
+            .unwrap()
+            .0,
+            "sample-1\n"
+        );
+        assert_eq!(
+            query(
+                &mut cache,
+                &mut calls,
+                start + Duration::from_secs(15),
+                false
+            )
+            .unwrap()
+            .0,
+            "sample-2\n"
+        );
+        assert_eq!(
+            query(
+                &mut cache,
+                &mut calls,
+                start + Duration::from_secs(16),
+                true
+            )
+            .unwrap()
+            .0,
+            "sample-3\n"
+        );
+        assert_eq!(cache.stats(), (3, 2));
+    }
+
+    #[test]
+    fn ndm_dns_cache_invalidates_on_link_or_policy_change() {
+        let start = Instant::now();
+        let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
+        let mut calls = 0;
+        let query = |cache: &mut DnsExclusionsCache, calls: &mut u64, at| {
+            cache.sample_with(at, false, || {
+                *calls += 1;
+                Ok((format!("sample-{}\n", *calls), false))
+            })
+        };
+        assert_eq!(
+            query(&mut cache, &mut calls, start).unwrap().0,
+            "sample-1\n"
+        );
+        assert_eq!(
+            query(&mut cache, &mut calls, start + Duration::from_secs(1))
+                .unwrap()
+                .0,
+            "sample-1\n"
+        );
+        cache.invalidate();
+        assert_eq!(
+            query(&mut cache, &mut calls, start + Duration::from_secs(2))
+                .unwrap()
+                .0,
+            "sample-2\n"
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn ndm_dns_cache_caps_a_one_second_event_stream() {
+        let start = Instant::now();
+        let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
+        let mut calls = 0;
+        for second in 0..60 {
+            cache
+                .sample_with(start + Duration::from_secs(second), false, || {
+                    calls += 1;
+                    Ok((format!("sample-{calls}\n"), false))
+                })
+                .unwrap();
+        }
+        assert_eq!(calls, 4, "15-second TTL over a 60-second stream");
+        assert_eq!(cache.stats(), (4, 56));
+        println!("ndmc samples for 60 one-second events: {calls} (TTL 15 s)");
+    }
+
+    #[test]
+    fn ndm_dns_cache_backs_off_failed_queries() {
+        let start = Instant::now();
+        let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
+        let mut calls = 0;
+        assert!(
+            cache
+                .sample_with(start, false, || {
+                    calls += 1;
+                    Err(error("ndmc unavailable"))
+                })
+                .is_err()
+        );
+        assert!(
+            cache
+                .sample_with(start + Duration::from_secs(1), false, || {
+                    calls += 1;
+                    Ok(("sample\n".into(), false))
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 1);
+        assert!(
+            cache
+                .sample_with(start + Duration::from_secs(15), false, || {
+                    calls += 1;
+                    Ok(("sample\n".into(), false))
+                })
+                .is_ok()
+        );
+        assert_eq!(calls, 2);
     }
 }
