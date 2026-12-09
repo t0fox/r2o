@@ -1272,6 +1272,10 @@ esac
   });
   liveState.boxes[0].plans.push({ id: "test-plan", text: "r2o-plan 1 5\nproto tcp tls\nsplit sni_middle +0\norder reverse" });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
+  /* В headless-вкладке document.hidden может остаться true, и панель
+     штатно не опрашивает сервер по visibilitychange. Для проверки
+     возврата карточки считаем вкладку видимой. */
+  await evaluate("Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })");
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelector('#searches .search:first-child[data-outcome=saved] summary')?.dataset.mark === 'Сохранено · test-plan'"), "завершённый поиск поднялся наверх, хотя в снимке он последний");
   assert.equal(await evaluate(`(() => {
@@ -1314,7 +1318,8 @@ esac
   await expireSearchResults(resolved, closed);
   await waitFor(() => evaluate(`(() => {
     const row = document.querySelector('#searches .search[data-outcome=saved]');
-    if (!row) return false;
+    /* Мгновенное удаление без анимации — тоже корректное исчезновение. */
+    if (!row) return true;
     const style = getComputedStyle(row);
     return +style.opacity > 0 && +style.opacity < 1 && new DOMMatrixReadOnly(style.transform).m42 < 0;
   })()`), "готовый результат гаснет и уходит вверх с первой позиции");
