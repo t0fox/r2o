@@ -1304,9 +1304,16 @@ esac
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=saved]') !== null"),
     "карточка результата снова видима перед проверкой исчезновения");
+  /* Раскрытые подробности удерживают карточку — это проверено отдельно.
+     Перед проверкой исчезновения закрываем их, иначе закрытая карточка
+     останется в списке и сломает ожидание очистки. */
+  await evaluate(`(() => {
+    const details = document.querySelector('#searches .search[data-outcome=closed] .search-plan-details');
+    if (details) details.open = false;
+  })()`);
   await expireSearchResults(resolved, closed);
   await waitFor(() => evaluate(`(() => {
-    const row = document.querySelector('#searches .search:first-child[data-outcome=saved]');
+    const row = document.querySelector('#searches .search[data-outcome=saved]');
     if (!row) return false;
     const style = getComputedStyle(row);
     return +style.opacity > 0 && +style.opacity < 1 && new DOMMatrixReadOnly(style.transform).m42 < 0;
