@@ -10275,6 +10275,7 @@ struct R2oEarlyTcpCandidate {
     prepared: PreparedCandidate,
     scoped: bool,
     endpoint_key: String,
+    trusted: bool,
 }
 
 #[cfg(unix)]
@@ -10503,11 +10504,14 @@ fn r2o_early_tcp_candidate(
                 binding.successes.max(0),
                 binding.confirmed.max(0),
             );
+            let trusted = target_observation
+                .is_some_and(|observation| observation.source > 0 && observation.last_success > 0);
             let candidate = R2oEarlyTcpCandidate {
                 target,
                 prepared,
                 scoped,
                 endpoint_key: endpoint_text.clone(),
+                trusted,
             };
             if best
                 .as_ref()
@@ -10668,6 +10672,31 @@ fn r2o_early_tcp_start(
         "ранний TCP-preflight {} {}: выбран план {:02x?}, SYN удержан до проверки",
         host, server, candidate.prepared.plan_id
     );
+    let shape = candidate.target.shape;
+    let probe_key = if candidate.scoped {
+        candidate.target.host.clone()
+    } else {
+        candidate.endpoint_key.clone()
+    };
+    if candidate.trusted {
+        println!(
+            "ранний TCP-preflight {} {}: план подтверждён на этом имени, ставлю до ClientHello без HTTPS-пробы",
+            host, server
+        );
+        let job = R2oEarlyTcpJob {
+            key: event.key,
+            client: origin,
+            server,
+            host,
+            candidate,
+            shape,
+            probe_key,
+            probe_port: 0,
+            trial_id: [0; 16],
+        };
+        r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
+        return;
+    }
     let Ok(probe) = BoundTcpProbe::open(candidate.target.family, confirm_mark) else {
         r2o_early_tcp_release(client, &event.key, false);
         return;
@@ -10676,12 +10705,6 @@ fn r2o_early_tcp_start(
     let Ok(trial_id) = random_id() else {
         r2o_early_tcp_release(client, &event.key, false);
         return;
-    };
-    let shape = candidate.target.shape;
-    let probe_key = if candidate.scoped {
-        candidate.target.host.clone()
-    } else {
-        candidate.endpoint_key.clone()
     };
     let Some(_ack) = r2o_early_tcp_install_probe(
         client,
@@ -10737,6 +10760,53 @@ fn r2o_early_tcp_start(
 }
 
 #[cfg(unix)]
+fn r2o_early_tcp_install_client(
+    client: &mut ControlClient,
+    catalog: &mut Catalog,
+    catalog_path: &std::path::Path,
+    mut persistence: Option<&mut R2oCatalogPersistence>,
+    state: &mut R2oEarlyTcpState,
+    job: &R2oEarlyTcpJob,
+) -> bool {
+    let Ok(client_trial) = random_id() else {
+        r2o_early_tcp_release(client, &job.key, false);
+        return false;
+    };
+    let client_shape = job.candidate.target.shape;
+    let Some(ack) = r2o_early_tcp_install_probe(
+        client,
+        catalog,
+        catalog_path,
+        persistence.as_deref_mut(),
+        &job.probe_key,
+        client_shape,
+        job.candidate.target.family,
+        job.client.port(),
+        &job.candidate.prepared.wire_records,
+        client_trial,
+    ) else {
+        r2o_early_tcp_release(client, &job.key, false);
+        return false;
+    };
+    if state.pending.len() >= R2O_EARLY_TCP_PENDING_LIMIT {
+        state.pending.remove(0);
+    }
+    state.pending.push(R2oEarlyTcpPending {
+        key: job.key,
+        plan_id: job.candidate.prepared.plan_id,
+        trial_id: client_trial,
+        binding: ack.binding_context,
+        host: job.host.clone(),
+        server: job.server,
+        applied: false,
+        hello: false,
+        deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONFIRM_TTL,
+    });
+    r2o_early_tcp_release(client, &job.key, true);
+    true
+}
+
+#[cfg(unix)]
 fn r2o_early_tcp_finish(
     client: &mut ControlClient,
     catalog: &mut Catalog,
@@ -10784,41 +10854,7 @@ fn r2o_early_tcp_finish(
             fetch.elapsed.as_millis()
         );
     }
-    let Ok(client_trial) = random_id() else {
-        r2o_early_tcp_release(client, &job.key, false);
-        return;
-    };
-    let client_shape = job.candidate.target.shape;
-    let Some(ack) = r2o_early_tcp_install_probe(
-        client,
-        catalog,
-        catalog_path,
-        persistence.as_deref_mut(),
-        &job.probe_key,
-        client_shape,
-        job.candidate.target.family,
-        job.client.port(),
-        &job.candidate.prepared.wire_records,
-        client_trial,
-    ) else {
-        r2o_early_tcp_release(client, &job.key, false);
-        return;
-    };
-    if state.pending.len() >= R2O_EARLY_TCP_PENDING_LIMIT {
-        state.pending.remove(0);
-    }
-    state.pending.push(R2oEarlyTcpPending {
-        key: job.key,
-        plan_id: job.candidate.prepared.plan_id,
-        trial_id: client_trial,
-        binding: ack.binding_context,
-        host: job.host,
-        server: job.server,
-        applied: false,
-        hello: false,
-        deadline: std::time::Instant::now() + R2O_EARLY_TCP_CONFIRM_TTL,
-    });
-    r2o_early_tcp_release(client, &job.key, true);
+    r2o_early_tcp_install_client(client, catalog, catalog_path, persistence, state, &job);
 }
 
 #[cfg(all(test, unix))]
@@ -10864,15 +10900,11 @@ mod early_tcp_preflight_tests {
     }
 
     #[test]
-    fn candidate_uses_confirmed_name_binding_without_sni() {
+    fn exact_binding_is_left_to_normal_syn_path() {
         let endpoint: std::net::SocketAddr = "10.0.0.3:443".parse().unwrap();
-        let candidate = r2o_early_tcp_candidate(&catalog(), "origin.test", endpoint).unwrap();
-        assert_eq!(candidate.target.host, "origin.test");
-        assert_eq!(candidate.target.endpoint, endpoint.to_string());
-        assert!(!candidate.scoped);
-        assert_eq!(
-            candidate.prepared.plan_id, [0x11; 16],
-            "the catalog plan id must be preserved"
+        assert!(
+            r2o_early_tcp_candidate(&catalog(), "origin.test", endpoint).is_none(),
+            "exact-привязка не должна запускать HTTPS-пробу preflight-а"
         );
     }
 
@@ -10972,6 +11004,10 @@ mod early_tcp_preflight_tests {
         let candidate =
             r2o_early_tcp_candidate(&catalog, "rr4---sn-aj5go5-5i.c.youtube.com", endpoint)
                 .unwrap();
+        assert!(
+            candidate.trusted,
+            "наблюдение на цели разрешает план без HTTPS-пробы"
+        );
         assert_eq!(
             candidate.prepared.plan_id, [0x11; 16],
             "план, уже подтверждённый на цели, должен идти первым"
