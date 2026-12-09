@@ -1303,20 +1303,20 @@ set_update_auto() {
 }
 
 telegram_set_mode_locked() {
-    local key value previous
-    key=$1
-    value=$2
     # Another control request can update the config while this one waits for the lock.
+    # shellcheck disable=SC1090  # конфигурация owner-managed, путь задаётся выше
     [ ! -r "$CONF" ] || . "$CONF"
+    tg_setting_key=$1
+    tg_setting_value=$2
     case "$TG_ENABLED" in yes) TG_ENABLED=1 ;; no) TG_ENABLED=0 ;; esac
     case "$TG_MTPROTO_ENABLED" in yes) TG_MTPROTO_ENABLED=1 ;; no) TG_MTPROTO_ENABLED=0 ;; esac
-    case "$key" in
-        TG_ENABLED) previous=$TG_ENABLED; TG_ENABLED=$value ;;
-        TG_MTPROTO_ENABLED) previous=$TG_MTPROTO_ENABLED; TG_MTPROTO_ENABLED=$value ;;
+    case "$tg_setting_key" in
+        TG_ENABLED) tg_setting_previous=$TG_ENABLED; TG_ENABLED=$tg_setting_value ;;
+        TG_MTPROTO_ENABLED) tg_setting_previous=$TG_MTPROTO_ENABLED; TG_MTPROTO_ENABLED=$tg_setting_value ;;
     esac
-    [ "$previous" != "$value" ] || { telegram_start_locked; return $?; }
+    [ "$tg_setting_previous" != "$tg_setting_value" ] || { telegram_start_locked; return $?; }
     if [ "$TG_MTPROTO_ENABLED" = 1 ]; then telegram_mtproto_address >/dev/null || return 1; fi
-    set_config_key "$key" "$value" 0600 || { say "не изменить $key"; return 1; }
+    set_config_key "$tg_setting_key" "$tg_setting_value" 0600 || { say "не изменить $tg_setting_key"; return 1; }
     # При ошибке firewall оставляем listener для соединений по старым правилам
     # и сохраняем запрос остановки для следующей попытки.
     if ! telegram_configured; then
@@ -1324,22 +1324,21 @@ telegram_set_mode_locked() {
         return $?
     fi
     if telegram_stop_locked && telegram_start_locked; then return 0; fi
-    set_config_key "$key" "$previous" 0600 || return 1
-    case "$key" in
-        TG_ENABLED) TG_ENABLED=$previous ;;
-        TG_MTPROTO_ENABLED) TG_MTPROTO_ENABLED=$previous ;;
+    set_config_key "$tg_setting_key" "$tg_setting_previous" 0600 || return 1
+    case "$tg_setting_key" in
+        TG_ENABLED) TG_ENABLED=$tg_setting_previous ;;
+        TG_MTPROTO_ENABLED) TG_MTPROTO_ENABLED=$tg_setting_previous ;;
     esac
     { telegram_stop_locked && telegram_start_locked; } || say "не удалось восстановить прежний режим Telegram"
     return 1
 }
 
 telegram_set_mode() {
-    local result
     telegram_lock || return 1
     telegram_set_mode_locked "$@"
-    result=$?
+    tg_setting_result=$?
     telegram_unlock
-    return "$result"
+    return "$tg_setting_result"
 }
 
 telegram_enable() { telegram_set_mode TG_ENABLED 1; }
