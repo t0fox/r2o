@@ -1713,7 +1713,7 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
         observer,
     } = params;
     if let Some(observer) = &observer {
-        observer.start(&relay_init, proto);
+        observer.start(proto);
     }
 
     let BridgeCiphers {
@@ -1743,7 +1743,13 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
             }
 
             let mut reader = reader;
-            let mut buf = vec![0u8; CLIENT_READ_BUF_SIZE];
+            // Router clients usually send small requests, even on large downloads.
+            let initial_size = if observer.is_some() {
+                4096
+            } else {
+                CLIENT_READ_BUF_SIZE
+            };
+            let mut buf = vec![0u8; initial_size];
 
             loop {
                 let n = match reader.read(&mut buf).await {
@@ -1786,6 +1792,9 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                 }
 
                 bytes.add(n);
+                if n == buf.len() && n < CLIENT_READ_BUF_SIZE {
+                    buf.resize(CLIENT_READ_BUF_SIZE, 0);
+                }
             }
 
             // Flush any partial last packet.
@@ -1815,13 +1824,13 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
                 _ => break,
             };
-            if let Some(observer) = &observer {
-                observer.download(&data);
-            }
             let mut data = data;
 
             // Decrypt from Telegram, then re-encrypt for client.
             tg_dec.apply_keystream(&mut data);
+            if let Some(observer) = &observer {
+                observer.download(&data);
+            }
             clt_enc.apply_keystream(&mut data);
 
             if writer.write_all(&data).await.is_err() {

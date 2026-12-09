@@ -1,11 +1,10 @@
 //! Проверка первого ответа Telegram в прямом WSS-потоке.
 
 use crate::crypto::{AesCtr256, ProtoTag, direct_server_stream_cipher};
-use cipher::StreamCipher;
+use cipher::{StreamCipher, StreamCipherSeek};
 use grammers_tl_types::Identifiable;
 
 const MAX_PACKET: usize = 4 * 1024 * 1024;
-const OBSERVER_CHUNK: usize = 16 * 1024;
 const MAX_ABRIDGED_RES_PQ_PADDING: usize = 128;
 
 pub(crate) struct MtprotoResponseObserver {
@@ -129,16 +128,22 @@ impl MtprotoResponseObserver {
             }
 
             let remaining = self.packet_len - self.packet_seen;
-            let amount = (payload.len() - offset).min(OBSERVER_CHUNK).min(remaining);
-            let mut decoded = [0_u8; OBSERVER_CHUNK];
-            decoded[..amount].copy_from_slice(&payload[offset..offset + amount]);
-            if let Some(cipher) = &mut self.cipher {
-                cipher.apply_keystream(&mut decoded[..amount]);
-            }
+            let amount = (payload.len() - offset).min(remaining);
             let prefix_space = self.prefix.len() - self.prefix_len;
             let prefix_copy = amount.min(prefix_space);
-            self.prefix[self.prefix_len..self.prefix_len + prefix_copy]
-                .copy_from_slice(&decoded[..prefix_copy]);
+            let prefix = &mut self.prefix[self.prefix_len..self.prefix_len + prefix_copy];
+            prefix.copy_from_slice(&payload[offset..offset + prefix_copy]);
+            if let Some(cipher) = &mut self.cipher {
+                cipher.apply_keystream(prefix);
+                if amount != prefix_copy {
+                    // Длина тела нужна для границы пакета, его содержимое не проверяется.
+                    let position = cipher.try_current_pos::<u64>().map_err(|_| ())?;
+                    let position = position
+                        .checked_add((amount - prefix_copy) as u64)
+                        .ok_or(())?;
+                    cipher.try_seek(position).map_err(|_| ())?;
+                }
+            }
             self.prefix_len += prefix_copy;
             self.packet_seen += amount;
             offset += amount;
@@ -321,6 +326,25 @@ mod tests {
             assert_eq!(observer.observe(&frame[..17]), Ok(false));
             assert_eq!(observer.observe(&frame[17..]), expected);
         }
+    }
+
+    #[test]
+    fn encrypted_observer_keeps_alignment_after_a_fragmented_large_packet() {
+        let body_len = 64 * 1024 + 8_u32;
+        let mut first = body_len.to_le_bytes().to_vec();
+        first.resize(body_len as usize + 4, 0x5a);
+        let mut second = 40_u32.to_le_bytes().to_vec();
+        second.resize(44, 0xa5);
+        let mut encrypt = server_cipher(&INIT);
+        encrypt.apply_keystream(&mut first);
+        encrypt.apply_keystream(&mut second);
+
+        let mut observer = MtprotoResponseObserver::new(&INIT, ProtoTag::Intermediate);
+        for chunk in first[..first.len() - 3].chunks(8191) {
+            assert_eq!(observer.observe(chunk), Ok(false));
+        }
+        assert_eq!(observer.observe(&first[first.len() - 3..]), Ok(true));
+        assert_eq!(observer.observe(&second), Ok(true));
     }
 
     #[test]

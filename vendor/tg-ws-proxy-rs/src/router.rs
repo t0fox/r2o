@@ -44,9 +44,9 @@ pub trait TcpObserver: Send + Sync {
 }
 
 pub trait WsObserver: Send + Sync {
-    fn start(&self, init: &[u8; 64], proto: ProtoTag);
+    fn start(&self, proto: ProtoTag);
     fn upload(&self, bytes: usize);
-    fn download(&self, encrypted_payload: &[u8]);
+    fn download(&self, plaintext: &[u8]);
     fn upstream_closed(&self);
     fn wait_for_stall(&self) -> BoxFuture<'_, ()>;
 }

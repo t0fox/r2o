@@ -5,7 +5,8 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -202,6 +203,8 @@ impl RouterPolicy for Policy {
                             _guard: guard,
                             _wss: self.runtime.stats().wss_connection(),
                             pending: Mutex::new(WssResponse::default()),
+                            sent: OnceLock::new(),
+                            response_done: AtomicBool::new(false),
                             progress: ((media
                                 && routing::has_cf_fallback(&self.config, &self.runtime))
                                 || unlisted_cf)
@@ -355,7 +358,6 @@ fn local_proto(proto: tg_ws_proxy_rs::crypto::ProtoTag) -> ProtoTag {
 #[derive(Default)]
 struct WssResponse {
     observer: Option<MtprotoResponseObserver>,
-    sent: Option<tokio::time::Instant>,
     confirmed: bool,
 }
 
@@ -363,24 +365,22 @@ struct WssFeedback {
     feedback: RouteFeedback,
     telemetry: ConnectionTelemetry,
     pending: Mutex<WssResponse>,
+    sent: OnceLock<tokio::time::Instant>,
+    response_done: AtomicBool,
     progress: Option<crate::bridge::ResponseProgress>,
     _guard: ConnectionGuard,
     _wss: WssConnectionGuard,
 }
 
 impl WsObserver for WssFeedback {
-    fn start(&self, init: &[u8; 64], proto: tg_ws_proxy_rs::crypto::ProtoTag) {
+    fn start(&self, proto: tg_ws_proxy_rs::crypto::ProtoTag) {
         self.pending.lock().expect("MTProto response lock").observer =
-            Some(MtprotoResponseObserver::new(init, local_proto(proto)));
+            Some(MtprotoResponseObserver::plain(local_proto(proto)));
     }
 
     fn upload(&self, bytes: usize) {
         self.telemetry.record_client_bytes(bytes as u64);
-        self.pending
-            .lock()
-            .expect("MTProto response lock")
-            .sent
-            .get_or_insert_with(tokio::time::Instant::now);
+        self.sent.get_or_init(tokio::time::Instant::now);
         if let Some(progress) = &self.progress {
             progress.sent();
         }
@@ -391,16 +391,16 @@ impl WsObserver for WssFeedback {
         if let Some(progress) = &self.progress {
             progress.received();
         }
-        let mut pending = self.pending.lock().expect("MTProto response lock");
-        if pending.confirmed {
+        if self.response_done.load(Ordering::Relaxed) {
             return;
         }
+        let mut pending = self.pending.lock().expect("MTProto response lock");
         let Some(observer) = pending.observer.as_mut() else {
             return;
         };
         match observer.observe(payload) {
             Ok(true) => {
-                if let Some(started) = pending.sent {
+                if let Some(started) = self.sent.get() {
                     let latency = started.elapsed();
                     self.telemetry.mark_mtproto_response(latency);
                     routing::record_mtproto_response_with_client_latency(
@@ -410,16 +410,20 @@ impl WsObserver for WssFeedback {
                     );
                     pending.confirmed = true;
                     pending.observer = None;
+                    self.response_done.store(true, Ordering::Relaxed);
                 }
             }
             Ok(false) => {}
-            Err(()) => pending.observer = None,
+            Err(()) => {
+                pending.observer = None;
+                self.response_done.store(true, Ordering::Relaxed);
+            }
         }
     }
 
     fn upstream_closed(&self) {
         let pending = self.pending.lock().expect("MTProto response lock");
-        if pending.sent.is_some() && !pending.confirmed {
+        if self.sent.get().is_some() && !pending.confirmed {
             routing::record_mtproto_failure(&self.feedback);
             self.telemetry.set_stage("mtproto_upstream_error");
         }
