@@ -3196,7 +3196,7 @@ esac
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refresh_deadline_stops_pending_probes_and_never_removes_pins() {
         struct StalledNetwork(AtomicUsize);
         impl MetaNetwork for StalledNetwork {
