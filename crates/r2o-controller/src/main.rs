@@ -93,7 +93,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use r2o_controller::portable_atomic::R2oAtomicU64;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 static R2O_CONTROLLER_STOP: AtomicBool = AtomicBool::new(false);
@@ -108,27 +108,27 @@ static R2O_DISCOVERY_WORKERS_START_FAILURES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(unix)]
 static R2O_DISCOVERY_WORKERS_JOIN_FAILURES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(unix)]
-static R2O_GROUP_HITS: AtomicU64 = AtomicU64::new(0);
+static R2O_GROUP_HITS: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_GROUP_VERIFIED: AtomicU64 = AtomicU64::new(0);
+static R2O_GROUP_VERIFIED: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_GROUP_REJECTED: AtomicU64 = AtomicU64::new(0);
+static R2O_GROUP_REJECTED: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_GROUP_TRANSFER_DEMOTED: AtomicU64 = AtomicU64::new(0);
+static R2O_GROUP_TRANSFER_DEMOTED: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_GROUP_PROBES_SAVED: AtomicU64 = AtomicU64::new(0);
+static R2O_GROUP_PROBES_SAVED: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_FIRST_PLAN_MS: AtomicU64 = AtomicU64::new(0);
+static R2O_FIRST_PLAN_MS: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_SIBLING_SYN_HITS: AtomicU64 = AtomicU64::new(0);
+static R2O_SIBLING_SYN_HITS: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_FAST_FAMILY_HITS: AtomicU64 = AtomicU64::new(0);
+static R2O_FAST_FAMILY_HITS: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_PROBES_SAVED_FAMILY: AtomicU64 = AtomicU64::new(0);
+static R2O_PROBES_SAVED_FAMILY: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_FALSE_BINDING_DEMOTED: AtomicU64 = AtomicU64::new(0);
+static R2O_FALSE_BINDING_DEMOTED: R2oAtomicU64 = R2oAtomicU64::new(0);
 #[cfg(unix)]
-static R2O_GROUP_TOTALS_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+static R2O_GROUP_TOTALS_LOGGED: R2oAtomicU64 = R2oAtomicU64::new(u64::MAX);
 /// C `start_worker`: pthread stack явно 1 МиБ, иначе на musl (128 КиБ)
 /// глубокий измерительный стек может тихо испортить память.
 #[cfg(unix)]

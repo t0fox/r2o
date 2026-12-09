@@ -4297,6 +4297,7 @@ pub fn parse_config(
         "TG_CF_PROXY_MODE",
         "TG_DEFAULT_DOMAINS",
         "R2O_PPE_DEOFFLOAD",
+        "R2O_EARLY_TCP_PREFLIGHT",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
     ];
@@ -4327,6 +4328,7 @@ pub fn parse_config(
         "TG_CF_DOMAIN",
         "TG_CF_PROXY_MODE",
         "TG_DEFAULT_DOMAINS",
+        "R2O_EARLY_TCP_PREFLIGHT",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
     ];

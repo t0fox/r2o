@@ -3875,7 +3875,12 @@
     else if (since) li.__since = li.__since ? Math.min(li.__since, since) : since;
     li.__finished = parseTime(s.completed_at);
     var nextResultAt = searchResultTime(s);
-    if (nextResultAt && (!li.__resultAt || nextResultAt > li.__resultAt)) li.__resultAt = nextResultAt;
+    /* Новое время завершения с сервера — новый отсчёт. Одинаковое значение
+       не сбрасывает продление, полученное наведением или раскрытием. */
+    if (nextResultAt !== li.__serverResultAt) {
+      li.__serverResultAt = nextResultAt;
+      li.__resultAt = nextResultAt;
+    }
     var counters = [];
     if (num(s.attempts)) counters.push(count(s.attempts, "кандидат", "кандидата", "кандидатов"));
     if (num(s.probes)) counters.push(count(s.probes, "зонд", "зонда", "зондов"));
