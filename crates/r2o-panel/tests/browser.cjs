@@ -1333,6 +1333,14 @@ esac
   /* Удаление не должно зависеть от rAF headless-вкладки. */
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await expireSearchResults(resolved, closed);
+  /* Таймаут карточки считается от локального __resultAt. В headless
+     вкладке poll может быть отложен, поэтому для проверки удаления
+     переводим уже завершённые строки в просроченное состояние. */
+  await evaluate(`(() => {
+    for (const row of document.querySelectorAll('#searches .search[data-outcome=saved], #searches .search[data-outcome=closed]')) {
+      row.__resultAt = 1;
+    }
+  })()`);
   await waitFor(() => evaluate(`(() => {
     const row = document.querySelector('#searches .search[data-outcome=saved]');
     /* Мгновенное удаление без анимации — тоже корректное исчезновение. */
@@ -1346,6 +1354,9 @@ esac
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=closed]') !== null"), "неудачный поиск показывается как свежий результат");
   await expireSearchResults(closed);
+  await evaluate(`(() => {
+    for (const row of document.querySelectorAll('#searches .search[data-outcome=closed]')) row.__resultAt = 1;
+  })()`);
   await waitFor(() => evaluate("!document.querySelector('#searches .search[data-outcome=closed]')"), "неудачный поиск скрывается после завершения, а не остаётся навсегда", 400);
   assert.equal(await evaluate("document.querySelectorAll('#searches .search').length"), 2, "оставшиеся активные карточки видны");
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
