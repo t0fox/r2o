@@ -1282,6 +1282,8 @@ main { min-width: 0; }
 .search[data-call-state="saved"] { --call-tone: var(--ok); }
 .search[data-call-state="partial"] { --call-tone: var(--amber); }
 .search[data-call-state="failed"] { --call-tone: var(--bad); }
+.search[data-call-state="clear"] { --call-tone: var(--info); }
+.search[data-call-state="clear"] .search-phase { color: var(--info); }
 .search[data-call-state="running"][data-stage="idle"] { --call-tone: var(--ink-3); }
 
 .search-visual {

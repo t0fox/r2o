@@ -10,6 +10,10 @@
      прочитать сводку; наведение, фокус или раскрытые подробности
      продлевают жизнь карточки. */
   var SEARCH_RESULT_MS = 30000;
+  /* «Обходить нечего» — это не провал поиска, а готовый ответ. Такую
+     карточку не нужно держать перед глазами: 2,5 секунды достаточно,
+     чтобы заметить итог; наведение/фокус/раскрытые детали продлевают. */
+  var SEARCH_NO_BYPASS_MS = 2500;
   var IDLE_POLL_MS = 6000;
   var UPDATE_IDLE_POLL_MS = 60000;
   var STALE_MS = 9000;
@@ -3019,6 +3023,13 @@
     return parseTime(search.completed_at);
   }
 
+  function searchNoBypass(search) {
+    var text = [search.application, search.last_result, search.phase,
+      search.question, search.reason, search.details, search.detail, search.note]
+      .map(str).join(" ");
+    return /обходить нечего|обходить не нужно|триггер проходит как есть/i.test(text);
+  }
+
   App.prototype.renderSearches = function (m) {
     var doc = this.doc, self = this;
     var listNode = this.$("searches");
@@ -3053,15 +3064,17 @@
     var keepRows = new Map();
     for (var ci = 0; ci < listNode.children.length; ci++) {
       var child = listNode.children[ci];
+      var limit = child.__shortResult ? SEARCH_NO_BYPASS_MS : SEARCH_RESULT_MS;
       if (child.__r2oKey && (child.__hover || child.__focus || child.__pinned ||
-          (child.__resultAt && now - child.__resultAt < SEARCH_RESULT_MS))) {
+          (child.__resultAt && now - child.__resultAt < limit))) {
         keepRows.set(child.__r2oKey, true);
       }
     }
     var running = m.running.filter(function (s) {
       if (keepRows.has(searchKey(s))) return true;
       var resultAt = searchResultTime(s);
-      return !resultAt || now - resultAt < SEARCH_RESULT_MS;
+      var limit = searchNoBypass(s) ? SEARCH_NO_BYPASS_MS : SEARCH_RESULT_MS;
+      return !resultAt || now - resultAt < limit;
     }).sort(function (a, b) { return (searchResultTime(b) || 0) - (searchResultTime(a) || 0); });
     var empty = !running.length && !m.queued.length;
     var outgoing = empty && listNode.__r2oKey === "live" ? listNode.getBoundingClientRect().height : 0;
@@ -3195,7 +3208,10 @@
 
   var SEARCH_MARKS = {
     queued: "M12 6v6l3 2", running: "M4 12h3l2-4 3 8 3-7 2 3h3",
-    saved: "m6.5 12 3.5 3.5 7.5-8", partial: "M7 12h10", failed: "m8 8 8 8m0-8-8 8"
+    saved: "m6.5 12 3.5 3.5 7.5-8", partial: "M7 12h10",
+    /* Обход не нужен: щит с галочкой, а не красный крест. */
+    clear: "M12 3 4 6v5c0 5 3.4 8.4 8 10 4.6-1.6 8-5 8-10V6l-8-3Zm-3 9 2.3 2.3L15.5 10",
+    failed: "m8 8 8 8m0-8-8 8"
   };
   var SEARCH_RESULTS = new Map([
     ["Установлено транспортное соединение", "Соединение установлено"],
@@ -3869,12 +3885,14 @@
     this.updateClock(li);
 
     var savedResult = s.outcome === "saved", partialResult = s.outcome === "partial", failedResult = s.outcome === "closed";
+    var noBypass = searchNoBypass(s);
+    li.__shortResult = noBypass;
     var verifiedLevel = s.verified ? num(s.verify_level) : null;
     /* Прямой отказ TCP — это недоступный узел, а не неудачный обход:
        план не мог проявиться, если соединение вообще не установилось. */
     var unreachable = failedResult && /i\/o timeout|timed out|истёк срок соединения|не удалось подключить|не установили TCP/i.test(
       str(s.last_result) + " " + str(s.application));
-    var phaseText = savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
+    var phaseText = noBypass ? "Обход не требуется" : savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
       partialResult ? "Проверено частично" : failedResult ? (unreachable ? "Узел не отвечает" : "Обход не подтверждён") :
       phase === "проверяем рецепт синтеза" ? "Проверяем план по сохранённым параметрам" :
       phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
@@ -3965,7 +3983,7 @@
     li.setAttribute("data-stage", stageKey);
     li.setAttribute("data-voice", String(!!tr && tr.voice));
     var done = savedResult || (!s.outcome && phase === TRACK[TRACK.length - 1].phases[0]);
-    var state = done ? "saved" : partialResult ? "partial" : failedResult ? "failed" : stageKey === "0" ? "queued" : "running";
+    var state = noBypass ? "clear" : done ? "saved" : partialResult ? "partial" : failedResult ? "failed" : stageKey === "0" ? "queued" : "running";
     updateSearchMark(doc, li, p, tr, state);
     li.setAttribute("data-done", String(done));
     if (p.trackNote) {
@@ -4030,8 +4048,9 @@
     var rows = this.$("searches").children;
     var now = this.serverNow(), expired = false;
     for (var i = 0; i < rows.length; i++) {
+      var limit = rows[i].__shortResult ? SEARCH_NO_BYPASS_MS : SEARCH_RESULT_MS;
       if (!rows[i].__leaving && rows[i].__resultAt && !rows[i].__hover && !rows[i].__focus && !rows[i].__pinned &&
-          now - rows[i].__resultAt >= SEARCH_RESULT_MS) expired = true;
+          now - rows[i].__resultAt >= limit) expired = true;
       if (rows[i].__parts) this.updateClock(rows[i]);
       else if (rows[i].__r2oKey === "queue") this.updateQueue(rows[i], this.m ? this.m.queued : []);
     }
