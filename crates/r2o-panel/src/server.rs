@@ -380,6 +380,9 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
     if request.path == "/api/warp" || request.path.starts_with("/api/warp/") {
         return warp::api(config, &request, stream);
     }
+    if request.path == "/api/telegram/mtproto-link" {
+        return telegram_mtproto_link(config, &request);
+    }
     if request.path == "/api/telegram/workers" {
         if !matches!(request.method, "GET" | "POST") {
             return text_response(405, "method not allowed\n");
@@ -1985,7 +1988,10 @@ fn snapshot(
         .and_then(|raw| worker_domains_from_bytes(raw).ok())
         .map(|domains| domains.len());
     let tg_running = pid_path_running(&config.telegram_pid_path).is_some();
-    let tg_status = telegram_status(config, tg_enabled, tg_configured, tg_running);
+    let tg_mtproto = telegram_config
+        .as_deref()
+        .is_some_and(telegram_mtproto_enabled);
+    let tg_status = telegram_status(config, tg_enabled || tg_mtproto, tg_configured, tg_running);
     let action = config
         .action
         .lock()
@@ -2085,7 +2091,8 @@ fn snapshot(
         "taken":taken,"version":config.version,"commit":config.commit,"built":config.built,"dirty":config.dirty,
         "config_path":config.config_path,"config_exists":config.config_exists,"mode":config.mode,"panel_listen":config.panel_listen,
         "controls_enabled":config.control_enabled,"control_state":action,"catalog_available":have_catalog,"live_fresh":live_fresh,
-        "engine_running":engine_running,"controller_running":controller_running,"telegram_enabled":tg_enabled,
+        "engine_running":engine_running,"controller_running":controller_running,"telegram_enabled":tg_enabled || tg_mtproto,
+        "telegram_transparent_enabled":tg_enabled, "telegram_mtproto_enabled":tg_mtproto,
         "telegram_configured":tg_configured,"telegram_running":tg_running,"telegram_status":tg_status,"telegram_port":config.tg_port,"telegram_stats":read_telegram_stats(&config.telegram_stats_path),
         "state_dir":config.state_dir,"state_dir_note":state_dir_note(&config.state_dir),"queue_num":config.queue_num,
         "unknown_keys":config.unknown_keys,"started_at":started,"uptime_seconds":uptime,"stages":stages,"absent":absent,
@@ -2181,6 +2188,16 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
             "/api/control/telegram-disable",
             "telegram-disable",
             "Отключение Telegram-туннеля",
+        ),
+        (
+            "/api/control/telegram-mtproto-enable",
+            "telegram-mtproto-enable",
+            "Включение входа MTProto",
+        ),
+        (
+            "/api/control/telegram-mtproto-disable",
+            "telegram-mtproto-disable",
+            "Отключение входа MTProto",
         ),
         (
             "/api/control/telegram-check",
@@ -2286,7 +2303,7 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         );
     }
     let telegram_check = matches!(command, "telegram-check" | "telegram-check-extended");
-    if (command == "telegram-enable" || telegram_check)
+    if (matches!(command, "telegram-enable" | "telegram-mtproto-enable") || telegram_check)
         && !telegram_config_flags(&config.config_path).1
     {
         return json_response(
@@ -3445,6 +3462,84 @@ fn telegram_config_flags_from_bytes(raw: &[u8]) -> (bool, bool) {
     (enabled, configured && mode_seen && local)
 }
 
+fn telegram_mtproto_enabled(raw: &[u8]) -> bool {
+    raw.split(|&byte| byte == b'\n')
+        .filter(|line| config_key_bytes(line) == Some(b"TG_MTPROTO_ENABLED"))
+        .filter_map(|line| {
+            std::str::from_utf8(line)
+                .ok()?
+                .split_once('=')
+                .map(|(_, value)| value)
+        })
+        .filter_map(|value| strip_config_quotes(value.trim()).ok())
+        .last()
+        .is_some_and(|value| matches!(value, "1" | "yes"))
+}
+
+fn telegram_mtproto_link(config: &Config, request: &Request<'_>) -> Response {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use r2o_core::telegram_mtproto::{SECRET_FILE, read_secret, valid_bind_ip};
+    use std::fmt::Write as _;
+    use std::net::SocketAddr;
+
+    if request.method != "POST" {
+        return text_response(405, "method not allowed\n");
+    }
+    if !config.control_enabled || !same_origin(request) {
+        return json_response(
+            403,
+            &json!({"message":"Ссылка доступна из панели управления"}),
+        );
+    }
+    let unavailable = || {
+        json_response(503, &json!({"message":"Вход MTProto ещё не готов"}))
+            .header("Cache-Control", "no-store")
+    };
+    if !read_regular_file(&config.config_path, BODY_MAX)
+        .is_ok_and(|config| telegram_mtproto_enabled(&config))
+    {
+        return unavailable();
+    }
+    let Some(address) = read_telegram_stats(&config.telegram_stats_path)
+        .and_then(|stats| {
+            stats["mtproto_address"]
+                .as_str()?
+                .parse::<SocketAddr>()
+                .ok()
+        })
+        .filter(|address| valid_bind_ip(address.ip()))
+    else {
+        return unavailable();
+    };
+    let Ok(secret) = read_secret(&config.state_dir.join(SECRET_FILE)) else {
+        return unavailable();
+    };
+    let ip = address.ip().to_string().replace(':', "%3A");
+    let mut link = format!("tg://proxy?server={ip}&port={}&secret=dd", address.port());
+    for byte in secret {
+        write!(link, "{byte:02x}").expect("writing to a string");
+    }
+    // Phone cameras recognize an HTTPS URL and the Telegram app handles
+    // this proxy link. The local action button uses the tg: scheme directly.
+    let qr_link = link.replacen("tg://", "https://t.me/", 1);
+    let Ok(qr) = QrCode::encode_text(&qr_link, QrCodeEcc::Medium) else {
+        return unavailable();
+    };
+    let rows: Vec<String> = (0..qr.size())
+        .map(|y| {
+            (0..qr.size())
+                .map(|x| if qr.get_module(x, y) { '1' } else { '0' })
+                .collect()
+        })
+        .collect();
+    json_response(
+        200,
+        &json!({"address":address.to_string(), "link":link, "qr":rows}),
+    )
+    .header("Cache-Control", "no-store")
+    .header("Referrer-Policy", "no-referrer")
+}
+
 fn telegram_status(
     config: &Config,
     enabled: bool,
@@ -4281,6 +4376,9 @@ pub fn parse_config(
         "R2O_GATE",
         "D2K_GATE",
         "TG_ENABLED",
+        "TG_MTPROTO_ENABLED",
+        "TG_MTPROTO_PORT",
+        "TG_MTPROTO_IP",
         "TG_MODE",
         "TG_DC_MAP_PATH",
         "TG_RELAY_URL",
@@ -4314,6 +4412,9 @@ pub fn parse_config(
         "R2O_GATE",
         "D2K_GATE",
         "TG_ENABLED",
+        "TG_MTPROTO_ENABLED",
+        "TG_MTPROTO_PORT",
+        "TG_MTPROTO_IP",
         "TG_MODE",
         "TG_DC_MAP_PATH",
         "TG_RELAY_URL",

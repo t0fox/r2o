@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cipher::StreamCipher;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
@@ -499,10 +499,26 @@ impl MediaClient {
         route: &mut LiveRoute,
         telemetry: &ConnectionTelemetry,
     ) -> Result<(), MediaError> {
-        let (mut reader, mut writer) = stream.into_split();
-        let (mut decrypt, _) = crate::transparent::direct_stream_ciphers(&init);
-        let mut encrypt = direct_server_stream_cipher(&init);
-        let mut observer = crate::response_observer::MtprotoResponseObserver::new(&init, proto);
+        let io = stream.into_split();
+        let (decrypt, _) = crate::transparent::direct_stream_ciphers(&init);
+        let encrypt = direct_server_stream_cipher(&init);
+        self.relay_with_ciphers(io, (decrypt, encrypt), proto, route, telemetry)
+            .await
+    }
+
+    pub(crate) async fn relay_with_ciphers<R, W>(
+        self,
+        (mut reader, mut writer): (R, W),
+        (mut decrypt, mut encrypt): (AesCtr256, AesCtr256),
+        proto: ProtoTag,
+        route: &mut LiveRoute,
+        telemetry: &ConnectionTelemetry,
+    ) -> Result<(), MediaError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut observer = crate::response_observer::MtprotoResponseObserver::plain(proto);
         let (send, mut receive) = mpsc::channel(1);
         let buffers = &self.buffers;
         let activity = PayloadActivity::new();
@@ -557,8 +573,6 @@ impl MediaClient {
                             return Err(MediaError::new("mtproto", "неверное выравнивание ответа /api"));
                         }
                         let mut header = response_header(reply.bytes.len(), proto);
-                        encrypt.apply_keystream(&mut header);
-                        encrypt.apply_keystream(&mut reply.bytes);
                         if !confirmed {
                             let observed = observer.observe(&header).and_then(|_| observer.observe(&reply.bytes));
                             if observed == Ok(true) {
@@ -570,6 +584,8 @@ impl MediaClient {
                                 );
                             }
                         }
+                        encrypt.apply_keystream(&mut header);
+                        encrypt.apply_keystream(&mut reply.bytes);
                         telemetry.record_upstream_bytes((header.len() + reply.bytes.len()) as u64);
                         activity.touch();
                         writer.write_all(&header).await.map_err(|e| MediaError::new("client", e))?;

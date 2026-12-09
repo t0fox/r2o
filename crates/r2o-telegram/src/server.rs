@@ -108,6 +108,7 @@ async fn rebind_listener(
 pub enum RunError {
     InvalidListenAddress(String),
     CaBundle(String),
+    Upstream(String),
     ResourceLimits {
         fd_limit: usize,
         memory_budget_bytes: usize,
@@ -129,6 +130,7 @@ impl std::fmt::Display for RunError {
             Self::InvalidListenAddress(address) => {
                 write!(f, "неверный адрес прослушивания: {address}")
             }
+            Self::Upstream(error) => write!(f, "Telegram: {error}"),
             Self::CaBundle(error) => {
                 write!(f, "не удалось загрузить доверенные сертификаты: {error}")
             }
@@ -172,7 +174,7 @@ pub async fn run(
     config: Config,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), RunError> {
-    run_with_listen(config, shutdown, |_| {}).await
+    crate::upstream::run(config, shutdown).await
 }
 
 pub async fn run_with_listen(

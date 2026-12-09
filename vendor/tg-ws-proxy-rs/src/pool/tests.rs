@@ -1,0 +1,104 @@
+use super::*;
+
+#[test]
+fn direct_refill_is_reserved_before_a_task_can_be_spawned() {
+    let pool = WsPool::new(4, Duration::from_secs(60));
+    let key = (2, true);
+
+    assert!(pool.reserve_refill(key));
+    for _ in 0..1_000 {
+        assert!(!pool.reserve_refill(key));
+    }
+    assert_eq!(pool.refilling.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn cloudflare_refill_is_reserved_before_a_task_can_be_spawned() {
+    let pool = WsPool::new(4, Duration::from_secs(60));
+    let key = (CfTier::Worker, 2, true);
+
+    assert!(pool.reserve_cf_refill(key));
+    for _ in 0..1_000 {
+        assert!(!pool.reserve_cf_refill(key));
+    }
+    assert_eq!(pool.cf_refilling.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_direct_miss_burst_spawns_one_refill_task() {
+    let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
+
+    for _ in 0..1_000 {
+        pool.schedule_refill(2, true, "203.0.113.10", false);
+    }
+
+    assert_eq!(pool.refill_task_spawns.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_cloudflare_prefetch_burst_spawns_one_refill_task() {
+    let pool = Arc::new(WsPool::new(4, Duration::from_secs(60)));
+
+    for _ in 0..1_000 {
+        pool.cf_prefetch(CfTarget {
+            tier: CfTier::Worker,
+            dc: 2,
+            is_media: true,
+            dst: "149.154.167.51".to_string(),
+            domain: "worker.example".to_string(),
+            skip_tls_verify: false,
+            connect_timeout: Duration::from_secs(1),
+            disable_tls: false,
+        });
+    }
+
+    assert_eq!(pool.cf_refill_task_spawns.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_proxy_spare_with_an_old_domain_order_is_discarded() {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        ws.next().await
+    });
+    let pool = Arc::new(WsPool::new(0, Duration::from_secs(60)));
+    let stream = pool
+        .runtime()
+        .outbound()
+        .connect("127.0.0.1", addr.port(), Duration::from_secs(1))
+        .await
+        .unwrap();
+    let (ws, _) = client_async("ws://127.0.0.1", MaybeTlsStream::Plain(stream))
+        .await
+        .unwrap();
+
+    let key = (CfTier::Proxy, 2, false);
+    let old = ["a.example".to_string(), "b.example".to_string()];
+    let current = [old[1].clone(), old[0].clone()];
+    pool.cf_idle.lock().await.insert(
+        key,
+        vec![CfEntry {
+            ws,
+            created: Instant::now(),
+            domain: "kws2.a.example".to_string(),
+            proxy_order: Some(Arc::from(old)),
+            dst: String::new(),
+            skip_tls_verify: false,
+            connect_timeout: Duration::from_secs(1),
+            disable_tls: true,
+        }],
+    );
+    assert!(
+        pool.cf_get_for_order(CfTier::Proxy, 2, false, Some(&current))
+            .await
+            .is_none()
+    );
+    assert!(pool.cf_idle.lock().await[&key].is_empty());
+    server.await.unwrap();
+}

@@ -95,6 +95,7 @@ pub fn global() -> Arc<RuntimeStats> {
 pub struct RuntimeStats {
     started_at: AtomicCounterU64,
     listener_ready: AtomicBool,
+    mtproto_address: Mutex<Option<std::net::SocketAddr>>,
     active_connections: AtomicUsize,
     max_connections: AtomicUsize,
     memory_budget: std::sync::Mutex<Option<Arc<crate::memory_budget::MemoryBudget>>>,
@@ -153,6 +154,8 @@ pub struct LatencyPercentiles {
 pub struct StatsSnapshot {
     pub process_started_at: u64,
     pub listener_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtproto_address: Option<std::net::SocketAddr>,
     pub active_connections: usize,
     pub active_sessions: Vec<ActiveRouteSession>,
     pub route_sessions_truncated: bool,
@@ -326,6 +329,8 @@ pub struct R2oStatsSnapshot {
     pub client_response_latency_p95_us: u64,
     // Явные R2O-расширения, которые читает панель.
     pub listener_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtproto_address: Option<std::net::SocketAddr>,
     pub wss_established: u64,
     pub mtproto_success: u64,
     pub mtproto_failure: u64,
@@ -399,6 +404,10 @@ impl RuntimeStats {
 
     pub fn set_listener_ready(&self, ready: bool) {
         self.listener_ready.store(ready, Ordering::Release);
+    }
+
+    pub(crate) fn set_mtproto_address(&self, address: Option<std::net::SocketAddr>) {
+        *self.mtproto_address.lock().expect("MTProto address lock") = address;
     }
 
     pub fn listener_ready(&self) -> bool {
@@ -770,6 +779,7 @@ impl RuntimeStats {
             client_response_latency_p50_us: percentile(50),
             client_response_latency_p95_us: percentile(95),
             listener_ready: donor.listener_ready,
+            mtproto_address: donor.mtproto_address,
             wss_established: donor.wss_established,
             mtproto_success: donor.mtproto_success,
             mtproto_failure: donor.mtproto_failure,
@@ -814,6 +824,7 @@ impl RuntimeStats {
         StatsSnapshot {
             process_started_at: self.started_at.load(Ordering::Acquire),
             listener_ready: self.listener_ready.load(Ordering::Acquire),
+            mtproto_address: *self.mtproto_address.lock().expect("MTProto address lock"),
             active_connections,
             route_sessions_truncated,
             active_sessions,

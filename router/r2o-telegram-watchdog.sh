@@ -18,6 +18,7 @@ STATE=${TG_WATCHDOG_STATE:-$STATE_DIR/telegram-health.failures}
 RESTARTS=${TG_WATCHDOG_RESTARTS:-$STATE_DIR/telegram-health.restarts}
 LIMITED=${TG_WATCHDOG_LIMITED:-$STATE_DIR/telegram-health.restart-limited}
 TG_ENABLED=${TG_ENABLED:-0}
+TG_MTPROTO_ENABLED=${TG_MTPROTO_ENABLED:-0}
 TG_MODE=${TG_MODE:-local}
 
 positive_setting() {
@@ -53,7 +54,7 @@ watchdog_log() {
 }
 
 telegram_configured() {
-    case "$TG_ENABLED" in 1|yes) ;; *) return 1 ;; esac
+    case "$TG_ENABLED:$TG_MTPROTO_ENABLED" in 1:*|yes:*|*:1|*:yes) ;; *) return 1 ;; esac
     [ "$TG_MODE" = local ]
 }
 

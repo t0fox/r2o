@@ -23,7 +23,7 @@ use crate::ws_client::{CooldownMap, media_tag};
 
 const INITIAL_PREFIX_LEN: usize = 8;
 const DIRECT_RETRY_DELAY: Duration = Duration::from_secs(30);
-type DirectRecoveryKey = (
+pub(crate) type DirectRecoveryKey = (
     SocketAddr,
     Option<u32>,
     bool,
@@ -31,6 +31,14 @@ type DirectRecoveryKey = (
     usize,
 );
 static DIRECT_RECOVERY_WAIT: CooldownMap<DirectRecoveryKey> = CooldownMap::new();
+
+pub(crate) fn direct_tcp_cooling(key: &DirectRecoveryKey) -> bool {
+    DIRECT_RECOVERY_WAIT.active(key)
+}
+
+pub(crate) fn record_direct_tcp_failure(key: DirectRecoveryKey) {
+    DIRECT_RECOVERY_WAIT.fail(key, DIRECT_RETRY_DELAY);
+}
 
 #[derive(Clone, Copy)]
 enum TrafficDirection {
@@ -146,7 +154,7 @@ async fn read_initial_prefix(
     Ok(prefix)
 }
 
-fn should_forward_unmapped_direct(
+pub(crate) fn should_forward_unmapped_direct(
     error: &RouteLookupError,
     init: &transparent::ClientInit,
 ) -> bool {
@@ -157,7 +165,7 @@ fn should_forward_unmapped_direct(
         )
 }
 
-fn dc_candidate_for_unmapped(destination: SocketAddr) -> Option<u32> {
+pub(crate) fn dc_candidate_for_unmapped(destination: SocketAddr) -> Option<u32> {
     // Точный адрес подтвердил DC5 в аутентифицированном help.getConfig.
     (destination.port() == 443
         && destination.ip().to_canonical() == Ipv4Addr::new(91, 108, 56, 137))

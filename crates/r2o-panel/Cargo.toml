@@ -10,6 +10,7 @@ default = ["keendns"]
 keendns = ["dep:hex", "dep:pbkdf2", "dep:sha2", "dep:subtle"]
 
 [dependencies]
+qrcodegen = "1.8"
 hex = { version = "0.4", optional = true }
 libc = "0.2"
 miniz_oxide = "0.9.1"

@@ -39,6 +39,9 @@ const DEFAULT_CONFIG_KEYS: &[&str] = &[
     "TG_ENABLED",
     "TG_MODE",
     "TG_PORT",
+    "TG_MTPROTO_ENABLED",
+    "TG_MTPROTO_PORT",
+    "TG_MTPROTO_IP",
     "R2O_PPE_DEOFFLOAD",
     "R2O_EARLY_TCP_PREFLIGHT",
     "R2O_SOFTWARE_PATH_ENDPOINTS",
@@ -392,7 +395,13 @@ fn validate_value(key: &str, value: &str, donor: bool) -> io::Result<()> {
                 })
         }
         "QUEUE_NUM" | "QUEUE_NUM6" => value.parse::<u16>().is_ok(),
-        "TG_PORT" => value.parse::<u16>().is_ok_and(|port| port > 0),
+        "TG_PORT" | "TG_MTPROTO_PORT" => value.parse::<u16>().is_ok_and(|port| port > 0),
+        "TG_MTPROTO_IP" => {
+            value.is_empty()
+                || value
+                    .parse()
+                    .is_ok_and(r2o_core::telegram_mtproto::valid_bind_ip)
+        }
         "R2O_FLOW_CAPACITY" => value.parse::<u32>().is_ok_and(|capacity| capacity > 0),
         "R2O_MEASUREMENT_LIMIT" => value
             .parse::<u8>()
@@ -400,6 +409,7 @@ fn validate_value(key: &str, value: &str, donor: bool) -> io::Result<()> {
         "IPV6_ENABLED"
         | "AUTOUPDATE"
         | "TG_ENABLED"
+        | "TG_MTPROTO_ENABLED"
         | "R2O_PPE_DEOFFLOAD"
         | "R2O_EARLY_TCP_PREFLIGHT" => matches!(value, "0" | "1"),
         "LOGMAX" | "LOGKEEP" => value

@@ -74,7 +74,7 @@ for ARCH do
     install -m 0644 "$ROOT/router/files/meta-ranges.txt" "$STAGE/router/files/meta-ranges.txt"
     install -m 0644 "$ROOT/router/controller-applets" "$STAGE/router/controller-applets"
     mkdir -p "$STAGE/router/licenses"
-    for donor in dfw geneva-c marked musl-copyright nlink public-suffix-list r2o-prior-mit \
+    for donor in dfw geneva-c marked musl-copyright nlink public-suffix-list qrcodegen r2o-prior-mit \
         rust-iptables rust-std-apache rust-std-mit tailscale traffic-components-mit zig-license; do
         install -m 0644 "$ROOT/docs/licenses/$donor.txt" "$STAGE/router/licenses/$donor.txt"
     done

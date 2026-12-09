@@ -391,6 +391,33 @@ impl DcMapStore {
         ))
     }
 
+    pub(crate) fn mtproto_destination(&self, dc: u32, media: bool) -> Option<std::net::SocketAddr> {
+        if let Some(snapshot) = self.current()
+            && unix_time().saturating_sub(snapshot.fetched_at) <= CACHE_MAX_AGE_SECS
+            && let Some(endpoint) = snapshot
+                .endpoints
+                .iter()
+                .filter(|endpoint| {
+                    endpoint.id == dc
+                        && !endpoint.cdn
+                        && !endpoint.tcpo_only
+                        && endpoint.secret.is_none()
+                        && (!endpoint.media_only || media)
+                        && endpoint.port == 443
+                })
+                .min_by_key(|endpoint| {
+                    (
+                        endpoint.media_only != media,
+                        endpoint.ipv6,
+                        !endpoint.is_static,
+                    )
+                })
+        {
+            return Some(std::net::SocketAddr::new(endpoint.address, endpoint.port));
+        }
+        crate::config::mtproto_bootstrap_ip(dc, media).map(|ip| std::net::SocketAddr::new(ip, 443))
+    }
+
     /// Принимает только полную, структурно корректную конфигурацию.
     /// Ошибка проверки или записи оставляет активную last-known-good карту нетронутой.
     pub fn install(&self, incoming: DcSnapshot, now: i64) -> Result<DcSnapshot, String> {

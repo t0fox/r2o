@@ -1608,7 +1608,7 @@ impl Route<'_> {
     }
 
     /// Последний direct TCP путь к проверенному адресу назначения.
-    fn tcp_last_resort(&self, target_ip: &str, reason: &str) -> Option<Upstream> {
+    pub(crate) fn tcp_last_resort(&self, target_ip: &str, reason: &str) -> Option<Upstream> {
         let route_key = direct_route_key(self.dc, self.is_media, target_ip);
         if self.timeouts.tcp_fallback.is_zero() {
             info!(

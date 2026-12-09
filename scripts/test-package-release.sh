@@ -50,7 +50,7 @@ printf '%s\n' router/licenses/ router/licenses/dfw.txt router/licenses/nlink.txt
     router/licenses/musl-copyright.txt router/licenses/zig-license.txt \
     router/licenses/rust-std-apache.txt router/licenses/rust-std-mit.txt \
     router/licenses/rust-iptables.txt router/licenses/tailscale.txt \
-    router/licenses/marked.txt router/licenses/r2o-prior-mit.txt \
+    router/licenses/marked.txt router/licenses/qrcodegen.txt router/licenses/r2o-prior-mit.txt \
     router/licenses/traffic-components-mit.txt router/licenses/telegram-mit.txt \
     router/licenses/OFL-manrope.txt router/licenses/OFL-plexmono.txt \
     router/licenses/OFL-unbounded.txt router/licenses/cargo-licenses.txt.gz \
@@ -60,7 +60,7 @@ cmp "$TEMP/expected" "$TEMP/entries"
 [ "$(tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/controller-applets)" = R2O-CONTROLLER-APPLETS-5 ]
 tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" router/files/meta-ranges.txt |
     cmp - "$ROOT/router/files/meta-ranges.txt"
-for donor in dfw geneva-c marked musl-copyright nlink public-suffix-list r2o-prior-mit \
+for donor in dfw geneva-c marked musl-copyright nlink public-suffix-list qrcodegen r2o-prior-mit \
     rust-iptables rust-std-apache rust-std-mit tailscale traffic-components-mit zig-license; do
     tar -xOzf "$TEMP/out/r2o-mipsel.tar.gz" "router/licenses/$donor.txt" |
         cmp - "$ROOT/docs/licenses/$donor.txt"

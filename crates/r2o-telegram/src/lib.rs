@@ -27,4 +27,5 @@ pub mod splitter;
 pub mod stats;
 pub mod transparent;
 pub mod transparent_proxy;
+mod upstream;
 pub mod ws_client;

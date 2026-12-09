@@ -2203,6 +2203,8 @@
   var ENDPOINTS = {
     start: "start", stop: "stop", restart: "restart", "clear-found": "clear-found",
     "telegram-enable": "telegram-enable", "telegram-disable": "telegram-disable",
+    "telegram-mtproto-enable": "telegram-mtproto-enable",
+    "telegram-mtproto-disable": "telegram-mtproto-disable",
     "telegram-check": "telegram-check",
     "telegram-check-extended": "telegram-check-extended",
     "meta-protection-on": "meta-protection-on", "meta-protection-off": "meta-protection-off",
@@ -2658,6 +2660,7 @@
     var self = this;
     if (action === "telegram-workers") { this.openTelegramWorkers(); return; }
     if (action === "telegram-cf-proxy") { this.openTelegramProxy(); return; }
+    if (action === "telegram-mtproto-link") { this.openTelegramMtproto(); return; }
     if (action === "cancel") { this.armed = null; this.renderActions(); return; }
     if (CONFIRM[action] && !confirmed) {
       if (this.pending) return;
@@ -4843,6 +4846,109 @@
     return /^R2O(\s|$)/i.test(text) ? text : "R2O " + text;
   }
 
+  App.prototype.openTelegramMtproto = function () {
+    if (this.mtprotoDialog) return;
+    var self = this, doc = this.doc;
+    var dialog = this.mtprotoDialog = el(doc, "dialog", "tg-worker-dialog tg-mtproto-dialog");
+    var heading = el(doc, "h2", "", "Подключение по MTProto");
+    heading.id = "tg-mtproto-title";
+    dialog.setAttribute("aria-labelledby", heading.id);
+    var address = el(doc, "p", "tg-mtproto-address");
+    var status = el(doc, "p", "tg-worker-message", "Загружаем ссылку…");
+    status.setAttribute("role", "status");
+    var canvas = el(doc, "canvas", "tg-mtproto-qr");
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", "QR-код подключения к Telegram-прокси");
+    canvas.hidden = true;
+    var actions = el(doc, "div", "tg-worker-footer tg-mtproto-actions");
+    var close = el(doc, "button", "btn", "Закрыть");
+    close.type = "button";
+    close.setAttribute("data-variant", "ghost");
+    close.addEventListener("click", function () { dialog.close(); });
+    actions.appendChild(close);
+    dialog.append(heading, address, canvas, status, actions);
+    doc.body.appendChild(dialog);
+    dialog.addEventListener("close", function () {
+      self.mtprotoDialog = null;
+      dialog.remove();
+    });
+    dialog.showModal();
+    this.win.fetch("/api/telegram/mtproto-link", { method: "POST", cache: "no-store" }).then(function (response) {
+      return response.json().then(function (payload) {
+        if (!response.ok) throw new Error(payload.message);
+        return payload;
+      });
+    }).then(function (payload) {
+      if (self.mtprotoDialog !== dialog) return;
+      var link = str(payload.link), rows = list(payload.qr), length = rows.length;
+      if (!/^tg:\/\/proxy\?server=[0-9a-fA-F.:%]+&port=\d+&secret=dd[0-9a-f]{32}$/.test(link)
+          || length < 21 || length > 57
+          || !rows.every(function (row) { return /^[01]+$/.test(row) && row.length === length; })) {
+        throw new Error("Служба вернула некорректную ссылку");
+      }
+      address.textContent = str(payload.address);
+      var scale = Math.floor(256 / (length + 8));
+      canvas.width = canvas.height = (length + 8) * scale;
+      var context = canvas.getContext("2d");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#000";
+      rows.forEach(function (row, y) {
+        for (var x = 0; x < length; x++) {
+          if (row[x] === "1") context.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+        }
+      });
+      canvas.hidden = false;
+      status.textContent = "Подключите телефон к Wi‑Fi роутера и отсканируйте код.";
+      var open = el(doc, "a", "btn", "Открыть в Telegram");
+      open.setAttribute("data-variant", "primary");
+      open.href = link;
+      actions.prepend(open);
+
+      var field = el(doc, "input", "tg-mtproto-link");
+      field.type = "text";
+      field.readOnly = true;
+      field.value = link;
+      field.hidden = true;
+      field.setAttribute("aria-label", "Ссылка MTProto");
+      dialog.insertBefore(field, actions);
+
+      var copy = el(doc, "button", "btn", "Скопировать ссылку");
+      copy.type = "button";
+      function copied() {
+        field.hidden = true;
+        status.textContent = "Ссылка скопирована.";
+      }
+      function copySelection() {
+        if (self.mtprotoDialog !== dialog) return;
+        field.hidden = false;
+        field.focus();
+        field.select();
+        try {
+          if (doc.execCommand("copy")) {
+            copied();
+            copy.focus();
+            return;
+          }
+        } catch (_) {
+          // Keep the link selected when the browser blocks copying.
+        }
+        status.textContent = "Ссылка выделена. Скопируйте её вручную.";
+      }
+      copy.addEventListener("click", function () {
+        var clipboard = self.win.navigator.clipboard;
+        if (clipboard && typeof clipboard.writeText === "function") {
+          clipboard.writeText(link).then(copied, copySelection);
+        } else {
+          copySelection();
+        }
+      });
+      actions.insertBefore(copy, close);
+    }).catch(function (error) {
+      status.textContent = str(error && error.message) || "Не удалось загрузить ссылку.";
+    });
+  };
+
   function proxyScene(doc) {
     var root = el(doc, "div", "tg-proxy");
     var hero = el(doc, "section", "tg-hero");
@@ -4860,7 +4966,7 @@
     note.setAttribute("data-tg-state-note", "");
     var meta = el(doc, "div", "tg-meta");
     var portChip = el(doc, "span", "tg-chip");
-    portChip.append(el(doc, "span", "", "Порт"), el(doc, "b", "", "1443"));
+    portChip.append(el(doc, "span", "", "Порт перехвата"), el(doc, "b", "", "1443"));
     portChip.lastChild.setAttribute("data-tg-port", "");
     var modeChip = el(doc, "span", "tg-chip");
     modeChip.append(el(doc, "span", "", "Режим"), el(doc, "b", "", "MTProto → WS / HTTP/2"));
@@ -4872,6 +4978,30 @@
     var actions = el(doc, "div", "tg-actions");
     actions.setAttribute("data-tg-actions", "");
     hero.append(orb, copy, actions);
+
+    var modes = el(doc, "section", "tg-modes");
+    modes.setAttribute("aria-label", "Входы Telegram-прокси");
+    [["transparent", "Прозрачный режим", "Клиенты в сети роутера"],
+      ["mtproto", "MTProto по ссылке или QR", "Подключение из Telegram"]].forEach(function (entry) {
+      var row = el(doc, "div", "tg-mode");
+      var label = el(doc, "label", "tg-mode-label");
+      var details = el(doc, "span", "tg-mode-copy");
+      var status = el(doc, "span", "tg-mode-status", entry[2]);
+      status.setAttribute("data-tg-mode-status-" + entry[0], "");
+      details.append(el(doc, "strong", "", entry[1]), status);
+      var checkbox = el(doc, "input", "tg-mode-switch");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("role", "switch");
+      checkbox.setAttribute("data-tg-mode-" + entry[0], "");
+      label.append(details, checkbox);
+      row.appendChild(label);
+      if (entry[0] === "mtproto") {
+        var share = el(doc, "div", "tg-mode-share");
+        share.setAttribute("data-tg-mode-share", "");
+        row.appendChild(share);
+      }
+      modes.appendChild(row);
+    });
 
     var settings = el(doc, "section", "tg-settings");
     [["workers", "CF Workers", "boxes"], ["proxy", "CF Proxy", "reapply"]].forEach(function (item) {
@@ -4971,7 +5101,7 @@
     var firewall = el(doc, "div", "tg-check-time");
     firewall.setAttribute("data-tg-firewall", "");
     firewall.hidden = true;
-    root.append(hero, settings, firewall, stats, diagnostics, flowCard, routes);
+    root.append(hero, modes, settings, firewall, stats, diagnostics, flowCard, routes);
     if (global.R2oTelegramFlow && global.R2oTelegramFlow.mountTelegramFlow) {
       root.__flow = global.R2oTelegramFlow.mountTelegramFlow(canvas);
     }
@@ -5208,6 +5338,7 @@
     var body = this.$("telegram-body");
     var stale = doc.body.getAttribute("data-stale") === "true";
     var key = JSON.stringify([st, snap.telegram_enabled, snap.telegram_configured, snap.telegram_port, stats, snap.telegram_diagnostics,
+      snap.telegram_transparent_enabled, snap.telegram_mtproto_enabled,
       snap.telegram_cf_proxy, snap.telegram_worker_count,
       snap.controls_enabled, busy, this.pending, stale]);
     if (!force && body.__r2oKey === key) return;
@@ -5237,6 +5368,14 @@
             };
           })
       };
+      var self = this;
+      ["transparent", "mtproto"].forEach(function (mode) {
+        var checkbox = scene.querySelector("[data-tg-mode-" + mode + "]");
+        checkbox.addEventListener("change", function () {
+          var prefix = mode === "mtproto" ? "telegram-mtproto-" : "telegram-";
+          self.act(prefix + (checkbox.checked ? "enable" : "disable"));
+        });
+      });
       body.replaceChildren(scene);
       if (ui.scene.__flow) ui.scene.__flow.attach();
     }
@@ -5258,7 +5397,7 @@
       var portText = String(snap.telegram_port || 1443);
       if (ui.port.textContent !== portText) ui.port.textContent = portText;
     }
-    var buttons = [], checks = [];
+    var checks = [];
     var proxy = snap.telegram_cf_proxy;
     var workerCount = snap.telegram_worker_count;
     var active = stats && stats.cf_domain_pool && stats.cf_domain_pool.domains;
@@ -5279,18 +5418,31 @@
     proxySettings.setAttribute("aria-label", "Настроить CF Proxy");
     ui.scene.querySelector("[data-tg-setting-action-workers]").replaceChildren(workerSettings);
     ui.scene.querySelector("[data-tg-setting-action-proxy]").replaceChildren(proxySettings);
+    var transparentOn = snap.telegram_transparent_enabled === undefined
+      ? !!snap.telegram_enabled : !!snap.telegram_transparent_enabled;
+    var mtprotoOn = !!snap.telegram_mtproto_enabled;
+    var available = str(stats && stats.mtproto_address);
+    var modeToggle = ui.scene.querySelector("[data-tg-mode-transparent]");
+    var mtprotoToggle = ui.scene.querySelector("[data-tg-mode-mtproto]");
+    if (ui.port) ui.port.parentElement.hidden = !transparentOn;
+    modeToggle.checked = transparentOn;
+    mtprotoToggle.checked = mtprotoOn;
+    modeToggle.disabled = mtprotoToggle.disabled = busy || !snap.controls_enabled || !snap.telegram_configured;
+    var mtprotoStatus = ui.scene.querySelector("[data-tg-mode-status-mtproto]");
+    var modeStatusText = mtprotoOn ? available || "Ожидает запуска" : "Подключение из Telegram";
+    if (mtprotoStatus.textContent !== modeStatusText) mtprotoStatus.textContent = modeStatusText;
+    var share = ui.scene.querySelector("[data-tg-mode-share]");
+    var showShare = snap.controls_enabled && mtprotoOn && !!available;
+    share.hidden = !showShare;
+    if (showShare && !share.firstChild) {
+      share.appendChild(this.button("telegram-mtproto-link", "Ссылка и QR", null, "ghost", false));
+    }
     if (snap.controls_enabled) {
-      if (info.on) {
-        buttons.push(this.button("telegram-disable", "Остановить прокси", "stop", null, busy));
-      } else {
-        buttons.push(this.button("telegram-enable", "Запустить прокси", "send", "primary", busy || !snap.telegram_configured));
-      }
       checks.push(this.button("telegram-check", "Проверить DC1–DC5", "check", "primary", busy || !snap.telegram_configured));
       if (proxy && proxy.mode !== "own") {
         checks.push(this.button("telegram-check-extended", "С проверкой публичных доменов", null, null, busy || !snap.telegram_configured));
       }
     }
-    ui.actions.replaceChildren.apply(ui.actions, buttons);
     var checkActions = ui.scene.querySelector("[data-tg-diagnostic-actions]");
     checkActions.replaceChildren.apply(checkActions, checks);
     body.setAttribute("data-state", st);

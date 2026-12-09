@@ -16,6 +16,7 @@ pub mod quic_snapshot;
 pub mod random;
 pub mod stun;
 pub mod telegram_cf;
+pub mod telegram_mtproto;
 pub mod tls;
 pub mod udp_plan;
 pub mod warp;

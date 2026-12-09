@@ -179,7 +179,7 @@ fn invalid_file(path: &Path, reason: &str) -> LoadError {
     ))
 }
 
-fn save_no_replace(path: &Path, parent: &Path, raw: &[u8; FILE_SIZE]) -> io::Result<()> {
+pub(crate) fn save_no_replace(path: &Path, parent: &Path, raw: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 

@@ -27,11 +27,19 @@ STUN и восстановление исключений firewall на Keenetic
 - Заимствованный код: MIT, Copyright (c) 2026 valnesfjord. Текущий crate R2O
   распространяется в составе проекта под AGPL-3.0-only.
 - Полный текст лицензии сохранён в [`crates/r2o-telegram/LICENSE`](crates/r2o-telegram/LICENSE).
+- Сервер и входы Telegram основаны на
+  [valnesfjord/tg-ws-proxy-rs v2.8.2](https://github.com/valnesfjord/tg-ws-proxy-rs/tree/v2.8.2),
+  коммит 02a82961a4588882f8604f50df781e5918997c32. Лицензия импорта сохранена
+  в [vendor/tg-ws-proxy-rs/LICENSE](vendor/tg-ws-proxy-rs/LICENSE).
 
 Rust-алгоритмы прокси и его тестовые сценарии перенесены из этого crate.
 В `r2o` изменены имя пакета и исполняемого файла, пути состояния и интерфейс
 платформенного адаптера; дополнительно сохранены модули локальной идентичности
 и прямого Meta DNS. Исходный репозиторий и его рабочая копия не изменялись.
+
+Панель формирует QR-коды библиотекой
+[QR Code generator v1.8.0](https://www.nayuki.io/page/qr-code-generator-library).
+Сохранено уведомление [MIT, Copyright (c) Project Nayuki](docs/licenses/qrcodegen.txt).
 
 ## Cloudflare Worker для Telegram
 

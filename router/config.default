@@ -37,6 +37,9 @@ PANEL_LISTEN=127.0.0.1:8090
 TG_ENABLED=1
 TG_MODE=local
 TG_PORT=1443
+TG_MTPROTO_ENABLED=0
+TG_MTPROTO_PORT=1444
+TG_MTPROTO_IP=
 # В сетях, где доступен прямой WSS к Telegram, его можно включить через TG_DIRECT_WSS=1.
 R2O_PPE_DEOFFLOAD=1
 # OpenWrt и Keenetic: файл /opt/r2o/usb-rps.disabled отключает настройку приёма USB WAN.

@@ -69,6 +69,9 @@ PANEL_LISTEN=${PANEL_LISTEN-127.0.0.1:8090}
 TG_ENABLED=${TG_ENABLED:-0}
 TG_MODE=${TG_MODE:-local}
 TG_PORT=${TG_PORT:-1443}
+TG_MTPROTO_ENABLED=${TG_MTPROTO_ENABLED:-0}
+TG_MTPROTO_PORT=${TG_MTPROTO_PORT:-1444}
+TG_MTPROTO_IP=${TG_MTPROTO_IP:-}
 TG_STATUS=${TG_STATUS:-$STATE/telegram.status}
 TG_STATS_SOCKET=${TG_STATS_SOCKET:-$STATE/telegram.stats.sock}
 TG_FIREWALL=${R2O_TG_FIREWALL:-$SCRIPT_DIR/r2o-tg-firewall.sh}
@@ -115,6 +118,9 @@ PANEL_LISTEN=${PANEL_LISTEN-127.0.0.1:8090}
 TG_ENABLED=${TG_ENABLED:-0}
 TG_MODE=${TG_MODE:-local}
 TG_PORT=${TG_PORT:-1443}
+TG_MTPROTO_ENABLED=${TG_MTPROTO_ENABLED:-0}
+TG_MTPROTO_PORT=${TG_MTPROTO_PORT:-1444}
+TG_MTPROTO_IP=${TG_MTPROTO_IP:-}
 # Политика прозрачного перехвата. Без этих аргументов r2o-telegram отклоняет
 # все SO_ORIGINAL_DST как чужие: destination_allowed требует непустые списки.
 TG_TCP_PORTS=${TG_TCP_PORTS:-"443 5222"}
@@ -324,6 +330,9 @@ case "$TG_ENABLED" in 1|yes) TG_ENABLED=1 ;; 0|no) TG_ENABLED=0 ;; *) die "TG_EN
 case "$R2O_PPE_DEOFFLOAD" in 0|1) ;; *) die "R2O_PPE_DEOFFLOAD должен быть 0 или 1" ;; esac
 # shellcheck disable=SC2015 # fail unless the port is within range
 valid_number "$TG_PORT" 65535 && [ "$TG_PORT" -gt 0 ] || die "неверный TG_PORT"
+case "$TG_MTPROTO_ENABLED" in 1|yes) TG_MTPROTO_ENABLED=1 ;; 0|no) TG_MTPROTO_ENABLED=0 ;; *) die "неверный TG_MTPROTO_ENABLED" ;; esac
+valid_number "$TG_MTPROTO_PORT" 65535 && [ "$TG_MTPROTO_PORT" -gt 0 ] || die "неверный TG_MTPROTO_PORT"
+telegram_configured() { [ "$TG_ENABLED" = 1 ] || [ "$TG_MTPROTO_ENABLED" = 1 ]; }
 MARK=$(r2o_normalize_mark "$MARK") || die "неверный MARK"
 PROBE_MARK=$(r2o_normalize_mark "$PROBE_MARK") || die "неверный PROBE_MARK"
 [ "$PROBE_MARK" = 0 ] || [ "$PROBE_MARK" != "$MARK" ] || die "PROBE_MARK и MARK должны различаться"
@@ -1101,7 +1110,10 @@ telegram_ready() {
     component_running r2o-telegram "$TG_PID" || return 1
     snapshot=$("$MANAGER" exec --root "$ROOT" --component r2o-telegram -- \
         --stats --stats-socket-path "$TG_STATS_SOCKET" 2>/dev/null) || return 1
-    case "$snapshot" in *'"listener_ready":true'*) return 0 ;; *) return 1 ;; esac
+    case "$snapshot" in *'"listener_ready":true'*) ;; *) return 1 ;; esac
+    if [ "$TG_MTPROTO_ENABLED" = 1 ]; then
+        printf '%s' "$snapshot" | grep -q '"mtproto_address":"'
+    fi
 }
 
 export_telegram_config() {
@@ -1164,8 +1176,36 @@ telegram_stop_locked() {
     write_telegram_status stopped
 }
 
+telegram_mtproto_address() {
+    if [ "$TG_ENABLED" = 1 ] && [ "$TG_PORT" -eq "$TG_MTPROTO_PORT" ]; then
+        say "Порты прозрачного входа и MTProto должны различаться" >&2
+        return 1
+    fi
+    if [ -n "$PANEL_LISTEN" ] && [ "${PANEL_LISTEN##*:}" = "$TG_MTPROTO_PORT" ]; then
+        say "Порт MTProto занят веб-панелью" >&2
+        return 1
+    fi
+    address=$TG_MTPROTO_IP
+    if [ -z "$address" ]; then
+        address=${PANEL_LISTEN%:*}
+        address=${address#\[}
+        address=${address%\]}
+        case "$address" in
+            ''|::|::1|127.*|0.0.0.0)
+                address=$(ip -4 -o addr show scope global 2>/dev/null |
+                    sh "$SCRIPT_DIR/select-panel-ip.sh")
+                ;;
+        esac
+    fi
+    [ -n "$address" ] || { say "Для MTProto требуется LAN-адрес роутера" >&2; return 1; }
+    case "$address" in
+        *:*) printf '[%s]:%s\n' "$address" "$TG_MTPROTO_PORT" ;;
+        *) printf '%s:%s\n' "$address" "$TG_MTPROTO_PORT" ;;
+    esac
+}
+
 telegram_start_locked() {
-    if [ "$TG_ENABLED" != 1 ]; then
+    if ! telegram_configured; then
         telegram_stop_locked || return 1
         return 0
     fi
@@ -1190,16 +1230,26 @@ telegram_start_locked() {
     write_telegram_status connecting || return 1
     export_telegram_config
     R2O_TG_DC_MAP_ENDPOINTS_PATH="$STATE/telegram-dc-endpoints.tsv"
-    R2O_TG_DC_MAP_SYNC="$TG_FIREWALL"
-    export R2O_TG_DC_MAP_ENDPOINTS_PATH R2O_TG_DC_MAP_SYNC
-    spawn_component r2o-telegram "$TG_PID" "$LOG/telegram.log" \
-        --port "$TG_PORT" --stats-socket-path "$TG_STATS_SOCKET" \
+    export R2O_TG_DC_MAP_ENDPOINTS_PATH
+    set -- --port "$TG_PORT" --stats-socket-path "$TG_STATS_SOCKET" \
         --check-progress-path "$RUNTIME/telegram-diagnostics-progress.json" \
-        --transparent-ports "$(tg_ports_csv)" \
-        --transparent-cidrs "$(tg_cidrs_csv)" \
         --health-file "$RUNTIME/r2o-telegram.health" \
         --dc-map-path "$STATE/telegram-dc-map.json" \
-        --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv" || {
+        --dc-map-endpoints-path "$STATE/telegram-dc-endpoints.tsv"
+    if [ "$TG_ENABLED" = 1 ]; then
+        R2O_TG_DC_MAP_SYNC="$TG_FIREWALL"
+        export R2O_TG_DC_MAP_SYNC
+        set -- "$@" --transparent-ports "$(tg_ports_csv)" --transparent-cidrs "$(tg_cidrs_csv)"
+    else
+        unset R2O_TG_DC_MAP_SYNC
+        set -- "$@" --no-transparent
+    fi
+    if [ "$TG_MTPROTO_ENABLED" = 1 ]; then
+        mtproto_address=$(telegram_mtproto_address) || { write_telegram_status error; return 1; }
+        set -- "$@" --mtproto-listen "$mtproto_address" \
+            --mtproto-secret-file "$STATE/telegram-mtproto.secret"
+    fi
+    spawn_component r2o-telegram "$TG_PID" "$LOG/telegram.log" "$@" || {
         write_telegram_status error
         return 1
     }
@@ -1210,16 +1260,8 @@ telegram_start_locked() {
         say "r2o-telegram не подтвердил готовность listener; см. $LOG/telegram.log"
         return 1
     fi
-    if ! "$TG_FIREWALL" start; then
-        write_telegram_status firewall_error
-        telegram_watchdog_start || say "сторож Telegram не запустился"
-        say "Telegram listener готов, ни один стек firewall не активирован"
-        return 1
-    fi
-    "$TG_FIREWALL" sync-dc-map || say "не удалось синхронизировать динамическую карту Telegram DC"
-    write_telegram_status local
-    telegram_watchdog_start || say "сторож Telegram не запустился"
-    say "локальный Telegram прокси готов на :$TG_PORT"
+    telegram_apply_firewall start || return 1
+    say "локальный Telegram-прокси готов"
 }
 
 telegram_stop() {
@@ -1253,8 +1295,6 @@ set_config_key() {
     mv -f "$temporary" "$CONF" || { rm -f "$temporary"; return 1; }
 }
 
-set_telegram_enabled() { set_config_key TG_ENABLED "$1" 0600; }
-
 set_update_auto() {
     value=$1
     set_config_key AUTOUPDATE "$value" 0600 || die "не изменить AUTOUPDATE"
@@ -1262,17 +1302,48 @@ set_update_auto() {
     AUTOUPDATE=$value
 }
 
-telegram_enable() {
-    set_telegram_enabled 1 || die "не изменить TG_ENABLED"
-    TG_ENABLED=1
-    telegram_start
+telegram_set_mode_locked() {
+    local key value previous
+    key=$1
+    value=$2
+    # Another control request can update the config while this one waits for the lock.
+    [ ! -r "$CONF" ] || . "$CONF"
+    case "$TG_ENABLED" in yes) TG_ENABLED=1 ;; no) TG_ENABLED=0 ;; esac
+    case "$TG_MTPROTO_ENABLED" in yes) TG_MTPROTO_ENABLED=1 ;; no) TG_MTPROTO_ENABLED=0 ;; esac
+    case "$key" in
+        TG_ENABLED) previous=$TG_ENABLED; TG_ENABLED=$value ;;
+        TG_MTPROTO_ENABLED) previous=$TG_MTPROTO_ENABLED; TG_MTPROTO_ENABLED=$value ;;
+    esac
+    [ "$previous" != "$value" ] || { telegram_start_locked; return $?; }
+    if [ "$TG_MTPROTO_ENABLED" = 1 ]; then telegram_mtproto_address >/dev/null || return 1; fi
+    set_config_key "$key" "$value" 0600 || { say "не изменить $key"; return 1; }
+    # При ошибке firewall оставляем listener для соединений по старым правилам
+    # и сохраняем запрос остановки для следующей попытки.
+    if ! telegram_configured; then
+        telegram_stop_locked
+        return $?
+    fi
+    if telegram_stop_locked && telegram_start_locked; then return 0; fi
+    set_config_key "$key" "$previous" 0600 || return 1
+    case "$key" in
+        TG_ENABLED) TG_ENABLED=$previous ;;
+        TG_MTPROTO_ENABLED) TG_MTPROTO_ENABLED=$previous ;;
+    esac
+    { telegram_stop_locked && telegram_start_locked; } || say "не удалось восстановить прежний режим Telegram"
+    return 1
 }
 
-telegram_disable() {
-    set_telegram_enabled 0 || die "не изменить TG_ENABLED"
-    TG_ENABLED=0
-    telegram_stop || return 1
+telegram_set_mode() {
+    local result
+    telegram_lock || return 1
+    telegram_set_mode_locked "$@"
+    result=$?
+    telegram_unlock
+    return "$result"
 }
+
+telegram_enable() { telegram_set_mode TG_ENABLED 1; }
+telegram_disable() { telegram_set_mode TG_ENABLED 0; }
 
 telegram_restart() {
     telegram_lock || return 1
@@ -1345,11 +1416,15 @@ reapply() {
 }
 
 telegram_apply_firewall() {
-    if ! "$TG_FIREWALL" heal; then
+    if [ "$TG_ENABLED" = 0 ]; then
+        "$TG_FIREWALL" stop || return 1
+    elif ! "$TG_FIREWALL" "${1:-heal}"; then
         write_telegram_status firewall_error
         return 1
     fi
-    "$TG_FIREWALL" sync-dc-map || say "не удалось синхронизировать динамическую карту Telegram DC"
+    if [ "$TG_ENABLED" = 1 ]; then
+        "$TG_FIREWALL" sync-dc-map || say "не удалось синхронизировать динамическую карту Telegram DC"
+    fi
     if [ "$(cat "$TG_STATUS" 2>/dev/null)" != local ]; then write_telegram_status local; fi
     telegram_watchdog_start || say "сторож Telegram не запустился"
 }
@@ -1357,7 +1432,7 @@ telegram_apply_firewall() {
 telegram_reapply() (
     telegram_lock || exit 1
     trap telegram_unlock EXIT
-    [ "$TG_ENABLED" = 1 ] || exit 0
+    telegram_configured || exit 0
     if telegram_ready; then
         telegram_apply_firewall
     elif ! component_running r2o-telegram "$TG_PID"; then
@@ -1456,7 +1531,7 @@ update_health() {
         && { [ "$IPV6_ENABLED_RUNTIME" = 0 ] || { queue_bound "$QUEUE6" && [ -S "$SOCK6" ] && [ -s "$RUNTIME/live6.json" ]; }; } \
         && "$FIREWALL" status \
         && { [ -z "$PANEL_LISTEN" ] || "$MANAGER" update-ping-panel "$PANEL_LISTEN"; } \
-        && { [ "$TG_ENABLED" = 0 ] || telegram_ready; } \
+        && { ! telegram_configured || telegram_ready; } \
         && { ! meta_protection_enabled || meta_dns_scheduler_running; } \
         && update_scheduler_running
 }
@@ -1489,7 +1564,7 @@ status() {
     else
         echo "  r2o-controller: не работает"
     fi
-    if [ "$TG_ENABLED" = 1 ]; then
+    if telegram_configured; then
         component_running r2o-telegram "$TG_PID" && echo "  r2o-telegram: работает ($TG_MODE, :$TG_PORT)" || echo "  r2o-telegram: не работает (TG_ENABLED=1)"
         telegram_watchdog_running && echo "  сторож Telegram: работает" || echo "  сторож Telegram: не работает"
         [ ! -r "$TG_STATUS" ] || { printf '  Telegram status: '; cat "$TG_STATUS"; }
@@ -1513,7 +1588,7 @@ status() {
 }
 
 case "${1:-}" in
-    "") echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    "") echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
     start)
         if [ -e "$ROOT/state/update-pending.json" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
@@ -1575,6 +1650,8 @@ case "${1:-}" in
         ppe_status "${1:-}"
         ;;
     telegram-enable) telegram_enable ;;
+    telegram-mtproto-enable) telegram_set_mode TG_MTPROTO_ENABLED 1 ;;
+    telegram-mtproto-disable) telegram_set_mode TG_MTPROTO_ENABLED 0 ;;
     telegram-disable) telegram_disable ;;
     telegram-restart) telegram_restart ;;
     telegram-check) telegram_check ;;
@@ -1603,5 +1680,5 @@ case "${1:-}" in
     heal) heal ;;
     tg-heal) telegram_reapply ;;
     tg-stop-rules) "$TG_FIREWALL" stop ;;
-    *) echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    *) echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
 esac

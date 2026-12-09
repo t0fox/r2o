@@ -2167,7 +2167,7 @@ main { min-width: 0; }
 .tg-worker-remove { border: 0; background: transparent; color: var(--bad); cursor: pointer; font-size: .68rem; }
 .tg-worker-empty { padding: 12px; border: 1px dashed var(--line); border-radius: 7px; color: var(--ink-3); font-size: .72rem; text-align: center; }
 .tg-worker-field { display: flex; flex-direction: column; gap: 5px; margin-top: 14px; color: var(--ink-3); font-size: .68rem; }
-.tg-worker-field input {
+.tg-worker-field input, .tg-mtproto-link {
   min-height: 38px; padding: 0 10px;
   border: 1px solid var(--line); border-radius: 7px;
   background: var(--bg); color: var(--ink); font-family: var(--mono); font-size: .75rem;
@@ -2177,6 +2177,43 @@ main { min-width: 0; }
 .tg-worker-dialog .btn { margin-top: 8px; }
 .tg-worker-footer { display: flex; justify-content: flex-end; gap: 7px; margin-top: 14px; }
 .tg-worker-footer .btn { margin-top: 0; }
+
+.tg-modes {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--line); border-radius: 10px; background: var(--surface);
+}
+.tg-mode { min-width: 0; padding: 12px; }
+.tg-mode + .tg-mode { border-inline-start: 1px solid var(--line-soft); }
+.tg-mode-label { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; }
+.tg-mode-copy { min-width: 0; display: grid; gap: 4px; font-size: .79rem; }
+.tg-mode-status { color: var(--ink-3); font-size: .72rem; overflow-wrap: anywhere; }
+.tg-mode-switch {
+  appearance: none; flex: 0 0 auto; width: 38px; height: 22px; margin: 0;
+  display: grid; align-items: center; padding: 2px; cursor: pointer;
+  background: var(--bg); border: 1px solid var(--line-strong); border-radius: 999px;
+}
+.tg-mode-switch::before {
+  content: ""; width: 16px; height: 16px; border-radius: 50%; background: var(--ink-3);
+}
+.tg-mode-switch:checked { border-color: var(--amber); background: var(--bronze-wash); }
+.tg-mode-switch:checked::before { justify-self: end; background: var(--amber); }
+.tg-mode-switch:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
+.tg-mode-switch:disabled { opacity: .55; }
+.tg-mode-switch:disabled { cursor: default; }
+.tg-mode-share { margin-top: 9px; }
+.tg-mtproto-address { margin: 8px 0 12px; font-family: var(--mono); overflow-wrap: anywhere; }
+.tg-mtproto-qr { display: block; margin: 12px auto; max-width: 100%; height: auto; image-rendering: pixelated; }
+.tg-mtproto-qr[hidden] { display: none; }
+.tg-mtproto-actions { flex-wrap: wrap; }
+.tg-mtproto-actions a { text-decoration: none; }
+.tg-mtproto-dialog .tg-worker-message { color: var(--ink-2); }
+.tg-mtproto-link { width: 100%; margin-top: 8px; }
+@media (max-width: 550px) {
+  .tg-modes { grid-template-columns: 1fr; }
+  .tg-mtproto-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .tg-mtproto-actions a { grid-column: 1 / -1; justify-content: center; }
+  .tg-mode + .tg-mode { border-inline-start: 0; border-top: 1px solid var(--line-soft); }
+}
 
 .tg-settings {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));

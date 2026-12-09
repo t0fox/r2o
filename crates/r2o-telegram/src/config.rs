@@ -120,6 +120,24 @@ pub fn default_dc_route_for_ip(ip: IpAddr) -> Option<(u32, bool)> {
         })
 }
 
+pub(crate) fn mtproto_bootstrap_ip(dc: u32, media: bool) -> Option<IpAddr> {
+    let media_address = media
+        .then(|| {
+            DEFAULT_DC_ROUTES
+                .iter()
+                .find_map(|&(id, address, media_only)| {
+                    (id == dc && media_only)
+                        .then(|| address.parse().expect("встроенный IP Telegram"))
+                })
+        })
+        .flatten();
+    media_address.or_else(|| {
+        DEFAULT_DC_IPS.iter().find_map(|&(id, address)| {
+            (id == dc).then(|| address.parse().expect("встроенный IP Telegram"))
+        })
+    })
+}
+
 pub fn default_dc_overrides() -> HashMap<u32, u32> {
     DC_OVERRIDES.iter().copied().collect()
 }
@@ -269,6 +287,18 @@ pub struct Config {
     /// Порт transparent listener.
     #[arg(long, default_value_t = 1443, env = "TG_PORT")]
     pub port: u16,
+
+    /// Отключить прозрачный вход при использовании только MTProto-прокси.
+    #[arg(long, requires = "mtproto_listen")]
+    pub no_transparent: bool,
+
+    /// Отдельный адрес MTProto-прокси для клиентов локальной сети.
+    #[arg(long, requires = "mtproto_secret_file")]
+    pub mtproto_listen: Option<std::net::SocketAddr>,
+
+    /// Постоянный секрет локального MTProto-прокси.
+    #[arg(long, requires = "mtproto_listen")]
+    pub mtproto_secret_file: Option<PathBuf>,
 
     /// Адрес прослушивания. Значение `::` принимает IPv4 и IPv6.
     #[arg(long, env = "TG_HOST")]

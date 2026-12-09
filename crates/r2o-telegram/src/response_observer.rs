@@ -9,7 +9,7 @@ const OBSERVER_CHUNK: usize = 16 * 1024;
 const MAX_ABRIDGED_RES_PQ_PADDING: usize = 128;
 
 pub(crate) struct MtprotoResponseObserver {
-    cipher: AesCtr256,
+    cipher: Option<AesCtr256>,
     proto: ProtoTag,
     header: [u8; 4],
     header_len: usize,
@@ -24,8 +24,16 @@ pub(crate) struct MtprotoResponseObserver {
 
 impl MtprotoResponseObserver {
     pub(crate) fn new(init: &[u8; crate::crypto::HANDSHAKE_LEN], proto: ProtoTag) -> Self {
+        Self::with_cipher(Some(direct_server_stream_cipher(init)), proto)
+    }
+
+    pub(crate) fn plain(proto: ProtoTag) -> Self {
+        Self::with_cipher(None, proto)
+    }
+
+    fn with_cipher(cipher: Option<AesCtr256>, proto: ProtoTag) -> Self {
         Self {
-            cipher: direct_server_stream_cipher(init),
+            cipher,
             proto,
             header: [0; 4],
             header_len: 0,
@@ -124,7 +132,9 @@ impl MtprotoResponseObserver {
             let amount = (payload.len() - offset).min(OBSERVER_CHUNK).min(remaining);
             let mut decoded = [0_u8; OBSERVER_CHUNK];
             decoded[..amount].copy_from_slice(&payload[offset..offset + amount]);
-            self.cipher.apply_keystream(&mut decoded[..amount]);
+            if let Some(cipher) = &mut self.cipher {
+                cipher.apply_keystream(&mut decoded[..amount]);
+            }
             let prefix_space = self.prefix.len() - self.prefix_len;
             let prefix_copy = amount.min(prefix_space);
             self.prefix[self.prefix_len..self.prefix_len + prefix_copy]
@@ -157,7 +167,9 @@ impl MtprotoResponseObserver {
     }
 
     fn decrypt_byte(&mut self, mut byte: u8) -> u8 {
-        self.cipher.apply_keystream(std::slice::from_mut(&mut byte));
+        if let Some(cipher) = &mut self.cipher {
+            cipher.apply_keystream(std::slice::from_mut(&mut byte));
+        }
         byte
     }
 
