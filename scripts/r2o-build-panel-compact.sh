@@ -6,6 +6,10 @@ TARGET=${2:?не задан Rust target}
 TARGET_DIR=${CARGO_TARGET_DIR:?не задан каталог сборки}
 shift 2
 
+if [ "$TARGET" = mipsel-unknown-linux-musl ]; then
+    export CARGO_PROFILE_PANEL_COMPACT_OPT_LEVEL="${CARGO_PROFILE_PANEL_COMPACT_OPT_LEVEL:-z}"
+fi
+
 # В аварийном отчёте остаются адреса кадров. Панель не возит с собой
 # разбор DWARF для символизации адресов при панике.
 CARGO_PROFILE_PANEL_COMPACT_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}" \

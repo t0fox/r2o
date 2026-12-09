@@ -1353,6 +1353,12 @@ esac
   fs.writeFileSync(livePath, JSON.stringify(liveState));
   await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
   await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=closed]') !== null"), "неудачный поиск показывается как свежий результат");
+  await call("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+  await evaluate("document.activeElement?.blur()");
+  await waitFor(() => evaluate(`(() => {
+    const row = document.querySelector('#searches .search[data-outcome=closed]');
+    return row && !row.__hover && !row.__focus && !row.__pinned;
+  })()`), "курсор и фокус вне завершённой карточки");
   await expireSearchResults(closed);
   await evaluate(`(() => {
     for (const row of document.querySelectorAll('#searches .search[data-outcome=closed]')) row.__resultAt = 1;
