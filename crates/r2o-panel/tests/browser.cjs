@@ -1312,10 +1312,22 @@ esac
      Перед проверкой исчезновения закрываем их, иначе закрытая карточка
      останется в списке и сломает ожидание очистки. */
   await evaluate(`(() => {
-    const details = document.querySelector('#searches .search[data-outcome=closed] .search-plan-details');
+    const row = document.querySelector('#searches .search[data-outcome=closed]');
+    if (row) {
+      row.__hover = false;
+      row.__focus = false;
+      row.__pinned = false;
+    }
+    const details = row && row.querySelector('.search-plan-details');
     if (details) {
       details.open = false;
       details.dispatchEvent(new Event('toggle'));
+    }
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    for (const saved of document.querySelectorAll('#searches .search[data-outcome=saved]')) {
+      saved.__hover = false;
+      saved.__focus = false;
+      saved.__pinned = false;
     }
   })()`);
   /* Удаление не должно зависеть от rAF headless-вкладки. */
