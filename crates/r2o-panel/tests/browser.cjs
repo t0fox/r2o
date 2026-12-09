@@ -1297,6 +1297,13 @@ esac
     const screenshot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(captureDir, "discovery-result.png"), Buffer.from(screenshot.data, "base64"));
   }
+  /* Проверка исчезновения не должна зависеть от того, успела ли карточка
+     прожить свой 15-секундный срок, пока шли скриншоты и проверки. */
+  Object.assign(resolved, { completed_at: new Date().toISOString() });
+  fs.writeFileSync(livePath, JSON.stringify(liveState));
+  await evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+  await waitFor(() => evaluate("document.querySelector('#searches .search[data-outcome=saved]') !== null"),
+    "карточка результата снова видима перед проверкой исчезновения");
   await expireSearchResults(resolved, closed);
   await waitFor(() => evaluate(`(() => {
     const row = document.querySelector('#searches .search:first-child[data-outcome=saved]');
