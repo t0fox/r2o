@@ -380,17 +380,7 @@ fn mangle(
     }
     rules.push("R2O_DNS_OUT", format!("-m mark --mark {raw} -j RETURN"));
     if measure != 0 {
-        rules.push(
-            "R2O_DNS_OUT",
-            format!(
-                "-m mark --mark {measure} -j CONNMARK --save-mark --nfmask 0xffffffff --ctmask 0xffffffff"
-            ),
-        );
         rules.push("R2O_DNS_OUT", format!("-m mark --mark {measure} -j RETURN"));
-        rules.push(
-            "R2O_DNS_IN",
-            format!("-m connmark --mark {measure} -j RETURN"),
-        );
     }
     for set in sets {
         let name = set.name(version);
@@ -1319,11 +1309,6 @@ mod tests {
                     .iter()
                     .any(|rule| rule == "-m connmark --mark 47 -j RETURN"),
                 "IPv{version}: measurement replies must skip NFQUEUE"
-            );
-            assert!(
-                rules.chains["R2O_DNS_IN"]
-                    .iter()
-                    .any(|rule| rule == "-m connmark --mark 47 -j RETURN")
             );
         }
     }
