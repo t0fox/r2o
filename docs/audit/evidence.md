@@ -4126,6 +4126,78 @@ datapath).
 считаются внешними; CAPTCHA и авторизация не обходились. Discord
 voice/stream и полный HTTP 403 в candidate path остаются открытыми.
 
+<a id="ev-cls-19"></a>
+
+### CLS-19 · Обновление каталога без очистки: старый cluster_id
+
+Связано с [DISC-CLUSTER-MIGRATION](findings.md#disc-cluster-migration)
+и [DISC-CLUSTER-REUSE](findings.md#disc-cluster-reuse).
+
+**Причина.** `40b5904` заменил форму в `cluster_id_for_endpoint` на
+базовую TCP-форму. Каталог, записанный раньше, хранит ID, вычисленный
+по raw-форме 11/12/13. `groups::restore` пересобирает группы из
+наблюдений, но `cluster_id` наблюдения не пересчитывает; новая цель
+считает другой ID и `GroupKey::fits` не находит группу.
+
+**Исправление.** В `GroupKey` добавлено необязательное
+`cluster_id_legacy`; новые цели заполняют его старым ID только для
+контекстных форм 8–13. `GroupKey::cluster_fits` принимает старый ID
+только при совпадении подсети и профиля; `0` в legacy не является
+wildcard. Формат JSON остаётся совместимым: поле пропускается при нуле.
+
+**Юнит-проверки на aarch64.** `catalog::legacy_cluster_id_bridges_old_context_records_without_cross_subnet_leak`
+и `catalog::restored_old_cluster_group_matches_same_subnet_but_not_neighbour`
+прошли; все 10 `groups::tests` прошли. Для
+`173.194.160.161:443`, TLS, shape 11, profile 2: старый ID
+`1556848046`, новый `1958525164`; соседняя подсеть
+`173.194.161.161` не совпадает.
+
+**Живая проверка без очистки.** В реальный каталог добавлены три
+наблюдения `a/b/c.example.org` с планом из существующего box и старым
+ID `1556848046`; контроллер заменён, каталог не очищался. После
+загрузки `knowledge.groups` содержит одну группу `example.org` с
+`evidence_count=3` и тремя evidence; до загрузки в реальном каталоге
+групп было 0. После проверки возвращён исходный реальный каталог.
+Синтетический каталог и статус сохранены в
+`E:\r2o-work\cluster-synthetic.json` и
+`E:\r2o-work\cluster-after-load.json`.
+
+**Матрица.** Три холодных прогона на этой сборке: YouTube home 3/3,
+YouTube video 2/3 (первый кадр и 12 с в успешных), Discord UI 2/3,
+Facebook 3/3, DPI-CHECKER 3/3; Rutracker 1/3 и LinkedIn 1/3 совпали
+с внешними тайм-аутами в те же прогоны. Свежий каталог не содержит
+групп, поэтому матрица не проверяет сам мост; его проверяют юнит и
+живая загрузка выше.
+
+<a id="ev-cls-20"></a>
+
+### CLS-20 · Лишняя копия наблюдений при сохранении каталога
+
+Связано с [DISC-CATALOG-COPY](findings.md#disc-catalog-copy).
+
+**Факт по коду.** `Catalog::write_json_at` клонирует весь
+`domain_state` (`catalog.rs:808`), затем `groups::rebuild` клонирует
+`state.observations` (`groups.rs:338-367`). Вторая копия нужна только
+из-за заимствования `state` при обходе наблюдений и мутации групп.
+
+**Кандидат.** Ветка `audit-group-retention-20261211`, коммит `22b1338`:
+`rebuild` берёт `observations`, `groups` и `frozen` как отдельные
+поля и вызывает `votes_in`/`latest_vote_in`/`failures_in`/
+`add_group_in`. Формат JSON и атомарная запись не меняются. Все
+10 `groups::tests` и новые тесты проходят на aarch64.
+
+**Замер aarch64.** Пример `catalog_save_bench` заполняет 256
+наблюдений и сериализует их 200 раз. База: 6,06–6,70 с, пик
+`VmHWM` 824 KiB; кандидат: 6,05–6,26 с, пик 824 KiB (один выброс
+952 KiB). Уменьшение пика в пределах страничного округления не
+подтверждено.
+
+**Блокер MIPSEL.** Локальный `qemu-system-mipsel` 11.1.93 завершается
+с `0xC0000135` (не найдена DLL) ещё до загрузки ядра; Linux-toolchain
+OpenWrt на Windows не запускается, а сборка через Zig не нашла
+`crt1.o`. Кандидат не публикуется до замера на MIPSEL QEMU или
+MIPSEL-стенде.
+
 <a id="ev-sources"></a>
 
 ## Происхождение записей

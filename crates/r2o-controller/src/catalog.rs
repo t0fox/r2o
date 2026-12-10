@@ -382,6 +382,11 @@ pub struct GroupKey {
     /// старых записей каталога без этого поля.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cluster_id: u32,
+    /// Cluster id, вычисленный до нормализации контекстной формы к базовой
+    /// TCP-форме. Нужен только для чтения каталогов, записанных раньше;
+    /// 0 — у записей, где старая и новая формула совпадают.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cluster_id_legacy: u32,
 }
 
 impl GroupKey {
@@ -397,6 +402,22 @@ impl GroupKey {
         left == right
             || (left == SHAPE_ECH_TCP && right == SHAPE_MODERN)
             || (left == SHAPE_MODERN && right == SHAPE_ECH_TCP)
+    }
+
+    fn cluster_fits(&self, observed: &Self) -> bool {
+        if self.cluster_id == 0
+            || observed.cluster_id == 0
+            || self.cluster_id == observed.cluster_id
+        {
+            return true;
+        }
+        let legacy_matches = |legacy: u32, other: &Self| {
+            legacy != 0
+                && (legacy == other.cluster_id
+                    || (other.cluster_id_legacy != 0 && legacy == other.cluster_id_legacy))
+        };
+        legacy_matches(self.cluster_id_legacy, observed)
+            || legacy_matches(observed.cluster_id_legacy, self)
     }
 
     pub fn fits(&self, observed: &Self) -> bool {
@@ -426,9 +447,7 @@ impl GroupKey {
             && (self.client_profile == 0
                 || observed.client_profile == 0
                 || self.client_profile == observed.client_profile)
-            && (self.cluster_id == 0
-                || observed.cluster_id == 0
-                || self.cluster_id == observed.cluster_id)
+            && self.cluster_fits(observed)
     }
 }
 
@@ -437,13 +456,38 @@ impl GroupKey {
 /// Если endpoint не является IP:port или семейство плана неизвестно,
 /// возвращается 0 — wildcard, старые записи читаются так же.
 pub fn cluster_id_for_endpoint(endpoint: &str, plan_family: &str, shape: u8, profile: u8) -> u32 {
+    cluster_id_for_endpoint_with_shape(
+        endpoint,
+        plan_family,
+        r2o_core::control::r2o_link_shape_tcp_base(shape),
+        profile,
+    )
+}
+
+/// Старый cluster id до нормализации контекстной формы. Возвращается только
+/// для форм, у которых базовая форма отличается, чтобы новые записи не
+/// раздували каталог лишним полем.
+pub fn legacy_cluster_id_for_endpoint(
+    endpoint: &str,
+    plan_family: &str,
+    shape: u8,
+    profile: u8,
+) -> u32 {
+    if r2o_core::control::r2o_link_shape_tcp_base(shape) == shape {
+        return 0;
+    }
+    cluster_id_for_endpoint_with_shape(endpoint, plan_family, shape, profile)
+}
+
+fn cluster_id_for_endpoint_with_shape(
+    endpoint: &str,
+    plan_family: &str,
+    shape: u8,
+    profile: u8,
+) -> u32 {
     if plan_family.is_empty() {
         return 0;
     }
-    // Форма в кластере — базовая TCP-форма: MODERN/MODERN_TS/ECH-варианты
-    // сопоставляются одной группой через shape_fits, поэтому raw-значение
-    // здесь ломало бы найденную группу для первого SYN.
-    let shape = r2o_core::control::r2o_link_shape_tcp_base(shape);
     let Ok(endpoint) = endpoint.parse::<std::net::SocketAddr>() else {
         return 0;
     };
@@ -1767,6 +1811,111 @@ fn cluster_id_uses_ip_prefix_family_and_profile() {
         0
     );
     assert_eq!(cluster_id_for_endpoint("173.194.160.161:443", "", 11, 2), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_cluster_id_bridges_old_context_records_without_cross_subnet_leak() {
+    let endpoint = "173.194.160.161:443";
+    let modern = cluster_id_for_endpoint(endpoint, "tls", r2o_core::control::SHAPE_MODERN, 2);
+    let modern_ts = cluster_id_for_endpoint(endpoint, "tls", r2o_core::control::SHAPE_MODERN_TS, 2);
+    assert_eq!(modern, modern_ts);
+    let legacy =
+        legacy_cluster_id_for_endpoint(endpoint, "tls", r2o_core::control::SHAPE_MODERN_TS, 2);
+    assert_ne!(legacy, 0);
+    assert_ne!(legacy, modern);
+
+    let old_record = GroupKey {
+        transport: 6,
+        family: 4,
+        shape: r2o_core::control::SHAPE_MODERN_TS,
+        client_profile: 2,
+        cluster_id: legacy,
+        ..GroupKey::default()
+    };
+    let current_target = GroupKey {
+        cluster_id: modern,
+        cluster_id_legacy: legacy,
+        ..old_record.clone()
+    };
+    assert!(current_target.fits(&old_record));
+    assert!(old_record.fits(&current_target));
+
+    let neighbour_legacy = legacy_cluster_id_for_endpoint(
+        "173.194.161.161:443",
+        "tls",
+        r2o_core::control::SHAPE_MODERN_TS,
+        2,
+    );
+    let neighbour = GroupKey {
+        cluster_id: cluster_id_for_endpoint(
+            "173.194.161.161:443",
+            "tls",
+            r2o_core::control::SHAPE_MODERN_TS,
+            2,
+        ),
+        cluster_id_legacy: neighbour_legacy,
+        ..old_record.clone()
+    };
+    assert!(!current_target.fits(&neighbour));
+    assert!(!neighbour.fits(&current_target));
+}
+
+#[cfg(test)]
+#[test]
+fn restored_old_cluster_group_matches_same_subnet_but_not_neighbour() {
+    use r2o_core::control::{SHAPE_MODERN, SHAPE_MODERN_TS};
+
+    let endpoint = "173.194.160.161:443";
+    let legacy = legacy_cluster_id_for_endpoint(endpoint, "tls", SHAPE_MODERN_TS, 2);
+    let key = GroupKey {
+        transport: 6,
+        family: 4,
+        shape: SHAPE_MODERN_TS,
+        client_profile: 2,
+        cluster_id: legacy,
+        ..GroupKey::default()
+    };
+    let mut state = DomainState {
+        observations: ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(index, label)| DomainObservation {
+                name: format!("{label}.example.org"),
+                plan_id: "p1".into(),
+                key: key.clone(),
+                evidence: 1,
+                at: 1_700_000_000 + index as i64,
+                source: 1,
+                ..DomainObservation::default()
+            })
+            .collect(),
+        ..DomainState::default()
+    };
+    state.restore().unwrap();
+    assert_eq!(state.groups.len(), 1);
+    assert_eq!(state.groups[0].suffix, "example.org");
+
+    let current = GroupKey {
+        shape: SHAPE_MODERN_TS,
+        cluster_id: cluster_id_for_endpoint(endpoint, "tls", SHAPE_MODERN, 2),
+        cluster_id_legacy: legacy,
+        ..key.clone()
+    };
+    assert!(state.match_domain("a.example.org", &current).is_some());
+
+    let neighbour = GroupKey {
+        shape: SHAPE_MODERN_TS,
+        cluster_id: cluster_id_for_endpoint("173.194.161.161:443", "tls", SHAPE_MODERN, 2),
+        cluster_id_legacy: legacy_cluster_id_for_endpoint(
+            "173.194.161.161:443",
+            "tls",
+            SHAPE_MODERN_TS,
+            2,
+        ),
+        ..key
+    };
+    assert!(state.match_domain("a.example.org", &neighbour).is_none());
 }
 
 struct Timestamp(i64);

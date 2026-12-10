@@ -5543,6 +5543,12 @@ fn r2o_group_record(
                     shape,
                     target.tcp_profile(),
                 ),
+                cluster_id_legacy: r2o_controller::catalog::legacy_cluster_id_for_endpoint(
+                    &target.endpoint,
+                    if transport == 17 { "quic" } else { "tls" },
+                    shape,
+                    target.tcp_profile(),
+                ),
             },
             evidence,
             at: now,
@@ -6171,6 +6177,12 @@ fn matching_domain_group<'a>(
         // wildcard для старого каталога, но ненулевой контекст больше не
         // подменяется группой другого CDN-кластера.
         cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
+            &target.endpoint,
+            if transport == 17 { "quic" } else { "tls" },
+            shape,
+            target.tcp_profile(),
+        ),
+        cluster_id_legacy: r2o_controller::catalog::legacy_cluster_id_for_endpoint(
             &target.endpoint,
             if transport == 17 { "quic" } else { "tls" },
             shape,
@@ -31026,6 +31038,16 @@ fn r2o_exclude_failed_group_with_policy(
         network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
         client_profile: r2o_controller::network_scope::r2o_client_profile(target.tcp_profile()),
         cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
+            &target.endpoint,
+            if target.shape == SHAPE_QUIC {
+                "quic"
+            } else {
+                "tls"
+            },
+            target.shape,
+            target.tcp_profile(),
+        ),
+        cluster_id_legacy: r2o_controller::catalog::legacy_cluster_id_for_endpoint(
             &target.endpoint,
             if target.shape == SHAPE_QUIC {
                 "quic"

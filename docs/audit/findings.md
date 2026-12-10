@@ -69,6 +69,8 @@ ACK-проба отправляет переданный ClientHello, а вет�
 
 `matching_domain_group` теперь заполняет `cluster_id` через `cluster_id_for_endpoint` (`main.rs:6152-6180`); `GroupKey::fits` (`catalog.rs:402-432`) по-прежнему считает 0 wildcard для старого каталога. Группа cluster7 больше не совпадает с целью cluster8, если у цели есть собственный ненулевой кластер. Тест `groups::tests::cluster_scopes_group_votes_and_zero_is_wildcard` прошёл. Это уточняет статус [DISC-GROUP-CLUSTER](#disc-group-cluster): голосование и выбор теперь используют одну область. [Ключ выбора](../../crates/r2o-controller/src/main.rs#L6173) · [fits](../../crates/r2o-controller/src/catalog.rs#L402) · [CLS-03](evidence.md#ev-cls-03) · [CLS-18](evidence.md#ev-cls-18)
 
+**Уточнение 11 декабря.** Коммит `40b5904` нормализовал форму в `cluster_id_for_endpoint`, но каталог, записанный предыдущей сборкой, хранит старый ID, вычисленный по raw-форме. При загрузке группы пересобираются из наблюдений и старый ID не пересчитывался, поэтому группа могла не найтись на первом SYN после обновления без очистки. Добавлено необязательное поле `cluster_id_legacy` и мост в `GroupKey::fits`: новая цель принимает старый ID только той же подсети и профиля, соседняя подсеть — нет. Тесты `catalog::legacy_cluster_id_bridges_old_context_records_without_cross_subnet_leak` и `catalog::restored_old_cluster_group_matches_same_subnet_but_not_neighbour` прошли на aarch64. Живая проверка: синтетический каталог с тремя наблюдениями `*.example.org` и старым ID `1556848046` загружен без очистки, `knowledge.groups` стал `1` с этими тремя evidence; после проверки возвращён реальный каталог. [CLS-19](evidence.md#ev-cls-19)
+
 <a id="disc-single-proof"></a>
 
 #### DISC-SINGLE-PROOF · Один успех даёт `level: 3`
@@ -96,6 +98,8 @@ ACK-проба отправляет переданный ClientHello, а вет�
 | <a id="disc-negative-proof"></a> **DISC-NEGATIVE-PROOF** | Проверялось 7-дневное подавление плана после `no-server-response`; `HttpSearchOutcome.evidence` идёт только в диагностику, история `Outcomes` не меняется. Гипотеза отклонена. [CLS-12](evidence.md#ev-cls-12) | отклонена |
 | <a id="tls-clear-confirm"></a> **TLS-CLEAR-CONFIRM** | `confirm_clear` есть, но production его не включает; `Clear` — только 3/3. [CLS-13](evidence.md#ev-cls-13) | открыта |
 | <a id="disc-binding-address"></a> **DISC-BINDING-ADDRESS** | Name-привязка не хранит IP/кластер; план применяется ко всем адресам имени. [CLS-14](evidence.md#ev-cls-14) | открыта |
+| <a id="disc-cluster-migration"></a> **DISC-CLUSTER-MIGRATION** | После `40b5904` старый `cluster_id` контекстной формы не пересчитывался при загрузке; группа могла потеряться на первом SYN. Добавлен `cluster_id_legacy` только для той же подсети и профиля. [CLS-19](evidence.md#ev-cls-19) | реализовано 11.12, проверено |
+| <a id="disc-catalog-copy"></a> **DISC-CATALOG-COPY** | Сохранение копирует `DomainState`, а `rebuild` копирует наблюдения ещё раз. Локальная ветка `audit-group-retention-20261211` пересобирает группы по ссылкам без изменения формата; на aarch64 пик RSS не изменился, MIPSEL QEMU заблокирован. [CLS-20](evidence.md#ev-cls-20) | открыта: нужен MIPSEL замер |
 
 <a id="disc-generic"></a>
 

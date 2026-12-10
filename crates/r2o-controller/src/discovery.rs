@@ -2295,6 +2295,12 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
                         target.shape,
                         target.tcp_profile(),
                     ),
+                    cluster_id_legacy: crate::catalog::legacy_cluster_id_for_endpoint(
+                        &target.endpoint,
+                        proto,
+                        target.shape,
+                        target.tcp_profile(),
+                    ),
                     ..GroupKey::default()
                 },
                 evidence: 1,
