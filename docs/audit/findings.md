@@ -29,6 +29,8 @@
 
 `probe_client_hello_ack` возвращает `Acked` как при опустевшей очереди отправки, так и при положительном результате ожидания `POLLIN`. Характер ответа в этой ветке не анализируется. Различение TCP ACK, TLS-ответа и закрытия остаётся актуальным. В исходной приёмке предусмотрены локальные случаи accept+FIN, accept+RST и ответ ServerHello. Успех проверяется по отдельным исходам, включая тайм-аут. Подтверждено 10 декабря: `poll_once` возвращает `true` при любом событии, поэтому RST/FIN/TLS-ответ неотличимы от ACK; это влияет на ветку `Verdict::Response`. [Код пробы](../../crates/r2o-controller/src/response.rs#L1135) · [W1 №3](evidence.md#ev-w1-09) · [W2 №4](evidence.md#ev-w2-25) · [CLS-15](evidence.md#ev-cls-15) · [Стенд A/B](evidence.md#ev-w1-23)
 
+**Реализовано 11 декабря.** Проба теперь возвращает `Acked`, `Replied`, `Closed` или `NotAcked`: перед проверкой `TIOCOUTQ` она читает сокет через `MSG_PEEK|MSG_DONTWAIT` и `SO_ERROR`, а после опустевшей очереди даёт ответу окно 100 мс. Классификатор оставляет `Response` только для чистого `Acked`; при `Replied`/`Closed` ставит `Inconclusive` с отдельной причиной, чтобы не объявлять фильтр ответа при реальном TLS-ответе или RST. Тесты на loopback: accept+reply → `Replied`, accept+shutdown → `Closed`, accept+чтение без ответа → `Acked`; тесты классификатора для `Replied`/`Closed` прошли на aarch64. Целевой A/B предыдущей сборки и кандидата на YouTube дал по 2/3 видео у обоих; матрица в тот период была искажена внешними тайм-аутами. [W2 №4](evidence.md#ev-w2-25)
+
 <a id="tls-address-response"></a>
 
 ### TLS-ADDRESS-RESPONSE · Адресный отказ после ACK

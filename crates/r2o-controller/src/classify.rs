@@ -2575,6 +2575,24 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                             finish(&mut result, &options, start);
                             return result;
                         }
+                        Ok(ClientHelloAck::Replied) => {
+                            result.probes += 1;
+                            result.trace[hello_index].pass += 1;
+                            progress("hello-ack", result.probes, 1, 0);
+                            result.verdict = Verdict::Inconclusive;
+                            result.reason = "полный ClientHello получил ответ TLS, хотя исходная проба — нет: это не фильтр ответа, нужен план по содержимому или повтор".into();
+                            finish(&mut result, &options, start);
+                            return result;
+                        }
+                        Ok(ClientHelloAck::Closed) => {
+                            result.probes += 1;
+                            result.trace[hello_index].fail += 1;
+                            progress("hello-ack", result.probes, 0, 1);
+                            result.verdict = Verdict::Inconclusive;
+                            result.reason = "сервер закрыл соединение после ClientHello вместо чистого ACK: это не доказательство фильтра ответа".into();
+                            finish(&mut result, &options, start);
+                            return result;
+                        }
                         Ok(ClientHelloAck::NotAcked) => {
                             result.probes += 1;
                             result.trace[hello_index].fail += 1;
@@ -4506,7 +4524,7 @@ mod hello_ack_tests {
     use std::time::Duration;
 
     struct HelloAckBackend {
-        acked: bool,
+        ack: ClientHelloAck,
         hello_len: usize,
     }
 
@@ -4541,11 +4559,7 @@ mod hello_ack_tests {
             _cancel: Option<&AtomicBool>,
         ) -> Result<ClientHelloAck, ProbeError> {
             self.hello_len = hello.len();
-            Ok(if self.acked {
-                ClientHelloAck::Acked
-            } else {
-                ClientHelloAck::NotAcked
-            })
+            Ok(self.ack)
         }
     }
 
@@ -4562,7 +4576,7 @@ mod hello_ack_tests {
             ..ClassifyOptions::default()
         };
         let mut acked = HelloAckBackend {
-            acked: true,
+            ack: ClientHelloAck::Acked,
             hello_len: 0,
         };
         let result =
@@ -4572,11 +4586,39 @@ mod hello_ack_tests {
         assert_eq!(acked.hello_len, trigger.payload.len());
 
         let mut silent = HelloAckBackend {
-            acked: false,
+            ack: ClientHelloAck::NotAcked,
             hello_len: 0,
         };
         let result = super::run_with_backend("192.0.2.20:443", &trigger, options, &mut silent);
         assert_eq!(result.verdict, Verdict::Inconclusive);
         assert_eq!(silent.hello_len, trigger.payload.len());
+    }
+
+    #[test]
+    fn hello_ack_reply_or_close_does_not_claim_response_filter() {
+        let trigger = Trigger::tls("example.com").unwrap();
+        let control = Trigger::tls("control.example").unwrap();
+        let options = ClassifyOptions {
+            repeats: 1,
+            timeout: Duration::from_millis(50),
+            mark: Some(0x2d),
+            control: Some(control),
+            no_raw: true,
+            ..ClassifyOptions::default()
+        };
+        for (ack, expected_reason) in [
+            (ClientHelloAck::Replied, "ответ TLS"),
+            (ClientHelloAck::Closed, "закрыл соединение"),
+        ] {
+            let mut backend = HelloAckBackend { ack, hello_len: 0 };
+            let result =
+                super::run_with_backend("192.0.2.20:443", &trigger, options.clone(), &mut backend);
+            assert_eq!(result.verdict, Verdict::Inconclusive, "{ack:?}");
+            assert!(
+                result.reason.contains(expected_reason),
+                "{ack:?}: {}",
+                result.reason
+            );
+        }
     }
 }

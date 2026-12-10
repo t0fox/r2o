@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 const PROBE_SEND_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const PROBE_CANCEL_INTERVAL: Duration = Duration::from_millis(100);
+/// После опустевшей очереди отправки даём ответу шанс дойти до сокета,
+/// прежде чем считать исход чистым TCP ACK. Окно совпадает с шагом отмены:
+/// ответ, пришедший позже, для этой пробы уже неотличим от молчания.
+const CLIENT_HELLO_ACK_SETTLE: Duration = PROBE_CANCEL_INTERVAL;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scan12 {
@@ -1125,7 +1129,13 @@ pub(crate) fn probe_neutral_ack(
 /// Исход проверки, что сервер подтвердил именно ClientHello, а не любой байт.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientHelloAck {
+    /// TCP подтвердил данные, но ответных байтов и закрытия не видно.
     Acked,
+    /// Сервер прислал данные: это TLS-ответ или алерт, а не чистый ACK.
+    Replied,
+    /// Сервер закрыл соединение или прислал RST вместо ACK.
+    Closed,
+    /// За отведённое время подтверждения не получено.
     NotAcked,
 }
 
@@ -1197,17 +1207,36 @@ pub(crate) fn probe_client_hello_ack(
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
                 return Err(ProbeError::Local("context canceled".into()));
             }
+            if let Some(state) = client_hello_socket_state(fd).map_err(|error| {
+                ProbeError::Local(format!("состояние сокета ClientHello не читается: {error}"))
+            })? {
+                return Ok(state);
+            }
             if unacked_bytes(fd).map_err(|error| {
                 ProbeError::Local(format!("очередь отправки не читается: {error}"))
             })? == 0
             {
+                let settle = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(CLIENT_HELLO_ACK_SETTLE);
+                if !settle.is_zero()
+                    && poll_until(fd, libc::POLLIN, Instant::now() + settle, None).map_err(
+                        |error| {
+                            ProbeError::Local(format!(
+                                "ошибка ожидания ответа после ACK ClientHello: {error}"
+                            ))
+                        },
+                    )?
+                {
+                    continue;
+                }
                 return Ok(ClientHelloAck::Acked);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(ClientHelloAck::NotAcked);
             }
-            if poll_until(
+            poll_until(
                 fd,
                 libc::POLLIN,
                 Instant::now() + remaining.min(Duration::from_millis(20)),
@@ -1215,11 +1244,61 @@ pub(crate) fn probe_client_hello_ack(
             )
             .map_err(|error| {
                 ProbeError::Local(format!("ошибка ожидания ACK ClientHello: {error}"))
-            })? {
-                return Ok(ClientHelloAck::Acked);
-            }
+            })?;
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn client_hello_socket_state(fd: libc::c_int) -> io::Result<Option<ClientHelloAck>> {
+    let mut byte = 0_u8;
+    let count = unsafe {
+        libc::recv(
+            fd,
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if count > 0 {
+        return Ok(Some(ClientHelloAck::Replied));
+    }
+    if count == 0 {
+        return Ok(Some(ClientHelloAck::Closed));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK || code == libc::EINTR => {}
+        Some(code) if code == libc::ECONNRESET || code == libc::ENOTCONN || code == libc::EPIPE => {
+            return Ok(Some(ClientHelloAck::Closed));
+        }
+        _ => return Err(error),
+    }
+
+    let mut socket_error: libc::c_int = 0;
+    let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut socket_error as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if socket_error == 0 {
+        return Ok(None);
+    }
+    if matches!(
+        socket_error,
+        libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE
+    ) {
+        return Ok(Some(ClientHelloAck::Closed));
+    }
+    Err(io::Error::from_raw_os_error(socket_error))
 }
 
 #[cfg(target_os = "linux")]
@@ -2540,5 +2619,92 @@ mod nap_tests {
             std::fs::write(path, &output).unwrap();
         }
         print!("{output}");
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod hello_ack_transport_tests {
+    use super::{ClientHelloAck, probe_client_hello_ack};
+    use crate::classify::ProbeTarget;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::thread;
+    use std::time::Duration;
+
+    fn target(listener: &TcpListener) -> ProbeTarget {
+        ProbeTarget {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        }
+    }
+
+    #[test]
+    fn hello_ack_reports_reply_instead_of_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream.write_all(b"\x16\x03\x03\x00\x02\x02\x00").unwrap();
+            let mut hello = [0_u8; 512];
+            let _ = stream.read(&mut hello);
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Replied);
+    }
+
+    #[test]
+    fn hello_ack_reports_close_instead_of_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.shutdown(Shutdown::Both);
+            thread::sleep(Duration::from_millis(100));
+        });
+
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Closed);
+    }
+
+    #[test]
+    fn hello_ack_keeps_clean_tcp_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = target(&listener);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = [0_u8; 512];
+            let _ = stream.read(&mut hello);
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        let ack = probe_client_hello_ack(
+            &target,
+            b"client-hello-fixture",
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ack, ClientHelloAck::Acked);
     }
 }
