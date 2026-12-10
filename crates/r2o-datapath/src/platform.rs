@@ -583,11 +583,22 @@ impl Platform {
             .stale(Instant::now())
     }
 
-    fn invalidate_ndm_dns(&self) {
+    fn request_ndm_dns_refresh(&self) {
         self.ndm_dns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate();
+            .request_refresh();
+    }
+
+    fn ndm_dns_refresh_delay(&self) -> Option<Duration> {
+        if self.kind != Kind::Keenetic || self.backend != Backend::Iptables {
+            return None;
+        }
+        self.ndm_dns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_refresh_delay(Instant::now())
+            .filter(|_| self.run.join(ACTIVE).is_file())
     }
 
     fn ndm_dns_sample(&self, previous: &str, force: bool) -> Result<(String, bool)> {
@@ -1366,13 +1377,16 @@ fn run_worker(platform: &Platform, listener: &UnixDatagram) {
         } else {
             retry_delay(attempt, platform.interval)
         };
+        let delay = platform
+            .ndm_dns_refresh_delay()
+            .map_or(delay, |dns| delay.min(dns.max(Duration::from_secs(1))));
         if listener.set_read_timeout(Some(delay)).is_err() {
             return;
         }
         match listener.recv(&mut bytes) {
             Ok(count) => {
                 if &bytes[..count] == b"dns" {
-                    platform.invalidate_ndm_dns();
+                    platform.request_ndm_dns_refresh();
                 }
                 // NDM шлёт несколько событий за одну смену WAN. Ограничиваем задержку
                 // даже при непрерывном потоке уведомлений.
@@ -1384,7 +1398,7 @@ fn run_worker(platform: &Platform, listener: &UnixDatagram) {
                     match listener.recv(&mut bytes) {
                         Ok(count) => {
                             if &bytes[..count] == b"dns" {
-                                platform.invalidate_ndm_dns();
+                                platform.request_ndm_dns_refresh();
                             }
                         }
                         Err(_) => break,

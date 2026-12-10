@@ -301,6 +301,8 @@ struct DnsSample {
 pub(super) struct DnsExclusionsCache {
     ttl: Duration,
     checked_at: Option<Instant>,
+    refresh_requested: bool,
+    next_event_check: Option<Instant>,
     sample: Option<DnsSample>,
     error: Option<String>,
     samples: u64,
@@ -312,6 +314,8 @@ impl DnsExclusionsCache {
         Self {
             ttl,
             checked_at: None,
+            refresh_requested: false,
+            next_event_check: None,
             sample: None,
             error: None,
             samples: 0,
@@ -322,12 +326,23 @@ impl DnsExclusionsCache {
     pub(super) fn stale(&self, now: Instant) -> bool {
         self.checked_at
             .is_none_or(|checked| now.saturating_duration_since(checked) >= self.ttl)
+            || self
+                .pending_refresh_delay(now)
+                .is_some_and(|delay| delay.is_zero())
     }
 
-    pub(super) fn invalidate(&mut self) {
-        self.checked_at = None;
-        self.sample = None;
-        self.error = None;
+    pub(super) fn request_refresh(&mut self) {
+        // Первая смена маршрута может ускорить опрос, следующая ждёт TTL.
+        // Предыдущие DNS-исключения сохраняются до нового подтверждённого ответа.
+        self.refresh_requested = true;
+    }
+
+    pub(super) fn pending_refresh_delay(&self, now: Instant) -> Option<Duration> {
+        self.refresh_requested.then(|| {
+            self.next_event_check.map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(now)
+            })
+        })
     }
 
     pub(super) fn sample(
@@ -356,6 +371,9 @@ impl DnsExclusionsCache {
         }
         self.samples = self.samples.saturating_add(1);
         self.checked_at = Some(now);
+        if std::mem::take(&mut self.refresh_requested) {
+            self.next_event_check = Some(now + self.ttl);
+        }
         match fetch() {
             Ok((text, degraded)) => {
                 self.sample = Some(DnsSample {
@@ -366,6 +384,7 @@ impl DnsExclusionsCache {
                 Ok((text, degraded))
             }
             Err(err) => {
+                self.next_event_check = Some(now + self.ttl);
                 self.error = Some(err.to_string());
                 Err(err)
             }
@@ -664,7 +683,7 @@ mod tests {
                 .0,
             "sample-1\n"
         );
-        cache.invalidate();
+        cache.request_refresh();
         assert_eq!(
             query(&mut cache, &mut calls, start + Duration::from_secs(2))
                 .unwrap()
@@ -693,6 +712,61 @@ mod tests {
     }
 
     #[test]
+    fn ndm_dns_cache_coalesces_repeated_route_changes() {
+        let start = Instant::now();
+        let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
+        let mut calls = Vec::new();
+        for second in 0..60 {
+            if second > 0 {
+                cache.request_refresh();
+            }
+            cache
+                .sample_with(start + Duration::from_secs(second), false, || {
+                    calls.push(second);
+                    Ok((String::new(), false))
+                })
+                .unwrap();
+        }
+        assert_eq!(calls, [0, 1, 16, 31, 46]);
+    }
+
+    #[test]
+    fn ndm_dns_cache_schedules_a_delayed_refresh_after_the_stream_quiets() {
+        let start = Instant::now();
+        let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
+        cache.request_refresh();
+        cache
+            .sample_with(start, false, || Ok(("previous\n".into(), false)))
+            .unwrap();
+        let later = start + Duration::from_secs(1);
+        cache.request_refresh();
+        assert_eq!(
+            cache.pending_refresh_delay(later),
+            Some(Duration::from_secs(14))
+        );
+        assert_eq!(
+            cache
+                .sample_with(later, false, || panic!("досрочный опрос NDM"))
+                .unwrap()
+                .0,
+            "previous\n"
+        );
+        assert_eq!(
+            cache
+                .sample_with(start + Duration::from_secs(15), false, || {
+                    Ok(("updated\n".into(), false))
+                })
+                .unwrap()
+                .0,
+            "updated\n"
+        );
+        assert_eq!(
+            cache.pending_refresh_delay(start + Duration::from_secs(15)),
+            None
+        );
+    }
+
+    #[test]
     fn ndm_dns_cache_backs_off_failed_queries() {
         let start = Instant::now();
         let mut cache = DnsExclusionsCache::new(Duration::from_secs(15));
@@ -705,6 +779,7 @@ mod tests {
                 })
                 .is_err()
         );
+        cache.request_refresh();
         assert!(
             cache
                 .sample_with(start + Duration::from_secs(1), false, || {
