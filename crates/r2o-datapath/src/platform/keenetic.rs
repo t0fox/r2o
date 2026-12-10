@@ -411,26 +411,43 @@ fn cache_ndm_dns(text: &str) {
 }
 
 pub fn read_dns_status_rci() -> Option<String> {
-    let args = [
+    let json = read_rci(
+        &["http://127.0.0.1:79/rci/show/dns-proxy"],
+        Duration::from_millis(250),
+    )?;
+    dns_status_from_rci(&json)
+}
+
+pub fn read_log_rci() -> Option<String> {
+    // Keenetic может собирать последние 128 записей дольше запроса DNS.
+    read_rci(
+        &[
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            r#"{"once":true,"max-lines":128}"#,
+            "http://127.0.0.1:79/rci/show/log",
+        ],
+        Duration::from_millis(600),
+    )
+}
+
+fn read_rci(request: &[&str], timeout: Duration) -> Option<String> {
+    let mut args = vec![
         "-q",
         "-fs",
         "--noproxy",
         "*",
+        // Синхронный резолвер curl в Entware отклоняет таймаут меньше секунды.
+        // Реальное ограничение запроса задаёт дедлайн дочернего процесса.
         "--max-time",
-        "0.2",
+        "1",
         "--max-filesize",
         "65536",
-        "http://127.0.0.1:79/rci/show/dns-proxy",
     ];
-    let output = invoke_before(
-        "curl",
-        &args,
-        None,
-        Instant::now() + Duration::from_millis(250),
-    )
-    .ok()?;
-    let json = checked("curl", &args, output).ok()?;
-    dns_status_from_rci(&json)
+    args.extend_from_slice(request);
+    let output = invoke_before("curl", &args, None, Instant::now() + timeout).ok()?;
+    checked("curl", &args, output).ok()
 }
 
 fn dns_status_from_rci(json: &str) -> Option<String> {

@@ -18,7 +18,7 @@ mod keenetic;
 mod linux;
 mod nft;
 
-pub use keenetic::read_dns_status_rci;
+pub use keenetic::{read_dns_status_rci, read_log_rci};
 
 type Result<T> = io::Result<T>;
 type Leases = BTreeMap<Endpoint, u64>;

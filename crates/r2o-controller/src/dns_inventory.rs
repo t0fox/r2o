@@ -841,23 +841,9 @@ fn read_journal(openwrt: bool) -> Option<Vec<Record>> {
         let text = output("/sbin/logread", &["-l", "128"])?;
         return Some(text_records(&text, true));
     }
-    if let Some(records) = output(
-        "curl",
-        &[
-            "-q",
-            "-fs",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "0.2",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            r#"{"once":true,"max-lines":128}"#,
-            "http://127.0.0.1:79/rci/show/log",
-        ],
-    )
-    .and_then(|text| rci_records(&text))
+    #[cfg(target_os = "linux")]
+    if let Some(records) =
+        r2o_datapath::platform::read_log_rci().and_then(|text| rci_records(&text))
     {
         return Some(records);
     }
@@ -866,6 +852,7 @@ fn read_journal(openwrt: bool) -> Option<Vec<Record>> {
     (!records.is_empty()).then_some(records)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn rci_records(text: &str) -> Option<Vec<Record>> {
     let root: Value = serde_json::from_str(text).ok()?;
     let mut records = Vec::new();
