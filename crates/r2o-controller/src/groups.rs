@@ -340,8 +340,13 @@ fn rebuild(state: &mut DomainState) {
     if state.disabled {
         return;
     }
-    let observations = state.observations.clone();
-    for observation in &observations {
+    // `groups`, `frozen` and `observations` are disjoint fields: rebuild can
+    // borrow the observations in place instead of cloning up to 256 records
+    // on every catalog save.
+    let observations = &state.observations;
+    let groups = &mut state.groups;
+    let frozen = &mut state.frozen;
+    for observation in observations {
         if observation.evidence & BLOCKED == 0 {
             continue;
         }
@@ -355,14 +360,22 @@ fn rebuild(state: &mut DomainState) {
             if suffix.len() < base.len() {
                 continue;
             }
-            let count = votes(state, &suffix, observation);
+            let count = votes_in(observations, &suffix, observation);
             if count != 0 {
-                let latest = latest_vote(state, &suffix, observation);
+                let latest = latest_vote_in(observations, &suffix, observation);
                 best = Some((suffix, count, latest));
             }
         }
         if let Some((suffix, count, at)) = best {
-            add_group(state, &suffix, observation, count, at);
+            add_group_in(
+                groups,
+                frozen,
+                observations,
+                &suffix,
+                observation,
+                count,
+                at,
+            );
         }
     }
 }
@@ -499,10 +512,15 @@ fn oldest_expired(
     oldest
 }
 
+#[cfg(test)]
 fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
+    votes_in(&state.observations, suffix, seed)
+}
+
+fn votes_in(observations: &[DomainObservation], suffix: &str, seed: &DomainObservation) -> u32 {
     let mut live = 0_u32;
     let mut stale = 0_u32;
-    for observation in &state.observations {
+    for observation in observations {
         if !observation.key.fits(&seed.key) || !member(&observation.name, suffix) {
             continue;
         }
@@ -534,9 +552,17 @@ fn votes(state: &DomainState, suffix: &str, seed: &DomainObservation) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn latest_vote(state: &DomainState, suffix: &str, seed: &DomainObservation) -> i64 {
-    state
-        .observations
+    latest_vote_in(&state.observations, suffix, seed)
+}
+
+fn latest_vote_in(
+    observations: &[DomainObservation],
+    suffix: &str,
+    seed: &DomainObservation,
+) -> i64 {
+    observations
         .iter()
         .filter(|observation| {
             observation.key.fits(&seed.key)
@@ -551,9 +577,18 @@ fn latest_vote(state: &DomainState, suffix: &str, seed: &DomainObservation) -> i
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn failures(state: &DomainState, suffix: &str, key: &GroupKey, plan_id: &str) -> usize {
-    state
-        .observations
+    failures_in(&state.observations, suffix, key, plan_id)
+}
+
+fn failures_in(
+    observations: &[DomainObservation],
+    suffix: &str,
+    key: &GroupKey,
+    plan_id: &str,
+) -> usize {
+    observations
         .iter()
         .filter(|observation| {
             observation.evidence & PLAN_FAILED != 0
@@ -564,6 +599,7 @@ fn failures(state: &DomainState, suffix: &str, key: &GroupKey, plan_id: &str) ->
         .count()
 }
 
+#[cfg(test)]
 fn add_group(
     state: &mut DomainState,
     suffix: &str,
@@ -571,14 +607,33 @@ fn add_group(
     evidence_count: u32,
     at: i64,
 ) {
-    if let Some(index) = state
-        .groups
+    add_group_in(
+        &mut state.groups,
+        &mut state.frozen,
+        &state.observations,
+        suffix,
+        seed,
+        evidence_count,
+        at,
+    );
+}
+
+fn add_group_in(
+    groups: &mut Vec<DomainGroup>,
+    frozen: &mut bool,
+    observations: &[DomainObservation],
+    suffix: &str,
+    seed: &DomainObservation,
+    evidence_count: u32,
+    at: i64,
+) {
+    if let Some(index) = groups
         .iter()
         .position(|group| group.key.fits(&seed.key) && group.suffix == suffix)
     {
-        let existing = &state.groups[index];
-        let candidate_failures = failures(state, suffix, &seed.key, &seed.plan_id);
-        let elected_failures = failures(state, suffix, &existing.key, &existing.plan_id);
+        let existing = &groups[index];
+        let candidate_failures = failures_in(observations, suffix, &seed.key, &seed.plan_id);
+        let elected_failures = failures_in(observations, suffix, &existing.key, &existing.plan_id);
         let better = candidate_failures < elected_failures
             || (candidate_failures == elected_failures
                 && (evidence_count > existing.evidence_count
@@ -586,7 +641,7 @@ fn add_group(
                         && (at > existing.at
                             || (at == existing.at && seed.plan_id < existing.plan_id)))));
         if better {
-            let existing = &mut state.groups[index];
+            let existing = &mut groups[index];
             existing.plan_id.clone_from(&seed.plan_id);
             existing.evidence_count = evidence_count;
             existing.at = at;
@@ -596,19 +651,19 @@ fn add_group(
         return;
     }
 
-    if state.groups.iter().any(|group| {
+    if groups.iter().any(|group| {
         group.key == seed.key && group.plan_id == seed.plan_id && member(suffix, &group.suffix)
     }) {
         return;
     }
-    state.groups.retain(|group| {
+    groups.retain(|group| {
         !(group.key == seed.key && group.plan_id == seed.plan_id && member(&group.suffix, suffix))
     });
-    if state.groups.len() == MAX_GROUPS {
-        state.frozen = true;
+    if groups.len() == MAX_GROUPS {
+        *frozen = true;
         return;
     }
-    state.groups.push(DomainGroup {
+    groups.push(DomainGroup {
         suffix: suffix.to_owned(),
         plan_id: seed.plan_id.clone(),
         key: seed.key.clone(),
