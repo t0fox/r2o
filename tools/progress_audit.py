@@ -247,7 +247,7 @@ def render_index(data, css, grid, rows):
 <div class="top"><span class="logo">r2o <span style="color:#40d592">/ progress</span></span>
 <div class="nav"><a href="https://github.com/t0fox/r2o">GitHub</a><a href="history.html">история</a>
 <a href="https://github.com/t0fox/r2o/blob/main/docs/functional-parity-matrix.md">матрица</a>
-<a href="https://github.com/t0fox/r2o/blob/main/docs/audit/README.md">аудит</a></div></div>
+<a href="https://github.com/t0fox/r2o/blob/main/docs/audit/findings.md">аудит</a></div></div>
 <h1>Функциональный паритет</h1>
 <p>Строгий срез текущей ревизии: балл получают только контракты с прямым C/Rust differential на
 <code>a63d964</code>/<code>a378e23</code>/<code>8e2c981</code>. Helper, mock, source mapping и
@@ -278,7 +278,7 @@ def render_index(data, css, grid, rows):
 <option value="partial">частично</option><option value="missing">пробел</option></select></div>
 <div id="rows">{rows}</div>
 <p class="footer">Источник — <a href="https://github.com/t0fox/r2o/blob/main/docs/functional-parity-matrix.md">матрица</a>,
-аудит — <a href="https://github.com/t0fox/r2o/blob/main/docs/audit/README.md">docs/audit/README.md</a>.
+аудит — <a href="https://github.com/t0fox/r2o/blob/main/docs/audit/findings.md">docs/audit/findings.md</a>.
 Балл не начисляется за наличие похожей функции, компиляцию, mock или source mapping.
 Физический роутер и полный C/Rust differential здесь не запускались.</p>
 </main><script>const d={payload};const byId=new Map(d.items.map(x=>[x.id,x]));
