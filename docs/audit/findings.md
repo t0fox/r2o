@@ -1,11 +1,11 @@
 # Реестр находок аудита R2O
 
-Сверка с `origin/main` на `fbfb7bd5634df341a45f4acd181630bdde781791`, 10 декабря 2026 года. Статусы ниже опираются на текущий код. Протоколы испытаний, исходные номера находок, оценки риска, ревизии и условия воспроизведения приведены в [evidence.md](evidence.md).
+Сверка с `origin/main` на `3a23e8d8ac0187bb0ca060574a465cf2b57500b8`, 10 декабря 2026 года. Коммит `3a23e8d` добавляет исправление фоновых CLI-опросов NDM и не меняет Discovery; код контроллера и datapath этого аудита перебазирован на него. Исходная сверка выполнялась на `f4d8181`/`fbfb7bd`. Статусы ниже опираются на текущий код. Протоколы испытаний, исходные номера находок, оценки риска, ревизии и условия воспроизведения приведены в [evidence.md](evidence.md). Отдельный отчёт этого аудита — [classification-plan-selection-2026-12-10.md](classification-plan-selection-2026-12-10.md).
 
 ## Оглавление
 
 - [Метод сверки](#method)
-- [Актуально](#status-open) — [TLS](#tls-ack), [Discovery](#disc-generic), [Telegram](#tg-wss-fingerprint)
+- [Актуально](#status-open) — [TLS](#tls-ack), [классификация](#class-audit), [Discovery](#disc-generic), [Telegram](#tg-wss-fingerprint)
 - [Частично реализовано](#status-partial) — [браузерный TLS](#tls-client-proof), [IPv6](#disc-ipv6), [Discord](#disc-discord-role), [платформы](#plat-doh3)
 - [Реализовано](#status-done) — [TCP/TLS](#tls-multicut), [ранний выбор](#disc-group), [firewall](#plat-firewall), [NFQUEUE](#nfq-measure)
 - [Требует проверки](#status-verify) — [полевая матрица](#verify-matrix), [видеосерверы и TCP](#verify-video-source), [PPE/FastNAT](#plat-ppe), [ресурсные замеры](#verify-nfq)
@@ -27,25 +27,75 @@
 
 ### TLS-ACK · Читаемость сокета и подтверждение ClientHello
 
-`probe_client_hello_ack` возвращает `Acked` как при опустевшей очереди отправки, так и при положительном результате ожидания `POLLIN`. Характер ответа в этой ветке не анализируется. Различение TCP ACK, TLS-ответа и закрытия остаётся актуальным. В исходной приёмке предусмотрены локальные случаи accept+FIN, accept+RST и ответ ServerHello. Успех проверяется по отдельным исходам, включая тайм-аут. [Код пробы](../../crates/r2o-controller/src/response.rs#L1135) · [W1 №3](evidence.md#ev-w1-09) · [W2 №4](evidence.md#ev-w2-25) · [Стенд A/B](evidence.md#ev-w1-23)
+`probe_client_hello_ack` возвращает `Acked` как при опустевшей очереди отправки, так и при положительном результате ожидания `POLLIN`. Характер ответа в этой ветке не анализируется. Различение TCP ACK, TLS-ответа и закрытия остаётся актуальным. В исходной приёмке предусмотрены локальные случаи accept+FIN, accept+RST и ответ ServerHello. Успех проверяется по отдельным исходам, включая тайм-аут. Подтверждено 10 декабря: `poll_once` возвращает `true` при любом событии, поэтому RST/FIN/TLS-ответ неотличимы от ACK; это влияет на ветку `Verdict::Response`. [Код пробы](../../crates/r2o-controller/src/response.rs#L1135) · [W1 №3](evidence.md#ev-w1-09) · [W2 №4](evidence.md#ev-w2-25) · [CLS-15](evidence.md#ev-cls-15) · [Стенд A/B](evidence.md#ev-w1-23)
 
 <a id="tls-address-response"></a>
 
 ### TLS-ADDRESS-RESPONSE · Адресный отказ после ACK
 
-Классификатор уже может вернуть `Verdict::Response` после ACK ClientHello, но в этой ветке итоговый `address_failure` выставляется для `Verdict::Address`. Отдельное доказательство фильтра ответного направления и проверка другого адреса остаются предметом исходной находки. Контроль с тем же IP помогает отделить адресный случай от имени. До проверки повтор на другом адресе остаётся гипотезой восстановления. [Ветка классификатора](../../crates/r2o-controller/src/classify.rs#L2552) · [Результат Discovery](../../crates/r2o-controller/src/main.rs#L30269) · [W2 №2](evidence.md#ev-w2-23)
+Классификатор уже может вернуть `Verdict::Response` после ACK ClientHello, но в этой ветке итоговый `address_failure` выставляется для `Verdict::Address`. Отдельное доказательство фильтра ответного направления и проверка другого адреса остаются предметом исходной находки. Контроль с тем же IP помогает отделить адресный случай от имени. До проверки повтор на другом адресе остаётся гипотезой восстановления. Уточнение 10 декабря: `known_plans_allowed` закрывает известные планы, а общий `FallbackQueue` в `main.rs:23675-23678` теперь требует `content_bypass_allowed`, поэтому `Response` больше не получает до 49 бесполезных кандидатов. Адресное переключение после `Response` и повтор через 45 с остаются открытой частью находки. [Ветка классификатора](../../crates/r2o-controller/src/classify.rs#L2552) · [Результат Discovery](../../crates/r2o-controller/src/main.rs#L30304) · [Fallback с гейтом](../../crates/r2o-controller/src/main.rs#L23675) · [W2 №2](evidence.md#ev-w2-23) · [CLS-01](evidence.md#ev-cls-01) · [CLS-18](evidence.md#ev-cls-18)
 
 <a id="tls-http-status"></a>
 
 ### TLS-HTTP-STATUS · Полный HTTP-ответ и доступность ресурса
 
-Обычный HTTPS fetch может отметить полный ответ со статусом от 200 как `application_verified` после исключения известных заглушек и дополнительных проверок. В профильных путях применяются собственные критерии, в том числе 200/206 для ресурса и WebSocket-ответ для соответствующей проверки. Исторический 400/404 бывает свидетельством живого HTTP на служебной точке, а 503 может означать недоступность пользовательского ресурса при рабочем TLS и применённом плане. Критерий приёмки — различать протокольный результат, ожидаемый ответ и пользовательский отказ в зависимости от ресурса. [Обработка статуса](../../crates/r2o-controller/src/fetch.rs#L2797) · [W2 №5](evidence.md#ev-w2-26) · [Результаты A→B](evidence.md#ev-gt-05) · [HTTP/3 и RPDB](evidence.md#ev-pl-08)
+Обычный HTTPS fetch может отметить полный ответ со статусом от 200 как `application_verified` после исключения известных заглушек и дополнительных проверок. В профильных путях применяются собственные критерии, в том числе 200/206 для ресурса и WebSocket-ответ для соответствующей проверки. Исторический 400/404 бывает свидетельством живого HTTP на служебной точке, а 503 может означать недоступность пользовательского ресурса при рабочем TLS и применённом плане. Критерий приёмки — различать протокольный результат, ожидаемый ответ и пользовательский отказ в зависимости от ресурса. Уточнение 10 декабря: существующий тест `fetch.rs:7180-7186` прямо утверждает `403 → application_verified`; на direct-clear пути полный 401/403/407/429/5xx теперь получает длительный отдых вместо повтора через 15 с (`r2o_discovery_settle_direct_http`). Различение «живой HTTP на служебной точке» и «пользовательский отказ» в candidate path, включая полный 403, остаётся открытым. [Обработка статуса](../../crates/r2o-controller/src/fetch.rs#L2797) · [Прямой HTTP-исход](../../crates/r2o-controller/src/main.rs#L5910) · [W2 №5](evidence.md#ev-w2-26) · [CLS-02](evidence.md#ev-cls-02) · [CLS-18](evidence.md#ev-cls-18) · [Результаты A→B](evidence.md#ev-gt-05) · [HTTP/3 и RPDB](evidence.md#ev-pl-08)
 
 <a id="tls-short-hello"></a>
 
 ### TLS-SHORT-HELLO · Контроль короткого ClientHello при малом TCP-окне
 
 ACK-проба отправляет переданный ClientHello, а ветка `NotAcked` не выполняет специальную вторую пробу с коротким профилем. В отчёте сравнивались modern 1 530 байт и окно порядка 1 448 байт. Приёмка требует отдельного стенда с малым окном и проверки, что различимы большой ClientHello, полное молчание и валидный TLS-ответ. Разрез TLS-записи по префиксу рассматривается в [TLS-PREFIX](#tls-prefix). [ACK-классификация](../../crates/r2o-controller/src/classify.rs#L2552) · [W2 №6](evidence.md#ev-w2-27)
+
+<a id="class-audit"></a>
+
+### CLS-AUDIT · Углублённый аудит классификации и выбора планов
+
+Отдельный отчёт: [classification-plan-selection-2026-12-10.md](classification-plan-selection-2026-12-10.md). Проверены Wiki, дерево `Verdict`, `ResultKind/Evidence`, выбор известных планов, групп, sibling, property-вопросов, fallback, объёмной проверки, HTTP-подтверждения и обучения. Ниже — новые находки и уточнения; источники и сценарии — в [CLS-00…CLS-17](evidence.md#ev-cls-00).
+
+Главный вывод: классификатор различает транспорт и TLS лучше, чем конечный выбор направления. Вердикт `Address`/`Response`/`Unreachable` не закрывает общий fallback, полный HTTP 4xx/5xx считается доступом, `cluster_id` не применяется при выборе группы, а один прикладной ответ создаёт сильную привязку.
+
+**Реализация 10 декабря.** Ветка перебазирована на `origin/main` `3a23e8d`, собрана и развёрнута замена существующих файлов `r2o-20261210-audit`: controller SHA-256 `24721083…db3e71` (9 033 720 байт), datapath SHA-256 `58395dac…76e5ca` (1 853 160 байт). Исходные бинарники сохранены в `E:\r2o-work\router-backup\audit-20261210-173715`; временные файлы на роутере удалены. Проверки: `content_bypass_gate_rejects_terminal_verdicts`, `direct_http_proof_requires_a_complete_response_for_the_measured_endpoint`, `partial_finish_retry_matches_donor`, `groups::tests::cluster_scopes_group_votes_and_zero_is_wildcard`, `r2o_fallback::tests::fallback_plans_match_donor`, `r2o_fallback::tests::fallback_queue_batches_and_tried_hashes_match_donor` — все прошли на aarch64. Холодная матрица 3×: YouTube video 1/3 → 2/3 (в успешных прогонах первый кадр и 12 с стабильного воспроизведения), LinkedIn 2/3 → 3/3, YouTube home 2/3 → 3/3, probes 691 → 390, targets 71 → 89, plans 9 → 6. Rutracker, Rutor.info и Instagram дали 2/3 из-за одновременного внешнего замедления во втором прогоне; первый и третий прогоны открыли их за 1,9–2,7 с. После перезапуска R2O повторный контрольный прогон открыл все обязательные ресурсы, кроме внешне недоступных x.com и ntc.party. Discord voice/stream требует авторизованной сессии и в этом цикле не проверен. [TLS-HTTP-STATUS](#tls-http-status) закрыт частично: полный 401/403/407/429/5xx на direct path получает 10-минутный отдых вместо 15-секундного цикла; проверка candidate path для 4xx остаётся открытой. [Результаты](evidence.md#ev-cls-18)
+
+<a id="disc-verdict-fallback"></a>
+
+#### DISC-VERDICT-FALLBACK · Вердикт не закрывает запасной перебор
+
+`Address`, `Response`, `Unreachable`, `Clear`, `NoQuic` и `LocalAddress` больше не запускают generic `FallbackQueue`: `content_bypass_allowed` вычисляется из вердикта (`r2o_discovery_content_bypass_allowed`, `main.rs:28728`), а блок fallback (`main.rs:23675-23678`) требует этот флаг. Для терминальных вердиктов остаётся адресное действие или пауза. Юнит-тест `tests::content_bypass_gate_rejects_terminal_verdicts` на aarch64 прошёл. [Fallback](../../crates/r2o-controller/src/main.rs#L23675) · [Предикат](../../crates/r2o-controller/src/main.rs#L28728) · [CLS-01](evidence.md#ev-cls-01) · [CLS-18](evidence.md#ev-cls-18)
+
+<a id="disc-cluster-reuse"></a>
+
+#### DISC-CLUSTER-REUSE · `cluster_id` не участвует в выборе группы
+
+`matching_domain_group` теперь заполняет `cluster_id` через `cluster_id_for_endpoint` (`main.rs:6152-6180`); `GroupKey::fits` (`catalog.rs:402-432`) по-прежнему считает 0 wildcard для старого каталога. Группа cluster7 больше не совпадает с целью cluster8, если у цели есть собственный ненулевой кластер. Тест `groups::tests::cluster_scopes_group_votes_and_zero_is_wildcard` прошёл. Это уточняет статус [DISC-GROUP-CLUSTER](#disc-group-cluster): голосование и выбор теперь используют одну область. [Ключ выбора](../../crates/r2o-controller/src/main.rs#L6173) · [fits](../../crates/r2o-controller/src/catalog.rs#L402) · [CLS-03](evidence.md#ev-cls-03) · [CLS-18](evidence.md#ev-cls-18)
+
+<a id="disc-single-proof"></a>
+
+#### DISC-SINGLE-PROOF · Один успех даёт `level: 3`
+
+Новая привязка всегда получает `level: 3` (`discovery.rs:1925-1941`). Подтверждение выходит по первому `Verified` (`main.rs:13680-13685`), а `r2o_confirm_discovery_outcome` принимает один полный `Application` (`main.rs:11832-11843`). Существующие `R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES` и `verified_by` не требуют второго независимого успеха. Для «через раз» и ложного 403 это слишком сильная уверенность; критерий — предварительный level 2 до второго успеха или клиентского подтверждения. [Подтверждение](../../crates/r2o-controller/src/main.rs#L11832) · [Привязка](../../crates/r2o-controller/src/discovery.rs#L1925) · [CLS-04](evidence.md#ev-cls-04)
+
+<a id="disc-props-gate"></a>
+
+#### DISC-PROPS-GATE · Property-вопросы отключены при доступном raw
+
+`props_eligible` больше не требует `!search_owned` (`main.rs:30296-30302`): при `Opaque`, TCP и отсутствии измеренного плеча property-вопросы разрешены и при доступном raw. Это даёт шанс синтезировать план за 5 вопросов + 1 кандидат вместо 49-плечевой лестницы. Изменение проверено общей матрицей (probes 691 → 390); отдельный счётчик property-проб пока не добавлен. [Гейт](../../crates/r2o-controller/src/main.rs#L30296) · [CLS-05](evidence.md#ev-cls-05) · [CLS-18](evidence.md#ev-cls-18)
+
+<a id="cls-secondary"></a>
+
+#### Второй уровень
+
+| ID | Находка | Статус |
+|---|---|---|
+| <a id="disc-transport-local"></a> **DISC-TRANSPORT-LOCAL** | `dial_probe_target_mode` заворачивает локальные `ENETUNREACH`/`EMFILE`/`EACCES` в `Transport`, классификатор ставит `Unreachable`. Нужны `NoRoute`/`LocalError`. [CLS-07](evidence.md#ev-cls-07) | открыта |
+| <a id="disc-fallback-ladder"></a> **DISC-FALLBACK-LADDER** | Очередь допускает до 53 индексов (4 chunk + 49 не-chunk); запускается без деления на fast/deep и без ранней остановки. Решение: не удалять, а оставить fast 8 и deep 8–12 только для `Opaque`/`Inconclusive` после property/рецепта. [Раздел 11 отчёта](classification-plan-selection-2026-12-10.md#cls-fallback49) · [CLS-17](evidence.md#ev-cls-17) | решение: сузить |
+| <a id="disc-dns-policy"></a> **DISC-DNS-POLICY** | `127.0.0.1`/`0.0.0.0` не меняют вердикт: остаётся `Flaky` с повтором 15 с. Нужен `DnsPolicy`/`LocalAddress`. [CLS-08](evidence.md#ev-cls-08) | открыта |
+| <a id="disc-address-clear"></a> **DISC-ADDRESS-CLEAR** | Адресный `Clear` возвращается до HTTP/объёма (`main.rs:23206-23209`), сертификат и ALPN не проверяются. [CLS-09](evidence.md#ev-cls-09) | открыта |
+| <a id="disc-control-single"></a> **DISC-CONTROL-SINGLE** | Одно контрольное имя `disk.rzd.ru`, в full-семантике достаточно одного прохода. [CLS-10](evidence.md#ev-cls-10) | открыта |
+| <a id="disc-quic-initial"></a> **DISC-QUIC-INITIAL** | VN отвечает, Initial молчит → `NoQuic`; это фильтр Initial, а не отсутствие HTTP/3. [CLS-11](evidence.md#ev-cls-11) | открыта |
+| <a id="disc-negative-proof"></a> **DISC-NEGATIVE-PROOF** | Проверялось 7-дневное подавление плана после `no-server-response`; `HttpSearchOutcome.evidence` идёт только в диагностику, история `Outcomes` не меняется. Гипотеза отклонена. [CLS-12](evidence.md#ev-cls-12) | отклонена |
+| <a id="tls-clear-confirm"></a> **TLS-CLEAR-CONFIRM** | `confirm_clear` есть, но production его не включает; `Clear` — только 3/3. [CLS-13](evidence.md#ev-cls-13) | открыта |
+| <a id="disc-binding-address"></a> **DISC-BINDING-ADDRESS** | Name-привязка не хранит IP/кластер; план применяется ко всем адресам имени. [CLS-14](evidence.md#ev-cls-14) | открыта |
 
 <a id="disc-generic"></a>
 
@@ -147,7 +197,7 @@ Backend проверяет применимость UID и отслеживае�
 | <a id="disc-group-exact"></a> **DISC-GROUP-EXACT** (S4) | Точная привязка известного имени приоритетна, но не закрывает перенос на другой хост с тем же адресом. `449fbf7` снял лишний прогон preflight для точной привязки. `8beec07` добавил раннюю установку плана, уже подтверждённого на целевом имени. [Лог A/B](evidence.md#ev-gt-05) · [Ранний выбор](../../crates/r2o-controller/src/main.rs#L10398) |
 | <a id="disc-group-metrics"></a> **DISC-GROUP-METRICS** (S5) | В диагностике есть first-plan, пропущенные групповые и семейные пробы, fast-family и sibling. Время первого подтверждения и пользовательский ответ сравниваются раздельно. [Исходная находка](evidence.md#ev-w2-07) · [Итоговые счётчики](../../crates/r2o-controller/src/main.rs#L16376) |
 | <a id="disc-group-prewarm"></a> **DISC-GROUP-PREWARM** (S6) | DNS-prewarm связывает A/AAAA с ранним SYN. В штатной конфигурации включён. В одной серии A/B после предварительного DNS новый путь дал 3/3 полных HTTP 404 на корне GGC в первом соединении. [Условия и времена](evidence.md#ev-w2-13) · [Настройка](../../router/config.default#L5) |
-| <a id="disc-group-cluster"></a> **DISC-GROUP-CLUSTER** (S7) | `cluster_id` различает ненулевые контексты подсетей, формы и профиля. Старый каталог совместим через значение 0. [Контракт и тесты](evidence.md#ev-w2-14) · [Выбор ключа](../../crates/r2o-controller/src/catalog.rs#L439) |
+| <a id="disc-group-cluster"></a> **DISC-GROUP-CLUSTER** (S7) | `cluster_id` различает ненулевые контексты подсетей, формы и профиля. Старый каталог совместим через значение 0. Уточнение 10 декабря: это верно для голосования и `match_domain` с ненулевым ключом, но production-путь `matching_domain_group` передаёт `cluster_id=0`, поэтому при выборе группы кластер не ограничивает. См. [DISC-CLUSTER-REUSE](#disc-cluster-reuse). [Контракт и тесты](evidence.md#ev-w2-14) · [Выбор ключа](../../crates/r2o-controller/src/catalog.rs#L439) |
 
 Собственные старые и новые каталоги и A→B сравнивались на стенде и в поле. Были как подтверждённые попадания, так и тайм-аут быстрого кандидата с последующим семейным восстановлением. Одна успешная группа не означает равный результат для остальных имён или провайдеров. [Обработчик раннего SYN](../../crates/r2o-datapath/src/early_tcp.rs) · [Ключ группы](../../crates/r2o-controller/src/catalog.rs#L365) · [Метрики](../../crates/r2o-controller/src/main.rs#L16373) · [S1–S5](evidence.md#ev-w2-12) · [S6](evidence.md#ev-w2-13) · [S7](evidence.md#ev-w2-14) · [Проверка 0040](evidence.md#ev-w2-16) · [A→B](evidence.md#ev-gt-03)
 
@@ -301,4 +351,4 @@ nftables сохраняет `MEASURE_MARK` в conntrack и исключает о
 
 ### REJECT-UNVERIFIED · Обобщение без совместимой области и повторной проверки
 
-Отброшены хардкод GGC-имён, пропуск подсети по одному отказу, признание группы по одному неподтверждённому успеху и установка только по IP без сверки контекста. Удалённое похожее имя и похожий TLS-профиль рассматриваются как подсказки для выбора проверки, итог новой цели учитывается отдельно. [Ограничения раннего выбора](evidence.md#ev-w2-19) · [Границы группового опыта](evidence.md#ev-w2-48)
+Отброшены хардкод GGC-имён, пропуск подсети по одному отказу, признание группы по одному неподтверждённому успеху и установка только по IP без сверки контекста. Удалённое похожее имя и похожий TLS-профиль рассматриваются как подсказки для выбора проверки, итог новой цели учитывается отдельно. Уточнение 10 декабря: для точной привязки это правило пока не выполнено — одиночный probe-успех сразу пишет `level: 3`, см. [DISC-SINGLE-PROOF](#disc-single-proof). [Ограничения раннего выбора](evidence.md#ev-w2-19) · [Границы группового опыта](evidence.md#ev-w2-48)

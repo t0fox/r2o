@@ -10,6 +10,7 @@
 - [Стендовые эксперименты и полевая приёмка](#ev-field)
 - [Платформенная приёмка](#ev-platform)
 - [NFQUEUE, CPU, память и размер](#ev-resources)
+- [Углублённый аудит классификации и выбора планов](#ev-cls-00)
 - [Происхождение записей](#ev-sources)
 - [Указатель Wiki](#ev-wiki-index)
 
@@ -655,8 +656,11 @@ RST/FIN/ответ.
 **Что происходит дальше.** В `DiscoveryOutcome` флаг `address_failure`
 выставляется только для `Verdict::Address`
 (`crates/r2o-controller/src/main.rs:29277`). `Response` не входит в
-`known_plans_allowed` (`main.rs:29257-29265`), поэтому перебор планов
-пропускается — это правильно. Но `dead_addresses.step()` вызывается только
+`known_plans_allowed` (`main.rs:29257-29265`), поэтому перебор известных
+планов пропускается — это правильно. **Уточнение 10 декабря:** общий
+`FallbackQueue` в `main.rs:23645-23674` при этом не проверяет вердикт и
+всё равно перебирает запасные плечи; см. [CLS-01](#ev-cls-01). Но
+`dead_addresses.step()` вызывается только
 для `address_failure` (`main.rs:27381-27404`), а `r2o_discovery_retry_after`
 для `Response` возвращает `None` (`main.rs:27702-27719`). Итог: endpoint
 попадает в обычный failure-backoff (45 с, затем удвоение) и снова проверяется,
@@ -1938,7 +1942,10 @@ A/B на том же снимке каталога, 3 холодных прог�
 Ограничение шага: порог трёх голосов не снижался, межсуффиксный перенос по
 cluster_id не включался. Это отдельное решение после проверки на реальных
 `rrN`; текущий шаг только не смешивает кластеры и сохраняет старый каталог
-как wildcard.
+как wildcard. **Уточнение 10 декабря:** утверждение «matching используют
+это» верно для `match_domain` с ненулевым ключом, но production-путь
+`matching_domain_group` передаёт `cluster_id=0`; см. [CLS-03](#ev-cls-03)
+и [DISC-CLUSTER-REUSE](findings.md#disc-cluster-reuse).
 
 <a id="ev-w2-15"></a>
 
@@ -3614,6 +3621,510 @@ musl-сборка с mallocng вместо динамической OpenWrt-сб
 - `initial_https_recovery` и early preflight добавляют фоновые проверки, но
   early preflight по умолчанию выключен; `initial_https_recovery` ограничен
   очередью/сроком. Отдельного измерения CPU в этом аудите не было.
+
+<a id="ev-cls-00"></a>
+
+## Углублённый аудит классификации и выбора планов
+
+Отдельный отчёт: [classification-plan-selection-2026-12-10.md](classification-plan-selection-2026-12-10.md).
+Связанные находки: [CLS-AUDIT](findings.md#class-audit),
+[DISC-VERDICT-FALLBACK](findings.md#disc-verdict-fallback),
+[DISC-CLUSTER-REUSE](findings.md#disc-cluster-reuse),
+[DISC-SINGLE-PROOF](findings.md#disc-single-proof),
+[DISC-PROPS-GATE](findings.md#disc-props-gate).
+
+### CLS-00 · Метод, ревизия и ограничения
+
+Ревизия `origin/main`:
+`f4d8181a843f30cd9adb89f3fb1da5c5990c7df8`.
+`git show --stat f4d8181` показывает только `AGENTS.md`, `docs/README.md`,
+`docs/audit/findings.md`, `docs/audit/evidence.md`,
+`tools/progress_audit.py`; файлов `crates/r2o-controller/src` и
+`crates/r2o-datapath/src` в диффе нет. Поэтому код соответствует
+`fbfb7bd`.
+
+Изучены Markdown-страницы Wiki (полные URL — в разделе
+[Указатель Wiki](#ev-wiki-index)):
+
+- `Zapret/Blockcheck` — виды блокировки, контроль `example.com`,
+  несколько адресов, три успешных открытия и объём.
+- `Zapret2/verify-strategy` — отличие автоподбора от реального
+  приложения, новое соединение, полный обмен.
+- `DPI/tspu-inspectors-checkers-2026` — послойные ярлыки, контрольная
+  группа, отказ от вывода при сломанном контроле.
+- `DPI/dpi-analysis-pipeline` — воронка TCP/IP → TLS → поведение.
+- `DPI/tspu-tls-ip-filter-tcp-window-october-2026` — фильтр ответа по
+  адресу, TCP-окно, `googlevideo`.
+- `DPI/nextdns-doh-sni-block-october-2026` — имя во втором пакете
+  ClientHello, малый window.
+- `DPI/gemini-tls-drop-claim-check-october-2026` — сервис сам закрыт
+  для России, TLS/HTTP при этом отвечают.
+- `DPI/tspu-false-blocks-june-2026` — И-триггер, ложные блокировки,
+  «через раз».
+- `DPI/subnet-whitelist-blocking-2026` — блок подсети, разные адреса.
+- `DPI/tspu-disable-quic-chrome` — UDP/QUIC ломается иначе.
+- `DPI/ttk-youtube-ggc-october-2026`,
+  `DPI/ggc-googlevideo-how-it-works` — разные узлы GGC.
+- `DPI/google-dns-8888-block-july-2026`,
+  `DPI/tspu-dns-nsdi-dnat-august-2026` — DNS-политика и перехват.
+
+Код прослежен по цепочке
+`DiscoveryTarget → classify.rs → ResultKind/Evidence → known plans/group/sibling
+→ fallback/props/volume → APPLIED → fetch → Outcomes/Catalog`.
+Основные точки: `classify.rs`, `response.rs`, `discovery.rs`,
+`discovery/outcomes.rs`, `discovery/outcomes/client.rs`, `catalog.rs`,
+`groups.rs`, `fetch.rs`, `main.rs`, `r2o-datapath/src/early_tcp.rs`.
+
+Ограничение: на Windows `cargo test` не собирается, потому что
+`getrandom`/`windows-sys` требуют `dlltool.exe`, которого нет в окружении:
+
+```text
+error: error calling dlltool 'dlltool.exe': program not found
+error: could not compile `getrandom` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `windows-sys` (lib) due to 1 previous error
+```
+
+Поэтому ниже отдельно указано: подтверждено кодом, подтверждено
+существующим unit-тестом, требует Linux netns/QEMU. Полевые прогоны не
+выполнялись.
+
+<a id="ev-cls-01"></a>
+
+### CLS-01 · Вердикт не закрывает общий fallback
+
+Связано с [DISC-VERDICT-FALLBACK](findings.md#disc-verdict-fallback) и
+[TLS-ADDRESS-RESPONSE](findings.md#tls-address-response).
+
+**Факт по коду.** `known_plans_allowed` (`main.rs:30249-30257`)
+включает `Prefix`, `WholePacket`, `Opaque`, `Inconclusive`,
+`Poisonable`, `Flaky`; `Address`, `Response`, `Unreachable`, `Clear`,
+`NoQuic`, `LocalAddress` туда не входят. Но ниже, в
+`main.rs:23645-23674`, `FallbackQueue` создаётся по условию
+`outcome.plan_text.is_none() && trial_time_available` без проверки
+вердикта. `owned_opaque_fallback` используется только в
+`r2o_discovery_volume_recovery` (`main.rs:23612`), не в этом блоке.
+`r2o_discovery_volume_recovery_eligible` (`main.rs:29749-29755`)
+требует `direct_clear`, поэтому для `Address`/`Response` сразу false.
+
+**Последствие.** Для `Address`/`Response` до 49 запасных плеч; общий cap
+67 проб (`main.rs:16369-16371`). Для `Response` каждое плечо может
+ждать TLS-таймаут. Для `Address` TCP может устанавливаться, поэтому
+счётчик трёх connect-timeout не остановит перебор. `Unreachable`
+частично ограничен этим счётчиком, но всё равно делает лишние попытки.
+
+**Сценарий.** `scripts/test-geneva-midpoint-netns.sh --lan-discovery`,
+origin принимает TCP, но не отдаёт TLS ни цели, ни контрольному имени.
+Ожидание: `Response`, один address switch/quarantine, 0 fallback-проб.
+Фактически по коду: `Response` + fallback до конца бюджета.
+
+**Критерий приёмки.** Счётчик `fallback_after_terminal_verdict`
+равен 0; для `Address`/`Response` нет роста `candidates`; время задачи
+не превышает времени классификатора.
+
+<a id="ev-cls-02"></a>
+
+### CLS-02 · HTTP 403 одновременно «успех» и «повтор»
+
+Связано с [TLS-HTTP-STATUS](findings.md#tls-http-status).
+
+**Факт по коду.** `application_verified` (`fetch.rs:2797-2803`)
+истинно при `status >= 200`, кроме `Blocked`/`LegalDenial`/challenge.
+`r2o_request_page_budget_from_state` (`fetch.rs:441-579`) для полного
+ответа с валидным обрамлением выставляет `Application` при любом
+`status != 0`. `r2o_verified_http_response` (`main.rs:11476-11495`)
+принимает `200..600`. `r2o_discovery_attempt_result`
+(`main.rs:13149-13178`) превращает это в `ResultKind::Application`.
+
+**Существующий тест.** `fetch.rs:7101-7186`
+(`tx_packet_budget_repeats_complete_gets_on_the_same_tls_connection`)
+подаёт три ответа `403 Forbidden` и утверждает:
+
+```rust
+assert_eq!(result.status, 403);
+assert!(result.complete);
+assert!(result.application_verified);
+```
+
+**Второй путь.** `r2o_discovery_settle_direct_http`
+(`main.rs:5909-5927`) проверяет `rx.direct_complete`;
+`r2o_fetch_result_is_direct_complete` (`fetch.rs:860-868`) требует 2xx.
+Полный 403 даёт `direct_clear=false` и `retry_after=15s`
+(`R2O_DISCOVERY_INCOMPLETE_RETRY`, `main.rs:16340`). Следующий поток
+снова проходит `Clear` → volume → 403 → 15 с.
+
+**Сценарий.** Локальный TLS-origin с режимами 200/403/404/429/503.
+Проверить candidate trial и direct clear. Ожидание: 403 —
+`ProtocolResponse`, привязки нет; direct path не повторяет 15 с.
+Фактически: candidate trial даёт `Application`, direct path — цикл.
+
+<a id="ev-cls-03"></a>
+
+### CLS-03 · `cluster_id` не передаётся при выборе группы
+
+Связано с [DISC-CLUSTER-REUSE](findings.md#disc-cluster-reuse) и
+[DISC-GROUP-CLUSTER](findings.md#disc-group-cluster).
+
+**Факт по коду.** `matching_domain_group` (`main.rs:6134-6155`)
+строит `GroupKey` с `network_id`, `client_profile`, но без
+`cluster_id` (`..GroupKey::default()`). `GroupKey::fits`
+(`catalog.rs:402-432`) считает `cluster_id == 0` wildcard. Тест
+`groups.rs:683-713` проверяет, что явный cluster8 не совпадает с
+группой cluster7; production-путь передаёт wildcard и это условие не
+срабатывает.
+
+**Последствие.** План группы cluster7 может быть выбран для цели
+cluster8. Для GGC это соседние группы серверов в разных городах
+(Wiki `DPI/ttk-youtube-ggc-october-2026`). Кандидат будет проверен, но
+это лишняя проба и ложное групповое знание.
+
+**Сценарий.** Две группы с разными планами; цель в cluster8.
+Ожидание: cluster8 или wildcard, не cluster7. Фактически: cluster7.
+
+<a id="ev-cls-04"></a>
+
+### CLS-04 · Один `Application` создаёт `level: 3`
+
+Связано с [DISC-SINGLE-PROOF](findings.md#disc-single-proof) и
+[REJECT-UNVERIFIED](findings.md#reject-unverified).
+
+**Факт по коду.** `bind_confirmed` (`discovery.rs:1925-1941`) для новой
+привязки ставит `level: 3`. `r2o_confirm_discovery_outcome`
+(`main.rs:11832-11843`) принимает `Verified` от
+`r2o_family_recovery_decision`; для HTTP это один полный
+`Application`. Цикл кандидата (`main.rs:13680-13685`) выходит, как
+только `Verified`, поэтому `R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES`
+(`main.rs:16368`) не требует второго успеха.
+
+**Последствие.** При «через раз» или ложном 403 первый ответ создаёт
+сильную привязку, которую использует ранний SYN/preflight. Клиентский
+TLS-алерт/`FLOW_UNFIT` может позднее отозвать её
+(`discovery/outcomes/client.rs:195-240`), но ценой неудачного потока.
+
+**Сценарий.** Origin: первое соединение 200, следующие RST. Ожидание:
+level 2/предварительно после первого, level 3 после второго 200.
+Фактически: level 3 после первого.
+
+<a id="ev-cls-05"></a>
+
+### CLS-05 · Property-вопросы не задаются при доступном raw
+
+Связано с [DISC-PROPS-GATE](findings.md#disc-props-gate).
+
+`props_eligible` (`main.rs:30258-30262`) требует `!search_owned`.
+`search_owned` (`main.rs:13910-13915`) истинно при `raw_usable` и
+отсутствии ошибок RST-правил. На Linux `raw_supported()` обычно истинно,
+поэтому типичный `Opaque` не доходит до
+`r2o_run_discovery_props_questions` (`main.rs:23216-23250`) и уходит в
+`FallbackQueue` (`main.rs:23645`). Property-путь остаётся для случая,
+когда raw недоступен/сломан.
+
+**Сценарий.** `Opaque` с raw self-test OK; считать пробы и время до
+первого плана. Ожидание: 5 вопросов + 1 кандидат; при неудаче —
+fallback. Фактически: fallback сразу.
+
+<a id="ev-cls-06"></a>
+
+### CLS-06 · `Response` не становится адресным отказом
+
+Связано с [TLS-ADDRESS-RESPONSE](findings.md#tls-address-response) и
+историческим [W2-23](#ev-w2-23).
+
+Подтверждено: `address_failure` выставляется только для
+`Verdict::Address` (`main.rs:30269`); `r2o_discovery_retry_after` для
+`Response` возвращает `None` (`main.rs:28694-28713`), поэтому endpoint
+идёт в failure-backoff 45 с (далее до 5 минут). `R2oDeadAddressCache`
+(`main.rs:18705-18816`) не вызывается. Дополнительно CLS-01 показывает,
+что fallback при этом не запрещён.
+
+**Сценарий.** Origin принимает TCP, подтверждает ClientHello, но не
+отдаёт TLS ни цели, ни `example.com`. Ожидание: один address switch,
+0 fallback. Фактически: 45-секундный повтор + fallback.
+
+<a id="ev-cls-07"></a>
+
+### CLS-07 · Локальная ошибка маршрута становится `Unreachable`
+
+Связано с [DISC-TRANSPORT-LOCAL](findings.md#disc-transport-local).
+
+`dial_probe_target_mode` (`response.rs:806-856`) любую ошибку
+`connect`/`to_socket_addrs` заворачивает в `ProbeError::Transport`.
+`run_with_backend_progress` (`classify.rs:2246-2266`) для не-таймаута
+ставит `Verdict::Unreachable`. `ENETUNREACH`, `EHOSTUNREACH`,
+`EADDRNOTAVAIL`, `EMFILE`, `EACCES` — локальные причины.
+`dns_resolved_route` (`dns_health.rs:300-337`) умеет `NoRoute`, но в
+TCP-классификаторе не используется.
+
+**Сценарий.** netns с удалённым маршрутом к цели и контрольным адресом.
+Ожидание: `NoRoute`/`LocalError`, не `Unreachable`.
+
+<a id="ev-cls-08"></a>
+
+### CLS-08 · DNS-политика `127.0.0.1` даёт `Flaky`
+
+Связано с [DISC-DNS-POLICY](findings.md#disc-dns-policy).
+
+`classify.rs:2192-2201` при loopback/unspecified ставит только reason;
+`ClassifyResult::new` инициализирует `Verdict::Flaky`
+(`classify.rs:1623-1627`). `r2o_discovery_retry_after` для `Flaky` даёт
+15 с (`main.rs:28705-28709`). AGENTS требует фиксировать такой ответ
+как DNS-политику.
+
+**Сценарий.** Resolver возвращает `127.0.0.1`; ожидание: один
+информативный `DnsPolicy`, 0 TCP-проб. Фактически: `Flaky` и повтор.
+
+<a id="ev-cls-09"></a>
+
+### CLS-09 · Адресный `Clear` без проверки приложения
+
+Связано с [DISC-ADDRESS-CLEAR](findings.md#disc-address-clear).
+
+`r2o_discovery_address_direct_clear` (`main.rs:29744-29746`) возвращает
+истину для `direct_clear && address_key`; runner выходит до
+volume/HTTP (`main.rs:23206-23209`). Классификатор для адресной цели
+проверяет сырой ServerHello, без сертификата/ALPN. `fetch` проверяет
+сертификат (`fetch.rs:2342-2361`), но для адресного `Clear` не
+вызывается.
+
+**Сценарий.** TCP/TLS-ответчик с чужим сертификатом; ожидание: не
+`direct_clear`, а `ProtocolResponse`/`Inconclusive`.
+
+<a id="ev-cls-10"></a>
+
+### CLS-10 · Одно контрольное имя и один проход
+
+Связано с [DISC-CONTROL-SINGLE](findings.md#disc-control-single).
+
+`main.rs:30050` использует `disk.rzd.ru`; в full-семантике
+`control_ok = measured.pass > 0` (`classify.rs:2464-2468`). Если
+контрольное имя само под фильтром, результат — `Inconclusive` или
+`Address` (`classify.rs:2651-2658`).
+
+**Сценарий.** Блокировка только контрольного имени; ожидание:
+`Inconclusive`, не `Address`. После второго контроля — корректный
+вердикт.
+
+<a id="ev-cls-11"></a>
+
+### CLS-11 · VN отвечает, Initial молчит → `NoQuic`
+
+Связано с [DISC-QUIC-INITIAL](findings.md#disc-quic-initial).
+
+`main.rs:39851-39899`: при `control.pass == 0` и
+`version_negotiation.pass > 0` ставится `Verdict::NoQuic` с текстом
+«хост не обслуживает HTTP/3». VN доказывает наличие QUIC-слушателя;
+молчание Initial — фильтр Initial/размера, а не отсутствие сервиса.
+Возвращается `Ok(None)`, QUIC-план не предлагается.
+
+**Сценарий.** UDP-ответчик отвечает только на VN; ожидание:
+`QuicInitialBlocked`.
+
+<a id="ev-cls-12"></a>
+
+### CLS-12 · Гипотеза о 7-дневном подавлении не подтверждена
+
+Связано с [DISC-NEGATIVE-PROOF](findings.md#disc-negative-proof).
+
+Проверялось, что `r2o_http_failed_completion` (`main.rs:10047-10074`)
+с `failed/no-server-response` надолго подавляет план. Формально он
+ставит `ResultKind::Rejected`, но `HttpSearchOutcome.evidence`
+используется только в `r2o_note_session_result` (`main.rs:33913`), а
+`record_session` (`discovery/outcomes.rs:780-807`) обновляет только
+диагностику, не `Entry.rejected_at`. История `Outcomes` наполняется
+через `Completion::commit`/`record`, куда HTTP-search этот исход не
+передаёт. 7-дневного подавления здесь нет; гипотеза отклонена.
+Основной путь `r2o_own_plan_failed` (`main.rs:13181-13198`) ставит
+`Rejected` только для полного `Blocked`, и это отдельное поведение.
+
+<a id="ev-cls-13"></a>
+
+### CLS-13 · `confirm_clear` выключен в production
+
+Связано с [TLS-CLEAR-CONFIRM](findings.md#tls-clear-confirm).
+
+`ClassifyOptions::default` (`classify.rs:1426-1455`) содержит
+`confirm_clear: false`; production-путь (`main.rs:30162-30177`) его не
+включает. Строгая ветка (`classify.rs:2279-2337`) с двумя
+дополнительными пробами работает только в тестах/явном R2O-пути.
+
+**Сценарий.** Фильтр пропускает 3 соединения, затем режет; ожидание:
+`Flaky`/повтор, не `Clear`.
+
+<a id="ev-cls-14"></a>
+
+### CLS-14 · Name-привязка без адреса/кластера
+
+Связано с [DISC-BINDING-ADDRESS](findings.md#disc-binding-address).
+
+`Binding` (`catalog.rs:313-354`) содержит `target`, `port`, `family`,
+`transport`, `shape`, `tcp_profile`, `probe_path`, но не IP и не
+`cluster_id`. `r2o_early_tcp_candidate` (`main.rs:10398-10560`)
+проверяет host/family/shape, а endpoint — только для `kind=addr`.
+План, подтверждённый на одном адресе имени, применяется к другому.
+
+**Сценарий.** Два адреса одного имени, один закрыт; ожидание:
+повторное подтверждение при смене кластера/адреса.
+
+<a id="ev-cls-15"></a>
+
+### CLS-15 · `POLLIN` считается ACK ClientHello
+
+Связано с [TLS-ACK](findings.md#tls-ack) и историческим
+[W2-25](#ev-w2-25).
+
+`probe_client_hello_ack` (`response.rs:1135-1223`) возвращает `Acked`
+при `TIOCOUTQ == 0` или при `poll_until(POLLIN)`. `poll_once`
+(`response.rs:1277-1301`) возвращает `true` при любом событии, не
+проверяя `SO_ERROR` и не читая байт. RST/FIN/TLS-алерт неотличимы от
+ACK. Это питает ложный `Verdict::Response`.
+
+**Сценарий.** accept+close, accept+RST, accept+ServerHello. Ожидание:
+`Closed`, `Closed`/`Replied`, `Acked`. Фактически: `Acked` во всех
+случаях.
+
+<a id="ev-cls-16"></a>
+
+### CLS-16 · Сценарии стенда
+
+Полная таблица — в [отчёте, раздел 9](classification-plan-selection-2026-12-10.md#cls-stand).
+База: `scripts/test-geneva-midpoint-netns.sh --lan-discovery`,
+`scripts/qemu-platform/tls-origin.py`, `nft`/`tc` в netns. Для каждого
+сценария фиксировать: вердикт, `ResultKind`, `APPLIED`, TCP ACK, TLS,
+полный HTTP, число проб, время, запись в каталог и повтор на новом
+соединении. Критерии: S6/S7/S12 — 0 fallback; S8 — нет `level: 3`;
+S11 — 0 TCP-проб; S15 — нет `level: 3` после первого 200; S2–S5 —
+полный HTTP на новом соединении.
+
+<a id="ev-cls-17"></a>
+
+### CLS-17 · Сколько плеч в fallback и как их сократить
+
+Связано с [DISC-FALLBACK-LADDER](findings.md#disc-fallback-ladder) и
+[DISC-VERDICT-FALLBACK](findings.md#disc-verdict-fallback).
+
+**Факт по коду.** `FallbackQueue::next_candidate`
+(`r2o_fallback.rs:147-165`) наполняет очередь пачками по 8, пока
+`self.next < 53`. `arm()` (`r2o_fallback.rs:194-255`) задаёт 4 chunk-
+плеча (0–3) и 49 не-chunk (4–52): seqovl, badsum/repeats/gap, disorder,
+fake_between, oob, seqovl_exact, fixed seqovl. Комментарий бюджета
+`main.rs:16369` считает 49 fallback arms, относя chunk-плечи к быстрой
+части. `plan_from_arm` (`r2o_fallback.rs:419-431`) может отбросить
+`seqovl_exact`, если hello не помещается в `send_cap`; фактическое число
+кандидатов зависит от формы и окна.
+
+**Цена.** Цикл `main.rs:24372-24466` берёт по одному кандидату и
+останавливается только по времени, общему cap, `APPLIED`/verified,
+challenge/denial или трём connect-timeout. Деления на fast/deep и
+ранней остановки по стадии нет. Для `Response` тот же цикл может
+повторяться после failure-backoff 45 с; для `Opaque` — до общего cap 67
+проб и 240 с.
+
+**Рекомендация.** Оставить fast 8 (0–7: chunk 8/16/32/64, seqovl 1,
+badsum gap 20/80, repeats 7) как дешёвый минимум; deep 45 запускать
+только для `Opaque`/`Inconclusive` после property-плана и переносимого
+рецепта, с отдельным бюджетом 8–12 плеч или 20–30 с. Добавить
+early-stop: 4 плеча без `APPLIED` — стоп; 4 плеча с `APPLIED` без TLS —
+стоп; `Handshake` без HTTP — volume, не ещё 40 плеч. Не параллелить
+TLS-пробы к одному SNI (Wiki `DPI/tspu-false-blocks-june-2026`).
+
+**Проверка.** Стенд S2–S5: сравнить текущий 49, fast 8 и fast 8 + deep
+8–12 по `fallback_arms`, `probes`, `time_to_first_plan`, `APPLIED`, TLS
+и полному HTTP. Fast 8 не должен терять успешные сценарии; deep
+допускается не более чем в одном; S6/S7/S12 — 0 fallback.
+
+**Состояние 10 декабря.** В этом цикле сужение лестницы не реализовано:
+изменение затрагивает порядок успешных сценариев и требует отдельного
+стенда S2–S5. Находка остаётся открытой с решением «сузить».
+
+<a id="ev-cls-18"></a>
+
+### CLS-18 · Сборка, развёртывание и A/B матрицы 10 декабря
+
+Связано с [DISC-VERDICT-FALLBACK](findings.md#disc-verdict-fallback),
+[DISC-PROPS-GATE](findings.md#disc-props-gate),
+[DISC-CLUSTER-REUSE](findings.md#disc-cluster-reuse) и
+[TLS-HTTP-STATUS](findings.md#tls-http-status).
+
+**Сборка.** Исходный код `audit-fixes-20261210` перебазирован на
+`origin/main` `3a23e8d`; release `r2o-20261210-audit`. Кросс-сборка
+aarch64-unknown-linux-musl, затем `zig objcopy --strip-all` для datapath.
+Controller 9 033 720 байт, SHA-256
+`24721083511a96767c04a877d014658c59d309f5df56c4cc7b1d903650db3e71`;
+datapath 1 853 160 байт, SHA-256
+`58395dac09d211a5ce848da2d72ecf15a4913f80e83c3dcdc9dc1de0d576e5ca`.
+Оба файла заменены на роутере поверх существующих с сохранением inode;
+копии исходников — `E:\r2o-work\router-backup\audit-20261210-173715`,
+временные файлы `/tmp` удалены. На роутере обе программы сообщают
+`release=r2o-20261210-audit wire=48`.
+
+**Тесты на aarch64.** `tests::content_bypass_gate_rejects_terminal_verdicts`,
+`tests::direct_http_proof_requires_a_complete_response_for_the_measured_endpoint`,
+`tests::partial_finish_retry_matches_donor`,
+`groups::tests::cluster_scopes_group_votes_and_zero_is_wildcard`,
+`r2o_fallback::tests::fallback_plans_match_donor`,
+`r2o_fallback::tests::fallback_queue_batches_and_tried_hashes_match_donor` —
+все прошли.
+
+**Метод A/B.** Один и тот же стенд, одна браузерная матрица, чистый
+контекст на каждый ресурс. Каталог очищен один раз перед каждой серией;
+между тремя прогонами опыт накапливался. Базовая серия — текущий релиз
+`r2o-20261210-1158-45b2018-48542280020`, новая — `r2o-20261210-audit`.
+Каждый прогон: 12 страниц, затем отдельный YouTube-сценарий с первым
+кадром и 12 с воспроизведения.
+
+**Результаты, строгий критерий загрузки.**
+
+| Ресурс | База | Новый | Время база → новый |
+|---|---|---|---|
+| youtube.com | 2/3 | 3/3 | 13,4 → 3,8 с |
+| YouTube video (кадр + 12 с) | 1/3 | 2/3 | — → 2,3/3,6 с* |
+| discord.com UI | 3/3 | 3/3 | 2,8 → 2,7 с |
+| x.com | 0/3 | 0/3 | внешний 403 |
+| rutracker.org | 3/3 | 2/3 | 8,4 → 11,4 с** |
+| rutor.info | 3/3 | 2/3 | 2,3 → 11,4 с** |
+| rutor.is | 3/3 | 3/3 | 2,1 → 2,8 с |
+| linkedin.com | 2/3 | 3/3 | 11,9 → 15,8 с** |
+| nnmclub.to | 3/3 | 3/3 | 2,5 → 8,6 с** |
+| ntc.party | 0/3 | 0/3 | внешний reset/timeout |
+| dpi-checker.vercel.app | 3/3 | 3/3 | 1,8 → 2,0 с |
+| Instagram login | 3/3 | 2/3 | 2,6 → 11,8 с** |
+| Facebook login | 3/3 | 3/3 | 2,7 → 2,7 с |
+
+\* Холодный прогон 1 не дождался видео за 30 с; в прогонах 2 и 3
+первый кадр появился, воспроизведение продвинулось на 12,0 с,
+`readyState=4`, `paused=false`. Требование «не менее 2 из 3» выполнено.
+
+\** Прогон 2 дал одновременные 30-секундные тайм-ауты Rutracker,
+Rutor.info и Instagram, а LinkedIn и NNM-Club в нём открывались 21–23 с;
+прогоны 1 и 3 для этих ресурсов заняли 1,9–2,7 с. Это внешнее
+замедление стенда, а не отдельный отказ конкретного ресурса.
+
+**Discovery.** За три холодных прогона: probes 691 → 390 (−44 %),
+targets 71 → 89, bindings 71 → 89, plans 9 → 6. Первый прогон новой
+серии начался с 0 probes / 3 targets, как и базовая. Рост числа
+targets отражает больше обнаруженных привязок, а не дополнительные
+пробы.
+
+**После перезапуска R2O.** Первый контрольный прогон: YouTube отдал
+HTTP 200 и заголовок, но извлечение текста вернуло 0 символов; NNM-Club
+и Instagram получили reset/timeout. Повторный прогон без перезапуска:
+YouTube, YouTube video (первый кадр и 12 с), Discord UI, Rutracker,
+Rutor.info, Rutor.is, LinkedIn, NNM-Club, DPI-CHECKER, Instagram и
+Facebook открываются. x.com — внешний 403, ntc.party — reset/timeout.
+Discord voice/stream не проверены: нужна авторизованная сессия,
+которую стенд не предоставляет.
+
+**Ресурсы.** После серии RSS: datapath 9,4 МБ, controller 9,6 МБ,
+telegram 8,9 МБ, panel 6,0 МБ, manager 4,0 МБ; сумма 40,2 МБ против
+40,2 МБ до серии (+0,03 %). `MemAvailable` 332 МБ, load average 0,26,
+CPU 4 %, очередь NFQUEUE без drops и pressure. Размер controller вырос
+с 8 806 624 до 9 033 720 байт (+2,6 %); datapath после strip уменьшился
+с 2 407 992 до 1 853 160 байт (−23 %, без функциональных изменений
+datapath).
+
+**Ограничения.** x.com и ntc.party недоступны на обоих плечах A/B и
+считаются внешними; CAPTCHA и авторизация не обходились. Discord
+voice/stream и полный HTTP 403 в candidate path остаются открытыми.
 
 <a id="ev-sources"></a>
 

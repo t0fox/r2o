@@ -5916,6 +5916,22 @@ fn r2o_discovery_settle_direct_http(
         outcome.detail.push_str("; получен полный HTTP-ответ");
         return;
     }
+    if let Some(status) = rx
+        .and_then(|rx| rx.first.as_ref())
+        .filter(|first| first.complete && !first.cloudflare_challenge)
+        .map(|first| first.status)
+        .filter(|status| matches!(*status, 401 | 403 | 407 | 429 | 500..=599))
+    {
+        // Полный 4xx/5xx — это ответ приложения/доступа, а не обрыв TLS.
+        // Повторять его каждые 15 секунд бессмысленно; даём длинный отдых
+        // и сохраняем статус в причине.
+        outcome.direct_clear = false;
+        outcome.retry_after = Some(R2O_DISCOVERY_PARTIAL_FINISH_RETRY);
+        outcome.detail.push_str(&format!(
+            "; HTTP {status}: приложение или доступ отказали, повтор отложен"
+        ));
+        return;
+    }
     if let Some(first) = rx.and_then(|rx| rx.first.as_ref())
         && r2o_discovery_mark_partial_rx_inconclusive(outcome, &first.r2o_volume_observation, false)
     {
@@ -6139,17 +6155,27 @@ fn matching_domain_group<'a>(
 ) -> Option<&'a r2o_controller::catalog::DomainGroup> {
     let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
     let selected_path = r2o_target_confirmed_probe_path(catalog, target).unwrap_or_default();
+    let shape = if r2o_is_ech_shape(target.shape) {
+        SHAPE_MODERN
+    } else {
+        target.shape
+    };
     let key = GroupKey {
         transport,
         family: target.family,
-        shape: if r2o_is_ech_shape(target.shape) {
-            SHAPE_MODERN
-        } else {
-            target.shape
-        },
+        shape,
         probe_path: group_path(transport, &selected_path).to_owned(),
         network_id: r2o_controller::network_scope::r2o_network_id_for_endpoint(&target.endpoint),
         client_profile: r2o_controller::network_scope::r2o_client_profile(target.tcp_profile()),
+        // Кластер — часть области подтверждённого опыта. Ноль остаётся
+        // wildcard для старого каталога, но ненулевой контекст больше не
+        // подменяется группой другого CDN-кластера.
+        cluster_id: r2o_controller::catalog::cluster_id_for_endpoint(
+            &target.endpoint,
+            if transport == 17 { "quic" } else { "tls" },
+            shape,
+            target.tcp_profile(),
+        ),
         ..GroupKey::default()
     };
     let domain_state = catalog.domain_state.as_ref()?;
@@ -23172,7 +23198,7 @@ group_block_proven: false,
                 outcome,
                 classifier_probes,
                 owned_opaque_fallback,
-                known_plans_allowed,
+                content_bypass_allowed,
                 measured_arm_candidate,
                 client_alpn_handshake_blocked,
                 props_eligible,
@@ -23376,7 +23402,7 @@ group_block_proven: false,
                 .unwrap_or_default();
             let mut discovery_tried = own_tried.clone();
             let mut discovery_candidate_probes = full_counts.candidates;
-            if known_plans_allowed && !suspect_fingerprint.signals.is_empty() {
+            if content_bypass_allowed && !suspect_fingerprint.signals.is_empty() {
                 let known = r2o_controller::discovery::known_plans(
                     candidate_catalog
                         .as_deref()
@@ -23643,7 +23669,11 @@ group_block_proven: false,
             let mut owned_fallback_queue = None;
             let mut primary_from_owned_fallback = false;
             let mut primary_queue_arm = None;
+            // Address/Response/Unreachable/Clear уже доказали, что содержимое
+            // не участвует в отказе. Не запускаем для них generic-лестницу:
+            // иначе после терминального вердикта тратятся десятки проб.
             if outcome.plan_text.is_none()
+                && content_bypass_allowed
                 && r2o_discovery_trial_time_available(runner_started.elapsed())
             {
                 let plan_shape = r2o_discovery_plan_shape(target.shape);
@@ -28691,6 +28721,22 @@ fn failure_backoff_covers_ech_canary_and_full_rx_cut() {
     );
 }
 
+/// Вердикты, для которых имеет смысл искать план, меняющий содержимое
+/// ClientHello. Address/Response/Unreachable/Clear/NoQuic/LocalAddress
+/// доказывают, что разрез или fake не могут исправить отказ.
+#[cfg(unix)]
+fn r2o_discovery_content_bypass_allowed(verdict: Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Prefix
+            | Verdict::WholePacket
+            | Verdict::Opaque
+            | Verdict::Inconclusive
+            | Verdict::Poisonable
+            | Verdict::Flaky
+    )
+}
+
 #[cfg(unix)]
 fn r2o_discovery_retry_after(
     timed_out: bool,
@@ -30247,20 +30293,14 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
     } else {
         result.reason
     };
-    let known_plans_allowed = matches!(
-        result.verdict,
-        Verdict::Prefix
-            | Verdict::WholePacket
-            | Verdict::Opaque
-            | Verdict::Inconclusive
-            | Verdict::Poisonable
-            | Verdict::Flaky
-    );
+    let known_plans_allowed = r2o_discovery_content_bypass_allowed(result.verdict);
+    // Property-вопросы дешевле generic-лестницы и полезны и при доступном
+    // raw. `search_owned` означает лишь, что запасной перебор разрешён, а не
+    // что свойства коробки уже известны.
     let props_eligible = !timed_out
         && result.verdict == Verdict::Opaque
         && r2o_discovery_transport(&target) == 6
-        && !measured_arm
-        && !search_owned;
+        && !measured_arm;
     (
         DiscoveryOutcome {
             target,
@@ -75871,6 +75911,39 @@ group_block_proven: false,
             super::R2O_DISCOVERY_INCOMPLETE_RETRY,
             std::time::Duration::from_secs(15)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_bypass_gate_rejects_terminal_verdicts() {
+        use r2o_controller::classify::Verdict;
+
+        for verdict in [
+            Verdict::Address,
+            Verdict::Response,
+            Verdict::Unreachable,
+            Verdict::Clear,
+            Verdict::NoQuic,
+            Verdict::LocalAddress,
+        ] {
+            assert!(
+                !super::r2o_discovery_content_bypass_allowed(verdict),
+                "{verdict:?} must not start a content fallback"
+            );
+        }
+        for verdict in [
+            Verdict::Prefix,
+            Verdict::WholePacket,
+            Verdict::Opaque,
+            Verdict::Inconclusive,
+            Verdict::Poisonable,
+            Verdict::Flaky,
+        ] {
+            assert!(
+                super::r2o_discovery_content_bypass_allowed(verdict),
+                "{verdict:?} must keep the content path"
+            );
+        }
     }
 
     #[cfg(unix)]
