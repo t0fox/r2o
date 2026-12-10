@@ -340,6 +340,9 @@ MEASURE_MARK=$(r2o_normalize_mark "$MEASURE_MARK") || die "неверный MEAS
 [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$MARK" ] || die "MEASURE_MARK и MARK должны различаться"
 [ "$PROBE_MARK" = 0 ] || [ "$MEASURE_MARK" = 0 ] || [ "$MEASURE_MARK" != "$PROBE_MARK" ] || die "MEASURE_MARK и PROBE_MARK должны различаться"
 ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
+# Nonzero PROBE_MARK sends controller verifier traffic through NFQUEUE.
+CONTROLLER_MARK=$PROBE_MARK
+[ "$CONTROLLER_MARK" != 0 ] || CONTROLLER_MARK=$MARK
 
 # Метку политики Keenetic запрашиваем только перед запуском datapath.
 # NDM hook, heal и status не должны создавать сессию ndmc.
@@ -629,8 +632,17 @@ start_engine_merged() {
     start_controller_both "$r2o_merged_mark"
 }
 
-start_engine_split() {
+start_controllers_split() {
     r2o_split_mark=$1
+    R2O_CONTROLLER_DNS_FAMILY=4 R2O_DNS_DISCOVERY_FAMILY=4 spawn_component r2o-controller "$CT4_PID" "$LOG/r2o-controller4.log" \
+        --serve "$SOCK4" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live4.json" || return 1
+    if [ "$IPV6_ENABLED_RUNTIME" = 1 ]; then
+        R2O_CONTROLLER_DNS_FAMILY=6 R2O_DNS_DISCOVERY_FAMILY=6 spawn_component r2o-controller "$CT6_PID" "$LOG/r2o-controller6.log" \
+            --serve "$SOCK6" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live6.json" || return 1
+    fi
+}
+
+start_engine_split() {
     start_datapath "$QUEUE4" ipv4 "$DP4_PID" "$LOG/r2o-datapath4.log" "$SOCK4" || return 1
     if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
         start_datapath "$QUEUE6" ipv6 "$DP6_PID" "$LOG/r2o-datapath6.log" "$SOCK6" || return 1
@@ -640,12 +652,7 @@ start_engine_split() {
         wait_queue "$QUEUE6" "$SOCK6" || return 1
     fi
     engine_firewall_up || return 1
-    R2O_CONTROLLER_DNS_FAMILY=4 R2O_DNS_DISCOVERY_FAMILY=4 spawn_component r2o-controller "$CT4_PID" "$LOG/r2o-controller4.log" \
-        --serve "$SOCK4" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live4.json" || return 1
-    if [ "${IPV6_ENABLED_RUNTIME:-$IPV6_ENABLED}" = 1 ]; then
-        R2O_CONTROLLER_DNS_FAMILY=6 R2O_DNS_DISCOVERY_FAMILY=6 spawn_component r2o-controller "$CT6_PID" "$LOG/r2o-controller6.log" \
-            --serve "$SOCK6" "$CATALOG" --discover --mark "$r2o_split_mark" --measure-mark "$MEASURE_MARK" --live "$RUNTIME/live6.json" || return 1
-    fi
+    start_controllers_split "$1"
 }
 
 merged_components_running() {
@@ -686,7 +693,7 @@ wait_queue() {
     wait_until 50 queue_ready "$1" "$2"
 }
 
-engine_stop() {
+engine_stop_locked() {
     r2o_usb_rps_action stop || true
     firewall_rc=0
     firewall_watchdog_stop
@@ -729,7 +736,36 @@ flowoffload_hook_remove() {
     rm -f "$hook_marker"
 }
 
-engine_start() {
+engine_action() (
+    [ ! -L "$RUN" ] || return 1
+    service_lock "$RUN/engine.lock" || return 1
+    trap service_unlock EXIT
+    trap 'exit 1' HUP INT TERM
+    "$@"
+)
+
+engine_start() { engine_action engine_start_locked; }
+engine_stop() { engine_action engine_stop_locked; }
+
+recover_controller_locked() {
+    [ "$MODE" != off ] && [ ! -e "$SUPERVISOR_DISABLED" ] &&
+        [ ! -e "$ROOT/.integration/stopped" ] &&
+        [ ! -e "$ROOT/.integration/pending" ] &&
+        [ ! -e "$ROOT/state/update-pending.json" ] || return 0
+    engine_components_running && return 0
+    queue_ready "$QUEUE4" "$SOCK4" || return 0
+    if [ "$IPV6_ENABLED_RUNTIME" = 1 ]; then
+        queue_ready "$QUEUE6" "$SOCK6" || return 0
+    fi
+    if component_running r2o-datapath "$DP_PID"; then
+        start_controller_both "$CONTROLLER_MARK"
+    elif component_running r2o-datapath "$DP4_PID" &&
+        { [ "$IPV6_ENABLED_RUNTIME" = 0 ] || component_running r2o-datapath "$DP6_PID"; }; then
+        start_controllers_split "$CONTROLLER_MARK"
+    fi
+}
+
+engine_start_locked() {
     [ "$MODE" != off ] || { say "MODE=off — datapath не запускается"; return 1; }
     prepare_dirs
     enable_supervisor || die "не снять ручную блокировку супервизора"
@@ -742,25 +778,20 @@ engine_start() {
         say "datapath уже запущен"
         return 0
     fi
-    engine_stop || return 1
-    mark=$MARK
-    case "$mark" in 0x*|0X*) mark=$(printf '%d' "$mark") ;; esac
-    # Nonzero PROBE_MARK sends controller verifier traffic through NFQUEUE.
-    controller_mark=$mark
-    [ "$PROBE_MARK" = 0 ] || controller_mark=$PROBE_MARK
+    engine_stop_locked || return 1
     resolve_keenetic_policy_mark
     if [ "$SPLIT_RUNTIME" = 1 ]; then
         say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
-    elif start_engine_merged "$controller_mark"; then
+    elif start_engine_merged "$CONTROLLER_MARK"; then
         r2o_usb_rps_action start || true
         say "datapath запущен: один процесс, IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
         return 0
     else
         say "объединённый runtime не поднялся; откат на раздельные процессы"
     fi
-    engine_stop || return 1
-    if ! start_engine_split "$controller_mark"; then
-        engine_stop
+    engine_stop_locked || return 1
+    if ! start_engine_split "$CONTROLLER_MARK"; then
+        engine_stop_locked
         say "не удалось запустить datapath ни в объединённом, ни в раздельном режиме"
         return 1
     fi
@@ -971,7 +1002,7 @@ log_maintenance_start() {
     prepare_dirs || return 1
     command -v start-stop-daemon >/dev/null 2>&1 || return 1
     rm -f "$LM_PID"
-    start-stop-daemon -S -b -m -p "$LM_PID" -x "$LOG_WORKER" -- run || return 1
+    R2O_INIT="$INIT" start-stop-daemon -S -b -m -p "$LM_PID" -x "$LOG_WORKER" -- run || return 1
     wait_until 20 log_maintenance_running
 }
 
@@ -1149,8 +1180,11 @@ export_telegram_config() {
     done
 }
 
-telegram_lock() {
-    lock=${1:-$RUN/telegram.lock}
+telegram_lock() { service_lock "${1:-$RUN/telegram.lock}"; }
+telegram_unlock() { service_unlock; }
+
+service_lock() {
+    lock=$1
     mkdir -p "$RUN" 2>/dev/null || return 1
     attempt=0
     while ! mkdir "$lock" 2>/dev/null; do
@@ -1176,7 +1210,7 @@ telegram_lock() {
     return 0
 }
 
-telegram_unlock() {
+service_unlock() {
     rm -f "$lock/pid" 2>/dev/null || true
     rmdir "$lock" 2>/dev/null || true
 }
@@ -1635,6 +1669,7 @@ case "${1:-}" in
     uninstall-stop) stop uninstall ;;
     restart) stop && start && ensure_openwrt_supervisor ;;
     supervise) supervise ;;
+    recover-controller) engine_components_running || engine_action recover_controller_locked ;;
     status)
         shift
         [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address]"
