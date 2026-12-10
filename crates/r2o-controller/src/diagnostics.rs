@@ -743,7 +743,7 @@ pub struct Recorder {
     sampled: Option<Instant>,
     event_total: u64,
     sample_total: u64,
-    events: VecDeque<Value>,
+    events: VecDeque<Box<RawValue>>,
     event_bytes: usize,
     oversized_events: u64,
     voice_rejection_total: u64,
@@ -946,7 +946,11 @@ impl Recorder {
         }
         const EVENT_LIMIT: usize = 16 * 1024;
         const EVENT_BYTES: usize = 80 * 1024;
-        let length = serde_json::to_vec(&event).map_or(EVENT_LIMIT + 1, |bytes| bytes.len());
+        let Ok(event) = serde_json::value::to_raw_value(&event) else {
+            self.oversized_events = self.oversized_events.saturating_add(1);
+            return;
+        };
+        let length = event.get().len();
         if length > EVENT_LIMIT {
             self.oversized_events = self.oversized_events.saturating_add(1);
             return;
@@ -955,9 +959,7 @@ impl Recorder {
             let Some(old) = self.events.pop_front() else {
                 break;
             };
-            self.event_bytes = self
-                .event_bytes
-                .saturating_sub(serde_json::to_vec(&old).map_or(0, |bytes| bytes.len()));
+            self.event_bytes = self.event_bytes.saturating_sub(old.get().len());
         }
         self.events.push_back(event);
         self.event_bytes += length;
@@ -2458,11 +2460,14 @@ mod tests {
         }
         assert_eq!(recorder.event_total, 70);
         assert_eq!(recorder.events.len(), EVENT_CAPACITY);
-        assert_eq!(recorder.events.front().unwrap()["id"], json!(7));
-        assert_eq!(recorder.events.back().unwrap()["id"], json!(70));
+        let decode = |event: &serde_json::value::RawValue| {
+            serde_json::from_str::<serde_json::Value>(event.get()).unwrap()
+        };
+        assert_eq!(decode(recorder.events.front().unwrap())["id"], json!(7));
 
         // C `copy` режет строки по размерам полей event (cap-1 байт).
-        let last = recorder.events.back().unwrap();
+        let last = decode(recorder.events.back().unwrap());
+        assert_eq!(last["id"], json!(70));
         assert_eq!(last["target"].as_str().unwrap().len(), 255);
         assert_eq!(last["protocol"].as_str().unwrap().len(), 15);
         assert_eq!(last["outcome"].as_str().unwrap().len(), 31);
@@ -2475,7 +2480,15 @@ mod tests {
         // Событие без id получает event_total; не-объект и выключенный
         // сбор игнорируются.
         recorder.record(json!({"target": "x"}));
-        assert_eq!(recorder.events.back().unwrap()["id"], json!(71));
+        assert_eq!(decode(recorder.events.back().unwrap())["id"], json!(71));
+        assert_eq!(
+            recorder.event_bytes,
+            recorder
+                .events
+                .iter()
+                .map(|event| event.get().len())
+                .sum::<usize>()
+        );
         let total = recorder.event_total;
         recorder.record(json!(1));
         assert_eq!(recorder.event_total, total);
@@ -2811,7 +2824,8 @@ mod tests {
         assert_eq!(recorder.voice_rejection_total, 13);
         assert_eq!(recorder.voice_rejections.len(), VOICE_REJECTION_CAPACITY);
         assert_eq!(recorder.events.len(), 1);
-        assert_eq!(recorder.events[0]["outcome"], "confirmed");
+        let event: serde_json::Value = serde_json::from_str(recorder.events[0].get()).unwrap();
+        assert_eq!(event["outcome"], "confirmed");
         let first = serde_json::to_value(recorder.voice_rejections.front().unwrap()).unwrap();
         let last = serde_json::to_value(recorder.voice_rejections.back().unwrap()).unwrap();
         assert_eq!(first["client_port"], 40_015);
