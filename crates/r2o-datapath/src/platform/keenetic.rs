@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const FASTNAT: &str = "sys/net/netfilter/nf_conntrack_fastnat";
 const FASTNAT_SAVED: &str = "fastnat.saved";
@@ -305,6 +306,7 @@ pub(super) struct DnsExclusionsCache {
     next_event_check: Option<Instant>,
     sample: Option<DnsSample>,
     error: Option<String>,
+    redundant_cli_config: Option<[u8; 32]>,
     samples: u64,
     hits: u64,
 }
@@ -318,6 +320,7 @@ impl DnsExclusionsCache {
             next_event_check: None,
             sample: None,
             error: None,
+            redundant_cli_config: None,
             samples: 0,
             hits: 0,
         }
@@ -351,7 +354,17 @@ impl DnsExclusionsCache {
         now: Instant,
         force: bool,
     ) -> Result<(String, bool)> {
-        self.sample_with(now, force, || dns_exclusions(previous))
+        let refresh = force || self.refresh_requested;
+        let mut redundant_cli_config = self.redundant_cli_config;
+        let result = self.sample_with(now, force, || {
+            let rci = read_dns_status_rci();
+            if matches!(rci, RciRead::Unavailable) && !force {
+                return Err(error("локальный RCI временно недоступен"));
+            }
+            dns_exclusions(previous, rci, refresh, &mut redundant_cli_config)
+        });
+        self.redundant_cli_config = redundant_cli_config;
+        result
     }
 
     fn sample_with(
@@ -410,29 +423,59 @@ fn cache_ndm_dns(text: &str) {
     let _ = atomic(&run.join(NDM_DNS_CACHE), text);
 }
 
-pub fn read_dns_status_rci() -> Option<String> {
-    let json = read_rci(
-        &["http://127.0.0.1:79/rci/show/dns-proxy"],
-        Duration::from_millis(250),
-    )?;
-    dns_status_from_rci(&json)
+pub enum RciRead<T> {
+    Snapshot(T),
+    Unsupported,
+    Unavailable,
 }
 
-pub fn read_log_rci() -> Option<String> {
+pub fn read_dns_status_rci() -> RciRead<String> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let Ok(result) = read_rci(&["http://127.0.0.1:79/rci/show/dns-proxy"], deadline) else {
+        return RciRead::Unavailable;
+    };
+    match result {
+        RciRead::Snapshot(json) => {
+            let Ok(root) = serde_json::from_str(&json) else {
+                return RciRead::Unavailable;
+            };
+            dns_status_from_rci(root).map_or(RciRead::Unsupported, RciRead::Snapshot)
+        }
+        other => other,
+    }
+}
+
+pub fn read_log_rci() -> RciRead<String> {
     // Keenetic может собирать последние 128 записей дольше запроса DNS.
-    read_rci(
-        &[
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            r#"{"once":true,"max-lines":128}"#,
-            "http://127.0.0.1:79/rci/show/log",
-        ],
-        Duration::from_millis(600),
-    )
+    let deadline = Instant::now() + Duration::from_millis(600);
+    for rows in [128, 64, 32] {
+        let body = format!(r#"{{"once":true,"max-lines":{rows}}}"#);
+        if let Ok(result) = read_rci(
+            &[
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &body,
+                "http://127.0.0.1:79/rci/show/log",
+            ],
+            deadline,
+        ) {
+            return result;
+        }
+    }
+    RciRead::Unavailable
 }
 
-fn read_rci(request: &[&str], timeout: Duration) -> Option<String> {
+struct RciResponseTooLarge;
+
+fn read_rci(
+    request: &[&str],
+    deadline: Instant,
+) -> std::result::Result<RciRead<String>, RciResponseTooLarge> {
+    static RCI_REACHED: AtomicBool = AtomicBool::new(false);
+    if Instant::now() >= deadline {
+        return Ok(RciRead::Unavailable);
+    }
     let mut args = vec![
         "-q",
         "-fs",
@@ -444,19 +487,52 @@ fn read_rci(request: &[&str], timeout: Duration) -> Option<String> {
         "1",
         "--max-filesize",
         "65536",
+        "--write-out",
+        "\n%{http_code}",
     ];
     args.extend_from_slice(request);
-    let output = invoke_before("curl", &args, None, Instant::now() + timeout).ok()?;
-    checked("curl", &args, output).ok()
+    let Ok(output) = invoke_before("curl", &args, None, deadline) else {
+        return Ok(RciRead::Unavailable);
+    };
+    if output.status.code() == Some(63) || output.stdout.len() > NDM_DNS_CACHE_MAX + 4 {
+        return Err(RciResponseTooLarge);
+    }
+    let response = classify_rci_response(
+        output.status.code(),
+        output.stdout,
+        RCI_REACHED.load(Ordering::Relaxed),
+    );
+    if matches!(response, RciRead::Snapshot(_)) {
+        RCI_REACHED.store(true, Ordering::Relaxed);
+    }
+    Ok(response)
 }
 
-fn dns_status_from_rci(json: &str) -> Option<String> {
+fn classify_rci_response(exit: Option<i32>, output: Vec<u8>, reached: bool) -> RciRead<String> {
+    // У старых прошивок порт может отсутствовать. После успешного ответа
+    // отказ соединения считаем временным и повторяем RCI в следующем цикле.
+    if exit == Some(7) && !reached {
+        return RciRead::Unsupported;
+    }
+    let Ok(mut text) = String::from_utf8(output) else {
+        return RciRead::Unavailable;
+    };
+    let Some((body, code)) = text.rsplit_once('\n') else {
+        return RciRead::Unavailable;
+    };
+    match (exit, code) {
+        (Some(0), "200") => {
+            text.truncate(body.len());
+            RciRead::Snapshot(text)
+        }
+        (Some(22), "401" | "403" | "404" | "405" | "501") => RciRead::Unsupported,
+        _ => RciRead::Unavailable,
+    }
+}
+
+fn dns_status_from_rci(root: serde_json::Value) -> Option<String> {
     use std::fmt::Write as _;
 
-    if json.len() > NDM_DNS_CACHE_MAX {
-        return None;
-    }
-    let root: serde_json::Value = serde_json::from_str(json).ok()?;
     let proxies = root.get("proxy-status")?.as_array()?;
     if proxies.is_empty() {
         return None;
@@ -468,7 +544,10 @@ fn dns_status_from_rci(json: &str) -> Option<String> {
             return None;
         }
         let config = proxy.get("proxy-config")?.as_str()?;
-        let stats = proxy.get("proxy-stat")?.as_str()?;
+        let stats = proxy
+            .get("proxy-stat")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         writeln!(
             status,
             "proxy-status:\nproxy-name: {name}\nproxy-config:\n{config}\nproxy-stat:\n{stats}"
@@ -522,24 +601,60 @@ fn dns_status_from_rci(json: &str) -> Option<String> {
     (status.len() <= NDM_DNS_CACHE_MAX).then_some(status)
 }
 
+fn dns_config_fingerprint(status: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    let mut stats = false;
+    for line in status.lines() {
+        if line.starts_with("proxy-") {
+            stats = line == "proxy-stat:";
+        }
+        if !stats {
+            hash.update(line.as_bytes());
+            hash.update(b"\n");
+        }
+    }
+    hash.finalize().into()
+}
+
 fn show_dns_with(
-    rci: impl FnOnce() -> Option<String>,
+    rci: RciRead<String>,
+    refresh: bool,
+    redundant_cli_config: &mut Option<[u8; 32]>,
     cli: impl FnOnce() -> Result<String>,
 ) -> Result<String> {
-    if let Some(status) = rci()
-        && upstreams(&status).is_ok()
-        && !secure_config_omitted(&status)
+    if let RciRead::Snapshot(status) = rci
+        && let Ok(endpoints) = upstreams(&status)
     {
-        return Ok(status);
+        if !secure_config_omitted(&status) {
+            *redundant_cli_config = None;
+            return Ok(status);
+        }
+        let fingerprint = dns_config_fingerprint(&status);
+        if !refresh && *redundant_cli_config == Some(fingerprint) {
+            return Ok(status);
+        }
+        let legacy = cli()?;
+        if upstreams(&legacy)? == endpoints && secure_config_omitted(&legacy) {
+            *redundant_cli_config = Some(fingerprint);
+            return Ok(status);
+        }
+        *redundant_cli_config = None;
+        return Ok(legacy);
     }
+    *redundant_cli_config = None;
     cli().and_then(|text| {
         upstreams(&text)?;
         Ok(text)
     })
 }
 
-pub(super) fn dns_exclusions(previous: &str) -> Result<(String, bool)> {
-    let show = show_dns_with(read_dns_status_rci, || {
+fn dns_exclusions(
+    previous: &str,
+    rci: RciRead<String>,
+    refresh: bool,
+    redundant_cli_config: &mut Option<[u8; 32]>,
+) -> Result<(String, bool)> {
+    let show = show_dns_with(rci, refresh, redundant_cli_config, || {
         command("ndmc", &["-c", "show dns-proxy"], None)
     });
     if let Ok(text) = &show {
@@ -667,7 +782,11 @@ mod tests {
            "proxy-https-filters":{"server-https":[{"uri":"https://policy.example/query","format":"json"}]}}
         ]}"#;
         let status = show_dns_with(
-            || dns_status_from_rci(response),
+            RciRead::Snapshot(
+                dns_status_from_rci(serde_json::from_str(response).unwrap()).unwrap(),
+            ),
+            false,
+            &mut None,
             || panic!("CLI опрошен при полном ответе RCI"),
         )
         .unwrap();
@@ -692,14 +811,121 @@ mod tests {
         for response in [
             "Forbidden",
             r#"{"proxy-status":[]}"#,
-            r#"{"proxy-status":[{"proxy-name":"System","proxy-config":"dns_server = 192.0.2.53 ."}]}"#,
             r#"{"proxy-status":[{"proxy-name":"System","proxy-config":"dns_server = 127.0.0.1:40500 .","proxy-stat":"","proxy-https":{}}]}"#,
         ] {
             assert_eq!(
-                show_dns_with(|| dns_status_from_rci(response), || Ok(cli.into())).unwrap(),
+                show_dns_with(
+                    serde_json::from_str(response)
+                        .ok()
+                        .and_then(dns_status_from_rci)
+                        .map_or(RciRead::Unsupported, RciRead::Snapshot),
+                    false,
+                    &mut None,
+                    || Ok(cli.into()),
+                )
+                .unwrap(),
                 cli,
             );
         }
+    }
+
+    #[test]
+    fn rci_dns_status_uses_current_config_without_statistics() {
+        let response = r#"{"proxy-status":[{"proxy-name":"System","proxy-config":"dns_server = 192.0.2.53 ."}]}"#;
+        let status = dns_status_from_rci(serde_json::from_str(response).unwrap()).unwrap();
+        assert_eq!(
+            upstreams(&status).unwrap(),
+            BTreeSet::from([("192.0.2.53", 53)])
+        );
+        assert!(status.ends_with("proxy-stat:\n\n"));
+    }
+
+    #[test]
+    fn rci_omitted_dns_does_not_repeat_an_equivalent_cli_snapshot() {
+        let status = "proxy-config:\ndns_server = 127.0.0.1:40500 .\nproxy-stat:\n";
+        let legacy = || Ok(status.into());
+        let mut redundant = None;
+        show_dns_with(
+            RciRead::Snapshot(status.into()),
+            false,
+            &mut redundant,
+            legacy,
+        )
+        .unwrap();
+        let current = format!("{status}DNS Servers\n127.0.0.1 40500 42 39 3\n");
+        for _ in 0..4 {
+            assert_eq!(
+                show_dns_with(
+                    RciRead::Snapshot(current.clone()),
+                    false,
+                    &mut redundant,
+                    || {
+                        panic!("CLI опрошен при неизменной конфигурации")
+                    }
+                )
+                .unwrap(),
+                current,
+            );
+        }
+        let cli = "proxy-config:\ndns_server = 127.0.0.1:40500 . # https://doh.example/query";
+        let changed = status.replace("40500", "40501");
+        assert_eq!(
+            show_dns_with(RciRead::Snapshot(changed), false, &mut redundant, || Ok(
+                cli.into()
+            ))
+            .unwrap(),
+            cli,
+        );
+        show_dns_with(
+            RciRead::Snapshot(status.into()),
+            false,
+            &mut redundant,
+            legacy,
+        )
+        .unwrap();
+        assert_eq!(
+            show_dns_with(
+                RciRead::Snapshot(status.into()),
+                true,
+                &mut redundant,
+                || Ok(cli.into())
+            )
+            .unwrap(),
+            cli,
+        );
+    }
+
+    #[test]
+    fn rci_transport_distinguishes_legacy_endpoints_from_transient_failures() {
+        let response = b"{\n\"log\": {}\n}";
+        assert!(matches!(
+            classify_rci_response(Some(0), [response.as_slice(), b"\n200"].concat(), false),
+            RciRead::Snapshot(body) if body.as_bytes() == response
+        ));
+        for code in ["401", "403", "404", "405", "501"] {
+            assert!(matches!(
+                classify_rci_response(Some(22), format!("\n{code}").into_bytes(), false),
+                RciRead::Unsupported
+            ));
+        }
+        for (exit, output) in [
+            (None, b"partial".as_slice()),
+            (Some(28), b"\n000"),
+            (Some(22), b"\n503"),
+        ] {
+            assert!(matches!(
+                classify_rci_response(exit, output.to_vec(), true),
+                RciRead::Unavailable
+            ));
+        }
+        assert!(matches!(
+            classify_rci_response(Some(7), b"\n000".to_vec(), false),
+            RciRead::Unsupported
+        ));
+        assert!(matches!(
+            classify_rci_response(Some(7), b"\n000".to_vec(), true),
+            RciRead::Unavailable
+        ));
     }
 
     #[test]

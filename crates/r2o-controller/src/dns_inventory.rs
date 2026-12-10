@@ -99,7 +99,6 @@ impl Inventory {
                     }
                 }
                 None => {
-                    self.cursor = Cursor::default();
                     journal_available = false;
                 }
             }
@@ -842,10 +841,13 @@ fn read_journal(openwrt: bool) -> Option<Vec<Record>> {
         return Some(text_records(&text, true));
     }
     #[cfg(target_os = "linux")]
-    if let Some(records) =
-        r2o_datapath::platform::read_log_rci().and_then(|text| rci_records(&text))
-    {
-        return Some(records);
+    match r2o_datapath::platform::read_log_rci() {
+        r2o_datapath::platform::RciRead::Snapshot(text) => return rci_records(&text),
+        r2o_datapath::platform::RciRead::Unavailable => return None,
+        r2o_datapath::platform::RciRead::Unsupported => (),
+    }
+    if std::env::var("R2O_NDM_TRACE").as_deref() == Ok("1") {
+        eprintln!("r2o-controller: ndmc show log");
     }
     let text = output(r2o_ndmc_path()?, &["-c", "show log"])?;
     let records = text_records(&text, false);
@@ -855,19 +857,22 @@ fn read_journal(openwrt: bool) -> Option<Vec<Record>> {
 #[cfg(any(target_os = "linux", test))]
 fn rci_records(text: &str) -> Option<Vec<Record>> {
     let root: Value = serde_json::from_str(text).ok()?;
-    let mut records = Vec::new();
-    for (id, value) in root.get("log")?.as_object()? {
-        let message = value.get("message")?;
-        records.push(Record::new(
-            Some(id.parse().ok()?),
-            value.get("timestamp")?.as_str()?,
-            value.get("ident")?.as_str()?,
-            message.get("label")?.as_str()?.chars().next()?,
-            message.get("message")?.as_str()?,
-        ));
-    }
+    let rows = root.get("log")?.as_object()?;
+    let mut records: Vec<_> = rows
+        .iter()
+        .filter_map(|(id, value)| {
+            let message = value.get("message")?;
+            Some(Record::new(
+                Some(id.parse().ok()?),
+                value.get("timestamp")?.as_str()?,
+                value.get("ident")?.as_str()?,
+                message.get("label")?.as_str()?.chars().next()?,
+                message.get("message")?.as_str()?,
+            ))
+        })
+        .collect();
     records.sort_unstable_by_key(|record| record.id);
-    Some(records)
+    (rows.is_empty() || !records.is_empty()).then_some(records)
 }
 
 fn text_records(text: &str, openwrt: bool) -> Vec<Record> {
@@ -939,6 +944,20 @@ mod tests {
             false,
         );
         assert!(cursor.advance(&rotated).is_empty());
+    }
+
+    #[test]
+    fn rci_journal_keeps_dns_evidence_next_to_an_incomplete_record() {
+        let response = r#"{"log":{
+            "3":{"timestamp":"Oct 10 14:00:02","ident":"ndm","message":{"message":"Ready"}},
+            "2":{"timestamp":"Oct 10 14:00:01","ident":"https-dns-proxy",
+                 "message":{"label":"W","message":"query failed https://dns.example/query"}}
+        }}"#;
+        let records = rci_records(response).unwrap();
+        assert_eq!(records.len(), 1);
+        let service = dns_uri_parse("https://dns.example/query", Some("keenetic-system")).unwrap();
+        assert!(records[0].observes(&service, None));
+        assert!(rci_records(r#"{"log":{"3":{}}}"#).is_none());
     }
 
     #[test]

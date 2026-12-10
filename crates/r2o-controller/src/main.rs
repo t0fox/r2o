@@ -2970,8 +2970,7 @@ fn r2o_ndmc_path() -> Option<&'static str> {
     })
 }
 
-/// C `read_ndmc_status`: `ndmc -c "show dns-proxy"`, stderr в /dev/null,
-/// LD_LIBRARY_PATH пуст, общий срок 250 мс.
+/// Сначала используем кеш datapath и локальный RCI. CLI нужен старым прошивкам.
 #[cfg(unix)]
 fn r2o_read_ndmc_status() -> Option<String> {
     use std::process::{Command, Stdio};
@@ -2980,8 +2979,10 @@ fn r2o_read_ndmc_status() -> Option<String> {
         return Some(status);
     }
     #[cfg(target_os = "linux")]
-    if let Some(status) = r2o_datapath::platform::read_dns_status_rci() {
-        return Some(status);
+    match r2o_datapath::platform::read_dns_status_rci() {
+        r2o_datapath::platform::RciRead::Snapshot(status) => return Some(status),
+        r2o_datapath::platform::RciRead::Unavailable => return None,
+        r2o_datapath::platform::RciRead::Unsupported => (),
     }
     if std::env::var("R2O_NDM_TRACE").as_deref() == Ok("1") {
         eprintln!("r2o-controller: ndmc show dns-proxy");
