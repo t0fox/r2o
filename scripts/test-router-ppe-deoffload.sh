@@ -8,6 +8,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 export R2O_DATAPATH_BIN=${R2O_DATAPATH_BIN:-$ROOT/target/release/r2o-datapath}
 export WORK R2O_DIR="$WORK" R2O_PROC_DIR="$WORK/proc" R2O_RUN_DIR="$WORK/run" R2O_CONFIG=/dev/null
+export R2O_SYS_MODULE_DIR="$WORK/sys-module" R2O_MODULES_DIR="$WORK/modules"
 export R2O_PLATFORM=keenetic FW_BACKEND=iptables IPV6_ENABLED=1 R2O_PPE_DEOFFLOAD=1
 export PORTS=0:65535 HTTP_KEEPALIVE_PORTS=80
 export PATH="$WORK/bin:$PATH"
@@ -15,7 +16,9 @@ proc=$R2O_PROC_DIR
 fastnat=$proc/sys/net/netfilter/nf_conntrack_fastnat
 journal=$R2O_RUN_DIR/fastnat.saved
 mkdir -p "$WORK/bin" "$proc/net/netfilter" "$proc/sys/net/netfilter" \
-    "$proc/sys/net/ipv6/conf/all" "$proc/driver/hw_nat/foe"
+    "$proc/sys/net/ipv6/conf/all" "$proc/driver/hw_nat/foe" "$R2O_SYS_MODULE_DIR" \
+    "$R2O_MODULES_DIR/$(uname -r)"
+: > "$R2O_MODULES_DIR/$(uname -r)/xt_u32.ko"
 printf '%s\n' '2000 42 0 2 65535 0 0 0 1' '2001 43 0 2 65535 0 0 0 1' > "$proc/net/netfilter/nfnetlink_queue"
 printf '1\n' > "$fastnat"
 printf '1\n' > "$proc/sys/net/netfilter/nf_conntrack_acct"
@@ -51,8 +54,9 @@ elif args == ["--noflush"]:
         op.startswith("-A ") and "-m addrtype " in op for op in ops
     ):
         sys.exit("unknown match addrtype")
-    if os.environ.get("FAIL_RESTORE") == "stun" and any("--u32 " in op for op in ops):
-        sys.exit("kernel rejected xt_u32")
+    if any("--u32 " in op for op in ops):
+        if os.environ.get("FAIL_RESTORE") == "stun" or not (work / "u32-loaded").is_file():
+            sys.exit("kernel rejected xt_u32")
     state = work / (v + table.removeprefix("*"))
     rules = state.read_text().splitlines()
     for op in ops:
@@ -90,8 +94,19 @@ elif args == ["--noflush"]:
 else:
     sys.exit(2)
 SCRIPT
-printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/modprobe"
-chmod +x "$WORK/bin/fixture" "$WORK/bin/modprobe"
+cat > "$WORK/bin/modprobe" <<'SCRIPT'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" != xt_u32 ]
+SCRIPT
+cat > "$WORK/bin/insmod" <<'SCRIPT'
+#!/bin/sh
+set -eu
+[ "$1" = "$R2O_MODULES_DIR/$(uname -r)/xt_u32.ko" ]
+[ -f "$1" ]
+: > "$WORK/u32-loaded"
+mkdir -p "$R2O_SYS_MODULE_DIR/xt_u32"
+SCRIPT
+chmod +x "$WORK/bin/fixture" "$WORK/bin/modprobe" "$WORK/bin/insmod"
 for name in iptables ip6tables iptables-restore ip6tables-restore; do
     ln -s fixture "$WORK/bin/$name"
 done
@@ -273,6 +288,7 @@ grep -Fxq -- "$other" "$WORK/6mangle"
 platform down
 
 WITH_U32=1 platform up
+test -f "$WORK/u32-loaded"
 for family in 4 6; do
     if [ "$family" = 4 ]; then cookie='0>>22&0x3C@12=0x2112A442'; else cookie='4>>8&0xFF=17&&52=0x2112A442'; fi
     grep -F -- "--u32 \"$cookie\"" "$WORK/${family}mangle" > "$WORK/stun"

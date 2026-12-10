@@ -415,6 +415,10 @@ impl Platform {
                 "xt_comment",
                 "ip6table_mangle",
             ]);
+            if self.kind == Kind::Keenetic {
+                // Расширение iptables u32 не загружает модуль ядра на Keenetic.
+                modules.push("xt_u32");
+            }
         }
         let sys = path("R2O_SYS_MODULE_DIR", Path::new("/sys/module"));
         let lib = path("R2O_MODULES_DIR", Path::new("/lib/modules"));
