@@ -274,7 +274,13 @@ R2O распространяется по [GNU Affero General Public License в�
 >
 > Мы не можем гарантировать, что все сервисы заработают в любой сети и на любой прошивке. За окирпиченные роутеры, слетевшие настройки, бессонные ночи, проблемы с доступом и потенцией, а также за прочий сопутствующий геморрой мы ответственности не несём.
 
-**С доступом, впрочем, поможем разобраться.** Если что-то пошло не так, [напишите нам в Issues](https://github.com/t0fox/r2o/issues/new). Укажите модель роутера, версии прошивки и R2O, опишите, что перестало работать. По возможности приложите диагностику из панели, предварительно удалив личные данные.
+**С доступом, впрочем, поможем разобраться.** Опишите, что пошло не так, и укажите модель роутера, версию прошивки и версию R2O. По возможности приложите диагностику из панели, предварительно удалив личные данные.
+
+<p align="center">
+  <a href="https://t.me/zapret2keenetic/87698"><img src="https://img.shields.io/badge/Telegram-087DB7?style=flat-square&amp;logo=telegram&amp;logoColor=white" height="26" alt="Обсудить R2O в Telegram"></a>
+  &nbsp;
+  <a href="https://github.com/t0fox/r2o/issues/new"><img src="https://img.shields.io/badge/GitHub%20Issues-24292F?style=flat-square&amp;logo=github&amp;logoColor=white" height="26" alt="Сообщить об ошибке в GitHub Issues"></a>
+</p>
 
 ## Благодарности
 
