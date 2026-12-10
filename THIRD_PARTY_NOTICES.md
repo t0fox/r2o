@@ -44,11 +44,11 @@ Rust-алгоритмы прокси и его тестовые сценарии
 ## Cloudflare Worker для Telegram
 
 - [`docs/telegram-cloudflare/worker.js`](docs/telegram-cloudflare/worker.js) —
-  неизменённый исходник из D2O, ревизия `267d719f1ff1fa7f631c0171ced6b3f3adab3459`,
+  адаптирован из D2O, исходная ревизия `267d719f1ff1fa7f631c0171ced6b3f3adab3459`,
   путь `telegram/cloudflare/worker.js`, blob `e600ab7fda2092a7d4727e9c682f38c13d4255a4`.
 - Исходник основан на [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/EN/CfWorker.md), MIT, Copyright (c) 2026 Flowseal.
   Полное уведомление сохранено в самом JS-файле.
-- Скриншоты в [гайде](docs/telegram-cloudflare/README.md) подключены по исходным ссылкам
+- Скриншоты в [прежнем руководстве](https://github.com/t0fox/r2o/blob/515f4712d900c96c999b422daed9a031da5397f6/docs/telegram-cloudflare/README.md) подключены по исходным ссылкам
   из [руководства Flowseal](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfWorker.md);
   [лицензия источника](https://github.com/Flowseal/tg-ws-proxy/blob/main/LICENSE) — MIT.
 - Worker развёртывается пользователем отдельно; в сборку роутера он не включается.
@@ -131,7 +131,7 @@ Rust-алгоритмы прокси и его тестовые сценарии
   `strategy.c`/`mutate.c`; исходный C-код не копировался.
 - Бинарные фикстуры `crates/r2o-controller/tests/fixtures/geneva/*.bin`
   получены прогоном `geneva apply` на `tests/golden/in.pcap` из ревизии
-  `bdb767d` (команда и стратегия — в `README.md` рядом с фикстурами) и
+  `bdb767d` (команда и стратегия — в [описании фикстур](https://github.com/t0fox/r2o/blob/515f4712d900c96c999b422daed9a031da5397f6/crates/r2o-controller/tests/fixtures/geneva/README.md)) и
   используются только в дифференциальном тесте.
 
 ## Public Suffix List
