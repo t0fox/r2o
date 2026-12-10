@@ -385,6 +385,20 @@ enable_supervisor() {
     rm -f "$SUPERVISOR_DISABLED"
 }
 
+ensure_openwrt_supervisor() (
+    case "${R2O_PLATFORM:-}" in
+        openwrt) ;;
+        '') [ -r "${R2O_OPENWRT_RELEASE:-/etc/openwrt_release}" ] || return 0 ;;
+        *) return 0 ;;
+    esac
+    # Установщик запускает procd после фиксации файлов интеграции.
+    [ ! -e "$ROOT/.integration/pending" ] && [ ! -e "$SUPERVISOR_DISABLED" ] || return 0
+    service=${R2O_OPENWRT_INIT_DIR:-/etc/init.d}/r2o
+    [ -x "$service" ] && [ ! -L "$service" ] && "$service" enabled >/dev/null 2>&1 || return 0
+    "$service" running boot >/dev/null 2>&1 || "$service" start ||
+        say "не удалось запустить супервизор OpenWrt" >&2
+)
+
 supervise() {
     if [ -e "$ROOT/state/update-pending.json" ]; then
         "$MANAGER" update-recover --root "$ROOT" || return 0
@@ -759,6 +773,7 @@ settings_restart() {
         engine_stop || return 1
     else
         engine_stop && engine_start || return 1
+        ensure_openwrt_supervisor
     fi
     telegram_restart
 }
@@ -1597,11 +1612,11 @@ case "${1:-}" in
         if [ -f "$SCRIPT_DIR/update-schema" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
         fi
-        start
+        start && ensure_openwrt_supervisor
         ;;
     update-start)
         rm -f "$RUNTIME/live4.json" "$RUNTIME/live6.json"
-        start
+        start && ensure_openwrt_supervisor
         ;;
     update-save-recovery)
         if [ -f "$SCRIPT_DIR/integration.sh" ] && [ ! -L "$SCRIPT_DIR/integration.sh" ]; then
@@ -1618,18 +1633,18 @@ case "${1:-}" in
     update-health) update_health ;;
     stop) stop ;;
     uninstall-stop) stop uninstall ;;
-    restart) stop && start ;;
+    restart) stop && start && ensure_openwrt_supervisor ;;
     supervise) supervise ;;
     status)
         shift
         [ "$#" -le 1 ] || die "использование: $0 status [IPv4-address]"
         status "${1:-}"
         ;;
-    engine-start) engine_start ;;
+    engine-start) engine_start && ensure_openwrt_supervisor ;;
     engine-stop) disable_supervisor || die "не отключить автоматическое восстановление"; engine_stop ;;
     engine-restart)
         [ "$MODE" != off ] || die "MODE=off — перезапуск невозможен"
-        engine_stop && engine_start
+        engine_stop && engine_start && ensure_openwrt_supervisor
         ;;
     settings-restart) settings_restart ;;
     reapply)

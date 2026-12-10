@@ -96,6 +96,45 @@ run_init stop >"$TEMP/stop.log" 2>&1 || {
     exit 1
 }
 
+sed -n '/^ensure_openwrt_supervisor() ($/,/^)$/p' "$INIT" > "$TEMP/openwrt-supervisor.sh"
+(
+    ROOT=$TEST_ROOT
+    export R2O_PLATFORM=openwrt
+    R2O_OPENWRT_INIT_DIR=$TEMP/native-init
+    SUPERVISOR_DISABLED=$RUNTIME/supervisor-disabled
+    export R2O_TEST_NATIVE_STATE="$TEMP/native-state"
+    mkdir -p "$R2O_OPENWRT_INIT_DIR" "$R2O_TEST_NATIVE_STATE" "$ROOT/.integration"
+    cat > "$R2O_OPENWRT_INIT_DIR/r2o" <<'EOF'
+#!/bin/sh
+case "$1" in
+    enabled) [ -e "$R2O_TEST_NATIVE_STATE/enabled" ] ;;
+    running) [ "$2" = boot ] && [ -e "$R2O_TEST_NATIVE_STATE/running" ] ;;
+    start)
+        printf 'start\n' >> "$R2O_TEST_NATIVE_STATE/calls"
+        touch "$R2O_TEST_NATIVE_STATE/running" ;;
+    *) exit 2 ;;
+esac
+EOF
+    chmod 0755 "$R2O_OPENWRT_INIT_DIR/r2o"
+    . "$TEMP/openwrt-supervisor.sh"
+    touch "$R2O_TEST_NATIVE_STATE/enabled"
+    ensure_openwrt_supervisor
+    [ ! -e "$R2O_TEST_NATIVE_STATE/calls" ]
+    rm "$SUPERVISOR_DISABLED"
+    mkdir "$ROOT/.integration/pending"
+    ensure_openwrt_supervisor
+    [ ! -e "$R2O_TEST_NATIVE_STATE/calls" ]
+    rmdir "$ROOT/.integration/pending"
+    R2O_PLATFORM=keenetic ensure_openwrt_supervisor
+    [ ! -e "$R2O_TEST_NATIVE_STATE/calls" ]
+    ensure_openwrt_supervisor
+    ensure_openwrt_supervisor
+    [ "$(cat "$R2O_TEST_NATIVE_STATE/calls")" = start ]
+    rm "$R2O_TEST_NATIVE_STATE/enabled" "$R2O_TEST_NATIVE_STATE/running"
+    ensure_openwrt_supervisor
+    [ "$(cat "$R2O_TEST_NATIVE_STATE/calls")" = start ]
+)
+
 # Model BusyBox variants with and without fractional sleep. Keeping the
 # clock in the test shell also checks that the fallback is detected once.
 sed -n '/^wait_ticks=1$/p; /^wait_tick() {$/,/^}$/p; /^wait_until() {$/,/^}$/p; /^queue_ready() {$/,/^}$/p; /^wait_queue() {$/,/^}$/p' \

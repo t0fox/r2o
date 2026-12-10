@@ -413,7 +413,15 @@ printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/router/S99r2o"
 printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/router/001-r2o.sh"
 printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/router/r2o-ppe-deoffload.sh"
 printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/router/r2o-remove-legacy-rt.sh"
-printf '#!/bin/sh\n[ -z "${R2O_TEST_SERVICE_LOG:-}" ] || printf "%%s\\n" "$*" >> "$R2O_TEST_SERVICE_LOG"\n' > "$FIXTURE/router/openwrt-init"
+cat > "$FIXTURE/router/openwrt-init" <<'EOF'
+#!/bin/sh
+[ -z "${R2O_TEST_SERVICE_LOG:-}" ] || printf '%s\n' "$*" >> "$R2O_TEST_SERVICE_LOG"
+case "$1" in
+    running) [ -e "$R2O_TEST_INSTALLED/r2o-procd" ] ;;
+    start) touch "$R2O_TEST_INSTALLED/r2o-procd" ;;
+    detach) rm -f "$R2O_TEST_INSTALLED/r2o-procd" ;;
+esac
+EOF
 printf 'MODE=apply\nTG_ENABLED=1\n' > "$FIXTURE/router/config.default"
 printf 'R2O-STATE-1\n' > "$FIXTURE/router/update-schema"
 chmod 0755 "$FIXTURE/router/"*.sh "$FIXTURE/router/S99r2o" "$FIXTURE/router/S99r2o.shim" "$FIXTURE/router/openwrt-init"
@@ -635,6 +643,7 @@ TEST_OPENWRT_OPKG=1 run_install > "$CASE/out" 2>&1 ||
 mv "$TEMP/apk" "$MOCK/apk"
 grep -q '^opkg .*kmod-nfnetlink-queue' "$CASE/packages.log" || fail 'OpenWrt opkg did not install kernel dependencies'
 grep -Fxq 'apply 1' "$CASE/probes.log" || fail 'datapath did not check IPv6-enabled configuration'
+[ -e "$CASE/installed/r2o-procd" ] || fail 'OpenWrt installation left recovery inactive until reboot'
 
 new_case openwrt-missing-iptables-nfqueue-extension
 printf '%s\n' 'FW_BACKEND=iptables' >> "$CASE/fixtures/router/config.default"

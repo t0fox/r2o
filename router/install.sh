@@ -340,6 +340,10 @@ sync -f "$INTEGRATION_PENDING"
 integration_restore
 INTEGRATION_ACTIVE=0
 if [ "$INSTALL_MODE" != off ]; then
+    # enable ставит автозапуск на следующую загрузку. Для текущей загрузки нужен экземпляр procd.
+    if [ "$PLATFORM" = openwrt ] && ! "$OPENWRT_SERVICE" running boot >/dev/null 2>&1; then
+        "$OPENWRT_SERVICE" start || echo 'r2o: не удалось запустить супервизор OpenWrt' >&2
+    fi
     INSTALL_PREVIOUS=$(sed -n '3p' "$SLOTS")
     if [ -n "$INSTALL_PREVIOUS" ] && [ "$INSTALL_PREVIOUS" != - ] \
         && "$INIT_SHIM" update-health >/dev/null 2>&1; then
