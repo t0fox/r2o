@@ -2979,6 +2979,10 @@ fn r2o_read_ndmc_status() -> Option<String> {
     if let Some(status) = r2o_cached_ndmc_status() {
         return Some(status);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(status) = r2o_datapath::platform::read_dns_status_rci() {
+        return Some(status);
+    }
     if std::env::var("R2O_NDM_TRACE").as_deref() == Ok("1") {
         eprintln!("r2o-controller: ndmc show dns-proxy");
     }

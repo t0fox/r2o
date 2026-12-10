@@ -410,10 +410,120 @@ fn cache_ndm_dns(text: &str) {
     let _ = atomic(&run.join(NDM_DNS_CACHE), text);
 }
 
-pub(super) fn dns_exclusions(previous: &str) -> Result<(String, bool)> {
-    let show = command("ndmc", &["-c", "show dns-proxy"], None).and_then(|text| {
+pub fn read_dns_status_rci() -> Option<String> {
+    let args = [
+        "-q",
+        "-fs",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "0.2",
+        "--max-filesize",
+        "65536",
+        "http://127.0.0.1:79/rci/show/dns-proxy",
+    ];
+    let output = invoke_before(
+        "curl",
+        &args,
+        None,
+        Instant::now() + Duration::from_millis(250),
+    )
+    .ok()?;
+    let json = checked("curl", &args, output).ok()?;
+    dns_status_from_rci(&json)
+}
+
+fn dns_status_from_rci(json: &str) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if json.len() > NDM_DNS_CACHE_MAX {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let proxies = root.get("proxy-status")?.as_array()?;
+    if proxies.is_empty() {
+        return None;
+    }
+    let mut status = String::new();
+    for proxy in proxies {
+        let name = proxy.get("proxy-name")?.as_str()?;
+        if name.trim().is_empty() || name.contains(['\n', '\r']) {
+            return None;
+        }
+        let config = proxy.get("proxy-config")?.as_str()?;
+        let stats = proxy.get("proxy-stat")?.as_str()?;
+        writeln!(
+            status,
+            "proxy-status:\nproxy-name: {name}\nproxy-config:\n{config}\nproxy-stat:\n{stats}"
+        )
+        .ok()?;
+        for (section, server, endpoint) in [
+            ("proxy-tls", "server-tls", "address"),
+            ("proxy-tls-filters", "server-tls", "address"),
+            ("proxy-https", "server-https", "uri"),
+            ("proxy-https-filters", "server-https", "uri"),
+        ] {
+            let Some(section_value) = proxy.get(section) else {
+                continue;
+            };
+            let section_value = section_value.as_object()?;
+            if section_value.is_empty() {
+                continue;
+            }
+            let entries = section_value.get(server)?.as_array()?;
+            if entries.is_empty() {
+                continue;
+            }
+            writeln!(status, "{section}:").ok()?;
+            for entry in entries {
+                let address = entry.get(endpoint)?.as_str()?;
+                if address.trim().is_empty() || address.contains(['\n', '\r']) {
+                    return None;
+                }
+                writeln!(status, "{server}:\n  {endpoint}: {address}").ok()?;
+                if let Some(value) = entry.get("port")
+                    && value.as_str() != Some("")
+                {
+                    let port = value
+                        .as_u64()
+                        .or_else(|| value.as_str()?.parse().ok())
+                        .filter(|port| (1..=65535).contains(port))?;
+                    writeln!(status, "  port: {port}").ok()?;
+                }
+                for key in ["sni", "format", "spki", "interface", "domain"] {
+                    if let Some(value) = entry.get(key) {
+                        let value = value.as_str()?;
+                        if value.contains(['\n', '\r']) {
+                            return None;
+                        }
+                        writeln!(status, "  {key}: {value}").ok()?;
+                    }
+                }
+            }
+        }
+    }
+    (status.len() <= NDM_DNS_CACHE_MAX).then_some(status)
+}
+
+fn show_dns_with(
+    rci: impl FnOnce() -> Option<String>,
+    cli: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    if let Some(status) = rci()
+        && upstreams(&status).is_ok()
+        && !secure_config_omitted(&status)
+    {
+        return Ok(status);
+    }
+    cli().and_then(|text| {
         upstreams(&text)?;
         Ok(text)
+    })
+}
+
+pub(super) fn dns_exclusions(previous: &str) -> Result<(String, bool)> {
+    let show = show_dns_with(read_dns_status_rci, || {
+        command("ndmc", &["-c", "show dns-proxy"], None)
     });
     if let Ok(text) = &show {
         cache_ndm_dns(text);
@@ -525,6 +635,55 @@ fn merge_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rci_dns_status_keeps_proxy_config_and_secure_servers_without_cli() {
+        let response = r#"{"proxy-status":[
+          {"proxy-name":"System",
+           "proxy-config":"dns_server = 192.0.2.53 .\ndns_server = 127.0.0.1:40500 .\n",
+           "proxy-stat":"DNS Servers\n127.0.0.1 40500 3 2 0\n",
+           "proxy-tls":{"server-tls":[{"address":"2001:db8::53","port":"8853","sni":"tls.example"}]},
+           "proxy-https":{"server-https":[{"uri":"https://doh.example:8443/dns-query","format":"dnsm"}]}},
+          {"proxy-name":"Policy0",
+           "proxy-config":"dns_server = 127.0.0.1:40501 . # https://policy.example/query\n",
+           "proxy-stat":"DNS Servers\n127.0.0.1 40501 5 5 0\n",
+           "proxy-https-filters":{"server-https":[{"uri":"https://policy.example/query","format":"json"}]}}
+        ]}"#;
+        let status = show_dns_with(
+            || dns_status_from_rci(response),
+            || panic!("CLI опрошен при полном ответе RCI"),
+        )
+        .unwrap();
+        assert_eq!(
+            upstreams(&status).unwrap(),
+            BTreeSet::from([
+                ("192.0.2.53", 53),
+                ("2001:db8::53", 8853),
+                ("doh.example", 8443),
+                ("policy.example", 443),
+            ]),
+        );
+        assert!(status.contains("proxy-stat:\nDNS Servers\n127.0.0.1 40500 3 2 0\n"));
+        assert!(status.contains("proxy-name: Policy0\n"));
+        assert!(status.contains("proxy-https-filters:\nserver-https:\n"));
+        assert!(status.contains("  format: json\n"));
+    }
+
+    #[test]
+    fn rci_dns_status_falls_back_when_unsupported_or_missing_secure_endpoints() {
+        let cli = "dns_server = 192.0.2.53 .";
+        for response in [
+            "Forbidden",
+            r#"{"proxy-status":[]}"#,
+            r#"{"proxy-status":[{"proxy-name":"System","proxy-config":"dns_server = 192.0.2.53 ."}]}"#,
+            r#"{"proxy-status":[{"proxy-name":"System","proxy-config":"dns_server = 127.0.0.1:40500 .","proxy-stat":"","proxy-https":{}}]}"#,
+        ] {
+            assert_eq!(
+                show_dns_with(|| dns_status_from_rci(response), || Ok(cli.into())).unwrap(),
+                cli,
+            );
+        }
+    }
 
     #[test]
     fn resolver_failure_preserves_only_the_matching_host_and_port() {

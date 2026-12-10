@@ -18,6 +18,8 @@ mod keenetic;
 mod linux;
 mod nft;
 
+pub use keenetic::read_dns_status_rci;
+
 type Result<T> = io::Result<T>;
 type Leases = BTreeMap<Endpoint, u64>;
 
@@ -1041,6 +1043,8 @@ fn invoke_before(
         if env::var("R2O_NDM_TRACE").as_deref() == Ok("1") {
             eprintln!("r2o-platform: ndmc {}", args.join(" "));
         }
+    }
+    if matches!(binary, "ndmc" | "curl") {
         command
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD");
