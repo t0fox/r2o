@@ -1140,7 +1140,7 @@ fn api_status(config: &Config, query: &str) -> Response {
                 }
                 drop(extra_bytes);
                 normalize_dns_profiles(&mut extra);
-                merge_live_snapshot(live, &extra, use_extra_catalog);
+                merge_live_snapshot(live, &mut extra, use_extra_catalog);
             }
         }
     }
@@ -1224,15 +1224,17 @@ fn api_status(config: &Config, query: &str) -> Response {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .snapshot(config);
-    let mut result = json!({"snapshot": snapshot, "knowledge": knowledge});
+    let mut result = serde_json::Map::new();
+    result.insert("snapshot".into(), snapshot);
+    result.insert("knowledge".into(), knowledge);
     if let Some(revision) = revision {
-        result["catalog_revision"] = Value::String(revision);
-        result["catalog_unchanged"] = Value::Bool(unchanged);
+        result.insert("catalog_revision".into(), Value::String(revision));
+        result.insert("catalog_unchanged".into(), Value::Bool(unchanged));
     }
-    json_response(200, &result)
+    json_response(200, &Value::Object(result))
 }
 
-fn merge_live_snapshot(primary: &mut Value, extra: &Value, use_extra_catalog: bool) {
+fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog: bool) {
     let primary_has_searches = primary
         .get("searches")
         .and_then(Value::as_array)
@@ -1385,10 +1387,10 @@ fn merge_live_snapshot(primary: &mut Value, extra: &Value, use_extra_catalog: bo
         }
     }
 
-    if use_extra_catalog {
+    if use_extra_catalog && let Some(object) = extra.as_object_mut() {
         for key in ["boxes", "groups", "targets"] {
-            if let Some(value) = extra.get(key) {
-                primary[key] = value.clone();
+            if let Some(value) = object.remove(key) {
+                primary[key] = value;
             }
         }
     }
