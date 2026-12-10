@@ -440,6 +440,10 @@ pub fn cluster_id_for_endpoint(endpoint: &str, plan_family: &str, shape: u8, pro
     if plan_family.is_empty() {
         return 0;
     }
+    // Форма в кластере — базовая TCP-форма: MODERN/MODERN_TS/ECH-варианты
+    // сопоставляются одной группой через shape_fits, поэтому raw-значение
+    // здесь ломало бы найденную группу для первого SYN.
+    let shape = r2o_core::control::r2o_link_shape_tcp_base(shape);
     let Ok(endpoint) = endpoint.parse::<std::net::SocketAddr>() else {
         return 0;
     };
@@ -1735,9 +1739,24 @@ fn cluster_id_uses_ip_prefix_family_and_profile() {
         base,
         cluster_id_for_endpoint("173.194.160.161:443", "quic", 11, 2)
     );
+    assert_eq!(
+        base,
+        cluster_id_for_endpoint(
+            "173.194.160.161:443",
+            "tls",
+            r2o_core::control::SHAPE_MODERN_TS,
+            2
+        ),
+        "MODERN and MODERN_TS share the same base cluster"
+    );
     assert_ne!(
         base,
-        cluster_id_for_endpoint("173.194.160.161:443", "tls", 13, 2)
+        cluster_id_for_endpoint(
+            "173.194.160.161:443",
+            "tls",
+            r2o_core::control::SHAPE_LEGACY,
+            2
+        )
     );
     assert_ne!(
         base,
