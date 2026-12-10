@@ -659,45 +659,40 @@ impl RuntimeStats {
         let now_ms = monotonic_ms();
         let donor = self.snapshot();
         let active_connections = donor.active_connections;
-        let active_sessions = {
-            let sessions = self.route_sessions.lock().expect("маршруты заняты");
-            sessions
-                .values()
-                .map(|session| {
-                    let snapshot = &session.snapshot;
-                    R2oActiveSession {
-                        id: snapshot.id,
-                        dc: snapshot.dc,
-                        is_media: snapshot.is_media,
-                        stage: snapshot.stage,
-                        direct_state: snapshot.direct_state,
-                        direct_transport: snapshot.direct_transport,
-                        fallback_state: snapshot.fallback_state,
-                        fallback_transport: snapshot.fallback_transport,
-                        selected_transport: snapshot.selected_transport,
-                        telegram_response_seen: snapshot.telegram_response_seen,
-                        upstream_host: snapshot.upstream_host.clone(),
-                        edge_ip: snapshot.edge_ip,
-                        wire: snapshot.wire,
-                        first_response_ms: snapshot.first_response_ms,
-                        bytes_from_clients: snapshot.bytes_from_clients,
-                        bytes_from_upstreams: snapshot.bytes_from_upstreams,
-                        events: snapshot
-                            .events
-                            .iter()
-                            .map(|event| R2oRouteEvent {
-                                sequence: event.sequence,
-                                age_ms: now_ms.saturating_sub(event.timestamp_ms),
-                                failure_stage: event.failure_stage,
-                                branch: event.branch,
-                                transport: event.transport,
-                                state: event.state,
-                            })
-                            .collect(),
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
+        let active_sessions = donor
+            .active_sessions
+            .into_iter()
+            .map(|snapshot| R2oActiveSession {
+                id: snapshot.id,
+                dc: snapshot.dc,
+                is_media: snapshot.is_media,
+                stage: snapshot.stage,
+                direct_state: snapshot.direct_state,
+                direct_transport: snapshot.direct_transport,
+                fallback_state: snapshot.fallback_state,
+                fallback_transport: snapshot.fallback_transport,
+                selected_transport: snapshot.selected_transport,
+                telegram_response_seen: snapshot.telegram_response_seen,
+                upstream_host: snapshot.upstream_host,
+                edge_ip: snapshot.edge_ip,
+                wire: snapshot.wire,
+                first_response_ms: snapshot.first_response_ms,
+                bytes_from_clients: snapshot.bytes_from_clients,
+                bytes_from_upstreams: snapshot.bytes_from_upstreams,
+                events: snapshot
+                    .events
+                    .into_iter()
+                    .map(|event| R2oRouteEvent {
+                        sequence: event.sequence,
+                        age_ms: now_ms.saturating_sub(event.timestamp_ms),
+                        failure_stage: event.failure_stage,
+                        branch: event.branch,
+                        transport: event.transport,
+                        state: event.state,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
         let (route_cooldowns, route_cooldowns_truncated) = {
             let mut cooldowns = self.route_cooldowns.lock().expect("route cooldowns заняты");
             cooldowns.retain(|_, entry| entry.until_ms > now_ms);
@@ -716,11 +711,14 @@ impl RuntimeStats {
                 self.route_cooldowns_truncated.load(Ordering::Acquire),
             )
         };
-        let (latency_samples, latency_total) = {
+        let (mut sorted, last_latency, latency_total) = {
             let latency = self.client_latency.lock().expect("latency занята");
-            (latency.samples.clone(), latency.total)
+            (
+                latency.samples.iter().copied().collect::<Vec<_>>(),
+                latency.samples.back().copied().unwrap_or(0),
+                latency.total,
+            )
         };
-        let mut sorted = latency_samples.iter().copied().collect::<Vec<_>>();
         sorted.sort_unstable();
         let percentile = |p: usize| {
             if sorted.is_empty() {
@@ -775,7 +773,7 @@ impl RuntimeStats {
             },
             client_response_latency_total: latency_total,
             client_response_latency_samples: sorted.len(),
-            client_response_latency_last_us: latency_samples.back().copied().unwrap_or(0),
+            client_response_latency_last_us: last_latency,
             client_response_latency_p50_us: percentile(50),
             client_response_latency_p95_us: percentile(95),
             listener_ready: donor.listener_ready,
