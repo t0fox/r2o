@@ -4237,6 +4237,41 @@ DPI-CHECKER и части Instagram/Facebook; YouTube video во втором
 но снижает общий объём выделений и время записи. MIPSEL QEMU в
 окружении недоступен; замер на MIPSEL не выполнялся.
 
+<a id="ev-cls-21"></a>
+
+### CLS-21 · Сводная сборка 11 декабря и внешняя деградация
+
+**Сборка.** `r2o-20261211-audit2`: controller 9 035 464 байта,
+SHA-256 `013efaaa9411289e945fb796b8abcfbcba698a41fd93b87199d4a097bccccbbe`;
+datapath после strip 1 853 176 байт, SHA-256
+`37bab4966f2c72a4d89022ecc8d72c278dad2f7e103ea10d5f831246608a4355`.
+Оба файла заменены поверх существующих, резервная копия —
+`E:\r2o-work\router-backup\audit-20261211-081423`; версии и wire
+совпадают. В сборку входят мост старого cluster_id, сохранение групп
+без копии наблюдений, `LocalAddress` для loopback и различение
+`Replied`/`Closed` в hello-ack.
+
+**Матрица 3× (каталог очищен один раз).** YouTube home 1/3,
+YouTube video 1/3, Discord UI 0/3, Rutracker 0/3, DPI-CHECKER 1/3,
+Rutor.info 3/3, NNM-Club 3/3, Instagram 3/3, Facebook 2/3,
+LinkedIn 2/3, Rutor.is 1/3, x.com 0/3, ntc.party 0/3. Одновременные
+30-секундные тайм-ауты задели ресурсы, которые проходили на этой же
+сборке и на предыдущих; CPU 3 %, RSS 38,7 МБ, `MemAvailable` 337 МБ,
+NFQUEUE без drops. Матрица считается искажённой внешней
+деградацией и не используется как доказательство регрессии.
+
+**После перезапуска R2O.** YouTube home, Discord UI, Rutracker,
+Rutor.info, LinkedIn, Instagram, Facebook и YouTube video (первый
+кадр и 12 с) прошли; Rutor.is, NNM-Club, DPI-CHECKER, x.com и
+ntc.party получили тайм-ауты. Медленные ответы 22–23 с у Rutracker,
+Rutor.info, LinkedIn, Facebook и Discord UI подтверждают внешнее
+замедление, а не отказ классификатора.
+
+**Тесты.** `response::hello_ack_transport_tests` — 3/3,
+`classify::hello_ack_tests` — 2/2,
+`classify::raw_connect_fallback_tests::loopback_and_unspecified_targets_are_local_address`
+— 1/1, `groups::tests` — 10/10. Все на aarch64.
+
 <a id="ev-sources"></a>
 
 ## Происхождение записей
