@@ -2100,40 +2100,8 @@ fn snapshot(
         "state_dir":config.state_dir,"state_dir_note":state_dir_note(&config.state_dir),"queue_num":config.queue_num,
         "unknown_keys":config.unknown_keys,"started_at":started,"uptime_seconds":uptime,"stages":stages,"absent":absent,
         "meta_protection":meta,
-        "lists":lists_snapshot(config),
         "telegram_diagnostics":telegram_diagnostics_snapshot(config),
         "telegram_cf_proxy":proxy_settings,"telegram_worker_count":worker_count
-    })
-}
-
-/// Состояние общей базы IP. Кнопка обновления запускает `lists-refresh`;
-/// контроллер перечитывает российские диапазоны без перезапуска.
-fn lists_snapshot(config: &Config) -> Value {
-    let directory = config.state_dir.join("lists");
-    let ru =
-        read_json_object(&directory.join("ru-cidr.json"), 16 * 1024).unwrap_or_else(|| json!({}));
-    let last_success = read_regular_file(&config.state_dir.join("lists-update-last-success"), 64)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
-    let attempt = read_regular_file(&config.state_dir.join("lists-update-last-attempt"), 128)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| {
-            let mut fields = text.split_ascii_whitespace();
-            let epoch = fields.next()?.parse::<u64>().ok()?;
-            let _day = fields.next()?;
-            let failures = fields.next()?.parse::<u32>().ok()?;
-            Some((epoch, failures))
-        });
-    json!({
-        "ru_cidr_ready": directory.join("ru-cidr.txt").is_file(),
-        "ru_cidr_lines": ru.get("lines").and_then(Value::as_u64).unwrap_or(0),
-        "ru_cidr_fetched_at": ru.get("fetched_at").and_then(Value::as_u64).unwrap_or(0),
-        "last_success": last_success,
-        "last_attempt": attempt.map_or(0, |(epoch, _)| epoch),
-        "failures": attempt.map_or(0, |(_, failures)| failures),
     })
 }
 

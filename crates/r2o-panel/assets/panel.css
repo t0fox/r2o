@@ -809,18 +809,7 @@ main { min-width: 0; }
   display: grid; grid-template-columns: minmax(11rem, .78fr) minmax(0, 2.22fr); gap: 20px;
   margin-block: 14px; padding: 14px 16px; background: var(--surface-deep);
 }
-.overview-lists {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  margin-block: 14px; padding: 14px 16px; background: var(--surface-deep);
-}
-.overview-lists-copy { min-inline-size: 0; }
-.overview-lists-copy h2 { margin-block: 2px 0; font-size: .95rem; line-height: 1.4; }
-.overview-lists-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
-.overview-lists-actions .btn { flex: none; }
-.overview-lists .meta-sync { flex: 0 1 14rem; }
-@media (max-width: 560px) {
-  .overview-lists { align-items: flex-start; flex-direction: column; }
-}
+.overview-lists{margin-block:14px}
 .memory-summary { min-inline-size: 0; padding-inline-end: 18px; border-inline-end: 1px solid var(--line-soft); }
 .memory-summary-link { display: block; border-radius: 7px; color: var(--ink); text-decoration: none; }
 .memory-summary-link:hover .memory-head h2, .memory-summary-link:focus-visible .memory-head h2 { color: var(--acc); }

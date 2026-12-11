@@ -2224,38 +2224,18 @@
   };
 
   App.prototype.renderLists = function (m) {
-    var self = this, button = this.$("lists-refresh");
-    if (!button) return;
-    var snapshot = m ? m.snap : {}, lists = snapshot.lists || {};
-    var available = snapshot.controls_enabled === true && !this.failed;
-    var busy = !!this.pending || snapshot.control_state === "running";
+    var self = this, b = this.$("lists-refresh");
+    if (!b) return;
+    var s = m ? m.snap : {}, on = s.controls_enabled === true && !this.failed;
     if (!this.listsBound) {
       this.listsBound = true;
-      button.addEventListener("click", function () { self.act("lists-refresh"); });
+      b.addEventListener("click", function () { self.act("lists-refresh"); });
     }
-    var refreshing = this.pending === "lists-refresh"
-      || (snapshot.control_state === "running" && this.lastAction === "Обновление базы IP");
-    button.disabled = !available || busy;
-    var sync = this.$("lists-refresh-sync");
-    if (sync) sync.hidden = !refreshing;
-    var syncState = this.$("lists-refresh-sync-state");
-    if (syncState && refreshing) syncState.textContent = "Обновляем базу IP…";
-    var lines = num(lists.ru_cidr_lines);
-    var fetched = num(lists.ru_cidr_fetched_at);
-    var day = str(lists.last_success);
-    var dayLabel = day.length === 8
-      ? day.slice(6, 8) + "." + day.slice(4, 6) + "." + day.slice(0, 4)
-      : day;
-    var text;
-    if (this.failed) text = "Нет связи с панелью";
-    else if (!available) text = "Управление недоступно";
-    else if (refreshing) text = "Обновляем базу IP…";
-    else if (lines > 0) text = "Российские сети: " + lines + " диапазонов"
-      + (fetched ? " · обновлено " + new Date(fetched * 1000).toLocaleDateString() : "");
-    else if (dayLabel) text = "Последнее обновление: " + dayLabel;
-    else text = "База ещё не загружена";
-    var state = this.$("lists-refresh-state");
-    if (state.textContent !== text) state.textContent = text;
+    var r = this.pending === "lists-refresh"
+      || (s.control_state === "running" && this.lastAction === "Обновление базы IP");
+    b.disabled = !on || !!this.pending || s.control_state === "running";
+    var p = this.$("lists-refresh-spinner");
+    if (p) p.hidden = !r;
   };
 
   var ENDPOINTS = {
