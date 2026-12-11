@@ -436,6 +436,9 @@ jobs:
       - name: Установить системные инструменты ABI
         run: |
           set -euo pipefail
+          # packages.microsoft.com периодически отдаёт 403 и валит apt-get update.
+          # Для сборки ABI этот репозиторий не нужен.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f -name '*microsoft*' -delete
           read -r -a packages <<< "$PACKAGES"
           if [ -n "$APT_CACHE_KEY" ]; then
             sh scripts/ci-apt-cache.sh prepare "$RUNNER_TEMP/r2o-apt-archives" /tmp/r2o-apt-archives-partial
