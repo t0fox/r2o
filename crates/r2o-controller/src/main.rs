@@ -5770,26 +5770,32 @@ fn r2o_quic_discovery_probe_path(
 fn r2o_quic_catalog_candidates(
     catalog: &Catalog,
     host: &str,
-    family: u8,
-    port: u16,
+    server: std::net::SocketAddr,
 ) -> Vec<r2o_controller::quic_replay::R2oQuicDiscoveryCandidate> {
     use r2o_controller::quic_replay::{R2oQuicCandidateKind, R2oQuicDiscoveryCandidate};
     let Ok(host) = r2o_controller::domain::normalize(host) else {
         return Vec::new();
     };
+    let family = if server.is_ipv4() { 4 } else { 6 };
+    let port = server.port();
+    let server_ip = server.ip().to_string();
     let mut out = Vec::new();
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
+            let name_matches = binding.kind == "name"
+                && r2o_controller::domain::normalize(&binding.target)
+                    .is_ok_and(|name| name == host);
+            let address_matches = binding.kind == "addr"
+                && binding.target == server_ip
+                && (binding.port == 0 || binding.port == port);
             if !binding.enabled
                 || binding.level < 3
                 || binding.recheck_since.is_some()
-                || binding.kind != "name"
+                || !(name_matches || address_matches)
                 || binding.transport != 17
                 || !(binding.family == 0 || binding.family == family)
                 || (binding.port != 0 && binding.port != port)
                 || !(binding.shape == 0 || binding.shape == SHAPE_QUIC)
-                || !r2o_controller::domain::normalize(&binding.target)
-                    .is_ok_and(|name| name == host)
             {
                 continue;
             }
@@ -34742,8 +34748,7 @@ impl ControlClient {
                                             r2o_quic_catalog_candidates(
                                                 catalog,
                                                 host,
-                                                pending_family,
-                                                pending.server.port(),
+                                                pending.server,
                                             )
                                         })
                                     });
@@ -54179,7 +54184,11 @@ mod tests {
             }],
             ..BoxRecord::default()
         });
-        let candidates = super::r2o_quic_catalog_candidates(&catalog, "video.example", 4, 443);
+        let candidates = super::r2o_quic_catalog_candidates(
+            &catalog,
+            "video.example",
+            "192.0.2.10:443".parse().unwrap(),
+        );
         assert_eq!(candidates.len(), 1);
         assert!(
             candidates[0]
