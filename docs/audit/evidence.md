@@ -4431,6 +4431,19 @@ YouTube-only и ручная проверка показывают, что хо�
 YouTube не сломан. Разница относится к порядку/внешнему окну, а не
 к P0-4.
 
+**Повторная чистая серия p04f.** YouTube home 3/3, YouTube video 2/3
+(в успешных первый кадр и +12 с), Discord UI 2/3, x.com 1/3,
+Rutracker 2/3, Rutor.info 3/3, Rutor.is 3/3, LinkedIn 2/3,
+NNM-Club 2/3, DPI-CHECKER 3/3, Instagram 3/3, Facebook 2/3,
+ntc.party 0/3. Серия принята по YouTube video (2/3).
+
+**После перезапуска R2O в том же окне.** YouTube home прошёл,
+YouTube video — нет; отдельный YouTube-only сразу после перезапуска
+дал 0/3, а прямой `curl https://www.youtube.com/` с ПК вернул reset
+за 19 с, `googlevideo` — timeout 20 с. Это внешний отказ YouTube в
+момент проверки, а не результат p04f. Более ранний post-restart
+YouTube-only в этом же цикле дал 3/3.
+
 <a id="ev-cls-26"></a>
 
 ### CLS-26 · Матрица и реальный браузер
