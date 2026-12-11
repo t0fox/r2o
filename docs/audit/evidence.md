@@ -4458,8 +4458,11 @@ datapath 1 853 112 байт, SHA-256
 2,74 с, Discord 200 за 3,21 с; в журнале контроллера базовый вопрос
 QUIC 3/3, прямой HTTP/3 data-stage проходит, план не устанавливается.
 Сценарий «Initial отвечает, рукопожатие не завершается» в поле не
-воспроизведён. MIPSEL локально не собирается: у windows-gnu toolchain нет
-prebuilt-цели; сборку проверяет ABI-job CI.
+воспроизведён. Локальный mipsel-таргет недоступен в windows-gnu toolchain;
+CI run `48866099157` (attempt 2): `mipsel`, `mipsel-openwrt-musl`,
+`aarch64-openwrt-musl` и остальные ABI — success, `rust-workspace` и
+`check` — success. Первый attempt упал только на Docker registry timeout
+при pull `debian:trixie-slim`; повтор прошёл.
 
 **Ограничение.** Новая ветка и форма многодатаграммного Initial требуют
 полевой приёмки на Safari/IPv6. Специфичное для D2K исключение из отсрочки
