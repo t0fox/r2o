@@ -18,6 +18,7 @@ fn route(
         transport,
         domain: domain.map(str::to_string),
         selected_ip: ip.map(|text| text.parse::<IpAddr>().unwrap()),
+        telegram_dst: None,
         state,
         failed_stage,
         http_status,
