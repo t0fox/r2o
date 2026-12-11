@@ -5436,8 +5436,10 @@ fn r2o_store_confirmed_verified_by(
     } else {
         "name"
     };
-    for box_record in &mut catalog.boxes {
-        for binding in &mut box_record.bindings {
+    let mut remove = Vec::new();
+    for (box_index, box_record) in catalog.boxes.iter_mut().enumerate() {
+        let generic_box = box_record.fingerprint.signals.is_empty();
+        for (binding_index, binding) in box_record.bindings.iter_mut().enumerate() {
             if binding.target != target.host
                 || binding.plan_id != plan_id
                 || binding.kind != kind
@@ -5451,9 +5453,20 @@ fn r2o_store_confirmed_verified_by(
             {
                 continue;
             }
+            // Replay handshake не доказывает приложение. В безымянной
+            // коробке одного такого подтверждения недостаточно, чтобы
+            // оставлять здоровый домен в обходе.
+            if generic_box && verified_by == R2O_VERBY_REPLAY_HANDSHAKE && binding.successes < 2 {
+                remove.push((box_index, binding_index));
+                continue;
+            }
             binding.verified_by = verified_by;
         }
     }
+    for (box_index, binding_index) in remove.into_iter().rev() {
+        catalog.boxes[box_index].bindings.remove(binding_index);
+    }
+    catalog.prune_empty_boxes();
 }
 
 /// C `budget_cut_reject` (`sched.c:9397-9434`): привязка плана, оборванного
@@ -55929,6 +55942,68 @@ mod tests {
             assert_eq!(frame.body[0], family);
             assert_eq!(frame.body[17], r2o_core::control::SHAPE_MODERN_TS);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_handshake_removes_only_weak_generic_binding() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Signal};
+
+        let target = DiscoveryTarget {
+            host: "healthy.example".into(),
+            endpoint: "198.51.100.83:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: r2o_core::control::TCP_PROFILE_TS,
+        };
+        let binding = Binding {
+            kind: "name".into(),
+            target: target.host.clone(),
+            plan_id: "plan".into(),
+            successes: 1,
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            ..Binding::default()
+        };
+        let mut generic = Catalog {
+            boxes: vec![BoxRecord {
+                bindings: vec![binding.clone()],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        super::r2o_store_confirmed_verified_by(
+            &mut generic,
+            &target,
+            "plan",
+            super::R2O_VERBY_REPLAY_HANDSHAKE,
+        );
+        assert!(generic.boxes.is_empty());
+
+        let mut fingerprinted = BoxRecord {
+            bindings: vec![binding],
+            ..BoxRecord::default()
+        };
+        fingerprinted.fingerprint.signals.push(Signal {
+            kind: "rst".into(),
+            ..Signal::default()
+        });
+        let mut catalog = Catalog {
+            boxes: vec![fingerprinted],
+            ..Catalog::default()
+        };
+        super::r2o_store_confirmed_verified_by(
+            &mut catalog,
+            &target,
+            "plan",
+            super::R2O_VERBY_REPLAY_HANDSHAKE,
+        );
+        assert_eq!(catalog.boxes[0].bindings.len(), 1);
+        assert_eq!(
+            catalog.boxes[0].bindings[0].verified_by,
+            super::R2O_VERBY_REPLAY_HANDSHAKE
+        );
     }
 
     #[cfg(unix)]

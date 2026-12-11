@@ -727,6 +727,8 @@ impl Catalog {
             state.restore()?;
         }
         catalog.prune_unavailable_domain_groups();
+        catalog.prune_weak_generic_bindings();
+        catalog.prune_empty_boxes();
         Ok(catalog)
     }
 
@@ -1011,6 +1013,49 @@ impl Catalog {
                         && plan.proto == proto
                 })
             })
+        });
+    }
+
+    /// Replay handshake не доказывает приложение. В безымянной коробке
+    /// одиночное такое подтверждение не должно закреплять здоровый домен
+    /// в обходе; при загрузке такие привязки удаляются.
+    fn prune_weak_generic_bindings(&mut self) {
+        for box_record in &mut self.boxes {
+            if !box_record.fingerprint.signals.is_empty() {
+                continue;
+            }
+            box_record
+                .bindings
+                .retain(|binding| !(binding.verified_by == 6 && binding.successes < 2));
+        }
+    }
+
+    /// Удалить коробки, которые не дают ни одной цели: нет привязок и
+    /// примет, а планы не используются доменными наблюдениями/группами.
+    pub fn prune_empty_boxes(&mut self) {
+        let Self {
+            boxes,
+            domain_state,
+            ..
+        } = self;
+        let referenced: HashSet<&str> = domain_state
+            .as_ref()
+            .map(|state| {
+                state
+                    .observations
+                    .iter()
+                    .map(|observation| observation.plan_id.as_str())
+                    .chain(state.groups.iter().map(|group| group.plan_id.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        boxes.retain(|box_record| {
+            !box_record.bindings.is_empty()
+                || !box_record.fingerprint.signals.is_empty()
+                || box_record
+                    .plans
+                    .iter()
+                    .any(|plan| referenced.contains(plan.id.as_str()))
         });
     }
 
@@ -1859,6 +1904,96 @@ fn legacy_cluster_id_bridges_old_context_records_without_cross_subnet_leak() {
     };
     assert!(!current_target.fits(&neighbour));
     assert!(!neighbour.fits(&current_target));
+}
+
+#[cfg(test)]
+#[test]
+fn replay_only_generic_bindings_are_pruned_on_load() {
+    let binding = Binding {
+        kind: "name".into(),
+        target: "healthy.example.org".into(),
+        plan_id: "p".into(),
+        verified_by: 6,
+        successes: 1,
+        transport: 6,
+        family: 4,
+        shape: 1,
+        ..Binding::default()
+    };
+    let mut fingerprinted = BoxRecord {
+        id: "fingerprinted".into(),
+        created: 1,
+        updated: 1,
+        bindings: vec![binding.clone()],
+        ..BoxRecord::default()
+    };
+    fingerprinted.fingerprint.signals.push(Signal {
+        kind: "rst".into(),
+        ..Signal::default()
+    });
+    let catalog = Catalog {
+        boxes: vec![
+            BoxRecord {
+                id: "generic".into(),
+                created: 1,
+                updated: 1,
+                bindings: vec![binding],
+                ..BoxRecord::default()
+            },
+            fingerprinted,
+        ],
+        ..Catalog::default()
+    };
+    let encoded = catalog.to_json_at(1_700_000_000).unwrap();
+    let parsed = Catalog::parse(encoded.as_bytes()).unwrap();
+    assert_eq!(parsed.boxes.len(), 1);
+    assert_eq!(parsed.boxes[0].id, "fingerprinted");
+    assert_eq!(parsed.boxes[0].bindings.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn empty_generic_boxes_are_pruned_on_load() {
+    let plan = Plan {
+        id: "p".into(),
+        proto: "tls".into(),
+        text: "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n".into(),
+        added: 1,
+        successes: 1,
+        enabled: true,
+    };
+    let binding = Binding {
+        kind: "name".into(),
+        target: "kept.example.org".into(),
+        plan_id: "p".into(),
+        transport: 6,
+        family: 4,
+        shape: 1,
+        ..Binding::default()
+    };
+    let catalog = Catalog {
+        boxes: vec![
+            BoxRecord {
+                id: "empty".into(),
+                created: 1,
+                updated: 1,
+                plans: vec![plan],
+                ..BoxRecord::default()
+            },
+            BoxRecord {
+                id: "kept".into(),
+                created: 1,
+                updated: 1,
+                bindings: vec![binding],
+                ..BoxRecord::default()
+            },
+        ],
+        ..Catalog::default()
+    };
+    let encoded = catalog.to_json_at(1_700_000_000).unwrap();
+    let parsed = Catalog::parse(encoded.as_bytes()).unwrap();
+    assert_eq!(parsed.boxes.len(), 1);
+    assert_eq!(parsed.boxes[0].id, "kept");
 }
 
 #[cfg(test)]

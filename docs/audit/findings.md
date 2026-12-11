@@ -83,6 +83,8 @@ ACK-проба отправляет переданный ClientHello, а вет�
 
 Новая привязка всегда получает `level: 3` (`discovery.rs:1925-1941`). Подтверждение выходит по первому `Verified` (`main.rs:13680-13685`), а `r2o_confirm_discovery_outcome` принимает один полный `Application` (`main.rs:11832-11843`). Существующие `R2O_DISCOVERY_CANDIDATE_VERIFY_RETRIES` и `verified_by` не требуют второго независимого успеха. Для «через раз» и ложного 403 это слишком сильная уверенность; критерий — предварительный level 2 до второго успеха или клиентского подтверждения. [Подтверждение](../../crates/r2o-controller/src/main.rs#L11832) · [Привязка](../../crates/r2o-controller/src/discovery.rs#L1925) · [CLS-04](evidence.md#ev-cls-04)
 
+**Реализовано 11 декабря.** Новая probe-привязка создаётся с `level: 2`; второе подтверждение поднимает её до `level: 3`. `has_usable_binding`/`has_usable_profile_binding` не считают уровни 1/2 пригодными, поэтому предварительная привязка не подавляет поиск и не применяется как сильная. Клиентские и HTTP-подтверждения через `bind_confirmed` с `verified_by=6` остаются сильными. Все 88 `discovery::tests` прошли на aarch64, включая `provisional_binding_promotes_after_second_confirmation`. [CLS-24](evidence.md#ev-cls-24)
+
 <a id="disc-props-gate"></a>
 
 #### DISC-PROPS-GATE · Property-вопросы отключены при доступном raw
@@ -106,6 +108,7 @@ ACK-проба отправляет переданный ClientHello, а вет�
 | <a id="disc-binding-address"></a> **DISC-BINDING-ADDRESS** | Name-привязка не хранит IP/кластер; план применяется ко всем адресам имени. [CLS-14](evidence.md#ev-cls-14) | открыта |
 | <a id="disc-cluster-migration"></a> **DISC-CLUSTER-MIGRATION** | После `40b5904` старый `cluster_id` контекстной формы не пересчитывался при загрузке; группа могла потеряться на первом SYN. Добавлен `cluster_id_legacy` только для той же подсети и профиля. [CLS-19](evidence.md#ev-cls-19) | реализовано 11.12, проверено |
 | <a id="disc-catalog-copy"></a> **DISC-CATALOG-COPY** | Сохранение копирует `DomainState`, а `rebuild` копирует наблюдения ещё раз. Группы пересобираются по ссылкам без изменения формата: на aarch64 выделения −9 %, время записи −3…4 %, пик RSS без изменений. [CLS-20](evidence.md#ev-cls-20) | реализовано 11.12, проверено aarch64 |
+| <a id="disc-healthy-replay"></a> **DISC-HEALTHY-REPLAY** | Одиночный replay handshake в безымянной коробке закреплял здоровый домен в обходе. Такие привязки удаляются при загрузке и при повторном replay без второго подтверждения; домены не хардкодятся. [CLS-25](evidence.md#ev-cls-25) | реализовано 11.12, проверено |
 
 <a id="disc-generic"></a>
 

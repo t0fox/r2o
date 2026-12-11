@@ -197,40 +197,40 @@
       var parts = line.trim().split(/\s+/), op = parts[0], a = parts[1], b = parts[2];
       switch (op) {
         case "": case "r2o-plan": case "d2k-plan": case "id": case "proto": case "wire": case "input": case "payload": return "";
-        case "segment": return "Размер TCP-сегмента — " + a + " байт.";
-        case "settle": return "Время ожидания перед продолжением — " + planMicros(a) + ".";
-        case "pace": case "delay": return (op === "pace" ? "Пауза между отправками" : "Задержка отправки") + " — " + planMicros(a) + ".";
+        case "segment": return "Задаёт размер TCP-сегмента " + a + " байт: TLS-запись делится на части, которые фильтр трафика должен собрать заново, а не прочитать одной сигнатурой.";
+        case "settle": return "Пауза " + planMicros(a) + " перед продолжением: даёт стеку и фильтру трафика по-разному обработать уже отправленные сегменты.";
+        case "pace": case "delay": return (op === "pace" ? "Пауза между отправками" : "Задержка отправки") + " " + planMicros(a) + ": разносит сегменты по времени, чтобы фильтр трафика не склеил их в один поток.";
         case "split":
-          if (a === "sni_middle" && Number(b) === 0) return "Разделяет TLS-приветствие в середине имени сервера (SNI).";
-          return "Разделяет данные относительно " + (anchors[a] || a) + " со смещением " + b + " байт.";
+          if (a === "sni_middle" && Number(b) === 0) return "Делит TLS-приветствие в середине имени сервера (SNI): сигнатура фильтра трафика не помещается в один TCP-сегмент.";
+          return "Делит данные относительно " + (anchors[a] || a) + " со смещением " + b + " байт, чтобы сигнатура фильтра трафика пересекала границу сегментов.";
         case "payload-pad64": case "payload-pad":
           var fill = parts[3];
-          var padded = "Создаёт блок №" + a + " длиной " + b + " байт";
-          if (fill !== undefined) padded += ", заполнитель " + fill;
+          var padded = "Добавляет блок №" + a + " длиной " + b + " байт";
+          if (fill !== undefined) padded += " с заполнителем " + fill;
           if (parts[4]) padded += ", " + (op === "payload-pad64" ? "base64" : "hex") + "-префикс";
-          return padded + ".";
+          return padded + ": меняет длину и границы TLS-записи, чтобы обойти фильтр трафика по размеру или смещению.";
         case "seqovl":
-          return "Отправляет TCP-сегменты с перекрытием последовательности; полезная нагрузка №" + (parts[1] || "?").replace("payload=", "") + ".";
+          return "Перекрывает TCP-последовательность полезной нагрузкой №" + (parts[1] || "?").replace("payload=", "") + ": фильтр трафика и сервер могут собрать разные данные — классический desync.";
         case "fake":
           var fake = "Добавляет ложный сегмент из блока №" + (parts[1] || "?").replace("payload=", "");
           if (parts[3]) fake += ", повторов " + parts[3].replace("repeats=", "");
           if (parts[5] && place[parts[5]]) fake += ", " + place[parts[5]];
-          return fake + ".";
+          return fake + ": фильтр трафика может принять его за начало потока, а сервер отбросить.";
         case "poison":
           var flags = parts.slice(2).filter(function (value) { return value.indexOf("=") < 0; });
           var known = { badsum: "неверная контрольная сумма", tcpts: "сдвиг TCP timestamp", ipidzero: "нулевой IP ID", md5: "подмена MD5", tsup: "timestamp вверх" };
           var names = flags.map(function (value) { return known[value] || value; });
-          return "Профиль ложного пакета №" + a + (names.length ? ": " + names.join(", ") : "") + ".";
-        case "payload-slice": return "Берёт фрагмент блока №" + b + ": смещение " + parts[3] + ", длина " + parts[4] + ".";
-        case "oob": return "Добавляет внеполосные данные TCP.";
-        case "ipfrag": return "Разбивает IP-пакет на фрагменты.";
-        case "quicsplit": return "Разделяет начальные данные QUIC.";
-        case "quicdeny": return "Блокирует попытку соединения по QUIC.";
-        case "udplen": return "Меняет длину UDP-пакета.";
-        case "guard": if (a === "rst_alien") return "Включает защиту от посторонних пакетов сброса TCP."; break;
+          return "Портит служебные поля ложного пакета №" + a + (names.length ? ": " + names.join(", ") : "") + ", чтобы фильтр трафика отбросил его иначе, чем сервер.";
+        case "payload-slice": return "Берёт фрагмент блока №" + b + ": смещение " + parts[3] + ", длина " + parts[4] + " — для несимметричной пересборки.";
+        case "oob": return "Добавляет внеполосные данные TCP: часть стека может их проигнорировать, а фильтр трафика — учесть.";
+        case "ipfrag": return "Разбивает IP-пакет на фрагменты: фильтр трафика должен собрать их заново, иначе сигнатура не совпадёт.";
+        case "quicsplit": return "Делит начальные данные QUIC между пакетами, чтобы сигнатура не читалась целиком.";
+        case "quicdeny": return "Блокирует попытку соединения по QUIC, чтобы клиент перешёл на TCP.";
+        case "udplen": return "Меняет длину UDP-пакета, чтобы сбить разбор длины у фильтра трафика.";
+        case "guard": if (a === "rst_alien") return "Включает защиту от посторонних пакетов сброса TCP: отбрасывает RST, не принадлежащие потоку."; break;
         case "scope": return "Ограничивает план точным адресом и именем из строки scope.";
         case "order":
-          if (a === "forward" || a === "reverse") return "Отправляет сегменты в " + (a === "forward" ? "прямом" : "обратном") + " порядке.";
+          if (a === "forward" || a === "reverse") return "Отправляет сегменты в " + (a === "forward" ? "прямом" : "обратном") + " порядке: сервер собирает поток, а фильтр трафика видит другой порядок.";
           if (a) return "Отправляет сегменты в порядке " + a + ".";
           break;
       }
@@ -244,7 +244,9 @@
     var panel = el(doc, "div", "plan-explanation");
     var steps = el(doc, "ul");
     lines.forEach(function (line) { steps.appendChild(el(doc, "li", "", line)); });
-    add(panel, el(doc, "strong", "", "Как работает план"), steps);
+    add(panel, el(doc, "strong", "", "Как работает план"));
+    add(panel, el(doc, "p", "plan-note", "Фильтр трафика — промежуточная система, которая анализирует соединения и может их блокировать."));
+    add(panel, steps);
     return panel;
   }
 

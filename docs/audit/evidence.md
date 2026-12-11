@@ -3833,6 +3833,17 @@ TLS-алерт/`FLOW_UNFIT` может позднее отозвать её
 level 2/предварительно после первого, level 3 после второго 200.
 Фактически: level 3 после первого.
 
+**Реализация 11 декабря.** Новая probe-привязка создаётся с `level: 2`
+и `successes: 1`; при повторном подтверждении `successes` растёт и
+при `>= 2` привязка становится `level: 3`. `has_usable_binding` и
+`has_usable_profile_binding` больше не считают уровни 1/2 пригодными,
+поэтому предварительная привязка не подавляет повторный поиск и не
+применяется как сильная. Клиентские/HTTP-подтверждения, приходящие
+через `bind_confirmed` с `verified_by=6`, по-прежнему создаются
+сильными. Тесты `discovery::tests` — 88 passed, 1 ignored; новые
+`provisional_binding_promotes_after_second_confirmation` и
+обновлённые проверки `has_usable_binding` прошли на aarch64.
+
 <a id="ev-cls-05"></a>
 
 ### CLS-05 · Property-вопросы не задаются при доступном raw
@@ -4360,6 +4371,74 @@ Rutor. По правилу «при ухудшении откатывай» из
 datapath `37bab496…8a4355`). Находка остаётся открытой: нужен
 признак, который не задевает name-specific ответы и не ухудшает
 LinkedIn/Facebook/Discord.
+
+<a id="ev-cls-24"></a>
+
+### CLS-24 · Предварительная привязка: сборка и проверки
+
+Связано с [DISC-SINGLE-PROOF](findings.md#disc-single-proof).
+
+**Сборка.** `r2o-20261211-p04e`: controller 9 036 920 байт,
+SHA-256 `74a56b08412fc46adc064b089db4bd558e71a15a55150623d177f2c0da1b6e8c`;
+datapath после strip 1 853 288 байт, SHA-256
+`b7942d472517d914e01473f37cbc26149eb053f245a2b9cdaf95813cd3a6c725`.
+Резервная копия — `E:\r2o-work\router-backup\audit-20261211-114716`.
+
+**Тесты.** `discovery::tests` — 89 passed, 1 ignored;
+`catalog::empty_generic_boxes_are_pruned_on_load` — ok;
+`catalog::replay_only_generic_bindings_are_pruned_on_load` — ok;
+`tests::replay_handshake_removes_only_weak_generic_binding` — ok.
+Новая probe-привязка получает level 2, клиентский вход (`input=1`)
+или `verified_by=2` — сразу level 3; повторное подтверждение
+поднимает level 2 до 3. `has_usable_binding` не считает уровни 1/2
+пригодными.
+
+**Матрица.** Три прогона P0-4 дали смешанный результат; одновременно
+с ними ручная проверка пользователя открыла все сайты матрицы.
+Причина расхождения — headless-браузер с `--disable-quic` и
+Headless-UA: сайты, которые в обычном браузере идут по QUIC,
+в матрице падали в 30-секундные тайм-ауты. Матрица P0-4 не
+используется как доказательство регрессии; см. [CLS-26](#ev-cls-26).
+
+<a id="ev-cls-26"></a>
+
+### CLS-26 · Матрица и реальный браузер
+
+Исходная матрица запускалась в headless Edge с `--disable-quic` и
+Headless-User-Agent. Один прогон с обычным desktop-UA и включённым
+QUIC открыл YouTube home, Discord UI, x.com, Rutracker, Rutor.info,
+Rutor.is, LinkedIn и NNM-Club; headless-вариант в те же минуты давал
+на них тайм-ауты. Поэтому clean-headless матрица остаётся стрессом
+TCP-пути, но не единственным критерием работоспособности. Для
+приёмки нужно использовать desktop-UA и QUIC (или ручную проверку),
+а `--disable-quic` оставить отдельным диагностическим режимом.
+
+<a id="ev-cls-25"></a>
+
+### CLS-25 · Здоровый домен в безымянной коробке после replay handshake
+
+Связано с [DISC-HEALTHY-REPLAY](findings.md#disc-healthy-replay).
+
+**Наблюдение.** В каталоге роутера `funpay.com` появился в
+безымянной коробке с `level: 3`, `verified_by: 6`, `successes: 1`,
+хотя сайт открывается без обхода. Причина — одиночное подтверждение
+`R2O_VERBY_REPLAY_HANDSHAKE` (6): ServerHello под планом без
+прикладного ответа. Домен не хардкодится; правило общее для любой
+безымянной коробки.
+
+**Исправление.** `r2o_store_confirmed_verified_by` при replay
+handshake удаляет такую привязку из коробки без fingerprint, если
+`successes < 2`. `Catalog::parse` дополнительно очищает такие записи
+при загрузке. Второе подтверждение или клиентский/прикладной исход
+оставляют привязку. Тесты на aarch64:
+`catalog::replay_only_generic_bindings_are_pruned_on_load`,
+`tests::replay_handshake_removes_only_weak_generic_binding` — ok;
+`discovery::tests` — 89 passed, 1 ignored.
+
+**Ограничение.** Клиентский вход (`R2O_INPUT_CLIENT`) и
+`verified_by=2` по-прежнему создают сильную привязку; отдельное
+доказательство «прямой путь работает» для таких случаев остаётся
+открытым.
 
 <a id="ev-sources"></a>
 

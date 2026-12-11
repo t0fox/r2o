@@ -1599,6 +1599,7 @@ fn has_usable_binding_with_input(
             // если при её сохранении TCP-профиль ещё не записывался.
             let legacy_remeasure = input == Some(2) && binding_matches_tcp_profile(binding, 0);
             if !binding.enabled
+                || matches!(binding.level, 1 | 2)
                 || binding.recheck_since.is_some()
                 || binding.kind != target.binding_kind()
                 || binding.target != target.host
@@ -1901,6 +1902,11 @@ pub fn bind_confirmed(
             && crate::catalog::binding_shape_fits(binding.shape, shape)
     }) {
         saved.successes = saved.successes.saturating_add(1);
+        // Новая привязка начинается с level 2 и становится сильной
+        // только после второго независимого подтверждения.
+        if saved.level < 3 && saved.successes >= 2 {
+            saved.level = 3;
+        }
         saved.confirmed = at;
         saved.recheck_since = None;
         saved.recheck_mono = None;
@@ -1926,7 +1932,13 @@ pub fn bind_confirmed(
         kind: kind.to_owned(),
         target: target.to_owned(),
         plan_id: plan_id.to_owned(),
-        level: 3,
+        // `R2O_VERBY_CLIENT` = 2; replay-handshake (6) не даёт
+        // прикладного подтверждения и остаётся предварительным.
+        level: if input == R2O_INPUT_CLIENT || verified_by == 2 {
+            3
+        } else {
+            2
+        },
         confirmed: at,
         successes: 1,
         enabled: true,
@@ -2982,6 +2994,15 @@ mod tests {
         assert_eq!(binding.port, 8443);
         assert_eq!(binding.tcp_profile, target.tcp_profile);
         assert!(catalog.domain_state.is_none());
+        assert!(!super::has_usable_binding(&catalog, &target));
+        assert!(!super::has_covering_binding(&catalog, &target));
+        super::add_measured_binding(
+            &mut catalog,
+            &target,
+            "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +1\n",
+            101,
+        )
+        .unwrap();
         assert!(super::has_usable_binding(&catalog, &target));
         assert!(super::has_covering_binding(&catalog, &target));
 
@@ -3059,10 +3080,19 @@ mod tests {
             tcp_profile: r2o_core::control::TCP_PROFILE_TS,
         };
         let mut catalog = crate::catalog::Catalog::default();
-        let plan_id = super::add_measured_binding(
+        super::add_measured_binding(
             &mut catalog, &target,
             "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +1\n",
             100,
+        ).unwrap();
+        assert_eq!(
+            super::own_first_bound_plan_id(&catalog, &target, SHAPE_MODERN),
+            None
+        );
+        let plan_id = super::add_measured_binding(
+            &mut catalog, &target,
+            "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit payload_start +1\n",
+            101,
         ).unwrap();
         assert_eq!(
             super::own_first_bound_plan_id(&catalog, &target, SHAPE_MODERN),
@@ -4251,6 +4281,7 @@ mod tests {
             100,
         )
         .unwrap();
+        catalog.boxes[0].bindings[0].level = 3;
 
         assert!(super::has_usable_binding(&catalog, &target));
         assert!(super::has_usable_profile_binding(&catalog, &target));
@@ -4277,6 +4308,7 @@ mod tests {
             100,
         )
         .unwrap();
+        catalog.boxes[0].bindings[0].level = 3;
 
         assert!(super::has_usable_profile_binding(&catalog, &target));
         target.tcp_profile = TCP_PROFILE_NO_TS;
@@ -4309,17 +4341,78 @@ mod tests {
             &target,
             "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n",
             100,
-            1,
+            2,
             None,
         )
         .unwrap();
 
         assert!(!plan_id.is_empty());
+        {
+            let binding = &catalog.boxes[0].bindings[0];
+            assert_eq!(binding.target, "gateway.discord.gg");
+            assert_eq!(binding.shape, SHAPE_ECH_TCP);
+            assert_eq!(binding.input, 2);
+            assert_eq!(binding.successes, 1);
+            assert_eq!(binding.level, 2);
+        }
+        assert!(!super::has_usable_binding(&catalog, &target));
+
+        super::add_measured_binding_with_fingerprint(
+            &mut catalog,
+            &target,
+            "r2o-plan 1 11\nid 00000000000000000000000000000000\nproto tcp tls\nsplit sni_middle +0\n",
+            101,
+            2,
+            None,
+        )
+        .unwrap();
         let binding = &catalog.boxes[0].bindings[0];
-        assert_eq!(binding.target, "gateway.discord.gg");
-        assert_eq!(binding.shape, SHAPE_ECH_TCP);
-        assert_eq!(binding.input, 1);
+        assert_eq!(binding.successes, 2);
         assert_eq!(binding.level, 3);
+        assert!(super::has_usable_binding(&catalog, &target));
+    }
+
+    #[test]
+    fn provisional_binding_promotes_after_second_confirmation() {
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "provisional.example.org".into(),
+            endpoint: "198.51.100.81:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let plan_a = "r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n";
+        let mut catalog = crate::catalog::Catalog::default();
+        super::add_measured_binding_with_fingerprint(&mut catalog, &target, plan_a, 100, 2, None)
+            .unwrap();
+        assert_eq!(catalog.boxes[0].bindings[0].level, 2);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 1);
+        super::add_measured_binding_with_fingerprint(&mut catalog, &target, plan_a, 101, 2, None)
+            .unwrap();
+        assert_eq!(catalog.boxes[0].bindings[0].level, 3);
+        assert_eq!(catalog.boxes[0].bindings[0].successes, 2);
+    }
+
+    #[test]
+    fn client_input_binding_is_strong_immediately() {
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "client.example.org".into(),
+            endpoint: "198.51.100.82:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let mut catalog = crate::catalog::Catalog::default();
+        super::add_measured_binding_with_fingerprint(
+            &mut catalog,
+            &target,
+            "r2o-plan 1 11\nid 33333333333333333333333333333333\nproto tcp tls\nsplit sni_middle +0\n",
+            100,
+            super::R2O_INPUT_CLIENT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(catalog.boxes[0].bindings[0].level, 3);
         assert!(super::has_usable_binding(&catalog, &target));
     }
 
@@ -4798,7 +4891,7 @@ mod tests {
         assert_eq!(catalog.boxes.len(), 2);
         assert_eq!(catalog.boxes[0].bindings[0].successes, 9);
         assert_eq!(catalog.boxes[1].bindings[0].successes, 1);
-        assert_eq!(catalog.boxes[1].bindings[0].level, 3);
+        assert_eq!(catalog.boxes[1].bindings[0].level, 2);
     }
 
     #[test]
