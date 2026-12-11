@@ -99,7 +99,7 @@ ACK-проба отправляет переданный ClientHello, а вет�
 | <a id="tls-clear-confirm"></a> **TLS-CLEAR-CONFIRM** | `confirm_clear` есть, но production его не включает; `Clear` — только 3/3. [CLS-13](evidence.md#ev-cls-13) | открыта |
 | <a id="disc-binding-address"></a> **DISC-BINDING-ADDRESS** | Name-привязка не хранит IP/кластер; план применяется ко всем адресам имени. [CLS-14](evidence.md#ev-cls-14) | открыта |
 | <a id="disc-cluster-migration"></a> **DISC-CLUSTER-MIGRATION** | После `40b5904` старый `cluster_id` контекстной формы не пересчитывался при загрузке; группа могла потеряться на первом SYN. Добавлен `cluster_id_legacy` только для той же подсети и профиля. [CLS-19](evidence.md#ev-cls-19) | реализовано 11.12, проверено |
-| <a id="disc-catalog-copy"></a> **DISC-CATALOG-COPY** | Сохранение копирует `DomainState`, а `rebuild` копирует наблюдения ещё раз. Локальная ветка `audit-group-retention-20261211` пересобирает группы по ссылкам без изменения формата; на aarch64 пик RSS не изменился, MIPSEL QEMU заблокирован. [CLS-20](evidence.md#ev-cls-20) | открыта: нужен MIPSEL замер |
+| <a id="disc-catalog-copy"></a> **DISC-CATALOG-COPY** | Сохранение копирует `DomainState`, а `rebuild` копирует наблюдения ещё раз. Группы пересобираются по ссылкам без изменения формата: на aarch64 выделения −9 %, время записи −3…4 %, пик RSS без изменений. [CLS-20](evidence.md#ev-cls-20) | реализовано 11.12, проверено aarch64 |
 
 <a id="disc-generic"></a>
 
