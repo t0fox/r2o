@@ -1474,7 +1474,9 @@ pub fn revoke_http_search_binding(
                 && binding.kind == "name"
                 && binding.target == host
                 && binding.plan_id.eq_ignore_ascii_case(&plan_id)
-                && binding.level >= 3
+                // Предварительная HTTP-привязка уровня 2 тоже принадлежит
+                // этому поиску и должна отзываться.
+                && binding.level >= 2
                 && binding.transport == 6
                 && binding.family == target.family
                 && binding.shape == SHAPE_HTTP
