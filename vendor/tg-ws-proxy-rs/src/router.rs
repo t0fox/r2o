@@ -43,11 +43,24 @@ pub trait TcpObserver: Send + Sync {
     fn download(&self, bytes: usize);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeEnd {
+    ClientClosed,
+    ClientReadError,
+    ClientWriteError,
+    UpstreamClosed,
+    UpstreamReadError,
+    UpstreamSendError,
+    Stalled,
+    TaskFailed,
+}
+
 pub trait WsObserver: Send + Sync {
-    fn start(&self, proto: ProtoTag);
+    fn start(&self, proto: ProtoTag, original_init: Option<&[u8; 64]>);
     fn upload(&self, bytes: usize);
-    fn download(&self, plaintext: &[u8]);
-    fn upstream_closed(&self);
+    fn download(&self, payload: &[u8]);
+    fn client_write_resumed(&self);
+    fn finished(&self, reason: BridgeEnd);
     fn wait_for_stall(&self) -> BoxFuture<'_, ()>;
 }
 

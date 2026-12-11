@@ -52,6 +52,7 @@ use crate::inbound::mtproto::MtProto;
 use crate::inbound::{self, CLIENT_READ_BUF_SIZE, ClientReader, ClientWriter, Session};
 use crate::outbound::OutboundConnector;
 use crate::pool::{CfTarget, CfTier, WsPool};
+use crate::router::BridgeEnd;
 use crate::runtime::{AbortOnDrop, Runtime};
 use crate::splitter::MsgSplitter;
 use crate::ws_client::{
@@ -534,6 +535,31 @@ async fn select_bridge(
     #[cfg(target_os = "linux")]
     let upstream = if let Some(bytes) = header {
         match upstream {
+            Upstream::RouterWs {
+                ws,
+                framing: WsFraming::Tunnel,
+                observer,
+            } if header_len == 64 => {
+                let relay_init = bytes[..64].try_into().expect("checked transport header");
+                if bytes.len() > header_len {
+                    session.reader.replay(bytes, header_len);
+                }
+                return Some(Box::pin(bridge_ws(
+                    session.reader,
+                    session.writer,
+                    WsBridgeParams {
+                        label,
+                        ws,
+                        framing: WsFraming::Tunnel,
+                        relay_init,
+                        ciphers: None,
+                        proto: transport.proto,
+                        dc: dc_id,
+                        is_media,
+                        observer: Some(observer),
+                    },
+                )));
+            }
             Upstream::TransparentTcp(destination) => {
                 session.reader.replay(bytes, 0);
                 return Some(Box::pin(crate::transparent::relay::dial_and_relay(
@@ -681,7 +707,7 @@ fn bridge_selected(
                 ws,
                 framing,
                 relay_init,
-                ciphers,
+                ciphers: Some(ciphers),
                 proto,
                 dc,
                 is_media,
@@ -753,7 +779,7 @@ fn bridge_selected(
                 ws,
                 framing,
                 relay_init,
-                ciphers,
+                ciphers: Some(ciphers),
                 proto,
                 dc,
                 is_media,
@@ -1693,7 +1719,8 @@ struct WsBridgeParams {
     ws: TgWsStream,
     framing: WsFraming,
     relay_init: [u8; 64],
-    ciphers: BridgeCiphers,
+    // A REDIRECT Worker tunnel carries the original obfuscated stream.
+    ciphers: Option<BridgeCiphers>,
     proto: ProtoTag,
     dc: u32,
     is_media: bool,
@@ -1713,20 +1740,14 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
         observer,
     } = params;
     if let Some(observer) = &observer {
-        observer.start(proto);
+        observer.start(proto, ciphers.is_none().then_some(&relay_init));
     }
-
-    let BridgeCiphers {
-        mut clt_dec,
-        mut clt_enc,
-        mut tg_enc,
-        mut tg_dec,
-    } = ciphers;
+    let (mut upload_ciphers, mut download_ciphers) = match ciphers {
+        Some(c) => (Some((c.clt_dec, c.tg_enc)), Some((c.tg_dec, c.clt_enc))),
+        None => (None, None),
+    };
     let mut splitter = (framing == WsFraming::Packets).then(|| MsgSplitter::new(proto));
-
-    // Split the WebSocket stream into sink (send) and source (recv).
     let (mut ws_sink, mut ws_source) = ws.split();
-
     let start = Instant::now();
     let bytes_up = Arc::new(StdMutex::new(0));
     let mut bytes_down = 0;
@@ -1735,131 +1756,136 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
         let observer = observer.clone();
         let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
         async move {
-            // Keep every sink operation in this direction so upload and download
-            // can be polled independently by `join_bridge`.
             if let Err(e) = ws_sink.send(Message::Binary(relay_init.to_vec())).await {
-                warn!("[{}] failed to send relay init: {}", label, e);
-                return;
+                warn!(%label, %e, "failed to send relay init");
+                return BridgeEnd::UpstreamSendError;
             }
-
             let mut reader = reader;
-            // Router clients usually send small requests, even on large downloads.
-            let initial_size = if observer.is_some() {
-                4096
-            } else {
-                CLIENT_READ_BUF_SIZE
-            };
-            let mut buf = vec![0u8; initial_size];
-
+            let mut buf = vec![
+                0u8;
+                if observer.is_some() {
+                    4096
+                } else {
+                    CLIENT_READ_BUF_SIZE
+                }
+            ];
             loop {
                 let n = match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => return BridgeEnd::ClientReadError,
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
-
-                // Packet framing needs the plaintext header. The splitter
-                // encrypts each consumed slice in stream order afterwards.
-                clt_dec.apply_keystream(chunk);
-
-                if let Some(observer) = &observer {
-                    observer.upload(n);
-                }
-                let sent = match splitter.as_mut() {
-                    // Split into MTProto packets and send as separate WS frames.
-                    Some(splitter) => {
-                        let mut sent = true;
-                        for part in splitter.split_and_encrypt(chunk, &mut tg_enc) {
-                            if ws_sink.send(Message::Binary(part)).await.is_err() {
-                                sent = false;
-                                break;
-                            }
-                        }
-                        sent
+                let packets = match (&mut upload_ciphers, &mut splitter) {
+                    (Some((client, upstream)), Some(splitter)) => {
+                        client.apply_keystream(chunk);
+                        Some(splitter.split_and_encrypt(chunk, upstream))
                     }
-                    // Tunnel: forward the read as one frame.  A client read is
-                    // bounded by `CLIENT_READ_BUF_SIZE`, far under Cloudflare's
-                    // 1 MiB message cap, so it needs no further chunking — and
-                    // no intermediate `Vec` of parts either.
-                    None => {
-                        tg_enc.apply_keystream(chunk);
-                        ws_sink.send(Message::Binary(chunk.to_vec())).await.is_ok()
+                    (Some((client, upstream)), None) => {
+                        client.apply_keystream(chunk);
+                        upstream.apply_keystream(chunk);
+                        None
                     }
+                    (None, _) => None,
                 };
-
-                if !sent {
-                    return;
+                let single = packets.is_none().then(|| chunk.to_vec());
+                for packet in packets.into_iter().flatten().chain(single) {
+                    let sent = packet.len();
+                    if let Some(observer) = &observer {
+                        observer.upload(sent);
+                    }
+                    if ws_sink.send(Message::Binary(packet)).await.is_err() {
+                        return BridgeEnd::UpstreamSendError;
+                    }
+                    bytes.add(sent);
                 }
-
-                bytes.add(n);
                 if n == buf.len() && n < CLIENT_READ_BUF_SIZE {
                     buf.resize(CLIENT_READ_BUF_SIZE, 0);
                 }
             }
-
-            // Flush any partial last packet.
-            for part in splitter
-                .as_mut()
-                .map(MsgSplitter::flush)
-                .unwrap_or_default()
-            {
-                let _ = ws_sink.send(Message::Binary(part)).await;
+            for packet in splitter.iter_mut().flat_map(MsgSplitter::flush) {
+                if ws_sink.send(Message::Binary(packet)).await.is_err() {
+                    return BridgeEnd::UpstreamSendError;
+                }
             }
-
-            // Close the WS sink so Telegram knows we are done and the download
-            // direction (ws_source) receives the close frame and terminates
-            // promptly instead of waiting indefinitely.
             let _ = ws_sink.close().await;
+            BridgeEnd::ClientClosed
         }
     });
 
     let download = async {
         let mut writer = writer;
-
+        let stalled = async {
+            match &observer {
+                Some(observer) => observer.wait_for_stall().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(stalled);
         loop {
-            // Use the source half of the split WS stream.
-            let data = match ws_source.next().await {
+            // While the client is backpressuring a write we cannot read the DC.
+            let message = tokio::select! {
+                message = ws_source.next() => message,
+                _ = &mut stalled => return BridgeEnd::Stalled,
+            };
+            let mut data = match message {
                 Some(Ok(Message::Binary(b))) => b,
                 Some(Ok(Message::Text(t))) => t.into_bytes(),
-                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-                _ => break,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(frame))) => {
+                    use tungstenite::protocol::frame::coding::CloseCode;
+                    return if frame
+                        .is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away))
+                    {
+                        BridgeEnd::UpstreamClosed
+                    } else {
+                        BridgeEnd::UpstreamReadError
+                    };
+                }
+                _ => return BridgeEnd::UpstreamReadError,
             };
-            let mut data = data;
-
-            // Decrypt from Telegram, then re-encrypt for client.
-            tg_dec.apply_keystream(&mut data);
+            if let Some((upstream, _)) = &mut download_ciphers {
+                upstream.apply_keystream(&mut data);
+            }
             if let Some(observer) = &observer {
                 observer.download(&data);
             }
-            clt_enc.apply_keystream(&mut data);
-
-            if writer.write_all(&data).await.is_err() {
-                break;
+            if let Some((_, client)) = &mut download_ciphers {
+                client.apply_keystream(&mut data);
             }
-
+            let write = writer.write_all(&data);
+            tokio::pin!(write);
+            let result = match futures_util::poll!(&mut write) {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => {
+                    let result = write.await;
+                    if result.is_ok()
+                        && let Some(observer) = &observer
+                    {
+                        observer.client_write_resumed();
+                    }
+                    result
+                }
+            };
+            if result.is_err() {
+                return BridgeEnd::ClientWriteError;
+            }
             bytes_down += data.len() as u64;
         }
     };
-
-    let closed_by = tokio::select! {
-        closed_by = join_bridge(upload, download) => closed_by,
-        _ = async {
-            if let Some(observer) = &observer {
-                observer.wait_for_stall().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => ClosedBy::Upstream,
-    };
-    if matches!(closed_by, ClosedBy::Upstream) {
-        if let Some(observer) = &observer {
-            observer.upstream_closed();
-        }
+    let reason = join_bridge(upload, download).await;
+    if let Some(observer) = observer {
+        observer.finished(reason);
     }
-    let bytes_up = *bytes_up.lock().unwrap();
-
     log_session_closed(
-        label, dc, is_media, "WS", closed_by, bytes_up, bytes_down, start,
+        label,
+        dc,
+        is_media,
+        "WS",
+        reason,
+        *bytes_up.lock().unwrap(),
+        bytes_down,
+        start,
     );
 }
 
@@ -2024,7 +2050,8 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
 
             loop {
                 let n = match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => return BridgeEnd::ClientClosed,
+                    Err(_) => return BridgeEnd::ClientReadError,
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
@@ -2037,7 +2064,7 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
                     rem_writer.write_all(chunk).await
                 };
                 if written.is_err() {
-                    break;
+                    return BridgeEnd::UpstreamSendError;
                 }
 
                 bytes.add(n);
@@ -2068,7 +2095,8 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
                 rem_reader.read(&mut buf).await
             };
             let n = match read {
-                Ok(0) | Err(_) => break,
+                Ok(0) => return BridgeEnd::UpstreamClosed,
+                Err(_) => return BridgeEnd::UpstreamReadError,
                 Ok(n) => n,
             };
 
@@ -2077,7 +2105,7 @@ async fn bridge_relay(reader: ClientReader, writer: ClientWriter, params: RelayP
             clt_enc.apply_keystream(chunk);
 
             if writer.write_all(chunk).await.is_err() {
-                break;
+                return BridgeEnd::ClientWriteError;
             }
 
             bytes_down += n as u64;
@@ -2180,7 +2208,8 @@ async fn bridge_tcp(
 
             loop {
                 let n = match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => return BridgeEnd::ClientClosed,
+                    Err(_) => return BridgeEnd::ClientReadError,
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
@@ -2189,7 +2218,7 @@ async fn bridge_tcp(
                 tg_enc.apply_keystream(chunk);
 
                 if rem_writer.write_all(chunk).await.is_err() {
-                    break;
+                    return BridgeEnd::UpstreamSendError;
                 }
 
                 bytes.add(n);
@@ -2205,7 +2234,8 @@ async fn bridge_tcp(
 
         loop {
             let n = match rem_reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => return BridgeEnd::UpstreamClosed,
+                Err(_) => return BridgeEnd::UpstreamReadError,
                 Ok(n) => n,
             };
             let chunk = &mut buf[..n];
@@ -2214,7 +2244,7 @@ async fn bridge_tcp(
             clt_enc.apply_keystream(chunk);
 
             if writer.write_all(chunk).await.is_err() {
-                break;
+                return BridgeEnd::ClientWriteError;
             }
 
             bytes_down += n as u64;
@@ -2241,45 +2271,18 @@ async fn bridge_tcp(
 /// Joining both directions instead left zombie connections behind that
 /// exhausted the file-descriptor limit.
 ///
-async fn join_bridge<D>(upload: JoinHandle<()>, download: D) -> ClosedBy
+async fn join_bridge<D>(upload: JoinHandle<BridgeEnd>, download: D) -> BridgeEnd
 where
-    D: Future<Output = ()>,
+    D: Future<Output = BridgeEnd>,
 {
     let mut upload = AbortOnDrop(upload);
     tokio::pin!(download);
-
     tokio::select! {
-        _ = &mut upload.0 => {
-            // The upload direction only ends when the client stops sending.
-            ClosedBy::Client
-        }
-        _ = &mut download => {
+        result = &mut upload.0 => result.unwrap_or(BridgeEnd::TaskFailed),
+        reason = &mut download => {
             upload.0.abort();
             let _ = (&mut upload.0).await;
-            ClosedBy::Upstream
-        }
-    }
-}
-
-/// Which side ended a bridged session.
-///
-/// Each direction runs until *its* source stops, so whichever task finishes
-/// first names the side that hung up. Worth logging: a session that closes
-/// with no bytes in either direction looks identical either way, and telling
-/// "the client walked away while we were still connecting" apart from
-/// "Telegram dropped us straight after the handshake" is the difference
-/// between a client-side timeout and a broken upstream.
-#[derive(Clone, Copy)]
-enum ClosedBy {
-    Client,
-    Upstream,
-}
-
-impl ClosedBy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Client => "client",
-            Self::Upstream => "upstream",
+            reason
         }
     }
 }
@@ -2311,18 +2314,18 @@ fn log_session_closed(
     dc: u32,
     is_media: bool,
     kind: &str,
-    closed_by: ClosedBy,
+    closed_by: BridgeEnd,
     bytes_up: u64,
     bytes_down: u64,
     start: Instant,
 ) {
     info!(
-        "[{}] DC{}{} {} session closed by {}: ↑{}  ↓{}  {:.1}s",
+        "[{}] DC{}{} {} session closed ({:?}): ↑{}  ↓{}  {:.1}s",
         label,
         dc,
         media_tag(is_media),
         kind,
-        closed_by.as_str(),
+        closed_by,
         human_bytes(bytes_up),
         human_bytes(bytes_down),
         start.elapsed().as_secs_f32()

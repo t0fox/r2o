@@ -25,7 +25,7 @@ use crate::ws_client::{TgWsStream, media_tag};
 
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 const RELAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MEDIA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -174,7 +174,7 @@ async fn record_mtproto_failure_if_pending(
     let mut state = response_state.lock().await;
     if matches!(&*state, MtprotoResponseState::Awaiting { .. }) {
         *state = MtprotoResponseState::Failed;
-        crate::routing::record_mtproto_failure(feedback);
+        crate::routing::record_mtproto_failure(feedback, "не получен MTProto-ответ");
     }
 }
 
@@ -657,7 +657,7 @@ pub(crate) async fn bridge_transparent_ws(
             )
         }
         Err(true) => {
-            crate::routing::record_mtproto_failure(&feedback);
+            crate::routing::record_mtproto_failure(&feedback, "загрузка медиа остановилась");
             telemetry.set_stage("media_stall");
             (
                 "таймер медиа",

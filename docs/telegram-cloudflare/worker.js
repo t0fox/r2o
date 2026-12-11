@@ -93,6 +93,8 @@ const TCP_CLOSE_TIMEOUT_MS = 2000;
 const TCP_QUEUE_BYTES = 4 * 1024 * 1024; // Also fits the largest C11 WebSocket frame.
 const TCP_QUEUE_MESSAGES = 512;
 const WS_CHUNK_BYTES = 64 * 1024;
+const WS_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+const WS_LOW_WATER_BYTES = WS_HIGH_WATER_BYTES / 2;
 
 async function waitForTcp(socket) {
   let timer;
@@ -254,9 +256,17 @@ function bridge(socket, reader, firstRead, ws, report) {
           }
           for (let offset = 0; offset < value.byteLength; offset += WS_CHUNK_BYTES) {
             const part = value.subarray(offset, offset + WS_CHUNK_BYTES);
-            // send() enqueues bytes in the runtime and has no drain signal.
             ws.send(part);
             wsBytes += part.byteLength;
+            // send() queues a copy. Wait only when the downstream falls behind.
+            if (ws.bufferedAmount >= WS_HIGH_WATER_BYTES) {
+              let delay = 2;
+              while (!stopped && peerCode === undefined && ws.bufferedAmount > WS_LOW_WATER_BYTES) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+                delay = Math.min(delay * 2, 32);
+              }
+              if (stopped || peerCode !== undefined) return;
+            }
           }
         } catch {
           finish("ws_send_error", 1011);

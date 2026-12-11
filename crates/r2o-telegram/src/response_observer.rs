@@ -171,6 +171,10 @@ impl MtprotoResponseObserver {
         Ok(response_seen)
     }
 
+    pub(crate) fn packet_pending(&self) -> bool {
+        self.header_len != 0 || self.packet_len != 0
+    }
+
     fn decrypt_byte(&mut self, mut byte: u8) -> u8 {
         if let Some(cipher) = &mut self.cipher {
             cipher.apply_keystream(std::slice::from_mut(&mut byte));

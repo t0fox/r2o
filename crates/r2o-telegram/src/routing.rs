@@ -335,7 +335,7 @@ pub(crate) fn confirm_route(feedback: &RouteFeedback, latency: Duration) {
     feedback.release_probe();
 }
 
-pub(crate) fn record_mtproto_failure(feedback: &RouteFeedback) {
+pub(crate) fn record_mtproto_failure(feedback: &RouteFeedback, reason: &str) {
     let class = match &feedback.kind {
         RouteFeedbackKind::Direct { .. } => RouteClass::Direct,
         _ => RouteClass::Cloudflare,
@@ -358,7 +358,7 @@ pub(crate) fn record_mtproto_failure(feedback: &RouteFeedback) {
         5,
     );
     if let Some(domain) = worker_domain {
-        crate::stats::global().record_worker_failure(domain, "не получен MTProto-ответ");
+        crate::stats::global().record_worker_failure(domain, reason);
     }
     reject_route(feedback, true);
 }
@@ -2303,7 +2303,7 @@ mod tests {
         PREFERRED_CF.set(route.clone(), Duration::from_secs(30));
         super::reject_route(&feedback, false);
         assert!(PREFERRED_CF.active(&route));
-        record_mtproto_failure(&feedback);
+        record_mtproto_failure(&feedback, "не получен MTProto-ответ");
 
         assert!(CF_PROXY_FAIL.active(&cf_route));
         assert!(!PREFERRED_CF.active(&route));

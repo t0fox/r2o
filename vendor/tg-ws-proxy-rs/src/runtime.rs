@@ -17,9 +17,9 @@ use crate::outbound::OutboundConnector;
 const IPV6_ROUTE_TTL: Duration = Duration::from_secs(60);
 
 /// A task that must end when its owner is cancelled, even when the runtime stays alive.
-pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
