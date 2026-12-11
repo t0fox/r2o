@@ -4481,7 +4481,12 @@ datapath 1 853 160 байт, SHA-256
 `a74d9e344e1bba9b961d2cc9572d8aff4996997f4de5004c9af158ad21e134e8`.
 Тесты: controller lib 791 passed, 0 failed, 2 ignored; bin 571 passed,
 0 failed, 12 ignored; интеграционные наборы catalog/classify/discovery
-зелёные.
+зелёные. Роутер автоматически обновился на этот выпуск: release
+`r2o-20261211-1535-b48de73-48815353461`, controller SHA-256
+`989e7bd68ef06223353782d81d5f541c1d1a613e1f43392af0155641b8f574b1`,
+datapath SHA-256
+`e04320669b669497f2e68c6557071c9c987d365888950e4076e8addb8b92923e`.
+Панель отвечает 200, YouTube home/watch — 200 за 0,66/0,67 с.
 
 <a id="ev-cls-29"></a>
 
