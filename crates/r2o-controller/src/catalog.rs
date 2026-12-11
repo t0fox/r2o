@@ -786,6 +786,7 @@ impl Catalog {
                 "каталог донора должен быть обычным файлом",
             ));
         }
+        validate_donor_plan_texts(source)?;
         let mut catalog = Self::load(source)?;
         for record in &mut catalog.boxes {
             for plan in &mut record.plans {
@@ -1210,6 +1211,38 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+fn validate_donor_plan_texts(source: &Path) -> Result<(), CatalogError> {
+    let raw = fs::read(source)
+        .map_err(|error| CatalogError::new(format!("не прочитать каталог донора: {error}")))?;
+    let value: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|error| CatalogError::new(format!("каталог донора не разобран: {error}")))?;
+    let Some(boxes) = value.get("boxes").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    for record in boxes {
+        let Some(plans) = record.get("plans").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for plan in plans {
+            let Some(text) = plan.get("text").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let id = plan
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let mut text = text.to_owned();
+            rename_donor_plan_header(&mut text).map_err(|error| {
+                CatalogError::new(format!("план {id} нельзя безопасно перенести: {error}"))
+            })?;
+            crate::plan_text::compile_text(&text).map_err(|error| {
+                CatalogError::new(format!("план {id} не проходит проверку R2O: {error}"))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn rename_donor_plan_header(text: &mut String) -> Result<(), String> {

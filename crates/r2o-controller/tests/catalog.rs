@@ -175,8 +175,7 @@ fn catalog_survives_a_save_by_the_pre_raw_controller() {
             .contains_key("raw_profile")
     );
     let recovered = Catalog::load(&path).unwrap();
-    assert!(recovered.boxes[0].bindings.is_empty());
-    assert_eq!(recovered.boxes[1..], current.boxes[1..]);
+    assert_eq!(recovered.boxes, current.boxes[1..]);
     recovered.save_atomic(&path, 1_800_000_001).unwrap();
     assert_eq!(Catalog::load(&path).unwrap(), recovered);
     fs::remove_dir_all(dir).unwrap();
@@ -515,13 +514,20 @@ fn catalog_json_input_handlers_match_c_fields_null_and_errors() {
     assert!(whitelist.searched && whitelist.tx_only);
     assert!(whitelist.confirmed_at.is_some_and(|value| value > 0));
 
-    // C `jeat_null_if_present`/null-массивы: null → пусто.
+    // C `jeat_null_if_present`/null-массивы: null → пусто. Пустая
+    // коробка без плана, привязок и примет удаляется при загрузке.
     let nulls = Catalog::parse(
         br#"{"boxes":[{"plans":null,"bindings":null,"fingerprint":{"signals":null}}]}"#,
     )
     .unwrap();
+    assert!(nulls.boxes.is_empty());
+    let nulls = Catalog::parse(
+        br#"{"boxes":[{"plans":null,"bindings":[{"kind":"name","target":"null.example","plan_id":"p","level":3,"confirmed":"2026-01-01T00:00:00Z","successes":1,"enabled":true,"transport":6,"family":4,"shape":1}],"fingerprint":{"signals":null}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(nulls.boxes.len(), 1);
     assert!(nulls.boxes[0].plans.is_empty());
-    assert!(nulls.boxes[0].bindings.is_empty());
+    assert_eq!(nulls.boxes[0].bindings.len(), 1);
     assert!(nulls.boxes[0].fingerprint.signals.is_empty());
 
     // Неизвестные ключи (в т.ч. вложенные) пропускаются, как jskip_value.
