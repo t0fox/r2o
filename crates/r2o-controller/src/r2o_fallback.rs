@@ -113,6 +113,11 @@ pub struct FallbackQueue {
     pending: VecDeque<(u8, String)>,
 }
 
+/// Быстрые 8 плеч. Прежняя лестница из 49 плеч занимала минуты на
+/// холодных CDN-именах; если эти 8 не дали результата, задача завершает
+/// перебор, а не продолжает его десятками проб.
+const MAX_FALLBACK_ARMS: usize = 8;
+
 impl FallbackQueue {
     pub fn new(measured: &str) -> Self {
         Self::new_with_tried(measured, &[])
@@ -147,7 +152,7 @@ impl FallbackQueue {
     pub fn next_candidate(&mut self, shape: u8, send_cap: usize) -> Option<(u8, String)> {
         // refill_from_fallback snapshots send_cap for each SCHED_MAX_PLANS batch.
         if self.pending.is_empty() {
-            while self.pending.len() < 8 && self.next < 53 {
+            while self.pending.len() < 8 && self.next < MAX_FALLBACK_ARMS {
                 let index = self.next;
                 self.next += 1;
                 let Some(text) = plan(index, shape, send_cap) else {
@@ -836,6 +841,20 @@ mod tests {
         if let Ok(path) = std::env::var("R2O_OWNED_FALLBACK_DIFF_OUTPUT") {
             std::fs::write(path, output).unwrap();
         }
+    }
+
+    #[test]
+    fn owned_fallback_queue_is_bounded() {
+        let mut queue = super::FallbackQueue::new_owned_search();
+        let mut count = 0;
+        while queue.next(1, 1492).is_some() {
+            count += 1;
+        }
+        assert!(count >= 8, "the fast batch must stay available");
+        assert!(
+            count <= super::MAX_FALLBACK_ARMS,
+            "the old 49-arm ladder must not return"
+        );
     }
 
     #[test]

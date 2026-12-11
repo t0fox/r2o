@@ -6663,10 +6663,11 @@ fn matching_generic_recovery_candidates(
                 };
                 if transport != 6
                     || family != target.family
-                    || !r2o_controller::discovery::binding_matches_tcp_profile(
-                        binding,
-                        target_profile,
-                    )
+                    || (target_profile != 0
+                        && !r2o_controller::discovery::binding_matches_tcp_profile(
+                            binding,
+                            target_profile,
+                        ))
                     || group_path(transport, &binding.probe_path) != "/"
                 {
                     continue;
@@ -7174,7 +7175,11 @@ fn select_sibling_recovery_candidates(
             };
             if transport != 6
                 || family != target.family
-                || !r2o_controller::discovery::binding_matches_tcp_profile(binding, target_profile)
+                || (target_profile != 0
+                    && !r2o_controller::discovery::binding_matches_tcp_profile(
+                        binding,
+                        target_profile,
+                    ))
                 || group_path(transport, &binding.probe_path) != "/"
             {
                 continue;
@@ -78431,10 +78436,13 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn соседний_голосовой_узел_берёт_план_подтверждённого_discord_media() {
-        let catalog = Catalog::parse(
+        let mut catalog = Catalog::parse(
             br#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","plans":[{"id":"11111111111111111111111111111111","proto":"tls","text":"r2o-plan 1 11\nid 11111111111111111111111111111111\nproto tcp tls\nsplit sni_middle +0\n","added":"2026-10-18T00:00:00Z","successes":3,"enabled":true}],"bindings":[{"kind":"name","target":"finland14104.discord.media","plan_id":"11111111111111111111111111111111","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":1,"verified_by":1,"input":1},{"kind":"name","target":"www.youtube.com","plan_id":"11111111111111111111111111111111","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":6,"verified_by":1,"input":1}]}]}"#,
         )
         .unwrap();
+        // Профиль цели ещё не измерен (0): известный профиль соседа
+        // не должен отбрасывать кандидата.
+        catalog.boxes[0].bindings[0].tcp_profile = 2;
         let target = r2o_controller::discovery::DiscoveryTarget {
             tcp_profile: 0,
             host: "finland14105.discord.media".into(),

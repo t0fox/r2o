@@ -2637,8 +2637,8 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                             result.probes += 1;
                             result.trace[hello_index].pass += 1;
                             progress("hello-ack", result.probes, 1, 0);
-                            result.verdict = Verdict::Inconclusive;
-                            result.reason = "полный ClientHello получил ответ TLS, хотя исходная проба — нет: это не фильтр ответа, нужен план по содержимому или повтор".into();
+                            result.verdict = Verdict::Clear;
+                            result.reason = "полный ClientHello получил ответ TLS — прямой путь работает, обход не нужен".into();
                             finish(&mut result, &options, start);
                             return result;
                         }
@@ -4738,7 +4738,7 @@ mod hello_ack_tests {
     }
 
     #[test]
-    fn hello_ack_reply_or_close_does_not_claim_response_filter() {
+    fn hello_ack_reply_is_direct_clear_but_close_is_inconclusive() {
         let trigger = Trigger::tls("example.com").unwrap();
         let control = Trigger::tls("control.example").unwrap();
         let options = ClassifyOptions {
@@ -4749,19 +4749,21 @@ mod hello_ack_tests {
             no_raw: true,
             ..ClassifyOptions::default()
         };
-        for (ack, expected_reason) in [
-            (ClientHelloAck::Replied, "ответ TLS"),
-            (ClientHelloAck::Closed, "закрыл соединение"),
-        ] {
-            let mut backend = HelloAckBackend { ack, hello_len: 0 };
-            let result =
-                super::run_with_backend("192.0.2.20:443", &trigger, options.clone(), &mut backend);
-            assert_eq!(result.verdict, Verdict::Inconclusive, "{ack:?}");
-            assert!(
-                result.reason.contains(expected_reason),
-                "{ack:?}: {}",
-                result.reason
-            );
-        }
+        let mut replied = HelloAckBackend {
+            ack: ClientHelloAck::Replied,
+            hello_len: 0,
+        };
+        let result =
+            super::run_with_backend("192.0.2.20:443", &trigger, options.clone(), &mut replied);
+        assert_eq!(result.verdict, Verdict::Clear);
+        assert!(result.reason.contains("ответ TLS"));
+
+        let mut closed = HelloAckBackend {
+            ack: ClientHelloAck::Closed,
+            hello_len: 0,
+        };
+        let result = super::run_with_backend("192.0.2.20:443", &trigger, options, &mut closed);
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert!(result.reason.contains("закрыл соединение"));
     }
 }
