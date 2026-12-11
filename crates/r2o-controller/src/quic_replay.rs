@@ -1,7 +1,7 @@
 //! Повторить ограниченный снимок QUIC Initial через заранее занятый UDP-сокет.
 
 use r2o_core::plan::Plan;
-use r2o_core::quic::{R2oQuicDataVerdict, r2o_quic_data_judge};
+use r2o_core::quic::{R2oQuicDataVerdict, r2o_quic_data_judge, r2o_quic_data_judge_complete};
 use r2o_core::quic_snapshot::{
     r2o_quic_snapshot_parse, r2o_quic_snapshot_reseal, r2o_quic_snapshot_verify_bound_response,
 };
@@ -498,6 +498,7 @@ pub enum R2oQuicDirectDataAction {
     Flaky,
     Inconclusive,
     CutConfirmed,
+    HandshakeStall,
 }
 
 /// Follow d2o `classify_run`'s two-fresh-connection direct HTTP/3 gate.
@@ -507,17 +508,22 @@ pub fn r2o_quic_direct_data_action(
 ) -> R2oQuicDirectDataAction {
     match first {
         R2oQuicDataVerdict::Pass => R2oQuicDirectDataAction::Clear,
-        R2oQuicDataVerdict::Cut => match repeated {
+        R2oQuicDataVerdict::Cut | R2oQuicDataVerdict::NoHandshake => match repeated {
             None => R2oQuicDirectDataAction::Repeat,
             Some(R2oQuicDataVerdict::Pass) => R2oQuicDirectDataAction::Flaky,
-            Some(R2oQuicDataVerdict::Cut) => R2oQuicDirectDataAction::CutConfirmed,
-            Some(R2oQuicDataVerdict::NotRun | R2oQuicDataVerdict::NoHandshake) => {
-                R2oQuicDirectDataAction::Inconclusive
+            Some(R2oQuicDataVerdict::Cut) if first == R2oQuicDataVerdict::Cut => {
+                R2oQuicDirectDataAction::CutConfirmed
             }
+            Some(R2oQuicDataVerdict::NoHandshake) if first == R2oQuicDataVerdict::NoHandshake => {
+                R2oQuicDirectDataAction::HandshakeStall
+            }
+            Some(
+                R2oQuicDataVerdict::Cut
+                | R2oQuicDataVerdict::NoHandshake
+                | R2oQuicDataVerdict::NotRun,
+            ) => R2oQuicDirectDataAction::Inconclusive,
         },
-        R2oQuicDataVerdict::NotRun | R2oQuicDataVerdict::NoHandshake => {
-            R2oQuicDirectDataAction::Inconclusive
-        }
+        R2oQuicDataVerdict::NotRun => R2oQuicDirectDataAction::Inconclusive,
     }
 }
 
@@ -694,6 +700,19 @@ pub fn r2o_quic_trial_data_verdict(
         result.budget_required,
         false,
         result.budget_passed,
+    )
+}
+
+/// Строгий вердикт для ветки после двух прямых опытов без рукопожатия:
+/// только полный HTTP/3-ответ без пропущенных диапазонов.
+pub fn r2o_quic_trial_data_verdict_complete(
+    result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
+) -> R2oQuicDataVerdict {
+    r2o_quic_data_judge_complete(
+        result.handshake_confirmed,
+        result.status,
+        result.complete,
+        result.r2o_quic_stalled,
     )
 }
 
@@ -1929,12 +1948,21 @@ mod tests {
                 2,
                 false,
             ),
+            ("no-handshake", Data::NoHandshake, None, "repeat", 1, false),
             (
-                "no-handshake",
+                "no-handshake-no-handshake",
                 Data::NoHandshake,
-                None,
-                "inconclusive",
-                1,
+                Some(Data::NoHandshake),
+                "handshake-stall",
+                2,
+                false,
+            ),
+            (
+                "no-handshake-pass",
+                Data::NoHandshake,
+                Some(Data::Pass),
+                "flaky",
+                2,
                 false,
             ),
             (
@@ -1958,6 +1986,7 @@ mod tests {
                 super::R2oQuicDirectDataAction::Flaky => "flaky",
                 super::R2oQuicDirectDataAction::Inconclusive => "inconclusive",
                 super::R2oQuicDirectDataAction::CutConfirmed => "cut-confirmed",
+                super::R2oQuicDirectDataAction::HandshakeStall => "handshake-stall",
             };
             assert_eq!(verdict, expected, "{case}");
             output.push_str(&format!(

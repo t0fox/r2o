@@ -29,7 +29,9 @@ pub(crate) const R2O_QUIC_TP_STREAMS: u64 = 16;
 /// `receive_window` → initial_max_data, `stream_receive_window` → три
 /// initial_max_stream_data, `max_concurrent_*` → initial_max_streams_*,
 /// `max_idle_timeout` → max_idle_timeout.
-pub(crate) fn r2o_quic_transport_config() -> Result<quinn::TransportConfig, String> {
+pub(crate) fn r2o_quic_transport_config_with_initial_mtu(
+    initial_mtu: Option<u16>,
+) -> Result<quinn::TransportConfig, String> {
     let idle = quinn::IdleTimeout::try_from(Duration::from_millis(R2O_QUIC_TP_IDLE_MS))
         .map_err(|_| "idle timeout QUIC вне диапазона".to_owned())?;
     let varint = |value: u64| {
@@ -41,6 +43,9 @@ pub(crate) fn r2o_quic_transport_config() -> Result<quinn::TransportConfig, Stri
     transport.stream_receive_window(varint(R2O_QUIC_TP_STREAM_WINDOW)?);
     transport.max_concurrent_bidi_streams(varint(R2O_QUIC_TP_STREAMS)?);
     transport.max_concurrent_uni_streams(varint(R2O_QUIC_TP_STREAMS)?);
+    if let Some(initial_mtu) = initial_mtu {
+        transport.initial_mtu(initial_mtu);
+    }
     Ok(transport)
 }
 
@@ -1255,6 +1260,37 @@ pub async fn r2o_quic_http3_measure_with_max_duration(
         roots,
         budget_packets,
         None,
+        None,
+        Some(max_duration),
+        false,
+    )
+    .await
+}
+
+/// Выполнить HTTP/3-замер с формой клиентского Initial: длина ClientHello
+/// и размер датаграммы передаются в Quinn, чтобы Retry и PTO повторяли
+/// тот же многодатаграммный полёт.
+pub async fn r2o_quic_http3_measure_with_form_and_max_duration(
+    socket: UdpSocket,
+    server: SocketAddr,
+    server_name: &str,
+    path: &str,
+    timeout: Duration,
+    roots: RootCertStore,
+    budget_packets: u32,
+    form: Option<r2o_core::quic_snapshot::R2oQuicForm>,
+    max_duration: Duration,
+) -> R2oQuicHttp3Result {
+    r2o_quic_http3_measure_with_wire_len_and_max_duration(
+        socket,
+        server,
+        server_name,
+        path,
+        timeout,
+        roots,
+        budget_packets,
+        form.map(|form| usize::from(form.ch_len)),
+        form.map(|form| form.dgram_len),
         Some(max_duration),
         false,
     )
@@ -1303,6 +1339,7 @@ pub async fn r2o_quic_http3_short_control_get_with_max_duration(
         roots,
         0,
         None,
+        None,
         Some(max_duration),
         true,
     )
@@ -1330,6 +1367,7 @@ pub async fn r2o_quic_http3_measure_with_wire_len(
         budget_packets,
         wire_len,
         None,
+        None,
         false,
     )
     .await
@@ -1344,6 +1382,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
     roots: RootCertStore,
     budget_packets: u32,
     wire_len: Option<usize>,
+    initial_mtu: Option<u16>,
     max_duration: Option<Duration>,
     track_one_shot_budget: bool,
 ) -> R2oQuicHttp3Result {
@@ -1415,7 +1454,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             return result.lock().unwrap().clone();
         }
     };
-    let transport = match r2o_quic_transport_config() {
+    let transport = match r2o_quic_transport_config_with_initial_mtu(initial_mtu) {
         Ok(transport) => transport,
         Err(error) => {
             result.lock().unwrap().error = Some(error);
@@ -2028,7 +2067,7 @@ mod tests {
         r2o_quic_http3_app_add, r2o_quic_http3_app_bytes_load, r2o_quic_http3_app_complete,
         r2o_quic_http3_app_current_bytes, r2o_quic_http3_app_reset, r2o_quic_http3_authority,
         r2o_quic_http3_bounded_timeout_at, r2o_quic_http3_udp_socket_with_mark_setter,
-        r2o_quic_transport_config,
+        r2o_quic_transport_config_with_initial_mtu,
     };
     use std::net::SocketAddr;
     use std::sync::Mutex;
@@ -2124,7 +2163,8 @@ mod tests {
             endpoint.get_max_udp_payload_size(),
             u64::from(R2O_QUIC_TP_MAX_UDP_PAYLOAD)
         );
-        let _transport = r2o_quic_transport_config().expect("transport config");
+        let _transport =
+            r2o_quic_transport_config_with_initial_mtu(None).expect("transport config");
     }
 
     #[test]

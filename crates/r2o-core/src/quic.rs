@@ -62,6 +62,30 @@ pub fn r2o_quic_data_judge(
     R2oQuicDataVerdict::NotRun
 }
 
+/// Строгий вердикт для ветки «Initial отвечает, рукопожатие не
+/// завершается»: план подтверждается только полным HTTP/3-ответом.
+/// Начало передачи и пройденный бюджет сами по себе недостаточны.
+pub fn r2o_quic_data_judge_complete(
+    handshake: bool,
+    status: u16,
+    complete: bool,
+    stalled: bool,
+) -> R2oQuicDataVerdict {
+    if !handshake {
+        return R2oQuicDataVerdict::NoHandshake;
+    }
+    if status == 451 {
+        return R2oQuicDataVerdict::Cut;
+    }
+    if status > 0 && complete {
+        return R2oQuicDataVerdict::Pass;
+    }
+    if stalled {
+        return R2oQuicDataVerdict::Cut;
+    }
+    R2oQuicDataVerdict::NotRun
+}
+
 /// C `d2k_quic_arm_data_judge` (`core/include/d2k_quicprobe.h:454-461`):
 /// без рукопожатия — NO_HANDSHAKE; нет кода или 451 — CUT; полный ответ или
 /// порог байт — PASS; иначе CUT.
@@ -2916,6 +2940,32 @@ mod tests {
         );
         assert_eq!(
             r2o_quic_arm_data_judge(true, 200, 32_767, false),
+            R2oQuicDataVerdict::Cut
+        );
+    }
+
+    #[test]
+    fn quic_complete_data_judge_rejects_partial_budget_pass() {
+        use super::{R2oQuicDataVerdict, r2o_quic_data_judge_complete};
+        assert_eq!(
+            r2o_quic_data_judge_complete(false, 200, true, false),
+            R2oQuicDataVerdict::NoHandshake
+        );
+        assert_eq!(
+            r2o_quic_data_judge_complete(true, 200, true, false),
+            R2oQuicDataVerdict::Pass
+        );
+        assert_eq!(
+            r2o_quic_data_judge_complete(true, 200, false, false),
+            R2oQuicDataVerdict::NotRun,
+            "a partial response with a spent budget is not a confirmed plan"
+        );
+        assert_eq!(
+            r2o_quic_data_judge_complete(true, 200, false, true),
+            R2oQuicDataVerdict::Cut
+        );
+        assert_eq!(
+            r2o_quic_data_judge_complete(true, 451, true, false),
             R2oQuicDataVerdict::Cut
         );
     }

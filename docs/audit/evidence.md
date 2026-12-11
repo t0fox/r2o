@@ -4415,6 +4415,58 @@ datapath `37bab496…8a4355`). Находка остаётся открытой:
 признак, который не задевает name-specific ответы и не ухудшает
 LinkedIn/Facebook/Discord.
 
+<a id="ev-cls-31"></a>
+
+### CLS-31 · QUIC: Initial отвечает, рукопожатие не завершается
+
+Связано с [DISC-QUIC-HANDSHAKE-STALL](findings.md#disc-quic-handshake-stall) и
+[DISC-QUIC-INITIAL](findings.md#disc-quic-initial).
+
+**Источник.** D2K commit `30d50b5a26e2bb190fe47bfa6b577f6be381cf66`
+(11.12.2026): прямой HTTP/3-зонд различает срезанное рукопожатие и мёртвый
+адрес, повторяет опыт, сверяет подтверждённые планы каталога до синтеза,
+требует полный HTTP/3-ответ и точный APPLIED, читает conntrack до сигнала
+молчания Initial и проводит многодатаграммную форму через полный H3-зонд.
+
+**Что адаптировано.**
+- `r2o_quic_direct_data_action`: первый `NoHandshake` повторяется, два
+  `NoHandshake` дают `HandshakeStall`; смешанные `Cut`/`NoHandshake`
+  остаются `Inconclusive`.
+- `r2o_quic_data_judge_complete`: для новой ветки `Pass` только при
+  `status > 0 && complete`; частичный ответ с пройденным бюджетом даёт
+  `NotRun`. Строгий вердикт используется в подтверждении кандидата.
+- `r2o_quic_catalog_candidates`: подтверждённые QUIC-привязки того же
+  имени, семейства и порта проверяются раньше нового подбора.
+- `r2o_quic_http3_measure_with_form_and_max_duration`: длина ClientHello и
+  размер датаграммы из `r2o_quic_snapshot_form` передаются в Quinn;
+  Retry и PTO повторяют тот же полёт.
+- `r2o_quic.rs`: ответы только в conntrack помечают `conntrack_hidden`,
+  подавляют ложное «Initial молчит» и продолжают отдельный детектор
+  зависания; один запрос conntrack на поток.
+- Холодный SYN сохраняет подтверждённый кандидат как предварительную
+  именную привязку с `endpoint`; после перезапуска R2O первый SYN того же
+  адреса применяет её без повторного перебора.
+
+**Проверки.** core 148 passed, 0 failed, 4 ignored; datapath 538 passed,
+0 failed, 21 ignored; controller lib 791 passed, 0 failed, 2 ignored;
+controller bin 579 passed, 0 failed, 6 ignored. ARM64-сборка `p06a`:
+controller 9 081 136 байт, SHA-256
+`224bac5b193856d87f40bd7810c09fb587a79fb70507d463706d0c4e3f75840f`;
+datapath 1 853 112 байт, SHA-256
+`d4a0480d1c04cfdab13e903020ad7a5e595b5b3fea459336580b1a781a7f3fe1`.
+Живой прогон Edge по QUIC: YouTube 200 за 3,43 с, Cloudflare 200 за
+2,74 с, Discord 200 за 3,21 с; в журнале контроллера базовый вопрос
+QUIC 3/3, прямой HTTP/3 data-stage проходит, план не устанавливается.
+Сценарий «Initial отвечает, рукопожатие не завершается» в поле не
+воспроизведён. MIPSEL локально не собирается: у windows-gnu toolchain нет
+prebuilt-цели; сборку проверяет ABI-job CI.
+
+**Ограничение.** Новая ветка и форма многодатаграммного Initial требуют
+полевой приёмки на Safari/IPv6. Специфичное для D2K исключение из отсрочки
+для нового потока после зависания рукопожатия не перенесено полностью:
+R2O подавляет повтор того же потока, но ключ отсрочки остаётся общим для
+хоста. Это оставлено открытым.
+
 <a id="ev-cls-30"></a>
 
 ### CLS-30 · Чистая серия p04o и завершение поиска по результату

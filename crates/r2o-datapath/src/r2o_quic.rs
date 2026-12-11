@@ -96,6 +96,8 @@ struct FlowState {
     #[cfg(target_os = "linux")]
     reverse_packets: u32,
     #[cfg(target_os = "linux")]
+    conntrack_hidden: bool,
+    #[cfg(target_os = "linux")]
     first_response_rtt: Option<Duration>,
     #[cfg(target_os = "linux")]
     conntrack_mark: Option<Box<R2oConntrackBaseline>>,
@@ -631,6 +633,8 @@ impl R2oQuicSessions {
                 #[cfg(target_os = "linux")]
                 reverse_packets: 0,
                 #[cfg(target_os = "linux")]
+                conntrack_hidden: false,
+                #[cfg(target_os = "linux")]
                 first_response_rtt: None,
                 #[cfg(target_os = "linux")]
                 conntrack_mark: None,
@@ -774,11 +778,7 @@ impl R2oQuicSessions {
         self.flows
             .iter()
             .filter_map(|(key, flow)| {
-                if flow.suspected
-                    || flow.quic_stall_excluded
-                    || flow.last_reverse.is_none()
-                    || flow.first_response_rtt.is_none()
-                {
+                if flow.suspected || flow.quic_stall_excluded {
                     return None;
                 }
                 let client =
@@ -841,7 +841,7 @@ impl R2oQuicSessions {
         now: Instant,
         observation: Option<R2oConntrackObservation>,
     ) -> Option<R2oQuicSuspectEvent> {
-        if flow.suspected || flow.quic_stall_excluded || flow.last_reverse.is_none() {
+        if flow.suspected || flow.quic_stall_excluded {
             return None;
         }
         let Some(sample) = observation else {
@@ -849,8 +849,29 @@ impl R2oQuicSessions {
             return None;
         };
         let info = sample.info;
-        let mark = R2oConntrackBaseline::reconcile(&mut flow.conntrack_mark, sample, now)?;
-        if info.reply_packets <= u64::from(flow.reverse_packets)
+        if info.reply_packets > u64::from(flow.reverse_packets) {
+            flow.conntrack_hidden = true;
+        }
+        let reconciled = R2oConntrackBaseline::reconcile(&mut flow.conntrack_mark, sample, now);
+        // Ответы могли прийти только в conntrack и не попасть в NFQUEUE.
+        // Свежий счётчик сначала закрывает ложное «Initial молчит», а
+        // отдельный детектор зависания продолжает следить за потоком.
+        if info.reply_packets > u64::from(flow.reverse_packets) {
+            if flow.last_reverse.is_none() {
+                flow.first_response_rtt = Some(
+                    now.saturating_duration_since(flow.first_initial)
+                        .max(QUIC_STALL_MIN),
+                );
+            }
+            flow.reverse_packets = info.reply_packets.min(u32::MAX as u64) as u32;
+            flow.last_reverse = Some(now);
+            return None;
+        }
+        if !flow.conntrack_hidden {
+            return None;
+        }
+        let mark = reconciled?;
+        if flow.last_reverse.is_none()
             || info.original_packets < mark.original_packets
             || info.original_packets - mark.original_packets < 3
         {
@@ -1539,6 +1560,62 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn quic_ответы_вне_nfqueue_не_дают_ложного_молчания() {
+        let start = Instant::now();
+        let client = [192, 0, 2, 10];
+        let server = [198, 51, 100, 20];
+        let mut sessions = R2oQuicSessions::default();
+        sessions.observe_packet(&ipv4_packet(client, server, 53_123, 443, INITIAL), start);
+
+        let probe = sessions.r2o_quic_stall_candidates().pop().unwrap();
+        let info = R2oConntrackInfo {
+            original_packets: 8,
+            reply_packets: 11,
+            tcp_state: None,
+        };
+        assert!(
+            sessions
+                .update_r2o_quic_stall(start + Duration::from_secs(1), &probe.key, info)
+                .is_none()
+        );
+        assert!(
+            sessions.sweep(start + QUIC_SILENCE, true).is_empty(),
+            "conntrack replies must suppress the Initial-silence event"
+        );
+        assert!(
+            sessions
+                .update_r2o_quic_stall(
+                    start + Duration::from_secs(2),
+                    &probe.key,
+                    R2oConntrackInfo {
+                        original_packets: 11,
+                        reply_packets: 14,
+                        ..info
+                    },
+                )
+                .is_none()
+        );
+        assert!(
+            sessions
+                .sweep(start + Duration::from_secs(3), true)
+                .is_empty()
+        );
+        let event = sessions
+            .update_r2o_quic_stall(
+                start + Duration::from_secs(5),
+                &probe.key,
+                R2oConntrackInfo {
+                    original_packets: 14,
+                    reply_packets: 14,
+                    ..info
+                },
+            )
+            .unwrap();
+        assert_eq!(event.key, probe.key);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn quic_зависание_не_срабатывает_без_скрытых_ответов_или_после_quicdeny() {
         let start = Instant::now();
         let client = [192, 0, 2, 10];
@@ -1546,7 +1623,21 @@ mod tests {
         let mut sessions = R2oQuicSessions::default();
         let initial = ipv4_packet(client, server, 53_123, 443, INITIAL);
         sessions.observe_packet(&initial, start);
-        assert!(sessions.r2o_quic_stall_candidates().is_empty());
+        let probe_without_reply = sessions.r2o_quic_stall_candidates().pop().unwrap();
+        assert!(
+            sessions
+                .update_r2o_quic_stall(
+                    start + Duration::from_secs(1),
+                    &probe_without_reply.key,
+                    R2oConntrackInfo {
+                        original_packets: 3,
+                        reply_packets: 0,
+                        tcp_state: None,
+                    },
+                )
+                .is_none(),
+            "a flow without hidden replies must not become a stall"
+        );
         sessions.observe_packet(
             &ipv4_packet(server, client, 443, 53_123, "ответ".as_bytes()),
             start + Duration::from_millis(100),

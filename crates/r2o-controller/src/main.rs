@@ -5763,6 +5763,60 @@ fn r2o_quic_discovery_probe_path(
     r2o_discovery_resource_probe_paths(&target, Some(catalog), resource_memory).0
 }
 
+/// Подтверждённые QUIC-планы каталога для той же цели. Их проверяем
+/// раньше нового подбора, когда прямой Initial ответил, а рукопожатие
+/// дважды не завершилось.
+#[cfg(unix)]
+fn r2o_quic_catalog_candidates(
+    catalog: &Catalog,
+    host: &str,
+    family: u8,
+    port: u16,
+) -> Vec<r2o_controller::quic_replay::R2oQuicDiscoveryCandidate> {
+    use r2o_controller::quic_replay::{R2oQuicCandidateKind, R2oQuicDiscoveryCandidate};
+    let Ok(host) = r2o_controller::domain::normalize(host) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for box_record in &catalog.boxes {
+        for binding in &box_record.bindings {
+            if !binding.enabled
+                || binding.level < 3
+                || binding.recheck_since.is_some()
+                || binding.kind != "name"
+                || binding.transport != 17
+                || !(binding.family == 0 || binding.family == family)
+                || (binding.port != 0 && binding.port != port)
+                || !(binding.shape == 0 || binding.shape == SHAPE_QUIC)
+                || !r2o_controller::domain::normalize(&binding.target)
+                    .is_ok_and(|name| name == host)
+            {
+                continue;
+            }
+            let Some(plan) = box_record.plans.iter().find(|plan| {
+                plan.enabled
+                    && plan.id == binding.plan_id
+                    && plan.proto == "quic"
+                    && plan.text.len() < 4096
+            }) else {
+                continue;
+            };
+            if out.iter().any(|candidate: &R2oQuicDiscoveryCandidate| {
+                candidate.plan_text.as_deref() == Some(plan.text.as_str())
+            }) {
+                continue;
+            }
+            out.push(R2oQuicDiscoveryCandidate {
+                kind: R2oQuicCandidateKind::OriginalSingle(0),
+                name: format!("каталог: {}", binding.target),
+                directives: String::new(),
+                plan_text: Some(plan.text.clone()),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(unix)]
 fn r2o_discovery_volume_wire_len(
     target: &r2o_controller::discovery::DiscoveryTarget,
@@ -9138,6 +9192,7 @@ fn r2o_http_search_diagnostic_event(
 struct R2oQuicDiscoveryTask {
     server: std::net::SocketAddr,
     snapshot: Vec<u8>,
+    catalog_candidates: Vec<r2o_controller::quic_replay::R2oQuicDiscoveryCandidate>,
     probe_path: String,
     r2o_mark: Option<u32>,
     permit: r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
@@ -15262,6 +15317,7 @@ impl R2oQuicDiscoveryWorker {
             ControlClient::r2o_run_quic_discovery_trial(
                 task.server,
                 &task.snapshot,
+                task.catalog_candidates.clone(),
                 &task.probe_path,
                 &commands,
                 &cancel,
@@ -15839,6 +15895,69 @@ fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
         4 => r2o_syn_probe_seed(3, [0x74; 16]),
         5 => r2o_syn_probe_seed(4, [0x73; 16]),
         _ => None,
+    }
+}
+
+/// Текст того же холодного кандидата для сохранения подтверждённой
+/// привязки: SYN-проба хранит только plan_id, а каталог должен получить
+/// план, который можно применить после перезапуска без перебора.
+#[cfg(unix)]
+fn r2o_syn_probe_candidate_text(index: usize) -> Option<String> {
+    match index {
+        0 => r2o_controller::r2o_fallback::plan(7, SHAPE_MODERN, 0),
+        1..=5 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+            .into_iter()
+            .nth(index - 1),
+        _ => None,
+    }
+}
+
+/// Сохранить подтверждённый холодный кандидат как предварительную
+/// именную привязку с endpoint. После перезапуска первый SYN этого
+/// адреса сразу получает рабочий план, не проходя лестницу заново.
+#[cfg(unix)]
+fn r2o_save_syn_probe_binding(
+    probe: &R2oSynProbe,
+    hello_cache: &R2oTcpHelloCache,
+    catalog: &mut Catalog,
+    persistence: Option<&mut R2oCatalogPersistence>,
+    now: i64,
+) {
+    let Some(server) = probe
+        .host
+        .split('|')
+        .next()
+        .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+    else {
+        return;
+    };
+    let Some(target) = hello_cache.target_for_endpoint(server, std::time::Instant::now()) else {
+        return;
+    };
+    let plan_id: String = probe
+        .plan_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let plan_text = catalog
+        .boxes
+        .iter()
+        .flat_map(|record| &record.plans)
+        .find(|plan| plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id))
+        .map(|plan| plan.text.clone())
+        .or_else(|| r2o_syn_probe_candidate_text(probe.candidate));
+    let Some(plan_text) = plan_text else {
+        return;
+    };
+    if r2o_controller::discovery::add_measured_binding_with_input(
+        catalog, &target, &plan_text, now, 2,
+    )
+    .is_err()
+    {
+        return;
+    }
+    if let Some(persistence) = persistence {
+        persistence.mark_dirty();
     }
 }
 
@@ -34615,9 +34734,23 @@ impl ControlClient {
                                     )
                                 })
                                 .unwrap_or_else(|| "/".into());
+                            let catalog_candidates =
+                                discovery
+                                    .as_ref()
+                                    .map_or_else(Vec::new, |(_, catalog, _, _)| {
+                                        pending_host.as_deref().map_or_else(Vec::new, |host| {
+                                            r2o_quic_catalog_candidates(
+                                                catalog,
+                                                host,
+                                                pending_family,
+                                                pending.server.port(),
+                                            )
+                                        })
+                                    });
                             if !worker.queue(R2oQuicDiscoveryTask {
                                 server: pending.server,
                                 snapshot: pending.snapshot,
+                                catalog_candidates,
                                 probe_path,
                                 r2o_mark: pending.r2o_mark,
                                 permit,
@@ -36885,7 +37018,26 @@ impl ControlClient {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .props_observe_exchange(&event);
                     }
+                    let confirmed_before = self
+                        .r2o_executed_syn_probe(&event.key, &syn_probes)
+                        .and_then(|probe| syn_choices.get(&probe.host))
+                        .and_then(|choice| choice.confirmed);
                     self.r2o_note_syn_probe_exchange(&event, &syn_probes, &mut syn_choices);
+                    if confirmed_before.is_none()
+                        && let Some(probe) = self.r2o_executed_syn_probe(&event.key, &syn_probes)
+                        && syn_choices
+                            .get(&probe.host)
+                            .is_some_and(|choice| choice.confirmed == Some(probe.candidate))
+                        && let Some((_, catalog, _, _)) = &mut discovery
+                    {
+                        r2o_save_syn_probe_binding(
+                            probe,
+                            &tcp_hello_names,
+                            catalog,
+                            catalog_persistence.as_mut(),
+                            r2o_outcome_wall_time() as i64,
+                        );
+                    }
                     #[cfg(target_os = "linux")]
                     if discovery.is_some() {
                         initial_https_recovery.observe(
@@ -37911,6 +38063,61 @@ impl ControlClient {
     /// прикладной обмен. Если для её формы есть более доказанный общий план
     /// (много независимых целей и успехов), на первый SYN ставится он.
     #[cfg(unix)]
+    fn r2o_stored_endpoint_target(
+        catalog: &Catalog,
+        server: std::net::SocketAddr,
+    ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
+        let endpoint = server.to_string();
+        let family = if server.is_ipv4() { 4 } else { 6 };
+        let mut best: Option<(i32, i32, r2o_controller::discovery::DiscoveryTarget)> = None;
+        for box_record in &catalog.boxes {
+            for binding in &box_record.bindings {
+                if !binding.enabled
+                    || binding.endpoint != endpoint
+                    || binding.kind != "name"
+                    || binding.level < 2
+                    || binding.verified_by == R2O_VERBY_REPLAY_HANDSHAKE
+                    || binding.recheck_since.is_some()
+                    || (binding.port != 0 && binding.port != server.port())
+                    || (binding.family != 0 && binding.family != family)
+                    || binding.shape == 0
+                    || binding.shape == SHAPE_QUIC
+                {
+                    continue;
+                }
+                let Some(plan) = box_record
+                    .plans
+                    .iter()
+                    .find(|plan| plan.enabled && plan.id == binding.plan_id)
+                else {
+                    continue;
+                };
+                if PreparedCandidate::prepare(&plan.text, Some(binding.shape)).is_err() {
+                    continue;
+                }
+                let rank = (binding.level, binding.successes);
+                if best
+                    .as_ref()
+                    .is_none_or(|(level, successes, _)| rank > (*level, *successes))
+                {
+                    best = Some((
+                        binding.level,
+                        binding.successes,
+                        r2o_controller::discovery::DiscoveryTarget {
+                            host: binding.target.clone(),
+                            endpoint: endpoint.clone(),
+                            family,
+                            shape: binding.shape,
+                            tcp_profile: binding.tcp_profile,
+                        },
+                    ));
+                }
+            }
+        }
+        best.map(|(_, _, target)| target)
+    }
+
+    #[cfg(unix)]
     fn r2o_exact_name_syn_candidate(
         catalog: &Catalog,
         target: &r2o_controller::discovery::DiscoveryTarget,
@@ -38012,7 +38219,9 @@ impl ControlClient {
         }
         let host = server.to_string();
         let now = std::time::Instant::now();
-        let cached_target = hello_cache.target_for_endpoint(server, now);
+        let cached_target = hello_cache
+            .target_for_endpoint(server, now)
+            .or_else(|| Self::r2o_stored_endpoint_target(catalog, server));
         let exact_candidate = cached_target
             .as_ref()
             .and_then(|target| Self::r2o_exact_name_syn_candidate(catalog, target));
@@ -39289,6 +39498,8 @@ impl ControlClient {
         request_timeout: std::time::Duration,
         roots: &rustls::RootCertStore,
         retry_strategy: bool,
+        strict_complete: bool,
+        form: Option<r2o_core::quic_snapshot::R2oQuicForm>,
         started_at: std::time::Instant,
         measurement_permit: &mut r2o_controller::r2o_resource_limit::R2oMeasurementPermit,
         dns_service: Option<&r2o_core::dns_config::DnsService>,
@@ -39472,7 +39683,7 @@ impl ControlClient {
                 }
 
                 let data = runtime.block_on(
-                    r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_max_duration(
+                    r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                         probe.try_clone_socket()?,
                         server,
                         sni,
@@ -39480,6 +39691,7 @@ impl ControlClient {
                         request_timeout,
                         roots.clone(),
                         r2o_controller::r2o_quic_http3::R2O_QUIC_HTTP3_DEFAULT_BUDGET_PACKETS,
+                        form,
                         r2o_quic_trial_remaining(started_at, measurement_permit),
                     ),
                 );
@@ -39498,7 +39710,11 @@ impl ControlClient {
                 if r2o_quic_trial_remaining(started_at, measurement_permit).is_zero() {
                     return Err("истёк срок QUIC-испытания".into());
                 }
-                let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&data);
+                let data_verdict = if strict_complete {
+                    r2o_controller::quic_replay::r2o_quic_trial_data_verdict_complete(&data)
+                } else {
+                    r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&data)
+                };
                 outcome.data = Some(data);
                 outcome.applied = applied;
                 outcome.decision = r2o_quic_strategy_attempt_decision(
@@ -39558,6 +39774,7 @@ impl ControlClient {
     fn r2o_run_quic_discovery_trial(
         server: std::net::SocketAddr,
         snapshot: &[u8],
+        catalog_candidates: Vec<r2o_controller::quic_replay::R2oQuicDiscoveryCandidate>,
         probe_path: &str,
         commands: &dyn HttpSearchCommandSink,
         cancel: &AtomicBool,
@@ -39587,6 +39804,7 @@ impl ControlClient {
         // C `qp_now_ms`: бюджет прогона считается по монотонным мс от старта
         // classify_run, а не по Instant-дедлайну задачи.
         let budget_start_ms = r2o_controller::quic_replay::r2o_quic_qp_now_ms();
+        let quic_form = r2o_core::quic_snapshot::r2o_quic_snapshot_form(snapshot);
 
         if deny_recheck {
             if r2o_quic_trial_remaining(started_at, measurement_permit).is_zero() {
@@ -39631,7 +39849,7 @@ impl ControlClient {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let result = runtime.block_on(
-                r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_max_duration(
+                r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                     probe.try_clone_socket()?,
                     server,
                     &server_name,
@@ -39639,6 +39857,7 @@ impl ControlClient {
                     request_timeout,
                     roots.clone(),
                     r2o_controller::r2o_quic_http3::R2O_QUIC_HTTP3_DEFAULT_BUDGET_PACKETS,
+                    quic_form,
                     r2o_quic_trial_remaining(started_at, measurement_permit),
                 ),
             );
@@ -39658,7 +39877,7 @@ impl ControlClient {
                         )
                     {
                         let repeated = runtime.block_on(
-                            r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_max_duration(
+                            r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                                 repeat_socket,
                                 server,
                                 &server_name,
@@ -39666,6 +39885,7 @@ impl ControlClient {
                                 request_timeout,
                                 roots,
                                 r2o_controller::r2o_quic_http3::R2O_QUIC_HTTP3_DEFAULT_BUDGET_PACKETS,
+                                quic_form,
                                 repeat_remaining,
                             ),
                         );
@@ -39918,6 +40138,8 @@ impl ControlClient {
                     request_timeout,
                     &roots,
                     false,
+                    false,
+                    None,
                     started_at,
                     measurement_permit,
                     Some(service),
@@ -40108,6 +40330,7 @@ impl ControlClient {
             return Ok(None);
         }
         let mut residual_blocking = false;
+        let mut handshake_stall_seen = false;
         let mut baseline = None;
         let base_action =
             r2o_controller::quic_replay::r2o_quic_direct_action(trigger.pass, trigger.err, 3);
@@ -40186,7 +40409,7 @@ impl ControlClient {
                     return Ok(None);
                 }
                 let baseline_result = runtime.block_on(
-                    r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_max_duration(
+                    r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                         probe.try_clone_socket()?,
                         server,
                         &server_name,
@@ -40194,12 +40417,13 @@ impl ControlClient {
                         request_timeout,
                         roots.clone(),
                         r2o_controller::r2o_quic_http3::R2O_QUIC_HTTP3_DEFAULT_BUDGET_PACKETS,
+                        quic_form,
                         data_remaining,
                     ),
                 );
                 let baseline_verdict =
                     r2o_controller::quic_replay::r2o_quic_trial_data_verdict(&baseline_result);
-                let repeated_baseline;
+                let mut repeated_baseline = None;
                 match r2o_controller::quic_replay::r2o_quic_direct_data_action(
                     baseline_verdict,
                     None,
@@ -40237,7 +40461,7 @@ impl ControlClient {
                             return Ok(None);
                         }
                         let repeated_result = runtime.block_on(
-                            r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_max_duration(
+                            r2o_controller::r2o_quic_http3::r2o_quic_http3_measure_with_form_and_max_duration(
                                 repeat_socket,
                                 server,
                                 &server_name,
@@ -40245,6 +40469,7 @@ impl ControlClient {
                                 request_timeout,
                                 roots.clone(),
                                 r2o_controller::r2o_quic_http3::R2O_QUIC_HTTP3_DEFAULT_BUDGET_PACKETS,
+                                quic_form,
                                 repeat_remaining,
                             ),
                         );
@@ -40260,6 +40485,12 @@ impl ControlClient {
                                 *stall_cut = true;
                                 repeated_baseline = Some(repeated_result);
                                 println!("прямой обрыв HTTP/3 воспроизведён на двух соединениях");
+                            }
+                            r2o_controller::quic_replay::R2oQuicDirectDataAction::HandshakeStall => {
+                                handshake_stall_seen = true;
+                                println!(
+                                    "прямой HTTP/3: оба опыта без рукопожатия — проверяю подтверждённые рецепты каталога"
+                                );
                             }
                             r2o_controller::quic_replay::R2oQuicDirectDataAction::Flaky => {
                                 println!("прямой обрыв HTTP/3 встал только один раз из двух");
@@ -40364,10 +40595,15 @@ impl ControlClient {
         let mut clearance_decision = r2o_controller::quic_replay::R2oQuicFilterDecision::Unknown;
         let mut split_decision = r2o_controller::quic_replay::R2oQuicFilterDecision::Unknown;
         let mut next_candidate_address = 1;
-        let mut strategy_candidates = r2o_controller::quic_replay::r2o_quic_discovery_candidates(
+        let mut strategy_candidates = if handshake_stall_seen {
+            catalog_candidates
+        } else {
+            Vec::new()
+        };
+        strategy_candidates.extend(r2o_controller::quic_replay::r2o_quic_discovery_candidates(
             baseline.as_ref(),
             split_applicable,
-        );
+        ));
         for candidate in strategy_candidates.drain(..) {
             if cancel.load(Ordering::Relaxed) {
                 return Err("QUIC-испытание отменено".into());
@@ -40426,6 +40662,8 @@ impl ControlClient {
                 request_timeout,
                 &roots,
                 true,
+                handshake_stall_seen,
+                quic_form,
                 started_at,
                 measurement_permit,
                 None,
@@ -40478,7 +40716,11 @@ impl ControlClient {
                 println!("QUIC-кандидат «{}» не вернул замер HTTP/3", candidate.name);
                 continue;
             };
-            let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data);
+            let data_verdict = if handshake_stall_seen {
+                r2o_controller::quic_replay::r2o_quic_trial_data_verdict_complete(data)
+            } else {
+                r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
+            };
             if data.r2o_quic_stalled
                 || !r2o_controller::quic_replay::r2o_quic_data_proof_confirmed(
                     data.handshake_confirmed,
@@ -40567,6 +40809,8 @@ impl ControlClient {
                     request_timeout,
                     &roots,
                     false,
+                    handshake_stall_seen,
+                    quic_form,
                     started_at,
                     measurement_permit,
                     None,
@@ -40610,7 +40854,11 @@ impl ControlClient {
                 let Some(data) = outcome.data.as_ref() else {
                     continue;
                 };
-                let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data);
+                let data_verdict = if handshake_stall_seen {
+                    r2o_controller::quic_replay::r2o_quic_trial_data_verdict_complete(data)
+                } else {
+                    r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
+                };
                 if r2o_controller::quic_replay::r2o_quic_candidate_proves_selection(
                     decision,
                     outcome.applied,
@@ -40693,6 +40941,8 @@ impl ControlClient {
                     request_timeout,
                     &roots,
                     false,
+                    handshake_stall_seen,
+                    quic_form,
                     started_at,
                     measurement_permit,
                     None,
@@ -40756,7 +41006,11 @@ impl ControlClient {
                 let Some(data) = outcome.data.as_ref() else {
                     continue;
                 };
-                let data_verdict = r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data);
+                let data_verdict = if handshake_stall_seen {
+                    r2o_controller::quic_replay::r2o_quic_trial_data_verdict_complete(data)
+                } else {
+                    r2o_controller::quic_replay::r2o_quic_trial_data_verdict(data)
+                };
                 if r2o_controller::quic_replay::r2o_quic_candidate_proves_selection(
                     decision,
                     outcome.applied,
@@ -53895,6 +54149,44 @@ mod tests {
         assert_eq!(
             status.autopick["cooldown_seconds_left"],
             serde_json::Value::Null
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quic_catalog_candidates_prefer_confirmed_plan_for_the_same_host() {
+        let mut catalog = Catalog::default();
+        catalog.boxes.push(BoxRecord {
+            id: "box".into(),
+            plans: vec![r2o_controller::catalog::Plan {
+                id: "plan".into(),
+                proto: "quic".into(),
+                text: "r2o-plan 1 10\nid 00000000000000000000000000000000\nproto udp quic\nquicsplit 1\n".into(),
+                added: 1,
+                successes: 2,
+                enabled: true,
+            }],
+            bindings: vec![Binding {
+                kind: "name".into(),
+                target: "video.example".into(),
+                plan_id: "plan".into(),
+                level: 3,
+                enabled: true,
+                transport: 17,
+                family: 4,
+                shape: SHAPE_QUIC,
+                ..Binding::default()
+            }],
+            ..BoxRecord::default()
+        });
+        let candidates = super::r2o_quic_catalog_candidates(&catalog, "video.example", 4, 443);
+        assert_eq!(candidates.len(), 1);
+        assert!(
+            candidates[0]
+                .plan_text
+                .as_deref()
+                .unwrap()
+                .contains("quicsplit 1")
         );
     }
 
@@ -68739,6 +69031,42 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
+    fn stored_endpoint_target_applies_a_name_binding_before_sni() {
+        let server: std::net::SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let mut catalog = Catalog::default();
+        catalog.boxes.push(BoxRecord {
+            id: "box".into(),
+            plans: vec![r2o_controller::catalog::Plan {
+                id: "plan".into(),
+                proto: "tls".into(),
+                text: r2o_controller::r2o_fallback::r2o_pad64_seed(1, 0).unwrap(),
+                added: 1,
+                successes: 1,
+                enabled: true,
+            }],
+            bindings: vec![Binding {
+                kind: "name".into(),
+                target: "www.example.com".into(),
+                plan_id: "plan".into(),
+                level: 2,
+                enabled: true,
+                family: 4,
+                transport: 6,
+                shape: 1,
+                endpoint: server.to_string(),
+                ..Binding::default()
+            }],
+            ..BoxRecord::default()
+        });
+        let target = super::ControlClient::r2o_stored_endpoint_target(&catalog, server).unwrap();
+        assert_eq!(target.host, "www.example.com");
+        assert_eq!(target.endpoint, server.to_string());
+        assert_eq!(target.shape, 1);
+        assert_eq!(target.tcp_profile, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn выбор_syn_учитывает_только_исполненную_текущую_пробу() {
         use std::time::Instant;
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -69317,6 +69645,7 @@ group_block_proven: false,
         assert!(worker.queue(R2oQuicDiscoveryTask {
             server: endpoint,
             snapshot,
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit,
@@ -69452,6 +69781,7 @@ group_block_proven: false,
         assert!(worker.queue(R2oQuicDiscoveryTask {
             server,
             snapshot: first.clone(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit,
@@ -69706,6 +70036,7 @@ group_block_proven: false,
         let first = R2oQuicDiscoveryTask {
             server: "198.51.100.10:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit: gate.r2o_try_acquire().unwrap(),
@@ -69718,6 +70049,7 @@ group_block_proven: false,
         let second = R2oQuicDiscoveryTask {
             server: "198.51.100.20:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit: gate.r2o_try_acquire().unwrap(),
@@ -69809,6 +70141,7 @@ group_block_proven: false,
         let first = R2oQuicDiscoveryTask {
             server: "198.51.100.10:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit: gate.r2o_try_acquire().unwrap(),
@@ -69821,6 +70154,7 @@ group_block_proven: false,
         let second = R2oQuicDiscoveryTask {
             server: "198.51.100.20:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit: gate.r2o_try_acquire().unwrap(),
@@ -69869,6 +70203,7 @@ group_block_proven: false,
         assert!(worker.queue(R2oQuicDiscoveryTask {
             server: "198.51.100.77:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: Some(77),
             permit: gate.r2o_try_acquire().unwrap(),
@@ -69916,6 +70251,7 @@ group_block_proven: false,
         assert!(worker.queue(R2oQuicDiscoveryTask {
             server: "198.51.100.77:443".parse().unwrap(),
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/static/app.css".into(),
             r2o_mark: None,
             permit: gate.r2o_try_acquire().unwrap(),
@@ -70132,6 +70468,7 @@ group_block_proven: false,
         assert!(worker.queue(R2oQuicDiscoveryTask {
             server,
             snapshot: r2o_test_quic_initial_snapshot(),
+            catalog_candidates: Vec::new(),
             probe_path: "/".into(),
             r2o_mark: None,
             permit: gate.r2o_try_acquire().unwrap(),

@@ -1807,6 +1807,7 @@ pub fn bind_confirmed(
     input: u8,
     at: i64,
     port: u16,
+    endpoint: &str,
     fingerprint: Option<&Fingerprint>,
 ) -> Result<(), String> {
     if box_id.is_empty() || box_id.len() >= 40 {
@@ -1912,6 +1913,9 @@ pub fn bind_confirmed(
         saved.confirmed = at;
         saved.recheck_since = None;
         saved.recheck_mono = None;
+        if !endpoint.is_empty() {
+            saved.endpoint = endpoint.to_owned();
+        }
         if saved.plan_id != plan_id {
             saved.budget = 0;
         }
@@ -1946,6 +1950,7 @@ pub fn bind_confirmed(
         enabled: true,
         transport,
         port,
+        endpoint: endpoint.to_owned(),
         family,
         shape,
         tcp_profile,
@@ -2286,6 +2291,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
         input,
         now,
         port,
+        &target.endpoint,
         observed_fingerprint,
     )?;
 
@@ -2418,6 +2424,7 @@ pub fn add_confirmed_stun_endpoint_binding(
         1,
         now,
         endpoint.port(),
+        &endpoint.to_string(),
         None,
     )?;
     Ok(plan_id)
@@ -2544,6 +2551,7 @@ pub fn add_confirmed_dns_endpoint(
         1,
         now,
         endpoint.address.port(),
+        &endpoint.address.to_string(),
         None,
     )?;
     let binding = catalog
@@ -2630,7 +2638,7 @@ fn add_confirmed_quic_binding(
     let box_id = catalog.boxes[box_index].id.clone();
     bind_confirmed(
         catalog, &box_id, &plan_id, &plan_text, "quic", target, kind, 17, family, SHAPE_QUIC, 0, 6,
-        1, now, port, None,
+        1, now, port, "", None,
     )?;
     // C `verify_confirm` (`sched.c:9475-9489`) переносит измеренный путь в
     // подтверждённую привязку уже после `bind_confirmed`; пустой путь
@@ -4786,6 +4794,7 @@ mod tests {
             2,
             40,
             0,
+            "",
             None,
         )
         .unwrap();
@@ -4832,6 +4841,7 @@ mod tests {
             2,
             50,
             0,
+            "",
             None,
         )
         .unwrap();
@@ -4884,6 +4894,7 @@ mod tests {
             2,
             60,
             0,
+            "",
             None,
         )
         .unwrap();
@@ -4929,6 +4940,7 @@ mod tests {
                 input,
                 at,
                 0,
+                "",
                 fingerprint,
             )
             .unwrap();

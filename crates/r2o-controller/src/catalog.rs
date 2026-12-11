@@ -322,6 +322,10 @@ pub struct Binding {
     /// Ненулевой порт ограничивает адресную привязку одним endpoint.
     #[serde(skip_serializing_if = "is_zero")]
     pub port: u16,
+    /// Последний endpoint (IP:порт), на котором план был подтверждён.
+    /// Нужен холодному SYN, чтобы применить именную привязку до появления SNI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
     /// Измеренное число байтов запроса обычного DNS.
     #[serde(skip_serializing_if = "is_zero")]
     pub dns_query_bytes: u16,
@@ -1562,6 +1566,11 @@ fn merge_binding(base: Option<&Binding>, local: &Binding, latest: &Binding) -> B
         ),
         transport: local.transport,
         port: local.port,
+        endpoint: if latest.endpoint.is_empty() {
+            local.endpoint.clone()
+        } else {
+            latest.endpoint.clone()
+        },
         dns_query_bytes: merge_field(
             base.map(|base| &base.dns_query_bytes),
             &local.dns_query_bytes,

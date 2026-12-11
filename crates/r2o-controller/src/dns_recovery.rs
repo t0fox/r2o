@@ -785,6 +785,7 @@ impl Recovery {
                         let queued = quic.queue(R2oQuicDiscoveryTask {
                             server: attempt.request.endpoint,
                             snapshot: snapshot.take().expect("снят QUIC Initial"),
+                            catalog_candidates: Vec::new(),
                             probe_path: "/".into(),
                             r2o_mark: Some(trial_mark),
                             permit,
