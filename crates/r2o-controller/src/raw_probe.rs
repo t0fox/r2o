@@ -644,17 +644,17 @@ fn resolve_target(target: &ProbeTarget) -> Result<SocketAddr, ProbeError> {
     let ipv6 = target.host.contains(':');
     (target.host.as_str(), target.port)
         .to_socket_addrs()
-        .map_err(|error| ProbeError::Transport(format!("dial tcp: {error}")))?
+        .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?
         .find(|address| address.is_ipv6() == ipv6)
-        .ok_or_else(|| ProbeError::Transport("classify: адрес цели не разрешился".into()))
+        .ok_or_else(|| ProbeError::NoRoute("classify: адрес цели не разрешился".into()))
 }
 
 fn resolve_split_target(target: &ProbeTarget) -> Result<SocketAddr, ProbeError> {
     (target.host.as_str(), target.port)
         .to_socket_addrs()
-        .map_err(|error| ProbeError::Transport(format!("dial tcp: {error}")))?
+        .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?
         .next()
-        .ok_or_else(|| ProbeError::Transport("classify: адрес цели не разрешился".into()))
+        .ok_or_else(|| ProbeError::NoRoute("classify: адрес цели не разрешился".into()))
 }
 
 fn majority(pass: usize, total: usize) -> bool {

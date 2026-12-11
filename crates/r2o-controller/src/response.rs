@@ -776,6 +776,33 @@ fn io_error_text(error: &std::io::Error) -> String {
         .to_string()
 }
 
+/// Разложить ошибку `connect`/`socket` на локальную и удалённую причины.
+/// Локальный маршрут и ресурсы процесса не должны выглядеть как отказ
+/// удалённой стороны: классификатор иначе ставит `Unreachable`.
+fn probe_error_from_io(error: &io::Error, endpoint: &str) -> ProbeError {
+    let message = format!("dial tcp {endpoint}: {}", io_error_text(error));
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
+    ) {
+        return ProbeError::NoRoute(message);
+    }
+    if matches!(error.kind(), io::ErrorKind::PermissionDenied)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::EACCES | libc::EPERM)
+        )
+    {
+        return ProbeError::Local(message);
+    }
+    ProbeError::Transport(message)
+}
+
 #[allow(dead_code)]
 fn dial_marked_mode(
     target: &ProbeTarget,
@@ -821,7 +848,7 @@ fn dial_probe_target_mode(
     let ipv6 = target.host.contains(':');
     let addresses = (&target.host[..], target.port)
         .to_socket_addrs()
-        .map_err(|error| ProbeError::Transport(format!("dial tcp: {error}")))?;
+        .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?;
     let mut last_failure = None;
     for address in addresses.filter(|address| address.is_ipv6() == ipv6) {
         if cancelled() {
@@ -850,11 +877,8 @@ fn dial_probe_target_mode(
         Some(Ok(())) => Err(ProbeError::DialTimeout(format!(
             "dial tcp {endpoint}: i/o timeout"
         ))),
-        Some(Err(error)) => Err(ProbeError::Transport(format!(
-            "dial tcp {endpoint}: {}",
-            io_error_text(&error)
-        ))),
-        None => Err(ProbeError::Transport(format!(
+        Some(Err(error)) => Err(probe_error_from_io(&error, &endpoint)),
+        None => Err(ProbeError::NoRoute(format!(
             "dial tcp {endpoint}: no address found"
         ))),
     }
@@ -2404,6 +2428,45 @@ mod tcp_split_transport_tests {
             }
             Err(error) => panic!("неожиданная ошибка SO_MARK: {error}"),
         }
+    }
+
+    #[test]
+    fn local_connect_errors_are_not_transport_failures() {
+        use super::probe_error_from_io;
+        use crate::classify::ProbeError;
+
+        for error in [
+            std::io::Error::from_raw_os_error(libc::ENETUNREACH),
+            std::io::Error::from_raw_os_error(libc::EHOSTUNREACH),
+            std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL),
+        ] {
+            assert!(
+                matches!(
+                    probe_error_from_io(&error, "192.0.2.1:443"),
+                    ProbeError::NoRoute(_)
+                ),
+                "{error}"
+            );
+        }
+        for error in [
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+            std::io::Error::from_raw_os_error(libc::EACCES),
+        ] {
+            assert!(
+                matches!(
+                    probe_error_from_io(&error, "192.0.2.1:443"),
+                    ProbeError::Local(_)
+                ),
+                "{error}"
+            );
+        }
+        assert!(matches!(
+            probe_error_from_io(
+                &std::io::Error::from_raw_os_error(libc::ECONNREFUSED),
+                "192.0.2.1:443"
+            ),
+            ProbeError::Transport(_)
+        ));
     }
 }
 

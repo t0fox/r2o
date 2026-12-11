@@ -28774,6 +28774,10 @@ fn r2o_discovery_retry_after(
         Some(R2O_DISCOVERY_CLEAR_RETRY_FIRST)
     } else if verdict == Verdict::Flaky && reason.contains("замер не состоялся") {
         Some(std::time::Duration::ZERO)
+    } else if verdict == Verdict::LocalFailure {
+        // Локальная причина не лечится повтором через 15 секунд: маршрут
+        // или ресурсы процесса должны восстановиться сами.
+        None
     } else if matches!(
         verdict,
         Verdict::Inconclusive | Verdict::Flaky | Verdict::Unreachable
@@ -76019,6 +76023,7 @@ group_block_proven: false,
             Verdict::Address,
             Verdict::Response,
             Verdict::Unreachable,
+            Verdict::LocalFailure,
             Verdict::Clear,
             Verdict::NoQuic,
             Verdict::LocalAddress,
@@ -76041,6 +76046,26 @@ group_block_proven: false,
                 "{verdict:?} must keep the content path"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_failure_has_no_incomplete_retry() {
+        use r2o_controller::classify::Verdict;
+        use std::time::Duration;
+
+        assert_eq!(
+            super::r2o_discovery_retry_after(
+                false,
+                Verdict::LocalFailure,
+                "нет локального маршрута до цели"
+            ),
+            None
+        );
+        assert_eq!(
+            super::r2o_discovery_retry_after(false, Verdict::Unreachable, "нет TCP до цели"),
+            Some(Duration::from_secs(15))
+        );
     }
 
     #[cfg(unix)]
@@ -76074,6 +76099,14 @@ group_block_proven: false,
         assert_eq!(
             super::r2o_discovery_retry_after(false, Verdict::Unreachable, "нет TCP до цели"),
             Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            super::r2o_discovery_retry_after(
+                false,
+                Verdict::LocalFailure,
+                "нет локального маршрута до цели"
+            ),
+            None
         );
         assert_eq!(
             super::r2o_discovery_retry_after(true, Verdict::Inconclusive, "частичный ответ"),

@@ -135,6 +135,7 @@ fn run_fixture(fixture_text: &str) -> &'static str {
         Ok(ProbeOutcome::Unproven | ProbeOutcome::UnprovenUnmarked) => "UNPROVEN",
         Err(ProbeError::Transport(_))
         | Err(ProbeError::RawConnectTimeout { .. })
+        | Err(ProbeError::NoRoute(_))
         | Err(ProbeError::Local(_)) => "ERROR",
         Err(ProbeError::DialTimeout(_)) => "DIAL_TIMEOUT",
         Err(ProbeError::Unsupported(_)) => "UNSUPPORTED",

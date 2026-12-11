@@ -97,7 +97,7 @@ ACK-проба отправляет переданный ClientHello, а вет�
 
 | ID | Находка | Статус |
 |---|---|---|
-| <a id="disc-transport-local"></a> **DISC-TRANSPORT-LOCAL** | `dial_probe_target_mode` заворачивает локальные `ENETUNREACH`/`EMFILE`/`EACCES` в `Transport`, классификатор ставит `Unreachable`. Нужны `NoRoute`/`LocalError`. [CLS-07](evidence.md#ev-cls-07) | открыта |
+| <a id="disc-transport-local"></a> **DISC-TRANSPORT-LOCAL** | `dial_probe_target_mode` заворачивает локальные `ENETUNREACH`/`EMFILE`/`EACCES` в `Transport`, классификатор ставит `Unreachable`. Разделены `NoRoute`/`Local`/`Transport`; `LocalFailure` не запускает поиск и 15-секундный повтор. [CLS-07](evidence.md#ev-cls-07) | реализовано 11.12, проверено на p04g |
 | <a id="disc-fallback-ladder"></a> **DISC-FALLBACK-LADDER** | Очередь допускает до 53 индексов (4 chunk + 49 не-chunk); запускается без деления на fast/deep и без ранней остановки. Решение: не удалять, а оставить fast 8 и deep 8–12 только для `Opaque`/`Inconclusive` после property/рецепта. [Раздел 11 отчёта](classification-plan-selection-2026-12-10.md#cls-fallback49) · [CLS-17](evidence.md#ev-cls-17) | решение: сузить |
 | <a id="disc-dns-policy"></a> **DISC-DNS-POLICY** | `127.0.0.1`/`0.0.0.0` теперь дают `LocalAddress` без TCP-проб и повтора 15 с; тест на оба адреса прошёл. [CLS-08](evidence.md#ev-cls-08) | реализовано 11.12, проверено |
 | <a id="disc-address-clear"></a> **DISC-ADDRESS-CLEAR** | Адресный `Clear` возвращается до HTTP/объёма (`main.rs:23206-23209`), сертификат и ALPN не проверяются. [CLS-09](evidence.md#ev-cls-09) | открыта |

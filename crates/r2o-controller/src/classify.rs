@@ -984,8 +984,15 @@ pub fn trigger_accepts(accept: Accept, bytes: &[u8]) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProbeError {
     DialTimeout(String),
-    RawConnectTimeout { message: String, peer: SocketAddr },
+    RawConnectTimeout {
+        message: String,
+        peer: SocketAddr,
+    },
     Transport(String),
+    /// Локальный маршрут до цели отсутствует: `ENETUNREACH`,
+    /// `EHOSTUNREACH`, `EADDRNOTAVAIL`, `EAFNOSUPPORT`. Это отказ
+    /// этажа IP/маршрута, а не ответ фильтра.
+    NoRoute(String),
     Local(String),
     Unsupported(String),
 }
@@ -996,6 +1003,7 @@ impl ProbeError {
             Self::DialTimeout(message)
             | Self::RawConnectTimeout { message, .. }
             | Self::Transport(message)
+            | Self::NoRoute(message)
             | Self::Local(message)
             | Self::Unsupported(message) => message,
         }
@@ -1011,6 +1019,12 @@ impl ProbeError {
 
     fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported(_))
+    }
+
+    /// Локальная причина: нет маршрута или исчерпаны ресурсы процесса.
+    /// Такой исход нельзя выдавать за отказ удалённой стороны.
+    fn is_local_failure(&self) -> bool {
+        matches!(self, Self::NoRoute(_) | Self::Local(_))
     }
 }
 
@@ -1485,6 +1499,9 @@ pub enum Verdict {
     /// Имя разрешается в приватный адрес, замер
     /// провайдерской блокировки не проводился. Планов не предлагать.
     LocalAddress,
+    /// До цели нет локального маршрута или не хватило ресурсов процесса.
+    /// Это не отказ удалённой стороны; планов не предлагать.
+    LocalFailure,
 }
 
 /// C `map_verdict` (`detect/classify.c:95-112`): коды `D2K_DV_*` →
@@ -1521,6 +1538,7 @@ impl Verdict {
             Self::Response => "response",
             Self::NoQuic => "no_quic",
             Self::LocalAddress => "local_address",
+            Self::LocalFailure => "local_failure",
         }
     }
 
@@ -1539,6 +1557,7 @@ impl Verdict {
             Self::Response => 8,
             Self::NoQuic => 9,
             Self::LocalAddress => 10,
+            Self::LocalFailure => 11,
             Self::Poisonable => 3,
         }
     }
@@ -1559,6 +1578,7 @@ pub const fn r2o_sched_verdict_name(code: u8) -> &'static str {
         8 => "режут ответ сервера",
         9 => "хост не обслуживает HTTP/3",
         10 => "имя разрешается в приватный адрес",
+        11 => "локальная ошибка маршрута или ресурса",
         _ => "неизвестный вердикт",
     }
 }
@@ -1660,6 +1680,8 @@ struct Tally {
     pass: usize,
     fail: usize,
     errors: usize,
+    /// Сколько из `errors` — локальные (маршрут/ресурсы), а не удалённый отказ.
+    local_errors: usize,
     unproven: usize,
     unmarked: bool,
     mixed_early: bool,
@@ -1872,6 +1894,7 @@ fn measure<B: ProbeBackend>(
             pass: seed.pass,
             fail: seed.fail,
             errors: seed.errors,
+            local_errors: 0,
             unproven: seed.unproven,
             unmarked: !seed.marked,
             error: seed.error.clone().map(ProbeError::Transport),
@@ -2025,6 +2048,13 @@ fn measure<B: ProbeBackend>(
 
         if terminal_transport_failure {
             tally.errors += 1;
+            if outcome
+                .as_ref()
+                .err()
+                .is_some_and(ProbeError::is_local_failure)
+            {
+                tally.local_errors += 1;
+            }
             if tally.error.is_none() {
                 tally.error = outcome.err();
             }
@@ -2050,6 +2080,9 @@ fn measure<B: ProbeBackend>(
             Err(error) => {
                 tally.fail += 1;
                 tally.errors += 1;
+                if error.is_local_failure() {
+                    tally.local_errors += 1;
+                }
                 if tally.error.is_none() {
                     tally.error = Some(error);
                 }
@@ -2117,6 +2150,21 @@ pub fn dial_deadline_err(error: &str) -> bool {
 
 fn is_dial_timeout_text(error: &str) -> bool {
     dial_deadline_err(error)
+}
+
+/// Локальный отказ маршрута или ресурсов процесса: формулировка не должна
+/// выглядеть как вердикт удалённой стороны.
+fn local_failure_reason(error: &ProbeError) -> String {
+    match error {
+        ProbeError::NoRoute(message) => format!("нет локального маршрута до цели: {message}"),
+        ProbeError::Local(message) => {
+            format!("локальная ошибка при подключении к цели: {message}")
+        }
+        _ => format!(
+            "локальная ошибка при подключении к цели: {}",
+            error.message()
+        ),
+    }
 }
 
 fn append_reason(reason: &mut String, tail: &str) {
@@ -2255,6 +2303,10 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
                     .expect("error count without error")
                     .message()
             );
+        } else if base.local_errors == options.repeats {
+            result.verdict = Verdict::LocalFailure;
+            result.reason =
+                local_failure_reason(base.error.as_ref().expect("error count without error"));
         } else {
             result.verdict = Verdict::Unreachable;
             result.reason = format!(
@@ -2269,11 +2321,17 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
         return result;
     }
     if !options.full_detect_semantics && base.pass == 0 && base.errors == options.repeats {
-        result.reason = format!(
-            "нет TCP до цели: ни один из {} опытов не состоялся",
-            options.repeats
-        );
-        result.verdict = Verdict::Unreachable;
+        if base.local_errors == options.repeats {
+            result.verdict = Verdict::LocalFailure;
+            result.reason =
+                local_failure_reason(base.error.as_ref().expect("error count without error"));
+        } else {
+            result.reason = format!(
+                "нет TCP до цели: ни один из {} опытов не состоялся",
+                options.repeats
+            );
+            result.verdict = Verdict::Unreachable;
+        }
         finish(&mut result, &options, start);
         return result;
     }
@@ -3527,6 +3585,85 @@ mod raw_connect_fallback_tests {
     }
 
     #[test]
+    fn local_route_failures_are_not_remote_unreachable() {
+        let trigger = Trigger {
+            name: "fixture".into(),
+            payload: b"ABCD".to_vec(),
+            accept: super::Accept::Any,
+        };
+        for full_detect_semantics in [false, true] {
+            for (label, error) in [
+                (
+                    "no route",
+                    ProbeError::NoRoute("network is unreachable".into()),
+                ),
+                (
+                    "process resources",
+                    ProbeError::Local("too many open files".into()),
+                ),
+            ] {
+                let mut backend = ScriptedBackend {
+                    outcomes: vec![Err(error); 3].into(),
+                    control_results: VecDeque::new(),
+                    targets: Vec::new(),
+                    controls: Vec::new(),
+                    cancel_after: None,
+                };
+                let options = ClassifyOptions {
+                    repeats: 3,
+                    allow_loopback: true,
+                    full_detect_semantics,
+                    confirm_clear: true,
+                    ..ClassifyOptions::default()
+                };
+
+                let result =
+                    super::run_with_backend("127.0.0.1:443", &trigger, options, &mut backend);
+
+                assert_eq!(
+                    result.verdict,
+                    Verdict::LocalFailure,
+                    "{label}, full={full_detect_semantics}"
+                );
+                assert_eq!(result.probes, 3, "{label}");
+                assert!(
+                    result.reason.contains("локальн"),
+                    "{label}: {}",
+                    result.reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_refusal_stays_unreachable() {
+        let mut backend = ScriptedBackend {
+            outcomes: vec![Err(ProbeError::Transport("connection refused".into())); 3].into(),
+            control_results: VecDeque::new(),
+            targets: Vec::new(),
+            controls: Vec::new(),
+            cancel_after: None,
+        };
+        let trigger = Trigger {
+            name: "fixture".into(),
+            payload: b"ABCD".to_vec(),
+            accept: super::Accept::Any,
+        };
+        let options = ClassifyOptions {
+            repeats: 3,
+            allow_loopback: true,
+            full_detect_semantics: true,
+            confirm_clear: true,
+            ..ClassifyOptions::default()
+        };
+
+        let result = super::run_with_backend("127.0.0.1:443", &trigger, options, &mut backend);
+
+        assert_eq!(result.verdict, Verdict::Unreachable);
+        assert!(result.reason.contains("нет TCP до цели"));
+    }
+
+    #[test]
     fn partial_baseline_transport_errors_continue_to_the_split_question() {
         let mut backend = ScriptedBackend {
             outcomes: [
@@ -4450,6 +4587,7 @@ mod verdict_name_tests {
         use super::{Verdict, r2o_sched_verdict_name_for};
         assert_eq!(Verdict::NoQuic.sched_code(), 9);
         assert_eq!(Verdict::LocalAddress.sched_code(), 10);
+        assert_eq!(Verdict::LocalFailure.sched_code(), 11);
         assert_eq!(
             r2o_sched_verdict_name_for(Verdict::NoQuic),
             "хост не обслуживает HTTP/3"
@@ -4458,8 +4596,13 @@ mod verdict_name_tests {
             r2o_sched_verdict_name_for(Verdict::LocalAddress),
             "имя разрешается в приватный адрес"
         );
+        assert_eq!(
+            r2o_sched_verdict_name_for(Verdict::LocalFailure),
+            "локальная ошибка маршрута или ресурса"
+        );
         assert_eq!(Verdict::NoQuic.as_str(), "no_quic");
         assert_eq!(Verdict::LocalAddress.as_str(), "local_address");
+        assert_eq!(Verdict::LocalFailure.as_str(), "local_failure");
     }
 }
 

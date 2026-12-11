@@ -3897,6 +3897,49 @@ TCP-классификаторе не используется.
 **Сценарий.** netns с удалённым маршрутом к цели и контрольным адресом.
 Ожидание: `NoRoute`/`LocalError`, не `Unreachable`.
 
+**Реализовано 11 декабря в `r2o-20261211-p04g`.** `ProbeError`
+разделён на `NoRoute`, `Local` и `Transport`: `ENETUNREACH`,
+`EHOSTUNREACH`, `EADDRNOTAVAIL`, `EAFNOSUPPORT` дают `NoRoute`;
+`EMFILE`, `ENFILE`, `EACCES`, `EPERM` — `Local`;
+`ECONNREFUSED` остаётся `Transport`. Ошибка разрешения имени тоже
+считается локальной. Классификатор выставляет
+`Verdict::LocalFailure` с причиной «нет локального маршрута до цели»,
+не запускает поиск плана и не назначает 15-секундный повтор.
+`Unreachable` остаётся только для удалённого отказа транспорта.
+
+**Стенд на роутере.** Временный маршрут
+`ip route add unreachable 192.0.2.0/24`, один зонд к
+`192.0.2.1:443`. На `p04f` получено:
+
+```text
+вердикт: unreachable
+причина: нет TCP до цели: dial tcp 192.0.2.1:443: Host is unreachable
+```
+
+На `p04g` в тех же условиях:
+
+```text
+вердикт: local_failure
+причина: нет локального маршрута до цели: dial tcp 192.0.2.1:443: Host is unreachable
+```
+
+Маршрут удалён после пробы, роутер не перезагружался.
+
+**Тесты.** Полный набор `r2o-controller` — 789 passed, 2 ignored.
+Добавлены `local_route_failures_are_not_remote_unreachable` (оба
+режима семантики, `NoRoute` и `Local`),
+`remote_refusal_stays_unreachable`,
+`local_connect_errors_are_not_transport_failures`,
+`local_failure_has_no_incomplete_retry`; тесты интеграции
+`measurement_send_timeout`/`measurement_interruption` обновлены под
+новый вариант ошибки.
+
+**Сборка.** controller 9 041 832 байт, SHA-256
+`5361c8cebab3c4847d2ded02ecbf929063f1e4222591efd2fbef4c4495acb576`;
+datapath после strip 1 853 288 байт, SHA-256
+`6ae1614a79ef309aa02d0e8d87488aeb02c034ce53f59816cf4b554dfbe75fb9`.
+Резервная копия — `E:\r2o-work\router-backup\audit-20261211-131031`.
+
 <a id="ev-cls-08"></a>
 
 ### CLS-08 · DNS-политика `127.0.0.1` даёт `Flaky`
@@ -4443,6 +4486,24 @@ YouTube video — нет; отдельный YouTube-only сразу после 
 за 19 с, `googlevideo` — timeout 20 с. Это внешний отказ YouTube в
 момент проверки, а не результат p04f. Более ранний post-restart
 YouTube-only в этом же цикле дал 3/3.
+
+**Чистая серия p04g (P1-2).** YouTube home 2/3, YouTube video 1/3,
+Discord UI 2/3, x.com 3/3, Rutracker 3/3, Rutor.info 3/3,
+Rutor.is 3/3, LinkedIn 2/3, NNM-Club 2/3, DPI-CHECKER 3/3,
+Instagram 3/3, Facebook 3/3, ntc.party 0/3. В прогонах 2 и 3
+`youtube_video` не получил `domcontentloaded` за 30 с. Сразу после
+серии отдельный YouTube-only дал 0/3, а прямой `curl` с ПК вернул
+reset за 19,3 с и timeout `googlevideo` 19,3 с; `wget` с роутера —
+timeout. Это внешний отказ YouTube в окне проверки, а не результат
+p04g.
+
+**После перезапуска R2O на p04g.** YouTube home — 200, YouTube video
+прошёл с первым кадром и стабильным воспроизведением, Discord UI —
+200, x.com — 200, Rutor.info/Rutor.is — 200, DPI-CHECKER — 200,
+NNM-Club — 200. Rutracker, LinkedIn, Instagram, Facebook и ntc.party
+в этом прогоне не открылись по внешним тайм-аутам. Серия p04g не
+принята как чистая 3× из-за внешнего отказа YouTube; данные p04f и
+p04g не показывают регрессии по локальным ошибкам маршрута.
 
 <a id="ev-cls-26"></a>
 

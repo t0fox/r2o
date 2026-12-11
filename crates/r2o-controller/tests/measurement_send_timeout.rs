@@ -70,6 +70,7 @@ fn send_timeout_is_an_experiment_error_not_a_negative_probe() {
     let result_name = match &result {
         Err(ProbeError::Transport(_))
         | Err(ProbeError::RawConnectTimeout { .. })
+        | Err(ProbeError::NoRoute(_))
         | Err(ProbeError::Local(_)) => "ERROR",
         Ok(ProbeOutcome::Rejected | ProbeOutcome::RejectedUnmarked) => "REJECTED",
         Ok(ProbeOutcome::Accepted | ProbeOutcome::AcceptedUnmarked) => "ACCEPTED",
@@ -83,6 +84,7 @@ fn send_timeout_is_an_experiment_error_not_a_negative_probe() {
             result,
             Err(ProbeError::Transport(_))
                 | Err(ProbeError::RawConnectTimeout { .. })
+                | Err(ProbeError::NoRoute(_))
                 | Err(ProbeError::Local(_))
         ),
         "d2o treats a timed-out write as an experiment error; Rust returned {result_name}"
