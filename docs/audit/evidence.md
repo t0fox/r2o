@@ -4444,9 +4444,11 @@ DPI-CHECKER 2/3, Instagram 2/3, Facebook 2/3. Пробы по прогонам:
 Rutor.info/Rutor.is, LinkedIn, NNM-Club, DPI-CHECKER, Instagram и
 Facebook — 200; x.com и ntc.party — внешние тайм-ауты. Проб всего 58.
 
-**Ограничение.** Discord voice/stream требует авторизованной сессии
-пользователя; автоматический прогон помечает его `auth_required` и не
-считает ни pass, ни fail.
+**Discord voice/stream.** Автоматический прогон помечает голосовой
+сценарий `auth_required` и не считает ни pass, ни fail: нужна
+авторизованная сессия. Пользователь вручную подтвердил на опубликованном
+релизе, что Discord работает, голосовые каналы подключаются и стримы
+воспроизводятся.
 
 **Сборка.** `r2o-20261211-p04o`: controller 9 045 144 байт, SHA-256
 `b52909419fc8aa4a5018a7bf44f29abf14f61f8e233f753ca74ee6bf8b903a60`;
