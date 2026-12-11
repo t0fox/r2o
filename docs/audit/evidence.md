@@ -3776,6 +3776,16 @@ assert!(result.application_verified);
 `ProtocolResponse`, привязки нет; direct path не повторяет 15 с.
 Фактически: candidate trial даёт `Application`, direct path — цикл.
 
+**Реализация 11 декабря.** В `R2oRequestPageLevel` добавлен
+`ProtocolResponse = 7`. Полный 4xx/5xx с валидным обрамлением
+возвращает этот уровень, `application_verified` для него false, а
+бюджет пакетов не измеряется. Начальное `application_verified`
+ограничено `200..400`; `r2o_verified_http_response` больше не
+принимает 4xx/5xx. Тест `complete_4xx_is_protocol_response_not_application`
+проверяет 403: `ProtocolResponse`, `NotMeasured`, причина содержит
+`HTTP 403`. Тест бюджета переведён на 200 и по-прежнему проверяет
+три повторных запроса. Все 69 `fetch::tests` прошли на aarch64.
+
 <a id="ev-cls-03"></a>
 
 ### CLS-03 · `cluster_id` не передаётся при выборе группы
@@ -4271,6 +4281,40 @@ Rutor.info, LinkedIn, Facebook и Discord UI подтверждают внешн
 `classify::hello_ack_tests` — 2/2,
 `classify::raw_connect_fallback_tests::loopback_and_unspecified_targets_are_local_address`
 — 1/1, `groups::tests` — 10/10. Все на aarch64.
+
+<a id="ev-cls-22"></a>
+
+### CLS-22 · Candidate path 4xx/5xx: сборка и матрица 11 декабря
+
+Связано с [TLS-HTTP-STATUS](findings.md#tls-http-status) и
+[CLS-02](#ev-cls-02).
+
+**Сборка.** `r2o-20261211-http`: controller 9 035 592 байта,
+SHA-256 `6c5e96c77c2172f50053526eed820db08de49ffe79c2c7d04d78d19da7c8a8e2`;
+datapath после strip 1 853 160 байт, SHA-256
+`bb1f2e02ac753994dfb62a41a00402ec226c6cd67a4aebc28b7b21d7a12c11b1`.
+Оба файла заменены поверх существующих, резервная копия —
+`E:\r2o-work\router-backup\audit-20261211-084722`; версии и wire
+совпадают, панель работает.
+
+**Матрица 3× (каталог очищен один раз).** YouTube home 2/3,
+YouTube video 2/3 (первый кадр и 12 с в успешных), Discord UI 2/3,
+LinkedIn 3/3, NNM-Club 3/3, Instagram 3/3, Rutor.info 2/3,
+Rutor.is 2/3, Facebook 1/3, Rutracker 0/3, DPI-CHECKER 1/3,
+x.com 0/3, ntc.party 0/3. Rutracker 0/3 и DPI-CHECKER 1/3 уже
+наблюдались на предыдущей сборке в том же внешнем окне; изменение
+их не затрагивает. Новых отказов относительно `audit2` нет.
+
+**После перезапуска R2O.** YouTube home, YouTube video (первый кадр
+и 12 с), Discord UI, DPI-CHECKER, Rutor.info, Rutor.is, LinkedIn,
+NNM-Club и Instagram прошли; Rutracker, Facebook, x.com и ntc.party
+получили внешние тайм-ауты. Discord UI открывался 23 с, LinkedIn —
+22 с, что подтверждает внешнее замедление.
+
+**Тесты.** Все 69 `fetch::tests` прошли на aarch64, включая
+`complete_4xx_is_protocol_response_not_application` (403 →
+`ProtocolResponse`, `NotMeasured`) и тест повторного бюджета,
+переведённый на 200.
 
 <a id="ev-sources"></a>
 

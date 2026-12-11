@@ -11524,7 +11524,7 @@ fn r2o_verified_http_response(fetch: &r2o_controller::fetch::FetchResult) -> boo
             || fetch
                 .body_expected
                 .is_none_or(|expected| expected == fetch.body_bytes))
-        && (fetch.status == 101 || (200..600).contains(&fetch.status))
+        && (fetch.status == 101 || (200..400).contains(&fetch.status))
         && !fetch.cloudflare_challenge
         && !matches!(
             fetch.http_outcome,

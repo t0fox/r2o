@@ -345,6 +345,9 @@ pub enum R2oRequestPageLevel {
     Challenge = 4,
     BlockPage = 5,
     Denied = 6,
+    /// Полный 4xx/5xx: протокол ответил, но это не подтверждение
+    /// прикладного обмена и не повод повторять бюджет пакетов.
+    ProtocolResponse = 7,
 }
 
 /// Уже разобранный ответ/IO-исход одного шага `request_page_budget`.
@@ -539,7 +542,17 @@ pub fn r2o_request_page_budget_from_state(
             format!("HTTP {}: таблица стилей не получена", response.status),
         );
     }
-    if response.status != 0
+    if response.status >= 400 && response.complete && response.framing_valid {
+        return r2o_request_page_final(
+            state,
+            R2oRequestPageLevel::ProtocolResponse,
+            format!(
+                "HTTP {}: полный ответ протокола, а не подтверждение прикладного обмена",
+                response.status
+            ),
+        );
+    }
+    if (200..300).contains(&response.status)
         && response.complete
         && response.framing_valid
         && (!state.requested_range || matches!(response.status, 200 | 206))
@@ -2795,7 +2808,7 @@ fn r2o_fetch_connected_stream_with_roots_and_encoding_and_counter(
         );
         let http_outcome = http_reply.outcome;
         let mut application_verified = complete
-            && parser.status() >= 200
+            && (200..400).contains(&parser.status())
             && !cloudflare_challenge
             && !matches!(
                 http_outcome,
@@ -6783,6 +6796,47 @@ mod tests {
     }
 
     #[test]
+    fn complete_4xx_is_protocol_response_not_application() {
+        let response = super::R2oRequestPageResponse {
+            status: 403,
+            body_bytes: 6,
+            body_expected: 6,
+            complete: true,
+            framing_valid: true,
+            range_expected: None,
+            css_content_type: false,
+            cloudflare_challenge: false,
+            location: String::new(),
+            outcome: R2oFetchHttpOutcome::Positive,
+            evidence: "HTTP 403".into(),
+            connection_close: false,
+            local_limit: false,
+            read_error: String::new(),
+        };
+        let state = super::R2oRequestPageBudgetState {
+            host: "localhost",
+            initial_path: Some("/"),
+            requested_range: false,
+            redirects: 0,
+            tls12: false,
+            response: &response,
+            budget: None,
+            write_error: None,
+        };
+        let super::R2oRequestPageDecision::Final(outcome) =
+            super::r2o_request_page_budget_from_state(&state)
+        else {
+            panic!("ожидался итог протокольного ответа");
+        };
+        assert_eq!(outcome.level, super::R2oRequestPageLevel::ProtocolResponse);
+        assert_eq!(
+            outcome.budget,
+            crate::r2o_volume::R2oVolumePacketBudget::NotMeasured
+        );
+        assert!(outcome.reason.contains("HTTP 403"), "{}", outcome.reason);
+    }
+
+    #[test]
     fn https_range_требует_свой_запрос_и_полное_тело() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use rustls::{ServerConfig, ServerConnection};
@@ -7139,7 +7193,7 @@ mod tests {
                 }
                 requests += 1;
                 let headers = format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(headers.as_bytes()).unwrap();
@@ -7177,7 +7231,7 @@ mod tests {
             |_| packet_counts.next(),
         )
         .expect("завершить HTTP-проверку бюджета TCP");
-        assert_eq!(result.status, 403);
+        assert_eq!(result.status, 200);
         assert!(result.complete);
         assert!(result.application_verified);
         assert_eq!(
