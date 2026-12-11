@@ -4430,6 +4430,12 @@ LinkedIn/Facebook/Discord.
 потому что голосовые привязки были runtime-only. Следующий голосовой
 канал создаст одну `auto-voice`, а не новую коробку на канал.
 
+**Сборка.** `r2o-20261211-p04l`: controller 9 045 016 байт, SHA-256
+`1d5b47e544ca510ee7e9bf6b10105651c68d4659315415bf50ec492c40c8abe1`;
+datapath после strip 1 853 608 байт, SHA-256
+`fff0ac52cafb0d58ab33d461146dc784122b6d1933e3d4993d06e4542d39654a`.
+Резервная копия — `E:\r2o-work\router-backup\audit-20261211-154055`.
+
 <a id="ev-cls-28"></a>
 
 ### CLS-28 · Предварительная привязка в быстром пути
@@ -4464,10 +4470,11 @@ datapath после strip 1 853 160 байт, SHA-256
 `provisional_exact_name_binding_is_a_syn_candidate_but_level_one_is_not`,
 `replay_only_exact_binding_prefers_a_proven_generic_plan`,
 `unknown_target_profile_still_uses_known_exact_binding`.
-Полный набор `r2o-controller` дал 562 passed, 15 failed, 6 ignored;
+Полный набор `r2o-controller` дал 564 passed, 13 failed, 6 ignored;
 падения относятся к устаревшим ожиданиям `saved_state`/каталога после
-P0-4 (`level` 2 вместо 3, пустая коробка удаляется) и требуют
-отдельной правки тестов, а не отката поведения.
+P0-4 (`level` 2 вместо 3, пустая коробка удаляется, счётчик
+пропущенных команд) и требуют отдельной правки тестов, а не отката
+поведения.
 
 <a id="ev-cls-24"></a>
 
