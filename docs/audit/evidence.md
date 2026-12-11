@@ -4468,6 +4468,16 @@ datapath после strip 1 853 560 байт, SHA-256
 Панель и Telegram в выпуске — applet-ссылки на controller; отдельные
 бинарники не подменяют общий inode.
 
+**Панель p06m.** Чтобы уложиться в предел mipsel-панели 1 100 000 байт,
+карточка базы IP сжата: остались заголовок, кнопка и спиннер внутри
+кнопки. controller 9 087 544 байта, SHA-256
+`33fc9cfc8d61c10ba3b515c1332c2f93d58f5729e297f538ff515cf2a342c029`;
+datapath 1 853 112 байт, SHA-256
+`7b27a234035fa2864478fe89dcbd13fec05e4494f182502f14d84fbdf7a12cf6`.
+Discovery-код не менялся. В браузере проверено: до нажатия кнопка
+активна и спиннер скрыт; во время обновления кнопка заблокирована,
+спиннер виден; после завершения кнопка снова активна, спиннер скрыт.
+
 <a id="ev-cls-32"></a>
 
 ### CLS-32 · Чистая серия p06e: зональный первый SYN и очистка кандидатов
@@ -4562,6 +4572,40 @@ YouTube home — 200 за 2,1 с, YouTube video — первый кадр и с�
 Rutracker — 200 за 21,6 с, Rutor.info/Rutor.is, LinkedIn, NNM-Club,
 DPI-CHECKER, Instagram и Facebook — 200; ntc.party — внешний
 `ERR_CONNECTION_RESET`. Проб 32, целей 120.
+
+**Финальная чистая серия p06m.** Каталог очищался один раз штатным
+`--clear-catalog` (57 байт); между прогонами опыт накапливался. Сборка
+p06m отличается от p06l только компактной панелью; Discovery-код тот же.
+
+| Ресурс | Прогон 1 | Прогон 2 | Прогон 3 | Итог |
+|---|---|---|---|---|
+| YouTube home | pass | pass | pass | 3/3 |
+| YouTube video | pass | pass | pass | 3/3 |
+| Discord UI | pass | pass | pass | 3/3 |
+| x.com | pass | pass | pass | 3/3 |
+| Rutracker | pass | pass | fail | 2/3 |
+| Rutor.info | pass | pass | pass | 3/3 |
+| Rutor.is | pass | pass | pass | 3/3 |
+| LinkedIn | pass | pass | pass | 3/3 |
+| NNM-Club | pass | pass | pass | 3/3 |
+| ntc.party | fail | fail | fail | 0/3 |
+| DPI-CHECKER | pass | pass | pass | 3/3 |
+| Instagram login | pass | pass | pass | 3/3 |
+| Facebook login | pass | pass | pass | 3/3 |
+
+`Rutracker` в третьем прогоне упёрся в 30-секундный тайм-аут браузера;
+`ntc.party` во всех прогонах даёт внешний `ERR_CONNECTION_RESET`.
+Discord voice/stream — `auth_required`, голос и стрим подтверждены
+вручную. По правилу 2/3 серия принята. Стоимость: пробы 167/219/293;
+цели и привязки 105/114/121; планы 7/9/12; CPU 74/2/2 %; доступная
+память 296/300/303 МБ. Первый прогон холодный, поэтому CPU выше.
+
+**После перезапуска R2O (p06m).** Каталог сохранён, служба перезапущена.
+YouTube home — 200 за 2,0 с, YouTube video — первый кадр и стабильное
+воспроизведение, Discord UI — 200 за 2,7 с, x.com — 200 за 2,3 с,
+Rutracker — 200 за 21,5 с, Rutor.info/Rutor.is, LinkedIn, NNM-Club,
+DPI-CHECKER и Instagram — 200, Facebook login — 200 за 21,5 с;
+ntc.party — внешний `ERR_CONNECTION_RESET`. Проб 33, целей 137.
 
 <a id="ev-cls-31"></a>
 
