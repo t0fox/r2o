@@ -526,20 +526,38 @@ fn cf_failure_action(result: &WsConnectResult) -> CfFailureAction {
     }
 }
 
-fn worker_domain_cooldown(result: &WsConnectResult, since_epoch: Duration) -> Option<Duration> {
+fn record_worker_connect_failure(
+    target: WorkerTarget<'_>,
+    key: WorkerRouteKey,
+    result: &WsConnectResult,
+    route_cooldown: Duration,
+    since_epoch: Duration,
+) {
     match result {
         WsConnectResult::HttpStatus(429) => {
-            const DAY_SECONDS: u64 = 24 * 60 * 60;
-            Some(Duration::from_secs(
-                DAY_SECONDS - since_epoch.as_secs() % DAY_SECONDS,
-            ))
+            const DAY: u64 = 86_400;
+            CF_WORKER_DOMAIN_FAIL.extend(
+                key.3,
+                Duration::from_secs(DAY - since_epoch.as_secs() % DAY),
+            );
+        }
+        _ if matches!(target, WorkerTarget::Exact5222(_)) => {
+            CF_WORKER_FAIL.extend(key, route_cooldown)
+        }
+        WsConnectResult::HttpStatus(404) => CF_WORKER_FAIL.extend(key, CF_ROUTE_NOT_FOUND_COOLDOWN),
+        // Наш Worker возвращает 502/504, когда не смог открыть TCP к конкретному dst.
+        // Ошибка upgrade тоже может произойти уже после подключения к Cloudflare.
+        WsConnectResult::HttpStatus(502 | 504)
+        | WsConnectResult::Failed(_)
+        | WsConnectResult::TimedOut => {
+            CF_WORKER_FAIL.extend(key, route_cooldown);
         }
         WsConnectResult::HttpStatus(500..=599)
         | WsConnectResult::DnsFailed(_)
-        | WsConnectResult::Failed(_)
-        | WsConnectResult::ConnectTimedOut(_)
-        | WsConnectResult::TimedOut => Some(Duration::from_secs(60)),
-        _ => None,
+        | WsConnectResult::ConnectTimedOut(_) => {
+            CF_WORKER_DOMAIN_FAIL.extend(key.3, Duration::from_secs(60));
+        }
+        _ => {}
     }
 }
 
@@ -717,6 +735,7 @@ pub(crate) struct Route<'a> {
     timeouts: Timeouts,
     dc: u32,
     is_media: bool,
+    pub(crate) worker_media_fallback: Option<std::net::IpAddr>,
     telemetry: Option<ConnectionTelemetry>,
     /// Кэшированная [`media_tag`] этого DC для записей журнала.
     media: &'static str,
@@ -738,6 +757,7 @@ impl<'a> Route<'a> {
             timeouts: Timeouts::from_config(config),
             dc,
             is_media,
+            worker_media_fallback: None,
             telemetry,
             media: media_tag(is_media),
         }
@@ -1022,11 +1042,31 @@ impl Route<'_> {
         } else {
             deadline
         };
-        if let Some(worker) = self
-            .worker_tier(WorkerTarget::Standard(dst), reason, worker_deadline)
-            .await
-        {
-            return Some(worker);
+        let primary = self.worker_tier(WorkerTarget::Standard(dst), reason, worker_deadline);
+        let worker = if let Some(alternate) = self.worker_media_fallback {
+            let budget = worker_deadline - started;
+            let backup = async {
+                let alternate = alternate.to_string();
+                let dial = self.worker_tier(
+                    WorkerTarget::Standard(&alternate),
+                    "резервный адрес того же DC для медиа MTProto",
+                    Instant::now() + budget,
+                );
+                // Отмена при исчерпании общего бюджета не означает отказ резервного адреса.
+                timeout_at(worker_deadline, Box::pin(dial))
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            let permit = HedgePermit::try_acquire(self.hedging_budget());
+            // При занятом лимите резерв начинает работу только после отказа основного.
+            let delay = if permit.is_some() { budget / 3 } else { budget };
+            first_wss_success(Box::pin(primary), backup, delay).await
+        } else {
+            primary.await
+        };
+        if worker.is_some() {
+            return worker;
         }
         // Оставить время на KWS, если HTTP/2 не подтвердит /api.
         let now = Instant::now();
@@ -1206,8 +1246,7 @@ impl Route<'_> {
             );
             let result = match timeout_at(now + timeout, connect).await {
                 Ok(result) => result,
-                Err(_) if now + timeout < deadline => WsConnectResult::TimedOut,
-                Err(_) => return None,
+                Err(_) => WsConnectResult::TimedOut,
             };
 
             match result {
@@ -1216,6 +1255,7 @@ impl Route<'_> {
                         attempt.finish("connected");
                     }
                     info!(
+                        telegram_dst = %dst,
                         "[{}] DC{}{}: {} — соединение Cloudflare Worker установлено ({})",
                         self.label, self.dc, self.media, reason, worker_domain
                     );
@@ -1242,17 +1282,13 @@ impl Route<'_> {
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default();
-                    if matches!(target, WorkerTarget::Exact5222(_))
-                        && !matches!(result, WsConnectResult::HttpStatus(429))
-                    {
-                        // A disabled/missing 5222 tunnel says nothing about /apiws on 443.
-                        CF_WORKER_FAIL.extend(route_key, self.timeouts.cf_fail_cooldown);
-                    } else if let Some(cooldown) = worker_domain_cooldown(&result, now) {
-                        CF_WORKER_DOMAIN_FAIL.extend(worker_domain.to_string(), cooldown);
-                    } else if matches!(result, WsConnectResult::HttpStatus(404)) {
-                        // HTTP 404 зависит от маршрута/пути, а не от лимита Worker.
-                        CF_WORKER_FAIL.extend(route_key, CF_ROUTE_NOT_FOUND_COOLDOWN);
-                    }
+                    record_worker_connect_failure(
+                        target,
+                        route_key,
+                        &result,
+                        self.timeouts.cf_fail_cooldown,
+                        now,
+                    );
                     self.runtime.stats().record_worker_failure(
                         worker_domain,
                         &format!("не установлено WSS-соединение до DC: {result:?}"),
@@ -1725,32 +1761,45 @@ mod tests {
     }
 
     #[test]
-    fn worker_cooldown_is_domain_wide_and_a_transport_error_cannot_shorten_429() {
+    fn worker_504_is_scoped_to_the_destination_but_quota_is_domain_wide() {
         use super::{
-            CF_WORKER_DOMAIN_FAIL, CF_WORKER_FAIL, worker_domain_cooldown, worker_domain_cooling,
+            CF_WORKER_DOMAIN_FAIL, CF_WORKER_FAIL, WorkerTarget, record_worker_connect_failure,
+            worker_domain_cooling,
         };
         let domain = "worker-cooldown.example";
-        let before_midnight = Duration::from_secs(2 * 86_400 - 3_600);
-        let quota =
-            worker_domain_cooldown(&WsConnectResult::HttpStatus(429), before_midnight).unwrap();
-        let network = worker_domain_cooldown(&WsConnectResult::TimedOut, before_midnight).unwrap();
-        assert_eq!(quota, Duration::from_secs(3_600));
-        assert_eq!(network, Duration::from_secs(60));
-        assert_eq!(
-            worker_domain_cooldown(&WsConnectResult::HttpStatus(404), before_midnight),
-            None
+        let media = "149.154.175.102";
+        let key = (3, true, media.to_owned(), domain.to_owned());
+        let target = WorkerTarget::Standard(media);
+        let now = Duration::from_secs(2 * 86_400 - 3_600);
+        let cooldown = Duration::from_secs(60);
+        record_worker_connect_failure(
+            target,
+            key.clone(),
+            &WsConnectResult::HttpStatus(504),
+            cooldown,
+            now,
         );
-        CF_WORKER_DOMAIN_FAIL.extend(domain.to_owned(), quota);
-        CF_WORKER_DOMAIN_FAIL.extend(domain.to_owned(), network);
+        assert!(CF_WORKER_FAIL.active(&key));
+        assert!(!CF_WORKER_FAIL.active(&(3, false, "149.154.175.100".into(), domain.into())));
+        assert!(!worker_domain_cooling(domain));
+        record_worker_connect_failure(
+            target,
+            key.clone(),
+            &WsConnectResult::HttpStatus(429),
+            cooldown,
+            now,
+        );
+        record_worker_connect_failure(
+            target,
+            key.clone(),
+            &WsConnectResult::TimedOut,
+            cooldown,
+            now,
+        );
         assert!(worker_domain_cooling(domain));
         assert!(!worker_domain_cooling("other.example"));
-        assert!(!CF_WORKER_FAIL.active(&(
-            2,
-            true,
-            "149.154.167.151".to_owned(),
-            domain.to_owned()
-        )));
         CF_WORKER_DOMAIN_FAIL.clear(domain);
+        CF_WORKER_FAIL.clear(&key);
     }
 
     #[test]

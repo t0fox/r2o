@@ -200,7 +200,7 @@ impl RouterPolicy for Policy {
             telemetry.set_dc(dc, media);
             telemetry.set_stage("routing");
             let target = destination.ip().to_string();
-            let route = routing::Route::new(
+            let mut route = routing::Route::new(
                 peer,
                 &self.config,
                 &self.runtime,
@@ -208,6 +208,13 @@ impl RouterPolicy for Policy {
                 media,
                 Some(telemetry.clone()),
             );
+            if media
+                && worker_port == WorkerPort::Standard
+                && !self.config.cf_worker_domains().is_empty()
+            {
+                route.worker_media_fallback =
+                    self.runtime.dc_map().worker_media_fallback(dc, destination);
+            }
             let unlisted_cf = intercepted
                 && transparent_proxy::dc_candidate_for_unmapped(destination) == Some(dc)
                 && self

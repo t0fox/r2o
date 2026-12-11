@@ -428,6 +428,28 @@ impl DcMapStore {
         crate::config::mtproto_bootstrap_ip(dc, media).map(|ip| std::net::SocketAddr::new(ip, 443))
     }
 
+    pub(crate) fn worker_media_fallback(
+        &self,
+        dc: u32,
+        destination: std::net::SocketAddr,
+    ) -> Option<IpAddr> {
+        if destination.port() != 443 {
+            return None;
+        }
+        let primary = self.resolve(destination.ip(), 443, true, Some(dc)).ok()?;
+        if primary.port != 443
+            || !primary.media_only
+            || primary.tcpo_only
+            || primary.this_port_only
+            || primary.secret.is_some()
+        {
+            return None;
+        }
+        self.mtproto_destination(dc, false)
+            .filter(|&peer| peer != destination)
+            .map(|peer| peer.ip())
+    }
+
     /// Принимает только полную, структурно корректную конфигурацию.
     /// Ошибка проверки или записи оставляет активную last-known-good карту нетронутой.
     pub fn install(&self, incoming: DcSnapshot, now: i64) -> Result<DcSnapshot, String> {
@@ -937,6 +959,27 @@ mod tests {
             config_expires: now + 86_400,
             this_dc: 2,
             endpoints,
+        }
+    }
+
+    #[test]
+    fn only_a_known_ordinary_media_endpoint_can_use_another_worker_destination() {
+        let map = super::DcMapStore::without_cache("unused");
+        let known = "149.154.175.102:443".parse().unwrap();
+        assert_eq!(
+            map.worker_media_fallback(3, known),
+            Some("149.154.175.100".parse().unwrap())
+        );
+        assert!(map.worker_media_fallback(2, known).is_none());
+        for addr in [
+            "149.154.175.102:5222",
+            "149.154.175.100:443",
+            "192.0.2.1:443",
+        ] {
+            assert!(
+                map.worker_media_fallback(3, addr.parse().unwrap())
+                    .is_none()
+            );
         }
     }
 

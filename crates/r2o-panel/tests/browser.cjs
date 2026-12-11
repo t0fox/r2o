@@ -155,7 +155,7 @@ async function main() {
     state: "partial",
     data_centers: [
       { dc: 1, state: "healthy", routes: [
-        { transport: "cf-worker", state: "healthy", domain: "worker.example", selected_ip: "203.0.113.1", http_status: null, dns_ms: 2, tcp_ms: null, tls_ms: 5, websocket_ms: 3, mtproto_ms: 4, first_response_ms: 14 },
+        { transport: "cf-worker", state: "healthy", domain: "worker.example", selected_ip: "203.0.113.1", telegram_dst: "[2001:db8::1]:443", http_status: null, dns_ms: 2, tcp_ms: null, tls_ms: 5, websocket_ms: 3, mtproto_ms: 4, first_response_ms: 14 },
         { transport: "cf-proxy", state: "unavailable", domain: "kws1.pool.example", extended: true, failed_stage: "timeout" },
       ] },
       { dc: 2, state: "blocked", routes: [] },
@@ -1424,6 +1424,7 @@ esac
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('HTTP 0')"), false, "отсутствующий HTTP status не превращается в ноль");
   assert.equal(await evaluate("[...document.querySelectorAll('#telegram-body button')].some(button => button.textContent.includes('Проверить DC1–DC5'))"), true, "в Telegram-секции есть запуск активной проверки");
   assert.equal(await evaluate("document.querySelector('[data-control=telegram-check-extended]')?.textContent"), "С проверкой публичных доменов", "расширенная проверка явно указывает публичный пул");
+  assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('Cloudflare 203.0.113.1 · цель Telegram [2001:db8::1]:443')"), true, "видны адрес узла Cloudflare и цель Worker");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('всего до resPQ 14 мс')"), true, "показано полное время до MTProto-ответа");
   assert.equal(await evaluate("document.querySelector('.tg-check-details').textContent.includes('расширенная проверка')"), true, "таймаут публичного пула помечен как результат расширенной проверки");
   assert.deepEqual(await evaluate(`(() => {

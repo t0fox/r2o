@@ -685,12 +685,14 @@ fn websocket_request(
     Ok(request)
 }
 
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub(crate) async fn connect_probe_ws(
     ip: &str,
     domain: &str,
     path: &str,
     request_binary_subprotocol: bool,
-    timeout: Duration,
+    upgrade_timeout: Duration,
     outbound: &OutboundConnector,
 ) -> Result<(TgWsStream, WsProbeTiming), WsProbeError> {
     connect_probe_ws_with_config(
@@ -704,7 +706,7 @@ pub(crate) async fn connect_probe_ws(
             domain
         },
         443,
-        timeout,
+        upgrade_timeout,
         outbound,
         verifying_rustls_config(),
     )
@@ -716,12 +718,17 @@ pub(crate) async fn connect_probe_plain_ws(
     domain: &str,
     path: &str,
     request_binary_subprotocol: bool,
-    timeout: Duration,
+    upgrade_timeout: Duration,
     outbound: &OutboundConnector,
 ) -> Result<(TgWsStream, WsProbeTiming), WsProbeError> {
     let mut timing = WsProbeTiming::default();
     let started = Instant::now();
-    let tcp = match tokio::time::timeout(timeout, outbound.connect(ip, 80, timeout)).await {
+    let tcp = match tokio::time::timeout(
+        PROBE_CONNECT_TIMEOUT,
+        outbound.connect(ip, 80, PROBE_CONNECT_TIMEOUT),
+    )
+    .await
+    {
         Ok(Ok(tcp)) => tcp,
         Ok(Err(error)) => {
             return Err(WsProbeError {
@@ -754,7 +761,7 @@ pub(crate) async fn connect_probe_plain_ws(
     let started = Instant::now();
     let stream = MaybeTlsStream::Plain(tcp);
     match tokio::time::timeout(
-        timeout,
+        upgrade_timeout,
         tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config())),
     )
     .await
@@ -812,13 +819,17 @@ async fn connect_probe_ws_with_config(
     request_binary_subprotocol: bool,
     server_name: &str,
     target_port: u16,
-    timeout: Duration,
+    upgrade_timeout: Duration,
     outbound: &OutboundConnector,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<(TgWsStream, WsProbeTiming), WsProbeError> {
     let mut timing = WsProbeTiming::default();
     let started = Instant::now();
-    let tcp = match tokio::time::timeout(timeout, outbound.connect(ip, target_port, timeout)).await
+    let tcp = match tokio::time::timeout(
+        PROBE_CONNECT_TIMEOUT,
+        outbound.connect(ip, target_port, PROBE_CONNECT_TIMEOUT),
+    )
+    .await
     {
         Ok(Ok(tcp)) => tcp,
         Ok(Err(error)) => {
@@ -850,7 +861,7 @@ async fn connect_probe_ws_with_config(
         })?;
     let started = Instant::now();
     let tls_stream = match tokio::time::timeout(
-        timeout,
+        PROBE_CONNECT_TIMEOUT,
         tokio_rustls::TlsConnector::from(tls_config).connect(server_name, tcp),
     )
     .await
@@ -887,7 +898,7 @@ async fn connect_probe_ws_with_config(
     let started = Instant::now();
     let stream = MaybeTlsStream::Rustls(tls_stream);
     let (ws, _response) = match tokio::time::timeout(
-        timeout,
+        upgrade_timeout,
         tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config())),
     )
     .await

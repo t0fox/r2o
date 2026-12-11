@@ -5368,7 +5368,8 @@
         if (route.wire) parts.push(str(route.wire));
         if (route.domain) parts.push(str(route.domain));
         if (route.sni && route.sni !== route.domain) parts.push("SNI " + str(route.sni));
-        if (route.selected_ip) parts.push(str(route.selected_ip));
+        if (route.selected_ip) parts.push((route.telegram_dst ? "Cloudflare " : "") + str(route.selected_ip));
+        if (route.telegram_dst) parts.push("цель Telegram " + str(route.telegram_dst));
         if (route.failed_stage) parts.push("сбой: " + str(route.failed_stage));
         if (route.http_status !== null && route.http_status !== undefined && Number.isFinite(Number(route.http_status))) {
           parts.push("HTTP " + Number(route.http_status));
