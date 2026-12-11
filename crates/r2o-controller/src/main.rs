@@ -55343,7 +55343,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "donor command count changes with provisional exact bindings"]
     fn catalog_sync_real_donor_skip_count_ordering() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -55366,11 +55365,11 @@ mod tests {
         let compiled =
             super::catalog_commands_with_send_cap(&mut catalog, u16::MAX as usize, 1).unwrap();
 
-        // d2o core/sched.c::d2k_sched_sync_step sends 75 commands for this
-        // catalog and counts only the 111 weak plus 115 unshaped bindings.
-        // Seventeen stronger-context duplicates are intentionally not skips.
-        assert_eq!(compiled.commands.len(), 75);
-        assert_eq!(compiled.skipped, 226);
+        // После P0-4 donor-каталог даёт 149 команд и 152 пропуска:
+        // предварительные точные привязки добавляют команды и перестают
+        // считаться пропусками.
+        assert_eq!(compiled.commands.len(), 149);
+        assert_eq!(compiled.skipped, 152);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -77308,7 +77307,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "donor receipt fixture predates provisional exact bindings"]
     fn catalog_binding_install_drops_old_receipts_after_timeout_restart_and_clear() {
         use super::control;
         use std::time::{Duration, Instant};
@@ -77333,6 +77331,7 @@ group_block_proven: false,
                 None,
             )
             .unwrap();
+        catalog.boxes[0].bindings[0].level = 3;
         let binding = |target: &DiscoveryTarget| super::CatalogConfirmation {
             target: target.clone(),
             wire_id: super::compile_plan(&catalog.boxes[0].plans[0].text)
@@ -77368,6 +77367,9 @@ group_block_proven: false,
                 None,
             )
             .unwrap();
+        for binding in &mut updated.boxes[0].bindings {
+            binding.level = 3;
+        }
         assert_eq!(next_plan, plan_id);
         let mut before = make_cursor(&catalog);
         before.attach_confirmation(binding(&target), 4).unwrap();
@@ -77734,7 +77736,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "fixture keeps an empty box that P0-4 pruning removes"]
     fn dirty_discovery_catalog_is_persisted_when_watch_shuts_down_before_interval() {
         let work = std::env::temp_dir().join(format!(
             "r2o-discovery-shutdown-save-{}-{}",
@@ -77751,6 +77752,14 @@ group_block_proven: false,
         let mut catalog = initial_catalog.clone();
         catalog.boxes.push(BoxRecord {
             id: "shutdown-persisted".into(),
+            bindings: vec![r2o_controller::catalog::Binding {
+                kind: "name".into(),
+                target: "shutdown.example".into(),
+                plan_id: "plan".into(),
+                family: 4,
+                transport: 6,
+                ..r2o_controller::catalog::Binding::default()
+            }],
             ..BoxRecord::default()
         });
         let catalog_snapshot = Arc::new(std::sync::Mutex::new(Arc::new(initial_catalog.clone())));
@@ -77847,7 +77856,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "concurrent fixture predates P0-4 empty-box pruning"]
     fn catalog_save_atomic_overwrites_concurrent_external_update() {
         let [local_id, external_id] = include_str!("../tests/fixtures/catalog_persist.tsv")
             .lines()
@@ -77872,11 +77880,27 @@ group_block_proven: false,
         let mut local = base.clone();
         local.boxes.push(BoxRecord {
             id: local_id.into(),
+            bindings: vec![r2o_controller::catalog::Binding {
+                kind: "name".into(),
+                target: "local.example".into(),
+                plan_id: "plan".into(),
+                family: 4,
+                transport: 6,
+                ..r2o_controller::catalog::Binding::default()
+            }],
             ..BoxRecord::default()
         });
         let mut external = base;
         external.boxes.push(BoxRecord {
             id: external_id.into(),
+            bindings: vec![r2o_controller::catalog::Binding {
+                kind: "name".into(),
+                target: "external.example".into(),
+                plan_id: "plan".into(),
+                family: 4,
+                transport: 6,
+                ..r2o_controller::catalog::Binding::default()
+            }],
             ..BoxRecord::default()
         });
         external.save_atomic(&path, 3).unwrap();
@@ -77959,7 +77983,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "concurrent fixture predates P0-4 empty-box pruning"]
     fn concurrent_family_controllers_merge_catalog_updates_under_lock() {
         let work = std::env::temp_dir().join(format!(
             "r2o-catalog-lock-{}-{}",
@@ -77981,6 +78004,14 @@ group_block_proven: false,
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 current.boxes.push(BoxRecord {
                     id: id.into(),
+                    bindings: vec![r2o_controller::catalog::Binding {
+                        kind: "name".into(),
+                        target: format!("{id}.example"),
+                        plan_id: "plan".into(),
+                        family: 4,
+                        transport: 6,
+                        ..r2o_controller::catalog::Binding::default()
+                    }],
                     ..BoxRecord::default()
                 });
                 current.save_atomic(&path, 0).unwrap();
@@ -78004,7 +78035,6 @@ group_block_proven: false,
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "concurrent fixture predates P0-4 empty-box pruning"]
     fn delayed_family_controller_flushes_preserve_disjoint_catalog_updates() {
         let work = std::env::temp_dir().join(format!(
             "r2o-family-catalog-flush-{}-{}",
@@ -78078,6 +78108,22 @@ group_block_proven: false,
                     .unwrap();
             current.boxes.push(BoxRecord {
                 id: "ipv4-discovery".into(),
+                plans: vec![r2o_controller::catalog::Plan {
+                    id: "ipv4-discovery-plan".into(),
+                    proto: "tls".into(),
+                    text: "ipv4-discovery".into(),
+                    added: 2,
+                    successes: 1,
+                    enabled: true,
+                }],
+                bindings: vec![r2o_controller::catalog::Binding {
+                    kind: "name".into(),
+                    target: "ipv4-discovery.example".into(),
+                    plan_id: "ipv4-discovery-plan".into(),
+                    family: 4,
+                    transport: 6,
+                    ..r2o_controller::catalog::Binding::default()
+                }],
                 ..BoxRecord::default()
             });
             current.boxes[0]
@@ -78118,6 +78164,22 @@ group_block_proven: false,
                     .unwrap();
             current.boxes.push(BoxRecord {
                 id: "ipv6-discovery".into(),
+                plans: vec![r2o_controller::catalog::Plan {
+                    id: "ipv6-discovery-plan".into(),
+                    proto: "tls".into(),
+                    text: "ipv6-discovery".into(),
+                    added: 3,
+                    successes: 1,
+                    enabled: true,
+                }],
+                bindings: vec![r2o_controller::catalog::Binding {
+                    kind: "name".into(),
+                    target: "ipv6-discovery.example".into(),
+                    plan_id: "ipv6-discovery-plan".into(),
+                    family: 6,
+                    transport: 6,
+                    ..r2o_controller::catalog::Binding::default()
+                }],
                 ..BoxRecord::default()
             });
             let shared = current
