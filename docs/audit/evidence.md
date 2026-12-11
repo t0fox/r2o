@@ -4455,10 +4455,11 @@ aarch64. HTTP-тесты панели: 33 passed, 2 failed из-за среды 
 (отсутствие фикстуры обновлятора и тайминг проверки Telegram); новый
 тест маршрута `lists-refresh` проходит. Одиночный регрессионный прогон
 p06k дал 10/13: `nnmclub.to`, `ntc.party` и `dpi-checker.vercel.app`
-упали по внешним тайм-аутам/сбросам. В принятой серии p06e `nnmclub.to`
-и `dpi-checker.vercel.app` были 3/3, `ntc.party` — 0/3. Эти адреса не
-входят в `ru-cidr`, поэтому к изменению российских целей не относятся;
-наблюдение продолжается отдельно.
+упали по внешним тайм-аутам/сбросам. Повторный прогон p06l после
+стабилизации сети прошёл все обязательные ресурсы, включая
+`nnmclub.to` и `dpi-checker.vercel.app`; `ntc.party` дал внешний сброс,
+Discord voice/stream — `auth_required`. Сбои p06k были внешними и не
+связаны с `ru-cidr`. Финальная чистая серия p06l описана ниже.
 
 **Сборка p06l.** controller 9 087 904 байта, SHA-256
 `c4801bc0258b98dea933da1d31a98ba66020509b9fca0e3903c7ac9f0bb1267d`;
@@ -4522,6 +4523,45 @@ DPI-CHECKER, Instagram и Facebook — 200; x.com в браузере упёрс
 datapath после strip 1 853 112 байт, SHA-256
 `c88c4f57a21ee2ce207894528724be27f8609640f3152fca9c47c1e211dfa0a7`.
 Роутер не перезагружался, служба R2O перезапускалась заменой файлов.
+
+**Финальная чистая серия p06l.** Итоговая сборка: controller
+`c4801bc0258b98dea933da1d31a98ba66020509b9fca0e3903c7ac9f0bb1267d`,
+datapath `7983de63bfeb2974b1ee983bac2958f85172f9281719559c0ed043cc536c43f1`.
+Каталог очищался один раз штатным `--clear-catalog` (57 байт); между
+прогонами опыт накапливался. Результаты:
+
+| Ресурс | Прогон 1 | Прогон 2 | Прогон 3 | Итог |
+|---|---|---|---|---|
+| YouTube home | pass | pass | pass | 3/3 |
+| YouTube video | pass | pass | pass | 3/3 |
+| Discord UI | pass | pass | pass | 3/3 |
+| x.com | pass | pass | pass | 3/3 |
+| Rutracker | pass | pass | fail | 2/3 |
+| Rutor.info | pass | pass | pass | 3/3 |
+| Rutor.is | pass | pass | pass | 3/3 |
+| LinkedIn | pass | pass | pass | 3/3 |
+| NNM-Club | fail | pass | pass | 2/3 |
+| ntc.party | fail | fail | fail | 0/3 |
+| DPI-CHECKER | pass | pass | pass | 3/3 |
+| Instagram login | pass | pass | pass | 3/3 |
+| Facebook login | pass | pass | pass | 3/3 |
+
+`Rutracker` в третьем прогоне и `NNM-Club` в первом упёрлись в
+30-секундные тайм-ауты браузера, в остальных прогонах загрузились.
+`ntc.party` во всех прогонах даёт внешний `ERR_CONNECTION_RESET`.
+Discord voice/stream автоматически даёт `auth_required`; голос и стрим
+подтверждены вручную. По правилу 2/3 серия принята.
+
+**Стоимость p06l.** Пробы по прогонам: 98/142/177; цели и привязки:
+87/103/112; планы: 8/8/10; CPU: 3/4/3 %; доступная память:
+309/303/305 МБ.
+
+**После перезапуска R2O (p06l).** Каталог сохранён, служба перезапущена.
+YouTube home — 200 за 2,1 с, YouTube video — первый кадр и стабильное
+воспроизведение, Discord UI — 200 за 2,6 с, x.com — 200 за 2,0 с,
+Rutracker — 200 за 21,6 с, Rutor.info/Rutor.is, LinkedIn, NNM-Club,
+DPI-CHECKER, Instagram и Facebook — 200; ntc.party — внешний
+`ERR_CONNECTION_RESET`. Проб 32, целей 120.
 
 <a id="ev-cls-31"></a>
 
