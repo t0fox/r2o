@@ -666,6 +666,11 @@ fn websocket_request(
     let headers = request.headers_mut();
     if request_binary_subprotocol {
         headers.insert("Sec-WebSocket-Protocol", HeaderValue::from_static("binary"));
+    } else if path.split('?').next() == Some(WORKER_5222_PATH) {
+        headers.insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("d2o-tcp-5222-v1"),
+        );
     }
     headers.insert(
         "Origin",
@@ -1299,6 +1304,34 @@ fn ws_config() -> WebSocketConfig {
     }
 }
 
+const WORKER_5222_PATH: &str = "/d2o/apiws/5222";
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkerTarget<'a> {
+    Standard(&'a str),
+    Exact5222(std::net::SocketAddr),
+}
+
+impl WorkerTarget<'_> {
+    pub(crate) fn key(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Standard(ip) => (*ip).into(),
+            Self::Exact5222(address) => address.to_string().into(),
+        }
+    }
+
+    fn path(self, dc: u32, media: bool) -> String {
+        match self {
+            Self::Standard(ip) => cf_worker_path(ip, dc, media),
+            Self::Exact5222(address) => format!(
+                "{WORKER_5222_PATH}?dst={}&dc={dc}&media={}",
+                address.ip(),
+                u8::from(media)
+            ),
+        }
+    }
+}
+
 /// Путь для режима TCP-туннеля Cloudflare Worker.
 ///
 /// Worker принимает WebSocket на `/apiws`, открывает обычное TCP-соединение
@@ -1629,16 +1662,17 @@ pub(crate) async fn connect_cf_ws_for_dc_with_outbound_ordered(
 }
 pub(crate) async fn connect_cf_worker_ws_for_dc_with_outbound_opts(
     worker_domain: &str,
-    dst: &str,
+    target: WorkerTarget<'_>,
     dc: u32,
     is_media: bool,
     timeout: Duration,
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
 ) -> WsConnectResult {
-    let path = cf_worker_path(dst, dc, is_media);
+    let path = target.path(dc, is_media);
+    let dst = target.key();
     let media = media_tag(is_media);
-    let route_scope = cf_worker_scope(dc, is_media, dst);
+    let route_scope = cf_worker_scope(dc, is_media, &dst);
     debug!(
         "DC{}{}: проверка CF Worker {} через {}",
         dc, media, dst, worker_domain

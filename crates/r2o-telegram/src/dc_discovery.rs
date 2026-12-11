@@ -246,7 +246,7 @@ async fn fetch_from_worker(
 ) -> Result<DcSnapshot, String> {
     let result = connect_cf_worker_ws_for_dc_with_outbound_opts(
         worker_domain,
-        address,
+        crate::ws_client::WorkerTarget::Standard(address),
         dc,
         false,
         CONNECT_TIMEOUT,

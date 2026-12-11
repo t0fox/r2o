@@ -2661,10 +2661,40 @@ where
     Ok(())
 }
 
+/// Read the daemon's validated dcOption cache, not the firewall manifest:
+/// the latter also expands port-flexible 443 entries to 5222.
+fn worker_5222_targets(state_dir: &Path) -> Option<Value> {
+    let bytes = read_regular_file(&state_dir.join("telegram-dc-map.json"), 1024 * 1024).ok()?;
+    let map: Value = serde_json::from_slice(&bytes).ok()?;
+    if map["schema_version"] != 1 {
+        return None;
+    }
+    let date = map["config_date"].as_i64()?;
+    let fetched = map["fetched_at"].as_i64()?;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    if date <= 0 || fetched <= 0 || fetched > now + 300 || date > now + 300 {
+        return None;
+    }
+    let stale = now.saturating_sub(fetched) > 90 * 86400;
+    let mut addresses = std::collections::BTreeSet::new();
+    if !stale {
+        for entry in map["endpoints"].as_array()? {
+            if entry["port"].as_u64() == Some(5222) {
+                let ip: std::net::IpAddr = entry["address"].as_str()?.parse().ok()?;
+                addresses.insert(ip.to_canonical());
+            }
+        }
+    }
+    Some(json!({"date": date, "stale": stale, "addresses": addresses}))
+}
+
 fn api_workers(config: &Config, request: &Request<'_>) -> Response {
     if request.method == "GET" {
         return match worker_domains_from_config(&config.config_path) {
-            Ok(domains) => json_response(200, &json!({"domains":domains})),
+            Ok(domains) => json_response(
+                200,
+                &json!({"domains":domains, "tcp_5222":worker_5222_targets(&config.state_dir)}),
+            ),
             Err(_) => json_response(
                 500,
                 &json!({"ok":false,"message":"Не удалось прочитать настройки Workers"}),

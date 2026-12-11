@@ -317,7 +317,8 @@ export default {
     let socket, reader;
     let failure = "tcp_open_error";
     try {
-      socket = connect({ hostname, port });
+      // workerd builds a CONNECT authority from this hostname and port.
+      socket = connect({ hostname: hostname.includes(":") ? `[${hostname}]` : hostname, port });
       failure = await waitForTcp(socket);
       if (failure) throw new Error(failure);
 

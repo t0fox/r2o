@@ -1270,6 +1270,47 @@ fn embedded_diagnostics_asset_is_served_without_asset_dir() {
 }
 
 #[test]
+fn worker_targets_export_only_explicit_5222_addresses_from_the_current_map() {
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.config_path = temp.file("config");
+    config.state_dir = temp.0.clone();
+    fs::write(&config.config_path, "").unwrap();
+    let read = || {
+        let (status, _, body) = request(
+            &config,
+            "GET /api/telegram/workers HTTP/1.1\r\nHost: router.local\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert!(!body.contains("never-export-this-secret"));
+        serde_json::from_str::<Value>(&body).unwrap()["tcp_5222"].clone()
+    };
+    assert!(read().is_null());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut map = serde_json::json!({"schema_version":1,"config_date":now,"fetched_at":now,
+    "endpoints":[
+        {"address":"149.154.175.100","port":443,"this_port_only":false},
+        {"address":"2001:67c:4e8::1","port":5222,"this_port_only":true},
+        {"address":"149.154.175.102","port":5222,"this_port_only":false,"secret":"never-export-this-secret"},
+        {"address":"::ffff:149.154.175.102","port":5222}
+    ]});
+    let path = temp.file("telegram-dc-map.json");
+    fs::write(&path, map.to_string()).unwrap();
+    assert_eq!(
+        read()["addresses"],
+        serde_json::json!(["149.154.175.102", "2001:67c:4e8::1"])
+    );
+    map["fetched_at"] = 1.into();
+    fs::write(&path, map.to_string()).unwrap();
+    let stale = read();
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["addresses"], serde_json::json!([]));
+}
+
+#[test]
 fn worker_domains_are_normalized_and_saved_without_losing_other_config() {
     let temp = TempDir::new();
     let config_path = temp.file("config");

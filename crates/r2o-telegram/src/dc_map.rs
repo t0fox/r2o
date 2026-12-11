@@ -217,6 +217,16 @@ impl DcMapStore {
             .and_then(|snapshot| snapshot.as_ref().map(Arc::clone))
     }
 
+    /// Allow a firewall map pair outside the static CIDRs only for its published port.
+    pub(crate) fn has_exact_endpoint(&self, destination: std::net::SocketAddr) -> bool {
+        self.current().is_some_and(|snapshot| {
+            unix_time().saturating_sub(snapshot.fetched_at) <= CACHE_MAX_AGE_SECS
+                && snapshot.endpoints.iter().any(|ep| {
+                    ep.address.to_canonical() == destination.ip() && ep.port == destination.port()
+                })
+        })
+    }
+
     /// Вернуть уникальные секреты точных TCP-only опций для разбора рукопожатия.
     pub fn handshake_secrets_for(&self, address: IpAddr, original_port: u16) -> Vec<Vec<u8>> {
         self.handshake_secrets_for_at(address, original_port, unix_time())

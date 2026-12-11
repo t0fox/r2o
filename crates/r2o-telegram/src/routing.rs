@@ -15,9 +15,10 @@ use crate::config::{Config, WsRoutingPolicy};
 use crate::runtime::Runtime;
 use crate::stats::{ConnectionTelemetry, RouteAttemptGuard};
 use crate::ws_client::{
-    CfDialOpts, CooldownMap, ProbeGuard, ProbeSet, TgWsStream, WsAttempt, WsConnectResult,
-    connect_cf_domain_with_outbound_opts, connect_cf_worker_ws_for_dc_with_outbound_opts,
-    connect_ws_for_dc_with_outbound, media_tag, race_ws_candidates as race_candidates,
+    CfDialOpts, CooldownMap, ProbeGuard, ProbeSet, TgWsStream, WorkerTarget, WsAttempt,
+    WsConnectResult, connect_cf_domain_with_outbound_opts,
+    connect_cf_worker_ws_for_dc_with_outbound_opts, connect_ws_for_dc_with_outbound, media_tag,
+    race_ws_candidates as race_candidates,
 };
 // ─── Пауза после ошибок ──────────────────────────────────────────────────────
 
@@ -1021,18 +1022,11 @@ impl Route<'_> {
         } else {
             deadline
         };
-        if let Ok(Some((ws, feedback))) = timeout_at(
-            worker_deadline,
-            self.cf_worker(dst, reason, worker_deadline),
-        )
-        .await
+        if let Some(worker) = self
+            .worker_tier(WorkerTarget::Standard(dst), reason, worker_deadline)
+            .await
         {
-            return Some(Upstream::Ws {
-                ws: Box::new(ws),
-                framing: WsFraming::Tunnel,
-                route_type: "WSS через Cloudflare Worker",
-                feedback,
-            });
+            return Some(worker);
         }
         // Оставить время на KWS, если HTTP/2 не подтвердит /api.
         let now = Instant::now();
@@ -1109,9 +1103,35 @@ impl Route<'_> {
     }
 
     /// Перебрать настроенные Cloudflare Worker по порядку балансировки.
+    pub(crate) async fn worker_5222(&self, destination: SocketAddr) -> Option<Upstream> {
+        self.worker_tier(
+            WorkerTarget::Exact5222(destination),
+            "точный TCP 5222",
+            Instant::now() + self.timeouts.cf_connect,
+        )
+        .await
+    }
+
+    async fn worker_tier(
+        &self,
+        target: WorkerTarget<'_>,
+        reason: &str,
+        deadline: Instant,
+    ) -> Option<Upstream> {
+        let (ws, feedback) = timeout_at(deadline, self.cf_worker(target, reason, deadline))
+            .await
+            .ok()??;
+        Some(Upstream::Ws {
+            ws: Box::new(ws),
+            framing: WsFraming::Tunnel,
+            route_type: "WSS через Cloudflare Worker",
+            feedback,
+        })
+    }
+
     async fn cf_worker(
         &self,
-        dst: &str,
+        target: WorkerTarget<'_>,
         reason: &str,
         deadline: Instant,
     ) -> Option<(TgWsStream, RouteFeedback)> {
@@ -1120,6 +1140,7 @@ impl Route<'_> {
             return None;
         }
 
+        let dst = target.key();
         // Worker туннелирует на проверенный SO_ORIGINAL_DST из DC-карты.
         let first_worker = balance_offset(
             worker_domains,
@@ -1171,7 +1192,7 @@ impl Route<'_> {
             }
             let connect = connect_cf_worker_ws_for_dc_with_outbound_opts(
                 worker_domain,
-                dst,
+                target,
                 self.dc,
                 self.is_media,
                 timeout,
@@ -1201,7 +1222,7 @@ impl Route<'_> {
                     let feedback = RouteFeedback::cf_worker(
                         self.dc,
                         self.is_media,
-                        dst,
+                        &dst,
                         worker_domain,
                         self.timeouts.cf_fail_cooldown,
                     )
@@ -1221,7 +1242,12 @@ impl Route<'_> {
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default();
-                    if let Some(cooldown) = worker_domain_cooldown(&result, now) {
+                    if matches!(target, WorkerTarget::Exact5222(_))
+                        && !matches!(result, WsConnectResult::HttpStatus(429))
+                    {
+                        // A disabled/missing 5222 tunnel says nothing about /apiws on 443.
+                        CF_WORKER_FAIL.extend(route_key, self.timeouts.cf_fail_cooldown);
+                    } else if let Some(cooldown) = worker_domain_cooldown(&result, now) {
                         CF_WORKER_DOMAIN_FAIL.extend(worker_domain.to_string(), cooldown);
                     } else if matches!(result, WsConnectResult::HttpStatus(404)) {
                         // HTTP 404 зависит от маршрута/пути, а не от лимита Worker.
@@ -1630,7 +1656,7 @@ impl Route<'_> {
 
     fn tcp_fallback(&self, dst: &str, reason: &str) -> Upstream {
         info!(
-            "[{}] DC{}{}: {} — резервное TCP-подключение к {}:443",
+            "[{}] DC{}{}: {} — резервное TCP-подключение к {}",
             self.label, self.dc, self.media, reason, dst
         );
 
@@ -2337,7 +2363,7 @@ mod tests {
 
         let _ = route
             .cf_worker(
-                "149.154.167.151",
+                super::WorkerTarget::Standard("149.154.167.151"),
                 "тест динамического media DC",
                 super::Instant::now() + Duration::from_secs(10),
             )

@@ -127,7 +127,8 @@ system configuration save
 1. В Cloudflare Dashboard откройте **Workers & Pages**, создайте Worker и опубликуйте его. Замените код шаблона содержимым [worker.js](docs/telegram-cloudflare/worker.js) из R2O и снова нажмите **Deploy**. Для стандартного маршрута Worker использует TCP 443. [Инструкция Cloudflare](https://developers.cloudflare.com/workers/get-started/dashboard/)
 2. Скопируйте hostname опубликованного Worker, например `telegram-r2o.example.workers.dev`. Обычный запрос в браузере должен вернуть HTTP 426 с текстом `Expected WebSocket`.
 3. В панели R2O откройте **Telegram → Мои Workers**, добавьте hostname без схемы, порта и пути и сохраните. Поддерживается до восьми доменов.
-4. Запустите «Проверить DC1–DC5» и найдите свой Worker в результатах. Переподключите Telegram и проверьте отправку, получение и загрузку медиа.
+4. Для исходящего TCP 5222 нажмите **Скопировать IP для TCP 5222**. В Cloudflare откройте настройки Worker → **Variables and Secrets**, добавьте переменную типа **Text** с именем `D2O_TG_5222_TARGETS`, вставьте строку и нажмите **Deploy**. Панель берёт точные IPv4 и IPv6 из записей карты Telegram с портом 5222. При пустом списке оставьте переменную пустой.
+5. Запустите «Проверить DC1–DC5» и найдите свой Worker в результатах. Переподключите Telegram и проверьте отправку, получение и загрузку медиа.
 
 | Ответ или симптом | Что проверить |
 | --- | --- |

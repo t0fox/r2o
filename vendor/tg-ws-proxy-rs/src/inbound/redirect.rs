@@ -11,7 +11,7 @@ use super::{
     ClientReader, ClientWriter, Inbound, Intercepted, Link, MtprotoTransport, Reject, Session,
 };
 use crate::config::Config;
-use crate::crypto::build_raw_ciphers;
+use crate::crypto::{build_client_ciphers, build_raw_ciphers};
 use crate::router::InterceptedRoute;
 
 pub(super) fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -44,13 +44,25 @@ impl Inbound for Redirect {
             .read_exact(&mut header)
             .await
             .map_err(|_| Reject::Close)?;
-        let (transport, tcp_observer) = match router
-            .intercepted_route(destination, &header)
+        let (transport, tcp_observer, worker_port) = match router
+            .intercepted_route(destination, &mut header)
             .ok_or(Reject::Close)?
         {
-            InterceptedRoute::Direct(observer) => (None, Some(observer)),
-            InterceptedRoute::Tunnel { dc_idx, proto } => {
-                let (decrypt, encrypt) = build_raw_ciphers(&header);
+            InterceptedRoute::Direct(observer) => {
+                (None, Some(observer), crate::router::WorkerPort::Standard)
+            }
+            InterceptedRoute::Tunnel {
+                dc_idx,
+                proto,
+                worker_port,
+                secret,
+            } => {
+                let (decrypt, encrypt) = match secret {
+                    Some(secret) => {
+                        build_client_ciphers(header[8..56].try_into().unwrap(), &secret)
+                    }
+                    None => build_raw_ciphers(&header),
+                };
                 (
                     Some(MtprotoTransport {
                         dc_idx,
@@ -58,6 +70,7 @@ impl Inbound for Redirect {
                         obfuscation: Some((decrypt, encrypt)),
                     }),
                     None,
+                    worker_port,
                 )
             }
         };
@@ -70,6 +83,7 @@ impl Inbound for Redirect {
             intercepted: Some(Box::new(Intercepted {
                 destination,
                 header: header.to_vec(),
+                worker_port,
                 dc_idx,
                 tcp_observer,
             })),

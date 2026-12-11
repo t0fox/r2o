@@ -68,6 +68,7 @@ pub(crate) struct MtprotoTransport {
 pub(crate) struct Intercepted {
     pub(crate) destination: SocketAddr,
     pub(crate) header: Vec<u8>,
+    pub(crate) worker_port: crate::router::WorkerPort,
     pub(crate) dc_idx: Option<i16>,
     pub(crate) tcp_observer: Option<Arc<dyn crate::router::TcpObserver>>,
 }

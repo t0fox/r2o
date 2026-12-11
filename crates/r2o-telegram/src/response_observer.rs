@@ -30,7 +30,7 @@ impl MtprotoResponseObserver {
         Self::with_cipher(None, proto)
     }
 
-    fn with_cipher(cipher: Option<AesCtr256>, proto: ProtoTag) -> Self {
+    pub(crate) fn with_cipher(cipher: Option<AesCtr256>, proto: ProtoTag) -> Self {
         Self {
             cipher,
             proto,

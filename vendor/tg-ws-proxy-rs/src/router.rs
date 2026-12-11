@@ -11,9 +11,21 @@ use tokio::net::TcpStream;
 use crate::crypto::{AesCtr256, ProtoTag};
 use crate::ws_client::TgWsStream;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPort {
+    Standard,
+    Prefer5222,
+    Require5222,
+}
+
 pub enum InterceptedRoute {
     Direct(Arc<dyn TcpObserver>),
-    Tunnel { dc_idx: i16, proto: ProtoTag },
+    Tunnel {
+        dc_idx: i16,
+        proto: ProtoTag,
+        worker_port: WorkerPort,
+        secret: Option<Vec<u8>>,
+    },
 }
 
 pub struct RouteRequest {
@@ -22,6 +34,7 @@ pub struct RouteRequest {
     pub dc: u32,
     pub media: bool,
     pub intercepted: bool,
+    pub worker_port: WorkerPort,
 }
 
 pub enum RouterUpstream {
@@ -56,7 +69,7 @@ pub enum BridgeEnd {
 }
 
 pub trait WsObserver: Send + Sync {
-    fn start(&self, proto: ProtoTag, original_init: Option<&[u8; 64]>);
+    fn start(&self, proto: ProtoTag, reply_cipher: Option<AesCtr256>);
     fn upload(&self, bytes: usize);
     fn download(&self, payload: &[u8]);
     fn client_write_resumed(&self);
@@ -82,7 +95,7 @@ pub trait RouterPolicy: Debug + Send + Sync {
     fn intercepted_route(
         &self,
         destination: SocketAddr,
-        header: &[u8; 64],
+        header: &mut [u8; 64],
     ) -> Option<InterceptedRoute>;
     fn dc_destination(&self, dc: u32, media: bool) -> Option<SocketAddr>;
     fn select_upstream(&self, request: RouteRequest) -> BoxFuture<'_, Option<RouterUpstream>>;

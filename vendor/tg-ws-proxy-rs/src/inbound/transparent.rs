@@ -70,6 +70,7 @@ impl Inbound for Transparent {
             intercepted: Some(Box::new(Intercepted {
                 destination,
                 header: header.as_bytes().to_vec(),
+                worker_port: crate::router::WorkerPort::Standard,
                 dc_idx,
                 tcp_observer: None,
             })),

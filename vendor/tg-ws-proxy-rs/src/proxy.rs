@@ -440,6 +440,14 @@ async fn select_bridge(
     let transport = session.transport.take()?;
     let dc_id = u32::from(transport.dc_idx.unsigned_abs());
     let is_media = transport.dc_idx < 0;
+    #[cfg(target_os = "linux")]
+    let worker_port = intercepted
+        .as_ref()
+        .map_or(crate::router::WorkerPort::Standard, |session| {
+            session.worker_port
+        });
+    #[cfg(not(target_os = "linux"))]
+    let worker_port = crate::router::WorkerPort::Standard;
     let managed_target = if let Some(router) = &config.router {
         #[cfg(target_os = "linux")]
         let intercepted_target = intercepted.as_ref().map(|session| session.destination);
@@ -499,6 +507,7 @@ async fn select_bridge(
                     dc: dc_id,
                     media: is_media,
                     intercepted,
+                    worker_port,
                 })
                 .await?;
             return Some(match selected {
@@ -544,6 +553,10 @@ async fn select_bridge(
                 if bytes.len() > header_len {
                     session.reader.replay(bytes, header_len);
                 }
+                observer.start(
+                    transport.proto,
+                    transport.obfuscation.map(|(_, reply)| reply),
+                );
                 return Some(Box::pin(bridge_ws(
                     session.reader,
                     session.writer,
@@ -1739,8 +1752,10 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
         is_media,
         observer,
     } = params;
-    if let Some(observer) = &observer {
-        observer.start(proto, ciphers.is_none().then_some(&relay_init));
+    if ciphers.is_some()
+        && let Some(observer) = &observer
+    {
+        observer.start(proto, None);
     }
     let (mut upload_ciphers, mut download_ciphers) = match ciphers {
         Some(c) => (Some((c.clt_dec, c.tg_enc)), Some((c.tg_dec, c.clt_enc))),

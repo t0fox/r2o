@@ -2336,7 +2336,7 @@
       dialog.setAttribute("aria-labelledby", "tg-worker-title");
       var heading = el(doc, "h2", "", "Мои Workers");
       heading.id = "tg-worker-title";
-      var intro = el(doc, "p", "tg-worker-intro", "Добавьте до 8 доменов Cloudflare Worker. Настройки сохранятся и перезапустят только C11.");
+      var intro = el(doc, "p", "tg-worker-intro", "Добавьте до 8 доменов Cloudflare Worker. После сохранения перезапустится Telegram-прокси.");
       var listNode = el(doc, "ul", "tg-worker-list");
       listNode.setAttribute("data-worker-list", "");
       var field = el(doc, "label", "tg-worker-field", "Домен Worker");
@@ -2347,6 +2347,29 @@
       input.placeholder = "my-worker.example.com";
       input.setAttribute("data-worker-input", "");
       field.appendChild(input);
+      var targetsLabel = el(doc, "label", "tg-worker-field", "D2O_TG_5222_TARGETS · переменная Text в Cloudflare");
+      var targets = el(doc, "input", "");
+      targets.readOnly = true;
+      targets.setAttribute("data-worker-targets", "");
+      targetsLabel.appendChild(targets);
+      var copy = el(doc, "button", "btn", "Скопировать IP для TCP 5222");
+      copy.type = "button";
+      copy.disabled = true;
+      copy.setAttribute("data-worker-copy", "");
+      var targetsNote = el(doc, "p", "tg-worker-note");
+      targetsNote.setAttribute("data-worker-map", "");
+      targetsNote.setAttribute("aria-live", "polite");
+      copy.addEventListener("click", function () {
+        function copied() { targetsNote.textContent = "IP скопированы. Вставьте строку в переменную Worker и нажмите Deploy."; }
+        function select() {
+          targets.focus(); targets.select();
+          try { if (doc.execCommand("copy")) { copied(); return; } } catch (_) {}
+          targetsNote.textContent = "Адреса выделены. Скопируйте их вручную.";
+        }
+        var clipboard = self.win.navigator.clipboard;
+        if (clipboard && clipboard.writeText) clipboard.writeText(targets.value).then(copied, select);
+        else select();
+      });
       var addButton = el(doc, "button", "btn", "Добавить домен");
       addButton.type = "button";
       addButton.setAttribute("data-worker-add", "");
@@ -2362,7 +2385,7 @@
       save.setAttribute("data-worker-save", "");
       var footer = el(doc, "div", "tg-worker-footer");
       footer.append(cancel, save);
-      dialog.append(heading, intro, listNode, field, addButton, note, message, footer);
+      dialog.append(heading, intro, listNode, field, addButton, note, targetsLabel, copy, targetsNote, message, footer);
       doc.body.appendChild(dialog);
       function addDomain() {
         var domain = normalizeWorkerInput(input.value);
@@ -2384,6 +2407,12 @@
     }
     var dialog = this.workerDialog;
     var message = dialog.querySelector(".tg-worker-message");
+    var targetField = dialog.querySelector("[data-worker-targets]");
+    var copyButton = dialog.querySelector("[data-worker-copy]");
+    var mapNote = dialog.querySelector("[data-worker-map]");
+    copyButton.disabled = true;
+    targetField.value = "";
+    mapNote.textContent = "";
     message.textContent = "Загружаем список…";
     if (typeof dialog.showModal === "function") dialog.showModal();
     this.win.fetch("/api/telegram/workers", { cache: "no-store" })
@@ -2391,6 +2420,15 @@
         return reply.json().then(function (body) {
           if (!reply.ok || !Array.isArray(body.domains)) throw new Error(body.message || "Не удалось загрузить домены");
           self.workerDomains = body.domains.slice(0, 8);
+          var map = body.tcp_5222;
+          if (map && Array.isArray(map.addresses)) {
+            var date = new Date(map.date * 1000).toLocaleDateString("ru-RU");
+            targetField.value = map.addresses.join(",");
+            copyButton.disabled = map.stale || !targetField.value;
+            mapNote.textContent = "Карта от " + date + ". " + (map.stale ? "Карта устарела." :
+              map.addresses.length ? "Адресов для TCP 5222 — " + map.addresses.length + "." :
+                "Telegram не указал адреса для TCP 5222.");
+          } else { mapNote.textContent = "Карта адресов Telegram пока недоступна."; }
           message.textContent = "";
           self.renderWorkerDialog();
         });

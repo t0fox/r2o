@@ -677,6 +677,29 @@ async fn cf_proxy_splits_tls_sni_from_http_host() {
     server.await.unwrap();
 }
 
+#[test]
+fn exact_worker_5222_sends_the_port_protocol_and_keeps_a_separate_route_key() {
+    let dst = "[2001:67c:4e8::1]:5222".parse().unwrap();
+    let target = WorkerTarget::Exact5222(dst);
+    let path = target.path(3, true);
+    for tls in [false, true] {
+        let request = websocket_request("worker.example", &path, false, tls).unwrap();
+        assert_eq!(request.uri().path(), "/d2o/apiws/5222");
+        assert_eq!(
+            request.uri().query(),
+            Some("dst=2001:67c:4e8::1&dc=3&media=1")
+        );
+        assert_eq!(
+            request.headers()["Sec-WebSocket-Protocol"],
+            "d2o-tcp-5222-v1"
+        );
+    }
+    assert_ne!(
+        target.key(),
+        WorkerTarget::Standard("2001:67c:4e8::1").key()
+    );
+}
+
 #[tokio::test]
 #[allow(clippy::result_large_err)]
 async fn auto_сохраняет_ws_когда_tls_отклоняет_sni() {

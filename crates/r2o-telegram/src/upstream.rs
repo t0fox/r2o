@@ -12,7 +12,7 @@ use futures_util::future::BoxFuture;
 use ring::rand::{SecureRandom, SystemRandom};
 use tg_ws_proxy_rs::router::{
     BridgeEnd, InterceptedRoute, MediaBridge, MediaClient, RouteRequest, RouterPolicy,
-    RouterUpstream, TcpObserver, WsObserver,
+    RouterUpstream, TcpObserver, WorkerPort, WsObserver,
 };
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -54,23 +54,50 @@ impl RouterPolicy for Policy {
     fn original_destination(&self, stream: &TcpStream) -> Option<SocketAddr> {
         let address = transparent::original_destination(stream).ok()?;
         let address = SocketAddr::new(address.ip().to_canonical(), address.port());
-        transparent::destination_allowed(
+        let in_policy = transparent::destination_allowed(
             address,
             &self.config.transparent_ports,
             &self.config.transparent_cidrs,
-        )
+        );
+        let ports = &self.config.transparent_ports;
+        (in_policy
+            || (address.port() == 5222
+                && transparent::supports_destination_port(address.port(), ports)
+                && !transparent::is_self_dial_destination(address)
+                && self.runtime.dc_map().has_exact_endpoint(address)))
         .then_some(address)
     }
 
     fn intercepted_route(
         &self,
         destination: SocketAddr,
-        header: &[u8; 64],
+        header: &mut [u8; 64],
     ) -> Option<InterceptedRoute> {
         let map = self.runtime.dc_map();
         let secrets = map.handshake_secrets_for(destination.ip(), destination.port());
+        // Some iOS builds put the plain Abridged marker in the random prefix.
+        // Byte zero is outside both AES keys/IVs. Keep every other prefix check.
+        let abridged_prefix = header[0] == 0xef;
+        if abridged_prefix {
+            header[0] = 0;
+        }
         let init = transparent::parse_client_init_with_secrets(header, &secrets)?;
         let resolved = map.resolve_transparent_client(destination.ip(), destination.port(), &init);
+        if abridged_prefix && resolved.is_err() {
+            return None;
+        }
+        let worker_port = match &resolved {
+            Ok((ep, crate::dc_map::RouteMapSource::OfficialCache))
+                if destination.port() == 5222 && ep.port == 5222 =>
+            {
+                if ep.this_port_only || ep.cdn || ep.tcpo_only || init.used_official_secret {
+                    WorkerPort::Require5222
+                } else {
+                    WorkerPort::Prefer5222
+                }
+            }
+            _ => WorkerPort::Standard,
+        };
         let direct = |dc, media| {
             let key = (
                 destination,
@@ -92,10 +119,20 @@ impl RouterPolicy for Policy {
         let choice = match resolved {
             Ok((endpoint, _)) => {
                 let choice = transparent::select_transparent_route(&init, Some(&endpoint));
-                if let TransparentSelection::DirectTcp { is_media, .. } = choice {
-                    return direct(Some(endpoint.id), is_media);
+                match choice {
+                    TransparentSelection::DirectTcp { is_media, .. }
+                        if worker_port == WorkerPort::Require5222 =>
+                    {
+                        TransparentSelection::Wss {
+                            dc: endpoint.id,
+                            is_media,
+                        }
+                    }
+                    TransparentSelection::DirectTcp { is_media, .. } => {
+                        return direct(Some(endpoint.id), is_media);
+                    }
+                    other => other,
                 }
-                choice
             }
             Err(error) if transparent_proxy::should_forward_unmapped_direct(&error, &init) => {
                 map.request_refresh();
@@ -125,7 +162,21 @@ impl RouterPolicy for Policy {
                         tg_ws_proxy_rs::crypto::ProtoTag::PaddedIntermediate
                     }
                 };
-                Some(InterceptedRoute::Tunnel { dc_idx, proto })
+                let secret = if init.used_official_secret {
+                    Some(
+                        secrets
+                            .into_iter()
+                            .find(|key| crate::crypto::parse_handshake(header, key).is_some())?,
+                    )
+                } else {
+                    None
+                };
+                Some(InterceptedRoute::Tunnel {
+                    dc_idx,
+                    proto,
+                    worker_port,
+                    secret,
+                })
             }
         }
     }
@@ -142,6 +193,7 @@ impl RouterPolicy for Policy {
                 dc,
                 media,
                 intercepted,
+                worker_port,
             } = request;
             let guard = self.runtime.stats().connection_started();
             let telemetry = guard.telemetry();
@@ -163,7 +215,16 @@ impl RouterPolicy for Policy {
                     .dc_map()
                     .resolve(destination.ip(), destination.port(), media, Some(dc))
                     .is_err();
-            let selected = if unlisted_cf {
+            let worker = if worker_port != WorkerPort::Standard {
+                route.worker_5222(destination).await
+            } else {
+                None
+            };
+            let selected = if let Some(worker) = worker {
+                Some(worker)
+            } else if worker_port == WorkerPort::Require5222 {
+                route.tcp_last_resort(&destination.to_string(), "точный TCP 5222")
+            } else if unlisted_cf {
                 route
                     .cf_tiers(&target, "адрес отсутствует в карте DC")
                     .await
@@ -234,7 +295,11 @@ impl RouterPolicy for Policy {
                         TcpPath::Fallback {
                             dc,
                             media,
-                            target,
+                            target: if worker_port == WorkerPort::Require5222 {
+                                destination.to_string()
+                            } else {
+                                target
+                            },
                             cooldown: route.tcp_fallback_failure_cooldown(),
                         },
                         Arc::clone(self.runtime.stats()),
@@ -374,12 +439,14 @@ struct WssFeedback {
 }
 
 impl WsObserver for WssFeedback {
-    fn start(&self, proto: tg_ws_proxy_rs::crypto::ProtoTag, original_init: Option<&[u8; 64]>) {
+    fn start(
+        &self,
+        proto: tg_ws_proxy_rs::crypto::ProtoTag,
+        reply_cipher: Option<crate::crypto::AesCtr256>,
+    ) {
         let proto = local_proto(proto);
-        self.pending.lock().expect("MTProto response lock").observer = Some(match original_init {
-            Some(init) => MtprotoResponseObserver::new(init, proto),
-            None => MtprotoResponseObserver::plain(proto),
-        });
+        self.pending.lock().expect("MTProto response lock").observer =
+            Some(MtprotoResponseObserver::with_cipher(reply_cipher, proto));
     }
 
     fn upload(&self, bytes: usize) {
@@ -758,6 +825,42 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Barrier;
+
+    #[test]
+    fn redirect_repairs_only_recognized_prefix_at_known_destination() {
+        let policy = Policy {
+            config: Arc::new(Config::try_from_cli_line("r2o-telegram").unwrap()),
+            runtime: Arc::new(Runtime::new(crate::outbound::OutboundConnector::direct())),
+            interception_ip: None,
+        };
+        let known = "149.154.175.100:443".parse().unwrap();
+        for tag in [
+            ProtoTag::Abridged,
+            ProtoTag::Intermediate,
+            ProtoTag::PaddedIntermediate,
+        ] {
+            let init = crate::crypto::generate_relay_init(tag, -3);
+            let mut input = init;
+            assert!(policy.intercepted_route(known, &mut input).is_some());
+            assert_eq!(input, init);
+            input[0] = 0xef;
+            assert!(
+                policy
+                    .intercepted_route("149.154.165.254:443".parse().unwrap(), &mut input.clone())
+                    .is_none()
+            );
+            assert!(policy.intercepted_route(known, &mut input).is_some());
+            assert_ne!(input[0], 0xef);
+            assert_eq!(input[1..], init[1..]);
+            input[0] = 0xef;
+            input[56] ^= 1;
+            assert!(policy.intercepted_route(known, &mut input).is_none());
+            input = init;
+            input[0] = 0xef;
+            input[4..8].fill(0);
+            assert!(policy.intercepted_route(known, &mut input).is_none());
+        }
+    }
 
     fn ws_feedback(media: bool) -> (WssFeedback, Arc<RuntimeStats>) {
         let stats = Arc::new(RuntimeStats::new());
