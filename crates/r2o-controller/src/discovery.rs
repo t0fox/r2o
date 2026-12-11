@@ -2402,7 +2402,7 @@ pub fn add_confirmed_stun_endpoint_binding(
     r2o_datapath::engine::validate_runtime_plan(plan)?;
     bind_confirmed(
         catalog,
-        &format!("auto-{plan_id}"),
+        "auto-voice",
         &plan_id,
         &plan_text,
         "voice",

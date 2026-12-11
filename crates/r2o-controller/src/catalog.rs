@@ -728,6 +728,7 @@ impl Catalog {
         }
         catalog.prune_unavailable_domain_groups();
         catalog.prune_weak_generic_bindings();
+        catalog.merge_voice_boxes();
         catalog.prune_empty_boxes();
         Ok(catalog)
     }
@@ -1028,6 +1029,78 @@ impl Catalog {
                 .bindings
                 .retain(|binding| !(binding.verified_by == 6 && binding.successes < 2));
         }
+    }
+
+    /// Свести голосовые auto-коробки в одну. Каждый голосовой канал
+    /// добавлял отдельную коробку `auto-{plan_id}`, потому что план
+    /// привязан к точной UDP-точке. Для каталога это один голосовой
+    /// сервис: планы и привязки сохраняются, а лишние коробки исчезают.
+    fn merge_voice_boxes(&mut self) {
+        const VOICE_BOX: &str = "auto-voice";
+        let is_voice_only = |record: &BoxRecord| {
+            record.id.starts_with("auto-")
+                && record.id != VOICE_BOX
+                && record.fingerprint.signals.is_empty()
+                && (!record.plans.is_empty() || !record.bindings.is_empty())
+                && record.plans.iter().all(|plan| plan.proto == "voice")
+                && record.bindings.iter().all(|binding| {
+                    binding.transport == 17 && binding.shape == r2o_core::control::SHAPE_VOICE
+                })
+        };
+        if !self.boxes.iter().any(is_voice_only) {
+            return;
+        }
+        let mut plans = Vec::new();
+        let mut bindings = Vec::new();
+        let mut created = 0_i64;
+        let mut updated = 0_i64;
+        for record in self.boxes.iter().filter(|record| is_voice_only(record)) {
+            plans.extend(record.plans.iter().cloned());
+            bindings.extend(record.bindings.iter().cloned());
+            if record.created != 0 {
+                created = if created == 0 {
+                    record.created
+                } else {
+                    created.min(record.created)
+                };
+            }
+            updated = updated.max(record.updated);
+        }
+        self.boxes.retain(|record| !is_voice_only(record));
+        let target =
+            if let Some(index) = self.boxes.iter().position(|record| record.id == VOICE_BOX) {
+                &mut self.boxes[index]
+            } else {
+                self.boxes.push(BoxRecord {
+                    id: VOICE_BOX.into(),
+                    created,
+                    updated,
+                    ..BoxRecord::default()
+                });
+                self.boxes.last_mut().expect("just pushed")
+            };
+        for plan in plans {
+            if !target.plans.iter().any(|saved| saved.id == plan.id) {
+                target.plans.push(plan);
+            }
+        }
+        for binding in bindings {
+            if !target.bindings.iter().any(|saved| {
+                saved.kind == binding.kind
+                    && saved.target == binding.target
+                    && saved.port == binding.port
+                    && saved.transport == binding.transport
+                    && saved.family == binding.family
+                    && saved.shape == binding.shape
+                    && saved.plan_id == binding.plan_id
+            }) {
+                target.bindings.push(binding);
+            }
+        }
+        if target.created == 0 {
+            target.created = created;
+        }
+        target.updated = target.updated.max(updated);
     }
 
     /// Удалить коробки, которые не дают ни одной цели: нет привязок и
@@ -1994,6 +2067,56 @@ fn empty_generic_boxes_are_pruned_on_load() {
     let parsed = Catalog::parse(encoded.as_bytes()).unwrap();
     assert_eq!(parsed.boxes.len(), 1);
     assert_eq!(parsed.boxes[0].id, "kept");
+}
+
+#[cfg(test)]
+#[test]
+fn voice_auto_boxes_merge_on_load() {
+    let voice_plan = |id: &str| Plan {
+        id: id.into(),
+        proto: "voice".into(),
+        text: format!("r2o-plan 1 5\nid {id}\nproto udp voice\nipfrag 1\n"),
+        added: 1,
+        successes: 1,
+        enabled: true,
+    };
+    let voice_binding = |target: &str, plan_id: &str| Binding {
+        kind: "addr".into(),
+        target: target.into(),
+        plan_id: plan_id.into(),
+        level: 3,
+        transport: 17,
+        family: 4,
+        shape: r2o_core::control::SHAPE_VOICE,
+        ..Binding::default()
+    };
+    let catalog = Catalog {
+        boxes: vec![
+            BoxRecord {
+                id: "auto-v1".into(),
+                created: 1,
+                updated: 2,
+                plans: vec![voice_plan("v1")],
+                bindings: vec![voice_binding("35.214.156.14", "v1")],
+                ..BoxRecord::default()
+            },
+            BoxRecord {
+                id: "auto-v2".into(),
+                created: 2,
+                updated: 3,
+                plans: vec![voice_plan("v2")],
+                bindings: vec![voice_binding("104.29.153.155", "v2")],
+                ..BoxRecord::default()
+            },
+        ],
+        ..Catalog::default()
+    };
+    let encoded = catalog.to_json_at(1_700_000_000).unwrap();
+    let parsed = Catalog::parse(encoded.as_bytes()).unwrap();
+    assert_eq!(parsed.boxes.len(), 1);
+    assert_eq!(parsed.boxes[0].id, "auto-voice");
+    assert_eq!(parsed.boxes[0].plans.len(), 2);
+    assert_eq!(parsed.boxes[0].bindings.len(), 2);
 }
 
 #[cfg(test)]

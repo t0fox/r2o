@@ -198,9 +198,15 @@ fn r2o_save_confirmed_voice_binding_for_target(
         .position(|r2o_box| r2o_box.plans.iter().any(|saved| saved.id == r2o_plan_id))
     {
         r2o_index
+    } else if let Some(r2o_index) = r2o_catalog
+        .boxes
+        .iter()
+        .position(|r2o_box| r2o_box.id == "auto-voice")
+    {
+        r2o_index
     } else {
         r2o_catalog.boxes.push(crate::catalog::BoxRecord {
-            id: format!("auto-{r2o_plan_id}"),
+            id: "auto-voice".into(),
             created: r2o_now,
             updated: r2o_now,
             ..crate::catalog::BoxRecord::default()
