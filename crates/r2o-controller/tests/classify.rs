@@ -446,7 +446,7 @@ fn target_loopback_guard_stops_before_any_probe() {
     options.allow_loopback = false;
     let result = run_with_backend("127.0.0.1:443", &trigger, options, &mut backend);
 
-    assert_eq!(result.verdict, Verdict::Flaky);
+    assert_eq!(result.verdict, Verdict::LocalAddress);
     assert_eq!(result.probes, 0);
 }
 
