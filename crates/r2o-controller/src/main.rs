@@ -2367,6 +2367,8 @@ fn serve_catalog(
     } = options;
     install_r2o_controller_signal_handlers()?;
     let _saved_state = saved_state::lock_for_service(&catalog_path)?;
+    r2o_first_syn_zones_init(&catalog_path);
+    r2o_ru_zones_init(&catalog_path);
     let (mark, measure_mark) = r2o_serve_probe_marks(mark, measure_mark);
     let dns_endpoints = if discover {
         let ipv6 = ipv6.or_else(
@@ -2408,7 +2410,7 @@ fn serve_catalog(
     };
     // После подключения датапат уже может прислать событие первого SYN.
     let first_syn_candidate = (discover && r2o_control_wire() == control::WireProfile::V48)
-        .then(|| r2o_syn_probe_candidate(0))
+        .then(|| r2o_syn_probe_candidate(0, false))
         .flatten();
     let mut client = ControlClient::connect_serve(socket_path.clone())?;
     let (catalog, compiled) = catalog_commands_for_runtime(
@@ -5643,7 +5645,9 @@ fn r2o_group_record_confirmed(
     )
 }
 
-/// Российские зоны, для которых сначала проверяется прямой HTTPS.
+/// Российские зоны и сервисы, для которых сначала проверяется прямой
+/// HTTPS. Кроме `.ru/.рф` сюда входят крупные сервисы на других TLD,
+/// например Yandex на `.net` и VK на `.com`.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn r2o_is_ru_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_lowercase();
@@ -5652,6 +5656,22 @@ fn r2o_is_ru_host(host: &str) -> bool {
         || host == "рф"
         || host.ends_with(".рф")
         || host.ends_with(".xn--p1ai")
+        || host == "yandex.net"
+        || host.ends_with(".yandex.net")
+        || host == "yandex.com"
+        || host.ends_with(".yandex.com")
+        || host == "yastatic.net"
+        || host.ends_with(".yastatic.net")
+        || host == "yandexcloud.net"
+        || host.ends_with(".yandexcloud.net")
+        || host == "vk.com"
+        || host.ends_with(".vk.com")
+        || host == "userapi.com"
+        || host.ends_with(".userapi.com")
+        || host == "vk-cdn.net"
+        || host.ends_with(".vk-cdn.net")
+        || host == "mycdn.me"
+        || host.ends_with(".mycdn.me")
 }
 
 /// C `group_record(DIRECT_CLEAR)` для DNS/TCP/QUIC-цели.
@@ -6459,7 +6479,7 @@ fn matching_domain_recovery_candidates(
 ) -> Vec<R2oFamilyRecoveryCandidate> {
     const MAX_CANDIDATES: usize = 8;
 
-    if r2o_is_ru_host(&target.host) {
+    if r2o_is_ru_target(&target.host, &target.endpoint) {
         return Vec::new();
     }
     let group = r2o_group_transfer_enabled()
@@ -7158,7 +7178,7 @@ fn select_sibling_recovery_candidates(
 ) -> Vec<R2oFamilyRecoveryCandidate> {
     let max_candidates = if early_rtc { 1 } else { 8 };
 
-    if r2o_is_ru_host(&target.host) {
+    if r2o_is_ru_target(&target.host, &target.endpoint) {
         return Vec::new();
     }
     if target.shape == SHAPE_QUIC {
@@ -10849,6 +10869,15 @@ fn r2o_early_tcp_start(
         .filter(|host| !host.is_empty())
         .map_or_else(|| server.ip().to_string(), ToOwned::to_owned);
     // Подтверждённый прямой HTTPS в .ru/.рф: ранний preflight не нужен.
+    if r2o_is_ru_host(&host) {
+        r2o_ru_skip_note_server(&host, server.ip());
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    }
+    if r2o_ru_ip(server.ip()) {
+        r2o_early_tcp_release(client, &event.key, false);
+        return;
+    }
     if r2o_ru_direct_ip(server.ip()) {
         r2o_early_tcp_release(client, &event.key, false);
         return;
@@ -15892,15 +15921,191 @@ fn r2o_syn_probe_seed(index: usize, id: [u8; 16]) -> Option<PreparedCandidate> {
 /// Базовые кандидаты холодного открытия: именованный endpoint-план и
 /// варианты ECH-паддинга. Порядок универсален и не привязан к ресурсам.
 #[cfg(unix)]
-fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
-    match index {
-        0 => r2o_syn_probe_plan(7, [0x4d; 16]),
-        1 => r2o_syn_probe_seed(0, [0x77; 16]),
-        2 => r2o_syn_probe_seed(1, [0x76; 16]),
-        3 => r2o_syn_probe_seed(2, [0x75; 16]),
-        4 => r2o_syn_probe_seed(3, [0x74; 16]),
-        5 => r2o_syn_probe_seed(4, [0x73; 16]),
-        _ => None,
+struct R2oCidrCache {
+    path: std::path::PathBuf,
+    modified: Option<SystemTime>,
+    checked: std::time::Instant,
+    cidrs: Vec<(u32, u8)>,
+}
+
+#[cfg(unix)]
+impl R2oCidrCache {
+    fn load(path: std::path::PathBuf) -> Self {
+        let modified = std::fs::metadata(&path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        let cidrs = r2o_load_ipv4_cidrs(&path);
+        Self {
+            path,
+            modified,
+            checked: std::time::Instant::now(),
+            cidrs,
+        }
+    }
+
+    /// Список обновляется отдельно от контроллера. Перечитываем его не
+    /// чаще раза в 30 секунд, чтобы кнопка в панели применялась без
+    /// перезапуска R2O и без лишних обращений к файлу на каждом SYN.
+    fn refresh_if_changed(&mut self) {
+        if self.checked.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        self.checked = std::time::Instant::now();
+        let modified = std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        if modified == self.modified {
+            return;
+        }
+        self.modified = modified;
+        self.cidrs = r2o_load_ipv4_cidrs(&self.path);
+    }
+
+    fn contains(&mut self, ip: std::net::IpAddr) -> bool {
+        self.refresh_if_changed();
+        r2o_ipv4_in_cidrs(ip, &self.cidrs)
+    }
+}
+
+#[cfg(unix)]
+static R2O_FIRST_SYN_GOOGLE_CIDRS: std::sync::OnceLock<std::sync::Mutex<R2oCidrCache>> =
+    std::sync::OnceLock::new();
+
+/// IPv4-диапазоны российских сетей из штатного списка роутера. Нужны,
+/// чтобы не ставить SYN-пробу и не применять сохранённый план к
+/// российским сервисам, которые открываются напрямую (в том числе
+/// Yandex на `.net`).
+#[cfg(unix)]
+static R2O_RU_CIDRS: std::sync::OnceLock<std::sync::Mutex<R2oCidrCache>> =
+    std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn r2o_load_ipv4_cidrs(path: &std::path::Path) -> Vec<(u32, u8)> {
+    let mut cidrs = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((address, prefix)) = line.split_once('/') else {
+                continue;
+            };
+            let Ok(address) = address.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            let Ok(prefix) = prefix.parse::<u8>() else {
+                continue;
+            };
+            if prefix <= 32 {
+                cidrs.push((u32::from(address), prefix));
+            }
+        }
+    }
+    cidrs
+}
+
+/// Загрузить IPv4-диапазоны Google из штатного списка роутера. Список
+/// обновляется отдельно от контроллера; при отсутствии файла зона
+/// считается неизвестной, и первым идёт безопасный pad64.
+#[cfg(unix)]
+fn r2o_first_syn_zones_init(catalog_path: &std::path::Path) {
+    let path = catalog_path.with_file_name("lists/google-cidr.txt");
+    let _ = R2O_FIRST_SYN_GOOGLE_CIDRS.set(std::sync::Mutex::new(R2oCidrCache::load(path)));
+}
+
+#[cfg(unix)]
+fn r2o_ru_zones_init(catalog_path: &std::path::Path) {
+    let path = catalog_path.with_file_name("lists/ru-cidr.txt");
+    let _ = R2O_RU_CIDRS.set(std::sync::Mutex::new(R2oCidrCache::load(path)));
+}
+
+#[cfg(unix)]
+fn r2o_ipv4_in_cidrs(ip: std::net::IpAddr, cidrs: &[(u32, u8)]) -> bool {
+    let std::net::IpAddr::V4(ip) = ip else {
+        return false;
+    };
+    let ip = u32::from(ip);
+    cidrs.iter().any(|(network, prefix)| {
+        let mask = if *prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(*prefix))
+        };
+        ip & mask == network & mask
+    })
+}
+
+#[cfg(unix)]
+fn r2o_first_syn_google(ip: std::net::IpAddr) -> bool {
+    R2O_FIRST_SYN_GOOGLE_CIDRS.get().is_some_and(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(ip)
+    })
+}
+
+/// Адрес принадлежит российской сети по штатному списку.
+#[cfg(unix)]
+fn r2o_ru_ip(ip: std::net::IpAddr) -> bool {
+    R2O_RU_CIDRS.get().is_some_and(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(ip)
+    })
+}
+
+#[cfg(unix)]
+fn r2o_endpoint_ip(endpoint: &str) -> Option<std::net::IpAddr> {
+    endpoint
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|address| address.ip())
+        .or_else(|| endpoint.parse::<std::net::IpAddr>().ok())
+}
+
+/// Российский хост или адрес: для него сначала проверяется прямой HTTPS,
+/// а сохранённые планы и SYN-проба не применяются без подтверждённой
+/// блокировки.
+#[cfg(unix)]
+fn r2o_is_ru_target(host: &str, endpoint: &str) -> bool {
+    r2o_is_ru_host(host) || r2o_endpoint_ip(endpoint).is_some_and(r2o_ru_ip)
+}
+
+#[cfg(unix)]
+fn r2o_syn_probe_candidate(index: usize, google: bool) -> Option<PreparedCandidate> {
+    let plan_ids = if google {
+        [
+            [0x4d; 16], [0x74; 16], [0x77; 16], [0x73; 16], [0x76; 16], [0x75; 16],
+        ]
+    } else {
+        [
+            [0x74; 16], [0x77; 16], [0x73; 16], [0x76; 16], [0x75; 16], [0x4d; 16],
+        ]
+    };
+    let id = *plan_ids.get(index)?;
+    if google {
+        match index {
+            0 => r2o_syn_probe_plan(7, id),
+            1 => r2o_syn_probe_seed(3, id),
+            2 => r2o_syn_probe_seed(0, id),
+            3 => r2o_syn_probe_seed(4, id),
+            4 => r2o_syn_probe_seed(1, id),
+            5 => r2o_syn_probe_seed(2, id),
+            _ => None,
+        }
+    } else {
+        match index {
+            0 => r2o_syn_probe_seed(3, id),
+            1 => r2o_syn_probe_seed(0, id),
+            2 => r2o_syn_probe_seed(4, id),
+            3 => r2o_syn_probe_seed(1, id),
+            4 => r2o_syn_probe_seed(2, id),
+            5 => r2o_syn_probe_plan(7, id),
+            _ => None,
+        }
     }
 }
 
@@ -15908,13 +16113,47 @@ fn r2o_syn_probe_candidate(index: usize) -> Option<PreparedCandidate> {
 /// привязки: SYN-проба хранит только plan_id, а каталог должен получить
 /// план, который можно применить после перезапуска без перебора.
 #[cfg(unix)]
-fn r2o_syn_probe_candidate_text(index: usize) -> Option<String> {
-    match index {
-        0 => r2o_controller::r2o_fallback::plan(7, SHAPE_MODERN, 0),
-        1..=5 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
-            .into_iter()
-            .nth(index - 1),
-        _ => None,
+fn r2o_syn_probe_candidate_text(index: usize, google: bool) -> Option<String> {
+    if google {
+        match index {
+            0 => r2o_controller::r2o_fallback::plan(7, SHAPE_MODERN, 0),
+            1 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(3),
+            2 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(0),
+            3 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(4),
+            4 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(1),
+            5 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(2),
+            _ => None,
+        }
+    } else {
+        match index {
+            0 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(3),
+            1 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(0),
+            2 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(4),
+            3 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(1),
+            4 => r2o_controller::r2o_fallback::r2o_ech_pad64_seeds(SHAPE_MODERN, 0)
+                .into_iter()
+                .nth(2),
+            5 => r2o_controller::r2o_fallback::plan(7, SHAPE_MODERN, 0),
+            _ => None,
+        }
     }
 }
 
@@ -15940,6 +16179,7 @@ fn r2o_save_syn_probe_binding(
     let Some(target) = hello_cache.target_for_endpoint(server, std::time::Instant::now()) else {
         return;
     };
+    let google = r2o_first_syn_google(server.ip());
     let plan_id: String = probe
         .plan_id
         .iter()
@@ -15951,7 +16191,7 @@ fn r2o_save_syn_probe_binding(
         .flat_map(|record| &record.plans)
         .find(|plan| plan.enabled && plan.id.eq_ignore_ascii_case(&plan_id))
         .map(|plan| plan.text.clone())
-        .or_else(|| r2o_syn_probe_candidate_text(probe.candidate));
+        .or_else(|| r2o_syn_probe_candidate_text(probe.candidate, google));
     let Some(plan_text) = plan_text else {
         return;
     };
@@ -15975,7 +16215,9 @@ fn r2o_group_syn_candidate(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Option<PreparedCandidate> {
-    if target.host.parse::<std::net::IpAddr>().is_ok() {
+    if target.host.parse::<std::net::IpAddr>().is_ok()
+        || r2o_is_ru_target(&target.host, &target.endpoint)
+    {
         return None;
     }
     let group = matching_domain_group(catalog, target)?;
@@ -15993,6 +16235,9 @@ fn r2o_sibling_syn_candidate(
     catalog: &Catalog,
     target: &r2o_controller::discovery::DiscoveryTarget,
 ) -> Option<PreparedCandidate> {
+    if r2o_is_ru_target(&target.host, &target.endpoint) {
+        return None;
+    }
     matching_sibling_recovery_candidates(catalog, target)
         .into_iter()
         .find_map(|candidate| candidate.prepared)
@@ -28299,7 +28544,7 @@ group_block_proven: false,
             let Some((target, tried, until)) = next else {
                 return;
             };
-            if r2o_is_ru_host(&target.host) {
+            if r2o_is_ru_target(&target.host, &target.endpoint) {
                 continue;
             }
             if self.is_active(&target)
@@ -30823,6 +31068,9 @@ struct R2oRuDirectGate {
     probe_targets: HashMap<String, r2o_controller::discovery::DiscoveryTarget>,
     /// IP подтверждённых РФ-хостов: SYN-проба до раскрытия SNI не ставится.
     direct_ok_ips: std::collections::HashSet<std::net::IpAddr>,
+    /// IP РФ-хостов, для которых ранний preflight уже видел имя: SYN-проба
+    /// не нужна, но прямой HTTPS ещё проверяется обычным RU-гейтом.
+    ru_skip_ips: std::collections::HashSet<std::net::IpAddr>,
 }
 
 #[cfg(unix)]
@@ -30857,6 +31105,34 @@ fn r2o_ru_direct_ip(ip: std::net::IpAddr) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .direct_ok_ips
         .contains(&ip)
+}
+
+/// Адрес РФ-хоста, для которого SYN-проба не нужна.
+#[cfg(unix)]
+fn r2o_ru_skip_ip(ip: std::net::IpAddr) -> bool {
+    r2o_ru_direct_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ru_skip_ips
+        .contains(&ip)
+}
+
+/// Запомнить точный endpoint раннего preflight и остальные адреса имени.
+#[cfg(unix)]
+fn r2o_ru_skip_note_server(host: &str, ip: std::net::IpAddr) {
+    let mut gate = r2o_ru_direct_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gate.ru_skip_ips.insert(ip);
+    if gate.ru_skip_ips.len() >= 512 {
+        return;
+    }
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443_u16)) else {
+        return;
+    };
+    for addr in addrs.take(8) {
+        gate.ru_skip_ips.insert(addr.ip());
+    }
 }
 
 #[cfg(unix)]
@@ -38072,6 +38348,9 @@ impl ControlClient {
         catalog: &Catalog,
         server: std::net::SocketAddr,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
+        if r2o_ru_ip(server.ip()) {
+            return None;
+        }
         let endpoint = server.to_string();
         let family = if server.is_ipv4() { 4 } else { 6 };
         let mut best: Option<(i32, i32, r2o_controller::discovery::DiscoveryTarget)> = None;
@@ -38079,6 +38358,7 @@ impl ControlClient {
             for binding in &box_record.bindings {
                 if !binding.enabled
                     || binding.endpoint != endpoint
+                    || r2o_is_ru_host(&binding.target)
                     || binding.kind != "name"
                     || binding.level < 2
                     || binding.verified_by == R2O_VERBY_REPLAY_HANDSHAKE
@@ -38127,6 +38407,9 @@ impl ControlClient {
         catalog: &Catalog,
         target: &r2o_controller::discovery::DiscoveryTarget,
     ) -> Option<PreparedCandidate> {
+        if r2o_is_ru_target(&target.host, &target.endpoint) {
+            return None;
+        }
         let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
         let shape = control::r2o_link_shape_tcp_base(target.shape);
         let profile = target.tcp_profile();
@@ -38203,8 +38486,39 @@ impl ControlClient {
         candidates: &mut [Option<PreparedCandidate>],
     ) -> bool {
         let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
+        for slot in candidates.iter_mut() {
+            *slot = None;
+        }
+        // Имя уже известно из DNS/ClientHello: российский хост не получает
+        // временную пробу, даже если его CDN-адрес не входит в ru-cidr.
+        let now = std::time::Instant::now();
+        let cached_target = hello_cache
+            .target_for_endpoint(server, now)
+            .or_else(|| Self::r2o_stored_endpoint_target(catalog, server));
+        if let Some(target) = cached_target.as_ref()
+            && r2o_is_ru_target(&target.host, &target.endpoint)
+        {
+            println!(
+                "SYN {server}: РФ-хост {} открывается напрямую, временная endpoint-проба не ставится",
+                target.host
+            );
+            return false;
+        }
         // Прямой HTTPS в .ru/.рф уже подтверждён: SYN-проба до SNI не нужна.
         if r2o_ru_direct_ip(server.ip()) {
+            return false;
+        }
+        // Адрес российской сети: до SNI нельзя отличить прямой ресурс от
+        // заблокированного, поэтому спекулятивную пробу не ставим. Если
+        // прямой HTTPS не откроется, Discovery подключится после ClientHello.
+        if r2o_ru_ip(server.ip()) {
+            println!("SYN {server}: российская сеть, временная endpoint-проба не ставится");
+            return false;
+        }
+        if r2o_ru_skip_ip(server.ip()) {
+            println!(
+                "SYN {server}: РФ-хост раскрыт ранним preflight, временная endpoint-проба не ставится"
+            );
             return false;
         }
         // Scoped tcpord-план уже привязан к этому адресу: SYN-проба
@@ -38223,13 +38537,14 @@ impl ControlClient {
             return false;
         }
         let host = server.to_string();
-        let now = std::time::Instant::now();
-        let cached_target = hello_cache
-            .target_for_endpoint(server, now)
-            .or_else(|| Self::r2o_stored_endpoint_target(catalog, server));
-        let exact_candidate = cached_target
-            .as_ref()
-            .and_then(|target| Self::r2o_exact_name_syn_candidate(catalog, target));
+        let google = r2o_first_syn_google(server.ip());
+        let exact_candidate = (!google)
+            .then(|| {
+                cached_target
+                    .as_ref()
+                    .and_then(|target| Self::r2o_exact_name_syn_candidate(catalog, target))
+            })
+            .flatten();
         let exact_selected = exact_candidate.is_some();
         if exact_selected {
             println!(
@@ -38239,14 +38554,22 @@ impl ControlClient {
                     .map_or("", |target| target.host.as_str())
             );
         }
-        let sibling_candidate = cached_target
-            .as_ref()
-            .and_then(|target| r2o_sibling_syn_candidate(catalog, target));
-        let group_candidate = r2o_group_transfer_enabled()
+        let sibling_candidate = (!google)
             .then(|| {
                 cached_target
                     .as_ref()
-                    .and_then(|target| r2o_group_syn_candidate(catalog, target))
+                    .and_then(|target| r2o_sibling_syn_candidate(catalog, target))
+            })
+            .flatten();
+        let group_candidate = (!google)
+            .then(|| {
+                r2o_group_transfer_enabled()
+                    .then(|| {
+                        cached_target
+                            .as_ref()
+                            .and_then(|target| r2o_group_syn_candidate(catalog, target))
+                    })
+                    .flatten()
             })
             .flatten();
         let group_host = cached_target.as_ref().map(|target| {
@@ -38258,7 +38581,11 @@ impl ControlClient {
                 target.tcp_profile()
             )
         });
-        let choice_key = group_host.clone().unwrap_or_else(|| host.clone());
+        let choice_key = if google {
+            format!("{}|google", group_host.unwrap_or_else(|| host.clone()))
+        } else {
+            group_host.unwrap_or_else(|| host.clone())
+        };
         // Верхняя половина лимита нужна адресам без своей ожидающей пробы.
         // В нижней половине датапат различает параллельные пробы по порту.
         if pending.len() >= R2O_SYN_PROBE_SLOTS
@@ -38303,7 +38630,7 @@ impl ControlClient {
             return false;
         };
         if slot.is_none() {
-            *slot = r2o_syn_probe_candidate(index);
+            *slot = r2o_syn_probe_candidate(index, google);
         }
         let Some(prepared) = slot.as_ref() else {
             return false;
@@ -38339,7 +38666,7 @@ impl ControlClient {
         // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
         let ack = receiver.try_recv();
         println!(
-            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} ack={ack:?}",
             client.port()
         );
         if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {
@@ -39212,7 +39539,7 @@ impl ControlClient {
             return false;
         }
         // Сначала прямой HTTPS, и только при его отказе — замер.
-        if r2o_is_ru_host(&target.host) {
+        if r2o_is_ru_target(&target.host, &target.endpoint) {
             enum Gate {
                 Direct,
                 Pending,
@@ -44241,10 +44568,57 @@ mod tests {
         assert!(super::r2o_is_ru_host("lk.esia.gosuslugi.ru."));
         assert!(super::r2o_is_ru_host("яндекс.рф"));
         assert!(super::r2o_is_ru_host("xn--d1acpjx3f.xn--p1ai"));
+        assert!(super::r2o_is_ru_host("startup.mobile.yandex.net"));
+        assert!(super::r2o_is_ru_host("yastatic.net"));
+        assert!(super::r2o_is_ru_host("vk.com"));
+        assert!(super::r2o_is_ru_host("cdn.userapi.com"));
         assert!(!super::r2o_is_ru_host("rutracker.org"));
         assert!(!super::r2o_is_ru_host("ru.example.com"));
+        assert!(!super::r2o_is_ru_host("notyandex.net"));
         assert!(!super::r2o_is_ru_host("notru"));
         assert!(!super::r2o_is_ru_host(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_ru_cidrs_match_ru_endpoint_and_not_foreign() {
+        let directory = std::env::temp_dir().join(format!(
+            "r2o-ru-cidrs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ru-cidr.txt");
+        std::fs::write(&path, "# test\n213.180.192.0/19\n77.88.0.0/18\n").unwrap();
+        let cidrs = super::r2o_load_ipv4_cidrs(&path);
+        assert_eq!(cidrs.len(), 2);
+        assert!(super::r2o_ipv4_in_cidrs(
+            "213.180.193.115".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(super::r2o_ipv4_in_cidrs(
+            "77.88.44.55".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(!super::r2o_ipv4_in_cidrs(
+            "1.1.1.1".parse().unwrap(),
+            &cidrs
+        ));
+        assert_eq!(
+            super::r2o_endpoint_ip("213.180.193.115:443"),
+            Some("213.180.193.115".parse().unwrap())
+        );
+        assert_eq!(
+            super::r2o_endpoint_ip("[2a02:6b8::2:242]:443"),
+            Some("2a02:6b8::2:242".parse().unwrap())
+        );
+        assert_eq!(super::r2o_endpoint_ip("не-адрес"), None);
+        assert!(super::r2o_is_ru_target("yandex.ru", "1.1.1.1:443"));
+        assert!(super::r2o_is_ru_target("яндекс.рф", "1.1.1.1:443"));
+        assert!(!super::r2o_is_ru_target("rutracker.org", "1.1.1.1:443"));
+        std::fs::remove_dir_all(directory).ok();
     }
 
     #[cfg(unix)]
@@ -68525,7 +68899,7 @@ group_block_proven: false,
             client_is_low: true,
         };
         let trial_id = [1; 16];
-        let plan = super::r2o_syn_probe_candidate(0).unwrap();
+        let plan = super::r2o_syn_probe_candidate(0, false).unwrap();
         let command = super::encode_set_name_probe(
             "198.51.100.20:443",
             0,
@@ -69072,6 +69446,47 @@ group_block_proven: false,
         assert_eq!(target.endpoint, server.to_string());
         assert_eq!(target.shape, 1);
         assert_eq!(target.tcp_profile, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_syn_order_depends_on_google_zone() {
+        assert_eq!(
+            super::r2o_syn_probe_candidate(0, false).unwrap().plan_id,
+            [0x74; 16],
+            "unknown/Cloudflare/Meta zones start with the safe pad64 seed"
+        );
+        assert_eq!(
+            super::r2o_syn_probe_candidate(0, true).unwrap().plan_id,
+            [0x4d; 16],
+            "Google starts with the fake-badsum plan that works for YouTube"
+        );
+        assert_eq!(
+            super::r2o_syn_probe_candidate(5, false).unwrap().plan_id,
+            [0x4d; 16]
+        );
+        assert_eq!(
+            super::r2o_syn_probe_candidate(5, true).unwrap().plan_id,
+            [0x75; 16]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn google_zone_matches_listed_ipv4() {
+        let cidrs = vec![(u32::from(std::net::Ipv4Addr::new(142, 250, 0, 0)), 15)];
+        assert!(super::r2o_ipv4_in_cidrs(
+            "142.251.157.4".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(!super::r2o_ipv4_in_cidrs(
+            "104.16.123.96".parse().unwrap(),
+            &cidrs
+        ));
+        assert!(!super::r2o_ipv4_in_cidrs(
+            "2001:4860:4828::".parse().unwrap(),
+            &cidrs
+        ));
     }
 
     #[cfg(unix)]

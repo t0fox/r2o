@@ -22,6 +22,7 @@ const TELEGRAM_DIAGNOSTICS_MAX: usize = 256 * 1024;
 // D2O reserves the last byte of its 131072-byte buffer and requires a separate EOF read.
 const TELEGRAM_STATS_MAX: usize = 131_071;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const LISTS_REFRESH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 // Включает предел фаз диагностики Telegram и передачу отчёта через локальный сокет.
 const TELEGRAM_CHECK_TIMEOUT: Duration = Duration::from_secs(255);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2099,8 +2100,40 @@ fn snapshot(
         "state_dir":config.state_dir,"state_dir_note":state_dir_note(&config.state_dir),"queue_num":config.queue_num,
         "unknown_keys":config.unknown_keys,"started_at":started,"uptime_seconds":uptime,"stages":stages,"absent":absent,
         "meta_protection":meta,
+        "lists":lists_snapshot(config),
         "telegram_diagnostics":telegram_diagnostics_snapshot(config),
         "telegram_cf_proxy":proxy_settings,"telegram_worker_count":worker_count
+    })
+}
+
+/// Состояние общей базы IP. Кнопка обновления запускает `lists-refresh`;
+/// контроллер перечитывает российские диапазоны без перезапуска.
+fn lists_snapshot(config: &Config) -> Value {
+    let directory = config.state_dir.join("lists");
+    let ru =
+        read_json_object(&directory.join("ru-cidr.json"), 16 * 1024).unwrap_or_else(|| json!({}));
+    let last_success = read_regular_file(&config.state_dir.join("lists-update-last-success"), 64)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let attempt = read_regular_file(&config.state_dir.join("lists-update-last-attempt"), 128)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| {
+            let mut fields = text.split_ascii_whitespace();
+            let epoch = fields.next()?.parse::<u64>().ok()?;
+            let _day = fields.next()?;
+            let failures = fields.next()?.parse::<u32>().ok()?;
+            Some((epoch, failures))
+        });
+    json!({
+        "ru_cidr_ready": directory.join("ru-cidr.txt").is_file(),
+        "ru_cidr_lines": ru.get("lines").and_then(Value::as_u64).unwrap_or(0),
+        "ru_cidr_fetched_at": ru.get("fetched_at").and_then(Value::as_u64).unwrap_or(0),
+        "last_success": last_success,
+        "last_attempt": attempt.map_or(0, |(epoch, _)| epoch),
+        "failures": attempt.map_or(0, |(_, failures)| failures),
     })
 }
 
@@ -2225,6 +2258,11 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
             "/api/control/meta-lists-refresh",
             "meta-lists-refresh",
             "Обновление базы Meta",
+        ),
+        (
+            "/api/control/lists-refresh",
+            "lists-refresh",
+            "Обновление базы IP",
         ),
         (
             "/api/control/update-check",
@@ -2426,10 +2464,10 @@ fn start_service_action(config: &Config, command: &str, args: &[&str]) -> Result
     }
     let mut child_command = Command::new(config.service_path.clone());
     child_command.arg(command).args(args);
-    let timeout = if command == "update-install" {
-        UPDATE_INSTALL_TIMEOUT
-    } else {
-        CONTROL_TIMEOUT
+    let timeout = match command {
+        "update-install" => UPDATE_INSTALL_TIMEOUT,
+        "lists-refresh" => LISTS_REFRESH_TIMEOUT,
+        _ => CONTROL_TIMEOUT,
     };
     start_action_command(config, child_command, timeout)
 }

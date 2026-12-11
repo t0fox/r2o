@@ -108,6 +108,15 @@ pub const SOURCES: &[ListSource] = &[
         max_lines: 32_768,
     },
     ListSource {
+        name: "ru-cidr",
+        kind: ListKind::Cidr,
+        parts: &[
+            "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/ru/ipv4-aggregated.txt",
+        ],
+        min_lines: 1000,
+        max_lines: 32_768,
+    },
+    ListSource {
         name: "geosite-meta",
         kind: ListKind::Domains,
         parts: &["https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/meta"],

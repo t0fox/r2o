@@ -1177,6 +1177,7 @@
         self.renderRecipes(self.m);
         self.renderDnsProtection(self.m);
         self.renderMetaProtection(self.m);
+        self.renderLists(self.m);
         self.renderOverviewMemory(self.m);
         var staleBefore = bodyAttribute(self.doc, "data-stale");
         self.renderNotice();
@@ -1773,6 +1774,7 @@
     this.renderTelegram(m);
     this.renderDnsProtection(m);
     this.renderMetaProtection(m);
+    this.renderLists(m);
     this.renderDiagnostics(m);
     this.renderOverview(m);
     this.renderNav(m);
@@ -2221,6 +2223,41 @@
     }));
   };
 
+  App.prototype.renderLists = function (m) {
+    var self = this, button = this.$("lists-refresh");
+    if (!button) return;
+    var snapshot = m ? m.snap : {}, lists = snapshot.lists || {};
+    var available = snapshot.controls_enabled === true && !this.failed;
+    var busy = !!this.pending || snapshot.control_state === "running";
+    if (!this.listsBound) {
+      this.listsBound = true;
+      button.addEventListener("click", function () { self.act("lists-refresh"); });
+    }
+    var refreshing = this.pending === "lists-refresh"
+      || (snapshot.control_state === "running" && this.lastAction === "Обновление базы IP");
+    button.disabled = !available || busy;
+    var sync = this.$("lists-refresh-sync");
+    if (sync) sync.hidden = !refreshing;
+    var syncState = this.$("lists-refresh-sync-state");
+    if (syncState && refreshing) syncState.textContent = "Обновляем базу IP…";
+    var lines = num(lists.ru_cidr_lines);
+    var fetched = num(lists.ru_cidr_fetched_at);
+    var day = str(lists.last_success);
+    var dayLabel = day.length === 8
+      ? day.slice(6, 8) + "." + day.slice(4, 6) + "." + day.slice(0, 4)
+      : day;
+    var text;
+    if (this.failed) text = "Нет связи с панелью";
+    else if (!available) text = "Управление недоступно";
+    else if (refreshing) text = "Обновляем базу IP…";
+    else if (lines > 0) text = "Российские сети: " + lines + " диапазонов"
+      + (fetched ? " · обновлено " + new Date(fetched * 1000).toLocaleDateString() : "");
+    else if (dayLabel) text = "Последнее обновление: " + dayLabel;
+    else text = "База ещё не загружена";
+    var state = this.$("lists-refresh-state");
+    if (state.textContent !== text) state.textContent = text;
+  };
+
   var ENDPOINTS = {
     start: "start", stop: "stop", restart: "restart", "clear-found": "clear-found",
     "telegram-enable": "telegram-enable", "telegram-disable": "telegram-disable",
@@ -2229,7 +2266,8 @@
     "telegram-check": "telegram-check",
     "telegram-check-extended": "telegram-check-extended",
     "meta-protection-on": "meta-protection-on", "meta-protection-off": "meta-protection-off",
-    "meta-lists-refresh": "meta-lists-refresh"
+    "meta-lists-refresh": "meta-lists-refresh",
+    "lists-refresh": "lists-refresh"
   };
 
   /* ОПЕРАЦИИ, КОТОРЫЕ СПРАШИВАЮТ ДИАЛОГОМ.
@@ -2738,6 +2776,7 @@
     this.pending = action;
     this.renderActions();
     this.renderMetaProtection(this.m);
+    this.renderLists(this.m);
     this.renderTelegram(this.m, true);
     this.win.fetch("/api/control/" + endpoint, { method: "POST", cache: "no-store" })
       .then(function (r) {
@@ -2761,6 +2800,7 @@
         self.pending = null;
         self.renderActions();
         self.renderMetaProtection(self.m);
+        self.renderLists(self.m);
         self.renderNotice();
         self.poll();
         self.win.setTimeout(function () { self.poll(); }, 800);
