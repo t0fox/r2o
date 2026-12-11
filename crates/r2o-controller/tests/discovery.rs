@@ -147,7 +147,8 @@ fn measured_http_plan_is_stored_and_selected_as_an_http_binding() {
 
     add_measured_binding(&mut catalog, &target, &plan, 1_800_000_000).unwrap();
 
-    assert!(has_usable_binding(&catalog, &target));
+    assert!(!has_usable_binding(&catalog, &target));
+    assert_eq!(catalog.boxes[0].bindings[0].level, 2);
     assert_eq!(catalog.boxes[0].plans[0].proto, "http");
     assert_eq!(catalog.boxes[0].bindings[0].shape, SHAPE_HTTP);
     assert!(catalog.domain_state.is_none());
@@ -164,7 +165,8 @@ fn measured_plan_saves_on_a_nonstandard_server_port_like_c() {
     assert_eq!(target.endpoint, "198.51.100.2:8443");
     let mut catalog = Catalog::default();
     add_measured_binding(&mut catalog, &target, PLAN_TEXT, 1_800_000_000).unwrap();
-    assert!(has_usable_binding(&catalog, &target));
+    assert!(!has_usable_binding(&catalog, &target));
+    assert_eq!(catalog.boxes[0].bindings[0].level, 2);
 
     let mut zero_port = target.clone();
     zero_port.endpoint = "198.51.100.2:0".into();
@@ -182,12 +184,13 @@ fn measured_plan_is_stored_with_a_shape_specific_binding_and_group_evidence() {
 
     let id = add_measured_binding(&mut catalog, &target, PLAN_TEXT, 1_800_000_000).unwrap();
 
-    assert!(has_usable_binding(&catalog, &target));
+    assert!(!has_usable_binding(&catalog, &target));
     assert_eq!(catalog.boxes.len(), 1);
     assert_eq!(catalog.boxes[0].plans.len(), 1);
     assert_eq!(catalog.boxes[0].plans[0].id, id);
     assert!(catalog.boxes[0].plans[0].text.contains(&format!("id {id}")));
     assert_eq!(catalog.boxes[0].bindings.len(), 1);
+    assert_eq!(catalog.boxes[0].bindings[0].level, 2);
     assert_eq!(catalog.boxes[0].bindings[0].family, 4);
     assert_eq!(catalog.boxes[0].bindings[0].shape, SHAPE_MODERN);
     let state = catalog.domain_state.as_ref().unwrap();
@@ -196,7 +199,8 @@ fn measured_plan_is_stored_with_a_shape_specific_binding_and_group_evidence() {
 
     let persisted = catalog.to_json_at(1_800_000_000).unwrap();
     let restored = Catalog::parse(persisted.as_bytes()).unwrap();
-    assert!(has_usable_binding(&restored, &target));
+    assert!(!has_usable_binding(&restored, &target));
+    assert_eq!(restored.boxes[0].bindings[0].level, 2);
 }
 
 #[test]
@@ -214,7 +218,7 @@ fn repeated_measurement_updates_one_binding_and_keeps_other_shapes_independent()
     assert_eq!(modern_id, same_id);
     assert_eq!(modern_id, legacy_id);
     assert!(has_usable_binding(&catalog, &modern));
-    assert!(has_usable_binding(&catalog, &legacy));
+    assert!(!has_usable_binding(&catalog, &legacy));
     assert_eq!(catalog.boxes.len(), 1);
     let record = &catalog.boxes[0];
     assert_eq!(record.plans.len(), 1);
@@ -246,14 +250,16 @@ fn measured_plan_accepts_and_persists_context_shape() {
 
     add_measured_binding(&mut catalog, &target, PLAN_TEXT, 1_800_000_000).unwrap();
 
-    assert!(has_usable_binding(&catalog, &target));
+    assert!(!has_usable_binding(&catalog, &target));
+    assert_eq!(catalog.boxes[0].bindings[0].level, 2);
     assert_eq!(
         catalog.boxes[0].bindings[0].shape,
         r2o_core::control::SHAPE_MODERN_TS
     );
     let persisted = catalog.to_json_at(1_800_000_000).unwrap();
     let restored = Catalog::parse(persisted.as_bytes()).unwrap();
-    assert!(has_usable_binding(&restored, &target));
+    assert!(!has_usable_binding(&restored, &target));
+    assert_eq!(restored.boxes[0].bindings[0].level, 2);
 }
 
 #[test]
