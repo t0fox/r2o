@@ -116,6 +116,10 @@ if [ "$discovery" = --lan-discovery ]; then
   export R2O_DIR="$lab" R2O_RUN_DIR="$lab/run" R2O_PLATFORM=openwrt FW_BACKEND=nft
   export QUEUE_NUM=52692 IPV6_ENABLED=0 PORTS=443 R2O_PLATFORM_RUNTIME=1
   export R2O_SOFTWARE_PATH_ENDPOINTS='' DNS_DISCOVERY_ENDPOINTS=''
+  # Синтетический стенд проверяет Geneva-план, а не зональный выбор.
+  # Помечаем TEST-NET как Google, чтобы первый SYN оставался fake-badsum.
+  mkdir -p "$lab/lists"
+  printf '198.51.100.0/24\n' >"$lab/lists/google-cidr.txt"
 fi
 cert_san=DNS:a.example.com,DNS:b.example.net
 if [ -n "$measure" ]; then
