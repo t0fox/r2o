@@ -255,6 +255,15 @@ mod tests {
         Catalog {
             boxes: vec![BoxRecord {
                 id: "old".into(),
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: "old.example".into(),
+                    plan_id: "p".into(),
+                    transport: 6,
+                    family: 4,
+                    shape: 1,
+                    ..Binding::default()
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()

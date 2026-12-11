@@ -4509,11 +4509,11 @@ datapath после strip 1 853 160 байт, SHA-256
 `provisional_exact_name_binding_is_a_syn_candidate_but_level_one_is_not`,
 `replay_only_exact_binding_prefers_a_proven_generic_plan`,
 `unknown_target_profile_still_uses_known_exact_binding`.
-Полный набор `r2o-controller` дал 564 passed, 13 failed, 6 ignored;
+Полный набор `r2o-controller` дал 567 passed, 10 failed, 6 ignored;
 падения относятся к устаревшим ожиданиям `saved_state`/каталога после
-P0-4 (`level` 2 вместо 3, пустая коробка удаляется, счётчик
-пропущенных команд) и требуют отдельной правки тестов, а не отката
-поведения.
+P0-4 и P0-2 (`level` 2 вместо 3, пустая коробка удаляется, счётчик
+пропущенных команд, 4xx как протокольный ответ) и требуют отдельной
+правки тестов, а не отката поведения.
 
 <a id="ev-cls-24"></a>
 

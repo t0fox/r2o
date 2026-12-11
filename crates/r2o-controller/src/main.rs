@@ -52190,9 +52190,16 @@ mod tests {
                 )
                 .unwrap()
         );
-        assert!(r2o_controller::discovery::has_usable_binding(
-            &saved, &target
-        ));
+        assert!(saved.boxes.iter().any(|box_record| {
+            box_record
+                .bindings
+                .iter()
+                .any(|binding| binding.kind == "name" && binding.target == target.host)
+        }));
+        assert!(
+            !r2o_controller::discovery::has_usable_binding(&saved, &target),
+            "the first HTTP confirmation is provisional"
+        );
         if let Ok(path) = std::env::var("R2O_HTTP_DURABLE_DIFF_OUTPUT") {
             std::fs::write(path, "persisted_before_flush=yes\n").unwrap();
         }
@@ -77677,16 +77684,19 @@ group_block_proven: false,
         }
 
         let saved = run_case();
-        assert!(r2o_controller::discovery::has_usable_binding(
-            &saved,
-            &r2o_controller::discovery::DiscoveryTarget {
-                tcp_profile: 0,
-                host: "example.com".into(),
-                endpoint: "127.0.0.1:443".into(),
-                family: 4,
-                shape: SHAPE_MODERN,
-            }
-        ));
+        assert!(
+            !r2o_controller::discovery::has_usable_binding(
+                &saved,
+                &r2o_controller::discovery::DiscoveryTarget {
+                    tcp_profile: 0,
+                    host: "example.com".into(),
+                    endpoint: "127.0.0.1:443".into(),
+                    family: 4,
+                    shape: SHAPE_MODERN,
+                }
+            ),
+            "the first confirmation stays provisional"
+        );
         assert_eq!(
             saved
                 .boxes
@@ -77695,7 +77705,7 @@ group_block_proven: false,
                 .find(|binding| binding.kind == "name" && binding.target == "example.com")
                 .unwrap()
                 .level,
-            3
+            2
         );
     }
 
