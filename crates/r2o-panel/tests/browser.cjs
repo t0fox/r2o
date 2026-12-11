@@ -1286,7 +1286,7 @@ esac
       && proof.includes('полный HTTPS-ответ') && !row.querySelector('.search-proof')
       && row.querySelector('.search-meta').textContent.includes('Перебор вариантов');
   })()`), true, "подтверждение, уровень и подробный ответ помещены в карточку плана");
-  assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved] summary').textContent.includes('Разделяет TLS-приветствие')"), true);
+  assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved] summary').textContent.includes('разрез SNI')"), true);
   assert.equal(await evaluate("document.querySelector('.search[data-outcome=saved]').textContent.toLowerCase().includes('d2o')"), false, "старые снимки отображаются без имени донора");
   const expireSearchResults = async (...searches) => {
     const expiredAt = new Date(Date.now() - 120_000).toISOString();

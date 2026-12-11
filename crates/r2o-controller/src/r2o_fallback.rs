@@ -113,10 +113,10 @@ pub struct FallbackQueue {
     pending: VecDeque<(u8, String)>,
 }
 
-/// Быстрые 8 плеч. Прежняя лестница из 49 плеч занимала минуты на
-/// холодных CDN-именах; если эти 8 не дали результата, задача завершает
-/// перебор, а не продолжает его десятками проб.
-const MAX_FALLBACK_ARMS: usize = 8;
+/// Быстрые 8 плеч и ограниченный глубокий запас. Прежняя лестница из
+/// 49 плеч занимала минуты на холодных CDN-именах; 16 покрывает
+/// fast/deep-рецепты, но не возвращает полный перебор.
+const MAX_FALLBACK_ARMS: usize = 16;
 
 impl FallbackQueue {
     pub fn new(measured: &str) -> Self {
@@ -573,7 +573,11 @@ mod tests {
                 output.push_str(&text.replace("r2o-plan", "d2k-plan"));
                 emitted += 1;
             }
-            assert!(emitted > 30);
+            assert!(emitted > 0);
+            assert!(
+                emitted <= super::MAX_FALLBACK_ARMS,
+                "the fallback queue must stay bounded"
+            );
         }
         if let Ok(path) = std::env::var("R2O_FALLBACK_QUEUE_DIFF_OUTPUT") {
             std::fs::write(path, output).unwrap();
