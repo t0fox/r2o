@@ -4469,6 +4469,20 @@ datapath 1 853 160 байт, SHA-256
 `9d518595dfcdd888d4befe3acde731cff7ca7239f427e38308c706ea1c114df7`.
 Резервная копия — `E:\r2o-work\router-backup\audit-20261211-173958`.
 
+**Промежуточный выпуск.** CI на `b48de73` зелёный (run
+48815353461): все обязательные задания, включая `rust-workspace`,
+`panel-browser`, sanitizers и ABI-сборки. Опубликован выпуск
+`r2o-20261211-1535-b48de73-48815353461` с aarch64/mipsel/armv7/
+mips/mips64el/powerpc64/riscv64/x86_64/i686 артефактами и подписанным
+каталогом. Роутер работает на локальной сборке `p04q` из того же кода:
+controller 9 055 680 байт, SHA-256
+`2163af9e8b3bc8d1da62259088dd55aef88ac09104f738ae77739a81f669dfd6`;
+datapath 1 853 160 байт, SHA-256
+`a74d9e344e1bba9b961d2cc9572d8aff4996997f4de5004c9af158ad21e134e8`.
+Тесты: controller lib 791 passed, 0 failed, 2 ignored; bin 571 passed,
+0 failed, 12 ignored; интеграционные наборы catalog/classify/discovery
+зелёные.
+
 <a id="ev-cls-29"></a>
 
 ### CLS-29 · Голосовые auto-коробки
