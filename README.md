@@ -10,7 +10,7 @@
     <a href="#установка-по-ssh">Установка</a> ·
     <a href="#возможности">Возможности</a> ·
     <a href="#веб-панель-r2o">Панель</a> ·
-    <a href="#свой-cloudflare-worker">Telegram Worker</a> ·
+    <a href="docs/telegram-cloudflare/README.md">Telegram Worker</a> ·
     <a href="docs/README.md">Документация</a> ·
     <a href="https://github.com/t0fox/r2o/releases">Релизы</a>
   </p>
@@ -123,6 +123,8 @@ system configuration save
 Прокси выбирает DC и поддерживает Worker, CF Proxy, резервный TCP и прямой WSS. Прямой WSS включается параметром `TG_DIRECT_WSS=1`. Кнопка «Проверить DC1–DC5» проверяет маршруты до ответа MTProto `resPQ`. Готовность слушателя, ответ HTTP 101 и обмен MTProto отображают разные этапы.
 
 ### Свой Cloudflare Worker
+
+[Пошаговая инструкция со скриншотами — от создания Worker до проверки в Telegram](docs/telegram-cloudflare/README.md)
 
 1. В Cloudflare Dashboard откройте **Workers & Pages**, создайте Worker и опубликуйте его. Замените код шаблона содержимым [worker.js](docs/telegram-cloudflare/worker.js) из R2O и снова нажмите **Deploy**. Для стандартного маршрута Worker использует TCP 443. [Инструкция Cloudflare](https://developers.cloudflare.com/workers/get-started/dashboard/)
 2. Скопируйте hostname опубликованного Worker, например `telegram-r2o.example.workers.dev`. Обычный запрос в браузере должен вернуть HTTP 426 с текстом `Expected WebSocket`.
