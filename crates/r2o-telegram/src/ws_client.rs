@@ -383,15 +383,40 @@ fn cf_ip_attempts(
 }
 
 fn preferred_cf_edge(domain: &str) -> Option<IpAddr> {
-    let mut entries = CF_EDGE_PREFERRED
-        .get_or_init(|| StdMutex::new(HashMap::new()))
-        .lock()
-        .unwrap();
-    let now = Instant::now();
-    entries.retain(|_, (_, remembered_at)| {
-        now.duration_since(*remembered_at) < CF_EDGE_PREFERENCE_TTL
-    });
-    entries.get(domain).map(|(ip, _)| *ip)
+    cf_edge_confirmation(domain).map(|(ip, _)| ip)
+}
+
+fn cf_edge_confirmation(key: &str) -> Option<(IpAddr, Instant)> {
+    let entries = CF_EDGE_PREFERRED.get()?.lock().unwrap();
+    entries
+        .get(key)
+        .copied()
+        .filter(|(_, remembered_at)| remembered_at.elapsed() < CF_EDGE_PREFERENCE_TTL)
+}
+
+pub(crate) fn confirmed_cf_route(
+    host: &str,
+    scope: &str,
+    transport: CfTransportMode,
+    ips: &[IpAddr],
+) -> Option<Instant> {
+    let wires: &[u8] = match transport {
+        CfTransportMode::Plain => &[0],
+        CfTransportMode::Tls => &[1],
+        CfTransportMode::Auto => &[0, 1],
+    };
+    wires
+        .iter()
+        .filter_map(|tls| {
+            let wire = format!("{scope};tls={tls}");
+            let (ip, at) = cf_edge_confirmation(&format!("{host};{wire}"))?;
+            let key = (ip, host.to_owned(), wire);
+            ((ips.is_empty() || ips.contains(&ip))
+                && !CF_EDGE_TLS_FAIL.active(&key)
+                && !CF_EDGE_MTPROTO_FAIL.active(&key))
+            .then_some(at)
+        })
+        .max()
 }
 
 fn remember_cf_edge(domain: &str, ip: IpAddr) {

@@ -1042,15 +1042,26 @@ impl Route<'_> {
         } else {
             deadline
         };
-        let primary = self.worker_tier(WorkerTarget::Standard(dst), reason, worker_deadline);
-        let worker = if let Some(alternate) = self.worker_media_fallback {
+        let first = self.worker_start();
+        let alternate = self.worker_media_fallback.map(|ip| ip.to_string());
+        let (preferred, reserve) = match alternate.as_deref() {
+            Some(ip) if self.prefer_media_reserve(first, dst, ip) => (ip, Some(dst)),
+            _ => (dst, alternate.as_deref()),
+        };
+        let primary = self.worker_tier(
+            WorkerTarget::Standard(preferred),
+            reason,
+            worker_deadline,
+            first,
+        );
+        let worker = if let Some(reserve) = reserve {
             let budget = worker_deadline - started;
             let backup = async {
-                let alternate = alternate.to_string();
                 let dial = self.worker_tier(
-                    WorkerTarget::Standard(&alternate),
+                    WorkerTarget::Standard(reserve),
                     "резервный адрес того же DC для медиа MTProto",
                     Instant::now() + budget,
+                    self.worker_start(),
                 );
                 // Отмена при исчерпании общего бюджета не означает отказ резервного адреса.
                 timeout_at(worker_deadline, Box::pin(dial))
@@ -1142,12 +1153,43 @@ impl Route<'_> {
         has_cf_fallback(self.config, self.runtime)
     }
 
+    fn worker_start(&self) -> usize {
+        balance_offset(
+            self.config.cf_worker_domains(),
+            self.config.cf_balance,
+            &CF_WORKER_BALANCE_COUNTER,
+        )
+    }
+
+    // При победе резерва медленная попытка отменяется без ошибки. На следующем
+    // соединении учитываем последний ответ MTProto именно у выбранного Worker.
+    fn prefer_media_reserve(&self, first: usize, dst: &str, reserve: &str) -> bool {
+        let Some(host) = domain_order(self.config.cf_worker_domains(), first)
+            .find(|host| !worker_domain_cooling(host))
+        else {
+            return false;
+        };
+        let confirmed = |ip: &str| {
+            if CF_WORKER_FAIL.active(&(self.dc, self.is_media, ip.to_owned(), host.to_owned())) {
+                return None;
+            }
+            crate::ws_client::confirmed_cf_route(
+                host,
+                &crate::ws_client::cf_worker_scope(self.dc, self.is_media, ip),
+                self.runtime.cf_transport(),
+                self.runtime.cf_ips(),
+            )
+        };
+        confirmed(reserve) > confirmed(dst)
+    }
+
     /// Перебрать настроенные Cloudflare Worker по порядку балансировки.
     pub(crate) async fn worker_5222(&self, destination: SocketAddr) -> Option<Upstream> {
         self.worker_tier(
             WorkerTarget::Exact5222(destination),
             "точный TCP 5222",
             Instant::now() + self.timeouts.cf_connect,
+            self.worker_start(),
         )
         .await
     }
@@ -1157,10 +1199,14 @@ impl Route<'_> {
         target: WorkerTarget<'_>,
         reason: &str,
         deadline: Instant,
+        first_worker: usize,
     ) -> Option<Upstream> {
-        let (ws, feedback) = timeout_at(deadline, self.cf_worker(target, reason, deadline))
-            .await
-            .ok()??;
+        let (ws, feedback) = timeout_at(
+            deadline,
+            self.cf_worker(target, reason, deadline, first_worker),
+        )
+        .await
+        .ok()??;
         Some(Upstream::Ws {
             ws: Box::new(ws),
             framing: WsFraming::Tunnel,
@@ -1174,6 +1220,7 @@ impl Route<'_> {
         target: WorkerTarget<'_>,
         reason: &str,
         deadline: Instant,
+        first_worker: usize,
     ) -> Option<(TgWsStream, RouteFeedback)> {
         let worker_domains = self.config.cf_worker_domains();
         if worker_domains.is_empty() {
@@ -1181,13 +1228,6 @@ impl Route<'_> {
         }
 
         let dst = target.key();
-        // Worker туннелирует на проверенный SO_ORIGINAL_DST из DC-карты.
-        let first_worker = balance_offset(
-            worker_domains,
-            self.config.cf_balance,
-            &CF_WORKER_BALANCE_COUNTER,
-        );
-
         let candidate_budget = deadline.saturating_duration_since(Instant::now())
             / if worker_domains.len() > 1 { 2 } else { 1 };
         for worker_domain in domain_order(worker_domains, first_worker) {
@@ -1758,6 +1798,40 @@ mod tests {
             true,
             0
         ));
+    }
+
+    #[test]
+    fn повторное_медиа_соединение_учитывает_ответ_только_своего_worker() {
+        use crate::config::CfTransportMode;
+        use crate::ws_client::{cf_worker_scope, confirm_cf_ws, fail_cf_ws};
+
+        let host = "media-retry.example";
+        let dst = "149.154.175.102";
+        let reserve = "149.154.175.100";
+        let edge = SocketAddr::from(([192, 0, 2, 42], 443));
+        let mut config = Config::try_from_cli_line("").unwrap();
+        config.cf_worker_domains = vec![host.into(), "other-worker.example".into()];
+        let runtime =
+            Runtime::new(OutboundConnector::direct()).with_cf_transport(CfTransportMode::Auto);
+        let prefers = |runtime: &Runtime, first| {
+            Route::new(edge, &config, runtime, 3, true, None)
+                .prefer_media_reserve(first, dst, reserve)
+        };
+        confirm_cf_ws(host, &cf_worker_scope(3, false, reserve), edge);
+        assert!(!prefers(&runtime, 0));
+        let scope = cf_worker_scope(3, true, reserve);
+        confirm_cf_ws(host, &scope, edge);
+        assert!(prefers(&runtime, 0));
+        assert!(!prefers(&runtime, 1));
+        let plain =
+            Runtime::new(OutboundConnector::direct()).with_cf_transport(CfTransportMode::Plain);
+        assert!(!prefers(&plain, 0));
+        let pinned = Runtime::new(OutboundConnector::direct())
+            .with_cf_ips(vec!["192.0.2.43".parse().unwrap()])
+            .with_cf_transport(CfTransportMode::Tls);
+        assert!(!prefers(&pinned, 0));
+        fail_cf_ws(host, &scope, edge, Duration::from_secs(30));
+        assert!(!prefers(&runtime, 0));
     }
 
     #[test]
@@ -2415,6 +2489,7 @@ mod tests {
                 super::WorkerTarget::Standard("149.154.167.151"),
                 "тест динамического media DC",
                 super::Instant::now() + Duration::from_secs(10),
+                0,
             )
             .await;
 
