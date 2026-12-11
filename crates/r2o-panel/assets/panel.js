@@ -183,6 +183,25 @@
     }).join(" · ");
   }
 
+  /* Короткая подпись для свёрнутой строки: подробности — в раскрывашке. */
+  function planShort(text) {
+    return str(text).split(/\r?\n/).map(function (line) {
+      var parts = line.trim().split(/\s+/), op = parts[0], a = parts[1], b = parts[2];
+      switch (op) {
+        case "segment": return "сегмент " + a;
+        case "payload-pad64": case "payload-pad": return "блок №" + a + " · " + b + " Б";
+        case "seqovl": return "перекрытие №" + (a || "?").replace("payload=", "");
+        case "split": return a === "sni_middle" ? "разрез SNI" : "разрез " + (a || "");
+        case "fake": return "ложный №" + (a || "?").replace("payload=", "");
+        case "poison": return "порча " + (b || "");
+        case "order": return "порядок " + (a || "");
+        case "settle": return "пауза " + planMicros(a);
+        case "pace": case "delay": return "шаг " + planMicros(a);
+        default: return "";
+      }
+    }).filter(Boolean);
+  }
+
   function planMicros(value) {
     var n = Number(value);
     if (!isFinite(n)) return str(value) + " мкс";
@@ -3940,7 +3959,9 @@
       var saved = owner && owner.plans.find(function (entry) { return entry.id === planId; });
       var raw = saved ? str(saved.text) : candidate === planId ? "" : candidate;
       var methods = raw.includes("\n") ? describePlan(raw) : [];
-      var gist = methods.length ? methods.slice(0, 2).join(" ") : saved && saved.human || searchPlanMethods(raw) ||
+      var short = raw.includes("\n") ? planShort(raw) : [];
+      var gist = short.length ? short.slice(0, 3).join(" · ") + (short.length > 3 ? " · ещё " + count(short.length - 3, "шаг", "шага", "шагов") : "")
+        : saved && saved.human || searchPlanMethods(raw) ||
         (candidate ? "Состав плана и параметры проверки" : "Подробности проверки");
       var label = savedResult ? "Сохранено" : partialResult ? "Частичный обход" :
         exactApplied ? "Исполнен на пробе" : !candidate ? "Проверка" : s.completed_at ? "Кандидат" : "Проверяем";
@@ -4736,9 +4757,9 @@
       d.setAttribute("data-key", "plan:" + str(b.id) + ":" + (p.id || pi));
       d.setAttribute("data-enabled", String(p.enabled !== false));
       var sum = el(doc, "summary");
-      var methods = describePlan(p.text);
-      var gist = methods.length
-        ? methods[0] + (methods.length > 1 ? " · ещё " + count(methods.length - 1, "шаг", "шага", "шагов") : "")
+      var short = planShort(p.text);
+      var gist = short.length
+        ? short.slice(0, 3).join(" · ") + (short.length > 3 ? " · ещё " + count(short.length - 3, "шаг", "шага", "шагов") : "")
         : str(p.human) || planGist(p.text) || str(p.id);
       add(sum,
         tag(doc, str(p.proto).toUpperCase() || "—"),
