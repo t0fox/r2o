@@ -4490,6 +4490,42 @@ datapath SHA-256
 `e04320669b669497f2e68c6557071c9c987d365888950e4076e8addb8b92923e`.
 Панель отвечает 200, YouTube home/watch — 200 за 0,66/0,67 с.
 
+**Чистая серия на выпуске b48de73.** Каталог очищен один раз перед серией;
+между прогонами опыт накапливался. Результаты:
+`E:\r2o-work\release-b48de73-clean-20261211-1904`. По правилу 2/3:
+YouTube home 2/3, YouTube video 2/3, Discord UI 2/3, x.com 2/3,
+Rutracker 1/3, Rutor.info 3/3, Rutor.is 3/3, LinkedIn 2/3, NNM-Club 3/3,
+ntc.party 0/3, DPI-CHECKER 3/3, Instagram 2/3, Facebook 1/3. Пробы по
+прогонам 175/305/378, цели 16/17/22, планы 2/4/8; CPU 1/3/8 %, доступная
+память 334/335/337 МБ. Первый прогон: Discord и x.com —
+`ERR_SSL_PROTOCOL_ERROR` за 95/92 мс, Rutracker/Instagram/Facebook и
+YouTube video — 30-секундный тайм-аут. Второй: YouTube home и Facebook —
+30-секундный тайм-аут. Третий: Rutracker — `ERR_SSL_PROTOCOL_ERROR` за
+19,2 с, LinkedIn — `ERR_CONNECTION_RESET` за 19,1 с. Серия не принята по
+Rutracker и Facebook (1/3); остальные, кроме ntc.party, — не ниже 2/3.
+
+**Холодный SYN: проверка первого кандидата.** На p04r/p04s при пустом
+каталоге проверены варианты первого кандидата: pad64 172/391, split8,
+seqshift, fake-badsum, fake-between, decoy, fake с TTL 3/5,
+badsum+badseq и pad64+split. Ни один не улучшил все цели: pad64/decoy
+дают Discord, x.com, Facebook и Instagram за 0,2–2,4 с, но YouTube
+получает сброс за 19,2 с, а Rutracker проходит за 19,7 с; fake-between
+чинит YouTube и Discord, но ломает Facebook/Instagram; split8 сбрасывает
+все шесть; TTL-фейки и badsum+badseq не помогают YouTube. Эксперименты
+откатаны, на роутере восстановлены опубликованные бинарники b48de73:
+controller SHA-256
+`989e7bd68ef06223353782d81d5f541c1d1a613e1f43392af0155641b8f574b1`,
+datapath SHA-256
+`e04320669b669497f2e68c6557071c9c987d365888950e4076e8addb8b92923e`.
+Первый кандидат нужно выбирать адаптивно по зоне/адресу; это отдельная
+открытая находка.
+
+**После перезапуска R2O.** Восстановленный выпуск с накопленным каталогом
+после остановки и запуска службы: YouTube home 200 за 0,43 с, YouTube
+watch 200 за 0,83 с, Discord UI 200 за 0,18 с; Rutracker — сброс за
+19,2 с. Панель 200. Размеры опубликованных бинарников: controller
+8 872 184 байта, datapath 2 408 296 байт.
+
 <a id="ev-cls-29"></a>
 
 ### CLS-29 · Голосовые auto-коробки
