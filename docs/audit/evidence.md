@@ -3873,6 +3873,16 @@ TCP-классификаторе не используется.
 **Сценарий.** Resolver возвращает `127.0.0.1`; ожидание: один
 информативный `DnsPolicy`, 0 TCP-проб. Фактически: `Flaky` и повтор.
 
+**Реализация 11 декабря.** Ветка loopback/unspecified теперь
+выставляет `Verdict::LocalAddress` вместо оставленного по умолчанию
+`Flaky`. Для этого вердикта уже закрыт content-fallback
+(`r2o_discovery_content_bypass_allowed`) и не назначается повтор
+через 15 секунд. Тест
+`classify::raw_connect_fallback_tests::loopback_and_unspecified_targets_are_local_address`
+проверяет `127.0.0.1:443` и `0.0.0.0:443`: `LocalAddress`, 0 проб,
+пустой список целей. Тест прошёл на aarch64. Реальные имена матрицы
+не затрагиваются, поэтому отдельный A/B для них не требуется.
+
 <a id="ev-cls-09"></a>
 
 ### CLS-09 · Адресный `Clear` без проверки приложения

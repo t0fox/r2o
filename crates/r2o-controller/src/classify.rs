@@ -2195,6 +2195,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback() || address.is_unspecified())
     {
+        result.verdict = Verdict::LocalAddress;
         result.reason =
             "цель указывает на localhost — мерить нечего, проверь как резолвится имя".into();
         result.duration = start.elapsed();
@@ -3231,6 +3232,19 @@ mod raw_connect_fallback_tests {
             message: "classify: SYN-ACK не пришёл".into(),
             peer,
         })
+    }
+
+    #[test]
+    fn loopback_and_unspecified_targets_are_local_address() {
+        for address in ["127.0.0.1:443", "0.0.0.0:443"] {
+            let (mut backend, _, trigger, mut options, _) = fixture(&[], &[]);
+            options.allow_loopback = false;
+            let result = super::run_with_backend(address, &trigger, options, &mut backend);
+            assert_eq!(result.verdict, Verdict::LocalAddress, "{address}");
+            assert_eq!(result.probes, 0, "{address}");
+            assert!(result.reason.contains("localhost"), "{address}");
+            assert!(backend.targets.is_empty(), "{address}");
+        }
     }
 
     #[test]
