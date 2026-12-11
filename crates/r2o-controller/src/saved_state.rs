@@ -150,7 +150,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use r2o_controller::catalog::BoxRecord;
+    use r2o_controller::catalog::{Binding, BoxRecord};
     use r2o_controller::discovery::outcomes::{
         Completion, Evidence, Observation, Outcomes, ProbeScope, ResultKind,
     };
@@ -165,6 +165,15 @@ mod tests {
         Catalog {
             boxes: vec![BoxRecord {
                 id: "measured".into(),
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: "measured.example".into(),
+                    plan_id: "p".into(),
+                    transport: 6,
+                    family: 4,
+                    shape: 1,
+                    ..Binding::default()
+                }],
                 ..BoxRecord::default()
             }],
             ..Catalog::default()

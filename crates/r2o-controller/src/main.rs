@@ -74037,8 +74037,11 @@ group_block_proven: false,
             std::io::ErrorKind::WouldBlock,
             "persistent catalog sync runs after the event loop turn, not in the APPLIED handler"
         );
-        assert_eq!(binding.level, 3);
-        assert!(r2o_controller::discovery::has_usable_binding(
+        assert_eq!(
+            binding.level, 2,
+            "the first probe success is provisional until a second confirmation"
+        );
+        assert!(!r2o_controller::discovery::has_usable_binding(
             &persisted, &target
         ));
 
