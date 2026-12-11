@@ -4463,6 +4463,39 @@ fn r2o_catalog_binding_is_weak(binding: &Binding) -> bool {
     binding.level > 0 && binding.level < 3
 }
 
+/// Предварительная точная привязка: один успешный замер на этом имени.
+/// Её можно поставить в runtime, если для той же формы и профиля нет
+/// сильной привязки. Replay-only сюда не входит: рукопожатие без
+/// прикладного обмена не доказывает план.
+#[cfg(unix)]
+fn r2o_catalog_binding_is_provisional_exact(catalog: &Catalog, binding: &Binding) -> bool {
+    if binding.level != 2
+        || binding.verified_by == R2O_VERBY_REPLAY_HANDSHAKE
+        || binding.kind != "name"
+        || !binding.enabled
+        || binding.recheck_since.is_some()
+    {
+        return false;
+    }
+    let transport = r2o_catalog_binding_transport(binding);
+    let family = r2o_catalog_binding_family(binding);
+    !catalog
+        .boxes
+        .iter()
+        .flat_map(|record| &record.bindings)
+        .any(|other| {
+            other.enabled
+                && other.level >= 3
+                && other.kind == "name"
+                && other.target == binding.target
+                && r2o_catalog_binding_transport(other) == transport
+                && r2o_catalog_binding_family(other) == family
+                && other.port == binding.port
+                && other.shape == binding.shape
+                && other.tcp_profile == binding.tcp_profile
+        })
+}
+
 #[cfg(unix)]
 fn r2o_catalog_binding_transport(binding: &Binding) -> u8 {
     if binding.transport == 0 {
@@ -4663,7 +4696,8 @@ fn catalog_commands_with_send_cap(
             if r2o_newer_name_binding(catalog, &name_bindings, &unfit, binding) {
                 continue;
             }
-            if r2o_catalog_binding_is_weak(binding)
+            if (r2o_catalog_binding_is_weak(binding)
+                && !r2o_catalog_binding_is_provisional_exact(catalog, binding))
                 || binding.transport == 17 && binding.verified_by == R2O_VERBY_CLIENT
             {
                 skipped += 1;
@@ -37844,6 +37878,13 @@ impl ControlClient {
 
     /// Подтверждённый именной план cached host как SYN-кандидат.
     /// План host-agnostic; он всё равно проверяется реальным ClientHello.
+    /// Предварительная привязка уровня 2 уже измерена на этом имени: её
+    /// можно применить к первому SYN, но она по-прежнему не считается
+    /// сильной для подавления поиска и переноса на другие имена.
+    ///
+    /// Привязка, подтверждённая только повторным рукопожатием, не доказывает
+    /// прикладной обмен. Если для её формы есть более доказанный общий план
+    /// (много независимых целей и успехов), на первый SYN ставится он.
     #[cfg(unix)]
     fn r2o_exact_name_syn_candidate(
         catalog: &Catalog,
@@ -37852,10 +37893,11 @@ impl ControlClient {
         let transport = if target.shape == SHAPE_QUIC { 17 } else { 6 };
         let shape = control::r2o_link_shape_tcp_base(target.shape);
         let profile = target.tcp_profile();
-        catalog.boxes.iter().find_map(|box_record| {
+        let exact = catalog.boxes.iter().find_map(|box_record| {
             box_record.bindings.iter().find_map(|binding| {
                 if !(binding.enabled
-                    && binding.level >= 3
+                    && (binding.level >= 3
+                        || binding.level == 2 && binding.verified_by != R2O_VERBY_REPLAY_HANDSHAKE)
                     && binding.recheck_since.is_none()
                     && binding.kind == "name"
                     && r2o_controller::domain::normalize(&binding.target)
@@ -37864,7 +37906,11 @@ impl ControlClient {
                     && (binding.family == target.family
                         || binding.family == 0 && target.family == 4)
                     && control::r2o_link_shape_tcp_base(binding.shape) == shape
-                    && r2o_controller::discovery::binding_matches_tcp_profile(binding, profile))
+                    && (r2o_controller::discovery::binding_matches_tcp_profile(binding, profile)
+                        // На первом SYN профиль ещё не измерен (0). Привязка
+                        // той же базовой формы с известным профилем остаётся
+                        // кандидатом: план проверит реальный ClientHello.
+                        || profile == 0))
                 {
                     return None;
                 }
@@ -37872,9 +37918,18 @@ impl ControlClient {
                     .plans
                     .iter()
                     .find(|plan| plan.enabled && plan.id == binding.plan_id)?;
-                PreparedCandidate::prepare(&plan.text, Some(target.shape)).ok()
+                let prepared = PreparedCandidate::prepare(&plan.text, Some(target.shape)).ok()?;
+                Some((binding, prepared))
             })
-        })
+        })?;
+        let (binding, prepared) = exact;
+        if binding.verified_by == R2O_VERBY_REPLAY_HANDSHAKE
+            && let Some(generic) = matching_generic_recovery_candidates(catalog, target).first()
+            && let Ok(generic) = PreparedCandidate::prepare(&generic.plan_text, Some(target.shape))
+        {
+            return Some(generic);
+        }
+        Some(prepared)
     }
 
     /// Для endpoint уже есть подтверждённая адресная привязка: SYN-проба
@@ -68344,6 +68399,218 @@ group_block_proven: false,
         );
         assert!(pending.iter().any(|probe| probe.trial_id == extra_trial));
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provisional_exact_binding_needs_no_strong_equivalent() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog};
+
+        let weak = Binding {
+            kind: "name".into(),
+            target: "weak.example.com".into(),
+            plan_id: "a".into(),
+            level: 2,
+            enabled: true,
+            transport: 6,
+            family: 4,
+            shape: r2o_core::control::SHAPE_ECH_TS,
+            tcp_profile: 2,
+            verified_by: 1,
+            ..Binding::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                bindings: vec![weak.clone()],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        assert!(super::r2o_catalog_binding_is_provisional_exact(
+            &catalog, &weak
+        ));
+
+        let mut strong = weak.clone();
+        strong.level = 3;
+        strong.plan_id = "b".into();
+        strong.successes = 5;
+        catalog.boxes[0].bindings.push(strong);
+        assert!(
+            !super::r2o_catalog_binding_is_provisional_exact(&catalog, &weak),
+            "a strong equivalent must keep the weak binding out of runtime"
+        );
+
+        catalog.boxes[0].bindings.pop();
+        let mut replay = weak.clone();
+        replay.verified_by = super::R2O_VERBY_REPLAY_HANDSHAKE;
+        assert!(
+            !super::r2o_catalog_binding_is_provisional_exact(&catalog, &replay),
+            "replay-only evidence is not a provisional exact binding"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provisional_exact_name_binding_is_a_syn_candidate_but_level_one_is_not() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan as SavedPlan};
+
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "provisional.example.com".into(),
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: r2o_core::control::SHAPE_MODERN_TS,
+            tcp_profile: 2,
+        };
+        let plan_id = "55555555555555555555555555555555";
+        let plan = SavedPlan {
+            id: plan_id.into(),
+            proto: "tls".into(),
+            text: format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n"),
+            enabled: true,
+            ..SavedPlan::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![plan],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: target.host.clone(),
+                    plan_id: plan_id.into(),
+                    level: 2,
+                    enabled: true,
+                    transport: 6,
+                    family: 4,
+                    shape: r2o_core::control::SHAPE_MODERN_TS,
+                    tcp_profile: 2,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target).is_some(),
+            "level 2 is a provisional exact-name candidate"
+        );
+        catalog.boxes[0].bindings[0].level = 1;
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target).is_none(),
+            "level 1 is not a candidate"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_only_exact_binding_prefers_a_proven_generic_plan() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan as SavedPlan};
+
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "replay.example.com".into(),
+            endpoint: "198.51.100.81:443".into(),
+            family: 4,
+            shape: r2o_core::control::SHAPE_ECH_TS,
+            tcp_profile: 2,
+        };
+        let exact_id = "66666666666666666666666666666666";
+        let generic_id = "77777777777777777777777777777777";
+        let plan = |id: &str| SavedPlan {
+            id: id.into(),
+            proto: "tls".into(),
+            text: format!("r2o-plan 1 11\nid {id}\nproto tcp tls\nsplit sni_middle +0\n"),
+            enabled: true,
+            ..SavedPlan::default()
+        };
+        let binding = |host: &str, plan_id: &str, verified_by: u8, successes: i32| Binding {
+            kind: "name".into(),
+            target: host.into(),
+            plan_id: plan_id.into(),
+            level: 3,
+            confirmed: 1,
+            successes,
+            enabled: true,
+            transport: 6,
+            family: 4,
+            shape: r2o_core::control::SHAPE_ECH_TS,
+            tcp_profile: 2,
+            verified_by,
+            probe_path: "/".into(),
+            ..Binding::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![
+                BoxRecord {
+                    plans: vec![plan(exact_id)],
+                    bindings: vec![binding(
+                        &target.host,
+                        exact_id,
+                        super::R2O_VERBY_REPLAY_HANDSHAKE,
+                        2,
+                    )],
+                    ..BoxRecord::default()
+                },
+                BoxRecord {
+                    plans: vec![plan(generic_id)],
+                    bindings: vec![binding("other.example.com", generic_id, 1, 9)],
+                    ..BoxRecord::default()
+                },
+            ],
+            ..Catalog::default()
+        };
+
+        let candidate = super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target)
+            .expect("generic candidate");
+        assert_eq!(
+            candidate.plan_id, [0x77; 16],
+            "replay-only exact plan must not outrank a proven generic plan"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_target_profile_still_uses_known_exact_binding() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan as SavedPlan};
+
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "profile.example.com".into(),
+            endpoint: "198.51.100.82:443".into(),
+            family: 4,
+            shape: r2o_core::control::SHAPE_ECH_TCP,
+            tcp_profile: 0,
+        };
+        let plan_id = "88888888888888888888888888888888";
+        let plan = SavedPlan {
+            id: plan_id.into(),
+            proto: "tls".into(),
+            text: format!("r2o-plan 1 11\nid {plan_id}\nproto tcp tls\nsplit sni_middle +0\n"),
+            enabled: true,
+            ..SavedPlan::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                plans: vec![plan],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: target.host.clone(),
+                    plan_id: plan_id.into(),
+                    level: 3,
+                    enabled: true,
+                    transport: 6,
+                    family: 4,
+                    shape: r2o_core::control::SHAPE_ECH_TS,
+                    tcp_profile: 2,
+                    verified_by: 1,
+                    ..Binding::default()
+                }],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+
+        assert!(
+            super::ControlClient::r2o_exact_name_syn_candidate(&catalog, &target).is_some(),
+            "unknown target profile must not discard a known exact binding"
+        );
     }
 
     #[cfg(unix)]
