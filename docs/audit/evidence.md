@@ -4316,6 +4316,51 @@ NNM-Club и Instagram прошли; Rutracker, Facebook, x.com и ntc.party
 `ProtocolResponse`, `NotMeasured`) и тест повторного бюджета,
 переведённый на 200.
 
+<a id="ev-cls-23"></a>
+
+### CLS-23 · Address-response: кандидат и откат по A/B
+
+Связано с [TLS-ADDRESS-RESPONSE](findings.md#tls-address-response).
+
+**Кандидат.** `ClassifyResult::address_response` выставлялся только в
+ветке `!control_ok` + `ClientHelloAck::Acked`;
+`r2o_discovery_address_failure` считал адресным отказом `Address` и
+только такой `Response`, после чего срабатывал существующий
+`dead_addresses`/address switch. Name-specific `Response` не
+помечал endpoint мёртвым.
+
+**Тесты.** `classify::hello_ack_tests` — 2/2,
+`tests::address_failure_only_for_address_and_address_response` — 1/1
+на aarch64. Сборка `r2o-20261211-p14`: controller SHA-256
+`419bf0d3d2b7a498d0ba827bed380d929328f55689d2fd505049046562eaab15`,
+datapath SHA-256
+`a422dcd2754d1b6dc88c696c15af9ab42626f9b11e37dd450b91eddf0660a11a`.
+
+**A/B в одном окне, каталог очищался перед каждой серией.**
+
+| Ресурс | P0-2 (`audit2`) | P1-4 |
+|---|---|---|
+| YouTube home | 2/3 | 3/3 |
+| YouTube video | 1/3 | 3/3 |
+| Discord UI | 2/3 | 1/3 |
+| Rutracker | 0/3 | 1/3 |
+| Rutor.info | 2/3 | 1/3 |
+| Rutor.is | 1/3 | 0/3 |
+| LinkedIn | 3/3 | 1/3 |
+| NNM-Club | 2/3 | 2/3 |
+| DPI-CHECKER | 1/3 | 1/3 |
+| Instagram | 3/3 | 3/3 |
+| Facebook | 3/3 | 1/3 |
+
+Кандидат улучшил YouTube, но ухудшил Discord, LinkedIn, Facebook и
+Rutor. По правилу «при ухудшении откатывай» изменение не
+опубликовано; патч сохранён в
+`E:\r2o-work\p14-address-response-20261211.patch`. Роутер возвращён
+на сборку P0-2 `r2o-20261211-audit2` (controller `013efaaa…ccbbe`,
+datapath `37bab496…8a4355`). Находка остаётся открытой: нужен
+признак, который не задевает name-specific ответы и не ухудшает
+LinkedIn/Facebook/Discord.
+
 <a id="ev-sources"></a>
 
 ## Происхождение записей

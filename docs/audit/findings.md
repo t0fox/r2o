@@ -37,6 +37,8 @@
 
 Классификатор уже может вернуть `Verdict::Response` после ACK ClientHello, но в этой ветке итоговый `address_failure` выставляется для `Verdict::Address`. Отдельное доказательство фильтра ответного направления и проверка другого адреса остаются предметом исходной находки. Контроль с тем же IP помогает отделить адресный случай от имени. До проверки повтор на другом адресе остаётся гипотезой восстановления. Уточнение 10 декабря: `known_plans_allowed` закрывает известные планы, а общий `FallbackQueue` в `main.rs:23675-23678` теперь требует `content_bypass_allowed`, поэтому `Response` больше не получает до 49 бесполезных кандидатов. Адресное переключение после `Response` и повтор через 45 с остаются открытой частью находки. [Ветка классификатора](../../crates/r2o-controller/src/classify.rs#L2552) · [Результат Discovery](../../crates/r2o-controller/src/main.rs#L30304) · [Fallback с гейтом](../../crates/r2o-controller/src/main.rs#L23675) · [W2 №2](evidence.md#ev-w2-23) · [CLS-01](evidence.md#ev-cls-01) · [CLS-18](evidence.md#ev-cls-18)
 
+**Проверка 11 декабря.** Кандидат с отдельным `address_response` и address switch прошёл юнит-тесты, но A/B в одном окне ухудшил матрицу: Discord UI 1/3 против 2/3, LinkedIn 1/3 против 3/3, Facebook 1/3 против 3/3, Rutor.info 1/3 против 2/3 при улучшении YouTube video 3/3 против 1/3. Изменение откатано и не опубликовано; патч сохранён в `E:\r2o-work\p14-address-response-20261211.patch`, находка остаётся открытой. [CLS-23](evidence.md#ev-cls-23)
+
 <a id="tls-http-status"></a>
 
 ### TLS-HTTP-STATUS · Полный HTTP-ответ и доступность ресурса
