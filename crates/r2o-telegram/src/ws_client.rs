@@ -44,6 +44,10 @@ use tungstenite::protocol::WebSocketConfig;
 /// Открытое WebSocket-соединение с узлом Telegram DC.
 pub type TgWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+// Для локальных тестов WebSocket порт выбирает ОС. Остальные задачи используют штатные порты.
+#[cfg(test)]
+tokio::task_local!(pub(crate) static TEST_WS_PORT: u16);
+
 type CandidateFuture<'a, T, E> = Pin<Box<dyn Future<Output = (String, Result<T, E>)> + Send + 'a>>;
 
 fn queue_ws_candidate<'a, T, E, F, Fut>(
@@ -594,6 +598,8 @@ async fn connect_ws_with_path(
     outbound: &OutboundConnector,
 ) -> WsConnectResult {
     let target_port = if use_tls { 443 } else { 80 };
+    #[cfg(test)]
+    let target_port = TEST_WS_PORT.try_with(|port| *port).unwrap_or(target_port);
     let tcp = match outbound.connect(ip, target_port, timeout).await {
         Ok(stream) => stream,
         Err(error) if error.timed_out => {
@@ -1219,7 +1225,9 @@ async fn cf_transport_result(
     let second = other.await;
     match (&first, &second) {
         (_, WsConnectResult::Connected(_) | WsConnectResult::HttpStatus(429)) => second,
-        (WsConnectResult::HttpStatus(429), _) => first,
+        // Пропуск попытки по таймеру не отменяет фактический отказ другого порта.
+        (WsConnectResult::HttpStatus(429), _) | (_, WsConnectResult::Cooling) => first,
+        (WsConnectResult::Cooling, _) => second,
         (_, WsConnectResult::Redirect(_)) if !matches!(first, WsConnectResult::Redirect(_)) => {
             first
         }
@@ -1505,7 +1513,7 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
 ) -> (WsConnectResult, String) {
     let hosts = cf_ws_domains(dc, &[cf_domain.to_string()], is_media);
     let route_scope = cf_proxy_scope(dc, is_media);
-    let mut last_result = WsConnectResult::Failed("список CF-хостов пуст".to_string());
+    let mut last_result = WsConnectResult::Cooling;
     for host in hosts {
         let result =
             connect_cf_with_path(&host, "/apiws", &route_scope, true, timeout, outbound, opts)
@@ -1519,7 +1527,12 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
                 media_tag(is_media),
                 host
             );
-            connect_cf_with_path(&host, "/apiws", &route_scope, true, timeout, outbound, opts).await
+            match connect_cf_with_path(&host, "/apiws", &route_scope, true, timeout, outbound, opts)
+                .await
+            {
+                WsConnectResult::Cooling => result,
+                retry => retry,
+            }
         } else {
             result
         };
@@ -1529,7 +1542,9 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
         ) {
             return (result, host);
         }
-        last_result = result;
+        if !matches!(result, WsConnectResult::Cooling) {
+            last_result = result;
+        }
     }
     (last_result, String::new())
 }

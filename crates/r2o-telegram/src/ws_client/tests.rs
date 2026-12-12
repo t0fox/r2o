@@ -799,3 +799,65 @@ fn extending_cooldown_keeps_its_existing_deadline_when_the_new_pause_is_shorter(
     let second = map.entries.lock().unwrap().as_ref().unwrap()["worker"].until;
     assert_eq!(first, second);
 }
+
+#[tokio::test]
+async fn cf_proxy_cooling_does_not_replace_a_real_transport_error() {
+    for status in [404, 429, 503] {
+        let result = cf_transport_result(WsConnectResult::HttpStatus(status), async {
+            WsConnectResult::Cooling
+        })
+        .await;
+        assert!(matches!(result, WsConnectResult::HttpStatus(code) if code == status));
+    }
+    let result = cf_transport_result(WsConnectResult::Cooling, async {
+        WsConnectResult::Redirect(301)
+    })
+    .await;
+    assert!(matches!(result, WsConnectResult::Redirect(301)));
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn cf_proxy_media_preserves_503_when_the_other_host_is_cooling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let upgraded = tokio_tungstenite::accept_hdr_async(
+            tcp,
+            |req: &tungstenite::handshake::server::Request, _| {
+                assert_eq!(req.headers()["Host"], "kws2-1.paused.example");
+                Err(tungstenite::http::Response::builder()
+                    .status(503)
+                    .body(None)
+                    .unwrap())
+            },
+        )
+        .await;
+        assert!(upgraded.is_err());
+    });
+
+    let duration = Duration::from_secs(30);
+    let host = "kws2.paused.example";
+    let scope = cf_proxy_scope(2, true);
+    let peer = SocketAddr::new(local.ip(), 80);
+    fail_cf_ws(host, &scope, peer, duration);
+    let opts = CfDialOpts {
+        cf_ips: &[local.ip()],
+        transport: CfTransportMode::Plain,
+        fail_cooldown: duration,
+        ca_bundle: None,
+    };
+    let outbound = OutboundConnector::direct();
+    let dial = connect_cf_domain_with_outbound_opts(
+        2,
+        "paused.example",
+        true,
+        Duration::from_secs(2),
+        &outbound,
+        opts,
+    );
+    let (result, _) = TEST_WS_PORT.scope(local.port(), dial).await;
+    assert!(matches!(result, WsConnectResult::HttpStatus(503)));
+    server.await.unwrap();
+}

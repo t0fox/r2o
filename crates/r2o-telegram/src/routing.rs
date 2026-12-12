@@ -352,6 +352,13 @@ pub(crate) fn record_mtproto_failure(feedback: &RouteFeedback, reason: &str) {
         RouteFeedbackKind::CfWorker { .. } => "cloudflare_worker",
         RouteFeedbackKind::CfProxy { .. } => "cloudflare_proxy",
     };
+    warn!(
+        dc = feedback.direct_key.0,
+        media = feedback.direct_key.1,
+        transport,
+        reason,
+        "Сбой MTProto"
+    );
     crate::stats::global().record_route_failure(
         feedback.direct_key.0,
         feedback.direct_key.1,
@@ -393,7 +400,11 @@ pub(crate) fn reject_route(feedback: &RouteFeedback, clear_preference: bool) {
             cooldown,
             ..
         } => {
-            CF_PROXY_FAIL.fail(route_key.clone(), *cooldown);
+            // При известном адресе fail_cf_ws уже исключил отказавший узел.
+            // Пауза всей зоны отсекла бы и другие IP, порт и второе имя для медиа.
+            if feedback.edge().is_none() {
+                CF_PROXY_FAIL.fail(route_key.clone(), *cooldown);
+            }
         }
     }
     feedback.release_probe();

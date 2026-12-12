@@ -869,6 +869,143 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cf_proxy_chat_reconnects_on_another_ip_after_close_before_reply() {
+        check_cf_reconnect(false).await;
+    }
+
+    #[tokio::test]
+    async fn cf_proxy_media_reconnects_on_another_host_after_close_before_reply() {
+        check_cf_reconnect(true).await;
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn check_cf_reconnect(media: bool) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tungstenite::Message;
+        use tungstenite::handshake::server::{Request, Response};
+
+        // Один домен, без Worker, direct WSS и TCP. Первый узел принимает
+        // Upgrade, затем закрывает соединение до ответа на запрос.
+        let mut config = Config::try_from_cli_line(
+            "--cf-domain retry.example --cf-ip 127.0.0.1 --cf-transport plain --tcp-fallback-timeout 0",
+        ).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backup = if media {
+            None
+        } else {
+            // До первого обрыва закрепляем исходный IP независимо от ротации.
+            let peer = SocketAddr::from(([127, 0, 0, 1], 80));
+            crate::ws_client::confirm_cf_ws(
+                "kws2.retry.example",
+                &crate::ws_client::cf_proxy_scope(2, false),
+                peer,
+            );
+            let backup = SocketAddr::from(([127, 0, 0, 2], port));
+            config.cf_ips.push(backup.ip());
+            Some(TcpListener::bind(backup).await.unwrap())
+        };
+        let runtime = Runtime::new(crate::outbound::OutboundConnector::direct())
+            .with_cf_ips(config.cf_ips.clone())
+            .with_cf_transport(config.cf_transport)
+            .with_cf_domain_pool(config.cf_domains.clone(), false, Default::default());
+        let policy = Policy {
+            config: Arc::new(config),
+            runtime: Arc::new(runtime),
+            interception_ip: None,
+        };
+        let server = tokio::spawn(async move {
+            let first_host = if media {
+                "kws2-1.retry.example"
+            } else {
+                "kws2.retry.example"
+            };
+            for (index, host) in [first_host, "kws2.retry.example"].into_iter().enumerate() {
+                let accept = if index == 0 {
+                    &listener
+                } else {
+                    backup.as_ref().unwrap_or(&listener)
+                };
+                let (tcp, _) = accept.accept().await.unwrap();
+                let mut ws =
+                    tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, mut res: Response| {
+                        assert_eq!(req.headers()["Host"], host);
+                        res.headers_mut()
+                            .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                        Ok(res)
+                    })
+                    .await
+                    .unwrap();
+                assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+                if index == 0 {
+                    ws.close(None).await.unwrap();
+                } else {
+                    let mut reply = vec![40, 0, 0, 0];
+                    reply.resize(44, 1);
+                    ws.send(Message::Binary(reply)).await.unwrap();
+                }
+            }
+        });
+        let stats = policy.runtime.stats();
+        let before = stats.snapshot();
+        let run = async {
+            for attempt in 0..2 {
+                let selected = policy
+                    .select_upstream(RouteRequest {
+                        peer: "127.0.0.1:32000".parse().unwrap(),
+                        destination: "192.0.2.82:443".parse().unwrap(),
+                        dc: 2,
+                        media,
+                        intercepted: false,
+                        worker_port: WorkerPort::Standard,
+                    })
+                    .await;
+                let Some(RouterUpstream::Ws {
+                    mut stream,
+                    observer,
+                    packet_framing: true,
+                }) = selected
+                else {
+                    panic!("CF Proxy недоступен при попытке {}", attempt + 1);
+                };
+                observer.start(tg_ws_proxy_rs::crypto::ProtoTag::Intermediate, None);
+                observer.upload(44);
+                let mut request = vec![40, 0, 0, 0];
+                request.resize(44, 1);
+                stream.send(Message::Binary(request)).await.unwrap();
+                let message = stream.next().await.unwrap().unwrap();
+                if attempt == 0 {
+                    assert!(matches!(message, Message::Close(_)));
+                    observer.finished(BridgeEnd::UpstreamClosed);
+                    assert!(stats.snapshot().mtproto_failure > before.mtproto_failure);
+                } else {
+                    let Message::Binary(reply) = message else {
+                        panic!("нет ответа через резервный узел")
+                    };
+                    observer.download(&reply);
+                    let snapshot = stats.snapshot();
+                    assert!(snapshot.mtproto_failure > before.mtproto_failure);
+                    assert!(snapshot.mtproto_success > before.mtproto_success);
+                    assert!(
+                        snapshot
+                            .active_sessions
+                            .iter()
+                            .any(|session| session.telegram_response_seen)
+                    );
+                }
+            }
+            server.await.unwrap();
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::ws_client::TEST_WS_PORT.scope(port, run),
+        )
+        .await
+        .unwrap();
+    }
+
     fn ws_feedback(media: bool) -> (WssFeedback, Arc<RuntimeStats>) {
         let stats = Arc::new(RuntimeStats::new());
         let guard = stats.connection_started();
