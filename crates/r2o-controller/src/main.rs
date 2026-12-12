@@ -79720,7 +79720,7 @@ group_block_proven: false,
             packets: 12,
             replied: true,
         };
-        assert!(!r2o_voice_flows_have_server_replies(
+        assert!(!super::r2o_voice_flows_have_server_replies(
             &target,
             Some(51001),
             &[old_flow]
@@ -79729,7 +79729,7 @@ group_block_proven: false,
             client_port: 51001,
             ..old_flow
         };
-        assert!(r2o_voice_flows_have_server_replies(
+        assert!(super::r2o_voice_flows_have_server_replies(
             &target,
             Some(51001),
             &[same_flow]
