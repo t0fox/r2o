@@ -7087,6 +7087,19 @@ mod generic_recovery_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_fast_family_probe_reclassifies() {
+        assert!(r2o_family_probe_timed_out(Some(
+            "срок семейной проверки истёк"
+        )));
+        assert!(r2o_family_probe_timed_out(Some(
+            "срок семейной проверки истёк до получения доказательства"
+        )));
+        assert!(!r2o_family_probe_timed_out(Some("план не подтверждён")));
+        assert!(!r2o_family_probe_timed_out(None));
+    }
+
     #[test]
     fn sibling_syn_prefers_same_zone_over_foreign_zone() {
         let path =
@@ -11653,6 +11666,14 @@ fn r2o_family_recovery_failure_action(
         | R2oFamilyRecoveryMode::PlanNews(_)
         | R2oFamilyRecoveryMode::RtcRecheck(_) => R2oFamilyRecoveryFailureAction::WaitForEvidence,
     }
+}
+
+/// Быстрая семейная проба, не получившая ответа до бюджета, не является
+/// доказательством «здорового» адреса: TCP-данные могли срезать. Для такого
+/// исхода разрешаем полный классификатор, иначе глубокие планы не проверяются.
+#[cfg(unix)]
+fn r2o_family_probe_timed_out(error: Option<&str>) -> bool {
+    error.is_some_and(|error| error.contains("истёк"))
 }
 
 #[cfg(unix)]
@@ -24133,7 +24154,7 @@ group_block_proven: false,
                 let plan_shape = r2o_discovery_plan_shape(target.shape);
                 let send_cap = runner_send_cap.load(Ordering::Relaxed);
                 let mut queue =
-                    r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(
+                    r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_deep_with_tried(
                         &discovery_tried,
                     );
                 // Сначала проверенный generic-кандидат pad64+seqovl: он
@@ -34029,6 +34050,9 @@ impl ControlClient {
                             }
                             if r2o_family_recovery_failure_action(outcome.mode)
                                 == R2oFamilyRecoveryFailureAction::WaitForEvidence
+                                && !r2o_family_probe_timed_out(
+                                    outcome.result.as_ref().err().map(String::as_str),
+                                )
                             {
                                 println!(
                                     "перепроверка {} завершилась: {}",

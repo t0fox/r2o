@@ -4429,6 +4429,59 @@ datapath `37bab496…8a4355`). Находка остаётся открытой:
 признак, который не задевает name-specific ответы и не ухудшает
 LinkedIn/Facebook/Discord.
 
+<a id="ev-cls-35"></a>
+
+### CLS-35 · Policy DNS endpoint divergence
+
+Связано с [DISC-DNS-ENDPOINT](findings.md#disc-dns-endpoint).
+
+**Источник.** Повторная проверка `ntc.party` и `forum.ru-board.com` после
+p06q и приложенная диагностика от 12 декабря.
+
+**Наблюдения.**
+- `ntc.party`: Cloudflare DoH (`cloudflare-dns.com`) и hackertarget DNS
+  отдают `130.255.77.28`; Cloudflare Gateway DoH — `143.20.64.192`.
+  С PC через R2O `curl --resolve ntc.party:443:130.255.77.28` дал
+  **200**, TLS 0,233 с, всего 0,399 с; с `143.20.64.192` —
+  `Recv failure: Connection was reset` через 19,29 с. TCP-план не
+  исправляет адрес: клиент идёт не на тот сервер.
+- В каталоге p06q уже есть проверенная привязка `ntc.party` →
+  `130.255.77.28:443`, level 2, `verified_by=1`, план
+  `0d669b34...`. Это готовый источник endpoint для локального pin.
+- Приложенная диагностика (64 события) содержит только обезличенные
+  записи: `target`, `ip` и `plan_id` пусты; `router_at_download.live_snapshot`
+  только ссылается на файл 52 702 байта. Точный plan text для
+  `ntc.party`/`forum.ru-board.com` из неё не извлекается.
+- `forum.ru-board.com`: A `94.156.128.52`. С PC и с роутера default,
+  TLS 1.2 и HTTP/1.1 сбрасываются за ~0,14 с; внешний hackertarget
+  HTTPS получает 200 `nginx/1.18.0`. Адрес `94.156.128.44` принадлежит
+  `forall.ru-board.com` (сертификат `CN=forall.ru-board.com`) и отдаёт
+  страницу-перенаправление, а не форум. Это не «мало плеч»: блок на
+  TLS/по IP, описанный Wiki как июньский триггер «Siberian»
+  ([разбор](https://mokfhecelh.zapret.moe/DPI/tspu-false-blocks-june-2026.md),
+  [пост](https://mokfhecelh.zapret.moe/DPI/post-pochemu-legli-ru-sajty-iyun-2026.md)).
+- p06q: после `срок семейной проверки истёк` запускается полный
+  classifier, перебор доходит до 49 плеч, но для `forum.ru-board.com`
+  фиксирует `TLS-рукопожатие не завершилось: Resource temporarily
+  unavailable (os error 11)`; ServerHello нет, кандидат не сохранён.
+
+**Статус.** `DISC-DNS-ENDPOINT` открыта. Нужен generic локальный pin
+только для проверенных именных привязок с одним endpoint и с проверкой,
+что DNS-ответ не работает, а endpoint работает, либо allow в Cloudflare
+Gateway. Пиннинг всех привязок без такой проверки опасен для CDN и не
+предлагается. `forum.ru-board.com` требует смены TLS-отпечатка,
+HTTP/2 или TLS 1.2 на стороне сервера либо другого IP; TCP-плечи R2O
+этого не заменяют.
+
+**Сборка p06q.** controller 9 087 736 байт, SHA-256
+`9edf345a23d09009528636c569133bdfe1d12d2477627c96586aa3e1284bedd0`;
+datapath 1 853 112 байт, SHA-256
+`620826bc663c08412d475fcc7c13e64ce4c6a39aa4bdcb3b9d681db5331be01e`.
+Release `r2o-20261212-p06q`, wire 48, служба работает. Тесты
+`r2o-controller` bin на aarch64: **583 passed, 0 failed, 6 ignored**;
+отдельный lib-фильтр `fallback`, включая глубокий перебор: **45 passed,
+0 failed**.
+
 <a id="ev-cls-34"></a>
 
 ### CLS-34 · Молчание нейтрального ACK не отменяет подбор
