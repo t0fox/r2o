@@ -180,7 +180,7 @@ html:has(.supporter-overlay[open]) { overflow: hidden; }
 .supporter-name {
   min-width: 0;
   overflow-wrap: anywhere;
-  font: 500 clamp(1rem, 2vw, 1.55rem)/1.24 var(--display);
+  font: 600 clamp(1rem, 2vw, 1.55rem)/1.24 var(--display);
   letter-spacing: -.045em;
 }
 .supporter-arrow {
@@ -218,7 +218,7 @@ html:has(.supporter-overlay[open]) { overflow: hidden; }
 .supporter-finale > * { grid-area: 1 / 1; }
 .supporter-finale canvas { width: 100%; height: 100%; min-height: 0; }
 .supporter-finale svg { width: min(48%, 17rem); height: auto; }
-.supporter-footer p { color: var(--ink-2); font: 500 clamp(.93rem, 2vw, 1.3rem)/1.5 var(--display); }
+.supporter-footer p { color: var(--ink-2); font: 600 clamp(.93rem, 2vw, 1.3rem)/1.5 var(--display); }
 
 .supporter-detail .supporter-bar { grid-template-columns: 1fr auto; }
 .supporter-detail-layout {

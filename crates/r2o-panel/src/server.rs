@@ -578,6 +578,11 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
             "font/woff2",
         ),
         (
+            "/assets/unbounded-wordmark.woff2",
+            "fonts/unbounded-wordmark.woff2",
+            "font/woff2",
+        ),
+        (
             "/assets/plexmono-cyrillic.woff2",
             "fonts/plexmono-cyrillic.woff2",
             "font/woff2",
