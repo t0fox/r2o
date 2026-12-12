@@ -14,7 +14,7 @@
     ".diag-card", ".diag-stat-strip > div", ".stages li", ".meta-family-head"
   ].join(", ");
   var controls = "button, input, select, textarea, [role=slider], dialog, .table-scroll, canvas";
-  var interactiveText = "#update-check, #diagnostic-refresh, [data-action=telegram-check], .service-card, .meta-family-head, .brand, .mast-brand";
+  var interactiveText = ".brand, .mast-brand";
   var decodeQueue = new Map(), decoding = new Map(), decoded = new WeakMap();
   var counters = new WeakMap(), activeCounters = new Map();
   var alphabet = "АБВГДЕЖЗКЛМНОПРСТУФХ░▒0123456789";
@@ -27,6 +27,124 @@
   var pointer, surface, shadowDirty = true;
 
   function motionAllowed() { return !reduced.matches && !doc.hidden; }
+
+  function initTheme() {
+    var toggle = doc.getElementById("theme-toggle"), root = doc.documentElement;
+    if (!toggle) return;
+    var key = "r2o.ui.theme", saved;
+    function apply(value) {
+      var light = value === "light";
+      root.dataset.theme = light ? "light" : "dark";
+      toggle.setAttribute("aria-pressed", String(light));
+      toggle.title = light ? "Включить тёмную тему" : "Включить светлую тему";
+      doc.querySelector('meta[name="color-scheme"]').content = root.dataset.theme;
+      doc.querySelector('meta[name="theme-color"]').content = win.getComputedStyle(root).getPropertyValue("--bg").trim();
+      if (painter && painter.refresh) painter.refresh();
+      doc.dispatchEvent(new CustomEvent("r2o-theme"));
+    }
+    try { saved = win.localStorage.getItem(key); } catch (_) { /* Локальный файл или приватный режим. */ }
+    apply(saved);
+    toggle.addEventListener("click", function () {
+      apply(root.dataset.theme === "dark" ? "light" : "dark");
+      try { win.localStorage.setItem(key, root.dataset.theme); } catch (_) { /* Тема действует в этой вкладке. */ }
+    });
+    win.addEventListener("storage", function (event) {
+      if (event.key === key || event.key === null) apply(event.newValue);
+    });
+  }
+  initTheme();
+
+  // Рисуем рельеф при изменении размера или палитры. Движение ведёт CSS.
+  function initSignal() {
+    var field = hero.querySelector(".signal"), button = hero.querySelector(".signal-toggle");
+    if (!field || !button) return;
+    var visible = true, playing = true;
+    function sync() {
+      button.hidden = reduced.matches;
+      button.setAttribute("aria-pressed", String(playing));
+      button.title = playing ? "Приостановить анимацию" : "Продолжить анимацию";
+      field.toggleAttribute("data-playing", visible && playing && motionAllowed());
+    }
+    function draw(width, height) {
+      if (!width || !height) return;
+      var ratio = Math.min(2, win.devicePixelRatio || 1, 1800 / width);
+      var colors = win.getComputedStyle(doc.documentElement);
+      Array.from(field.children).forEach(function (layer, index) {
+        var ctx = layer.getContext("2d");
+        if (!ctx) return;
+        layer.width = Math.round(width * ratio);
+        layer.height = Math.round(height * ratio);
+        ctx.scale(ratio, ratio);
+        var seed = 8723 + index;
+        function rand() { seed = seed * 16807 % 2147483647; return seed / 2147483647; }
+        var rows = index ? 32 : 28, columns = Math.max(100, Math.round(width / 4));
+        function bell(x) { return Math.exp(-x * x); }
+        function contour(x, z) {
+          if (index) {
+            return .85 - .26 * bell((x - .38 + .18 * z) / .16)
+              - (.72 - .29 * z) * bell((x - .704 - .12 * z) / (.118 + .084 * z))
+              - .41 * bell((x - 1.05 + .04 * z) / .12) + .11 * Math.sin(13 * x - 4.5 * z);
+          }
+          return .75 - (.43 - .13 * z) * bell((x - .53 + .15 * z) / .12)
+            - (.61 - .15 * z) * bell((x - .96 + .09 * z) / .17)
+            + .12 * Math.sin(10 * x + 3.8 * z);
+        }
+        ctx.strokeStyle = ctx.fillStyle = colors.getPropertyValue(index ? "--acc" : "--amber").trim();
+        for (var j = 0; j < rows; j++) {
+          var z = j / (rows - 1);
+          for (var i = 0; i <= columns; i++) {
+            var x = (i + j * .26) / columns, y = contour(x, z) * height;
+            var feather = Math.min(1, Math.max(0, x * 2.85 - .82));
+            var intensity = (.94 - .54 * z) * feather * (index ? 1 : .68);
+            var radius = (.92 - .18 * z) * (.8 + .35 * rand());
+            ctx.globalAlpha = intensity;
+            ctx.beginPath();
+            ctx.arc(x * width, y, radius, 0, Math.PI * 2);
+            ctx.fill();
+            if (rand() > .958) {
+              ctx.globalAlpha = intensity * rand();
+              ctx.fillRect(x * width, y + (rand() - .5) * height * .63, radius * 1.8, radius * 1.8);
+            }
+          }
+          if (j % 4 === 0) {
+            ctx.lineWidth = .65;
+            for (var k = 1; k <= columns; k++) {
+              var u = k / columns, v = (k - 1) / columns;
+              ctx.globalAlpha = Math.min(1, Math.max(0, (v - .3) * 2.5)) * (index ? .34 : .19);
+              ctx.beginPath();
+              ctx.moveTo(v * width, contour(v, z) * height);
+              ctx.lineTo(u * width, contour(u, z) * height);
+              ctx.stroke();
+            }
+          }
+        }
+        for (var n = 0; n < 135; n++) {
+          var a = .24 + rand() * .76, b = rand();
+          ctx.globalAlpha = rand() * .5 * a;
+          var size = 1 + rand() * 1.5;
+          ctx.fillRect(a * width, b * height, size, size);
+        }
+      });
+    }
+    if (win.ResizeObserver) {
+      new win.ResizeObserver(function (entries) {
+        var box = entries[0].contentRect;
+        draw(box.width, box.height);
+      }).observe(field);
+    } else draw(field.clientWidth, field.clientHeight);
+    if (win.IntersectionObserver) {
+      new win.IntersectionObserver(function (entries) {
+        visible = entries[0].isIntersecting;
+        sync();
+      }).observe(field);
+    }
+    button.addEventListener("click", function () { playing = !playing; sync(); });
+    doc.addEventListener("r2o-theme", function () { draw(field.clientWidth, field.clientHeight); });
+    doc.addEventListener("visibilitychange", sync);
+    reduced.addEventListener("change", sync);
+    sync();
+  }
+  initSignal();
 
   function shown(element) {
     return element && element.isConnected && !element.closest("[hidden]") && element.getClientRects().length > 0;
@@ -68,12 +186,11 @@
 
   function enter(screen) {
     clearPointer(true);
-    if (!screen) return;
-    reveal(screen.querySelector(".screen-head h2, #now-title"), true);
-    if (screen.id === "telegram") reveal(screen.querySelector(".tg-title"), true);
-    if (screen.id === "now") {
-      screen.querySelectorAll(".service-card strong").forEach(function (label) { reveal(label, true); });
-    }
+    if (!screen || !motionAllowed()) return;
+    var heading = screen.querySelector(".screen-head h2, #now-title");
+    if (heading && heading.animate) heading.animate([
+      { opacity: .8, transform: "translateY(3px)" }, { opacity: 1, transform: "none" }
+    ], { duration: 180, easing: "ease-out" });
   }
 
   function stopDecode(element) {
@@ -288,7 +405,7 @@
     next.style.setProperty("--spot-x", (u * 100).toFixed(1) + "%");
     next.style.setProperty("--spot-y", (v * 100).toFixed(1) + "%");
     next.style.setProperty("--tilt", (0.5 - v) + " " + (u - 0.5) + " 0 " +
-      (Math.hypot(u - 0.5, v - 0.5) * 4).toFixed(2) + "deg");
+      (Math.hypot(u - 0.5, v - 0.5) * 1.4).toFixed(2) + "deg");
     next.classList.add("r2o-motion-surface");
     next.setAttribute("data-r2o-spot", sample.target.closest(controls) || next.matches(".diag-card, .diag-collector, .tg-flow-card, .stages li, .meta-family-head") ? "light" : "tilt");
     surface = next;
@@ -325,14 +442,17 @@
       if (draw) {
         canvas.dataset.renderer = "webgl2";
         canvas.addEventListener("webglcontextlost", fallbackPainter, { once: true });
-        return { draw: draw };
+        return { draw: draw, refresh: function () { draw.palette(colors.getPropertyValue("--acc").trim(), colors.getPropertyValue("--amber").trim()); } };
       }
       return fallbackPainter();
     }
     var context = canvas.getContext("2d");
     if (!context) return { draw: function () {} };
     canvas.dataset.renderer = "canvas2d";
-    return { draw: function (pixels, now) {
+    return { refresh: function () {
+      teal = colors.getPropertyValue("--acc").trim();
+      bronze = colors.getPropertyValue("--amber").trim();
+    }, draw: function (pixels, now) {
       var size = sizeTrail();
       if (!size) return;
       context.setTransform(size.ratio, 0, 0, size.ratio, 0, 0);
@@ -399,9 +519,13 @@
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     var array = new Float32Array(trailLimit * 4), side = gl.getUniformLocation(program, "side");
     function rgb(hex) { return [1, 3, 5].map(function (i) { return parseInt(hex.slice(i, i + 2), 16) / 255; }); }
-    gl.uniform3fv(gl.getUniformLocation(program, "teal"), rgb(teal));
-    gl.uniform3fv(gl.getUniformLocation(program, "bronze"), rgb(bronze));
-    return function (pixels, now) {
+    draw.palette = function (a, b) {
+      gl.uniform3fv(gl.getUniformLocation(program, "teal"), rgb(a));
+      gl.uniform3fv(gl.getUniformLocation(program, "bronze"), rgb(b));
+    };
+    draw.palette(teal, bronze);
+    return draw;
+    function draw(pixels, now) {
       var size = sizeTrail();
       if (!size || gl.isContextLost()) return;
       gl.viewport(0, 0, canvas.width, canvas.height);

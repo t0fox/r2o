@@ -8,12 +8,12 @@
   var WIDTH = 960;
   var HEIGHT = 310;
   var MOBILE_WIDTH = 360;
-  var MOBILE_HEIGHT = 692;
-  var MOBILE_BREAKPOINT = 680;
+  var MOBILE_HEIGHT = 625;
+  var MOBILE_BREAKPOINT = 735;
   var MONO = '"IBM Plex Mono", monospace';
   var SANS = '"Manrope", sans-serif';
-  var ROW_TITLE = '700 12px ' + SANS;
-  var ROW_DETAIL = '10px ' + MONO;
+  var ROW_TITLE = '700 13px ' + SANS;
+  var ROW_DETAIL = '550 11.5px ' + SANS;
   var SVG_NS = "http://www.w3.org/2000/svg";
   var MAX_PARTICLES = 24;
   var ROUTE_TONES = ["direct", "worker", "cloudflare", "tcp"];
@@ -45,21 +45,18 @@
   var FAILURE_STAGES = { 1: "DNS", 2: "TCP", 3: "TLS", 4: "WebSocket", 5: "MTProto", 6: "маршрут", 7: "WSS" };
   var GATES = ["DNS", "TCP", "TLS", "WS", "MTP"];
 
+  // Координаты узлов общие для схемы, SVG-орбит и траекторий потока.
   var DESKTOP = {
-    client: { x: 16, y: 12, w: 150, h: 286 },
-    core: { x: 196, y: 12, w: 160, h: 286 },
-    routes: { x: 386, y: 12, w: 342, h: 286 },
-    dcs: { x: 758, y: 12, w: 186, h: 286 },
-    routeRows: { x: 398, y: 54, w: 318, h: 50, gap: 8 },
-    dcRows: { x: 770, y: 54, w: 162, h: 39, gap: 9 }
+    client: { x: 16, y: 58, w: 142, h: 196 },
+    core: { x: 282, y: 142, size: 158 },
+    routeRows: { x: 430, y: 44, w: 286, h: 55, gap: 10 },
+    dcRows: { x: 792, y: 44, w: 152, h: 42, gap: 10 }
   };
   var MOBILE = {
-    client: { x: 20, y: 12, w: 320, h: 102 },
-    core: { x: 20, y: 128, w: 320, h: 148 },
-    routes: { x: 20, y: 290, w: 320, h: 230 },
-    dcs: { x: 20, y: 534, w: 320, h: 146 },
-    routeRows: { x: 32, y: 328, w: 296, h: 42, gap: 4 },
-    dcRows: { x: 32, y: 570, w: 296, h: 18, gap: 3 }
+    client: { x: 16, y: 15, w: 134, h: 173 },
+    core: { x: 258, y: 83, size: 126 },
+    routeRows: { x: 16, y: 230, w: 328, h: 45, gap: 7 },
+    dcRows: { x: 16, y: 469, w: 328, h: 25, gap: 4 }
   };
 
   function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
@@ -290,6 +287,8 @@
     var layoutMobile = false;
     var maxConnections = 0;
 
+    var pausedByUser = false;
+
     function prefersReduced() { return !!(reduce && reduce.matches); }
 
     function refreshPalette() {
@@ -450,59 +449,40 @@
 
     function dcPath(dc, lane) {
       var route = layout.routeRows, node = layout.dcRows;
-      var x = route.x + route.w;
-      var bus = layoutMobile ? MOBILE_WIDTH - 10 : layout.dcs.x - 15;
-      var end = layoutMobile ? node.x + node.w : node.x;
-      return [[x, rowCenter(lane)], [bus, rowCenter(lane)], [bus, dcCenter(dc - 1)], [end, dcCenter(dc - 1)]];
+      var x = route.x + route.w, y = rowCenter(lane), end = dcCenter(dc - 1);
+      if (layoutMobile) {
+        var bus = 355 - lane * 3;
+        return [[x, y], [bus, y], [bus, end], [node.x + node.w, end]];
+      }
+      return [[x, y], [x + 42, y], [node.x - 42, end], [node.x, end]];
     }
 
     function ingressPath() {
       var client = layout.client, core = layout.core;
-      if (layoutMobile) return verticalLink(client, core);
-      var y = core.y + 100;
-      return [[client.x + client.w, y], [core.x, y]];
-    }
-
-    function verticalLink(first, second) {
-      var x = first.x + first.w / 2;
-      return [[x, first.y + first.h], [x, second.y]];
-    }
-
-    function card(box, title, tint) {
-      panel(box.x, box.y, box.w, box.h, tint);
-      label(title, box.x + 14, box.y + 20);
+      return [[client.x + client.w, core.y], [core.x - core.size * .42, core.y]];
     }
 
     function drawClient() {
       var box = layout.client;
       var count = String(view.activeConnections);
-      var font = '650 32px "Unbounded", ' + SANS;
-      card(box, "Клиент");
-      text(fitText(count, layoutMobile ? 82 : box.w - 28, font), box.x + 14, box.y + 60, font, palette.text);
-      text("Активные", box.x + 14, box.y + 84, '10px ' + SANS, palette.muted);
-
+      var font = '650 29px "Unbounded", ' + SANS;
+      panel(box.x, box.y, box.w, box.h);
+      label(layoutMobile ? "Клиент" : "Подключения", box.x + 14, box.y + 21);
+      text(fitText(count, box.w - 24, font), box.x + 13, box.y + 54, font, palette.accent);
+      text("Активные сессии", box.x + 14, box.y + 79, ROW_DETAIL, palette.muted);
+      line(box.x + 14, box.y + 95, box.x + box.w - 14, box.y + 95, palette.line, .9, 1);
       var values = [
         ["Принято", view.acceptedConnections],
         ["Медиа", view.mediaSessions],
-        ["Сессии", String(view.sessions.length) + (view.truncated ? "+" : "")]
+        ["В выборке", String(view.sessions.length) + (view.truncated ? "+" : "")]
       ];
       if (maxConnections > 0) values.push(["Лимит", maxConnections]);
-      if (layoutMobile) {
-        var columns = (box.w - 118) / 2;
-        values.forEach(function (item, index) {
-          var x = box.x + 104 + index % 2 * columns;
-          var y = box.y + 48 + Math.floor(index / 2) * 27;
-          text(item[0], x, y, '10px ' + SANS, palette.muted);
-          mono(fitText(item[1], columns - 12, '11px ' + MONO), x + columns - 11, y, 11, palette.text, "right");
-        });
-      } else {
-        line(box.x + 14, box.y + 108, box.x + box.w - 14, box.y + 108, palette.line, 0.9, 1);
-        values.forEach(function (item, index) {
-          var y = box.y + 135 + index * 33;
-          text(item[0], box.x + 14, y, '11px ' + SANS, palette.muted);
-          mono(fitText(item[1], 64, '11px ' + MONO), box.x + box.w - 14, y, 11, palette.text, "right");
-        });
-      }
+      var step = (box.h - 105) / values.length;
+      values.forEach(function (item, index) {
+        var y = box.y + 100 + (index + .5) * step;
+        text(item[0], box.x + 14, y, ROW_DETAIL, palette.muted);
+        mono(fitText(item[1], box.w - 90, '11px ' + MONO), box.x + box.w - 13, y, 11, palette.text, "right");
+      });
     }
 
     function drawGates(box, y) {
@@ -521,28 +501,18 @@
         context.strokeStyle = rgba(color, 0.32);
         context.lineWidth = 1;
         context.stroke();
-        mono(gate, x + width / 2, y + 9, layoutMobile ? 9 : 8, color, "center");
+        mono(gate, x + width / 2, y + 9, layoutMobile ? 9 : 10, color, "center");
       });
     }
 
     function drawCore() {
-      var box = layout.core;
-      var active = stage.dataset.motion === "confirmed";
-      var tone = active ? palette.accent : view.activeConnections ? palette.warning : palette.muted;
-      card(box, "Прокси R2O", active ? palette.accent : null);
-      var x = layoutMobile ? box.x + 76 : box.x + 14;
-      var y = box.y + (layoutMobile ? 56 : 158);
-      var width = box.x + box.w - 14 - x;
-      text(fitText(view.transportLabel || "Маршрут не выбран", width, ROW_TITLE), x, y, ROW_TITLE, palette.text);
-      text(fitText(view.dcLabel || "DC неизвестен", width, ROW_DETAIL), x, y + 20, ROW_DETAIL, palette.muted);
-      var gateY = box.y + (layoutMobile ? 113 : 232);
-      label("Этапы соединения", box.x + 14, gateY - 11);
-      drawGates(box, gateY);
-      if (!layoutMobile) {
-        var dc = dcNumber(snapshot && snapshot.last_success_dc);
-        var detail = dc ? "DC" + dc + " · " + latencyText(snapshot.last_success_latency_ms) : "Ответов пока нет";
-        mono(detail, box.x + 14, box.y + 267, 10, dc ? palette.confirmed : palette.muted);
-      }
+      var core = layout.core;
+      var width = layoutMobile ? 184 : 206;
+      var x = core.x, y = core.y + core.size / 2 + (layoutMobile ? 2 : 8);
+      var dc = dcNumber(snapshot && snapshot.last_success_dc);
+      var detail = dc ? "Ответ DC" + dc + " · " + latencyText(snapshot.last_success_latency_ms) : "Нет ответов";
+      text(detail, x, y, ROW_DETAIL, dc ? palette.confirmed : palette.muted, "center");
+      drawGates({ x: x - width / 2, w: width }, y + 13);
     }
 
     function drawRouteRow(lane, index) {
@@ -550,28 +520,32 @@
       var x = rows.x, top = rowTop(index), w = rows.w, h = rows.h;
       var status = routeStatus(lane);
       var routeTone = palette[ROUTE_TONES[index]];
-      var color = status === "failed" ? palette.failure : routeTone;
+      var color = status === "failed" ? palette.failure : status === "idle" ? palette.muted : routeTone;
       var active = status === "selected" || status === "connecting" || status === "race";
       roundRect(x, top, w, h, 7);
-      context.fillStyle = rgba(status === "idle" ? palette.background : color, status === "idle" ? 0.6 : 0.07);
+      context.fillStyle = rgba(palette.surface, .98);
       context.fill();
-      context.strokeStyle = rgba(status === "idle" ? palette.line : color, status === "idle" ? 0.74 : 0.34);
+      if (active) {
+        context.fillStyle = rgba(color, .09);
+        context.fill();
+      }
+      context.strokeStyle = rgba(status === "idle" ? palette.line : color, status === "idle" ? .85 : .66);
       context.lineWidth = 1;
       context.stroke();
 
-      dot(x + 13, top + 13, routeTone, 2.2);
+      var titleY = top + h / 2 - 9;
+      dot(x + 15, titleY, routeTone, 3.2);
       var state = ROUTE_WORDS[status] || status;
       if (status === "failed" && Number(lane.failureStage)) state += " · " + (FAILURE_STAGES[Number(lane.failureStage)] || "сбой");
       if (status === "cooldown" && Number(lane.cooldownRemainingMs)) state += " · " + Math.ceil(Number(lane.cooldownRemainingMs) / 1000) + " с";
-      var chipFont = '9px ' + MONO;
-      var badgeWidth = chipRight(fitText(state, 105, chipFont), x + w - 8, top + 13, color,
-        { font: chipFont, height: 16, pad: 5 });
-      text(fitText(lane.label, w - badgeWidth - 40, ROW_TITLE),
-        x + 23, top + 13, ROW_TITLE, status === "idle" ? palette.muted : palette.text);
-      text(fitText(countsText(lane), w - 35, ROW_DETAIL), x + 23, top + (layoutMobile ? 26 : 29), ROW_DETAIL, palette.muted);
+      var chipFont = '650 11.5px ' + SANS;
+      var badgeWidth = chipRight(fitText(state, 105, chipFont), x + w - 10, top + h / 2, color,
+        { font: chipFont, height: 22, pad: 7, fill: false });
+      text(fitText(lane.label, w - badgeWidth - 44, ROW_TITLE),
+        x + 26, titleY, ROW_TITLE, palette.text);
+      text(fitText(countsText(lane), w - badgeWidth - 44, ROW_DETAIL), x + 26, titleY + 18, ROW_DETAIL, palette.muted);
 
-      var rail = top + h - 5;
-      line(x + 10, rail, x + w - 10, rail, active ? color : palette.line, active ? 0.52 : 0.55, 1);
+      var rail = top + h - 4;
       if (Number(lane.cooldownRemainingMs) > 0 && Number(view.cooldownDurationMs) > 0) {
         var ratio = clamp(Number(lane.cooldownRemainingMs) / Number(view.cooldownDurationMs), 0, 1);
         line(x + 10, rail, x + 10 + (w - 20) * ratio, rail, palette.warning, 0.85, 2);
@@ -579,12 +553,16 @@
     }
 
     function drawRoutes() {
-      card(layout.routes, "Маршруты");
+      label("Транспорт", layout.routeRows.x, layout.routeRows.y - 20);
+      if (!layoutMobile) {
+        label("Клиент", layout.client.x, 24);
+        text("Прокси R2O", layout.core.x, 24, "700 12px " + SANS, palette.text, "center");
+      }
       view.lanes.forEach(drawRouteRow);
     }
 
     function drawDcs() {
-      card(layout.dcs, "Telegram DC");
+      label("Дата-центры", layout.dcRows.x, layout.dcRows.y - 20);
       var rows = layout.dcRows;
       for (var index = 0; index < 5; index += 1) {
         var activity = (view.dcActivity || [])[index] || {};
@@ -594,19 +572,23 @@
         var color = confirmed ? palette.confirmed : active ? palette.accent : palette.muted;
         var top = dcTop(index);
         roundRect(rows.x, top, rows.w, rows.h, 6);
-        context.fillStyle = rgba(active ? color : palette.background, active ? 0.1 : 0.58);
+        context.fillStyle = rgba(palette.surface, .98);
         context.fill();
-        context.strokeStyle = rgba(active ? color : palette.line, active ? 0.42 : 0.64);
+        if (active) {
+          context.fillStyle = rgba(color, .105);
+          context.fill();
+        }
+        context.strokeStyle = rgba(active ? color : palette.line, active ? .62 : .8);
         context.lineWidth = 1;
         context.stroke();
 
-        var y = top + (layoutMobile ? 9 : 13);
+        var y = top + (layoutMobile ? rows.h / 2 : 13);
         dot(rows.x + 10, y, color, active ? 2.4 : 2);
-        mono("DC" + (index + 1), rows.x + 19, y, 11, active ? palette.text : palette.muted);
+        mono("DC" + (index + 1), rows.x + 19, y, 12, active ? palette.text : palette.muted);
         var history = view.dcResponses && view.dcResponses[index];
         var detail = active
           ? (media ? "Медиа " + media : "") + (confirmed ? (media ? " · " : "") + "✓ " + confirmed : "")
-          : history ? "Ответов за запуск: " + history : "Нет сессий";
+          : history ? "За запуск: " + history : "Нет сессий";
         if (layoutMobile) {
           var summary = active ? active + " " + plural(active, "сессия", "сессии", "сессий") + (detail ? " · " + detail : "") : detail;
           text(fitText(summary, rows.w - 70, ROW_DETAIL), rows.x + rows.w - 10, y, ROW_DETAIL, color, "right");
@@ -618,11 +600,14 @@
     }
 
     function dispatchPath(index) {
-      var core = layout.core;
-      var y = core.y + (layoutMobile ? core.h - 17 : 100);
-      var x = layoutMobile ? core.x : core.x + core.w;
-      var bus = x + (layoutMobile ? -10 : 15);
-      return [[x, y], [bus, y], [bus, rowCenter(index)], [layout.routeRows.x, rowCenter(index)]];
+      var core = layout.core, y = rowCenter(index);
+      var x = core.x + core.size * .42;
+      if (layoutMobile) {
+        var bus = 165 - index * 3, branch = 198 + index * 2, turn = 11 - index * 2;
+        return [[core.x - core.size * .39, core.y + 16 + index * 4], [bus, core.y + 16 + index * 4],
+          [bus, branch], [turn, branch], [turn, y], [layout.routeRows.x, y]];
+      }
+      return [[x, core.y], [x + 46, core.y], [layout.routeRows.x - 46, y], [layout.routeRows.x, y]];
     }
 
     function syncPaths() {
@@ -655,8 +640,10 @@
         }
       }
       for (var [key, [points, state, lane]] of wanted) {
+        var curve = !layoutMobile && points.length === 4;
         var d = points.map(function (point, index) {
-          return (index ? "L" : "M") + point[0] + " " + point[1];
+          var command = !index ? "M" : curve ? (index === 1 ? "C" : "") : "L";
+          return command + point[0] + " " + point[1];
         }).join(" ");
         var entry = paths.get(key);
         if (!entry) {
@@ -689,7 +676,7 @@
     }
 
     function canAnimate() {
-      return !!brush && !destroyed && inView && !document.hidden && !prefersReduced();
+      return !!brush && !destroyed && inView && !document.hidden && !pausedByUser && !prefersReduced();
     }
 
     function emit(pulses, now) {
@@ -803,9 +790,9 @@
       var logicalWidth = compact ? MOBILE_WIDTH : WIDTH;
       var logicalHeight = compact ? MOBILE_HEIGHT : HEIGHT;
       var core = layout.core;
-      atmosphere.orb.style.left = (core.x + (compact ? 39 : core.w / 2)) / logicalWidth * 100 + "%";
-      atmosphere.orb.style.top = (core.y + (compact ? 66 : 100)) / logicalHeight * 100 + "%";
-      atmosphere.orb.style.width = (compact ? 52 : 78) / logicalWidth * 100 + "%";
+      atmosphere.orb.style.left = core.x / logicalWidth * 100 + "%";
+      atmosphere.orb.style.top = core.y / logicalHeight * 100 + "%";
+      atmosphere.orb.style.width = core.size / logicalWidth * 100 + "%";
       links.setAttribute("viewBox", "0 0 " + logicalWidth + " " + logicalHeight);
       links.setAttribute("preserveAspectRatio", "none");
       if (brush) brush.setTransform(overlay.width / logicalWidth, 0, 0, overlay.height / logicalHeight, 0, 0);
@@ -922,6 +909,11 @@
 
     return {
       update: update,
+      setPaused: function (paused) {
+        pausedByUser = paused;
+        syncVisibility();
+        if (paused) stopLoop();
+      },
       attach: function () {
         if (destroyed || !canvas.isConnected) return;
         refreshPalette();

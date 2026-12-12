@@ -35,6 +35,14 @@
     <symbol id="r2o-mark" viewBox="0 0 40 40">
       <use href="#r2o-loop" fill="none" stroke="url(#r2o-mark-gradient)" stroke-width="2.5"/>
     </symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx=".8"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.25"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m0-14.14-1.42 1.42m-11.3 11.3-1.42 1.42"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.1A8.8 8.8 0 0 1 9.9 3.5a8.8 8.8 0 1 0 10.6 10.6Z"/></symbol>
+    <symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M9 2h6m-3 0v4m0 8 3-4m3-2 2-2"/></symbol>
+    <symbol id="i-queue" viewBox="0 0 24 24"><path d="M8 5h12M8 12h12M8 19h8M3 5h.5M3 12h.5M3 19h.5"/></symbol>
+    <symbol id="i-verified" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-probes" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.5"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4-8.4a6 6 0 0 1 0 8.4M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="i-reject" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m-6 0 6-6"/></symbol>
     <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="4" rx="1.4"/><rect x="14" y="11" width="7" height="10" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/></symbol>
     <symbol id="i-families" viewBox="0 0 24 24"><path d="M12 3v5"/><path d="M5 21v-4a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v4"/><circle cx="12" cy="10" r="2.4"/><circle cx="5" cy="21" r="1.5"/><circle cx="19" cy="21" r="1.5"/></symbol>
     <symbol id="i-boxes" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4.4 7.7 7.6 4.4 7.6-4.4"/><path d="M12 12v9"/></symbol>
@@ -65,14 +73,14 @@
 
 <div class="shell">
   <aside class="rail">
-    <button class="brand" type="button" aria-label="R2O" aria-haspopup="dialog">
+    <button class="brand" type="button" aria-label="R2O · Благодарности" aria-haspopup="dialog">
       <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/></svg>
       <span class="brand-text"><strong>r2o</strong></span>
     </button>
 
     <nav class="index" aria-label="Разделы панели">
       <div class="index-group">
-        <span class="index-label">Пульт</span>
+        <span class="index-label">Мониторинг</span>
         <a href="#now" data-nav="now" aria-current="page" title="Обзор">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-overview"></use></svg>
           <span class="nav-label"><span class="nav-full">Обзор</span><span class="nav-short">Обзор</span></span>
@@ -80,7 +88,6 @@
         </a>
       </div>
       <div class="index-group">
-        <span class="index-label">Каталог</span>
         <a href="#boxes" data-nav="boxes" title="Обходы: семейства и коробки">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"></use></svg>
           <span class="nav-label"><span class="nav-full">Обходы</span><span class="nav-short">Обходы</span></span>
@@ -100,14 +107,14 @@
             <span class="nav-label">WARP</span>
           </a>
         </template>
+      </div>
+      <div class="index-group">
+        <span class="index-label">Система</span>
         <a href="#updates" data-nav="updates" title="Обновления">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"></use></svg>
           <span class="nav-label"><span class="nav-full">Обновления</span><span class="nav-short">Обновл.</span></span>
           <b id="nav-updates"></b>
         </a>
-      </div>
-      <div class="index-group">
-        <span class="index-label">Система</span>
         <a href="#diagnostics" data-nav="diagnostics" title="Диагностика">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"></use></svg>
           <span class="nav-label"><span class="nav-full">Диагностика</span><span class="nav-short">Диагн.</span></span>
@@ -118,7 +125,7 @@
     <div class="rail-foot">
       <button class="rail-search" id="command-open" type="button" aria-haspopup="dialog" aria-controls="command">
         <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
-        <span>Найти</span>
+        <span>Поиск</span>
         <kbd>Ctrl K</kbd>
       </button>
       <div class="rail-version" id="rail-version">R2O</div>
@@ -128,7 +135,7 @@
   <div class="workspace">
     <header class="mast" id="mast">
       <div class="mast-id">
-        <button class="mast-brand" type="button" aria-label="R2O" aria-haspopup="dialog">
+        <button class="mast-brand" type="button" aria-label="R2O · Благодарности" aria-haspopup="dialog">
           <svg class="mast-mark" viewBox="0 0 40 40" aria-hidden="true"><g class="brand-pixels"/><use href="#r2o-mark"/><use class="brand-flow" href="#r2o-loop"/></svg>
           <span>r2o</span>
         </button>
@@ -143,6 +150,9 @@
         <span class="mast-state-text">Получаем состояние…</span>
       </div>
       <div class="mast-actions" id="engine-actions" role="group" aria-label="Управление движком"></div>
+      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Светлая тема" aria-pressed="false" title="Включить светлую тему">
+        <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon"/></svg><svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun"/></svg>
+      </button>
     </header>
 
     <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
@@ -152,59 +162,129 @@
         <section class="status-panel" id="status-panel" data-tone="idle" aria-labelledby="now-title">
           <div class="discovery-head">
             <canvas class="pixel-trail" width="1" height="1" aria-hidden="true"></canvas>
+            <div class="signal" aria-hidden="true">
+              <canvas width="1" height="1"></canvas>
+              <canvas width="1" height="1"></canvas>
+            </div>
             <div class="discovery-copy">
-              <span class="eyebrow">Discovery</span>
+              <span class="eyebrow"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Discovery</span>
               <h1 class="statement" id="now-title">Получаем состояние…</h1>
               <p class="lede" id="now-lede"></p>
             </div>
-            <div class="discovery-instrument">
-              <figure class="discovery-capacity">
-                <figcaption class="discovery-capacity-head">
-                  <strong>Слоты замеров</strong><span id="discovery-capacity-status">Нет данных</span>
-                </figcaption>
-                <div class="discovery-slots" id="discovery-slots" role="img" aria-label="Загрузка слотов неизвестна"></div>
-              </figure>
-              <p class="discovery-capacity-note" id="discovery-limit-note" hidden></p>
-              <div class="discovery-cpu" id="discovery-cpu">
-                <span id="discovery-cpu-label">Общая нагрузка CPU</span>
-                <span class="discovery-gauge" aria-hidden="true"><span id="discovery-cpu-fill"></span></span>
-                <span id="discovery-cpu-value" class="discovery-cpu-value">—</span>
-              </div>
-              <dl class="discovery-cpu-details">
-                <div><dt>Самое загруженное ядро</dt><dd id="discovery-cpu-core" class="discovery-cpu-value">—</dd></div>
-                <div><dt title="Сглаженная оценка свободного CPU для допуска новых замеров">Резерв планировщика</dt><dd id="discovery-cpu-reserve" class="discovery-cpu-value">—</dd></div>
-              </dl>
-            </div>
+            <button type="button" class="signal-toggle" hidden aria-label="Анимация волны" aria-pressed="true" title="Приостановить анимацию">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/><path d="M7 4v16l13-8z"/></svg>
+            </button>
           </div>
           <div class="overview-metrics" id="overview-metrics" aria-label="Показатели Discovery"></div>
         </section>
 
-        <section class="card overview-memory" id="overview-memory" aria-labelledby="overview-memory-title">
-          <div class="memory-summary">
-            <a class="memory-summary-link" href="#diagnostics" data-memory-process="" title="Открыть диагностику памяти">
-              <div class="memory-head">
-                <span class="memory-head-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-memory"/></svg></span>
-                <h2 id="overview-memory-title">Память R2O</h2>
-                <svg class="memory-link-arrow" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow"/></svg>
+        <div class="resource-grid">
+          <section class="card discovery-instrument" aria-labelledby="discovery-cpu-label">
+            <div class="resource-heading">
+              <h2 id="discovery-cpu-label"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-cpu"/></svg>Общая нагрузка CPU</h2>
+              <div id="cpu-ranges" role="group" aria-label="Интервал графика CPU">
+                <button type="button" data-seconds="60" aria-pressed="true">1 мин</button>
+                <button type="button" data-seconds="300" aria-pressed="false">5 мин</button>
               </div>
-              <span class="memory-total"><strong id="memory-total-value">—</strong><span>Сумма RSS</span></span>
-              <span class="memory-stack" id="memory-stack" aria-hidden="true"></span>
-            </a>
-            <p class="memory-note" id="memory-note" role="status">Ожидаем данные процессов.</p>
-          </div>
-          <ul class="memory-components" id="memory-components" aria-label="Память процессов R2O"></ul>
-        </section>
+            </div>
+            <div class="discovery-cpu" id="discovery-cpu">
+              <span id="discovery-cpu-value" class="discovery-cpu-value">—</span>
+              <span class="discovery-gauge" aria-hidden="true"><span id="discovery-cpu-fill"></span></span>
+            </div>
+            <figure class="cpu-history" aria-label="Замеры CPU в этой вкладке">
+              <div class="cpu-plot" id="cpu-plot" role="slider" aria-label="Замеры нагрузки CPU" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="Нет замеров CPU" tabindex="-1">
+                <svg viewBox="0 0 500 100" preserveAspectRatio="none" role="img" id="cpu-chart" aria-label="Ожидаем замеры CPU">
+                  <path class="cpu-grid" d="M0 0H500M0 50H500M0 100H500"/>
+                  <g class="cpu-series"><path class="cpu-area"/><path class="cpu-path"/></g>
+                </svg>
+                <span class="cpu-last" hidden></span>
+                <span class="cpu-cursor" aria-hidden="true" hidden><span></span></span>
+              </div>
+              <figcaption class="cpu-axis" aria-hidden="true"><span>−60 с</span><span>−30 с</span><span>Сейчас</span></figcaption>
+            </figure>
+            <dl class="discovery-cpu-details">
+              <div><dt>Самое загруженное ядро</dt><dd id="discovery-cpu-core" class="discovery-cpu-value">—</dd></div>
+              <div><dt title="Сглаженная оценка свободного CPU для допуска новых замеров">Резерв планировщика</dt><dd id="discovery-cpu-reserve" class="discovery-cpu-value">—</dd></div>
+            </dl>
+            <figure class="discovery-capacity">
+              <figcaption class="discovery-capacity-head">
+                <strong>Слоты замеров</strong><span id="discovery-capacity-status">Нет данных</span>
+              </figcaption>
+              <div class="discovery-slots" id="discovery-slots" role="img" aria-label="Загрузка слотов неизвестна"></div>
+            </figure>
+            <p class="discovery-capacity-note" id="discovery-limit-note" hidden></p>
+          </section>
 
-        <section class="card overview-lists" aria-labelledby="overview-lists-title">
-          <header class="card-head">
-            <h2 id="overview-lists-title">База IP</h2>
-            <button type="button" class="btn" id="lists-refresh" disabled>Обновить базу IP<span class="meta-loader" id="lists-refresh-spinner" hidden aria-hidden="true"></span></button>
-          </header>
-          <div class="lists-sync" id="lists-refresh-sync" hidden>
-            <span id="lists-refresh-state" role="status">Обновление базы IP…</span>
-            <div class="lists-sync-track" role="progressbar" aria-label="Обновление базы IP" aria-valuetext="Выполняется"><span></span></div>
+          <section class="card overview-memory" id="overview-memory" aria-labelledby="overview-memory-title">
+            <a class="resource-heading memory-head" href="#diagnostics" data-memory-process="" title="Открыть диагностику памяти">
+              <h2 id="overview-memory-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-memory"/></svg>Память R2O</h2>
+              <svg class="memory-link-arrow" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow"/></svg>
+            </a>
+            <div class="memory-body">
+              <a class="memory-summary-link" href="#diagnostics" data-memory-process="" title="Открыть диагностику памяти">
+                <svg class="memory-ring" viewBox="0 0 160 160" aria-hidden="true">
+                  <circle cx="80" cy="80" r="70"/><g id="memory-stack" transform="rotate(-90 80 80)"></g>
+                </svg>
+                <span class="memory-total"><strong id="memory-total-value">—</strong><span>Сумма RSS</span></span>
+                <span class="memory-total memory-detail" id="memory-detail" aria-hidden="true" hidden><strong></strong><span></span></span>
+              </a>
+              <ul class="memory-components" id="memory-components" aria-label="Память процессов R2O"></ul>
+            </div>
+            <p class="memory-note" id="memory-note" role="status">Ожидаем данные процессов.</p>
+          </section>
+        </div>
+
+        <div class="overview-grid">
+          <div class="overview-primary">
+            <section class="card workload-card" aria-labelledby="workload-title">
+              <header class="card-head">
+                <div>
+                  <h2 id="workload-title" tabindex="-1"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-probes"/></svg>Живые поиски</h2>
+                </div>
+                <span class="card-meta mono" id="workload-meta"></span>
+              </header>
+              <div id="live-tools" class="live-tools" hidden>
+                <div class="live-scopes" role="group" aria-label="Состояние поиска">
+                  <button type="button" data-live="all" aria-pressed="true">Все <b></b></button>
+                  <button type="button" data-live="active" aria-pressed="false">В работе <b></b></button>
+                  <button type="button" data-live="queue" aria-pressed="false">Очередь <b></b></button>
+                  <button type="button" data-live="done" aria-pressed="false">Итоги <b></b></button>
+                </div>
+                <label class="inline-find">
+                  <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input id="live-query" type="search" placeholder="Домен или IP" aria-label="Найти поиск по домену или IP" autocomplete="off" spellcheck="false">
+                </label>
+              </div>
+              <ol class="searches" id="searches" aria-label="Текущие поиски"></ol>
+              <nav class="live-pager" id="live-pager" aria-label="Страницы живых поисков" hidden>
+                <span id="live-page" aria-live="polite"></span>
+                <button type="button" class="btn" id="live-prev" aria-label="Предыдущая страница поисков"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                <button type="button" class="btn" id="live-next" aria-label="Следующая страница поисков"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+              </nav>
+            </section>
+            <section class="card catalog-card" aria-labelledby="overview-catalog-title">
+              <header class="card-head">
+                <div>
+                  <h2 id="overview-catalog-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg>Каталог обходов</h2>
+                </div>
+              </header>
+              <div id="overview-catalog"></div>
+            </section>
           </div>
-        </section>
+          <aside class="overview-side">
+            <div class="service-stack" id="overview-services" aria-label="Сервисы R2O"></div>
+            <section class="card overview-lists" aria-labelledby="overview-lists-title">
+              <header class="card-head">
+                <h2 id="overview-lists-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dns"/></svg>База IP</h2>
+                <button type="button" class="btn" id="lists-refresh" disabled>Обновить базу IP<span class="meta-loader" id="lists-refresh-spinner" hidden aria-hidden="true"></span></button>
+              </header>
+              <div class="lists-sync" id="lists-refresh-sync" hidden>
+                <span id="lists-refresh-state" role="status">Обновление базы IP…</span>
+                <div class="lists-sync-track" role="progressbar" aria-label="Обновление базы IP" aria-valuetext="Выполняется"><span></span></div>
+              </div>
+            </section>
+          </aside>
+        </div>
 
         <div class="card overview-protection">
           <details class="overview-dns panel-disclosure" id="dns-protection">
@@ -266,31 +346,6 @@
             </div>
           </section>
         </div>
-
-        <div class="overview-grid">
-          <section class="card workload-card" aria-labelledby="workload-title">
-            <header class="card-head">
-              <div>
-                <span class="eyebrow">Подбор</span>
-                <h2 id="workload-title">Живые поиски</h2>
-              </div>
-              <span class="card-meta mono" id="workload-meta"></span>
-            </header>
-            <ol class="searches" id="searches" aria-label="Текущие поиски"></ol>
-          </section>
-          <aside class="overview-side">
-            <div class="service-stack" id="overview-services" aria-label="Сервисы R2O"></div>
-            <section class="card catalog-card" aria-labelledby="overview-catalog-title">
-              <header class="card-head">
-                <div>
-                  <span class="eyebrow">Каталог</span>
-                  <h2 id="overview-catalog-title">Найденное</h2>
-                </div>
-              </header>
-              <div id="overview-catalog"></div>
-            </section>
-          </aside>
-        </div>
       </section>
 
       <section class="sheet" id="boxes" data-screen="boxes" data-title="Обходы" data-kicker="Каталог" aria-labelledby="boxes-title">
@@ -298,7 +353,7 @@
           <div class="screen-head-copy">
             <span class="kicker">Каталог</span>
             <h2 id="boxes-title">Обходы</h2>
-            <p>Подтверждённые семейства доменов, найденные планы и их привязки к целям.</p>
+            <p>Семейства доменов, сохранённые планы и результаты проверок Discovery.</p>
           </div>
         </header>
         <section class="card catalog-overview" aria-labelledby="catalog-overview-title">
@@ -307,17 +362,17 @@
             <p class="card-meta" id="catalog-status">Получаем данные…</p>
           </header>
           <dl class="catalog-overview-metrics">
-            <div><dt>Семейства</dt><dd id="catalog-family-count">—</dd></div>
-            <div><dt>Коробки</dt><dd id="catalog-box-count">—</dd></div>
-            <div><dt>Привязки к целям</dt><dd id="catalog-binding-count">—</dd></div>
+            <div><dt><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-families"/></svg>Семейства</dt><dd id="catalog-family-count">—</dd></div>
+            <div><dt><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg>Коробки</dt><dd id="catalog-box-count">—</dd></div>
+            <div><dt><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-manager"/></svg>Привязки к целям</dt><dd id="catalog-binding-count">—</dd></div>
           </dl>
         </section>
         <div class="context-bar" id="context-bar">
           <div class="catalog-search" role="search" aria-label="Поиск по каталогу обходов">
             <label class="filter" for="filter">
               <svg class="filter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
-              <span class="visually-hidden">Найти домен, IP-адрес или коробку</span>
-              <input id="filter" type="search" placeholder="Домен, IP-адрес или коробка" autocomplete="off" spellcheck="false">
+              <span class="visually-hidden">Найти домен, IP-адрес, коробку или план</span>
+              <input id="filter" type="search" placeholder="Домен, IP, коробка или план" autocomplete="off" spellcheck="false">
               <kbd class="filter-key" aria-hidden="true">/</kbd>
             </label>
             <button class="filter-clear" id="filter-clear" type="button" aria-label="Очистить поиск" hidden>
@@ -325,27 +380,28 @@
             </button>
           </div>
           <nav class="catalog-jumps" aria-label="Разделы каталога">
-            <a href="#families-title" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-families"/></svg>Семейства</a>
-            <a href="#boxes-list-title" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg>Коробки</a>
-            <a href="#recipes-heading" data-catalog-jump><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Опыт Discovery</a>
+            <a href="#catalog-overview-title" data-catalog-jump="all" aria-current="location">Все</a>
+            <a href="#families-title" data-catalog-jump="families"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-families"/></svg>Семейства</a>
+            <a href="#boxes-list-title" data-catalog-jump="boxes"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg>Коробки</a>
+            <a href="#recipes-heading" data-catalog-jump="experience"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Опыт Discovery</a>
           </nav>
           <p class="filter-count" id="filter-count" role="status"></p>
         </div>
-        <section class="card catalog-section" aria-labelledby="families-title">
+        <section class="card catalog-section" id="catalog-families" aria-labelledby="families-title">
           <header class="card-head catalog-section-head">
             <div class="catalog-section-copy">
               <h3 id="families-title" tabindex="-1">Семейства доменов</h3>
-              <p>Суффиксы с подтверждённым обходом. У каждого варианта свой контекст и план.</p>
+              <p>Внутри каждого семейства видны подтверждённые домены и исключения.</p>
             </div>
             <span class="card-meta" id="families-meta"></span>
           </header>
           <div id="families-body" class="family-list"></div>
         </section>
-        <section class="card catalog-section" aria-labelledby="boxes-list-title">
+        <section class="card catalog-section" id="catalog-boxes" aria-labelledby="boxes-list-title">
           <header class="card-head catalog-section-head">
             <div class="catalog-section-copy">
               <h3 id="boxes-list-title" tabindex="-1">Коробки</h3>
-              <p>Измеренное поведение блокировки, сохранённые планы и точные привязки.</p>
+              <p>Для каждой коробки показаны признаки сбоя, планы и привязанные цели.</p>
             </div>
           </header>
           <div id="boxes-body" class="box-list"></div>
@@ -354,19 +410,20 @@
           <summary class="recipe-header" id="recipes-heading">
             <span class="recipe-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-diagnostics"/></svg></span>
             <span class="recipe-heading">Опыт Discovery</span>
+            <span id="experience-preview" class="experience-preview"></span>
             <svg class="recipe-chevron" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-chevron"/></svg>
           </summary>
           <p class="empty" id="recipes-summary" role="status">Получаем данные от контроллера…</p>
           <div id="recipes-list" hidden>
-            <div class="experience-tabs catalog-overview-metrics" id="experience-tabs" role="tablist" aria-label="Сохранённый опыт Discovery">
+            <div class="experience-tabs" id="experience-tabs" role="tablist" aria-label="Сохранённый опыт Discovery">
               <button id="experience-tab-plans" type="button" role="tab" aria-selected="true" aria-controls="experience-panel-plans">
-                <span>Планы</span><strong id="experience-count-plans">—</strong>
+                <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-boxes"/></svg><span>Планы</span><strong id="experience-count-plans">—</strong>
               </button>
               <button id="experience-tab-history" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-history" tabindex="-1">
-                <span>История</span><strong id="experience-count-history">—</strong>
+                <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-timer"/></svg><span>История</span><strong id="experience-count-history">—</strong>
               </button>
               <button id="experience-tab-bindings" type="button" role="tab" aria-selected="false" aria-controls="experience-panel-bindings" tabindex="-1">
-                <span>Привязки</span><strong id="experience-count-bindings">—</strong>
+                <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-manager"/></svg><span>Привязки</span><strong id="experience-count-bindings">—</strong>
               </button>
             </div>
             <div class="experience-content" id="experience-content">
@@ -375,133 +432,95 @@
               <div class="experience-panel" id="experience-panel-bindings" role="tabpanel" aria-labelledby="experience-tab-bindings" tabindex="0" hidden></div>
             </div>
           </div>
+          <div id="experience-families" hidden></div>
           <section class="recipe-diagnostics" id="recipes-diagnostics" aria-label="События проверок Discovery" hidden></section>
         </details>
       </section>
 
       <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-kicker="Сервисы" aria-labelledby="telegram-title">
-        <header class="screen-head">
-          <div class="screen-head-copy">
-            <span class="kicker">Служба</span>
-            <h2 id="telegram-title">Telegram-прокси</h2>
-            <p>Локальный MTProto-прокси для Telegram. Работает отдельно от обходов R2O.</p>
-          </div>
-        </header>
+        <h2 class="visually-hidden" id="telegram-title">Telegram-прокси</h2>
         <div class="tg-proxy" id="telegram-body"></div>
       </section>
 
       <section class="sheet" id="warp" data-screen="warp" data-title="WARP" data-kicker="Сервисы" data-unavailable aria-labelledby="warp-title" hidden></section>
 
       <section class="sheet" id="updates" data-screen="updates" data-title="Обновления" data-kicker="Сервисы" aria-labelledby="updates-title">
-        <header class="screen-head">
-          <div class="screen-head-copy">
-            <span class="kicker">Выпуски</span>
-            <h2 id="updates-title">Обновления</h2>
-            <p>Новые выпуски R2O. Настройки, регистрация Telegram и найденные обходы сохраняются.</p>
-          </div>
-          <div class="screen-head-meta" id="updates-meta"></div>
-        </header>
+        <h2 class="visually-hidden" id="updates-title">Обновления</h2>
         <div id="updates-body" class="upd" data-mode="loading">
           <section class="release-hero">
             <div class="release-mark" aria-hidden="true">
+              <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"/></svg>
               <span class="lamp" id="update-lamp" data-tone="idle"></span>
               <span class="release-wave"></span>
             </div>
             <div class="upd-text update-status">
-              <span class="eyebrow">Состояние выпуска</span>
-              <h3 id="update-state">Обновления ещё не проверялись</h3>
-              <p class="upd-meta"><span class="update-installed">Версия <span id="update-current" class="mono">—</span></span><span class="upd-sep" aria-hidden="true"> · </span><span id="update-checked">проверка при открытии панели</span></p>
+              <h3 id="update-state" role="status">Обновления ещё не проверялись</h3>
+              <p class="upd-meta"><span class="update-installed">Установлено <span id="update-current" class="mono">—</span></span><span class="upd-sep" aria-hidden="true"> · </span><span id="update-checked">проверка при открытии панели</span></p>
               <p id="update-reason" hidden></p>
             </div>
             <div class="update-actions">
               <button type="button" class="btn" id="update-install" data-variant="primary" hidden>Установить сейчас</button>
               <button type="button" class="btn" id="update-check" data-variant="ghost">Проверить</button>
             </div>
+            <div class="release-feedback">
+              <div class="update-transfer">
+                <progress id="update-progress" max="100" value="0" aria-label="Загрузка выпуска" hidden></progress>
+                <p class="upd-meta" id="update-progress-text" role="status" hidden></p>
+              </div>
+              <button type="button" class="btn" id="update-cancel" hidden>Отменить обновление</button>
+              <p class="upd-meta" id="update-warning" hidden></p>
+              <p class="update-action" id="update-action" role="status" aria-live="polite" hidden></p>
+              <p class="upd-meta update-result" id="update-result" hidden></p>
+            </div>
           </section>
-
           <div class="release-grid">
-            <section class="card release-card" aria-label="Детали выпуска">
-              <p class="release-empty" id="update-empty">Проверьте обновления, чтобы увидеть описание нового выпуска.</p>
+            <section class="card release-card" aria-labelledby="release-heading">
+              <h3 id="release-heading">Выпуски <span id="release-count" hidden></span></h3>
+              <div id="update-selection" class="update-selection" hidden>
+                <label for="update-target">Версия</label>
+                <select class="panel-select" id="update-target"></select>
+                <label for="update-source">Источник загрузки</label>
+                <select class="panel-select" id="update-source"></select>
+                <p class="upd-meta" id="update-target-meta"></p>
+                <button type="button" class="btn" id="update-selected">Установить выбранную версию</button>
+              </div>
+              <p class="release-empty" id="update-empty">Проверьте обновления, чтобы увидеть описание выпуска.</p>
               <div class="update-release" id="update-release" hidden>
-                <details class="update-notes" id="update-notes">
+                <details class="update-notes" id="update-notes" open>
                   <summary><span id="update-version"></span></summary>
                   <div class="update-notes-content"><div id="update-notes-text" class="release-markdown"></div></div>
                 </details>
               </div>
-              <div id="update-selection" class="update-selection" hidden>
-                <label for="update-target">Выпуск</label>
-                <select class="panel-select" id="update-target"></select>
-                <p class="upd-meta" id="update-target-meta"></p>
-                <label for="update-source">Источник загрузки</label>
-                <select class="panel-select" id="update-source"></select>
-                <button type="button" class="btn" id="update-selected">Установить выбранную версию</button>
-              </div>
-              <div class="update-transfer">
-                <progress id="update-progress" max="100" value="0" aria-label="Загрузка выпуска" hidden></progress>
-                <p class="upd-meta" id="update-progress-text" hidden></p>
-              </div>
-              <button type="button" class="btn" id="update-cancel" hidden>Отменить обновление</button>
-              <p class="upd-meta" id="update-warning" hidden></p>
-              <p class="upd-meta" id="update-previous" hidden></p>
-              <button type="button" class="btn" id="update-rollback" hidden>Вернуться к предыдущей версии</button>
-              <p class="update-action" id="update-action" role="status" aria-live="polite" hidden></p>
-              <p class="upd-meta update-result" id="update-result" hidden></p>
-              <details class="update-notes" id="update-history" hidden>
+            </section>
+            <aside class="release-side" aria-label="Параметры обновлений">
+              <section class="card auto-card">
+                <label class="upd-switch" for="update-auto">
+                  <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon"/></svg>
+                  <span>Автообновление</span>
+                  <input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span>
+                </label>
+                <div class="update-night">
+                  <p id="update-schedule">03:00–05:00</p>
+                  <div class="night-scale" aria-hidden="true"><i></i><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+                  <p class="auto-note" id="night-note">По времени роутера</p>
+                </div>
+              </section>
+              <section class="card recovery-card">
+                <h3><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-timer"/></svg>Предыдущая версия</h3>
+                <p class="upd-meta" id="update-previous" hidden></p>
+                <button type="button" class="btn" id="update-rollback" hidden>Вернуться к предыдущей версии</button>
+              </section>
+              <details class="card update-notes" id="update-history" hidden>
                 <summary>История обновлений</summary>
                 <ul id="update-history-list"></ul>
               </details>
-            </section>
-
-            <aside class="card auto-card" aria-label="Автообновление">
-              <span class="eyebrow">Ночное окно</span>
-              <div class="update-night">
-                <label class="upd-switch" for="update-auto"><input type="checkbox" role="switch" id="update-auto" disabled><span class="upd-knob" aria-hidden="true"></span><span>Автообновление</span></label>
-                <p id="update-schedule">03:00–05:00 по времени роутера</p>
-              </div>
-              <p class="auto-note">Новый выпуск ставится только в ночное окно. Проверка и установка вручную доступны в любое время.</p>
             </aside>
           </div>
         </div>
       </section>
 
       <section class="sheet" id="diagnostics" data-screen="diagnostics" data-title="Диагностика" data-kicker="Система" aria-labelledby="diagnostics-title">
-        <header class="screen-head">
-          <div class="screen-head-copy">
-            <h2 id="diagnostics-title" tabindex="-1">Диагностика</h2>
-            <p>Память движка и история подбора на роутере.</p>
-          </div>
-        </header>
-        <section class="diag-history warp-package" aria-labelledby="warp-package-title">
-          <div class="diag-collector">
-            <div class="diag-history-head">
-              <span class="diag-collector-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-warp"/></svg></span>
-              <div>
-                <div class="diag-collector-title"><h3 id="warp-package-title">Модуль WARP</h3><span class="diag-collection-state" id="warp-package-version" hidden></span></div>
-                <p class="diag-history-note" id="warp-package-state" role="status">Проверяем установку…</p>
-              </div>
-            </div>
-            <div class="diag-history-actions">
-              <button type="button" class="btn" id="warp-install" data-warp-action="install" data-variant="primary" hidden disabled>Установить</button>
-              <button type="button" class="btn" id="warp-rollback" data-warp-confirm="rollback" hidden disabled>Откатить…</button>
-              <button type="button" class="btn" id="warp-remove" data-warp-confirm="remove" data-variant="danger" hidden disabled>Удалить полностью…</button>
-              <a class="btn" id="warp-open" href="#warp" hidden>Открыть WARP</a>
-            </div>
-          </div>
-        </section>
-        <section class="diag-history" id="keendns-settings" aria-labelledby="keendns-settings-title" hidden>
-          <div class="diag-collector">
-            <div class="diag-history-head">
-              <div>
-                <h3 id="keendns-settings-title">Удалённый доступ</h3>
-                <p class="diag-history-note" id="keendns-status" role="status"></p>
-                <a id="keendns-link" hidden>Открыть панель через KeenDNS</a>
-              </div>
-            </div>
-            <div class="diag-history-actions">
-              <button class="btn" id="keendns-open" type="button" aria-haspopup="dialog">Настроить KeenDNS</button>
-            </div>
-          </div>
-        </section>
+        <h2 class="visually-hidden" id="diagnostics-title" tabindex="-1">Диагностика</h2>
         <section class="diag-history" aria-labelledby="diagnostic-history-title">
           <header class="diag-collector">
             <div class="diag-history-head">
@@ -519,7 +538,7 @@
             <div class="diag-history-actions">
               <button type="button" class="btn" data-variant="primary" id="diagnostic-toggle" disabled>Включить сбор</button>
               <button type="button" class="btn" id="diagnostic-refresh" hidden>Обновить</button>
-              <a class="btn" id="diagnostic-download" href="/api/diagnostics?download" download="r2o-diagnostics.json" hidden>Скачать JSON</a>
+              <a class="btn" id="diagnostic-download" href="/api/diagnostics?download" download="r2o-diagnostics.json" hidden><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"/></svg>Скачать JSON</a>
             </div>
             <div class="diag-collector-footer">
               <details class="diag-history-help panel-disclosure" id="diagnostic-history-help">
@@ -533,7 +552,7 @@
           <dialog class="diag-confirm" id="diagnostic-stop-dialog" aria-labelledby="diagnostic-stop-title" aria-describedby="diagnostic-stop-note">
             <form method="dialog">
               <h4 id="diagnostic-stop-title">Очистить историю диагностики?</h4>
-              <p id="diagnostic-stop-note">Роутер удалит накопленные снимки и журнал подбора. Если нужен отчёт, скачайте его перед выключением.</p>
+              <p id="diagnostic-stop-note">Роутер удалит накопленные снимки и журнал подбора. Если нужен отчёт, скачайте его перед очисткой.</p>
               <div class="diag-history-actions">
                 <button class="btn" value="cancel">Отмена</button>
                 <button class="btn" data-variant="danger" value="clear">Очистить историю</button>
@@ -611,12 +630,16 @@
 
             <section class="diag-card diag-search-panel" aria-labelledby="diagnostic-search-title">
               <div class="diag-card-head">
-                <div><h4 id="diagnostic-search-title">Журнал подбора</h4><p id="diagnostic-event-summary"></p></div>
+                <div><h4 id="diagnostic-search-title">Журнал подбора</h4><p id="diagnostic-event-summary" role="status"></p></div>
                 <select class="panel-select" id="diagnostic-event-filter" name="journal" aria-label="Фильтр журнала подбора">
                   <option value="all">Все исходы</option>
                   <option value="unconfirmed">Без подтверждения</option>
                 </select>
               </div>
+              <label class="inline-find journal-find">
+                <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"/></svg>
+                <input type="search" id="diagnostic-event-query" placeholder="Домен, IP или протокол" aria-label="Поиск по журналу" autocomplete="off" spellcheck="false">
+              </label>
               <ol id="diagnostic-event-list" class="diag-event-list"></ol>
               <p id="diagnostic-event-empty" class="diag-history-note" hidden></p>
             </section>
@@ -697,6 +720,37 @@
           </div>
         </section>
 
+        <section class="diag-history warp-package" aria-labelledby="warp-package-title">
+          <div class="diag-collector">
+            <div class="diag-history-head">
+              <span class="diag-collector-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-warp"/></svg></span>
+              <div>
+                <div class="diag-collector-title"><h3 id="warp-package-title">Модуль WARP</h3><span class="diag-collection-state" id="warp-package-version" hidden></span></div>
+                <p class="diag-history-note" id="warp-package-state" role="status">Проверяем установку…</p>
+              </div>
+            </div>
+            <div class="diag-history-actions">
+              <button type="button" class="btn" id="warp-install" data-warp-action="install" data-variant="primary" hidden disabled>Установить</button>
+              <button type="button" class="btn" id="warp-rollback" data-warp-confirm="rollback" hidden disabled>Откатить…</button>
+              <button type="button" class="btn" id="warp-remove" data-warp-confirm="remove" data-variant="danger" hidden disabled>Удалить полностью…</button>
+              <a class="btn" id="warp-open" href="#warp" hidden>Открыть WARP</a>
+            </div>
+          </div>
+        </section>
+        <section class="diag-history" id="keendns-settings" aria-labelledby="keendns-settings-title" hidden>
+          <div class="diag-collector">
+            <div class="diag-history-head">
+              <div>
+                <h3 id="keendns-settings-title">Удалённый доступ</h3>
+                <p class="diag-history-note" id="keendns-status" role="status"></p>
+                <a id="keendns-link" hidden>Открыть панель через KeenDNS</a>
+              </div>
+            </div>
+            <div class="diag-history-actions">
+              <button class="btn" id="keendns-open" type="button" aria-haspopup="dialog">Настроить KeenDNS</button>
+            </div>
+          </div>
+        </section>
         <details class="diag-more diag-engine-details panel-disclosure">
           <summary>Движок и конфигурация</summary>
           <div class="screen-head-meta" id="diagnostics-meta"></div>

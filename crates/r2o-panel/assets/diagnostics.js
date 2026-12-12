@@ -365,6 +365,15 @@
       var xLabelEnd = svg(doc, "text", { x: right, y: height - 7, "text-anchor": "end" });
       xLabelEnd.textContent = timeLabel(rows[rows.length - 1].at);
       chart.appendChild(xLabelEnd);
+      var lastLabel = left;
+      rows.forEach(function (row, index) {
+        var x = xFor(row, index);
+        if (width < 440 || x - lastLabel < 115 || right - x < 110) return;
+        var tickLabel = svg(doc, "text", { x: x, y: height - 7, "text-anchor": "middle" });
+        tickLabel.textContent = timeLabel(row.at);
+        chart.appendChild(tickLabel);
+        lastLabel = x;
+      });
     }
     function yFor(value) {
       return bottom - (bottom - top) * (value - min) / (max - min);
@@ -390,6 +399,19 @@
       });
       var seriesClass = "diag-line diag-line-" + metric.color;
       if (commands.some(function (command) { return command.startsWith("L"); })) {
+        if (metric.key === "rss") {
+          var gradient = svg(doc, "linearGradient", { id: "diag-rss-gradient", x1: 0, x2: 0, y1: 0, y2: 1 });
+          gradient.append(svg(doc, "stop", { offset: 0, "stop-opacity": .17 }),
+            svg(doc, "stop", { offset: 1, "stop-opacity": 0 }));
+          // Замыкаем каждую непрерывную часть отдельно, оставляя пробелы между замерами.
+          var fill = [], start = 0;
+          commands.forEach(function (command, i) {
+            if (command.startsWith("M")) start = i;
+            if (start === i || (commands[i + 1] && commands[i + 1].startsWith("L"))) return;
+            fill.push(commands.slice(start, i + 1).join(" "), "V" + bottom, "H" + points[start].x.toFixed(1), "Z");
+          });
+          chart.append(gradient, svg(doc, "path", { d: fill.join(" "), fill: "url(#diag-rss-gradient)" }));
+        }
         chart.append(svg(doc, "path", { d: commands.join(" "), "class": seriesClass, "data-series": metric.key }));
       }
       points.forEach(function (point) {
@@ -606,11 +628,17 @@
     var target = doc.getElementById("diagnostic-event-list"), empty = doc.getElementById("diagnostic-event-empty");
     var failures = events.filter(unconfirmedEvent);
     var filtered = doc.getElementById("diagnostic-event-filter").value === "unconfirmed";
-    var rows = (filtered ? failures : events).slice().sort(function (a, b) { return b.at - a.at; });
-    setText(doc, "diagnostic-event-summary", events.length ? "Записей: " + events.length +
-      (failures.length ? " · без подтверждения: " + failures.length : "") : "");
+    var input = doc.getElementById("diagnostic-event-query");
+    var query = input ? input.value.trim().toLowerCase() : "";
+    var rows = (filtered ? failures : events).filter(function (event) {
+      return !query || [event.target, event.ip, event.protocol].join(" ").toLowerCase().includes(query);
+    }).sort(function (a, b) { return b.at - a.at; });
+    var count = filtered || query ? rows.length + " из " + events.length : "Записей: " + events.length;
+    setText(doc, "diagnostic-event-summary", events.length ? count +
+      (failures.length && !filtered && !query ? " · без подтверждения: " + failures.length : "") : "");
     empty.hidden = !!rows.length;
-    empty.textContent = filtered ? "В журнале нет неподтверждённых исходов." : "После включения сбора завершённых подборов пока нет.";
+    empty.textContent = query ? "Совпадений нет. Измените запрос или фильтр." :
+      filtered ? "В журнале нет неподтверждённых исходов." : "После включения сбора завершённых подборов пока нет.";
     var key = JSON.stringify(rows);
     if (target.dataset.events === key) return;
     target.dataset.events = key;
@@ -632,7 +660,10 @@
       outcome.textContent = outcomeLabels[event.outcome] || event.outcome || "Без исхода";
       time.textContent = timeLabel(event.at);
       if (number(event.at) !== null) time.dateTime = new Date(event.at * 1000).toISOString();
-      title.append(label, outcome, time);
+      var meta = doc.createElement("small");
+      meta.textContent = [event.protocol && event.protocol.toUpperCase(),
+        number(event.elapsed_ms) !== null ? formatAge(event.elapsed_ms) : ""].filter(Boolean).join(" · ");
+      title.append(label, outcome, time, meta);
       var facts = [];
       if (event.protocol) facts.push(event.protocol.toUpperCase());
       if (event.ip) facts.push(event.ip);
@@ -805,7 +836,8 @@
     }
     markRange();
 
-    function cursorAt(index) {
+    var hoverIndex;
+    function cursorAt(index, preview) {
       if (!chart || !chart.xFor) return;
       var row = chart.rows[index];
       if (!row) return;
@@ -823,7 +855,10 @@
       graph.append(marker);
       var label = timeLabel(row.at) + " · RSS " + formatBytes(row.rss) + " · анонимная " + formatBytes(row.rss_anon);
       setText(doc, "diagnostic-cursor-value", label);
-      slider.setAttribute("aria-valuetext", label);
+      if (!preview) {
+        hoverIndex = undefined;
+        slider.setAttribute("aria-valuetext", label);
+      }
     }
 
     function redraw() {
@@ -983,6 +1018,10 @@
       redraw();
     });
     doc.querySelectorAll("[data-memory-series]").forEach(function (input) { input.addEventListener("change", redraw); });
+    var eventQuery = doc.getElementById("diagnostic-event-query");
+    if (eventQuery) eventQuery.addEventListener("input", function () {
+      renderEvents(doc, list(currentReport.events));
+    });
     eventFilter.addEventListener("change", function () {
       saveOption("diag-outcomes", eventFilter.value === "unconfirmed" ? "unconfirmed" : "");
       renderEvents(doc, list(currentReport.events));
@@ -994,8 +1033,7 @@
       cursorAt(index);
     }
     slider.addEventListener("input", function () { selectSnapshot(Number(slider.value)); });
-    graph.addEventListener("click", function (event) {
-      if (cursor.hidden) return;
+    function nearestSnapshot(event) {
       var rect = graph.getBoundingClientRect();
       var x = (event.clientX - rect.left) / rect.width * plotSize.width;
       var nearest = 0, distance = Infinity;
@@ -1003,7 +1041,20 @@
         var offset = Math.abs(chart.xFor(row, index) - x);
         if (offset < distance) { nearest = index; distance = offset; }
       });
-      selectSnapshot(nearest);
+      return nearest;
+    }
+    graph.addEventListener("click", function (event) {
+      if (!cursor.hidden) selectSnapshot(nearestSnapshot(event));
+    });
+    graph.addEventListener("pointermove", function (event) {
+      if (cursor.hidden || event.pointerType !== "mouse") return;
+      var index = nearestSnapshot(event);
+      if (hoverIndex === index) return;
+      hoverIndex = index;
+      cursorAt(index, true);
+    });
+    graph.addEventListener("pointerleave", function () {
+      if (!cursor.hidden && hoverIndex !== undefined) cursorAt(Number(slider.value));
     });
     refreshButton.addEventListener("click", refresh);
     function wake() {

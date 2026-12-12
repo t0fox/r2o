@@ -774,6 +774,8 @@
         return;
       }
       self.showScreen(id);
+      if (link.hasAttribute("data-experience")) self.selectCatalog("experience");
+      else if (link.classList.contains("catalog-link")) self.selectCatalog("all", true);
       if (link.hasAttribute("data-memory-process")) {
         self.$("diagnostics-title").focus({ preventScroll: true });
         doc.dispatchEvent(new CustomEvent("r2o:memory-process", { detail: link.dataset.memoryProcess }));
@@ -838,7 +840,7 @@
         this.navMotion = Motion.track(g.fromTo(link, {
           "--motion-x": (origin.left + navX - dest.left) + "px",
           "--motion-y": (origin.top + navY - dest.top) + "px"
-        }, { "--motion-x": "0px", "--motion-y": "0px", duration: .32, ease: "power3.out",
+        }, { "--motion-x": "0px", "--motion-y": "0px", duration: .19, ease: "power3.out",
           onComplete: function () {
             link.removeAttribute("data-nav-motion");
             link.style.removeProperty("--motion-x");
@@ -855,7 +857,7 @@
     this.screenMotion = null;
     if (this.doc.hidden || !Motion.on()) return;
     var g = Motion.g;
-    var selector = screen.id === "now" ? ".status-panel, .workload-card, .overview-side > *"
+    var selector = screen.id === "now" ? ".status-panel, .resource-grid > *, .workload-card, .overview-side > *"
       : ".screen-head, .status-panel, .overview-metric, .metric-card, .card, .family-card, .recipe-panel, .box-card, .diag-card, .tg-proxy, .release-hero, .diag-history";
     var parts = Array.from(screen.querySelectorAll(selector));
     g.killTweensOf(screen);
@@ -932,6 +934,13 @@
       if (item.id === "warp" && !self.warp?.installed()) return;
       out.push({ kind: "route", route: item.id, title: item.title, meta: item.meta, icon: item.icon });
     });
+    out.push({ kind: "experience", title: "Опыт Discovery", meta: "Планы, история и привязки", icon: "i-diagnostics" });
+    var theme = this.$("theme-toggle");
+    if (theme) {
+      var light = theme.getAttribute("aria-pressed") === "true";
+      out.push({ kind: "theme", title: light ? "Включить тёмную тему" : "Включить светлую тему",
+        meta: "Оформление · Тема панели", icon: light ? "i-moon" : "i-sun" });
+    }
     if (!m) return out;
     var families = {};
     m.groups.forEach(function (group) {
@@ -1020,9 +1029,12 @@
     var item = this.commandItems[this.commandIndex];
     if (!item) return;
     if (this.commandDialog) this.commandDialog.close();
+    if (item.kind === "experience") { this.showScreen("boxes"); this.selectCatalog("experience"); return; }
+    if (item.kind === "theme") { this.$("theme-toggle").click(); return; }
     if (item.kind === "route") { this.navigate(item.route); return; }
     if (item.kind === "family") {
       var self = this;
+      this.selectCatalog("families", true);
       this.filter = normName(item.filter);
       var input = this.$("filter");
       if (input) input.value = item.filter;
@@ -1065,6 +1077,7 @@
   App.prototype.start = function () {
     var self = this, doc = this.doc, win = this.win;
     this.trackMastHeight();
+    this.$("app").tabIndex = -1;
     var input = this.$("filter");
     var clear = this.$("filter-clear");
     input.addEventListener("input", function () {
@@ -1073,6 +1086,7 @@
       var flip = Motion.on() && Motion.Flip;
       var state = flip ? Motion.Flip.getState(".family-card, .box-card") : null;
       self.renderCatalog(true);
+      self.renderRecipes(self.m);
       if (state) {
         /* Оставшиеся карточки съезжаются; найденные проявляются на месте. */
         Motion.track(Motion.Flip.from(state, {
@@ -1087,6 +1101,7 @@
       self.filter = "";
       clear.hidden = true;
       self.renderCatalog(true);
+      self.renderRecipes(self.m);
       input.focus();
     });
     var experience = this.$("discovery-recipes");
@@ -1097,10 +1112,7 @@
       var link = event.target.closest("[data-catalog-jump]");
       if (!link) return;
       event.preventDefault();
-      var target = doc.querySelector(link.hash);
-      if (experience && target.id === "recipes-heading") experience.open = true;
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+      self.selectCatalog(link.dataset.catalogJump);
     });
     this.initExperienceTabs();
     doc.addEventListener("visibilitychange", function () {
@@ -1118,7 +1130,7 @@
         self.openCommand();
         return;
       }
-      if (e.key === "/" && doc.activeElement && doc.activeElement.tagName !== "INPUT" && doc.activeElement.tagName !== "TEXTAREA") {
+      if (e.key === "/" && !e.ctrlKey && !e.altKey && !e.metaKey && doc.activeElement && doc.activeElement.tagName !== "INPUT" && doc.activeElement.tagName !== "TEXTAREA") {
         e.preventDefault();
         if (self.screen !== "boxes") self.showScreen("boxes", { instant: true });
         input.focus();
@@ -1199,6 +1211,7 @@
       self.ask({ title: "Установить обновление R2O?", text: "Роутер загрузит и проверит выпуск. Службы R2O кратковременно перезапустятся.", yes: "Установить" }, function () { self.updateCommand("install"); });
     });
     this.$("update-target").addEventListener("change", function () { self.renderUpdates(self.updateStatus); });
+    this.$("update-source").addEventListener("change", function () { self.renderUpdates(self.updateStatus); });
     this.$("update-selected").addEventListener("click", function () {
       var target = self.$("update-target").value, source = self.$("update-source").value;
       self.ask({ title: "Установить выбранный выпуск?", text: target + ". Службы R2O перезапустятся.", yes: "Установить" },
@@ -1362,8 +1375,9 @@
     this.$("update-release").hidden = !newer;
     var empty = this.$("update-empty");
     if (empty) {
-      empty.hidden = !!newer || action === "install";
+      empty.hidden = !!newer || action === "install" || !!(this.updateCatalog && this.updateCatalog.length);
       empty.textContent = absent ? "Автообновление не подключено. Эта установка обновляется командой установки."
+        : tone || action === "check" ? "Список выпусков пока недоступен."
         : s.never ? "Проверьте обновления, чтобы увидеть описание нового выпуска."
           : "Новых выпусков нет. Установленная версия актуальна.";
     }
@@ -1374,7 +1388,8 @@
     write("update-install", failedInstall ? "Повторить установку" : "Установить сейчас");
     this.$("update-check").disabled = !!action || absent;
     this.$("update-check").setAttribute("data-variant", "ghost");
-    write("update-warning", "Службы кратковременно перезапустятся. Закрытие вкладки не отменяет установку.").hidden = !newer;
+    write("update-warning", action === "install" ? "Закрытие вкладки не отменяет установку. Службы кратковременно перезапустятся." :
+      "Настройки и каталог сохранятся. Службы R2O кратковременно перезапустятся.").hidden = !newer && action !== "install";
     var stages = ["Загрузка и проверка выпуска", "Проверка пакета", "Активация версии", "Запуск и проверка служб"];
     var progress = this.$("update-progress");
     var rail = this.$("install-steps");
@@ -1435,26 +1450,15 @@
     var auto = this.$("update-auto");
     if (!(pending && /^auto-/.test(pending.action))) auto.checked = !absent && s.auto !== false;
     auto.disabled = absent || !!action || !!pending;
-    var schedule = absent ? "Станет доступно, когда автообновление будет подключено" :
-      "Ставит новые выпуски в 03:00–05:00 по времени роутера" + (s.auto === false ? " · выключено: ночью только проверка" : "");
-    write("update-schedule", schedule);
+    write("update-schedule", absent ? "Недоступно" : "03:00–05:00");
+    write("night-note", absent ? "Автообновление не подключено." : s.auto === false ?
+      "Ночью выполняется только проверка. Установку можно запустить вручную." :
+      "По времени роутера. Новые версии устанавливаются в этом окне.");
     var result = !absent && num(s.last_utc) > 0 && str(s.last_message) ?
       "Последний результат: " + str(s.last_message) + " · " + localTime(num(s.last_utc) * 1000) : "";
     write("update-result", result).hidden = !result;
     var nav = write("nav-updates", absent ? "" : newer ? "новая" : action ? "…" : tone ? "!" : "");
     nav.setAttribute("data-tone", tone || "idle");
-    var meta = this.$("updates-meta");
-    if (meta) {
-      var metaKey = JSON.stringify([absent, current, newer, str(latest && latest.version), tone, action]);
-      if (meta.__r2oKey !== metaKey) {
-        meta.__r2oKey = metaKey;
-        meta.replaceChildren();
-        var chip = el(this.doc, "span", "meta-chip", absent ? "без автообновления" : "версия " + (current || "—"));
-        if (newer) { chip.setAttribute("data-tone", "live"); chip.textContent = "доступна " + (str(latest.version) || latest.release_id); }
-        if (tone) chip.setAttribute("data-tone", tone);
-        meta.appendChild(chip);
-      }
-    }
     if (this.m) this.renderOverview(this.m);
   };
 
@@ -1463,14 +1467,10 @@
     var previous = str(s.previous), history = Array.isArray(s.history) ? s.history : [];
     var current = releases.find(function (release) { return release.release_id === s.current; });
     var latest = s.latest || {};
-    var available = releases.find(function (release) { return release.release_id === latest.release_id; });
-    if (current) write("update-current", current.title || current.version);
-    if (available || latest.release_id) {
-      write("update-checked", "Последняя: " + (latest.title || latest.version || latest.release_id)
-        + (num(s.checked_utc) ? " · проверено " + localTime(num(s.checked_utc) * 1000) : ""));
-    }
+    if (current) write("update-current", current.title || current.version || current.release_id);
+    write("release-count", String(releases.length)).hidden = !releases.length;
     var previousRelease = releases.find(function (release) { return release.release_id === previous; });
-    write("update-previous", previous ? "Предыдущая: " + (previousRelease ? previousRelease.title || previous : previous) : "").hidden = !previous;
+    write("update-previous", previous ? (previousRelease ? previousRelease.title || previous : previous) : "").hidden = !previous;
     var rollback = this.$("update-rollback");
     rollback.hidden = !previous;
     rollback.disabled = !!action;
@@ -1486,8 +1486,11 @@
       var sources = (chosen.sources || []).filter(function (name) { return Object.hasOwn(labels, name); });
       this.updateOptions(source, [["auto", "Автоматически"]].concat(sources.map(function (name) { return [name, labels[name]]; })));
       write("update-target-meta", [chosen.version, chosen.created_utc && localTime(chosen.created_utc * 1000),
-        chosen.commit && chosen.commit, chosen.size && telegramBytes(chosen.size), chosen.architecture].filter(Boolean).join(" · "));
-      this.$("update-selected").disabled = !!action || chosen.release_id === s.current;
+        chosen.commit && str(chosen.commit).slice(0, 8), chosen.size && telegramBytes(chosen.size), chosen.architecture].filter(Boolean).join(" · "));
+      var manual = this.$("update-selected");
+      manual.hidden = chosen.release_id === latest.release_id && source.value === "auto" && latest.release_id !== s.current;
+      manual.disabled = !!action || chosen.release_id === s.current;
+      write("update-selected", chosen.release_id === s.current ? "Эта версия установлена" : "Установить выбранную версию");
       target.disabled = !!action;
       source.disabled = !!action;
       this.$("update-release").hidden = false;
@@ -1499,7 +1502,9 @@
       list.__r2oKey = key;
       var doc = this.doc;
       list.replaceChildren.apply(list, history.slice().reverse().map(function (item) {
-        return el(doc, "li", "upd-meta", localTime(item.utc * 1000) + " · " + item.release_id + " · " + item.message);
+        var entry = el(doc, "li", "upd-meta");
+        entry.append(el(doc, "time", "", localTime(item.utc * 1000)), el(doc, "b", "", item.release_id), el(doc, "span", "", item.message));
+        return entry;
       }));
     }
     return chosen || latest;
@@ -1560,9 +1565,31 @@
     var track = el(doc, "span", "memory-track"), fill = el(doc, "span", "memory-fill");
     track.setAttribute("aria-hidden", "true");
     item.appendChild(add(link, add(iconWrap, svg), name, value, add(track, fill)));
-    var segment = el(doc, "span", "memory-segment");
+    var segment = svgEl(doc, "circle", { cx: 80, cy: 80, r: 70, pathLength: 100 }, "memory-arc");
+    var detail = doc.getElementById("memory-detail");
+    var description = el(doc, "span", "visually-hidden");
+    link.appendChild(description);
+    function highlight(on) {
+      var active = on && !segment.hasAttribute("data-empty");
+      if (active && detail.dataset.memory !== id) {
+        var old = doc.querySelector(".memory-arc[data-highlight]");
+        if (old) old.removeAttribute("data-highlight");
+        detail.dataset.memory = id;
+      }
+      segment.toggleAttribute("data-highlight", active);
+      if (detail.dataset.memory !== id) return;
+      detail.hidden = !active;
+      if (active) {
+        detail.firstElementChild.textContent = segment.dataset.percent;
+        detail.lastElementChild.textContent = label;
+      }
+    }
+    link.addEventListener("pointerenter", function () { highlight(true); });
+    link.addEventListener("pointerleave", function () { highlight(false); });
+    link.addEventListener("focus", function () { highlight(true); });
+    link.addEventListener("blur", function () { highlight(false); });
     item.dataset.memory = segment.dataset.memory = id;
-    return { item: item, label: label, value: value, instances: instances, fill: fill, segment: segment };
+    return { item: item, label: label, value: value, instances: instances, fill: fill, description: description, segment: segment, highlight: highlight };
   }
   App.prototype.renderOverviewMemory = function (m) {
     var doc = this.doc, target = this.$("memory-components"), stack = this.$("memory-stack");
@@ -1603,25 +1630,27 @@
       if (!view.instances.hidden && view.instances.firstChild.data !== "×" + component.instances)
         view.instances.firstChild.data = "×" + component.instances;
       memoryValue(view.value, value, state === "stopped" ? "Остановлен" : "Нет данных", instant);
-      if (view.rss !== value) {
-        if (value !== null) view.segment.title = view.label + " · " + memoryBytes(value);
-        else view.segment.removeAttribute("title");
-        view.rss = value;
-      }
       var share = total > 0 && value > 0 ? Math.min(value / total, 1) : 0;
       if (view.share !== share) {
         view.fill.style.setProperty("--memory-share", share);
-        view.segment.style.setProperty("--memory-share", share);
+        var gap = Math.min(.85, share * 24);
+        view.segment.setAttribute("stroke-dasharray", (share * 100 - gap) + " 100");
+        view.segment.toggleAttribute("data-empty", !share);
+        var pct = share && share < .001 ? "< 0,1" : (share * 100).toFixed(1).replace(/\.0$/, "").replace(".", ",");
+        view.segment.dataset.percent = pct + "%";
+        view.description.textContent = share ? " · " + pct + "% от суммы RSS" : "";
+        if (view.segment.hasAttribute("data-highlight")) view.highlight(true);
         view.share = share;
       }
       if (view.offset !== offset) {
-        view.segment.style.setProperty("--memory-offset", offset * 100 + "%");
+        view.segment.setAttribute("stroke-dashoffset", -100 * offset);
         view.offset = offset;
       }
       offset += share;
     });
     views.forEach(function (view, id) {
       if (current.has(id)) return;
+      view.highlight(false);
       view.item.remove();
       view.segment.remove();
       views.delete(id);
@@ -1712,7 +1741,11 @@
         link.title = "Семейства / коробки";
         add(link, el(doc, "span", "", "Обходы"),
           el(doc, "span", "", m.groups.length + " / " + m.boxes.length));
-        actions.appendChild(link);
+        var experience = el(doc, "a", "catalog-link");
+        experience.href = "#boxes";
+        experience.setAttribute("data-experience", "");
+        add(experience, el(doc, "span", "", "Опыт Discovery"), catalogGlyph(doc, "experience-arrow", "i-arrow"));
+        actions.append(link, experience);
         catalog.append(grid, actions);
       }
     }
@@ -1783,11 +1816,12 @@
       if (Motion.on()) {
         var d = this.doc;
         var rows = [].slice.call(d.querySelectorAll("#searches > li")).slice(0, 4);
-        var cells = [].slice.call(d.querySelectorAll(".slot-cell"));
+        var cells = [].slice.call(d.querySelectorAll("#overview-metrics .meter-icon"));
         var intro = Motion.g.timeline({ defaults: { ease: "power4.out", clearProps: "transform,opacity,visibility" } })
           .from("#now-title", { y: 22, autoAlpha: 0, duration: 0.45 })
           .from("#now-lede", { y: 10, autoAlpha: 0, duration: 0.35 }, "-=0.32");
-        if (cells.length) intro.from(cells, { scale: 0.3, autoAlpha: 0, duration: 0.36, stagger: 0.045, ease: "back.out(2.4)" }, "-=0.38");
+        if (cells.length) intro.from(cells, { y: 5, autoAlpha: 0, duration: 0.24, stagger: 0.035 }, "-=0.38");
+        intro.from(".resource-grid > *", { y: 8, autoAlpha: .2, duration: .32, stagger: .045 }, "-=.35");
         if (rows.length) intro.from(rows, { y: 12, autoAlpha: 0, duration: 0.35, stagger: 0.05 }, "-=0.22");
       }
     }
@@ -3022,6 +3056,8 @@
     }
 
     reading.firstElementChild.textContent = next === null ? "—" : String(next);
+    if (next >= 10000) reading.title = String(next);
+    else reading.removeAttribute("title");
     if (reading.children[1]) reading.children[1].textContent = limit === null ? "" : " / " + limit;
     if (animate) {
       var animation = reading.animate([
@@ -3035,6 +3071,150 @@
     }
   }
 
+  // Только снимки, принятые этой вкладкой. Не соединяем точки через пропущенные интервалы.
+  App.prototype.renderCpuHistory = function (used) {
+    var plot = this.$("cpu-plot");
+    if (!plot) return;
+    var now = this.received;
+    if (!this.cpuHistory) this.cpuHistory = [];
+    var samples = this.cpuHistory;
+    if (used === null || (samples.length && samples[samples.length - 1].at > now)) samples.length = 0;
+    while (samples.length && samples[0].at < now - 300000) samples.shift();
+    if (used !== null) {
+      if (samples.length && samples[samples.length - 1].at === now) samples.pop();
+      samples.push({ at: now, value: used });
+      if (samples.length > 300) samples.shift();
+    }
+    if (!plot.refresh) {
+      var ranges = this.$("cpu-ranges"), svg = this.$("cpu-chart");
+      var line = svg.querySelector(".cpu-path"), area = svg.querySelector(".cpu-area");
+      var axis = plot.nextElementSibling, last = plot.querySelector(".cpu-last");
+      var cursor = plot.querySelector(".cpu-cursor"), span = 60000, points = [];
+      function changeRange(event) {
+        var button = event.target.closest("button[data-seconds]");
+        if (!button || button.getAttribute("aria-pressed") === "true") return;
+        for (var option of ranges.children) option.setAttribute("aria-pressed", String(option === button));
+        span = Number(button.dataset.seconds) * 1000;
+        axis.firstElementChild.textContent = span === 60000 ? "−60 с" : "−5 мин";
+        axis.children[1].textContent = span === 60000 ? "−30 с" : "−2,5 мин";
+        plot.refresh();
+        if (discoveryMotion(svg)) svg.animate([{ opacity: .35 }, { opacity: 1 }], { duration: 180 });
+      }
+      ranges.addEventListener("click", changeRange);
+      var pointerX = null, keyboardAt = null;
+      function updateCursor() {
+        var index = points.length - 1;
+        plot.tabIndex = points.length ? 0 : -1;
+        plot.setAttribute("aria-valuemax", String(Math.max(0, index)));
+        if (!points.length) {
+          keyboardAt = pointerX = null;
+          cursor.hidden = true;
+          plot.setAttribute("aria-valuenow", "0");
+          plot.setAttribute("aria-valuetext", "Нет замеров CPU");
+          return;
+        }
+        if (keyboardAt !== null) {
+          index = Math.max(0, points.findIndex(function (p) { return p.at >= keyboardAt; }));
+          keyboardAt = points[index].at;
+        } else if (pointerX !== null) {
+          while (index > 0 && Math.abs(points[index - 1].x - pointerX) < Math.abs(points[index].x - pointerX)) index--;
+        }
+        var nearest = points[index];
+        var label = new Date(nearest.at).toLocaleTimeString("ru-RU") + " · " + nearest.value + "%";
+        plot.setAttribute("aria-valuenow", String(index));
+        plot.setAttribute("aria-valuetext", label);
+        cursor.hidden = keyboardAt === null && pointerX === null;
+        if (cursor.hidden) return;
+        cursor.style.left = nearest.x / 5 + "%";
+        cursor.toggleAttribute("data-right", nearest.x > 250);
+        cursor.firstElementChild.textContent = label;
+      }
+      plot.addEventListener("focus", function () {
+        if (points.length && pointerX === null) keyboardAt = points[points.length - 1].at;
+        updateCursor();
+      });
+      plot.addEventListener("blur", function () { keyboardAt = null; updateCursor(); });
+      plot.addEventListener("keydown", function (event) {
+        if (!points.length) return;
+        var index = Number(plot.getAttribute("aria-valuenow"));
+        switch (event.key) {
+          case "Home": index = 0; break;
+          case "End": index = points.length - 1; break;
+          case "ArrowLeft": case "ArrowDown": index--; break;
+          case "ArrowRight": case "ArrowUp": index++; break;
+          case "Escape": keyboardAt = pointerX = null; updateCursor(); return;
+          default: return;
+        }
+        event.preventDefault();
+        pointerX = null;
+        keyboardAt = points[Math.min(points.length - 1, Math.max(0, index))].at;
+        updateCursor();
+      });
+      function pointAt(event) {
+        keyboardAt = null;
+        var rect = plot.getBoundingClientRect();
+        pointerX = (event.clientX - rect.left) * 500 / rect.width;
+        updateCursor();
+      }
+      plot.addEventListener("pointerdown", pointAt);
+      plot.addEventListener("pointermove", pointAt);
+      plot.addEventListener("pointerup", function (event) {
+        if (event.pointerType === "touch" && points.length) keyboardAt = points[Number(plot.getAttribute("aria-valuenow"))].at;
+      });
+      ["pointerleave", "pointercancel"].forEach(function (name) {
+        plot.addEventListener(name, function () { pointerX = null; updateCursor(); });
+      });
+      var previousTime = 0, previousSpan, slide, dot;
+      plot.refresh = function () {
+        cursor.hidden = true;
+        last.hidden = !samples.length;
+        var end = samples.length ? samples[samples.length - 1].at : 0;
+        points = samples.filter(function (p) { return end - p.at <= span; }).map(function (p) {
+          return { at: p.at, value: p.value, x: Math.round(5000 * (1 - (end - p.at) / span)) / 10 };
+        });
+        var path = "", fill = "", start, prev;
+        var peak = points.reduce(function (max, p) { return Math.max(max, p.value); }, 0);
+        var max = Math.max(25, Math.ceil(peak / 25) * 25);
+        function closeArea() { if (prev) fill += "V100H" + start + "Z"; }
+        points.forEach(function (p) {
+          var y = 100 - p.value * 100 / max, part;
+          if (!prev || p.at - prev.at > IDLE_POLL_MS + POLL_MS) {
+            closeArea();
+            start = p.x;
+            part = "M" + p.x + " " + y + "h0";
+          } else {
+            var half = (prev.x + p.x) / 2;
+            part = "C" + half + " " + prev.y + " " + half + " " + y + " " + p.x + " " + y;
+          }
+          path += part;
+          fill += part;
+          p.y = y;
+          prev = p;
+        });
+        closeArea();
+        area.setAttribute("d", fill);
+        line.setAttribute("d", path);
+        if (prev) last.style.top = prev.y + "%";
+        var elapsed = end - previousTime;
+        if (slide) slide.cancel();
+        if (dot) dot.cancel();
+        updateCursor();
+        if (prev && pointerX === null && keyboardAt === null && previousSpan === span && elapsed > 0 && elapsed <= IDLE_POLL_MS + POLL_MS && discoveryMotion(svg)) {
+          slide = svg.querySelector(".cpu-series").animate([
+            { transform: "translateX(" + (100 * elapsed / span) + "%)" }, { transform: "translateX(0)" }
+          ], { duration: 360, easing: "ease-out" });
+          dot = last.animate([{ opacity: 0 }, { opacity: 0, offset: .8 }, { opacity: 1 }], { duration: 420 });
+        }
+        previousTime = end;
+        previousSpan = span;
+        plot.dataset.ceiling = prev ? max + "%" : "";
+        svg.setAttribute("aria-label", prev ? "Нагрузка CPU за последние " + span / 1000 +
+          " с. Замеров " + points.length + ", максимум " + peak + "%, последнее значение " + prev.value + "%" : "Нет замеров CPU");
+      };
+    }
+    plot.refresh();
+  };
+
   App.prototype.renderDiscoveryMetrics = function (m) {
     var doc = this.doc, root = this.$("overview-metrics");
     var meas = m && m.k.measurements || {};
@@ -3043,6 +3223,7 @@
       return num(value) !== null && value >= 0 && value <= 100 ? Math.round(value) : null;
     }
     var used = percent(meas.cpu_usage_pct), busiest = percent(meas.busiest_core_usage_pct);
+    this.renderCpuHistory(used);
     var reserve = percent(meas.scheduler_cpu_reserve_pct ?? meas.free_pct);
     var queued = num(meas.discovery_queued) ?? (m ? m.queued.length : null);
     var finishing = num(meas.worker_threads_finishing);
@@ -3050,18 +3231,43 @@
     var values = m ? [m.hunting, active, queued, num(m.k.confirms), num(m.k.probes_used), num(m.k.client_unfit)] : [];
     var key = JSON.stringify([values, limit, used, busiest, reserve, finishing, reason]);
     if (!root.children.length) {
-      [["Поиски"], ["Замеры"], ["Цели в очереди"], ["Подтверждения привязок", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
+      [["Поиски"], ["Замеры"], ["В очереди"], ["Подтверждения", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
         .forEach(function (item, index) {
-          var card = el(doc, item[1] ? "a" : "div", "metric-card");
+          var jump = index === 0 || index === 2;
+          var card = el(doc, jump ? "button" : item[1] ? "a" : "div", "metric-card");
+          if (jump) {
+            card.type = "button";
+            card.title = index === 2 ? "Перейти к очереди" : "Перейти к живым поискам";
+            card.setAttribute("aria-controls", "searches");
+            card.addEventListener("click", function () {
+              var list = doc.getElementById("searches");
+              var title = doc.getElementById("workload-title");
+              var target = list.parentNode;
+              if (list.__live) {
+                doc.getElementById("live-query").value = "";
+                list.__live.query = "";
+                var filter = doc.querySelector(index === 2 ? "[data-live=queue]" : "[data-live=all]");
+                filter.click();
+                filter.focus({ preventScroll: true });
+              } else {
+                if (index === 2) target = list.querySelector(".queue-list") || target;
+                title.focus({ preventScroll: true });
+              }
+              target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+            });
+          }
           if (item[1]) card.href = "#" + item[1];
           if (index === 3) card.title = "Подтверждённые привязки за время работы контроллера";
           if (index === 4) card.title = "Зонды за время работы контроллера";
-          var value = el(doc, "div", "metric-value");
+          var value = el(doc, "span", "metric-value");
           var reading = el(doc, "span", "metric-reading");
           reading.appendChild(el(doc, "span", "metric-number", "—"));
           if (index === 1) reading.appendChild(el(doc, "span", "metric-limit"));
           value.appendChild(reading);
-          add(card, el(doc, "span", "metric-label", item[0]), value);
+          var glyph = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "meter-icon");
+          var symbol = ["search", "timer", "queue", "verified", "probes", "reject"][index];
+          glyph.appendChild(svgEl(doc, "use", { href: "#i-" + symbol }));
+          add(card, glyph, value, el(doc, "span", "metric-label", item[0]));
           if (index === 3) {
             var flash = el(doc, "span", "discovery-confirmation");
             flash.setAttribute("aria-hidden", "true");
@@ -3099,6 +3305,9 @@
         var node = doc.getElementById(reading[0]);
         var valueText = reading[1] === null ? "—" : reading[1] + "%";
         if (node.textContent !== valueText) node.textContent = valueText;
+        if (reading[0] !== "discovery-cpu-value") {
+          node.parentElement.style.setProperty("--load", (reading[1] ?? 0) / 100);
+        }
       });
     this.$("discovery-cpu-fill").style.transform = "scaleX(" + (used ?? 0) / 100 + ")";
   };
@@ -3116,10 +3325,175 @@
     return /обходить нечего|обходить не нужно|триггер проходит как есть/i.test(text);
   }
 
+  // При массовом подборе только раскрытая строка получает полную анимированную карточку.
+  var LIVE_PAGE = 6;
+  function liveGroup(s) {
+    return searchResultTime(s) || s.phase === TRACK[6].phases[0] ? "done" : s.phase === DISCOVERY_QUEUED ? "queue" : "active";
+  }
+
+  function livePage(items, state) {
+    var counts = { all: 0, active: 0, queue: 0, done: 0 };
+    var query = state.query.trim().toLowerCase();
+    var found = items.filter(function (s) {
+      if (query && ![targetLabel(s.target), s.target, s.ip].join(" ").toLowerCase().includes(query)) return false;
+      var group = liveGroup(s);
+      counts.all++;
+      counts[group]++;
+      return state.scope === "all" || group === state.scope;
+    });
+    var pages = Math.max(1, Math.ceil(found.length / LIVE_PAGE));
+    var opened = found.findIndex(function (s) { return searchKey(s) === state.open; });
+    var page = opened < 0 ? Math.min(state.page, pages - 1) : Math.floor(opened / LIVE_PAGE);
+    var first = page * LIVE_PAGE;
+    return { rows: found.slice(first, first + LIVE_PAGE), first: first, page: page, pages: pages,
+      total: found.length, counts: counts, open: opened < 0 ? null : state.open };
+  }
+
+  function liveClock(row, now) {
+    var duration = row.__since ? clock((row.__finished || now) - row.__since) : "—";
+    if (row.__time.textContent !== duration) row.__time.textContent = duration;
+  }
+
+  App.prototype.renderLivePage = function (listNode, items) {
+    var doc = this.doc, self = this;
+    var tools = this.$("live-tools"), pager = this.$("live-pager"), query = this.$("live-query");
+    var back = this.$("live-prev"), next = this.$("live-next"), info = this.$("live-page");
+    var filters = Array.from(tools.querySelectorAll("button"));
+    if (!listNode.__live) {
+      listNode.__live = { scope: "all", page: 0, open: null, query: "" };
+      if (listNode.__heightMotion) listNode.__heightMotion.kill();
+      listNode.style.removeProperty("height");
+      listNode.style.removeProperty("overflow");
+      Array.from(listNode.children).forEach(function (row) { if (row.__exitMotion) row.__exitMotion.kill(); });
+      listNode.replaceChildren();
+      listNode.__r2oKey = "compact";
+      listNode.classList.add("live-list");
+      query.value = "";
+      tools.hidden = pager.hidden = false;
+    }
+    var state = listNode.__live;
+    if (!tools.__bound) {
+      tools.__bound = true;
+      function change(patch) {
+        if (!listNode.__live) return;
+        Object.assign(listNode.__live, { open: null, page: 0 }, patch);
+        self.renderSearches(self.m);
+      }
+      filters.forEach(function (button) {
+        button.addEventListener("click", function () { change({ scope: button.dataset.live }); });
+      });
+      query.addEventListener("input", function () { change({ query: query.value }); });
+      back.addEventListener("click", function () { change({ page: Math.max(0, listNode.__live.page - 1) }); });
+      next.addEventListener("click", function () { change({ page: listNode.__live.page + 1 }); });
+    }
+    // Сохраняем порядок существующих целей при опросе, новые добавляем в конец.
+    var pool = new Map(items.map(function (s) { return [searchKey(s), s]; }));
+    if (state.open && !pool.has(state.open) && state.inspected) {
+      pool.set(state.open, state.inspected);
+      state.archived = true;
+    } else state.archived = false;
+    var ordered = (state.keys || []).filter(function (key) { return pool.has(key); });
+    var known = new Set(ordered);
+    pool.forEach(function (_, key) { if (!known.has(key)) ordered.push(key); });
+    state.keys = ordered;
+    var view = livePage(ordered.map(function (key) { return pool.get(key); }), state);
+    listNode.classList.toggle("live-multiple", view.pages > 1);
+    state.page = view.page;
+    state.open = view.open;
+    state.inspected = pool.get(state.open);
+    filters.forEach(function (button) {
+      button.setAttribute("aria-pressed", String(button.dataset.live === state.scope));
+      var badge = button.firstElementChild, amount = String(view.counts[button.dataset.live]);
+      if (badge.textContent !== amount) badge.textContent = amount;
+    });
+    var old = new Map(Array.from(listNode.children).map(function (row) { return [row.__key, row]; }));
+    var now = this.serverNow();
+    view.rows.forEach(function (s, i) {
+      var key = searchKey(s), row = old.get(key), group = liveGroup(s);
+      if (!row) {
+        row = el(doc, "li", "live-row");
+        row.__key = key;
+        var button = el(doc, "button", "live-head");
+        button.type = "button";
+        var who = el(doc, "span", "live-who"), status = el(doc, "span", "live-status");
+        row.__host = el(doc, "b");
+        row.__address = el(doc, "small");
+        who.append(row.__host, row.__address);
+        row.__phase = el(doc, "span");
+        row.__track = el(doc, "i");
+        row.__track.setAttribute("aria-hidden", "true");
+        status.append(row.__phase, row.__track);
+        row.__time = el(doc, "span", "live-time");
+        button.append(who, status, row.__time, icon(doc, "chevron"));
+        button.addEventListener("click", function () {
+          state.open = state.open === key ? null : key;
+          state.inspected = null;
+          self.renderSearches(self.m);
+          if (!button.isConnected) query.focus({ preventScroll: true });
+        });
+        row.appendChild(button);
+      }
+      old.delete(key);
+      var opened = state.open === key;
+      var track = trackFor(s.phase);
+      var statusText = group === "queue" ? "Ждёт слота" : group === "done" ?
+        (searchNoBypass(s) ? "Напрямую" : s.outcome === "closed" ? "Не подтверждено" : s.outcome === "partial" ? "Частично" :
+          s.outcome === "saved" ? "Сохранено" : "Завершено") :
+        (track ? track.steps[track.at].label : searchText(s.phase) || "В работе");
+      if (opened && state.archived) statusText = "Из прошлого снимка";
+      var address = [shapeLabel(s.shape, s.transport), s.ip || familyLabel(s.family)].filter(Boolean).join(" · ");
+      var host = targetLabel(s.target);
+      if (row.__host.textContent !== host) row.__host.textContent = host;
+      if (row.__address.textContent !== address) row.__address.textContent = address;
+      if (row.__phase.textContent !== statusText) row.__phase.textContent = statusText;
+      row.__since = parseTime(s.since);
+      row.__finished = searchResultTime(s) || (state.archived && opened && state.lastSeen);
+      row.__resultAt = group === "done" && !opened ? searchResultTime(s) : null;
+      row.__shortResult = searchNoBypass(s);
+      liveClock(row, now);
+      row.dataset.state = group === "done" && ["closed","partial"].includes(s.outcome) ? "warn" : group;
+      row.firstChild.title = host + " · " + address + " · " + searchText(s.phase);
+      row.firstChild.setAttribute("aria-expanded", String(opened));
+      row.__track.style.setProperty("--step", String(group === "done" ? 1 : group === "queue" || !track ? 0 : (track.at + 1) / track.steps.length));
+      if (opened) {
+        if (!row.__detail) {
+          var detail = el(doc, "ul", "live-detail");
+          row.__detail = self.searchRow();
+          detail.appendChild(row.__detail);
+          row.appendChild(detail);
+        }
+        if (!state.archived) {
+          state.lastSeen = now;
+          self.updateSearch(row.__detail, s);
+        }
+      } else if (row.__detail) {
+        row.lastChild.remove();
+        row.__detail = null;
+      }
+      if (listNode.children[i] !== row) listNode.insertBefore(row, listNode.children[i] || null);
+    });
+    old.forEach(function (row) { row.remove(); });
+    if (!view.total) listNode.appendChild(el(doc, "li", "quiet", "Нет подходящих поисков. Измените фильтр или запрос."));
+    back.disabled = view.page === 0;
+    next.disabled = view.page + 1 >= view.pages;
+    var label = view.total ? (view.first + 1) + (view.rows.length > 1 ? "–" + (view.first + view.rows.length) : "") + " из " + view.total : "0 из 0";
+    if (info.textContent !== label) info.textContent = label;
+  };
+
+  function resetLiveList(app, listNode) {
+    if (!listNode.__live) return;
+    listNode.__live = null;
+    listNode.__r2oKey = null;
+    listNode.classList.remove("live-list", "live-multiple");
+    listNode.replaceChildren();
+    app.$("live-tools").hidden = app.$("live-pager").hidden = true;
+  }
+
   App.prototype.renderSearches = function (m) {
     var doc = this.doc, self = this;
     var listNode = this.$("searches");
     if (!m.linked || !m.engine) {
+      resetLiveList(this, listNode);
       section(listNode, "absent:" + m.engine + ":" + m.linked, function () {
         var li = el(doc, "li", "quiet");
         add(li, el(doc, "b", "", "Поиски не измеряются."), m.engine
@@ -3162,6 +3536,16 @@
       var limit = searchNoBypass(s) ? SEARCH_NO_BYPASS_MS : SEARCH_RESULT_MS;
       return !resultAt || now - resultAt < limit;
     }).sort(function (a, b) { return (searchResultTime(b) || 0) - (searchResultTime(a) || 0); });
+    var total = running.length + m.queued.length;
+    var state = listNode.__live;
+    if (total >= LIVE_PAGE || (state && (state.open || (total && (total > 2 || state.query ||
+        state.scope !== "all" || listNode.parentNode.contains(doc.activeElement)))))) {
+      var jobs = running.filter(function (s) { return liveGroup(s) === "active"; })
+        .concat(m.queued, running.filter(function (s) { return liveGroup(s) === "done"; }));
+      this.renderLivePage(listNode, jobs);
+      return;
+    }
+    resetLiveList(this, listNode);
     var empty = !running.length && !m.queued.length;
     var outgoing = empty && listNode.__r2oKey === "live" ? listNode.getBoundingClientRect().height : 0;
     if (empty) {
@@ -3464,6 +3848,7 @@
           box: box, plan: plan, family: name, bindings: own.length, echBindings: ech,
           lastConfirmedAt: lastConfirmedAt, history: 0, lastState: "", lastAt: 0,
           compatibility: Array.from(compatibility), origins: Array.from(origins),
+          targets: own.map(function (bd) { return str(bd.target); }).filter(Boolean),
           repeatedChecks: 0, parameterizedChecks: 0
         };
         plans.push(entry);
@@ -3488,31 +3873,13 @@
 
   function experienceUsageNode(doc, r) {
     var d = (r && r.diagnostics) || {};
-    if (num(d.ranked_searches) === null && num(d.recipe_lookups) === null && num(d.recipe_selected) === null) {
-      return el(doc, "p", "experience-usage", "Контроллер не передаёт счётчики использования истории.");
-    }
-    var ranked = num(d.ranked_searches) || 0;
-    var changed = num(d.changed_first) || 0;
-    var lookups = num(d.recipe_lookups) || 0;
-    var selected = num(d.recipe_selected) || 0;
-    var history = num(r && r.history_records) || 0;
-    var bits = [];
-    if (ranked) {
-      bits.push("история участвовала в выборе плана: " + ranked + ", первый план изменён: " + changed);
-    } else if (history) {
-      bits.push("с начала работы контроллера история ещё не изменила порядок планов");
-    }
-    if (lookups) {
-      bits.push("подборов по параметрам плана: " + lookups + ", выбрано: " + selected);
-    } else if (selected) {
-      bits.push("параметры использованы для проверки: " + selected + " раз");
-    }
-    if (!bits.length) {
-      bits.push(history
-        ? "записи истории есть, но в текущем сеансе они ещё не участвовали в выборе"
-        : "история пока не накапливалась");
-    }
-    return el(doc, "p", "experience-usage", bits.join(" · ") + " (с начала работы контроллера).");
+    var facts = el(doc, "dl", "experience-session");
+    [["Учтена история", d.ranked_searches], ["Изменён первый план", d.changed_first],
+      ["Поиск по параметрам", d.recipe_lookups], ["Параметры выбраны", d.recipe_selected]].forEach(function (item) {
+      if (num(item[1]) !== null) facts.appendChild(add(el(doc, "div"), el(doc, "dt", "", item[0]), el(doc, "dd", "", item[1])));
+    });
+    if (!facts.childElementCount) return experienceReasonNode(doc, "Контроллер не передаёт счётчики использования истории.");
+    return add(el(doc, "div", "experience-usage"), el(doc, "h4", "", "С начала работы контроллера"), facts);
   }
 
   function experienceFamiliesNode(doc, families) {
@@ -3605,210 +3972,150 @@
     return button;
   }
 
-  function experiencePlansNode(doc, summary, app) {
-    var table = experienceTable(doc, "experience-plans",
-      ["c-plan", "c-model", "c-bindings", "c-history", "c-state"],
-      ["План", "Совместимость", "Привязки", "Подтверждения и опыт", "Статус"]);
-    summary.plans.forEach(function (entry) {
-      var plan = entry.plan || {};
-      var planId = str(plan.id);
-      var row = el(doc, "tr");
-      var cell = el(doc, "td", "c-plan");
-      if (entry.box && entry.box.id) {
-        cell.appendChild(experiencePlanButton(doc, planId, entry.box, app));
-      } else {
-        cell.appendChild(el(doc, "code", "experience-id", planId || "План"));
-      }
-      cell.appendChild(el(doc, "small", "", recipeFamilyLabel(entry.family)));
-      row.appendChild(cell);
-
-      var model = el(doc, "td", "c-model");
-      if (str(plan.proto)) model.appendChild(tag(doc, str(plan.proto).toUpperCase(), "mute"));
-      if (entry.compatibility.length) {
-        model.appendChild(el(doc, "small", "", entry.compatibility[0]));
-      } else {
-        model.appendChild(el(doc, "small", "", "Нет активных привязок"));
-      }
-      var contexts = entry.compatibility.slice(1);
-      var modelDetails = modelSummaryText(plan.model);
-      if (modelDetails) contexts.push(modelDetails);
-      if (contexts.length) {
-        var details = el(doc, "details", "plan-diagnostic panel-disclosure");
-        details.dataset.key = "plan-diagnostic:" + entry.box.id + ":" + planId;
-        var body = el(doc, "div", "plan-diagnostic-body");
-        contexts.forEach(function (context) { body.appendChild(el(doc, "small", "", context)); });
-        model.appendChild(add(details, el(doc, "summary", "", "Диагностика плана"), body));
-      }
-      row.appendChild(model);
-
-      var bindings = el(doc, "td", "c-bindings");
-      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
-      if (entry.echBindings) bindings.appendChild(el(doc, "small", "", "ECH: " + entry.echBindings));
-      if (!entry.bindings) bindings.appendChild(el(doc, "small", "", "точная привязка не подтверждена"));
-      row.appendChild(bindings);
-
-      var history = el(doc, "td", "c-history");
-      if (num(plan.successes)) {
-        history.appendChild(el(doc, "b", "", count(plan.successes, "подтверждение", "подтверждения", "подтверждений")));
-      }
-      if (entry.origins.length) history.appendChild(el(doc, "small", "", entry.origins.join(" · ")));
-      if (entry.history) {
-        history.appendChild(el(doc, "small", "", "Повторных успехов в истории: " + entry.repeatedChecks));
-        if (entry.parameterizedChecks) {
-          history.appendChild(el(doc, "small", "", "Свежих записей с параметрами: " + entry.parameterizedChecks));
-        }
-        var info = RECIPE_STATES[entry.lastState] || [entry.lastState, ""];
-        if (entry.lastState) history.appendChild(tag(doc, info[0], info[1]));
-      } else {
-        history.appendChild(el(doc, "small", "", "Нет результатов"));
-      }
-      row.appendChild(history);
-
-      var state = el(doc, "td", "c-state");
-      state.appendChild(tag(doc, plan.enabled === false ? "выключен" : "включён", plan.enabled === false ? "mute" : "ok"));
-      row.appendChild(state);
-      table.append(row);
+  // Одинаковая структура строк во всех трёх представлениях. Подробности
+  // остаются доступны с клавиатуры и не занимают место в сводке.
+  function experienceList(doc, type) {
+    return el(doc, "div", "experience-list experience-" + type);
+  }
+  function experienceItem(doc, group, options) {
+    var row = el(doc, "details", "experience-item panel-disclosure");
+    row.dataset.key = "experience:" + options.key;
+    row.dataset.plan = options.id;
+    row.dataset.units = String(options.units ?? 1);
+    var heading = el(doc, "summary", "experience-row");
+    var name = el(doc, "span", "experience-name");
+    add(name, el(doc, "b", "", options.id || "Без плана"), el(doc, "small", "", options.subtitle));
+    add(heading, catalogGlyph(doc, "experience-icon", options.icon), name);
+    options.values.forEach(function (item) {
+      var field = el(doc, "span", "experience-value");
+      add(field, el(doc, "small", "", item[0]), el(doc, "b", "", item[1]));
+      if (item[2]) field.title = item[2];
+      heading.appendChild(field);
     });
-    return table.wrap;
+    var badge = tag(doc, options.status[0], options.status[1]);
+    heading.appendChild(badge);
+    var body = el(doc, "div", "experience-more");
+    var fields = el(doc, "dl", "experience-facts");
+    options.facts.forEach(function (pair) {
+      if (!pair || pair[1] == null || pair[1] === "") return;
+      var value = el(doc, "dd");
+      add(value, String(pair[1]));
+      fields.appendChild(add(el(doc, "div"), el(doc, "dt", "", pair[0]), value));
+    });
+    body.appendChild(fields);
+    if (options.box && options.box.id) {
+      var button = experiencePlanButton(doc, options.id, options.box, options.app);
+      button.textContent = "Открыть коробку · " + options.box.id;
+      button.appendChild(catalogGlyph(doc, "experience-arrow", "i-arrow"));
+      body.appendChild(button);
+    }
+    add(row, heading, body);
+    group.appendChild(row);
+  }
+  function experiencePlansNode(doc, summary, app) {
+    var group = experienceList(doc, "plans");
+    summary.plans.forEach(function (entry) {
+      var plan = entry.plan || {}, id = str(plan.id);
+      var family = recipeFamilyLabel(entry.family), proto = str(plan.proto).toUpperCase();
+      if (proto && family.toUpperCase().includes(proto)) proto = "";
+      var status = RECIPE_STATES[entry.lastState];
+      experienceItem(doc, group, {
+        app: app, box: entry.box, id: id, icon: "i-boxes", key: "plan:" + entry.box.id + ":" + id,
+        subtitle: [proto, family].filter(Boolean).join(" · "),
+        values: [["Привязки", entry.bindings], ["Подтверждения", num(plan.successes) ?? "—"]],
+        status: plan.enabled === false ? ["Выключен", "mute"] : ["Включён", "ok"],
+        facts: [
+          ["Совместимость", entry.compatibility.join(" / ") || "Нет активных привязок"],
+          ["Параметры", modelSummaryText(plan.model)],
+          ["Источники", entry.origins.join(" · ")],
+          ["Привязки ECH", entry.echBindings],
+          ["Последний исход", status ? status[0] : entry.lastState || "История пуста"],
+          ["Повторные успехи", entry.repeatedChecks],
+          ["Свежие записи с параметрами", entry.parameterizedChecks],
+          ["Последнее подтверждение привязки", entry.lastConfirmedAt ? localTime(entry.lastConfirmedAt) : ""]
+        ]
+      });
+    });
+    return group;
   }
 
   function experienceHistoryNode(doc, history, rows, app, m) {
-    var recipes = {};
-    rows.forEach(function (row) { if (str(row.id)) recipes[str(row.id)] = row; });
-    var owners = {};
-    var planModels = {};
+    var group = experienceList(doc, "history");
+    var recipes = new Map(), owners = new Map(), models = new Map();
+    rows.forEach(function (r) { if (str(r.id)) recipes.set(str(r.id), r); });
     list(m && m.boxes).forEach(function (box) {
       list(box && box.plans).forEach(function (plan) {
-        var id = str(plan && plan.id);
+        var id = str(plan.id);
         if (!id) return;
-        owners[id] = box;
-        planModels[id] = plan.model;
+        owners.set(id, owners.has(id) ? null : box);
+        models.set(id, plan.model);
       });
     });
-    var table = experienceTable(doc, "experience-history",
-      ["c-plan", "c-result", "c-scope", "c-when", "c-state"],
-      ["План", "Результат", "Область", "Когда", "Состояние"]);
-    history.forEach(function (row) {
-      var planId = str(row.plan_id);
-      var planCell = el(doc, "td", "c-plan");
-      if (planId && owners[planId]) {
-        planCell.appendChild(experiencePlanButton(doc, planId, owners[planId], app));
-        planCell.appendChild(el(doc, "small", "", recipeFamilyLabel(row.family)));
-      } else if (planId) {
-        planCell.appendChild(el(doc, "b", "", recipeFamilyLabel(row.family)));
-        planCell.appendChild(el(doc, "code", "experience-id", planId));
-      } else {
-        planCell.appendChild(el(doc, "b", "", "план отсутствует"));
-        planCell.appendChild(el(doc, "code", "experience-id", str(row.plan_hash) || "—"));
-      }
-      if (str(row.family_source) === "tag") planCell.appendChild(tag(doc, "по тегу", "warn"));
-      else if (!str(row.family_source) && !str(row.family)) planCell.appendChild(tag(doc, "нет тега", "mute"));
-      var model = row.model || planModels[planId];
-      var modelText = modelSummaryText(model);
-      if (modelText) planCell.appendChild(el(doc, "small", "", modelText));
-      rowNodePlanFacts(planCell, row, doc);
-      table.append(planCellRow(row, planCell, recipes, app, doc));
-    });
-    return table.wrap;
-  }
-
-  function rowNodePlanFacts(cell, row, doc) {
-    if (num(row.bindings)) cell.appendChild(el(doc, "small", "", count(row.bindings, "привязка", "привязки", "привязок")));
-    if (row.program_match === false) cell.appendChild(tag(doc, "текст изменён", "warn"));
-    if (row.plan_enabled === false) cell.appendChild(tag(doc, "выключен", "mute"));
-  }
-
-  function planCellRow(row, planCell, recipes, app, doc) {
-    var tr = el(doc, "tr");
-    tr.appendChild(planCell);
-
-    var result = el(doc, "td", "c-result");
-    var successes = num(row.successes) || 0;
-    result.appendChild(el(doc, "b", "", count(successes, "успех", "успеха", "успехов")));
-    if (num(row.average_ms) !== null) {
-      result.appendChild(el(doc, "small", "", (num(row.average_ms) || 0) + " мс · " + (num(row.average_probes) || 0) + " проб"));
-    }
-    var recipeId = str(row.recipe);
-    if (recipeId) {
-      result.appendChild(el(doc, "code", "experience-id", recipeId.length > 16 ? recipeId.slice(0, 16) + "…" : recipeId));
-      if (recipes[recipeId]) result.appendChild(el(doc, "small", "", recipeDescription(recipes[recipeId])));
-    }
-    tr.appendChild(result);
-
-    var scope = row.scope || {};
-    var area = el(doc, "td", "c-scope");
-    add(area, tag(doc, shapeLabel(scope.shape, 6)), tag(doc, familyLabel(scope.family)));
-    if (num(scope.port) !== null) area.appendChild(tag(doc, "порт " + scope.port));
-    if (scope.profile === 1 || scope.profile === 2) area.appendChild(tag(doc, scope.profile === 2 ? "TCP TS" : "TCP без TS"));
-    var route = el(doc, "small", "", "маршрут " + (str(scope.route).slice(0, 10) || "не указан") +
-      (str(scope.route).length > 10 ? "…" : ""));
-    route.title = str(scope.route) || "маршрут не передан";
-    area.appendChild(route);
-    tr.appendChild(area);
-
-    var at = num(row.confirmed_at);
-    var when = el(doc, "td", "c-when", at ? ago(app.serverNow() - at * 1000) : "—");
-    if (at) {
-      when.title = localTime(at * 1000);
-      when.appendChild(el(doc, "small", "", localTime(at * 1000)));
-    }
-    tr.appendChild(when);
-
-    var info = RECIPE_STATES[str(row.state)] || [str(row.state) || "состояние не указано", ""];
-    var state = el(doc, "td", "c-state");
-    state.appendChild(tag(doc, info[0], info[1]));
-    if (row.recipe_vetoed) state.appendChild(tag(doc, "параметры отклонены", "bad"));
-    var rejectAt = num(row.last_reject_at);
-    if (rejectAt && (!at || rejectAt > at)) {
-      var rejection = tag(doc, "есть отказ", "warn");
-      rejection.title = "Отказ " + localTime(rejectAt * 1000) + " для одной из целей; другие цели не блокируются.";
-      state.appendChild(rejection);
-    }
-    tr.appendChild(state);
-    return tr;
+    var duplicates = new Map();
+    history.slice().sort(function (a, b) { return (num(b.confirmed_at) || 0) - (num(a.confirmed_at) || 0); })
+      .forEach(function (row) {
+        var id = str(row.plan_id), hash = str(row.plan_hash), scope = row.scope || {};
+        var context = [shapeLabel(scope.shape, 6), familyLabel(scope.family)];
+        if (num(scope.port) !== null) context.push("порт " + scope.port);
+        if (scope.profile === 1 || scope.profile === 2) context.push(scope.profile === 2 ? "TCP TS" : "TCP без TS");
+        var at = num(row.confirmed_at), rejection = num(row.last_reject_at);
+        var state = str(row.state), info = RECIPE_STATES[state] || [state || "Нет данных", "mute"];
+        var shortState = { confirmed: "Подтверждён", rejected: "Отказ", stale: "Срок истёк", disabled: "Выключен",
+          plan_missing: "Не найден", plan_changed: "Изменён", vetoed: "Отклонён" }[state];
+        var flags = [];
+        if (row.family_source === "tag") flags.push("семейство по тегу");
+        else if (!row.family_source && !row.family) flags.push("нет тега");
+        if (row.program_match === false) flags.push("текст изменён");
+        if (row.plan_enabled === false) flags.push("план выключен");
+        if (row.recipe_vetoed) flags.push("параметры отклонены");
+        var newer = rejection && (!at || rejection > at);
+        var recipe = recipes.get(str(row.recipe));
+        var key = JSON.stringify([id, hash, row.recipe, scope, at]);
+        var index = duplicates.get(key) || 0;
+        duplicates.set(key, index + 1);
+        experienceItem(doc, group, {
+          app: app, box: owners.get(id), id: id || hash, icon: "i-timer", key: "history:" + key + ":" + index,
+          subtitle: (id ? recipeFamilyLabel(row.family) : "План отсутствует") +
+            (num(row.average_ms) !== null ? " · " + row.average_ms + " мс" : ""),
+          values: [["Успешно", num(row.successes) ?? "—"], ["Подтверждено", at ? ago(app.serverNow() - at * 1000) : "—", at && localTime(at * 1000)]],
+          status: newer ? ["Есть отказ", "warn"] : row.recipe_vetoed ? ["Параметры отклонены", "bad"] : [shortState || info[0], info[1]],
+          facts: [
+            ["Состояние", info[0]], ["Область", context.filter(Boolean).join(" · ")],
+            ["Маршрут", str(scope.route) || "Не указан"], ["Привязки", num(row.bindings)],
+            ["В среднем за проверку", num(row.average_probes) === null ? "" : count(row.average_probes, "проба", "пробы", "проб")],
+            ["Модель", modelSummaryText(row.model || models.get(id))], ["Запись", str(row.recipe)],
+            ["Параметры", recipe && recipeDescription(recipe)], ["Подтверждение", at ? localTime(at * 1000) : ""],
+            ["Отказ для одной из целей", rejection ? localTime(rejection * 1000) : ""], ["Уточнения", flags.join(" · ")]
+          ]
+        });
+      });
+    return group;
   }
 
   function experienceBindingsNode(doc, summary, app, withoutPlan) {
+    var group = experienceList(doc, "bindings");
     var plans = summary.plans.filter(function (entry) { return entry.bindings > 0; });
-    if (!plans.length) {
-      return experienceReasonNode(doc, withoutPlan
-        ? count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") + " не связаны с текущим планом каталога."
-        : "Сохранённые планы не имеют активных привязок.");
-    }
     plans.sort(function (a, b) { return (b.lastConfirmedAt || 0) - (a.lastConfirmedAt || 0); });
-    var table = experienceTable(doc, "experience-bindings",
-      ["c-plan", "c-bindings", "c-ech", "c-confirmed"],
-      ["План", "Привязки", "ECH", "Последнее подтверждение"]);
     plans.forEach(function (entry) {
-      var tr = el(doc, "tr");
-      var plan = el(doc, "td", "c-plan");
-      var planId = str(entry.plan && entry.plan.id);
-      if (entry.box && entry.box.id) plan.appendChild(experiencePlanButton(doc, planId, entry.box, app));
-      else plan.appendChild(el(doc, "code", "experience-id", planId || "План"));
-      plan.appendChild(el(doc, "small", "", recipeFamilyLabel(entry.family)));
-      tr.appendChild(plan);
-
-      var bindings = el(doc, "td", "c-bindings");
-      bindings.appendChild(el(doc, "b", "", String(entry.bindings)));
-      tr.appendChild(bindings);
-
-      var ech = el(doc, "td", "c-ech", entry.echBindings ? String(entry.echBindings) : "—");
-      tr.appendChild(ech);
-
-      var at = num(entry.lastConfirmedAt);
-      var when = el(doc, "td", "c-confirmed", at ? ago(app.serverNow() - at) : "время не передано");
-      if (at) when.title = localTime(at);
-      tr.appendChild(when);
-      table.append(tr);
+      var id = str(entry.plan.id), at = num(entry.lastConfirmedAt);
+      experienceItem(doc, group, {
+        app: app, box: entry.box, id: id, icon: "i-manager", units: entry.bindings, key: "bindings:" + entry.box.id + ":" + id,
+        subtitle: recipeFamilyLabel(entry.family), values: [["Привязки", entry.bindings], ["Из них ECH", entry.echBindings]],
+        status: at ? [ago(app.serverNow() - at), "live"] : ["Нет даты", "mute"],
+        facts: [
+          ["Последнее подтверждение", at ? localTime(at) : "Нет даты"],
+          ["Совместимость", entry.compatibility.join(" / ")], ["Источники", entry.origins.join(" · ")],
+          ["Цели", entry.targets.join(" · ")]
+        ]
+      });
     });
     var wrap = el(doc, "div");
-    wrap.appendChild(table.wrap);
-    wrap.appendChild(el(doc, "p", "experience-reason",
-      "Точный адрес, порт, протокол и профиль можно посмотреть в карточке коробки."));
+    if (plans.length) {
+      add(wrap, el(doc, "p", "experience-reason", "По планам, от последнего подтверждения к более ранним."), group);
+    }
     if (withoutPlan) {
-      wrap.appendChild(el(doc, "p", "experience-reason",
-        count(withoutPlan, "активная привязка", "активные привязки", "активных привязок") +
-        " не связаны с текущим планом каталога."));
+      wrap.appendChild(experienceReasonNode(doc, "Без текущего плана в каталоге · " +
+        count(withoutPlan, "привязка", "привязки", "привязок")));
     }
     return wrap;
   }
@@ -4144,7 +4451,10 @@
       var limit = rows[i].__shortResult ? SEARCH_NO_BYPASS_MS : SEARCH_RESULT_MS;
       if (!rows[i].__leaving && rows[i].__resultAt && !rows[i].__hover && !rows[i].__focus && !rows[i].__pinned &&
           now - rows[i].__resultAt >= limit) expired = true;
-      if (rows[i].__parts) this.updateClock(rows[i]);
+      if (rows[i].__time) {
+        liveClock(rows[i], now);
+        if (rows[i].__detail && !rows[i].__finished) this.updateClock(rows[i].__detail);
+      } else if (rows[i].__parts) this.updateClock(rows[i]);
       else if (rows[i].__r2oKey === "queue") this.updateQueue(rows[i], this.m ? this.m.queued : []);
     }
     if (expired && this.m) this.renderSearches(this.m);
@@ -4161,17 +4471,40 @@
   };
 
   App.prototype.boxMatches = function (box, index) {
-    return this.matches(box.id) || this.matches("Коробка " + (index + 1));
+    var self = this;
+    return this.matches(box.id) || this.matches("Коробка " + (index + 1)) ||
+      list(box.plans).some(function (p) { return self.matches(p.id); });
   };
 
   App.prototype.bindingMatches = function (binding) {
     return this.matches(binding.target) || this.matches(targetLabel(binding.target));
   };
 
+  App.prototype.selectCatalog = function (view, quiet) {
+    var bar = this.$("context-bar"), experience = this.$("discovery-recipes");
+    this.catalogView = view;
+    bar.querySelectorAll("[data-catalog-jump]").forEach(function (item) {
+      if (item.dataset.catalogJump === view) item.setAttribute("aria-current", "location");
+      else item.removeAttribute("aria-current");
+    });
+    this.$("catalog-families").hidden = view !== "all" && view !== "families";
+    this.$("catalog-boxes").hidden = view !== "all" && view !== "boxes";
+    experience.hidden = view !== "all" && view !== "experience";
+    if (view === "experience") experience.open = true;
+    this.renderCatalog(false);
+    this.renderRecipes(this.m);
+    if (quiet) return;
+    var title = this.$({ all: "context-bar", families: "families-title", boxes: "boxes-list-title", experience: "recipes-heading" }[view]);
+    if (title !== bar) title.focus({ preventScroll: true });
+    if (bar.getBoundingClientRect().top < this.$("mast").getBoundingClientRect().bottom + 10 || this.win.scrollY > 160) {
+      bar.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+    }
+  };
+
   App.prototype.renderCatalog = function (force) {
     var m = this.m;
     if (!m) return;
-    var key = JSON.stringify([this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
+    var key = JSON.stringify([this.catalogView, this.filter, m.linked, m.k.catalog_at, m.groups, m.boxes, this.status.snapshot.catalog_available]);
     if (!force && key === this.catalogKey) return;
     this.catalogKey = key;
     var self = this;
@@ -4213,7 +4546,7 @@
       if (node && node.textContent !== value) node.textContent = value;
     });
     var c = this.$("filter-count");
-    c.textContent = this.filter
+    c.textContent = this.filter && this.catalogView !== "experience"
       ? "Найдено: " + count(familyMatches.size, "семейство", "семейства", "семейств") +
         " · " + count(boxes, "коробка", "коробки", "коробок") + " · " + count(bindingMatches, "привязка", "привязки", "привязок")
       : "";
@@ -4223,7 +4556,7 @@
 
   App.prototype.familyMatches = function (g) {
     var self = this;
-    return this.matches(g.suffix) || list(g.evidence).some(function (e) { return self.matches(e); });
+    return this.matches(g.suffix) || this.matches(g.plan_id) || list(g.evidence).some(function (e) { return self.matches(e); });
   };
 
   App.prototype.renderFamilies = function (m, available) {
@@ -4395,6 +4728,7 @@
     if (this.screen !== "boxes") {
       this.showScreen("boxes", { instant: true });
     }
+    if (this.catalogView && this.catalogView !== "all") this.selectCatalog("boxes", true);
     var find = function () {
       var cards = doc.querySelectorAll("#boxes-body .box-card");
       for (var i = 0; i < cards.length; i++) if (cards[i].getAttribute("data-key") === "box:" + id) return cards[i];
@@ -4476,14 +4810,10 @@
     var doc = this.doc, bar = this.$("experience-tabs");
     if (!bar) return;
     var tabs = Array.from(bar.querySelectorAll("[role=tab]"));
-    var content = this.$("experience-content");
     var transition;
     function select(tab) {
       if (tab.getAttribute("aria-selected") === "true") return;
-      var start = content.getBoundingClientRect().height;
       if (transition) transition.kill();
-      content.style.removeProperty("height");
-      content.style.removeProperty("overflow");
       var pane;
       tabs.forEach(function (item) {
         var selected = item === tab;
@@ -4497,10 +4827,7 @@
       });
       bar.style.setProperty("--experience-tab", tabs.indexOf(tab));
       if (Motion.on()) {
-        var end = content.getBoundingClientRect().height;
-        transition = Motion.track(Motion.g.timeline({ defaults: { duration: .26, ease: "power2.out" } }));
-        if (Math.abs(end - start) > 1) transition.fromTo(content, { height: start, overflow: "clip" },
-          { height: end, clearProps: "height,overflow" }, 0);
+        transition = Motion.track(Motion.g.timeline({ defaults: { duration: .18, ease: "power2.out" } }));
         transition.fromTo(pane, { opacity: .7, y: 5 },
           { opacity: 1, y: 0, clearProps: "opacity,transform" }, 0);
       }
@@ -4528,15 +4855,21 @@
   App.prototype.renderRecipes = function (m) {
     var doc = this.doc, self = this;
     var root = this.$("discovery-recipes");
-    if (!root || !root.open) return;
+    if (!root) return;
     var r = m && m.k ? m.k.recipes : null;
+    var brief = this.$("experience-preview");
+    var total = num(r && r.history_records) ?? list(r && r.history).length;
+    var label = m && m.linked && !this.failed && r && r.schema === 2 && !["disabled", "unavailable"].includes(r.state)
+      ? count(total, "запись", "записи", "записей") + " в истории" : "";
+    if (brief && brief.textContent !== label) brief.textContent = label;
+    if (!root.open || root.hidden) return;
     var rows = list(r && r.rows);
     var history = list(r && r.history);
     var declared = str(r && r.state);
     var families = list(r && r.families);
     var summaryData = discoveryPlanSummary(m, history);
     var state;
-    if (!m || !m.linked) state = "unavailable";
+    if (!m || !m.linked || this.failed) state = "unavailable";
     else if (!r || typeof r !== "object") state = "incompatible";
     else if (num(r.schema) !== 2) state = "incompatible";
     else if (declared === "disabled" || declared === "unavailable") state = declared;
@@ -4560,6 +4893,8 @@
     summary.hidden = !message;
     if (summary.textContent !== message) summary.textContent = message;
     listNode.hidden = Boolean(message);
+    var familyNode = this.$("experience-families");
+    familyNode.hidden = Boolean(message) || !families.length;
     this.renderRecipeDiagnostics(m, r, state);
     if (message) return;
 
@@ -4567,19 +4902,28 @@
     var minute = Math.floor(this.serverNow() / 60000);
     var planKey = summaryData.plans.map(function (entry) {
       return [entry.box.id, entry.plan, entry.family, entry.bindings, entry.echBindings,
-        entry.lastConfirmedAt, entry.history, entry.lastState, entry.compatibility, entry.origins,
+        entry.lastConfirmedAt, entry.history, entry.lastState, entry.compatibility, entry.origins, entry.targets,
         entry.repeatedChecks, entry.parameterizedChecks];
     });
+    var panesChanged = false;
     function pane(name, total, key, build) {
       var value = self.$("experience-count-" + name);
-      if (value.textContent !== String(total)) value.textContent = String(total);
-      section(self.$("experience-panel-" + name), JSON.stringify(key), build);
+      value.dataset.total = String(total);
+      if (!self.filter && value.textContent !== String(total)) value.textContent = String(total);
+      if (section(self.$("experience-panel-" + name), JSON.stringify(key), build)) panesChanged = true;
     }
     function empty(text) { return el(doc, "p", "empty", text); }
 
-    pane("plans", savedPlans, [planKey, families], function () {
-      var plans = savedPlans ? experiencePlansNode(doc, summaryData, self) : empty("Сохранённых планов пока нет.");
-      return [plans, experienceFamiliesNode(doc, families)];
+    if (!familyNode.hidden) section(familyNode, JSON.stringify(families), function () {
+      var details = el(doc, "details", "experience-families panel-disclosure");
+      details.dataset.key = "experience-families";
+      var heading = el(doc, "summary");
+      add(heading, catalogGlyph(doc, "experience-icon", "i-families"),
+        el(doc, "b", "", "Статистика по семействам планов"), el(doc, "small", "", families.length));
+      return [add(details, heading, experienceFamiliesNode(doc, families))];
+    });
+    pane("plans", savedPlans, planKey, function () {
+      return [savedPlans ? experiencePlansNode(doc, summaryData, self) : empty("Сохранённых планов пока нет.")];
     });
     pane("history", historyTotal, [history, historyTotal, rows, planKey,
       d.ranked_searches, d.changed_first, d.recipe_lookups, d.recipe_selected, minute], function () {
@@ -4593,13 +4937,38 @@
       } else {
         content.push(empty("История результатов пока пуста."));
       }
-      if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.push(experienceUsageNode(doc, r));
+      if (historyTotal || num(d.ranked_searches) || num(d.recipe_lookups)) content.unshift(experienceUsageNode(doc, r));
       return content;
     });
     pane("bindings", bindings, [bindings, planKey, minute], function () {
       return [bindings ? experienceBindingsNode(doc, summaryData, self, bindingsWithoutPlan)
         : empty("Подтверждённых привязок пока нет.")];
     });
+    if (this.experienceFilterKey !== this.filter || panesChanged) {
+      this.experienceFilterKey = this.filter;
+      var matching = new Set();
+      summaryData.plans.forEach(function (entry) {
+        if (self.filter && (self.matches(entry.box.id) || entry.targets.some(function (target) { return self.matches(target); }))) {
+          matching.add(str(entry.plan.id));
+        }
+      });
+      listNode.querySelectorAll(".experience-list").forEach(function (group) {
+        var visible = 0;
+        group.querySelectorAll(".experience-item").forEach(function (item) {
+          item.hidden = !!self.filter && !matching.has(item.dataset.plan) && !self.matches(item.textContent);
+          if (!item.hidden) visible += Number(item.dataset.units);
+        });
+        var panel = group.closest("[role=tabpanel]");
+        var badge = doc.getElementById(panel.getAttribute("aria-labelledby")).querySelector("strong");
+        badge.textContent = self.filter ? visible + " / " + badge.dataset.total : badge.dataset.total;
+        var none = group.querySelector(".experience-none");
+        if (!none && !visible) {
+          none = el(doc, "p", "experience-none empty", "По этому запросу ничего не найдено.");
+          group.appendChild(none);
+        }
+        if (none) none.hidden = !!visible;
+      });
+    }
   };
 
   App.prototype.renderRecipeDiagnostics = function (m, r, state) {
@@ -4778,10 +5147,11 @@
     if (facts.recheck) meta.appendChild(tag(doc, "перепроверяется: " + facts.recheck, "live"));
     if (facts.off) meta.appendChild(tag(doc, "выключено: " + facts.off, "mute"));
     var updated = parseTime(b.updated);
-    if (updated) meta.appendChild(el(doc, "span", "box-when", "обновлена " + ago(this.serverNow() - updated)));
+    if (updated) meta.appendChild(el(doc, "span", "box-when", ago(this.serverNow() - updated)));
 
     var countBox = el(doc, "div", "box-count");
-    add(countBox, el(doc, "strong", "", String(total)), el(doc, "span", "", plural(total, "цель", "цели", "целей") + " · " + count(nPlans, "план", "плана", "планов")));
+    add(countBox, el(doc, "strong", "", count(total, "цель", "цели", "целей")),
+      el(doc, "span", "", count(nPlans, "план", "плана", "планов")));
     var chevron = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, "box-chevron");
     chevron.appendChild(svgEl(doc, "path", { d: "m7 10 5 5 5-5" }));
     add(summary, glyph, main, meta, countBox, chevron);
@@ -5036,46 +5406,46 @@
     });
   };
 
+  function telegramIcon(doc, name) {
+    var svg = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+    svg.appendChild(svgEl(doc, "use", { href: "#i-" + name }));
+    return svg;
+  }
+
   function proxyScene(doc) {
     var root = el(doc, "div", "tg-proxy");
     var hero = el(doc, "section", "tg-hero");
-    var orb = el(doc, "div", "tg-orb");
-    orb.setAttribute("aria-hidden", "true");
-    orb.append(el(doc, "span", "tg-orb-ring"), el(doc, "span", "tg-orb-core"));
+    var intro = el(doc, "div", "tg-intro");
+    var mark = el(doc, "span", "tg-service-icon");
+    mark.appendChild(icon(doc, "send"));
     var copy = el(doc, "div", "tg-hero-copy");
     var titleRow = el(doc, "div", "tg-title-row");
-    titleRow.append(el(doc, "h3", "tg-title", "Локальный прокси"));
     var badge = el(doc, "span", "tg-status", "Остановлен");
     badge.setAttribute("data-tg-state-badge", "");
-    badge.setAttribute("data-tone", "idle");
-    titleRow.appendChild(badge);
-    var note = el(doc, "p", "tg-note", "Прокси выключен. Служба не запущена.");
+    badge.setAttribute("role", "status");
+    titleRow.append(el(doc, "h3", "tg-title", "Локальный прокси"), badge);
+    var note = el(doc, "p", "tg-note");
     note.setAttribute("data-tg-state-note", "");
-    var meta = el(doc, "div", "tg-meta");
-    var portChip = el(doc, "span", "tg-chip");
-    portChip.append(el(doc, "span", "", "Порт перехвата"), el(doc, "b", "", "1443"));
-    portChip.lastChild.setAttribute("data-tg-port", "");
-    var modeChip = el(doc, "span", "tg-chip");
-    modeChip.append(el(doc, "span", "", "Режим"), el(doc, "b", "", "MTProto → WS / HTTP/2"));
-    var routeChip = el(doc, "span", "tg-chip");
-    routeChip.append(el(doc, "span", "", "Маршрут"), el(doc, "b", "", "—"));
-    routeChip.lastChild.setAttribute("data-tg-route", "");
-    meta.append(portChip, modeChip, routeChip);
-    copy.append(titleRow, note, meta);
-    var actions = el(doc, "div", "tg-actions");
-    actions.setAttribute("data-tg-actions", "");
-    hero.append(orb, copy, actions);
+    copy.append(titleRow, note);
+    intro.append(mark, copy);
 
     var modes = el(doc, "section", "tg-modes");
     modes.setAttribute("aria-label", "Входы Telegram-прокси");
     [["transparent", "Прозрачный режим", "Клиенты в сети роутера"],
-      ["mtproto", "MTProto по ссылке или QR", "Подключение из Telegram"]].forEach(function (entry) {
+      ["mtproto", "MTProto", "По ссылке или QR-коду"]].forEach(function (entry) {
       var row = el(doc, "div", "tg-mode");
       var label = el(doc, "label", "tg-mode-label");
       var details = el(doc, "span", "tg-mode-copy");
       var status = el(doc, "span", "tg-mode-status", entry[2]);
       status.setAttribute("data-tg-mode-status-" + entry[0], "");
       details.append(el(doc, "strong", "", entry[1]), status);
+      if (entry[0] === "transparent") {
+        var port = el(doc, "span", "tg-mode-port", " · порт ");
+        var number = el(doc, "b");
+        number.setAttribute("data-tg-port", "");
+        port.appendChild(number);
+        status.appendChild(port);
+      }
       var checkbox = el(doc, "input", "tg-mode-switch");
       checkbox.type = "checkbox";
       checkbox.setAttribute("role", "switch");
@@ -5091,6 +5461,7 @@
     });
 
     var settings = el(doc, "section", "tg-settings");
+    settings.appendChild(el(doc, "h3", "", "Настройки Cloudflare"));
     [["workers", "CF Workers", "boxes"], ["proxy", "CF Proxy", "reapply"]].forEach(function (item) {
       var card = el(doc, "article", "tg-setting-card");
       var mark = el(doc, "span", "tg-setting-mark");
@@ -5106,24 +5477,36 @@
 
     var stats = el(doc, "section", "tg-stats");
     [
-      ["Сессии сейчас", "data-tg-active-count"],
-      ["Подключения", "data-tg-accepted-count"],
-      ["MTProto успешно", "data-tg-confirmed-count"],
-      ["Ошибки", "data-tg-failure-count"],
-      ["Трафик ↑ / ↓", "data-tg-traffic"],
-      ["Задержка p50 / p95", "data-tg-latency"]
-    ].forEach(function (item, index) {
+      ["Сессии", "data-tg-active-count", "datapath"],
+      ["Подключения", "data-tg-accepted-count", "manager"],
+      ["Ответы MTProto", "data-tg-confirmed-count", "verified"],
+      ["Ошибки", "data-tg-failure-count", "reject"],
+      ["Трафик ↑ / ↓", "data-tg-traffic", "probes"],
+      ["Задержка p50 / p95", "data-tg-latency", "timer"]
+    ].forEach(function (item) {
       var card = el(doc, "div", "tg-stat");
-      card.style.setProperty("--tg-delay", (index * 25) + "ms");
       var value = el(doc, "b", "tg-stat-value", "—");
       value.setAttribute(item[1], "");
-      card.append(el(doc, "span", "tg-stat-label", item[0]), value);
+      var label = el(doc, "span", "tg-stat-label", item[0]);
+      label.prepend(telegramIcon(doc, item[2]));
+      card.append(label, value);
       stats.appendChild(card);
     });
 
     var flowCard = el(doc, "section", "tg-flow-card");
     var flowHead = el(doc, "div", "tg-flow-head");
-    flowHead.appendChild(el(doc, "h4", "", "Карта маршрутов"));
+    flowHead.appendChild(el(doc, "h3", "", "Маршруты"));
+    var views = el(doc, "div", "tg-views");
+    views.setAttribute("role", "group");
+    views.setAttribute("aria-label", "Вид маршрутов");
+    var pause = el(doc, "button", "tg-pause");
+    pause.type = "button";
+    pause.setAttribute("aria-label", "Анимация карты");
+    var pauseIcon = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+    var glyph = svgEl(doc, "path", {});
+    pauseIcon.appendChild(glyph);
+    pause.appendChild(pauseIcon);
+    flowHead.append(views, pause);
     var flowStage = el(doc, "div", "tg-flow-stage");
     var canvas = el(doc, "canvas", "tg-flow-canvas");
     canvas.width = 960;
@@ -5137,13 +5520,16 @@
     flowDetails.hidden = true;
     var flowSessions = el(doc, "ul", "tg-flow-sessions");
     flowDetails.append(el(doc, "summary", "", "Подробности соединений"), flowSessions);
-    flowCard.append(flowHead, flowStage, flowCaption, flowDetails);
+    var footer = el(doc, "div", "tg-flow-footer");
+    var route = el(doc, "span", "tg-transport");
+    route.setAttribute("data-tg-route", "");
+    footer.append(flowCaption, flowDetails);
 
     var routes = el(doc, "section", "tg-routes");
-    var routesHead = el(doc, "div", "tg-routes-head");
-    routesHead.append(el(doc, "h4", "", "Сводка маршрутов"));
-    routesHead.append(el(doc, "span", "", "Direct WSS · Worker · Cloudflare · TCP"));
-    routes.appendChild(routesHead);
+    routes.setAttribute("aria-label", "Сводка маршрутов");
+    var routeHead = el(doc, "div", "tg-routes-head");
+    routeHead.append(route, el(doc, "span", "tg-protocol", "MTProto → WS / HTTP/2"));
+    routes.appendChild(routeHead);
     var routeGrid = el(doc, "div", "tg-route-grid");
     [
       ["direct_wss", "Прямой WSS"],
@@ -5154,7 +5540,6 @@
       var card = el(doc, "article", "tg-route");
       card.setAttribute("data-tg-route-index", String(index));
       card.setAttribute("data-state", "idle");
-      card.style.setProperty("--tg-delay", (110 + index * 30) + "ms");
       var head = el(doc, "div", "tg-route-head");
       head.append(el(doc, "span", "tg-route-dot"), el(doc, "strong", "", item[1]));
       var status = el(doc, "span", "tg-route-status", "резерв");
@@ -5166,13 +5551,46 @@
       var confirmed = el(doc, "span", "", "ответов: 0");
       confirmed.setAttribute("data-tg-route-confirmed", "");
       foot.append(count, confirmed);
-      card.append(head, foot, el(doc, "span", "tg-route-bar"));
+      card.append(head, foot);
       routeGrid.appendChild(card);
     });
     routes.appendChild(routeGrid);
+    flowStage.id = "tg-map";
+    routes.id = "tg-summary";
+    routes.hidden = true;
+    var paused = false;
+    function setPaused(next) {
+      paused = next;
+      pause.setAttribute("aria-pressed", String(!paused));
+      pause.title = paused ? "Возобновить анимацию" : "Приостановить анимацию";
+      glyph.setAttribute("d", paused ? ICONS.play : "M8 5v14M16 5v14");
+      if (root.__flow) root.__flow.setPaused(paused);
+    }
+    setPaused(false);
+    pause.addEventListener("click", function () { setPaused(!paused); });
+    [[flowStage, "Схема"], [routes, "Сводка"]].forEach(function (item, index) {
+      var button = el(doc, "button", "", item[1]);
+      button.type = "button";
+      button.setAttribute("aria-controls", item[0].id);
+      button.setAttribute("aria-pressed", String(!index));
+      button.addEventListener("click", function () {
+        if (!item[0].hidden) return;
+        flowStage.hidden = pause.hidden = index === 1;
+        routes.hidden = !flowStage.hidden;
+        Array.from(views.children).forEach(function (tab) {
+          tab.setAttribute("aria-pressed", String(tab === button));
+        });
+        if (root.__flow && !flowStage.hidden) root.__flow.attach();
+      });
+      views.appendChild(button);
+    });
+    flowCard.append(flowHead, flowStage, routes, footer);
+    hero.append(intro, modes, stats);
 
     var diagnostics = el(doc, "details", "tg-check-details");
-    var diagnosticSummary = el(doc, "summary", "", "Проверка маршрутов DC1–DC5");
+    diagnostics.open = true;
+    var diagnosticSummary = el(doc, "summary", "", "Проверка DC1–DC5");
+    diagnosticSummary.appendChild(icon(doc, "chevron"));
     var diagnosticState = el(doc, "p", "tg-check-state", "Активная проверка ещё не запускалась.");
     var diagnosticActions = el(doc, "div", "tg-diagnostic-actions");
     diagnosticActions.setAttribute("data-tg-diagnostic-actions", "");
@@ -5183,25 +5601,45 @@
     diagnosticTime.setAttribute("data-tg-check-time", "");
     var diagnosticCenters = el(doc, "div", "tg-check-centers");
     diagnosticCenters.setAttribute("data-tg-check-centers", "");
-    diagnostics.append(diagnosticSummary, diagnosticActions, diagnosticState, diagnosticTime, diagnosticCenters);
+    diagnostics.append(diagnosticSummary, diagnosticState, diagnosticTime, diagnosticActions, diagnosticCenters);
 
-    var firewall = el(doc, "div", "tg-check-time");
+    var firewall = el(doc, "div", "tg-firewall");
     firewall.setAttribute("data-tg-firewall", "");
     firewall.hidden = true;
-    root.append(hero, modes, settings, firewall, stats, diagnostics, flowCard, routes);
+    settings.id = "tg-settings";
+    flowCard.id = "tg-traffic";
+    diagnostics.id = "tg-checks";
+    var jumps = el(doc, "nav", "tg-jumps");
+    jumps.setAttribute("aria-label", "Разделы Telegram");
+    [[flowCard, "Карта", "manager"], [settings, "Настройки", "controller"], [diagnostics, "Проверка DC", "diagnostics"]].forEach(function (pair) {
+      var target = pair[0], button = el(doc, "button", "btn", pair[1]);
+      button.prepend(telegramIcon(doc, pair[2]));
+      target.tabIndex = -1;
+      button.type = "button";
+      button.setAttribute("aria-controls", target.id);
+      button.addEventListener("click", function () {
+        if (target === diagnostics) diagnostics.open = true;
+        if (target === flowCard && flowStage.hidden) views.firstElementChild.click();
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
+      });
+      jumps.appendChild(button);
+    });
+    var config = el(doc, "div", "tg-config");
+    config.append(settings, diagnostics, firewall);
+    root.append(hero, jumps, flowCard, config);
     if (global.R2oTelegramFlow && global.R2oTelegramFlow.mountTelegramFlow) {
       root.__flow = global.R2oTelegramFlow.mountTelegramFlow(canvas);
-    }
+    } else pause.hidden = true;
     return root;
   }
 
   function flashTelegramValue(node, value) {
     if (!node || node.textContent === value) return;
     node.textContent = value;
-    node.classList.remove("is-updated");
-    void node.offsetWidth;
-    node.classList.add("is-updated");
-    setTimeout(function () { node.classList.remove("is-updated"); }, 600);
+    if (Motion.on() && node.animate && !node.closest("[hidden]")) {
+      node.animate([{ opacity: 0.6, transform: "translateY(2px)" }, { opacity: 1, transform: "none" }], { duration: 170 });
+    }
   }
 
   function updateTelegramMetrics(ui, stats) {
@@ -5227,7 +5665,9 @@
     flashTelegramValue(scene.querySelector("[data-tg-active-count]"), active);
     flashTelegramValue(scene.querySelector("[data-tg-accepted-count]"), total);
     flashTelegramValue(scene.querySelector("[data-tg-confirmed-count]"), confirmed);
-    flashTelegramValue(scene.querySelector("[data-tg-failure-count]"), failures);
+    var failed = scene.querySelector("[data-tg-failure-count]");
+    failed.toggleAttribute("data-errors", Number(failures) > 0);
+    flashTelegramValue(failed, failures);
     flashTelegramValue(scene.querySelector("[data-tg-traffic]"), traffic);
     flashTelegramValue(scene.querySelector("[data-tg-latency]"), latency);
   }
@@ -5263,11 +5703,23 @@
         ? "ответов: " + confirmed : "ответов за запуск: " + history);
     });
     if (ui.route) {
-      var routeText = stats && flow ? flow.transportLabel : "—";
+      var routeText = stats && flow ? flow.transportLabel : "Нет данных о маршрутах";
+      if (flow && flow.state === "mixed") {
+        routeText = lanes.filter(function (lane) { return lane.counts && lane.counts.selected; })
+          .map(function (lane) { return lane.label; }).join(" · ") || routeText;
+      }
       if (ui.route.textContent !== routeText) ui.route.textContent = routeText;
     }
     if (ui.flowCaption) {
       var caption = flow ? flow.caption : "Маршруты обновляются по живому трафику.";
+      if (flow && flow.state === "mixed" && !flow.hedged.length && !flow.truncated) {
+        var centers = flow.dcActivity.flatMap(function (entry, i) { return entry.active ? ["DC" + (i + 1)] : []; });
+        var channels = lanes.filter(function (lane) { return lane.counts && lane.counts.selected; }).length;
+        if (centers.length && channels > 1) {
+          caption = count(channels, "маршрут", "маршрута", "маршрутов") + " · " + centers.join(", ") +
+            (flow.mediaSessions ? " · " + count(flow.mediaSessions, "медиасессия", "медиасессии", "медиасессий") : "");
+        }
+      }
       var sessions = Array.isArray(stats && stats.active_sessions) ? stats.active_sessions : [];
       var lines = [false, true].flatMap(function (media) {
         var session = sessions.slice().reverse().find(function (entry) {
@@ -5321,6 +5773,7 @@
     var key = JSON.stringify(report);
     if (root.__r2oKey === key) return;
     var running = report.running === true || report.state === "running";
+    root.dataset.check = running ? "running" : report.state || "never";
     if (running && !root.__r2oRunning) root.open = true;
     root.__r2oRunning = running;
     root.__r2oKey = key;
@@ -5382,13 +5835,20 @@
       details.open = opened.indexOf(String(dc.dc)) !== -1;
       var label = "DC" + Number(dc.dc) + " · " + (dcStates[dc.state] || "статус неизвестен");
       if (running && dc.pending > 0) label += " · проверка идёт";
-      details.appendChild(el(root.ownerDocument, "summary", "", label));
+      details.dataset.result = dc.state || "unknown";
+      var summary = el(root.ownerDocument, "summary", "", label);
+      summary.appendChild(icon(root.ownerDocument, "chevron"));
+      details.appendChild(summary);
       var list = el(root.ownerDocument, "ul", "tg-check-routes");
       (Array.isArray(dc.routes) ? dc.routes : []).forEach(function (route) {
         if (!route || typeof route !== "object") return;
         var item = el(root.ownerDocument, "li", "tg-check-route");
         var name = transports[route.transport] || str(route.transport) || "Маршрут";
-        var parts = [name, routeStates[route.state] || "статус неизвестен"];
+        item.dataset.result = route.state || "unknown";
+        var line = el(root.ownerDocument, "strong", "tg-check-name", name);
+        line.appendChild(el(root.ownerDocument, "span", "tg-result", routeStates[route.state] || "статус неизвестен"));
+        item.appendChild(line);
+        var parts = [];
         if (route.extended) parts.push("расширенная проверка");
         if (typeof route.is_media === "boolean") parts.push(route.is_media ? "медиа" : "чат");
         if (route.wire) parts.push(str(route.wire));
@@ -5400,12 +5860,14 @@
         if (route.http_status !== null && route.http_status !== undefined && Number.isFinite(Number(route.http_status))) {
           parts.push("HTTP " + Number(route.http_status));
         }
+        if (parts.length) item.appendChild(el(root.ownerDocument, "span", "", parts.join(" · ")));
+        var times = el(root.ownerDocument, "div", "tg-times");
         timings.forEach(function (timing) {
           if (route[timing[0]] !== null && route[timing[0]] !== undefined && Number.isFinite(Number(route[timing[0]]))) {
-            parts.push(timing[1] + " " + telegramMilliseconds(route[timing[0]]));
+            times.appendChild(el(root.ownerDocument, "span", "", timing[1] + " " + telegramMilliseconds(route[timing[0]])));
           }
         });
-        item.appendChild(el(root.ownerDocument, "span", "", parts.join(" · ")));
+        if (times.childElementCount) item.appendChild(times);
         if (route.reason) item.appendChild(el(root.ownerDocument, "small", "tg-check-reason", str(route.reason)));
         list.appendChild(item);
       });
@@ -5425,7 +5887,7 @@
     var busy = snap.control_state === "running" || !!this.pending;
     var body = this.$("telegram-body");
     var stale = doc.body.getAttribute("data-stale") === "true";
-    var key = JSON.stringify([st, snap.telegram_enabled, snap.telegram_configured, snap.telegram_port, stats, snap.telegram_diagnostics,
+    var key = JSON.stringify([st, snap.telegram_enabled, snap.telegram_configured, snap.telegram_running, snap.telegram_port, stats, snap.telegram_diagnostics,
       snap.telegram_transparent_enabled, snap.telegram_mtproto_enabled,
       snap.telegram_cf_proxy, snap.telegram_worker_count,
       snap.controls_enabled, busy, this.pending, stale]);
@@ -5444,7 +5906,6 @@
         route: scene.querySelector("[data-tg-route]"),
         flowCaption: scene.querySelector("[data-tg-flow-caption]"),
         flowDetails: scene.querySelector(".tg-flow-details"),
-        actions: scene.querySelector("[data-tg-actions]"),
         routeCards: Array.prototype.map.call(
           scene.querySelectorAll("[data-tg-route-index]"),
           function (card) {
@@ -5480,32 +5941,25 @@
       var badgeTone = !info.on ? "idle" : info.lamp === "bad" ? "bad" : info.lamp === "warn" ? "warn" : "ok";
       ui.badge.setAttribute("data-tone", badgeTone);
     }
-    if (ui.note && ui.note.textContent !== info.note) ui.note.textContent = info.note;
+    var note = st === "connected" ? "Telegram подтвердил соединение" : info.note;
+    if (ui.note && ui.note.textContent !== note) ui.note.textContent = note;
     if (ui.port) {
       var portText = String(snap.telegram_port || 1443);
       if (ui.port.textContent !== portText) ui.port.textContent = portText;
     }
-    var checks = [];
     var proxy = snap.telegram_cf_proxy;
     var workerCount = snap.telegram_worker_count;
     var active = stats && stats.cf_domain_pool && stats.cf_domain_pool.domains;
-    var workersLabel = typeof workerCount === "number" && workerCount > 0 && snap.telegram_running
-      ? "Настроены · Доменов: " + workerCount : sceneStatus(workerCount, snap.telegram_running);
+    var workersLabel = sceneStatus(workerCount, snap.telegram_running);
     var proxyCount = proxy && proxy.mode === "own" ? list(proxy.domains).length : (Array.isArray(active) ? active.length : null);
     var proxyLabel = proxy ? CF_PROXY_MODES[proxy.mode] + " · " + sceneStatus(proxyCount, snap.telegram_running) : "Настройки недоступны";
-    function sceneStatus(count, running) {
-      if (count === 0) return "0 доменов · Пул пуст";
-      if (typeof count !== "number") return "Нет данных о доменах";
-      return "Доменов: " + count + (running ? "" : " · Прокси остановлен");
+    function sceneStatus(size, running) {
+      if (size === 0) return "Нет доменов";
+      if (typeof size !== "number") return "Нет данных о доменах";
+      return count(size, "домен", "домена", "доменов") + (running ? "" : " · Прокси остановлен");
     }
     ui.scene.querySelector("[data-tg-setting-workers]").textContent = workersLabel;
     ui.scene.querySelector("[data-tg-setting-proxy]").textContent = proxyLabel;
-    var workerSettings = this.button("telegram-workers", "Настроить", null, "ghost", busy);
-    workerSettings.setAttribute("aria-label", "Настроить CF Workers");
-    var proxySettings = this.button("telegram-cf-proxy", "Настроить", null, "ghost", busy);
-    proxySettings.setAttribute("aria-label", "Настроить CF Proxy");
-    ui.scene.querySelector("[data-tg-setting-action-workers]").replaceChildren(workerSettings);
-    ui.scene.querySelector("[data-tg-setting-action-proxy]").replaceChildren(proxySettings);
     var transparentOn = snap.telegram_transparent_enabled === undefined
       ? !!snap.telegram_enabled : !!snap.telegram_transparent_enabled;
     var mtprotoOn = !!snap.telegram_mtproto_enabled;
@@ -5517,7 +5971,7 @@
     mtprotoToggle.checked = mtprotoOn;
     modeToggle.disabled = mtprotoToggle.disabled = busy || !snap.controls_enabled || !snap.telegram_configured;
     var mtprotoStatus = ui.scene.querySelector("[data-tg-mode-status-mtproto]");
-    var modeStatusText = mtprotoOn ? available || "Ожидает запуска" : "Подключение из Telegram";
+    var modeStatusText = mtprotoOn ? available || "Ожидает запуска" : "По ссылке или QR-коду";
     if (mtprotoStatus.textContent !== modeStatusText) mtprotoStatus.textContent = modeStatusText;
     var share = ui.scene.querySelector("[data-tg-mode-share]");
     var showShare = snap.controls_enabled && mtprotoOn && !!available;
@@ -5525,14 +5979,26 @@
     if (showShare && !share.firstChild) {
       share.appendChild(this.button("telegram-mtproto-link", "Ссылка и QR", null, "ghost", false));
     }
-    if (snap.controls_enabled) {
-      checks.push(this.button("telegram-check", "Проверить DC1–DC5", "check", "primary", busy || !snap.telegram_configured));
-      if (proxy && proxy.mode !== "own") {
-        checks.push(this.button("telegram-check-extended", "С проверкой публичных доменов", null, null, busy || !snap.telegram_configured));
+    // Обновление счётчиков не должно заменять кнопки под курсором или в фокусе.
+    var actionKey = JSON.stringify([busy, this.pending, snap.controls_enabled, snap.telegram_configured, proxy && proxy.mode]);
+    if (ui.actionKey !== actionKey) {
+      ui.actionKey = actionKey;
+      var workerSettings = this.button("telegram-workers", "Настроить", null, "ghost", busy);
+      workerSettings.setAttribute("aria-label", "Настроить CF Workers");
+      var proxySettings = this.button("telegram-cf-proxy", "Настроить", null, "ghost", busy);
+      proxySettings.setAttribute("aria-label", "Настроить CF Proxy");
+      ui.scene.querySelector("[data-tg-setting-action-workers]").replaceChildren(workerSettings);
+      ui.scene.querySelector("[data-tg-setting-action-proxy]").replaceChildren(proxySettings);
+      var checks = [];
+      if (snap.controls_enabled) {
+        checks.push(this.button("telegram-check", "Проверить DC1–DC5", "check", "primary", busy || !snap.telegram_configured));
+        if (proxy && proxy.mode !== "own") {
+          checks.push(this.button("telegram-check-extended", "С проверкой публичных доменов", null, null, busy || !snap.telegram_configured));
+        }
       }
+      var checkActions = ui.scene.querySelector("[data-tg-diagnostic-actions]");
+      checkActions.replaceChildren.apply(checkActions, checks);
     }
-    var checkActions = ui.scene.querySelector("[data-tg-diagnostic-actions]");
-    checkActions.replaceChildren.apply(checkActions, checks);
     body.setAttribute("data-state", st);
     ui.scene.setAttribute("data-state", st);
     if (ui.scene.__flow) ui.scene.__flow.update(stats, stale ? "stale" : undefined);
@@ -5543,7 +6009,7 @@
     if (focused) {
       var again = Array.prototype.find.call(body.querySelectorAll("button[data-control]"),
         function (button) { return button.getAttribute("data-control") === focused; });
-      if (again) again.focus();
+      if (again && again !== doc.activeElement) again.focus({ preventScroll: true });
     }
   };
 
@@ -5886,7 +6352,7 @@
   };
 
   var api = {
-    model: model, coveredBy: coveredBy, trackFor: trackFor, shapeLabel: shapeLabel,
+    model: model, livePage: livePage, coveredBy: coveredBy, trackFor: trackFor, shapeLabel: shapeLabel,
     planGist: planGist, plural: plural, duration: duration,
     telegramRouteName: telegramRouteName,
     telegramFailureStage: telegramFailureStage,

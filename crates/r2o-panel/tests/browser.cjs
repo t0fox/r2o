@@ -1453,6 +1453,22 @@ esac
     fs.writeFileSync(path.join(captureDir, "r2o-panel-telegram-1280.png"), Buffer.from(screenshot.data, "base64"));
   }
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+  assert.deepEqual(await evaluate(`(() => {
+    const orb = document.querySelector('.tg-flow-orb');
+    const pause = document.querySelector('.tg-pause');
+    const map = document.querySelector('#tg-map');
+    const summary = document.querySelector('#tg-summary');
+    pause.click();
+    const paused = map.classList.contains('is-motion-paused') && pause.getAttribute('aria-pressed') === 'false';
+    document.querySelector('[aria-controls=tg-summary]').click();
+    const hasSummary = map.hidden && !summary.hidden && summary.querySelectorAll('.tg-route').length === 4;
+    document.querySelector('[aria-controls=tg-map]').click();
+    const restored = !map.hidden && summary.hidden && pause.getAttribute('aria-pressed') === 'false';
+    pause.click();
+    return { paused, hasSummary, restored, sameLogo: orb === document.querySelector('.tg-flow-orb'),
+      playing: pause.getAttribute('aria-pressed') === 'true' };
+  })()`), { paused: true, hasSummary: true, restored: true, sameLogo: true, playing: true },
+    "смена вида сохраняет логотип и выбор паузы");
   await evaluate("document.querySelector('.tg-flow-orb').scrollIntoView({ block: 'center', behavior: 'instant' })");
   await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
   await evaluate(`(() => {
@@ -1575,6 +1591,8 @@ esac
   assert.equal(telegramMobile.stats, 2, "Telegram на телефоне: две колонки статистики");
   assert.equal(telegramMobile.routes, 1, "Telegram на телефоне: маршруты в одну колонку");
   assert.equal(telegramMobile.canvas, true, "Telegram на телефоне: карта маршрутов остаётся видимой");
+  assert.equal(await evaluate(`[...document.querySelectorAll('.tg-mode-label, .tg-pause, .tg-views button')]
+    .every(node => node.offsetWidth >= 48 && node.offsetHeight >= 48)`), true, "зоны нажатия на телефоне от 48 пикселей");
   if (captureDir) {
     const screenshot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(captureDir, "r2o-panel-telegram-390.png"), Buffer.from(screenshot.data, "base64"));
