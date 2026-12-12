@@ -4429,6 +4429,34 @@ datapath `37bab496…8a4355`). Находка остаётся открытой:
 признак, который не задевает name-specific ответы и не ухудшает
 LinkedIn/Facebook/Discord.
 
+<a id="ev-cls-36"></a>
+
+### CLS-36 · IPv6 preference after restart
+
+Связано с [DISC-IPV6-PREFERENCE](findings.md#disc-ipv6-preference).
+
+**Симптом.** После перезапуска R2O браузерные Instagram, Facebook и
+Rutracker не завершили загрузку: Instagram/Facebook показали
+`ERR_CONNECTION_RESET` (174 символа), Rutracker получил 11 718 символов,
+но `domcontentloaded` не наступил за 30 с. В той же холодной серии на
+той же сборке Facebook дал 3/3, Instagram — 2/3, Rutracker — 2/3.
+
+**Проверка.** `nslookup` возвращает AAAA для всех трёх имён. `curl -4`
+к Instagram, Facebook и Rutracker — **200** (0,70/0,64/19,73 с); обычный
+`curl` (предпочитает IPv6) получает reset через ~19,2 с. Браузер с
+`--disable-ipv6` открыл Instagram (200, 2,8 с, 914 символов), Facebook
+(200, 2,3 с, 689 символов) и Rutracker (200, 21,5 с, 11 718 символов).
+В каталоге `www.instagram.com` и
+`www.facebook.com` имеют только IPv4-привязки; IPv6-привязки для них не
+сохранены.
+
+**Вывод.** После перезапуска это не отказ IPv4-плана R2O и не CAPTCHA:
+браузер уходит в AAAA, где нет подтверждённого IPv6-пути, и получает
+reset до IPv4-fallback. Нужно либо учить IPv6-endpoint/план для таких
+имён, либо опубликовать локальное предпочтение IPv4 для имён с
+IPv4-доказательством и без IPv6-доказательства. Решение не принято;
+находка открыта.
+
 <a id="ev-cls-35"></a>
 
 ### CLS-35 · Policy DNS endpoint divergence
@@ -4546,13 +4574,14 @@ Rutor.is — 200 за 21,3 с; LinkedIn — 200 за 1,9 с; NNM-Club — 200 з
 Instagram и Facebook показали `ERR_CONNECTION_RESET` (174 символа).
 Одновременные curl-проверки к YouTube, Rutracker, LinkedIn, Instagram,
 Facebook и ntc.party дали reset через ~19,2 с, а Discord, x.com, Rutor,
-NNM и DPI — 200. Это совпадает с TLS-триггером «Siberian» и штрафом,
-а не с отказом TCP: YouTube и LinkedIn в браузере открылись в тот же
-момент. В холодной серии на той же сборке Facebook дал 3/3, Instagram —
-2/3, Rutracker — 2/3; повтор после паузы нужен, чтобы отделить
-временную заморозку от устойчивого отказа. `ntc.party` после
-перезапуска не проверялся браузером из-за зависания драйвера на
-policy-DNS; curl с policy-адресом — reset через 19,3 с.
+NNM и DPI — 200. Для Instagram, Facebook и Rutracker это IPv6-
+предпочтение: `curl -4` к тем же именам дал 200 (0,70/0,64/19,73 с),
+а браузер с `--disable-ipv6` открыл Instagram и Facebook; см. CLS-36.
+В холодной серии на той же сборке Facebook дал 3/3, Instagram — 2/3,
+Rutracker — 2/3; результаты зависят от выбора семейства и тайминга
+Happy Eyeballs. `ntc.party` после перезапуска не проверялся браузером
+из-за зависания драйвера на policy-DNS; curl с policy-адресом — reset
+через 19,3 с.
 
 <a id="ev-cls-34"></a>
 
