@@ -1591,8 +1591,20 @@ esac
   assert.equal(telegramMobile.stats, 2, "Telegram на телефоне: две колонки статистики");
   assert.equal(telegramMobile.routes, 1, "Telegram на телефоне: маршруты в одну колонку");
   assert.equal(telegramMobile.canvas, true, "Telegram на телефоне: карта маршрутов остаётся видимой");
-  assert.equal(await evaluate(`[...document.querySelectorAll('.tg-mode-label, .tg-pause, .tg-views button')]
-    .every(node => node.offsetWidth >= 48 && node.offsetHeight >= 48)`), true, "зоны нажатия на телефоне от 48 пикселей");
+  assert.equal(await evaluate("getComputedStyle(document.querySelector('.tg-pause')).display"), "none",
+    "при уменьшенном движении кнопка паузы скрыта");
+  const checkTelegramTargets = async (withPause) => {
+    const sizes = await evaluate(`[...document.querySelectorAll('.tg-mode-label, .tg-views button${withPause ? ", .tg-pause" : ""}')]
+      .map(node => [node.offsetWidth, node.offsetHeight])`);
+    assert.equal(sizes.length, withPause ? 5 : 4, "два режима, два вида карты и пауза при включённой анимации");
+    for (const [width, height] of sizes) {
+      assert.ok(width >= 48 && height >= 48, `зона нажатия Telegram ${width}×${height}, минимум 48×48`);
+    }
+  };
+  await checkTelegramTargets(false);
+  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+  await checkTelegramTargets(true);
+  await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   if (captureDir) {
     const screenshot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(captureDir, "r2o-panel-telegram-390.png"), Buffer.from(screenshot.data, "base64"));
