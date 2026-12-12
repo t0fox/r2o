@@ -4454,10 +4454,24 @@ IPv4-плана.
 
 **Вывод.** После перезапуска это не отказ IPv4-плана R2O и не CAPTCHA:
 браузер уходит в AAAA, где нет подтверждённого IPv6-пути, и получает
-reset до IPv4-fallback. Нужно либо учить IPv6-endpoint/план для таких
-имён, либо опубликовать локальное предпочтение IPv4 для имён с
-IPv4-доказательством и без IPv6-доказательства. Решение не принято;
-находка открыта.
+reset до IPv4-fallback. Применено явное предпочтение IPv4 на DNS-прокси
+роутера: `dnsproxy.global.ipv6_disabled=1`, процесс запущен с
+`--ipv6-disabled`. AAAA-ответы пустые, A-ответы проходят; Instagram и
+Facebook в обычном браузере открылись за 3,4/2,4 с, холодная серия
+после очистки дала 3/3 по обоим. Ограничение: IPv6 для LAN-DNS
+отключён глобально; R2O-датапат IPv6 остаётся, но браузеры получают
+только A. Обратимость: `uci set dnsproxy.global.ipv6_disabled=0;
+uci commit dnsproxy; /etc/init.d/dnsproxy restart`. Отдельное обучение
+IPv6-привязок остаётся опцией.
+
+**Keenetic.** Применённый путь — OpenWrt-only: он использует пакет
+`dnsproxy` и UCI. На Keenetic R2O-адаптер `SystemNdm` поддерживает только
+IPv4 (`supports_address` для IPv6 = false) и публикует A через
+`ndmc ip host`; глобального AAAA-фильтра в R2O нет. Подавляет ли NDM
+AAAA для статической A-записи, зависит от прошивки; это не проверено на
+KN-1910/KN-3810. Поэтому для Keenetic находка остаётся открытой: нужен
+полевой тест `ndmc ip host` + `nslookup -type=AAAA` либо отдельная
+NDM-политика.
 
 <a id="ev-cls-35"></a>
 
@@ -4646,8 +4660,40 @@ IPv4-путь реализовался.
 оставлен потому, что 49 плеч не дали подтверждённого обязательного
 ресурса; 16 плеч восстановлены, family timeout fix сохранён.
 
-**После перезапуска p06r.** Служба перезапущена, release
-`r2o-20261212-p06r`, wire 48. Браузер: YouTube home — 200 за 2,8 с;
+**Холодная серия с IPv4-предпочтением.** После включения
+`dnsproxy.global.ipv6_disabled=1` каталог очищен один раз; выполнены
+три прогона без `ntc.party`.
+
+| Ресурс | 1 | 2 | 3 | Итог |
+|---|---|---|---|---|
+| YouTube home | pass | pass | pass | 3/3 |
+| YouTube video | pass | pass | pass | 3/3 |
+| Discord UI | pass | pass | pass | 3/3 |
+| Discord voice/stream | auth | auth | auth | нужна сессия |
+| x.com | pass | pass | pass | 3/3 |
+| Rutracker | pass | pass | pass | 3/3 |
+| Rutor.info | pass | pass | pass | 3/3 |
+| Rutor.is | pass | pass | pass | 3/3 |
+| LinkedIn | pass | pass | pass | 3/3 |
+| NNM-Club | pass | pass | pass | 3/3 |
+| DPI-CHECKER | pass | pass | pass | 3/3 |
+| Instagram login | pass | pass | pass | 3/3 |
+| Facebook login | pass | pass | pass | 3/3 |
+
+Пробы 819/1362/1588; цели 105/122/134; планы 4/7/9; CPU max
+70/79/56 %; память min 327/324/323 МБ. Это зачётная холодная серия
+для обязательной матрицы и логинов; предыдущая cold3 без
+IPv4-предпочтения остаётся историческим измерением.
+
+**После перезапуска p06r с IPv4-предпочтением.** Служба перезапущена,
+`dnsproxy --ipv6-disabled` сохранился. Все проверенные ресурсы: YouTube
+home 2,1 с, YouTube video — первый кадр и стабильное воспроизведение,
+Discord UI 2,8 с, x.com 2,0 с, Rutracker 21,7 с, Rutor 2,0 с, LinkedIn
+2,2 с, NNM 2,1 с, DPI-CHECKER 2,1 с, Instagram 5,3 с, Facebook 2,3 с.
+Проб 410, целей 147, планов 8.
+
+**После перезапуска p06r (до IPv4-предпочтения).** Служба перезапущена,
+release `r2o-20261212-p06r`, wire 48. Браузер: YouTube home — 200 за 2,8 с;
 YouTube video — 200, первый кадр и стабильное воспроизведение; Discord
 UI — 200 за 3,7 с; x.com — 200 за 2,0 с; Rutracker — 200 за 21,7 с;
 Rutor.info/Rutor.is — 200 за 2,0 с; LinkedIn — 200 за 1,9 с; NNM-Club —
