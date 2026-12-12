@@ -111,19 +111,12 @@ pub struct FallbackQueue {
     next: usize,
     tried: Vec<u64>,
     pending: VecDeque<(u8, String)>,
-    max_arms: usize,
 }
 
 /// Быстрые 8 плеч и ограниченный глубокий запас. Прежняя лестница из
 /// 49 плеч занимала минуты на холодных CDN-именах; 16 покрывает
 /// fast/deep-рецепты, но не возвращает полный перебор.
 const MAX_FALLBACK_ARMS: usize = 16;
-
-/// Для цели, у которой нет выразимого собственного плана, разрешаем
-/// полный порядок запасного перебора: иначе рабочие глубокие плечи
-/// (seqovl/ttl/disorder) остаются за границей 16 и цель ошибочно
-/// считается непокрытой.
-const MAX_DEEP_FALLBACK_ARMS: usize = 49;
 
 impl FallbackQueue {
     pub fn new(measured: &str) -> Self {
@@ -137,7 +130,6 @@ impl FallbackQueue {
             next: 0,
             tried,
             pending: VecDeque::new(),
-            max_arms: MAX_FALLBACK_ARMS,
         }
     }
 
@@ -150,17 +142,6 @@ impl FallbackQueue {
             next: 0,
             tried: tried.to_vec(),
             pending: VecDeque::new(),
-            max_arms: MAX_FALLBACK_ARMS,
-        }
-    }
-
-    /// Полный порядок запасного перебора для цели без выразимого плана.
-    pub fn new_owned_search_deep_with_tried(tried: &[u64]) -> Self {
-        Self {
-            next: 0,
-            tried: tried.to_vec(),
-            pending: VecDeque::new(),
-            max_arms: MAX_DEEP_FALLBACK_ARMS,
         }
     }
 
@@ -171,7 +152,7 @@ impl FallbackQueue {
     pub fn next_candidate(&mut self, shape: u8, send_cap: usize) -> Option<(u8, String)> {
         // refill_from_fallback snapshots send_cap for each SCHED_MAX_PLANS batch.
         if self.pending.is_empty() {
-            while self.pending.len() < 8 && self.next < self.max_arms {
+            while self.pending.len() < 8 && self.next < MAX_FALLBACK_ARMS {
                 let index = self.next;
                 self.next += 1;
                 let Some(text) = plan(index, shape, send_cap) else {
@@ -877,23 +858,6 @@ mod tests {
         assert!(
             count <= super::MAX_FALLBACK_ARMS,
             "the old 49-arm ladder must not return"
-        );
-    }
-
-    #[test]
-    fn deep_owned_fallback_queue_reaches_later_arms() {
-        let mut queue = super::FallbackQueue::new_owned_search_deep_with_tried(&[]);
-        let mut count = 0;
-        while queue.next(1, 1492).is_some() {
-            count += 1;
-        }
-        assert!(
-            count > super::MAX_FALLBACK_ARMS,
-            "the deep queue must pass the fast cap"
-        );
-        assert!(
-            count <= super::MAX_DEEP_FALLBACK_ARMS,
-            "the deep queue must stay bounded by the full fallback order"
         );
     }
 

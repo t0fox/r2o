@@ -24154,7 +24154,7 @@ group_block_proven: false,
                 let plan_shape = r2o_discovery_plan_shape(target.shape);
                 let send_cap = runner_send_cap.load(Ordering::Relaxed);
                 let mut queue =
-                    r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_deep_with_tried(
+                    r2o_controller::r2o_fallback::FallbackQueue::new_owned_search_with_tried(
                         &discovery_tried,
                     );
                 // Сначала проверенный generic-кандидат pad64+seqovl: он
