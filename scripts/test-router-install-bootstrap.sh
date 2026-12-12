@@ -90,7 +90,7 @@ case "$url" in
         [ "${R2O_TEST_FAIL_API:-0}" = 1 ] && exit 22
         source=$R2O_TEST_FIXTURES/release-api.json
         ;;
-    */r2o-mipsel-openwrt-musl.tar.gz) source=$R2O_TEST_FIXTURES/r2o-mipsel-openwrt-musl.tar.gz ;;
+    */r2o-mipsel-openwrt-musl.tar.gz|*/r2o-mips-openwrt-musl.tar.gz) source=$R2O_TEST_FIXTURES/${url##*/} ;;
     *) echo "unexpected fetch URL: $url" >&2; exit 22 ;;
 esac
 cp "$source" "$output"
@@ -131,6 +131,7 @@ if [ "${1:-}" = -PT ] && [ "${TEST_TMPFS:-0}" = 1 ]; then
     printf 'mock tmpfs 200000 0 200000 0%% /mock\n'
     exit 0
 fi
+case "${2:-}" in "$TMPDIR"/*) R2O_TEST_FREE_KB=${TEST_TMP_FREE_KB:-$R2O_TEST_FREE_KB} ;; esac
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
 printf 'mock 200000 %s %s 1%% /mock\n' "$((200000 - R2O_TEST_FREE_KB))" "$R2O_TEST_FREE_KB"
 EOF
@@ -641,6 +642,43 @@ run_entware() {
         run_install
 }
 
+new_case keenetic-kn2012-package-reserve
+# KN-2012: архив (~12 МиБ) и полный выпуск (~25 МиБ) в tmpfs оставят
+# больше 8 МиБ для установки, но меньше 16 МиБ для opkg. Flash вмещает
+# выпуск с резервом, но не архив вместе с распакованным выпуском.
+printf 'cpu model : MIPS 1004Kc V2.15\n' > "$CASE/proc/cpuinfo"
+printf 'MemAvailable: 51076 kB\n' > "$CASE/meminfo"
+dd if=/dev/urandom of="$CASE/fixtures/builds/compressed" bs=1024 count=12000 2>/dev/null
+dd if=/dev/zero of="$CASE/fixtures/builds/expanded" bs=1024 count=8800 2>/dev/null
+dd if=/dev/zero of="$CASE/fixtures/router/preflight-padding" bs=1024 count=4300 2>/dev/null
+prepare_entware_fixture mips-openwrt-musl
+signed_bytes=$(wc -c < "$signed" | tr -d ' ')
+signed_expanded=$(tar -tvzf "$signed" | awk '/^-/ { sum += $3 } END { print sum }')
+printf '{"release_id":"r2o-bootstrap-test","version":"1","notes":"","assets":{"mips-openwrt-musl":{"sha256":"%s","bytes":%s,"expanded":%s}}}\n' \
+    "$signed_sha" "$signed_bytes" "$signed_expanded" > "$CASE/fixtures/latest.json"
+openssl pkeyutl -sign -inkey "$TEMP/test-key.pem" -rawin -in "$CASE/fixtures/latest.json" \
+    -out "$CASE/fixtures/latest.json.sig"
+# При каждом чтении MemAvailable вычитаем фактическое заполнение tmpfs.
+cat > "$MOCK/awk" <<'EOF_AWK'
+#!/bin/sh
+set -eu
+if [ "${2:-}" = "$R2O_MEMINFO_FILE" ]; then
+    used=$(du -sk "$TMPDIR" | cut -f1)
+    printf 'MemAvailable: %s kB\n' "$((51076 - used))" > "$R2O_MEMINFO_FILE"
+fi
+exec /usr/bin/awk "$@"
+EOF_AWK
+chmod 0755 "$MOCK/awk"
+TEST_TMPFS=1 TEST_TMP_FREE_KB=65536 TEST_FREE_KB=30144 TEST_ENTWARE_ARCH=mips-3.4_kn \
+    TEST_NDM_MARKER="$CASE/opt/etc/ndm" TEST_ENTWARE_KERNEL=1 TEST_NEED_IPTABLES=1 \
+    run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'KN-2012 ran out of RAM before installing Entware dependencies'; }
+rm "$MOCK/awk"
+grep -q '^opkg .*iptables' "$CASE/packages.log" || fail 'KN-2012 skipped required dependencies'
+grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'KN-2012 unpacked a second copy'
+[ -f "$CASE/opt/r2o/releases/r2o-bootstrap-test/builds/expanded" ] || fail 'KN-2012 release incomplete'
+[ -z "$(find "$CASE/tmp" "$CASE/opt" -name '*r2o-install.*' -print)" ] || fail 'KN-2012 staging leaked'
+
 for profile in kn2112 mips-3.4 none; do
     new_case "keenetic-be-$profile"
     prepare_entware_fixture mips-openwrt-musl
@@ -816,6 +854,16 @@ sed -i 's/^MemAvailable:.*/MemAvailable: 7000 kB/' "$CASE/meminfo"
 if run_install > "$CASE/out" 2>&1; then fail 'low-memory installation continued'; fi
 grep -q 'освободите память' "$CASE/out" || fail 'missing memory diagnostics'
 [ ! -s "$CASE/packages.log" ] && [ ! -s "$CASE/fetch.log" ] || fail 'packages were touched before the memory check'
+
+new_case insufficient-opkg-memory
+prepare_entware_fixture
+printf 'MemAvailable: 16383 kB\n' > "$CASE/meminfo"
+if TEST_NDM_MARKER="$CASE/opt/etc/ndm" TEST_ENTWARE_KERNEL=1 TEST_NEED_IPTABLES=1 \
+    run_entware > "$CASE/out" 2>&1; then
+    fail 'opkg started below the reserved memory threshold'
+fi
+grep -Fq '16384 КиБ свободной RAM, доступно 16383 КиБ' "$CASE/out" || fail 'missing opkg RAM diagnostics'
+[ ! -s "$CASE/packages.log" ] && [ ! -s "$CASE/manager.log" ] || fail 'low memory touched packages or activated the release'
 
 new_case datapath-failed-to-start
 if TEST_DATAPATH_FAIL=7 run_install > "$CASE/out" 2>&1; then fail 'broken datapath was activated'; fi

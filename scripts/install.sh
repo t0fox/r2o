@@ -109,7 +109,7 @@ map_keenetic_arch() {
             grep -Eiq '^(isa[[:space:]]*:.*[[:space:]]mips32r2|cpu model[[:space:]]*:.*[[:space:]]1004Kc)([[:space:]]|$)' "$PROC_DIR/cpuinfo" ||
                 die 'для Keenetic MIPS BE требуется MIPS32r2, проверьте /proc/cpuinfo'
             ARCH=mips-openwrt-musl
-            say 'экспериментальная сборка Keenetic MIPS32r2 BE soft-float, ожидается проверка на KN-2112'
+            say 'экспериментальная сборка Keenetic MIPS32r2 BE soft-float'
             ;;
         aarch64*|arm64* ) ARCH=aarch64-openwrt-musl ;;
         armv7hf* ) ARCH=armv7-openwrt-musl ;;
@@ -231,8 +231,9 @@ check_install_resources() {
 install_packages() {
     [ "$#" -gt 0 ] || return 0
     check_install_resources
-    [ "$(memory_available_kb)" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
-        die "для установки зависимостей нужно не менее $PACKAGE_RAM_RESERVE_KB КиБ свободной RAM"
+    package_ram_kb=$(memory_available_kb)
+    [ "$package_ram_kb" -ge "$PACKAGE_RAM_RESERVE_KB" ] ||
+        die "для установки зависимостей нужно не менее $PACKAGE_RAM_RESERVE_KB КиБ свободной RAM, доступно $package_ram_kb КиБ"
     say "устанавливаю зависимости: $*"
     if [ -n "$APK" ]; then
         "$APK" -U add "$@" || die "apk не установил зависимости. Проверьте репозитории своей прошивки и выполните: $APK update && $APK add $*"
@@ -1080,8 +1081,11 @@ if temporary_in_memory; then
 fi
 extra_archive_kb=$archive_kb
 [ "$archive_downloaded" -eq 0 ] || extra_archive_kb=0
-ram_both_need=$((extra_archive_kb + expanded_bound_kb + RAM_RESERVE_KB))
-ram_bundle_need=$((expanded_bound_kb + RAM_RESERVE_KB))
+# Во время установки зависимостей распакованные файлы ещё занимают tmpfs.
+# Полная копия допустима только с запасом для opkg/apk. Если все пакеты
+# уже есть, для установки из архива остаётся достаточно базового резерва.
+ram_bundle_need=$((expanded_bound_kb + PACKAGE_RAM_RESERVE_KB))
+ram_both_need=$((extra_archive_kb + ram_bundle_need))
 ram_archive_need=$((extra_archive_kb + RAM_RESERVE_KB))
 flash_one=$((expanded_bound_kb + DEPENDENCY_RESERVE_KB))
 flash_archive_one=$((extra_archive_kb + expanded_bound_kb + DEPENDENCY_RESERVE_KB))
@@ -1112,7 +1116,7 @@ if [ "$archive_downloaded" -eq 0 ]; then
     fi
 fi
 BUNDLE=$TMP/bundle
-say "ресурсы проверены: свободно ${memory_kb} КиБ RAM и ${flash_kb} КиБ flash; архив и распаковка размещены безопасно"
+say "до распаковки свободно ${memory_kb} КиБ RAM и ${flash_kb} КиБ flash"
 
 if [ "$archive_downloaded" -eq 0 ]; then
     say "скачиваю $ASSET (${archive_kb} КиБ)"
@@ -1131,6 +1135,13 @@ exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
 memory_kb=$(memory_available_kb)
 bootstrap_manager=builds/r2o-manager-linux-$ARCH
 bootstrap_datapath=builds/r2o-datapath-linux-$ARCH
+# Пока загружали архив, объём свободной памяти мог измениться. Здесь
+# архив уже учтён в MemAvailable и свободном месте временного раздела.
+tmp_free_kb=$(free_kb "$TMP")
+if [ "$tmp_in_ram" -eq 1 ] && { [ "$memory_kb" -lt "$((EXPANDED_KB + PACKAGE_RAM_RESERVE_KB))" ] ||
+        [ "$tmp_free_kb" -lt "$EXPANDED_KB" ]; }; then
+    INSTALL_FROM_ARCHIVE=1
+fi
 bundle_kb=$EXPANDED_KB
 if [ "$INSTALL_FROM_ARCHIVE" -eq 1 ]; then
     bootstrap_bytes=$(awk -v manager="$bootstrap_manager" -v datapath="$bootstrap_datapath" '
@@ -1143,7 +1154,7 @@ exact_ram_need=$RAM_RESERVE_KB
 if [ "$tmp_in_ram" -eq 1 ]; then
     exact_ram_need=$((RAM_RESERVE_KB + bundle_kb))
 fi
-if [ "$memory_kb" -lt "$exact_ram_need" ] || [ "$(free_kb "$TMP")" -lt "$bundle_kb" ]; then
+if [ "$memory_kb" -lt "$exact_ram_need" ] || [ "$tmp_free_kb" -lt "$bundle_kb" ]; then
     [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] && [ "$flash_kb" -ge "$((DEPENDENCY_RESERVE_KB + bundle_kb))" ] ||
         die "не хватает ресурсов для предварительной проверки: нужно $exact_ram_need КиБ RAM или ещё $bundle_kb КиБ на разделе установки"
     [ -n "$DISK_TMP" ] ||
