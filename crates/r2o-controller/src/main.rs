@@ -7250,9 +7250,14 @@ fn select_sibling_recovery_candidates(
                 // разные регистрируемые зоны. Сравниваем первый ярлык
                 // зоны (brand): discord.com/discord.gg -> discord.
                 let same_brand = r2o_same_service_brand(&name, &target.host);
-                if !(voice_suffix || same_registrable || same_brand)
-                    || !group_shape_fits(binding_shape, target_shape)
-                {
+                // Точки Discord media переключаются между обычной формой TLS 1.3
+                // и ECH. Подтверждённый media-план остаётся пригодным для моста,
+                // поэтому для этого суффикса не требуем точного совпадения формы.
+                let shape_fits = group_shape_fits(binding_shape, target_shape)
+                    || (voice_suffix
+                        && binding_shape == SHAPE_MODERN
+                        && r2o_is_ech_shape(target_shape));
+                if !(voice_suffix || same_registrable || same_brand) || !shape_fits {
                     continue;
                 }
             }
@@ -79638,6 +79643,36 @@ group_block_proven: false,
             !matching_sibling_recovery_candidates(&catalog, &other)
                 .iter()
                 .any(|candidate| candidate.plan_id == [0x44; 16])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discord_media_plan_bridges_a_modern_binding_to_an_ech_latency_target() {
+        let catalog = Catalog::parse(
+            br#"{"boxes":[{"id":"box-1","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","plans":[{"id":"55555555555555555555555555555555","proto":"tls","text":"r2o-plan 1 5\nid 55555555555555555555555555555555\nproto tcp tls\nwire detect-tcp-v1\ninput tls-sni\nsegment 1400\npayload-pad64 2 114 15\nseqovl payload=2 poison=0\norder forward\n","added":"2026-10-18T00:00:00Z","successes":3,"enabled":true}],"bindings":[{"kind":"name","target":"discord.com","plan_id":"55555555555555555555555555555555","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":2,"enabled":true,"transport":6,"family":4,"shape":1,"tcp_profile":2,"verified_by":1,"input":1}]}]}"#,
+        )
+        .unwrap();
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            tcp_profile: 2,
+            host: "latency.discord.media".into(),
+            endpoint: "162.159.128.235:443".into(),
+            family: 4,
+            shape: SHAPE_ECH_TS,
+        };
+        assert!(
+            matching_sibling_recovery_candidates(&catalog, &target)
+                .iter()
+                .any(|candidate| candidate.plan_id == [0x55; 16])
+        );
+        let other = r2o_controller::discovery::DiscoveryTarget {
+            host: "api.example.com".into(),
+            ..target
+        };
+        assert!(
+            !matching_sibling_recovery_candidates(&catalog, &other)
+                .iter()
+                .any(|candidate| candidate.plan_id == [0x55; 16])
         );
     }
 
