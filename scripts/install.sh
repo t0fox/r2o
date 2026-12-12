@@ -98,6 +98,19 @@ map_openwrt_arch() {
 map_keenetic_arch() {
     case "$1" in
         mipsel* ) ARCH=mipsel ;;
+        mips-3.4_kn|mips-3.4|mips)
+            # uname -m может вернуть mips и на MIPSEL. Без профиля Entware
+            # нужны и ELF32 MSB пользовательской среды, и подходящая ISA.
+            if [ "$1" = mips ]; then
+                od -An -tu1 -N6 "$PROC_DIR/self/exe" 2>/dev/null |
+                    awk '$1==127 && $2==69 && $3==76 && $4==70 && $5==1 && $6==2 {ok=1} END {exit !ok}' ||
+                    return 1
+            fi
+            grep -Eiq '^(isa[[:space:]]*:.*[[:space:]]mips32r2|cpu model[[:space:]]*:.*[[:space:]]1004Kc)([[:space:]]|$)' "$PROC_DIR/cpuinfo" ||
+                die 'для Keenetic MIPS BE требуется MIPS32r2, проверьте /proc/cpuinfo'
+            ARCH=mips-openwrt-musl
+            say 'экспериментальная сборка Keenetic MIPS32r2 BE soft-float, ожидается проверка на KN-2112'
+            ;;
         aarch64*|arm64* ) ARCH=aarch64-openwrt-musl ;;
         armv7hf* ) ARCH=armv7-openwrt-musl ;;
         armv5* ) ARCH=armv5-musleabi ;;
@@ -907,6 +920,10 @@ if [ -n "$CURRENT_RELEASE" ]; then
     [ -z "$LOCAL_MANIFEST" ] || die 'локальный пакет предназначен для чистой установки'
     [ "$(cat "$ROOT/releases/$CURRENT_RELEASE/router/update-schema" 2>/dev/null)" = R2O-STATE-1 ] ||
         die 'обнаружена legacy-установка; для новой схемы нужна чистая установка базового выпуска'
+    if [ "$PLATFORM" = keenetic ] && [ "$ARCH" = mips-openwrt-musl ]; then
+        [ "$(cat "$ROOT/releases/$CURRENT_RELEASE/release-architecture" 2>/dev/null)" = "$ARCH" ] ||
+            die "активный выпуск не соответствует ABI $ARCH, обновление остановлено"
+    fi
     [ -x "$ROOT/r2o-manager" ] && [ ! -L "$ROOT/r2o-manager" ] ||
         die 'менеджер установленного выпуска недоступен'
     runtime_config "${R2O_CONFIG:-$ROOT/config}"

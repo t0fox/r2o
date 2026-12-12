@@ -24,6 +24,8 @@ R2O обнаруживает сетевые ограничения, провер
 
 ### Установка по SSH
 
+Для [Keenetic Skipper DSL KN-2112](#keenetic-skipper-dsl-kn-2112) поддержка экспериментальная. Перед установкой проверьте профиль Entware.
+
 Нужны OpenWrt 24/25, ImmortalWrt с fw4 или Keenetic с Entware, права `root`, поддержка NFQUEUE и conntrack, свободные RAM и место в `/opt`. Подключитесь по SSH и выполните команду целиком.
 
 ```sh
@@ -52,7 +54,7 @@ R2O обнаруживает сетевые ограничения, провер
 | `r2o-armv5-musleabi.tar.gz` | ARMv5 soft-float |
 | `r2o-mipsel-openwrt-musl.tar.gz` | OpenWrt MIPS32 LE musl |
 | `r2o-armv7-musleabi.tar.gz` | ARMv7 soft-float musl |
-| `r2o-mips-openwrt-musl.tar.gz` | OpenWrt MIPS32 BE musl |
+| `r2o-mips-openwrt-musl.tar.gz` | OpenWrt MIPS32r2 BE soft-float, экспериментально Keenetic / Entware BE |
 | `r2o-mips64el-musl.tar.gz` | MIPS64 LE musl |
 | `r2o-x86_64-musl.tar.gz` | x86_64 musl |
 | `r2o-i686-musl.tar.gz` | i686 musl |
@@ -61,6 +63,28 @@ R2O обнаруживает сетевые ограничения, провер
 | `r2o-mipsel.tar.gz` | Keenetic / Entware MIPS32r2 LE soft-float |
 
 </details>
+
+### Keenetic Skipper DSL KN-2112
+
+> [!NOTE]
+> **Экспериментальная поддержка.** Установку, обновление, откат и удаление проверили в QEMU на MIPS Big Endian с Linux 4.9. Проверка на реальном KN-2112 ещё нужна.
+
+В оболочке Entware проверьте архитектуру пакетов и процессора. Одного вывода `uname -m` со значением `mips` недостаточно для определения порядка байтов.
+
+```sh
+/opt/bin/opkg print-architecture
+grep -Ei '^(cpu model|isa)[[:space:]]*:' /proc/cpuinfo
+```
+
+Для EcoNet EN7516G (MIPS 1004Kc, MIPS32r2 без FPU) с профилем `mips-3.4_kn` или `mips-3.4` используйте [обычную установку по SSH](#установка-по-ssh). Если в списке есть оба профиля, установщик выберет профиль с наибольшим приоритетом. При выборе `mips-3.4_kn` проверьте следующую строку в журнале установки.
+
+```text
+r2o: платформа: keenetic; ABI: mips-3.4_kn -> mips-openwrt-musl
+```
+
+Статический архив `r2o-mips-openwrt-musl.tar.gz` общий с OpenWrt. На Keenetic сохраняются запуск через `S99r2o` и интеграция с NDM. Архивы `mipsel` рассчитаны на Little Endian и для KN-2112 не подходят.
+
+После перезагрузки проверьте `/opt/etc/init.d/S99r2o status`, доступ к панели и работу сети. [Проверка обновления, отката и удаления на устройстве](docs/README.md#keenetic-mips32r2-big-endian)
 
 ### Установка из локальных файлов
 

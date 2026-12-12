@@ -458,6 +458,10 @@ fn activate_bundle_locked(
     validate_token(architecture, "architecture", 32)
         .map_err(|_| InstallError::InvalidArchitecture)?;
     validate_bundle(bundle, architecture)?;
+    // При первой установке bootstrap может передать уже распакованный архив.
+    if architecture == "mips-openwrt-musl" {
+        abi::validate_bundle_abi(bundle, architecture)?;
+    }
     let releases = root.join("releases");
     fs::create_dir_all(&releases)?;
     let destination = releases.join(release_id);

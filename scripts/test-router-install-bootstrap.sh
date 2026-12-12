@@ -120,7 +120,7 @@ esac
 EOF
 cat > "$MOCK/uname" <<'EOF'
 #!/bin/sh
-[ "${1:-}" = -m ] && { echo aarch64; exit 0; }
+[ "${1:-}" = -m ] && { echo "${TEST_MACHINE:-aarch64}"; exit 0; }
 exec /usr/bin/uname "$@"
 EOF
 cat > "$MOCK/df" <<'EOF'
@@ -212,7 +212,12 @@ cat > "$MOCK/opkg" <<'EOF'
 #!/bin/sh
 set -eu
 case "$1" in
-    print-architecture) printf 'arch all 1\narch %s 100\n' "${TEST_ENTWARE_ARCH:-mipsel-3.4_kn}" ;;
+    print-architecture)
+        case "${TEST_ENTWARE_ARCH:-mipsel-3.4_kn}" in
+            kn2112) printf 'arch all 100\narch mips-3.4_kn 200\narch mips-3.4 150\n' ;;
+            none) printf 'arch all 100\narch noarch 150\n' ;;
+            *) printf 'arch all 1\narch %s 100\n' "${TEST_ENTWARE_ARCH:-mipsel-3.4_kn}" ;;
+        esac ;;
     update) printf 'opkg update\n' >> "$R2O_TEST_PACKAGE_LOG" ;;
     install)
         shift
@@ -616,9 +621,9 @@ grep -q 'неподдерживаем' "$CASE/out" || fail 'incompatible Keeneti
 
 prepare_entware_fixture() {
     for component in manager datapath; do
-        mv "$CASE/fixtures/builds/r2o-$component-linux-mipsel-openwrt-musl" "$CASE/fixtures/builds/r2o-$component-linux-mipsel"
+        mv "$CASE/fixtures/builds/r2o-$component-linux-mipsel-openwrt-musl" "$CASE/fixtures/builds/r2o-$component-linux-${1:-mipsel}"
     done
-    sign_fixture mipsel
+    sign_fixture "${1:-mipsel}"
 }
 
 sign_fixture() {
@@ -632,9 +637,57 @@ sign_fixture() {
 
 run_entware() {
     R2O_LOCAL_MANIFEST="$CASE/fixtures/latest.json" \
-    R2O_LOCAL_ARCHIVE="$CASE/fixtures/r2o-mipsel.tar.gz" \
+    R2O_LOCAL_ARCHIVE="$CASE/fixtures/r2o-${1:-mipsel}.tar.gz" \
         run_install
 }
+
+for profile in kn2112 mips-3.4 none; do
+    new_case "keenetic-be-$profile"
+    prepare_entware_fixture mips-openwrt-musl
+    expected=$profile
+    case "$profile" in
+        kn2112)
+            expected=mips-3.4_kn
+            printf 'cpu model : MIPS 1004Kc V2.15\n' > "$CASE/proc/cpuinfo" ;;
+        *)
+            printf 'isa : mips1 mips2 mips32r1 mips32r2\n' > "$CASE/proc/cpuinfo"
+            if [ "$profile" = none ]; then
+                expected=mips
+                mkdir "$CASE/proc/self"
+                printf '\177ELF\001\002' > "$CASE/proc/self/exe"
+            fi ;;
+    esac
+    TEST_ENTWARE_ARCH=$profile TEST_MACHINE=mips TEST_NDM_MARKER="$CASE/opt/etc/ndm" TEST_ENTWARE_KERNEL=1 \
+        run_entware mips-openwrt-musl > "$CASE/out" 2>&1 ||
+        { cat "$CASE/out" >&2; fail 'Keenetic BE signed installation failed'; }
+    grep -Fq "платформа: keenetic; ABI: $expected -> mips-openwrt-musl" "$CASE/out"
+    grep -Fq 'экспериментальная' "$CASE/out"
+    [ -f "$CASE/opt/etc/ndm/netfilter.d/001-r2o.sh" ] && [ -f "$CASE/opt/etc/init.d/S99r2o" ]
+    [ ! -e "$CASE/etc/init.d/r2o" ] && ! grep -q kmod "$CASE/packages.log" || fail 'OpenWrt integration on Entware'
+    marker=$CASE/opt/r2o/releases/r2o-bootstrap-test/release-architecture
+    grep -Fxq mips-openwrt-musl "$marker"
+    TEST_ENTWARE_ARCH=$profile TEST_MACHINE=mips TEST_NDM_MARKER="$CASE/opt/etc/ndm" TEST_ENTWARE_KERNEL=1 \
+        run_install >> "$CASE/out" 2>&1 || { cat "$CASE/out" >&2; fail 'Keenetic BE update failed'; }
+    grep -q '^update-install ' "$CASE/manager.log" || fail 'update did not use installed manager'
+    printf 'mipsel\n' > "$marker"
+    : > "$CASE/manager.log"
+    if TEST_ENTWARE_ARCH=$profile TEST_MACHINE=mips TEST_NDM_MARKER="$CASE/opt/etc/ndm" TEST_ENTWARE_KERNEL=1 \
+        run_install > "$CASE/out" 2>&1; then fail 'wrong active ABI accepted'; fi
+    grep -q 'не соответствует ABI' "$CASE/out"
+    [ ! -s "$CASE/manager.log" ] || fail 'wrong manager invoked'
+done
+
+for profile in mips64 mips-4kc mips-3.4_kn none; do
+    new_case "incompatible-$profile"
+    mkdir "$CASE/proc/self"
+    printf '\177ELF\001\001' > "$CASE/proc/self/exe"
+    printf 'isa : mips1 mips2 mips32r1 mips32r2\n' > "$CASE/proc/cpuinfo"
+    if [ "$profile" = mips-3.4_kn ]; then printf 'isa : mips1 mips2 mips32r1\n' > "$CASE/proc/cpuinfo"; fi
+    if TEST_ENTWARE_ARCH=$profile TEST_MACHINE=mips TEST_OPENWRT_RELEASE="$CASE/no-release" \
+        run_install > "$CASE/out" 2>&1; then fail "incompatible MIPS accepted: $profile"; fi
+    grep -Eq 'неподдерживаемая|требуется MIPS32r2' "$CASE/out"
+    [ ! -s "$CASE/fetch.log" ] && [ ! -s "$CASE/packages.log" ] || fail 'incompatible MIPS touched packages or downloads'
+done
 
 new_case clean-openwrt-opkg
 mv "$MOCK/apk" "$TEMP/apk"

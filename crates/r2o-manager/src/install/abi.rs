@@ -55,9 +55,9 @@ pub(crate) fn check_elf(file: &mut File, abi: &str) -> io::Result<()> {
         decode(&header[48..52])
     };
     let flags_ok = match abi {
-        "mipsel" | "mipsel-openwrt-musl" | "mips-openwrt-musl" => {
-            flags & 0xf000_0000 == 0x7000_0000
-        }
+        "mipsel" | "mipsel-openwrt-musl" => flags & 0xf000_0000 == 0x7000_0000,
+        // MIPS32r2, o32, без EF_MIPS_ABI2 (n32) и EF_MIPS_FP64.
+        "mips-openwrt-musl" => flags & 0xf000_f220 == 0x7000_1000,
         "mips64el-musl" => flags & 0xf000_0000 == 0x8000_0000,
         "armv7-openwrt-musl" => flags & 0x400 != 0,
         "armv5-musleabi" | "armv7-musleabi" => flags & 0xff00_0400 == 0x0500_0000,
@@ -91,11 +91,29 @@ pub(crate) fn check_elf(file: &mut File, abi: &str) -> io::Result<()> {
         return Err(mismatch());
     }
     let mut matched_loader = false;
+    let mut matched_soft_float = false;
     for i in 0..count {
         let mut ph = [0; 56];
         file.seek(SeekFrom::Start(start + i * size))?;
         file.read_exact(&mut ph[..size as usize])?;
-        if decode(&ph[..4]) != 3 {
+        let kind = decode(&ph[..4]);
+        if abi == "mips-openwrt-musl" && kind == 0x7000_0003 {
+            // PT_MIPS_ABIFLAGS хранится и после strip. Читаем байты без
+            // предположений о выравнивании ELF или порядке байтов хоста.
+            let offset = decode(&ph[4..8]);
+            let mut attributes = [0; 24];
+            if matched_soft_float || decode(&ph[16..20]) != attributes.len() as u64 {
+                return Err(mismatch());
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut attributes)?;
+            // Версия 0, ISA 32r2, GPR32, нет CPR1/CPR2, FP_ABI_SOFT.
+            if attributes[..8] != [0, 0, 32, 2, 1, 0, 0, 3] {
+                return Err(mismatch());
+            }
+            matched_soft_float = true;
+        }
+        if kind != 3 {
             continue;
         }
         let expected = loader.filter(|_| !matched_loader).ok_or_else(mismatch)?;
@@ -117,7 +135,7 @@ pub(crate) fn check_elf(file: &mut File, abi: &str) -> io::Result<()> {
         }
         matched_loader = true;
     }
-    if matched_loader != loader.is_some() {
+    if matched_loader != loader.is_some() || (abi == "mips-openwrt-musl" && !matched_soft_float) {
         return Err(mismatch());
     }
     Ok(())
@@ -126,6 +144,44 @@ pub(crate) fn check_elf(file: &mut File, abi: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mips_be_requires_o32_and_explicit_soft_float() {
+        let path = std::env::temp_dir().join(format!("r2o-mips-be-{}", std::process::id()));
+        let mut bytes = [0u8; 144];
+        bytes[..7].copy_from_slice(b"\x7fELF\x01\x02\x01");
+        bytes[18..20].copy_from_slice(&8u16.to_be_bytes());
+        bytes[28..32].copy_from_slice(&52u32.to_be_bytes());
+        bytes[36..40].copy_from_slice(&0x7000_1005u32.to_be_bytes());
+        bytes[42..44].copy_from_slice(&32u16.to_be_bytes());
+        bytes[44..46].copy_from_slice(&2u16.to_be_bytes());
+        bytes[52..56].copy_from_slice(&1u32.to_be_bytes());
+        bytes[84..88].copy_from_slice(&0x7000_0003u32.to_be_bytes());
+        bytes[88..92].copy_from_slice(&120u32.to_be_bytes());
+        bytes[100..104].copy_from_slice(&24u32.to_be_bytes());
+        bytes[120..128].copy_from_slice(&[0, 0, 32, 2, 1, 0, 0, 3]);
+        let accepts = |elf: &[u8]| {
+            fs::write(&path, elf).unwrap();
+            check_elf(&mut File::open(&path).unwrap(), "mips-openwrt-musl").is_ok()
+        };
+        assert!(accepts(&bytes));
+        assert!(check_elf(&mut File::open(&path).unwrap(), "mipsel").is_err());
+        for (index, value) in [
+            (5, 1),     // ELF little endian
+            (36, 0x50), // MIPS32r1
+            (39, 0x25), // n32
+            (55, 3),    // PT_INTERP
+            (87, 0),    // нет PT_MIPS_ABIFLAGS
+            (91, 128),  // усечённый сегмент
+            (103, 8),   // неверный размер
+            (127, 1),   // hard-float
+        ] {
+            let mut invalid = bytes;
+            invalid[index] = value;
+            assert!(!accepts(&invalid), "изменён байт {index}");
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn keenetic_requires_static_mips32r2() {

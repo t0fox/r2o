@@ -26,6 +26,14 @@ openssl pkey -in "$WORK/key.pem" -pubout -outform DER -out "$WORK/key.der" >/dev
     fail "не удалось извлечь открытый ключ"
 tail -c 32 "$WORK/key.der" > "$WORK/key.raw"
 
+run_manager() {
+    if [ "$ARCH" = mips-openwrt-musl ]; then
+        qemu-mips -cpu 24Kc "$MANAGER" "$@"
+    else
+        "$MANAGER" "$@"
+    fi
+}
+
 make_release() {
     release_id=$1
     stage=$WORK/stage-$release_id
@@ -61,13 +69,15 @@ PY
 
 install_release() {
     release_id=$1
-    "$MANAGER" install-archive --root "$INSTALL_ROOT" \
+    run_manager install-archive --root "$INSTALL_ROOT" \
         --archive "$WORK/$release_id.tar.gz" \
         --manifest "$WORK/$release_id.json" \
         --signature "$WORK/$release_id.sig" \
         --public-key "$WORK/key.raw" \
         --architecture "$ARCH" >"$WORK/$release_id.out" ||
         fail "подписанная установка $release_id не удалась"
+    [ "$(cat "$INSTALL_ROOT/releases/$release_id/release-architecture")" = "$ARCH" ] ||
+        fail "установленный ABI не совпал с $ARCH"
     grep -q '"installed":true' "$WORK/$release_id.out" ||
         fail "менеджер не подтвердил установку $release_id"
 }
@@ -80,7 +90,7 @@ install_release r2o-signed-1
     fail "первая подписанная установка не активировала релиз 1"
 [ -x "$INSTALL_ROOT/r2o-manager" ] || fail "launcher менеджера не установлен"
 # В штатной установке конфигурацию создаёт router/install.sh после активации слота.
-"$MANAGER" config-init --root "$INSTALL_ROOT" --defaults "$ROOT_DIR/router/config.default" \
+run_manager config-init --root "$INSTALL_ROOT" --defaults "$ROOT_DIR/router/config.default" \
     >"$WORK/config-init.out" || fail "не удалось создать конфигурацию установки"
 [ -f "$INSTALL_ROOT/config" ] || fail "первая установка не создала конфигурацию"
 if grep -q '^R2O_RAW_DISCOVERY=' "$INSTALL_ROOT/config"; then
@@ -95,7 +105,7 @@ install_release r2o-signed-2
 grep -qx 'R2O_RAW_DISCOVERY=0' "$INSTALL_ROOT/config" ||
     fail "обновление потеряло явное отключение RAW"
 
-"$MANAGER" rollback --root "$INSTALL_ROOT" >"$WORK/rollback.out" ||
+run_manager rollback --root "$INSTALL_ROOT" >"$WORK/rollback.out" ||
     fail "подписанный откат не выполнился"
 [ "$(sed -n '2p' "$INSTALL_ROOT/release-slots")" = r2o-signed-1 ] &&
     [ "$(sed -n '3p' "$INSTALL_ROOT/release-slots")" = r2o-signed-2 ] ||
@@ -105,7 +115,7 @@ grep -qx 'R2O_RAW_DISCOVERY=0' "$INSTALL_ROOT/config" ||
 
 cp "$WORK/r2o-signed-2.tar.gz" "$WORK/tampered.tar.gz"
 printf 'x' >> "$WORK/tampered.tar.gz"
-if "$MANAGER" install-archive --root "$INSTALL_ROOT" \
+if run_manager install-archive --root "$INSTALL_ROOT" \
     --archive "$WORK/tampered.tar.gz" \
     --manifest "$WORK/r2o-signed-2.json" \
     --signature "$WORK/r2o-signed-2.sig" \

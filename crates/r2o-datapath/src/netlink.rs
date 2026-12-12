@@ -351,8 +351,9 @@ fn align4(value: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
-    fn little_endian() -> bool {
-        u16::from_ne_bytes([1, 0]) == 1
+    fn assert_attr_header(bytes: &[u8], length: u16, kind: u16) {
+        assert_eq!(bytes[..2], length.to_ne_bytes());
+        assert_eq!(bytes[2..], kind.to_ne_bytes());
     }
 
     #[test]
@@ -362,7 +363,7 @@ mod tests {
         assert_eq!(&bytes[18..20], &[0, 1]);
         assert_eq!(&bytes[24..28], &[0, 0, 0, 1]);
         assert_eq!(&bytes[28..32], &[0x11, 0x22, 0x33, 0x44]);
-        if little_endian() {
+        if cfg!(target_endian = "little") {
             assert_eq!(
                 bytes,
                 [
@@ -370,6 +371,37 @@ mod tests {
                     0, 0, 1, 0x11, 0x22, 0x33, 0x44
                 ]
             );
+        } else {
+            assert_eq!(
+                bytes,
+                [
+                    0, 0, 0, 0x20, 3, 1, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 0, 2, 0,
+                    0, 0, 1, 0x11, 0x22, 0x33, 0x44
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn packet_and_native_headers_work_at_every_byte_offset() {
+        let mut packet = header(0x1234, message_type(NFQNL_MSG_PACKET), 0, 0x1234_5678);
+        push_attr(&mut packet, NFQA_MARK, &[0x11, 0x22, 0x33, 0x44]);
+        push_attr(
+            &mut packet,
+            NFQA_TIMESTAMP,
+            &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3],
+        );
+        finish(&mut packet);
+        let mut buf = vec![0; packet.len() + 7];
+        for offset in 0..8 {
+            let frame = &mut buf[offset..offset + packet.len()];
+            frame.copy_from_slice(&packet);
+            let msg = MessageIter::new(frame).next().unwrap();
+            assert_eq!(msg.sequence, 0x1234_5678);
+            assert_eq!(msg.body[2..4], [0x12, 0x34]);
+            let parsed = QueuePacket::parse(&msg).unwrap();
+            assert_eq!(parsed.mark, Some(0x1122_3344));
+            assert_eq!(parsed.timestamp_ns, Some(2_000_003_000));
         }
     }
 
@@ -377,7 +409,7 @@ mod tests {
     fn replacement_verdict_carries_payload_and_zero_padding() {
         let bytes = verdict_payload(1, 7, 0x1122_3344, NF_ACCEPT, &[0x45, 1, 2, 3, 4]).unwrap();
         assert_eq!(bytes.len(), 44);
-        assert_eq!(&bytes[32..36], &[9, 0, NFQA_PAYLOAD as u8, 0]);
+        assert_attr_header(&bytes[32..36], 9, NFQA_PAYLOAD);
         assert_eq!(&bytes[36..41], &[0x45, 1, 2, 3, 4]);
         assert_eq!(&bytes[41..44], &[0; 3]);
         assert!(verdict_payload(1, 7, 1, NF_ACCEPT, &[]).is_none());
@@ -397,7 +429,7 @@ mod tests {
         let command = config_command(1, 3, NFQNL_CFG_CMD_BIND, 2);
         assert_eq!(command.len(), 28);
         assert_eq!(&command[18..20], &[0, 1]);
-        assert_eq!(&command[20..24], &[8, 0, NFQA_CFG_CMD as u8, 0]);
+        assert_attr_header(&command[20..24], 8, NFQA_CFG_CMD);
         assert_eq!(&command[24..28], &[NFQNL_CFG_CMD_BIND, 0, 0, 2]);
 
         let bind_ipv6 = config_command(0, 4, NFQNL_CFG_CMD_PF_BIND, libc::AF_INET6 as u16);
@@ -406,13 +438,13 @@ mod tests {
 
         let params = config_params(1, 4, 0xffff, 1024, true);
         assert_eq!(params.len(), 56);
-        assert_eq!(&params[20..24], &[9, 0, NFQA_CFG_PARAMS as u8, 0]);
+        assert_attr_header(&params[20..24], 9, NFQA_CFG_PARAMS);
         assert_eq!(&params[24..28], &[0, 0, 0xff, 0xff]);
         assert_eq!(params[28], NFQNL_COPY_PACKET);
         assert_eq!(&params[29..32], &[0; 3]);
-        assert_eq!(&params[40..44], &[8, 0, NFQA_CFG_FLAGS as u8, 0]);
+        assert_attr_header(&params[40..44], 8, NFQA_CFG_FLAGS);
         assert_eq!(&params[44..48], &[0, 0, 0, NFQA_CFG_F_FAIL_OPEN as u8]);
-        assert_eq!(&params[48..52], &[8, 0, NFQA_CFG_MASK as u8, 0]);
+        assert_attr_header(&params[48..52], 8, NFQA_CFG_MASK);
         assert_eq!(
             &params[52..56],
             &[0, 0, 0, (NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_GSO) as u8]

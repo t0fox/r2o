@@ -18,10 +18,13 @@ case "$ABI" in
 esac
 
 : "${ZIG:?не задан путь к Zig}"
-if [ "$ABI" = mipsel ] && [ "$("$ZIG" version)" != 0.15.2 ]; then
-    echo "Для статической сборки MIPSEL нужен Zig 0.15.2" >&2
-    exit 2
-fi
+case "$ABI" in
+    mipsel|mips-openwrt-musl)
+        if [ "$("$ZIG" version)" != 0.15.2 ]; then
+            echo "Для статической сборки $ABI с musl mallocng нужен Zig 0.15.2" >&2
+            exit 2
+        fi ;;
+esac
 cd "$ROOT"
 target_env=$(printf '%s' "$TARGET" | tr '-' '_')
 cargo_target_env=$(printf '%s' "$target_env" | tr '[:lower:]' '[:upper:]')
@@ -38,8 +41,9 @@ export R2O_BUILD_TOOLCHAIN R2O_BUILD_ALLOCATOR
 export "CC_$target_env=$cc"
 export "CARGO_TARGET_${cargo_target_env}_LINKER=$cc"
 rustflags="-Ctarget-feature=+crt-static -Clink-self-contained=no -Crelocation-model=static"
-if [ -n "${R2O_MIPSEL_VERIFY_ALLOCATOR:-}" ]; then
-    test "$ABI" = mipsel
+export R2O_MIPS_VERIFY_ALLOCATOR="${R2O_MIPS_VERIFY_ALLOCATOR:-${R2O_MIPSEL_VERIFY_ALLOCATOR:-0}}"
+if [ "$R2O_MIPS_VERIFY_ALLOCATOR" = 1 ]; then
+    case "$ABI" in mipsel|mips-openwrt-musl) ;; *) exit 2 ;; esac
     rustflags="$rustflags -Cstrip=none -Clink-arg=-Wl,-u,__libc_malloc_impl"
 fi
 export "CARGO_TARGET_${cargo_target_env}_RUSTFLAGS=$rustflags"
