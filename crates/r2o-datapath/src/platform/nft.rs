@@ -43,10 +43,14 @@ pub(super) fn down(name: &str) -> Result<()> {
 
 fn structural(text: &str) -> String {
     let mut elements = false;
+    let mut user_set = false;
     text.lines()
         .filter_map(|line| {
             let line = line.trim();
-            if line.starts_with("elements = {") || elements {
+            if line.starts_with("set ") {
+                user_set = line.starts_with("set user_skip");
+            }
+            if !user_set && (line.starts_with("elements = {") || elements) {
                 elements = !line.ends_with('}');
                 return None;
             }
@@ -209,7 +213,34 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
     } else {
         (String::new(), String::new())
     };
+    let mut user_sets = String::new();
+    let mut user_dst = String::new();
+    let mut user_src = String::new();
+    for (version, family) in [(4, "ip"), (6, "ip6")] {
+        let networks = platform
+            .user
+            .networks(version)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if networks.is_empty() || (version == 6 && !ipv6) {
+            continue;
+        }
+        writeln!(user_sets,"    set user_skip{version} {{ type ipv{version}_addr; flags interval; elements = {{ {networks} }}; }}").unwrap();
+        writeln!(
+            user_dst,
+            "        {family} daddr @user_skip{version} return"
+        )
+        .unwrap();
+        writeln!(
+            user_src,
+            "        {family} saddr @user_skip{version} return"
+        )
+        .unwrap();
+    }
     let config = [
+        ("@USER_SETS@", user_sets),
+        ("@USER_DST@", user_dst),
+        ("@USER_SRC@", user_src),
         ("@MARK@", platform.raw.to_string()),
         ("@WARP_OUTER@", r2o_core::warp::OUTER_MARK.to_string()),
         ("@WARP_IF@", r2o_core::warp::INTERFACE.to_owned()),
@@ -260,7 +291,7 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
     text
 }
 
-fn rst_rules(existing: Option<&str>) -> String {
+fn rst_rules(existing: Option<&str>, user: &r2o_core::cidr::Cidrs) -> String {
     let existing = existing.unwrap_or_default();
     let mut rules = String::new();
     if existing.is_empty() {
@@ -282,6 +313,12 @@ fn rst_rules(existing: Option<&str>) -> String {
     } else {
         rules.push_str("add chain inet r2o_rst output { type filter hook output priority filter; policy accept; }\n");
     }
+    for (version, family) in [(4, "ip"), (6, "ip6")] {
+        let nets = user.networks(version).collect::<Vec<_>>().join(", ");
+        if !nets.is_empty() {
+            writeln!(rules,"add rule inet r2o_rst output tcp flags & rst == rst {family} daddr {{ {nets} }} return").unwrap();
+        }
+    }
     rules.push_str("add rule inet r2o_rst output tcp flags & rst == rst tcp sport . ip daddr . tcp dport @rst4 drop\n");
     rules.push_str("add rule inet r2o_rst output tcp flags & rst == rst tcp sport . ip6 daddr . tcp dport @rst6 drop\n");
     rules
@@ -292,7 +329,7 @@ pub(super) fn install(platform: &Platform, ipv6: bool, leases: &Leases) -> Resul
     if table("r2o")?.is_some() {
         batch_rules.push_str("delete table inet r2o\n");
     }
-    batch_rules.push_str(&rst_rules(table("r2o_rst")?.as_deref()));
+    batch_rules.push_str(&rst_rules(table("r2o_rst")?.as_deref(), &platform.user));
     batch_rules.push_str(&rules(platform, ipv6));
     let now = uptime()?;
     for (&endpoint, &until) in leases {
@@ -494,6 +531,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_exclusions_skip_original_and_reply_before_any_marks_or_queues() {
+        let mut platform = Platform::detect().unwrap();
+        assert!(!rules(&platform, true).contains("user_skip"));
+        platform.user =
+            r2o_core::cidr::Cidrs::user("192.0.2.0/24 # test\n192.0.2.7\n2001:db8::1").unwrap();
+        let text = rules(&platform, true);
+        assert!(text.contains("elements = { 192.0.2.0/24 }"));
+        assert!(!text.contains("192.0.2.7"));
+        for (chain, dir) in [
+            ("dns_output", "daddr"),
+            ("out", "daddr"),
+            ("nat_post", "daddr"),
+            ("forward", "saddr"),
+            ("input", "saddr"),
+        ] {
+            let body = text.split_once(&format!("chain {chain} {{")).unwrap().1;
+            let mut lines = body
+                .lines()
+                .skip(2)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("ip {dir} @user_skip4 return")
+            );
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("ip6 {dir} @user_skip6 return")
+            );
+        }
+        let rst = rst_rules(None, &platform.user);
+        assert!(rst.find("192.0.2.0/24").unwrap() < rst.find("drop").unwrap());
+        assert!(!rules(&platform, false).contains("user_skip6"));
+        let live = "set user_skip4 {\n elements = { 192.0.2.1 }\n}";
+        assert_ne!(
+            structural(live),
+            structural(&live.replace("192.0.2.1", "192.0.2.2"))
+        );
+    }
+
+    #[test]
     fn keeps_native_flowtable_devices_priority_and_offload_flags() {
         let listing = "table inet fw4 { # handle 1\n\tflowtable ft { # handle 2\n\t\thook ingress priority filter\n\t\tdevices = { \"eth1\", \"lan1\" }\n\t\tflags offload\n\t\tcounter\n\t}\n}";
         assert_eq!(
@@ -523,6 +601,8 @@ mod tests {
             dns: "53, 853".into(),
             early: 8,
             voice_window: (0, 4),
+            user: Default::default(),
+            user_digest: None,
             plain: Vec::new(),
             gate: None,
             software_path: Vec::new(),

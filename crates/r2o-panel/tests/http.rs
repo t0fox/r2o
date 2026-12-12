@@ -1808,3 +1808,84 @@ fn config_parser_honors_overrides_and_keeps_unknown_keys_visible() {
     fs::write(&path, format!("FUTURE_KEY={}\n", "x".repeat(2040))).unwrap();
     assert!(parse_config(&path, &mut config, &[]).is_err());
 }
+
+#[test]
+#[cfg(unix)]
+fn exclusions_validate_before_replacing_and_never_edit_ru_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.state_dir = temp.0.clone();
+    config.manager_root = temp.0.clone();
+    config.service_path = temp.file("service.sh");
+    fs::write(
+        &config.service_path,
+        "#!/bin/sh\n[ \"$1\" = exclusions-apply ]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config.service_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = temp.file("user-cidr.txt");
+    fs::create_dir(temp.file("lists")).unwrap();
+    let ru = temp.file("lists/ru-cidr.txt");
+    fs::write(&ru, "192.0.2.0/24\n").unwrap();
+    let route = "/api/exclusions";
+    let next = "192.0.2.7 # VPN\n2001:db8:1::/48 # Дом\n";
+    let edit = json!({"previous":"","list":next}).to_string();
+    assert_eq!(proxy_post(&config, route, &edit).status, 403);
+    config.control_enabled = true;
+    assert_eq!(
+        request(
+            &config,
+            "POST /api/exclusions HTTP/1.1\r\nHost: router.local\r\nOrigin: http://other\r\n\r\n"
+        )
+        .0,
+        403
+    );
+    for invalid in [
+        json!({"endpoint":"example.org:443"}),
+        json!({"previous":"","list":"1.2.3.4\n::1/129"}),
+    ] {
+        assert_eq!(proxy_post(&config, route, &invalid.to_string()).status, 400);
+    }
+    assert!(!path.exists());
+    let post = |body: &str| {
+        let reply = proxy_post(&config, route, body);
+        assert_eq!(
+            reply.status,
+            202,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = request(
+                &config,
+                "GET /api/status HTTP/1.1\r\nHost: router.local\r\n\r\n",
+            )
+            .2;
+            if serde_json::from_str::<Value>(&status).unwrap()["snapshot"]["control_state"]
+                == "done"
+            {
+                break;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    post(&edit);
+    assert_eq!(proxy_post(&config, route, &edit).status, 409);
+    post(r#"{"endpoint":"[2001:db8:1::123]:443"}"#);
+    assert_eq!(fs::read_to_string(&path).unwrap(), next);
+    post(r#"{"endpoint":"[2001:db8::7]:443"}"#);
+    let list = format!("{next}2001:db8::7\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), list);
+    fs::remove_file(&ru).unwrap();
+    let res = request(
+        &config,
+        "GET /api/exclusions HTTP/1.1\r\nHost: router.local\r\n\r\n",
+    );
+    assert_eq!(serde_json::from_str::<Value>(&res.2).unwrap()["list"], list);
+    post(&json!({"previous":list,"list":""}).to_string());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    assert!(!ru.exists());
+}

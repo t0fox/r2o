@@ -2,7 +2,10 @@ use super::*;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-const PRIVATE: [&str; 5] = [
+const PPE_CHAINS: [(&str, &str); 2] = [("PREROUTING", "R2O_PPE_PRE"), ("FORWARD", "R2O_PPE_FWD")];
+const PRIVATE: [&str; 7] = [
+    "R2O_PPE_PRE",
+    "R2O_PPE_FWD",
     "R2O_OUT",
     "R2O_IN",
     "R2O_INPUT",
@@ -296,6 +299,113 @@ fn owner_rule(rule: &str) -> bool {
 struct OptionalMatches {
     ppe: bool,
     late_stun: bool,
+}
+
+// Один адрес обходится обычным матчем ядра. Для нескольких префиксов
+// используем hash:net, если он доступен на данной прошивке. Имя зависит от
+// содержимого, поэтому до commit/rollback старые правила сохраняют свой набор.
+fn user_set_name(version: u8, networks: &[String]) -> String {
+    let digest = format!("{:x}", Sha256::digest(networks.join("\n").as_bytes()));
+    format!("r2o_skip{version}_{}", &digest[..16])
+}
+
+fn used_set(state: &Rules, version: u8) -> Option<&str> {
+    let prefix = format!("r2o_skip{version}_");
+    state.chains.get("R2O_OUT")?.iter().find_map(|rule| {
+        let name = rule
+            .strip_prefix("-m set --match-set ")?
+            .strip_suffix(" dst -j RETURN")?;
+        let key = name.strip_prefix(&prefix)?;
+        (key.len() == 16 && key.bytes().all(|c| c.is_ascii_hexdigit())).then_some(name)
+    })
+}
+
+fn prepare_user_set(version: u8, nets: &[String]) -> Option<String> {
+    if nets.len() < 2
+        || !available("ipset")
+        || command(tool(version), &["-m", "set", "--help"], None).is_err()
+    {
+        return None;
+    }
+    let name = user_set_name(version, nets);
+    let family = if version == 4 { "inet" } else { "inet6" };
+    let tmp = format!("r2o_stage{version}_{}", std::process::id());
+    let create = |set: &str| {
+        command(
+            "ipset",
+            &[
+                "-exist", "create", set, "hash:net", "family", family, "hashsize", "64",
+            ],
+            None,
+        )
+    };
+    create(&name).ok()?;
+    let result = (|| -> Result<()> {
+        create(&tmp)?;
+        let mut batch = format!("flush {tmp}\n");
+        for net in nets {
+            writeln!(batch, "add {tmp} {net}").unwrap();
+        }
+        writeln!(batch, "swap {tmp} {name}").unwrap();
+        command("ipset", &["restore"], Some(&batch))?;
+        Ok(())
+    })();
+    let _ = command("ipset", &["destroy", &tmp], None);
+    if result.is_err() {
+        let _ = command("ipset", &["destroy", &name], None);
+        return None;
+    }
+    Some(name)
+}
+
+fn user_returns(rules: &mut Rules, nets: &[String], set: Option<&str>) {
+    if nets.is_empty() {
+        return;
+    }
+    // Правила PPE находятся в системных цепочках. RETURN допустим только
+    // внутри собственного перехода, иначе он пропустил бы чужие правила.
+    for (hook, private) in PPE_CHAINS {
+        if let Some(hooks) = rules.hooks.get_mut(hook) {
+            let count = hooks.iter().take_while(|(_, rule)| ppe_rule(rule)).count();
+            if count != 0 {
+                let body = hooks.drain(..count).map(|(_, rule)| rule).collect();
+                rules.chains.insert(private.into(), body);
+                hooks.insert(
+                    0,
+                    (1, format!("-m comment --comment {PPE_TAG} -j {private}")),
+                );
+                for (i, (index, _)) in hooks.iter_mut().enumerate() {
+                    *index = i + 1;
+                }
+            }
+        }
+    }
+    for (chain, source) in [
+        ("R2O_OUT", false),
+        ("R2O_DNS_OUT", false),
+        ("R2O_DNS_IN", true),
+        ("R2O_INPUT", true),
+        ("R2O_IN", true),
+        ("R2O_PPE_PRE", false),
+        // До обратного NAT ответ UDP тоже попадает под --dports 0:65535.
+        ("R2O_PPE_PRE", true),
+        ("R2O_PPE_FWD", false),
+        ("R2O_PPE_FWD", true),
+    ] {
+        let Some(body) = rules.chains.get_mut(chain) else {
+            continue;
+        };
+        if let Some(name) = set {
+            let dir = if source { "src" } else { "dst" };
+            body.insert(0, format!("-m set --match-set {name} {dir} -j RETURN"));
+        } else {
+            let flag = if source { "-s" } else { "-d" };
+            body.splice(
+                0..0,
+                nets.iter().map(|net| format!("{flag} {net} -j RETURN")),
+            );
+        }
+    }
 }
 
 fn mangle(
@@ -830,6 +940,18 @@ pub(super) fn fingerprint(platform: &Platform, ipv6: bool, hash: &mut Sha256) ->
             "{version}:{table}:{:?}:{:?}",
             state.chains, state.hooks
         ));
+        if table == "mangle"
+            && let Some(name) = used_set(&state, version)
+        {
+            // Отслеживаем и очистку содержимого ipset без удаления правила.
+            let listing = command("ipset", &["save", name], None)?;
+            let mut members = listing
+                .lines()
+                .filter(|line| line.starts_with("add "))
+                .collect::<Vec<_>>();
+            members.sort_unstable();
+            hash.update(members.join("\n"));
+        }
         if table == "mangle" && value("R2O_PPE_DEOFFLOAD", "1") != "0" {
             // После перезагрузки NDM цель PPE может появиться после базовых цепочек.
             hash.update(ppe_target(platform, version).unwrap_or_default());
@@ -983,11 +1105,24 @@ pub(super) fn ppe_coverage(platform: &Platform, version: u8) -> Result<Option<(u
     let mut expected = 0;
     let mut found = 0;
     for (chain, rules) in desired.hooks {
-        let hooks = live.hooks.get(&chain).into_iter().flatten();
-        let installed: BTreeSet<_> = hooks
-            .take_while(|(index, _)| *index <= rules.len())
-            .map(|(_, rule)| rule.replace("\"r2o-ppe\"", PPE_TAG))
-            .collect();
+        let private = PPE_CHAINS
+            .iter()
+            .find(|(hook, _)| *hook == chain)
+            .and_then(|(_, name)| live.chains.get(*name));
+        let installed: BTreeSet<_> = if let Some(body) = private {
+            body.iter()
+                .filter(|rule| ppe_rule(rule))
+                .map(|rule| rule.replace("\"r2o-ppe\"", PPE_TAG))
+                .collect()
+        } else {
+            live.hooks
+                .get(&chain)
+                .into_iter()
+                .flatten()
+                .take_while(|(index, _)| *index <= rules.len())
+                .map(|(_, rule)| rule.replace("\"r2o-ppe\"", PPE_TAG))
+                .collect()
+        };
         let desired: BTreeSet<_> = rules.iter().map(|(_, rule)| rule).collect();
         expected += desired.len();
         found += desired
@@ -1075,6 +1210,8 @@ pub(super) fn install(
     exclusions: &str,
 ) -> Result<()> {
     let mut applied = Vec::new();
+    let mut obsolete = Vec::new();
+    let mut staged = Vec::new();
     let result = (|| {
         let mut ppe_error = None;
         for (version, table) in [(4, "nat"), (4, "mangle"), (6, "mangle")] {
@@ -1104,10 +1241,27 @@ pub(super) fn install(
                     && platform.kind == Kind::Keenetic
                     && command(tool(version), &["-m", "u32", "--help"], None).is_ok(),
             };
+            let nets = if table == "mangle" && (version == 4 || ipv6) {
+                platform.user.networks(version).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let set = prepare_user_set(version, &nets);
+            let old = used_set(&before, version);
+            if old != set.as_deref() {
+                if let Some(old) = old {
+                    obsolete.push(old.to_owned());
+                }
+                if let Some(new) = &set {
+                    staged.push(new.clone());
+                }
+            }
             let make_mangle = |broadcast: &[IpAddr], features| {
-                mangle(
+                let mut rules = mangle(
                     platform, version, exclusions, &sets, broadcast, features, &owners,
-                )
+                );
+                user_returns(&mut rules, &nets, set.as_deref());
+                rules
             };
             let desired = if table == "nat" {
                 nat(platform, &before, &listing)
@@ -1191,7 +1345,13 @@ pub(super) fn install(
                 errors.push(format!("откат IPv{version} {table}: {rollback}"));
             }
         }
+        for name in staged {
+            let _ = command("ipset", &["destroy", &name], None);
+        }
         return Err(error(errors.join("; ")));
+    }
+    for name in obsolete {
+        let _ = command("ipset", &["destroy", &name], None);
     }
     Ok(())
 }
@@ -1207,7 +1367,11 @@ pub(super) fn down(platform: &Platform) -> Result<()> {
             if table == "mangle" && platform.kind == Kind::Keenetic {
                 owner_rules(platform, version, &before)?;
             }
-            Iptables { version, table }.apply(&render(&before, &Rules::default()))
+            Iptables { version, table }.apply(&render(&before, &Rules::default()))?;
+            if let Some(name) = used_set(&before, version) {
+                let _ = command("ipset", &["destroy", name], None);
+            }
+            Ok(())
         });
         if let Err(err) = result
             && (version == 4 || platform.ipv6 && !err.to_string().contains("Table does not exist"))
@@ -1256,6 +1420,62 @@ pub(super) fn clear_ppe() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_exclusions_precede_dns_marks_queue_and_ppe_inside_owned_chains() {
+        let mut platform = Platform::detect().unwrap();
+        platform.plain = Endpoint::targets("tcp://192.0.2.7:53").unwrap();
+        let mut rules = mangle(
+            &platform,
+            4,
+            "",
+            &[DnsSet::Pair].into_iter().collect(),
+            &[],
+            OptionalMatches {
+                ppe: false,
+                late_stun: false,
+            },
+            &BTreeMap::new(),
+        );
+        for hook in ["PREROUTING", "FORWARD"] {
+            rules
+                .hooks
+                .entry(hook.to_owned())
+                .or_default()
+                .insert(0, (1, "-m comment --comment r2o-ppe -j PPE".into()));
+        }
+        let nets = vec!["192.0.2.7/32".to_string()];
+        user_returns(&mut rules, &nets, None);
+        for chain in ["R2O_OUT", "R2O_DNS_OUT", "R2O_PPE_PRE", "R2O_PPE_FWD"] {
+            assert!(
+                rules.chains[chain]
+                    .iter()
+                    .take(2)
+                    .any(|x| x == "-d 192.0.2.7/32 -j RETURN")
+            );
+        }
+        for chain in [
+            "R2O_IN",
+            "R2O_INPUT",
+            "R2O_DNS_IN",
+            "R2O_PPE_PRE",
+            "R2O_PPE_FWD",
+        ] {
+            assert_eq!(rules.chains[chain][0], "-s 192.0.2.7/32 -j RETURN");
+        }
+        assert!(
+            rules
+                .hooks
+                .values()
+                .flatten()
+                .all(|(_, rule)| !rule.contains("RETURN"))
+        );
+        assert_eq!(rules.hooks["FORWARD"][1], (2, "-j R2O_IN".to_string()));
+        let name = user_set_name(4, &nets);
+        user_returns(&mut rules, &nets, Some(&name));
+        assert_eq!(used_set(&rules, 4), Some(name.as_str()));
+        assert!(rules.chains["R2O_IN"][0].ends_with(" src -j RETURN"));
+    }
 
     #[test]
     fn legacy_wait_threshold_matches_iptables_tools() {

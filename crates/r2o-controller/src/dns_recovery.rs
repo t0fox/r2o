@@ -146,6 +146,9 @@ impl Request {
             _ => return None,
         };
         let endpoint = SocketAddr::new(live.ip.parse().ok()?, service.port);
+        if super::excluded(endpoint.ip()) {
+            return None;
+        }
         let endpoint_family = if endpoint.is_ipv4() { 4 } else { 6 };
         if family.is_some_and(|allowed| allowed != endpoint_family) {
             return None;

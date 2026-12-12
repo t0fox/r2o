@@ -4052,3 +4052,15 @@ button.metric-card:hover::after { border-color: var(--acc); }
   #diagnostics .diag-stat-strip > div:last-child { grid-column: 1/-1; display: flex; align-items: center; justify-content: space-between; }
   #diagnostics .diag-stat-strip > div:last-child dd { margin: 0; }
 }
+
+#user-exclusions { padding: 16px 20px; font-size: .88rem; color: var(--ink-2); }
+#user-exclusions summary { color: var(--ink); cursor: pointer; font-weight: 650; }
+#user-exclusions label { display: block; margin-top: 16px; }
+#exclusion-text {
+  display: block; width: 100%; margin: 10px 0; padding: 10px 12px; resize: vertical;
+  font: .85rem/1.6 var(--mono); color: var(--ink); background: var(--surface-2);
+  border: 1px solid var(--line-strong); border-radius: 9px;
+}
+.exclusion-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+#boxes .exclude-ip { display: block; min-height: 30px; padding: 4px 8px; margin-top: 5px; font-size: .75rem; white-space: normal; }
+@media (pointer: coarse) { #boxes .exclude-ip { min-height: 44px; } }

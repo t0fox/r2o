@@ -38,6 +38,15 @@ NFT_TABLE=r2o_tg
 [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "неверный TG_PORT" >&2; exit 2; }
 
 nft_list() { printf '%s' "$1" | sed 's/ /, /g'; }
+# В правила попадает только нормализованный вывод общего парсера R2O.
+nft_user_returns() {
+    printf '%s\n' "$USER_CIDRS" | awk 'NF==2 {
+      n[$1]=n[$1] (n[$1] ? ", " : "") $2
+    } END {
+      if (n[4]) print "ip daddr { " n[4] " } return comment \"r2o-user-" stamp "\""
+      if (n[6]) print "ip6 daddr { " n[6] " } return comment \"r2o-user-" stamp "\""
+    }' stamp="$USER_STAMP"
+}
 nft_redirects() {
     for port in $TCP_PORTS; do
         printf '\t\tip daddr @tg4 tcp dport %s redirect to :%s\n' "$port" "$PORT"
@@ -57,6 +66,7 @@ table inet $NFT_TABLE {
 	set tg6_pairs { type ipv6_addr . inet_service; }
 	chain pre {
 		type nat hook prerouting priority dstnat - 1; policy accept;
+		$(nft_user_returns)
 		ip daddr . tcp dport @tg4_pairs counter redirect to :$PORT
 		ip6 daddr . tcp dport @tg6_pairs counter redirect to :$PORT
 		$(nft_redirects)
@@ -64,6 +74,7 @@ table inet $NFT_TABLE {
 	chain out {
 		type nat hook output priority -101; policy accept;
 		meta mark $OUTBOUND_MARK return
+		$(nft_user_returns)
 		ip daddr . tcp dport @tg4_pairs counter redirect to :$PORT
 		ip6 daddr . tcp dport @tg6_pairs counter redirect to :$PORT
 		$(nft_redirects)
@@ -85,6 +96,10 @@ nft_owned() {
 nft_installed() {
     listed=$(nft list table inet "$NFT_TABLE" 2>/dev/null) || return 1
     nft_owned || return 1
+    if [ -n "$USER_CIDRS" ]; then
+        [ "$(printf '%s\n' "$listed" | grep -c "r2o-user-$USER_STAMP")" -eq "$USER_RULES" ] || return 1
+    elif printf '%s\n' "$listed" | grep -q 'r2o-user-'; then return 1
+    fi
     [ "$(printf '%s\n' "$listed" | grep -c "redirect to :$PORT")" -eq 12 ] || return 1
     for port in $TCP_PORTS; do
         [ "$(printf '%s\n' "$listed" | grep -cF "tcp dport $port redirect to :$PORT")" -eq 4 ] || return 1
@@ -188,6 +203,9 @@ family_hooks() {
 }
 
 family_rules() {
+    printf '%s\n' "$USER_CIDRS" | awk -v family="$family" -v chain="$CHAIN" '
+        $1==family { print "-A " chain " -d " $2 " -j RETURN" }
+    '
     for cidr in $cidrs; do
         for port in $TCP_PORTS; do
             printf '%s\n' "-A $CHAIN -d $cidr -p tcp -m tcp --dport $port -j REDIRECT --to-ports $PORT"
@@ -483,8 +501,18 @@ printf '%s\n' "$$" > "$work/pid"
 
 action=${1:-}
 DC_MAP_RECORDS=
+USER_CIDRS=
+USER_STAMP=
+USER_RULES=0
 case "$action" in
     start|heal|sync-dc-map)
+        if [ -s "${STATE_DIR:-$ROOT/state}/user-cidr.txt" ]; then
+            USER_CIDRS=$("${R2O_FIREWALL:-$(dirname -- "$0")/r2o-firewall.sh}" user-cidrs) || exit 1
+            if [ "$FW" = nft ]; then
+                USER_STAMP=$(printf '%s\n' "$USER_CIDRS" | cksum | awk '{print $1}')
+                USER_RULES=$(printf '%s\n' "$USER_CIDRS" | awk 'NF==2 && !seen[$1]++ {n+=2} END{print n+0}')
+            fi
+        fi
         if [ -e "$DC_MAP_ENDPOINTS" ]; then
             if [ ! -f "$DC_MAP_ENDPOINTS" ] || ! DC_MAP_RECORDS=$(manifest_records); then
                 echo "манифест Telegram DC повреждён; действующие правила сохранены" >&2

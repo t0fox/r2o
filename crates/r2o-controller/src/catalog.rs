@@ -643,6 +643,65 @@ impl Catalog {
         self.boxes.len() - 1
     }
 
+    /// Убираем привязки всех портов и протоколов к серверу. У имени
+    /// могут остаться другие адреса с тем же планом и профилем.
+    pub fn remove_excluded(&mut self, list: &r2o_core::cidr::Cidrs) -> Result<usize, CatalogError> {
+        if list.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        let mut names = HashSet::new();
+        let scope = |b: &Binding| {
+            (
+                b.target.clone(),
+                b.plan_id.clone(),
+                if b.family == 0 { 4 } else { b.family },
+                if b.transport == 0 { 6 } else { b.transport },
+                b.shape,
+            )
+        };
+        for record in &mut self.boxes {
+            record.bindings.retain(|b| {
+                if !list.contains_endpoint(&b.endpoint) && !list.contains_endpoint(&b.target) {
+                    return true;
+                }
+                removed += 1;
+                if b.kind == "name" {
+                    names.insert(scope(b));
+                }
+                false
+            });
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        if !names.is_empty()
+            && let Some(state) = &mut self.domain_state
+        {
+            for b in self
+                .boxes
+                .iter()
+                .flat_map(|r| &r.bindings)
+                .filter(|b| b.kind == "name")
+            {
+                names.remove(&scope(b));
+            }
+            state.observations.retain(|o| {
+                !names.contains(&(
+                    o.name.clone(),
+                    o.plan_id.clone(),
+                    o.key.family,
+                    o.key.transport,
+                    o.key.shape,
+                ))
+            });
+            state.restore()?;
+        }
+        self.prune_empty_boxes();
+        self.prune_unavailable_domain_groups();
+        Ok(removed)
+    }
+
     /// Combine the local changes made since `base` with a newer persisted snapshot.
     ///
     /// Catalog persistence is intentionally delayed. Family-specific controllers
@@ -2339,4 +2398,60 @@ mod optional_timestamp_ref {
 
 fn option_is_zero(value: &Option<i64>) -> bool {
     value.is_none_or(|timestamp| timestamp == 0)
+}
+
+#[test]
+fn excluded_server_does_not_remove_other_addresses_or_names() {
+    let list = r2o_core::cidr::Cidrs::user("192.0.2.0/25\n2001:db8::5").unwrap();
+    let mut catalog = Catalog::default();
+    let i = catalog.r2o_box_ensure("shared");
+    for (kind, target, endpoint) in [
+        ("addr", "192.0.2.3", ""),
+        ("name", "a.example.org", "192.0.2.1:443"),
+        ("name", "a.example.org", "192.0.2.254:443"),
+        ("name", "b.example.org", "[2001:db8::5]:22"),
+        ("name", "legacy.example.org", ""),
+        ("addr", "2001:db8::6", ""),
+    ] {
+        catalog.boxes[i].bindings.push(Binding {
+            kind: kind.into(),
+            target: target.into(),
+            endpoint: endpoint.into(),
+            plan_id: "shared".into(),
+            family: if target.contains(':') || endpoint.starts_with('[') {
+                6
+            } else {
+                4
+            },
+            shape: 1,
+            transport: 6,
+            ..Default::default()
+        });
+    }
+    for (name, family) in [("a.example.org", 4), ("b.example.org", 6)] {
+        catalog
+            .domain_state
+            .get_or_insert_with(Default::default)
+            .observations
+            .push(DomainObservation {
+                name: name.into(),
+                plan_id: "shared".into(),
+                key: GroupKey {
+                    family,
+                    shape: 1,
+                    transport: 6,
+                    ..Default::default()
+                },
+                evidence: 1,
+                ..Default::default()
+            });
+    }
+    assert_eq!(catalog.remove_excluded(&list).unwrap(), 3);
+    assert_eq!(catalog.remove_excluded(&list).unwrap(), 0);
+    let b = &catalog.boxes[i].bindings;
+    assert_eq!(b.len(), 3);
+    assert_eq!(b[0].endpoint, "192.0.2.254:443");
+    assert_eq!(b[1].target, "legacy.example.org");
+    assert_eq!(b[2].target, "2001:db8::6");
+    assert_eq!(catalog.domain_state.unwrap().observations.len(), 1);
 }

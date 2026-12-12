@@ -1114,6 +1114,7 @@
       event.preventDefault();
       self.selectCatalog(link.dataset.catalogJump);
     });
+    this.initExclusions();
     this.initExperienceTabs();
     doc.addEventListener("visibilitychange", function () {
       if (doc.hidden) {
@@ -1800,6 +1801,10 @@
     var cs = str(m.snap.control_state);
     if (cs !== "running") this.engineCommand = null;
     if (this.lastControl === "running" && CONTROL_RESULT[cs]) {
+      if (this.lastAction === "Исключения" && this.$("exclusion-message")) {
+        this.$("exclusion-message").textContent = cs === "done" ? "Исключения применены." :
+          "Список сохранён, но применить его не удалось. Проверьте службу и повторите сохранение.";
+      }
       this.flash = { tone: CONTROL_RESULT[cs].tone, text: CONTROL_RESULT[cs].text, what: this.lastAction || "", at: Date.now() };
     }
     this.lastControl = cs;
@@ -4481,8 +4486,100 @@
       list(box.plans).some(function (p) { return self.matches(p.id); });
   };
 
+  App.prototype.initExclusions = function () {
+    var self = this, card = this.$("user-exclusions"), field = this.$("exclusion-text");
+    if (!card) return;
+    var message = this.$("exclusion-message"), save = this.$("exclusion-save");
+    function load() {
+      if (self.exclusionLoading || self.pending) return;
+      self.exclusionLoading = true;
+      save.disabled = field.disabled = true;
+      message.textContent = "Загружаем список…";
+      self.win.fetch("/api/exclusions", { cache: "no-store" }).then(function (reply) {
+        return reply.json().then(function (body) {
+          if (!reply.ok || typeof body.list !== "string") throw new Error(body.message || "Не удалось получить список");
+          self.exclusionText = body.list;
+          field.value = body.list;
+          field.disabled = false;
+          save.disabled = !self.m || !self.m.snap.controls_enabled;
+          message.textContent = save.disabled ? "Доступен только просмотр." : "";
+        });
+      }).catch(function (error) {
+        message.textContent = error.message || "Не удалось получить список.";
+      }).finally(function () { self.exclusionLoading = false; });
+    }
+    card.addEventListener("toggle", function () {
+      if (card.open && self.exclusionText == null) load();
+    });
+    this.$("exclusion-reload").onclick = function () {
+      if (self.unsavedExclusions()) {
+        self.ask({ title: "Перечитать список?", text: "Несохранённые правки будут потеряны.", yes: "Перечитать" }, load);
+      } else load();
+    };
+    save.onclick = function () {
+      self.ask({ title: "Применить исключения?",
+        text: "Движок перезапустится, если он включён. R2O удалит привязки для всех адресов в списке. После удаления исключения подбор для этого IP начнётся заново.",
+        yes: "Применить" }, function () { self.saveExclusions({ list: field.value, previous: self.exclusionText }); });
+    };
+  };
+
+  App.prototype.unsavedExclusions = function () {
+    return this.exclusionText != null && this.$("exclusion-text").value !== this.exclusionText.replace(/\r\n?/g, "\n");
+  };
+
+  App.prototype.saveExclusions = async function (edit) {
+    var field = this.$("exclusion-text"), message = this.$("exclusion-message");
+    if (this.pending || this.exclusionLoading || !this.m.snap.controls_enabled) return;
+    this.pending = "exclusions";
+    field.disabled = this.$("exclusion-save").disabled = true;
+    try {
+      var reply = await this.win.fetch("/api/exclusions", {
+        method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(edit)
+      });
+      var body = await reply.json();
+      if (!reply.ok) throw new Error(body.message || "Не удалось сохранить исключения.");
+      field.value = this.exclusionText = body.list;
+      this.lastControl = "running";
+      this.lastAction = "Исключения";
+      this.catalogRevision = null;
+      this.flash = { tone: "info", text: body.message, at: Date.now() };
+    } catch (error) {
+      this.flash = { tone: "bad", text: error.message || "Не удалось сохранить исключения.", at: Date.now() };
+    } finally {
+      message.textContent = this.flash.text;
+      this.pending = null;
+      field.disabled = this.$("exclusion-save").disabled = this.exclusionText == null;
+      this.renderNotice();
+      this.poll();
+    }
+  };
+
+  App.prototype.exclusionButton = function (cell, binding) {
+    var self = this, endpoint = str(binding.endpoint || (binding.kind !== "name" && binding.target) || "");
+    var ip = endpoint.replace(/^\[([^\]]+)\]:\d+$/, "$1").replace(/^([\d.]+):\d+$/, "$1");
+    if (!/^([\d.]+|[a-fA-F\d.]*:[a-fA-F\d:.]+)$/.test(ip)) return;
+    var button = el(this.doc, "button", "btn exclude-ip", "Не трогать");
+    button.type = "button";
+    button.setAttribute("aria-label", "Не трогать " + ip);
+    button.disabled = !this.m.snap.controls_enabled;
+    if (ip !== binding.target) cell.appendChild(el(this.doc, "small", "", ip));
+    button.onclick = function () {
+      if (self.unsavedExclusions()) {
+        var card = self.$("user-exclusions");
+        card.open = true;
+        self.$("exclusion-message").textContent = "Сначала сохраните правки в списке или перечитайте его.";
+        self.$("exclusion-text").focus();
+        return;
+      }
+      self.ask({ title: "Не трогать " + ip + "?",
+        text: "R2O пропустит все соединения с этим IP на любых портах и удалит его привязки, включая другие домены. Движок перезапустится, если он включён.",
+        yes: "Не трогать" }, function () { self.saveExclusions({ endpoint: endpoint }); });
+    };
+    cell.appendChild(button);
+  };
+
   App.prototype.bindingMatches = function (binding) {
-    return this.matches(binding.target) || this.matches(targetLabel(binding.target));
+    return this.matches(binding.endpoint) || this.matches(binding.target) || this.matches(targetLabel(binding.target));
   };
 
   App.prototype.selectCatalog = function (view, quiet) {
@@ -4788,7 +4885,7 @@
       if (!m.boxes.length) {
         var e = el(doc, "p", "empty");
         add(e, el(doc, "b", "", "Каталог пуст. "),
-          "Коробка появится, когда R2O подтвердит блокировку, измерит её поведение и найдёт обход. Начальных списков нет — всё узнаётся по живому трафику.");
+          "Коробка появится, когда R2O подтвердит блокировку, измерит её поведение и найдёт обход. Подбор начинается по живому трафику.");
         return [e];
       }
       var out = [];
@@ -5246,6 +5343,7 @@
         tr.setAttribute("data-enabled", String(bd.enabled !== false));
         var t = el(doc, "td", "t", targetLabel(bd.target));
         if (bd.kind === "addr") t.appendChild(el(doc, "small", "", "адрес"));
+        self.exclusionButton(t, bd);
         var proto = el(doc, "td", "n c-proto", shapeLabel(bd.shape, bd.transport) + " · " + familyLabel(bd.family));
         var lv = el(doc, "td", "c-level");
         add(lv, tag(doc, str(bd.level_name) || "не измерено", (bd.level || 0) >= 3 ? "ok" : (bd.level || 0) > 0 ? "warn" : "mute"));
@@ -5274,7 +5372,11 @@
       det.appendChild(el(doc, "summary", "",
         (visible.length ? "Ещё " : "") + count(covered.length, "цель покрыта", "цели покрыты", "целей покрыты") + " семействами"));
       var ul = el(doc, "ul");
-      covered.forEach(function (v) { ul.appendChild(el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix)); });
+      covered.forEach(function (v) {
+        var row = el(doc, "li", "", targetLabel(v.bd.target) + " → *." + v.g.suffix);
+        self.exclusionButton(row, v.bd);
+        ul.appendChild(row);
+      });
       det.appendChild(ul);
       mainCol.appendChild(det);
     }

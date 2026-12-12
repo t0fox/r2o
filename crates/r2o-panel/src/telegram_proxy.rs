@@ -98,7 +98,7 @@ impl Settings {
             )
             .as_bytes(),
         );
-        r2o_write_config_atomically(path, &output, &metadata, "cf-proxy")
+        r2o_write_config_atomically(path, &output, Some(&metadata), "cf-proxy")
     }
 }
 

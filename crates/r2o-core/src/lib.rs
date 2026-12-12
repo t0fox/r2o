@@ -1,4 +1,5 @@
 pub mod addr;
+pub mod cidr;
 pub mod control;
 pub mod dns;
 pub mod dns_config;

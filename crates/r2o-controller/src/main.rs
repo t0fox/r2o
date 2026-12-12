@@ -25,6 +25,8 @@ use r2o_controller::classify::{
 use r2o_controller::classify_json::result_json_value as classify_result_json_value;
 #[cfg(unix)]
 use r2o_controller::compose::r2o_plan_tlv_stamp_ident;
+#[cfg(unix)]
+use r2o_controller::discovery::{excluded, excluded_endpoint, load_exclusions, prune_excluded};
 use r2o_controller::domain::normalize;
 #[cfg(unix)]
 use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
@@ -50,6 +52,8 @@ use r2o_controller::voice_measure::{
     r2o_format_voice_measurement, r2o_measure_voice, r2o_parse_voice_options,
 };
 use r2o_controller::voice_targets::{r2o_format_voice_targets, r2o_read_voice_targets};
+#[cfg(unix)]
+use r2o_core::cidr::{Cidrs, endpoint_ip as r2o_endpoint_ip};
 use r2o_core::control::{
     self, ADDR_PROBE_LEASE_MAX_MS, COMMAND_ARM_SHAPE, COMMAND_CLEAR, COMMAND_DEL_ADDR,
     COMMAND_DEL_ADDR_PROBE, COMMAND_DEL_NAME, COMMAND_DEL_VOICE_ADDR_PROBE, COMMAND_SET_ADDR,
@@ -1223,6 +1227,12 @@ fn run(arguments: Vec<std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
         #[cfg(not(unix))]
         return Err("управляющий AF_UNIX сокет поддерживается только на Unix".into());
     }
+    #[cfg(unix)]
+    if arguments.len() == 2 && arguments[0] == "--prune-excluded" {
+        let path = Path::new(&arguments[1]);
+        load_exclusions(path)?;
+        return saved_state::prune_excluded(path);
+    }
     if arguments.len() == 2 && arguments[0] == "--clear-catalog" {
         #[cfg(unix)]
         return saved_state::clear(Path::new(&arguments[1]));
@@ -2067,7 +2077,7 @@ fn serve_usage() -> &'static str {
 
 fn print_help() {
     println!(
-        "r2o-controller — каталог и контроллер r2o\n\nИспользование:\n  r2o-controller --check-catalog ФАЙЛ\n  r2o-controller --clear-catalog ФАЙЛ\n  r2o-controller --classify HOST PORT SNI [REPEATS] [--modern] [--allow-loopback] [--mark N] [--only ИМЯ] [--skip ИМЯ ...] [--save-plan ФАЙЛ] [--arm СОКЕТ]\n  r2o-controller --probe-response HOST PORT SNI [REPEATS]\n  r2o-controller --set-name СОКЕТ HOST FAMILY SHAPE ПЛАН.r2op\n  r2o-controller --set-addr СОКЕТ IP SHAPE ПЛАН.r2op\n  r2o-controller --del-addr СОКЕТ IP SHAPE\n  r2o-controller --apply-catalog СОКЕТ КАТАЛОГ.json\n  r2o-controller --recheck-name СОКЕТ HOST FAMILY SHAPE КАТАЛОГ.json\n  r2o-controller --mark-recheck HOST FAMILY SHAPE КАТАЛОГ.json\n  r2o-controller --serve СОКЕТ КАТАЛОГ.json [--discover] [--mark N] [--measure-mark N]\n  r2o-controller --watch СОКЕТ\n  r2o-controller --journal СОКЕТ\n  r2o-controller --http-candidates\n  r2o-controller --self-check\n  r2o-controller --version\n  r2o-controller --help\n\nFAMILY: ipv4 или ipv6. SHAPE: modern, legacy, ech, http, quic или voice; voice использует HOST @discord-voice. Адресная привязка принимает modern, legacy, ech, quic или voice. QUIC поддерживает планы quicsplit, quicdeny, четыре формы IP-фрагментации после контрольной пробы, удлинение UDP, нулевую 16-байтовую фальшивку и пару фальшивых quic5 с TTL 3 после подтверждённого рукопожатия и зависания; --modern использует сохранённый TLS 1.3 ClientHello; --discover ставит новые TCP SNI в ограниченную очередь классификации и ищет обход HTTP-портала, а для Discord voice запускает ограниченный IP Discovery поиск, требующий --mark; --mark задаёт SO_MARK управляющим зондам и raw-пакетам; --measure-mark задаёт отдельную метку измерений (без неё измерения идут меткой --mark); --save-plan создаёт новый файл и не перезаписывает существующий; --arm передаёт найденный план работающему r2o-datapath для соответствующей формы."
+        "r2o-controller — каталог и контроллер r2o\n\nИспользование:\n  r2o-controller --check-catalog ФАЙЛ\n  r2o-controller --clear-catalog ФАЙЛ\n  r2o-controller --prune-excluded ФАЙЛ\n  r2o-controller --classify HOST PORT SNI [REPEATS] [--modern] [--allow-loopback] [--mark N] [--only ИМЯ] [--skip ИМЯ ...] [--save-plan ФАЙЛ] [--arm СОКЕТ]\n  r2o-controller --probe-response HOST PORT SNI [REPEATS]\n  r2o-controller --set-name СОКЕТ HOST FAMILY SHAPE ПЛАН.r2op\n  r2o-controller --set-addr СОКЕТ IP SHAPE ПЛАН.r2op\n  r2o-controller --del-addr СОКЕТ IP SHAPE\n  r2o-controller --apply-catalog СОКЕТ КАТАЛОГ.json\n  r2o-controller --recheck-name СОКЕТ HOST FAMILY SHAPE КАТАЛОГ.json\n  r2o-controller --mark-recheck HOST FAMILY SHAPE КАТАЛОГ.json\n  r2o-controller --serve СОКЕТ КАТАЛОГ.json [--discover] [--mark N] [--measure-mark N]\n  r2o-controller --watch СОКЕТ\n  r2o-controller --journal СОКЕТ\n  r2o-controller --http-candidates\n  r2o-controller --self-check\n  r2o-controller --version\n  r2o-controller --help\n\nFAMILY: ipv4 или ipv6. SHAPE: modern, legacy, ech, http, quic или voice; voice использует HOST @discord-voice. Адресная привязка принимает modern, legacy, ech, quic или voice. QUIC поддерживает планы quicsplit, quicdeny, четыре формы IP-фрагментации после контрольной пробы, удлинение UDP, нулевую 16-байтовую фальшивку и пару фальшивых quic5 с TTL 3 после подтверждённого рукопожатия и зависания; --modern использует сохранённый TLS 1.3 ClientHello; --discover ставит новые TCP SNI в ограниченную очередь классификации и ищет обход HTTP-портала, а для Discord voice запускает ограниченный IP Discovery поиск, требующий --mark; --mark задаёт SO_MARK управляющим зондам и raw-пакетам; --measure-mark задаёт отдельную метку измерений (без неё измерения идут меткой --mark); --save-plan создаёт новый файл и не перезаписывает существующий; --arm передаёт найденный план работающему r2o-datapath для соответствующей формы."
     );
     println!("  classify: [--white ИМЯ] задаёт ECH-приманку для гипотезы белого ClientHello");
     println!("  classify: [--control-sni ИМЯ] задаёт подтверждённое контрольное имя");
@@ -2251,7 +2261,9 @@ fn set_name_bytes(
 
 #[cfg(unix)]
 fn apply_catalog(socket_path: PathBuf, catalog_path: PathBuf) -> Result<(), Box<dyn Error>> {
-    let catalog = Catalog::load(&catalog_path)?;
+    load_exclusions(&catalog_path)?;
+    let mut catalog = Catalog::load(&catalog_path)?;
+    prune_excluded(&mut catalog)?;
     let mut client = ControlClient::connect(socket_path)?;
     let (_catalog, compiled) = catalog_commands_for_runtime(
         &catalog_path,
@@ -2328,23 +2340,29 @@ fn r2o_new_measurement_gate() -> r2o_controller::r2o_resource_limit::R2oMeasurem
 
 #[cfg(unix)]
 fn load_catalog_for_service(path: &Path) -> Result<Catalog, r2o_controller::catalog::CatalogError> {
-    let Ok(_lock) = CatalogLock::acquire(path) else {
-        return Catalog::load(path);
-    };
+    let lock = CatalogLock::acquire(path);
     let mut catalog = Catalog::load(path)?;
+    let excluded_count = prune_excluded(&mut catalog)?;
+    let Ok(_lock) = lock else {
+        return Ok(catalog);
+    };
     let Some(now) = r2o_wall_now_unix() else {
         return Ok(catalog);
     };
     let removed = catalog.fold_equivalent_plans();
-    if removed == 0 {
+    if removed == 0 && excluded_count == 0 {
         return Ok(catalog);
     }
     if let Err(error) = catalog.save_atomic(path, now) {
         eprintln!("Не удалось сохранить объединённые планы Discovery: {error}");
         // После ошибки перечитываем последний доступный целостный снимок.
-        return Catalog::load(path);
+        let mut previous = Catalog::load(path)?;
+        prune_excluded(&mut previous)?;
+        return Ok(previous);
     }
-    println!("Discovery: удалено повторяющихся записей плана: {removed}");
+    println!(
+        "Discovery: удалено повторяющихся записей плана: {removed}, исключённых привязок: {excluded_count}"
+    );
     Ok(catalog)
 }
 
@@ -2368,6 +2386,7 @@ fn serve_catalog(
     install_r2o_controller_signal_handlers()?;
     let _saved_state = saved_state::lock_for_service(&catalog_path)?;
     r2o_first_syn_zones_init(&catalog_path);
+    load_exclusions(&catalog_path)?;
     r2o_ru_zones_init(&catalog_path);
     let (mark, measure_mark) = r2o_serve_probe_marks(mark, measure_mark);
     let dns_endpoints = if discover {
@@ -2613,7 +2632,8 @@ impl R2oCatalogPersistence {
         wall_now: i64,
     ) -> Result<(), Box<dyn Error>> {
         let (_lock, latest) = locked_catalog(path, catalog)?;
-        let merged = Catalog::merge_concurrent_changes(&self.base_catalog, catalog, &latest)?;
+        let mut merged = Catalog::merge_concurrent_changes(&self.base_catalog, catalog, &latest)?;
+        prune_excluded(&mut merged)?;
         merged.save_atomic(path, wall_now)?;
         if merged != *catalog {
             self.generation = self.generation.wrapping_add(1);
@@ -2846,7 +2866,9 @@ fn locked_catalog(
     let lock = CatalogLock::acquire(path)?;
     let catalog = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            Catalog::load(path)?
+            let mut latest = Catalog::load(path)?;
+            prune_excluded(&mut latest)?;
+            latest
         }
         Ok(_) => return Err("путь каталога указывает не на обычный файл".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
@@ -10893,7 +10915,7 @@ fn r2o_early_tcp_start(
     confirm_mark: Option<u32>,
 ) {
     let (origin, server) = flow_socket_addresses(&event.key, event.client_is_low);
-    if server.port() != 443 {
+    if server.port() != 443 || excluded(server.ip()) {
         r2o_early_tcp_release(client, &event.key, false);
         return;
     }
@@ -11573,6 +11595,9 @@ impl R2oFamilyRecoveryWorker {
         client_hello: Option<Vec<u8>>,
         mode: R2oFamilyRecoveryMode,
     ) -> bool {
+        if excluded_endpoint(&target.endpoint) {
+            return false;
+        }
         if r2o_is_ech_shape(target.shape) && client_hello.is_none() {
             candidates.retain(|candidate| candidate.group_plan);
         }
@@ -14947,7 +14972,7 @@ impl R2oLateRxWorker {
         let Some(failure_key) = r2o_late_rx_failure_key(&input) else {
             return false;
         };
-        if self.active.contains(&failure_key) {
+        if excluded_endpoint(&failure_key.target.endpoint) || self.active.contains(&failure_key) {
             return false;
         }
         if let Some(worker) = discovery {
@@ -15131,6 +15156,9 @@ impl HttpSearchWorker {
     }
 
     fn queue(&self, task: HttpSearchTask) -> bool {
+        if excluded_endpoint(&task.target.endpoint) {
+            return false;
+        }
         let Some(jobs) = self.jobs.as_ref() else {
             self.queue_alloc_failures.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -15587,6 +15615,9 @@ impl R2oQuicDiscoveryWorker {
     }
 
     fn queue(&mut self, mut task: R2oQuicDiscoveryTask) -> bool {
+        if excluded(task.server.ip()) {
+            return false;
+        }
         let server = task.server;
         if self.active.contains_key(&server) {
             return false;
@@ -15708,6 +15739,9 @@ impl R2oQuicDiscoveryWorker {
     }
 
     fn queue_plain_dns(&mut self, job: PlainDnsDiscoveryJob) -> bool {
+        if excluded(job.server.ip()) {
+            return false;
+        }
         if self.plain_dns_active || !self.has_capacity() {
             return false;
         }
@@ -15719,6 +15753,9 @@ impl R2oQuicDiscoveryWorker {
     }
 
     fn queue_stun(&mut self, job: StunDiscoveryJob) -> bool {
+        if excluded(job.server.ip()) {
+            return false;
+        }
         let now = std::time::Instant::now();
         self.stun_cooldowns.retain(|_, until| *until > now);
         let server = job.server;
@@ -15991,7 +16028,7 @@ struct R2oCidrCache {
     path: std::path::PathBuf,
     modified: Option<SystemTime>,
     checked: std::time::Instant,
-    cidrs: Vec<(u32, u8)>,
+    cidrs: Cidrs,
 }
 
 #[cfg(unix)]
@@ -16029,7 +16066,7 @@ impl R2oCidrCache {
 
     fn contains(&mut self, ip: std::net::IpAddr) -> bool {
         self.refresh_if_changed();
-        r2o_ipv4_in_cidrs(ip, &self.cidrs)
+        self.cidrs.contains(ip)
     }
 }
 
@@ -16046,29 +16083,10 @@ static R2O_RU_CIDRS: std::sync::OnceLock<std::sync::Mutex<R2oCidrCache>> =
     std::sync::OnceLock::new();
 
 #[cfg(unix)]
-fn r2o_load_ipv4_cidrs(path: &std::path::Path) -> Vec<(u32, u8)> {
-    let mut cidrs = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(path) {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((address, prefix)) = line.split_once('/') else {
-                continue;
-            };
-            let Ok(address) = address.parse::<std::net::Ipv4Addr>() else {
-                continue;
-            };
-            let Ok(prefix) = prefix.parse::<u8>() else {
-                continue;
-            };
-            if prefix <= 32 {
-                cidrs.push((u32::from(address), prefix));
-            }
-        }
-    }
-    cidrs
+fn r2o_load_ipv4_cidrs(path: &std::path::Path) -> Cidrs {
+    std::fs::read_to_string(path)
+        .map(|text| Cidrs::provider_v4(&text))
+        .unwrap_or_default()
 }
 
 /// Загрузить IPv4-диапазоны Google из штатного списка роутера. Список
@@ -16084,22 +16102,6 @@ fn r2o_first_syn_zones_init(catalog_path: &std::path::Path) {
 fn r2o_ru_zones_init(catalog_path: &std::path::Path) {
     let path = catalog_path.with_file_name("lists/ru-cidr.txt");
     let _ = R2O_RU_CIDRS.set(std::sync::Mutex::new(R2oCidrCache::load(path)));
-}
-
-#[cfg(unix)]
-fn r2o_ipv4_in_cidrs(ip: std::net::IpAddr, cidrs: &[(u32, u8)]) -> bool {
-    let std::net::IpAddr::V4(ip) = ip else {
-        return false;
-    };
-    let ip = u32::from(ip);
-    cidrs.iter().any(|(network, prefix)| {
-        let mask = if *prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - u32::from(*prefix))
-        };
-        ip & mask == network & mask
-    })
 }
 
 #[cfg(unix)]
@@ -16121,15 +16123,6 @@ fn r2o_ru_ip(ip: std::net::IpAddr) -> bool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(ip)
     })
-}
-
-#[cfg(unix)]
-fn r2o_endpoint_ip(endpoint: &str) -> Option<std::net::IpAddr> {
-    endpoint
-        .parse::<std::net::SocketAddr>()
-        .ok()
-        .map(|address| address.ip())
-        .or_else(|| endpoint.parse::<std::net::IpAddr>().ok())
 }
 
 /// Российский хост или адрес: для него сначала проверяется прямой HTTPS,
@@ -27399,6 +27392,9 @@ group_block_proven: false,
         trigger_planned: bool,
         trigger_code: Option<u8>,
     ) -> bool {
+        if excluded_endpoint(&target.endpoint) {
+            return false;
+        }
         let now = std::time::Instant::now();
         if let Some(trigger_code) = trigger_code {
             r2o_discovery_trigger_set(&target, trigger_code);
@@ -27795,6 +27791,9 @@ group_block_proven: false,
         trigger_planned: bool,
         trigger_code: Option<u8>,
     ) -> bool {
+        if excluded_endpoint(&target.endpoint) {
+            return false;
+        }
         if self.r2o_discovery_challenge_active(&target, std::time::Instant::now()) {
             return false;
         }
@@ -32537,6 +32536,7 @@ impl ControlClient {
         }
         let mut plain_dns_due: Vec<_> = plain_dns_endpoints
             .into_iter()
+            .filter(|server| !excluded(server.address.ip()))
             .map(|server| (server, std::time::Instant::now()))
             .collect();
         let mut plain_dns_routes = HashMap::new();
@@ -37116,7 +37116,7 @@ impl ControlClient {
                         let Some(sample) = Sample::decode(&frame.body) else {
                             continue;
                         };
-                        if !trials.admits(sample) {
+                        if excluded(sample.server().ip()) || !trials.admits(sample) {
                             continue;
                         }
                         let Some((plan, own)) =
@@ -38558,6 +38558,9 @@ impl ControlClient {
         let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
         for slot in candidates.iter_mut() {
             *slot = None;
+        }
+        if excluded(server.ip()) {
+            return false;
         }
         // Имя уже известно из DNS/ClientHello: российский хост не получает
         // временную пробу, даже если его CDN-адрес не входит в ru-cidr.
@@ -40364,7 +40367,11 @@ impl ControlClient {
         } else {
             (server_name.as_str(), server.port())
                 .to_socket_addrs()
-                .map(|addresses| addresses.collect::<Vec<_>>())
+                .map(|addresses| {
+                    addresses
+                        .filter(|addr| !excluded(addr.ip()))
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default()
         };
         #[cfg(test)]
@@ -44663,19 +44670,10 @@ mod tests {
         let path = directory.join("ru-cidr.txt");
         std::fs::write(&path, "# test\n213.180.192.0/19\n77.88.0.0/18\n").unwrap();
         let cidrs = super::r2o_load_ipv4_cidrs(&path);
-        assert_eq!(cidrs.len(), 2);
-        assert!(super::r2o_ipv4_in_cidrs(
-            "213.180.193.115".parse().unwrap(),
-            &cidrs
-        ));
-        assert!(super::r2o_ipv4_in_cidrs(
-            "77.88.44.55".parse().unwrap(),
-            &cidrs
-        ));
-        assert!(!super::r2o_ipv4_in_cidrs(
-            "1.1.1.1".parse().unwrap(),
-            &cidrs
-        ));
+        assert_eq!(cidrs.networks(4).count(), 2);
+        assert!(cidrs.contains("213.180.193.115".parse().unwrap()));
+        assert!(cidrs.contains("77.88.44.55".parse().unwrap()));
+        assert!(!cidrs.contains("1.1.1.1".parse().unwrap()));
         assert_eq!(
             super::r2o_endpoint_ip("213.180.193.115:443"),
             Some("213.180.193.115".parse().unwrap())
@@ -69545,19 +69543,10 @@ group_block_proven: false,
     #[cfg(unix)]
     #[test]
     fn google_zone_matches_listed_ipv4() {
-        let cidrs = vec![(u32::from(std::net::Ipv4Addr::new(142, 250, 0, 0)), 15)];
-        assert!(super::r2o_ipv4_in_cidrs(
-            "142.251.157.4".parse().unwrap(),
-            &cidrs
-        ));
-        assert!(!super::r2o_ipv4_in_cidrs(
-            "104.16.123.96".parse().unwrap(),
-            &cidrs
-        ));
-        assert!(!super::r2o_ipv4_in_cidrs(
-            "2001:4860:4828::".parse().unwrap(),
-            &cidrs
-        ));
+        let cidrs = super::Cidrs::provider_v4("142.250.0.0/15");
+        assert!(cidrs.contains("142.251.157.4".parse().unwrap()));
+        assert!(!cidrs.contains("104.16.123.96".parse().unwrap()));
+        assert!(!cidrs.contains("2001:4860:4828::".parse().unwrap()));
     }
 
     #[cfg(unix)]

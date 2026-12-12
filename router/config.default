@@ -8,6 +8,9 @@ R2O_EARLY_TCP_PREFLIGHT=1
 R2O_IPV4_PREFERENCE=0
 # RAW TCP включён по умолчанию; R2O_RAW_DISCOVERY=0 отключает его.
 STATE_DIR=/opt/r2o/state
+# Исключения для всех портов задаются в $STATE_DIR/user-cidr.txt (IPv4, IPv6 или CIDR по строкам).
+# Пример строки файла: 192.0.2.7 # Мой VPN
+# После правки выполните /opt/etc/init.d/S99r2o exclusions-apply.
 QUEUE_NUM=2000
 QUEUE_NUM6=2001
 R2O_FLOW_CAPACITY=2048

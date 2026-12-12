@@ -969,9 +969,13 @@ fn resolve_service(service: &DnsService) -> Result<SocketAddr, String> {
     } else {
         service.port
     };
-    host.parse::<std::net::IpAddr>()
-        .map(|address| SocketAddr::new(address, port))
-        .map_err(|_| "DNS: нужен наблюдённый IP endpoint или настроенный bootstrap".into())
+    let address = host
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "DNS: нужен наблюдённый IP endpoint или настроенный bootstrap".to_string())?;
+    if crate::discovery::excluded(address) {
+        return Err("DNS: адрес исключён пользователем".into());
+    }
+    Ok(SocketAddr::new(address, port))
 }
 
 fn deadline_from(timeout: Duration) -> Result<Instant, String> {

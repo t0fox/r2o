@@ -19,6 +19,38 @@ use crate::catalog::{
     Binding, BoxRecord, Catalog, DomainObservation, DomainState, Fingerprint, GroupKey, Plan,
 };
 
+// Один неизменяемый снимок на поколение контроллеров IPv4/IPv6.
+// Смена пользовательской политики останавливает старые задания до очистки каталога.
+static USER_CIDRS: std::sync::OnceLock<r2o_core::cidr::Cidrs> = std::sync::OnceLock::new();
+
+pub fn load_exclusions(catalog: &std::path::Path) -> std::io::Result<()> {
+    let list = r2o_core::cidr::Cidrs::load(catalog.parent().unwrap_or(std::path::Path::new(".")))?;
+    if let Err(other) = USER_CIDRS.set(list)
+        && USER_CIDRS.get() != Some(&other)
+    {
+        return Err(std::io::Error::other(
+            "Изменились исключения между запусками контроллеров",
+        ));
+    }
+    Ok(())
+}
+
+pub fn excluded(ip: IpAddr) -> bool {
+    USER_CIDRS.get().is_some_and(|list| list.contains(ip))
+}
+
+pub fn excluded_endpoint(value: &str) -> bool {
+    USER_CIDRS
+        .get()
+        .is_some_and(|list| list.contains_endpoint(value))
+}
+
+pub fn prune_excluded(catalog: &mut Catalog) -> Result<usize, crate::catalog::CatalogError> {
+    USER_CIDRS
+        .get()
+        .map_or(Ok(0), |list| catalog.remove_excluded(list))
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DiscoveryTarget {
     pub host: String,
@@ -950,6 +982,9 @@ where
         // классификатор с собственной причиной.
         return Ok(target.clone());
     };
+    if excluded(address.ip()) {
+        return Err("Адрес исключён из Discovery".into());
+    }
     if !address.ip().is_unspecified() {
         return Ok(target.clone());
     }
@@ -959,7 +994,7 @@ where
     let addresses = resolve(&target.host, address.port(), target.family)?;
     let Some(resolved) = addresses
         .into_iter()
-        .find(|ip| ip.is_ipv4() == (target.family == 4) && !ip.is_unspecified())
+        .find(|ip| ip.is_ipv4() == (target.family == 4) && !ip.is_unspecified() && !excluded(*ip))
     else {
         return Err(format!(
             "dial tcp: {}: нет IPv{} адреса",
@@ -1810,6 +1845,9 @@ pub fn bind_confirmed(
     endpoint: &str,
     fingerprint: Option<&Fingerprint>,
 ) -> Result<(), String> {
+    if excluded_endpoint(endpoint) || excluded_endpoint(target) {
+        return Err("Адрес исключён из каталога".into());
+    }
     if box_id.is_empty() || box_id.len() >= 40 {
         return Err("catalog box id is invalid".into());
     }
@@ -2064,6 +2102,9 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     preferred_box_id: Option<&str>,
     learn_group: bool,
 ) -> Result<String, String> {
+    if excluded_endpoint(&target.endpoint) {
+        return Err("Адрес исключён из Discovery".into());
+    }
     if !matches!(target.family, 4 | 6)
         || !(matches!(
             target.shape,

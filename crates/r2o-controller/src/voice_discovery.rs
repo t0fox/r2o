@@ -363,6 +363,9 @@ pub fn r2o_voice_target_from_event(
     } else {
         (r2o_high_ip, r2o_low_ip, r2o_low_port)
     };
+    if crate::discovery::excluded(r2o_server_ip.into()) {
+        return None;
+    }
     Some(R2oVoiceTarget {
         client: r2o_client,
         server: std::net::SocketAddrV4::new(r2o_server_ip, r2o_server_port),

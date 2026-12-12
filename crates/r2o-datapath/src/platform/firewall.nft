@@ -1,5 +1,6 @@
 table inet r2o {
     comment "r2o-managed"
+@USER_SETS@
     set dns_route4 {
         type ipv4_addr . inet_proto . inet_service
         flags timeout
@@ -22,6 +23,7 @@ table inet r2o {
     }
     chain dns_output {
         type filter hook output priority dstnat + 10; policy accept;
+@USER_DST@
         @EARLY_DNS_OUT@
         meta mark @MARK@ return
         @MEASURE@
@@ -34,6 +36,7 @@ table inet r2o {
     }
     chain out {
         type filter hook postrouting priority mangle; policy accept;
+@USER_DST@
         oifname "@WARP_IF@" return
         meta mark @WARP_OUTER@ return
         ip saddr 127.0.0.0/8 return
@@ -93,10 +96,12 @@ table inet r2o {
     }
     chain forward {
         type filter hook forward priority mangle; policy accept;
+@USER_SRC@
         jump in_rules
     }
     chain input {
         type filter hook input priority mangle; policy accept;
+@USER_SRC@
         @EARLY_DNS_IN@
         ct status dnat return
 @PLAIN_REPLY@
@@ -106,6 +111,7 @@ table inet r2o {
     }
     chain nat_post {
         type nat hook postrouting priority srcnat - 1; policy accept;
+@USER_DST@
         meta nfproto ipv4 meta l4proto udp meta mark @MARK@ masquerade
     }
 }

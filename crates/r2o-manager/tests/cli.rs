@@ -747,6 +747,9 @@ fn router_update_recovers_after_kill_and_preserves_operator_data() {
     let temp = TestDir::new();
     let root = temp.0.join("install");
     fs::create_dir_all(root.join("state")).unwrap();
+    let exclusions = "192.0.2.7 # VPN\n2001:db8:1::/48 # Дом\n";
+    let user_list = root.join("state/user-cidr.txt");
+    fs::write(&user_list, exclusions).unwrap();
     fs::write(root.join("config"), "MODE=observe\n").unwrap();
     fs::write(
         root.join("state/catalog.json"),
@@ -770,6 +773,7 @@ fn router_update_recovers_after_kill_and_preserves_operator_data() {
         ]));
     }
 
+    assert_eq!(fs::read_to_string(&user_list).unwrap(), exclusions);
     let service = temp.0.join("service");
     fs::write(
         &service,
@@ -890,6 +894,7 @@ esac
     );
     assert!(!root.join("state/update-pending.json").exists());
 
+    assert_eq!(fs::read_to_string(&user_list).unwrap(), exclusions);
     fs::create_dir_all(root.join("log")).unwrap();
     fs::write(root.join("log/r2o-datapath.log"), "старый запуск\n").unwrap();
     fs::write(temp.0.join("fail-base"), []).unwrap();
@@ -917,6 +922,7 @@ esac
         "r2o-base"
     );
     let slots = r2o_manager::read_install_slots(&root).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&user_list).unwrap(), exclusions);
     assert_eq!(slots.previous, None);
     assert!(!root.join("releases/r2o-next").exists());
     assert!(!invoke(&args).status.success());

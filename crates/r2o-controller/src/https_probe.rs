@@ -289,6 +289,9 @@ impl HttpsProbeWorker {
     }
 
     pub fn submit(&mut self, host: &str, address: SocketAddr, now: Instant) -> bool {
+        if crate::discovery::excluded(address.ip()) {
+            return false;
+        }
         let host = host.to_ascii_lowercase();
         self.expire_pending(now);
         if !cache_host_ok(&host)

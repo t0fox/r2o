@@ -202,7 +202,7 @@ fn resolve_address(host: &str, port: u16) -> Result<SocketAddr, String> {
     (host, port)
         .to_socket_addrs()
         .map_err(|error| format!("не удалось разрешить адрес зонда: {error}"))?
-        .find(|address| address.is_ipv6() == ipv6)
+        .find(|address| address.is_ipv6() == ipv6 && !crate::discovery::excluded(address.ip()))
         .ok_or_else(|| "для зонда не найден адрес нужного семейства IP".to_owned())
 }
 
@@ -850,7 +850,9 @@ fn dial_probe_target_mode(
         .to_socket_addrs()
         .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?;
     let mut last_failure = None;
-    for address in addresses.filter(|address| address.is_ipv6() == ipv6) {
+    for address in addresses
+        .filter(|address| address.is_ipv6() == ipv6 && !crate::discovery::excluded(address.ip()))
+    {
         if cancelled() {
             return Err(ProbeError::Local("context canceled".into()));
         }

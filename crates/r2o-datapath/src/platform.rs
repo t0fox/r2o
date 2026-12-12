@@ -216,6 +216,8 @@ struct Platform {
     dns: String,
     early: u16,
     voice_window: (u16, u16),
+    user: r2o_core::cidr::Cidrs,
+    user_digest: Option<[u8; 32]>,
     plain: Vec<Endpoint>,
     gate: Option<(Ipv4Addr, u16)>,
     software_path: Vec<Endpoint>,
@@ -350,6 +352,8 @@ impl Platform {
             dns: ports(&value("DNS_PORTS", "53,853"))?,
             early,
             voice_window,
+            user: Default::default(),
+            user_digest: None,
             plain,
             gate,
             software_path: Endpoint::targets(&value("R2O_SOFTWARE_PATH_ENDPOINTS", ""))?,
@@ -359,6 +363,23 @@ impl Platform {
                 ndm_dns_ttl,
             ))),
         })
+    }
+
+    fn load_user(&mut self) -> Result<()> {
+        let root = path("R2O_DIR", Path::new("/opt/r2o"));
+        let state = path("STATE_DIR", &root.join("state"));
+        self.user = r2o_core::cidr::Cidrs::load(&state)?;
+        // Сверка учитывает и желаемый список, и состояние ядра. Считаем
+        // хеш один раз при загрузке, без комментариев и повторов сетей.
+        self.user_digest = (!self.user.is_empty()).then(|| {
+            let mut hash = Sha256::new();
+            for net in self.user.networks(4).chain(self.user.networks(6)) {
+                hash.update(net);
+                hash.update(b"\n");
+            }
+            hash.finalize().into()
+        });
+        Ok(())
     }
 
     fn queue(&self, version: u8) -> u16 {
@@ -550,6 +571,9 @@ impl Platform {
 
     fn fingerprint(&self, ipv6: bool) -> Result<String> {
         let mut hash = Sha256::new();
+        if let Some(digest) = self.user_digest {
+            hash.update(digest);
+        }
         match self.backend {
             Backend::Iptables => iptables::fingerprint(self, ipv6, &mut hash)?,
             Backend::Nft => nft::fingerprint(&mut hash)?,
@@ -850,6 +874,9 @@ impl Platform {
             port,
             trailing.first().map(String::as_str),
         )?;
+        if add && self.user.contains(endpoint.address) {
+            return Err(error("Адрес исключён из Discovery"));
+        }
         let seconds: u64 = number(seconds)?;
         if endpoint.port == 53 || seconds > 300 || add && seconds == 0 {
             return Err(error("недопустимый TTL или порт DNS"));
@@ -1115,8 +1142,21 @@ pub fn cli(args: &[String]) -> Result<()> {
             _ => Err(error("usage: list-rules {4|6} {nat|filter}")),
         };
     }
-    let platform = Platform::detect()?;
+    let mut platform = Platform::detect()?;
+    if matches!(
+        args.first().map(String::as_str),
+        Some("up" | "status" | "diagnostics" | "dns-route" | "ppe" | "user-cidrs")
+    ) {
+        platform.load_user()?;
+    }
     match args.first().map(String::as_str) {
+        Some("user-cidrs") => {
+            for family in [4, 6] {
+                for net in platform.user.networks(family) {
+                    println!("{family} {net}");
+                }
+            }
+        }
         Some("backend") => println!(
             "{}",
             if platform.backend == Backend::Nft {
@@ -1327,7 +1367,8 @@ impl Worker {
         if env::var("R2O_PLATFORM_RUNTIME").as_deref() != Ok("1") {
             return Ok(None);
         }
-        let platform = Platform::detect()?;
+        let mut platform = Platform::detect()?;
+        platform.load_user()?;
         let version = if family == libc::AF_INET as u16 { 4 } else { 6 };
         if queue != platform.queue(version) {
             return Err(error("очередь платформы не соответствует очереди datapath"));

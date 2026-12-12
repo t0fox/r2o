@@ -303,8 +303,9 @@ async function main() {
     plans: [],
     bindings: [{
       target: "@discord-voice",
+      endpoint: "[2001:db8::a]:443",
       kind: "name",
-      family: 4,
+      family: 6,
       transport: 17,
       shape: 5,
       level: 3,
@@ -621,6 +622,19 @@ esac
     "после удаления WARP исчезает из блока памяти");
   await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   await evaluate(`document.querySelector('a[href="#boxes"]').click()`);
+  await evaluate("document.querySelector('#boxes-body .exclude-ip').click()");
+  await waitFor(() => evaluate("document.querySelector('#ask').open"), "исключается адрес сервера");
+  assert.match(await evaluate("document.querySelector('#ask-title').textContent"), /2001:db8::a/);
+  await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
+  const userList = path.join(work, "user-cidr.txt");
+  await waitFor(() => fs.existsSync(userList) && fs.readFileSync(userList, "utf8") === "2001:db8::a\n", "у IPv6 удалён порт");
+  await waitFor(() => fs.existsSync(serviceLog) && fs.readFileSync(serviceLog, "utf8").includes("exclusions-apply"), "применение исключений");
+  await evaluate("document.querySelector('#user-exclusions').open = true");
+  await waitFor(() => evaluate("!document.querySelector('#exclusion-text').disabled"), "список доступен для редактирования");
+  await evaluate("document.querySelector('#exclusion-text').value = '192.0.2.0/24 # VPN'; document.querySelector('#exclusion-save').click()");
+  await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
+  await waitFor(() => fs.readFileSync(userList, "utf8") === "192.0.2.0/24 # VPN", "замена строки и комментарий");
+  await evaluate("document.querySelector('#user-exclusions').open = false");
   assert.equal(await evaluate("document.querySelector('#discovery-recipes').open"), false);
   await evaluate(`document.querySelector('a[href="#recipes-heading"]').click()`);
   await waitFor(() => evaluate("document.querySelectorAll('.experience-family-table tbody tr').length === 3"),
@@ -1200,7 +1214,7 @@ esac
     document.querySelector("#discovery-cpu-core").textContent,
     document.querySelector("#discovery-cpu-reserve").textContent
   ]`), ["Общая нагрузка CPU", "48%", "scaleX(0.48)", "100%", "7%"], "общая загрузка, ядро и резерв отображаются раздельно");
-  await waitFor(() => evaluate("document.querySelector('.bindings tr[data-enabled] .t')?.textContent === 'Голос Discord'"), "голосовая привязка в коробке");
+  await waitFor(() => evaluate("document.querySelector('.bindings tr[data-enabled] .t')?.firstChild?.nodeValue === 'Голос Discord'"), "голосовая привязка в коробке");
   assert.equal(await evaluate("document.querySelectorAll('.bindings .proof-note').length"), 0, "голосовая привязка не добавляет заметку о RTP, которой нет в d2o");
   assert.equal(await evaluate("[...document.querySelectorAll('.search-plan-details')].some(plan => !plan.hidden)"), true, "карточка Discovery раскрывает сведения о плане");
   await waitFor(() => evaluate("[...document.querySelectorAll('.search-call .search-question')].some((row) => !row.hidden && row.textContent.includes('Что проверяем: whole'))"), "текущий вопрос классификатора в карточке Discovery");

@@ -5337,12 +5337,15 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
 
 fn resolve_target(options: &FetchOptions) -> Result<SocketAddr, String> {
     if let Some(ip) = options.ip {
+        if crate::discovery::excluded(ip) {
+            return Err("Адрес исключён из Discovery".into());
+        }
         return Ok(SocketAddr::new(ip, options.port));
     }
     (options.name.as_str(), options.port)
         .to_socket_addrs()
         .map_err(|error| format!("имя {} не разрешилось: {error}", options.name))?
-        .next()
+        .find(|addr| !crate::discovery::excluded(addr.ip()))
         .ok_or_else(|| format!("для имени {} не найден адрес", options.name))
 }
 

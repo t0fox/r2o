@@ -129,6 +129,39 @@ expect_status() {
     grep -q "$pattern" "$WORK/status"
 }
 expect_status 'target=present.*ipv4_rules=missing(0/8).*lan_coverage=unverified'
+# Правила владельца и штатная маршрутизация должны пережить добавление
+# исключений, пересборку NDM и снятие исключений без перезагрузки роутера.
+export STATE_DIR="$WORK/state"
+mkdir -p "$STATE_DIR"
+printf '192.0.2.7 # VPN\n2001:db8:1::/48\n' > "$STATE_DIR/user-cidr.txt"
+check_skip() {
+    expect_status 'ipv4_rules=installed(8/8).*ipv6_rules=installed(8/8)'
+    for v in 4 6; do
+        if [ "$v" = 4 ]; then net=192.0.2.7/32; else net=2001:db8:1::/48; fi
+        file="$WORK/${v}mangle"
+        for chain in R2O_OUT R2O_PPE_PRE R2O_PPE_FWD; do
+            grep -Fxq -- "-A $chain -d $net -j RETURN" "$file"
+        done
+        for chain in R2O_IN R2O_INPUT R2O_PPE_PRE R2O_PPE_FWD; do
+            grep -Fxq -- "-A $chain -s $net -j RETURN" "$file"
+        done
+        grep -Fxq -- '-A FORWARD -p udp -m comment --comment "d2k-ppe" -j PPE' "$file"
+    done
+    head -n 1 "$WORK/4nat" | cmp "$WORK/foreign-nat" -
+}
+platform up
+check_skip
+cp "$WORK/foreign" "$WORK/4mangle"
+"$HELPER" ensure
+check_skip
+rm "$STATE_DIR/user-cidr.txt"
+"$HELPER" ensure
+if grep -Eq 'R2O_PPE_|192\.0\.2\.7/32|2001:db8:1::/48' "$WORK/4mangle" "$WORK/6mangle"; then exit 1; fi
+platform down
+cmp "$WORK/foreign" "$WORK/4mangle"
+cmp "$WORK/foreign" "$WORK/6mangle"
+cmp "$WORK/foreign-nat" "$WORK/4nat"
+
 if DROP_CAPTURE_HOOK=1 platform up; then
     echo 'firewall up accepted a missing inbound NFQUEUE hook' >&2
     exit 1

@@ -94,6 +94,25 @@ cmp -s "$TEMP/nft/expected-transaction" "$TEMP/nft/last-transaction" || fail "о
 : > "$TEMP/nft/calls"
 run_tg sh "$TG_FW" heal || fail "проверка действующей таблицы завершилась ошибкой"
 ! grep -q '^-f' "$TEMP/nft/calls" || fail "heal replaced an intact table"
+export STATE_DIR="$TEMP/user" R2O_FIREWALL="$TEMP/bin/user-list"
+mkdir -p "$STATE_DIR"
+cat > "$R2O_FIREWALL" <<'EOF'
+#!/bin/sh
+[ "$1" = user-cidrs ] || exit 1
+printf '4 149.154.175.52/32\n6 2001:67c:4e8::1/128\n'
+EOF
+chmod +x "$R2O_FIREWALL"
+echo test > "$STATE_DIR/user-cidr.txt"
+run_tg sh "$TG_FW" heal
+[ "$(table | grep -cF 'ip daddr { 149.154.175.52/32 } return')" -eq 2 ]
+[ "$(table | grep -cF 'ip6 daddr { 2001:67c:4e8::1/128 } return')" -eq 2 ]
+: > "$TEMP/nft/calls"
+run_tg sh "$TG_FW" heal
+! grep -q '^-f' "$TEMP/nft/calls" || fail "heal перезаписал действующие исключения"
+rm "$STATE_DIR/user-cidr.txt"
+run_tg sh "$TG_FW" heal
+if table | grep -q 'r2o-user-'; then fail "устаревшие исключения в nft"; fi
+
 
 printf 'table inet r2o_tg {\n\tchain foreign { }\n}\n' > "$TEMP/nft/inet_r2o_tg"
 if run_tg sh "$TG_FW" start >/dev/null 2>&1; then
@@ -204,6 +223,13 @@ cmp "$v6" "$TEMP/last-good"
 grep -qF -- '-d 149.154.175.53/32 -p tcp -m tcp --dport 443' "$v4"
 grep -qF 'restore rejected' "$TEMP/iptables-runtime/telegram-firewall.ipv6"
 run_iptables heal
+echo test > "$STATE_DIR/user-cidr.txt"
+run_iptables heal
+grep -qF -- '-d 149.154.175.52/32 -j RETURN' "$v4"
+grep -qF -- '-d 2001:67c:4e8::1/128 -j RETURN' "$v6"
+rm "$STATE_DIR/user-cidr.txt"
+run_iptables heal
+if grep -qF -- '-d 149.154.175.52/32 -j RETURN' "$v4"; then fail "устаревшее исключение в iptables"; fi
 run_iptables stop
 run_iptables stop
 for listing in "$v4" "$v6"; do

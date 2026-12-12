@@ -30,6 +30,8 @@ const UPDATE_INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
+#[path = "exclusions.rs"]
+mod exclusions;
 #[path = "process_memory.rs"]
 mod process_memory;
 #[cfg(feature = "keendns")]
@@ -383,6 +385,9 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
     }
     if request.path == "/api/telegram/mtproto-link" {
         return telegram_mtproto_link(config, &request);
+    }
+    if request.path == exclusions::PATH {
+        return exclusions::handle(config, &request);
     }
     if request.path == "/api/telegram/workers" {
         if !matches!(request.method, "GET" | "POST") {
@@ -816,6 +821,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
         .and_then(|line| line.split_once(' '))
         .map(|(path, _)| path);
     let limit = match post_path {
+        Some(exclusions::PATH) => exclusions::MAX_REQUEST,
         Some(
             "/api/telegram/workers" | telegram_proxy::SETTINGS_PATH | telegram_proxy::CHECK_PATH,
         ) => TELEGRAM_BODY_MAX,
@@ -3005,13 +3011,13 @@ fn write_worker_config(path: &Path, domains: &[String]) -> std::io::Result<()> {
         output.extend_from_slice(domain.as_bytes());
     }
     output.push(b'\n');
-    r2o_write_config_atomically(path, &output, &metadata, "workers")
+    r2o_write_config_atomically(path, &output, Some(&metadata), "workers")
 }
 
 fn r2o_write_config_atomically(
     path: &Path,
     output: &[u8],
-    metadata: &fs::Metadata,
+    metadata: Option<&fs::Metadata>,
     suffix: &str,
 ) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -3030,7 +3036,7 @@ fn r2o_write_config_atomically(
         #[cfg(unix)]
         let desired_mode = {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o777
+            metadata.map_or(0o600, |m| m.permissions().mode() & 0o777)
         };
         #[cfg(unix)]
         {

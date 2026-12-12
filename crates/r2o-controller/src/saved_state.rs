@@ -46,6 +46,21 @@ pub(super) fn lock_for_service(catalog: &Path) -> Result<CatalogLock, Box<dyn Er
     }
 }
 
+pub(super) fn prune_excluded(catalog: &Path) -> Result<(), Box<dyn Error>> {
+    let _serving = CatalogLock::acquire_file(
+        &sidecar(catalog, ".serve.lock")?,
+        libc::LOCK_EX | libc::LOCK_NB,
+    )?;
+    let _writer = CatalogLock::acquire(catalog)?;
+    if regular_file_exists(catalog)? {
+        let mut current = Catalog::load(catalog)?;
+        if super::prune_excluded(&mut current)? != 0 {
+            current.save_atomic(catalog, super::r2o_wall_now_unix().unwrap_or(1))?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn clear(catalog: &Path) -> Result<(), Box<dyn Error>> {
     let lock = sidecar(catalog, ".serve.lock")?;
     let _clearing = match CatalogLock::acquire_file(&lock, libc::LOCK_EX | libc::LOCK_NB) {

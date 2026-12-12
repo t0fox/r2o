@@ -387,6 +387,18 @@
           </nav>
           <p class="filter-count" id="filter-count" role="status"></p>
         </div>
+        <details class="card catalog-section" id="user-exclusions">
+          <summary>Исключения по IP и подсетям</summary>
+          <label for="exclusion-text">IPv4, IPv6 или CIDR по одному на строку. После # можно добавить комментарий.</label>
+          <textarea id="exclusion-text" rows="5" spellcheck="false" autocapitalize="off" disabled
+                    placeholder="192.0.2.7 # Мой VPN&#10;2001:db8:1::/48"></textarea>
+          <p>Чтобы убрать исключение, удалите строку. Список действует на всех портах независимо от базы российских сетей.</p>
+          <div class="exclusion-actions">
+            <button type="button" class="btn" data-variant="primary" id="exclusion-save" disabled>Сохранить</button>
+            <button type="button" class="btn" id="exclusion-reload">Перечитать</button>
+            <span id="exclusion-message" role="status"></span>
+          </div>
+        </details>
         <section class="card catalog-section" id="catalog-families" aria-labelledby="families-title">
           <header class="card-head catalog-section-head">
             <div class="catalog-section-copy">
