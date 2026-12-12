@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { App } = require("../assets/panel.js");
 const flow = require("../assets/telegram-flow.js");
 
 const stats = {
@@ -65,6 +66,28 @@ assert.equal(showing({ ...alternate, fallback_state: "cancelled", selected_trans
 assert.equal(flow.motionRoutes(flow.summarizeTelegramFlow(stats, "stale")).size, 0);
 assert.equal(flow.hasCurrentRouteFailure(stats), false,
   "исторические MTProto ошибки не объявляются текущим отказом маршрута");
+const cfOnly = {
+  ...stats,
+  active_connections: 5, accepted_connections: 13, mtproto_success: 6, mtproto_failure: 7,
+  sessions_by_dc_transport: { "dc2:cf-proxy": 6 },
+  active_sessions: Array.from({ length: 5 }, (_, i) => ({
+    ...stats.active_sessions[0], id: i + 1, direct_state: "idle", direct_transport: null,
+    fallback_state: "selected", fallback_transport: "cloudflare_proxy",
+    selected_transport: "cloudflare_proxy", events: [],
+  })),
+};
+const state = (telegram_stats, telegram_status = "local") =>
+  App.prototype.telegramState({ snap: { telegram_stats, telegram_status, telegram_running: true } });
+assert.equal(state(cfOnly), "connected", "пять подтверждённых CF Proxy сессий при семи прошлых ошибках");
+assert.equal(state({ ...cfOnly, listener_ready: false }), "local");
+assert.equal(state({ ...cfOnly, active_connections: 0 }), "local");
+assert.equal(state({ ...cfOnly, active_connections: 0, active_sessions: [] }), "local",
+  "накопленные ответы не подтверждают новое соединение");
+assert.equal(state({ ...cfOnly, active_sessions: [{ telegram_response_seen: false }] }), "local",
+  "WebSocket без ответа Telegram не подтверждает соединение");
+for (const status of ["stopped", "firewall_error", "not_configured"]) {
+  assert.equal(state(cfOnly, status), status);
+}
 assert.deepEqual(flow.collectConfirmedTrafficDeltas(new Map(), stats.active_sessions), [],
   "отсутствующие byte counters не рисуют вымышленный трафик");
 

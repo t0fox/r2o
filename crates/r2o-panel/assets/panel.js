@@ -1526,6 +1526,11 @@
     if (!m) return "stopped";
     var snap = m.snap, stats = snap.telegram_stats;
     var st = TG[snap.telegram_status] ? snap.telegram_status : (snap.telegram_configured ? "stopped" : "not_configured");
+    if ((st === "local" || st === "connecting") && snap.telegram_running !== false &&
+        stats && stats.listener_ready !== false && stats.active_connections > 0 &&
+        list(stats.active_sessions).some(function (session) {
+          return session && session.telegram_response_seen === true;
+        })) return "connected";
     var routeFailure = (st === "connected" || st === "local") && stats && global.R2oTelegramFlow &&
       global.R2oTelegramFlow.hasCurrentRouteFailure(stats);
     return routeFailure ? "unavailable" : st;
@@ -5291,7 +5296,7 @@
   var TG = {
     connected: { word: "Подключён", lamp: "ok", on: true, note: "Прокси работает. Получен подтверждённый ответ Telegram." },
     connecting: { word: "Подключается", lamp: "warn", on: true, note: "Прокси запускается и проверяет доступные маршруты." },
-    local: { word: "Локальный прокси", lamp: "warn", on: true, note: "Прокси работает. Подтверждённого ответа Telegram пока нет." },
+    local: { word: "Локальный прокси", lamp: "warn", on: true, note: "Прокси работает. Сейчас нет подтверждённых сессий Telegram." },
     firewall_error: { word: "Ошибка firewall", lamp: "bad", on: true, note: "Прокси запущен. Не удалось активировать перехват." },
     unavailable: { word: "Маршрут недоступен", lamp: "bad", on: true, note: "Прокси работает, но активный маршрут Telegram недоступен." },
     stopped: { word: "Остановлен", lamp: "idle", on: false, note: "Прокси выключен. Служба не запущена." },
