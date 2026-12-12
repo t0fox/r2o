@@ -10763,6 +10763,27 @@ fn r2o_early_tcp_release(
 }
 
 #[cfg(unix)]
+fn r2o_early_tcp_drop(client: &mut ControlClient, key: &[u8; control::KEY_LEN]) {
+    let Ok(command) = control::encode_early_tcp_drop(key) else {
+        return;
+    };
+    let _ = client.exchange_command_with_timeout(
+        &command,
+        control::COMMAND_EARLY_TCP_DROP,
+        R2O_EARLY_TCP_CONTROL_TIMEOUT,
+    );
+}
+
+#[cfg(unix)]
+fn r2o_ipv4_preference_applies(
+    enabled: bool,
+    server: std::net::SocketAddr,
+    has_ipv4_answer: bool,
+) -> bool {
+    enabled && server.is_ipv6() && has_ipv4_answer
+}
+
+#[cfg(unix)]
 fn r2o_early_tcp_install_probe(
     client: &mut ControlClient,
     catalog: &mut Catalog,
@@ -10881,6 +10902,15 @@ fn r2o_early_tcp_start(
         .ok()
         .filter(|host| !host.is_empty())
         .map_or_else(|| server.ip().to_string(), ToOwned::to_owned);
+    let ipv4_preference = std::env::var("R2O_IPV4_PREFERENCE").as_deref() == Ok("1");
+    if r2o_ipv4_preference_applies(ipv4_preference, server, event.has_ipv4_answer) {
+        println!(
+            "ранний TCP-preflight {} {}: A-ответ есть, IPv6 SYN отброшен по предпочтению IPv4",
+            host, server
+        );
+        r2o_early_tcp_drop(client, &event.key);
+        return;
+    }
     // Подтверждённый прямой HTTPS в .ru/.рф: ранний preflight не нужен.
     if r2o_is_ru_host(&host) {
         r2o_ru_skip_note_server(&host, server.ip());
@@ -11091,6 +11121,16 @@ fn r2o_early_tcp_finish(
 #[cfg(all(test, unix))]
 mod early_tcp_preflight_tests {
     use super::*;
+
+    #[test]
+    fn ipv4_preference_applies_only_to_ipv6_with_a_answer() {
+        let v6: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
+        assert!(r2o_ipv4_preference_applies(true, v6, true));
+        assert!(!r2o_ipv4_preference_applies(true, v6, false));
+        assert!(!r2o_ipv4_preference_applies(true, v4, true));
+        assert!(!r2o_ipv4_preference_applies(false, v6, true));
+    }
 
     fn catalog() -> Catalog {
         let plan = r2o_controller::catalog::Plan {

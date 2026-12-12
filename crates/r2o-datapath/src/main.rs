@@ -14,7 +14,7 @@ mod app {
         EVENT_REFUSED, EVENT_STATS, Frame, HttpPortalEvent, HttpResponseEvent, PROTOCOL_VERSION,
         R2oTcpCleanHandshakeEvent, R2oTcpEarlyRstEvent,
         R2oTcpExchangeEvent as R2oTcpExchangeControlEvent, R2oTcpFinRetryEvent, R2oTcpRepeatEvent,
-        R2oTcpRstCutSignalEvent, R2oTcpSynEvent, RELEASE_ID, RefusedEvent,
+        R2oTcpRstCutSignalEvent, R2oTcpSynEvent, RELEASE_ID, RefusedEvent, decode_early_tcp_drop,
         decode_early_tcp_release, decode_set_tcp_stall_budgets,
     };
     use r2o_core::plan::{EmitKind, OriginalFate, PROTO_VOICE, Plan};
@@ -1848,6 +1848,7 @@ mod app {
             && options.mode == RuntimeMode::Apply
             && !options.check_only
             && options.control_wire == r2o_core::control::WireProfile::V48;
+        let ipv4_preference = std::env::var("R2O_IPV4_PREFERENCE").as_deref() == Ok("1");
         let mut early_tcp = EarlyTcpTable::new();
         if early_tcp_enabled {
             eprintln!(
@@ -2789,6 +2790,30 @@ mod app {
                                 binding_context: None,
                             },
                         }
+                    } else if command.kind == r2o_core::control::COMMAND_EARLY_TCP_DROP {
+                        let ack = match decode_early_tcp_drop(&command) {
+                            Ok(key) => {
+                                let dropped = early_tcp.cancel(&key);
+                                release_dropping(&mut socket, &dropped);
+                                Ack {
+                                    command: command.kind,
+                                    ok: true,
+                                    reason: ACK_OK,
+                                    trial_id: None,
+                                    area_id: None,
+                                    binding_context: None,
+                                }
+                            }
+                            Err(_) => Ack {
+                                command: command.kind,
+                                ok: false,
+                                reason: ACK_BAD_ARGS,
+                                trial_id: None,
+                                area_id: None,
+                                binding_context: None,
+                            },
+                        };
+                        ack
                     } else if command.kind == r2o_core::control::COMMAND_ARM_SHAPE {
                         let (ack, captured) = control.arm_client_shape(&command);
                         if let Some((kind, body)) = captured
@@ -3486,7 +3511,7 @@ mod app {
                                     view.family,
                                     tcp.source_port,
                                     tcp.destination_port,
-                                )
+                                ) || (ipv4_preference && event.has_ipv4_answer && view.family == 6)
                             });
                             release_accepting(&mut socket, &feed.released);
                             let verdict = feed.verdict.unwrap_or(EarlyVerdict::Pass);
@@ -7347,6 +7372,12 @@ mod app {
                     "r2o-datapath: не отправлен fail-open ACCEPT для NFQUEUE id {id}: {error}"
                 );
             }
+        }
+    }
+
+    fn release_dropping(queue: &mut QueueSocket, ids: &[u32]) {
+        if let Err(error) = send_verdicts(queue, ids, NF_DROP, true) {
+            eprintln!("r2o-datapath: не отправлен DROP для раннего IPv6 SYN: {error}");
         }
     }
 

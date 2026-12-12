@@ -3982,11 +3982,16 @@ pub const EVENT_R2O_TCP_SYN: u16 = 0x0027;
 pub const EVENT_R2O_TCP_EARLY: u16 = 0x0029;
 /// Освобождение удержанного ранним preflight первого SYN.
 pub const COMMAND_EARLY_TCP_RELEASE: u16 = 0x00a4;
+/// Отбросить удержанный IPv6 SYN, чтобы клиент перешёл на IPv4.
+pub const COMMAND_EARLY_TCP_DROP: u16 = 0x00a5;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oEarlyTcpEvent {
     pub key: [u8; KEY_LEN],
     pub client_is_low: bool,
+    /// Для того же имени уже наблюдался A-ответ; IPv6 SYN можно
+    /// отбросить при включённом предпочтении IPv4.
+    pub has_ipv4_answer: bool,
     /// DNS-имя, сопоставленное ответу для этого клиента и адреса.
     /// Пустая строка означает адресный путь без имени.
     pub host: Vec<u8>,
@@ -4002,9 +4007,10 @@ impl R2oEarlyTcpEvent {
         {
             return None;
         }
-        let mut body = Vec::with_capacity(KEY_LEN + 2 + self.host.len());
+        let mut body = Vec::with_capacity(KEY_LEN + 3 + self.host.len());
         body.extend_from_slice(&self.key);
         body.push(u8::from(self.client_is_low));
+        body.push(u8::from(self.has_ipv4_answer));
         body.push(self.host.len() as u8);
         body.extend_from_slice(&self.host);
         Some(body)
@@ -4012,18 +4018,20 @@ impl R2oEarlyTcpEvent {
 }
 
 pub fn decode_r2o_early_tcp(frame: &Frame) -> Result<R2oEarlyTcpEvent, &'static str> {
-    if frame.kind != EVENT_R2O_TCP_EARLY || frame.body.len() < KEY_LEN + 2 {
+    if frame.kind != EVENT_R2O_TCP_EARLY || frame.body.len() < KEY_LEN + 3 {
         return Err("неверный размер события раннего TCP-preflight");
     }
     let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]
         .try_into()
         .map_err(|_| "неверный ключ раннего TCP-preflight")?;
     let client_is_low = frame.body[KEY_LEN];
-    let host_len = usize::from(frame.body[KEY_LEN + 1]);
-    let host = frame.body[KEY_LEN + 2..].to_vec();
+    let has_ipv4_answer = frame.body[KEY_LEN + 1];
+    let host_len = usize::from(frame.body[KEY_LEN + 2]);
+    let host = frame.body[KEY_LEN + 3..].to_vec();
     if !valid_flow_key(&key)
         || key[37] != 6
         || client_is_low > 1
+        || has_ipv4_answer > 1
         || host_len != host.len()
         || host.len() > MAX_DNS_NAME_LEN
         || host.contains(&0)
@@ -4034,6 +4042,7 @@ pub fn decode_r2o_early_tcp(frame: &Frame) -> Result<R2oEarlyTcpEvent, &'static 
     Ok(R2oEarlyTcpEvent {
         key,
         client_is_low: client_is_low == 1,
+        has_ipv4_answer: has_ipv4_answer == 1,
         host,
     })
 }
@@ -4063,6 +4072,28 @@ pub fn decode_early_tcp_release(frame: &Frame) -> Result<([u8; KEY_LEN], bool), 
         return Err("освобождение раннего SYN содержит неверный поток");
     }
     Ok((key, installed == 1))
+}
+
+pub fn encode_early_tcp_drop(key: &[u8; KEY_LEN]) -> Result<Vec<u8>, &'static str> {
+    if !valid_flow_key(key) || key[37] != 6 {
+        return Err("отбрасывание раннего SYN требует TCP-поток");
+    }
+    let mut body = Vec::with_capacity(KEY_LEN);
+    body.extend_from_slice(key);
+    encode_frame(COMMAND_EARLY_TCP_DROP, &body)
+}
+
+pub fn decode_early_tcp_drop(frame: &Frame) -> Result<[u8; KEY_LEN], &'static str> {
+    if frame.kind != COMMAND_EARLY_TCP_DROP || frame.body.len() != KEY_LEN {
+        return Err("неверная длина отбрасывания раннего SYN");
+    }
+    let key: [u8; KEY_LEN] = frame.body[..KEY_LEN]
+        .try_into()
+        .map_err(|_| "неверный ключ отбрасывания раннего SYN")?;
+    if !valid_flow_key(&key) || key[37] != 6 {
+        return Err("отбрасывание раннего SYN содержит неверный поток");
+    }
+    Ok(key)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -4657,8 +4688,9 @@ mod tcp_syn_event_tests {
 #[cfg(test)]
 mod early_tcp_event_tests {
     use super::{
-        COMMAND_EARLY_TCP_RELEASE, EVENT_R2O_TCP_EARLY, Frame, KEY_LEN, R2oEarlyTcpEvent,
-        decode_early_tcp_release, decode_r2o_early_tcp, encode_early_tcp_release,
+        COMMAND_EARLY_TCP_DROP, COMMAND_EARLY_TCP_RELEASE, EVENT_R2O_TCP_EARLY, Frame, KEY_LEN,
+        R2oEarlyTcpEvent, decode_early_tcp_drop, decode_early_tcp_release, decode_r2o_early_tcp,
+        encode_early_tcp_drop, encode_early_tcp_release,
     };
 
     fn key() -> [u8; KEY_LEN] {
@@ -4677,6 +4709,7 @@ mod early_tcp_event_tests {
         let event = R2oEarlyTcpEvent {
             key: key(),
             client_is_low: true,
+            has_ipv4_answer: true,
             host: b"example.test".to_vec(),
         };
         let frame = Frame {
@@ -4702,6 +4735,21 @@ mod early_tcp_event_tests {
             body: command[6..command.len() - 1].to_vec(),
         };
         assert!(decode_early_tcp_release(&frame).is_err());
+    }
+
+    #[test]
+    fn early_tcp_drop_roundtrip() {
+        let command = encode_early_tcp_drop(&key()).unwrap();
+        let frame = Frame {
+            kind: COMMAND_EARLY_TCP_DROP,
+            body: command[6..].to_vec(),
+        };
+        assert_eq!(decode_early_tcp_drop(&frame), Ok(key()));
+        let bad = Frame {
+            kind: COMMAND_EARLY_TCP_DROP,
+            body: command[6..command.len() - 1].to_vec(),
+        };
+        assert!(decode_early_tcp_drop(&bad).is_err());
     }
 }
 

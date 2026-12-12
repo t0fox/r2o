@@ -1,0 +1,6 @@
+{
+  "component": "Discovery и подключения",
+  "notes": [
+    "Добавлено явное предпочтение IPv4: при включённом R2O_IPV4_PREFERENCE=1 общий ранний preflight отбрасывает IPv6 SYN, если для имени уже наблюдался A-ответ, и клиент переходит на IPv4. Режим выключен по умолчанию; общий путь controller/datapath не привязан к конкретному DNS-пакету. Полевая проверка на Keenetic и клиенте с глобальным IPv6 описана в docs/audit/ipv4-preference-verification-2026-12-12.md."
+  ]
+}

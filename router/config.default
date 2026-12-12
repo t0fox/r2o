@@ -3,6 +3,9 @@ SCHEMA=1
 MODE=apply
 # DNS-prewarm: первый SYN ждёт HTTPS-проверки exact/sibling-плана до ClientHello.
 R2O_EARLY_TCP_PREFLIGHT=1
+# Явное предпочтение IPv4: IPv6 SYN отбрасывается, если для имени уже есть A-ответ.
+# 0 — выключено, 1 — включено. Работает на OpenWrt и Keenetic через общий preflight.
+R2O_IPV4_PREFERENCE=0
 # RAW TCP включён по умолчанию; R2O_RAW_DISCOVERY=0 отключает его.
 STATE_DIR=/opt/r2o/state
 QUEUE_NUM=2000

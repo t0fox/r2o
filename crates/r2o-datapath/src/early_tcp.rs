@@ -340,6 +340,15 @@ impl EarlyTcpTable {
         }
     }
 
+    fn dns_has_ipv4_answer(&self, host: &[u8], now: Instant) -> bool {
+        !host.is_empty()
+            && self.dns_names.iter().any(|known| {
+                known.expires > now
+                    && known.address.is_ipv4()
+                    && known.name.eq_ignore_ascii_case(host)
+            })
+    }
+
     fn dns_name(&self, client: IpAddr, address: IpAddr, now: Instant) -> Vec<u8> {
         self.dns_names
             .iter()
@@ -411,6 +420,7 @@ impl EarlyTcpTable {
             let event = R2oEarlyTcpEvent {
                 key: key.wire_key(),
                 client_is_low,
+                has_ipv4_answer: self.dns_has_ipv4_answer(&host, now),
                 host,
             };
             if event.event_body().is_none() || !eligible(&event) {
@@ -490,6 +500,7 @@ impl EarlyTcpTable {
             let event = R2oEarlyTcpEvent {
                 key: key.wire_key(),
                 client_is_low,
+                has_ipv4_answer: self.dns_has_ipv4_answer(&host, now),
                 host,
             };
             if event.event_body().is_none() || !eligible(&event) {
@@ -630,6 +641,7 @@ mod tests {
         let event = R2oEarlyTcpEvent {
             key,
             client_is_low: true,
+            has_ipv4_answer: false,
             host: Vec::new(),
         };
         let feed = table.feed(11, &packet, now, true, |_| true);
@@ -705,6 +717,21 @@ mod tests {
             Some(EarlyVerdict::Pass)
         );
         assert_eq!(table.pending(), 0);
+    }
+
+    #[test]
+    fn ipv4_answer_for_the_same_name_sets_the_preference_flag() {
+        let now = Instant::now();
+        let mut table = EarlyTcpTable::new();
+        table.dns_names.push(DnsName {
+            client: IpAddr::V4([192, 0, 2, 10].into()),
+            address: IpAddr::V4([198, 51, 100, 20].into()),
+            name: b"example.test".to_vec(),
+            expires: now + std::time::Duration::from_secs(60),
+        });
+        assert!(table.dns_has_ipv4_answer(b"example.test", now));
+        assert!(table.dns_has_ipv4_answer(b"EXAMPLE.TEST", now));
+        assert!(!table.dns_has_ipv4_answer(b"other.test", now));
     }
 
     #[test]

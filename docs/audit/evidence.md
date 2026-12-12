@@ -4462,16 +4462,21 @@ Facebook в обычном браузере открылись за 3,4/2,4 с, 
 отключён глобально; R2O-датапат IPv6 остаётся, но браузеры получают
 только A. Обратимость: `uci set dnsproxy.global.ipv6_disabled=0;
 uci commit dnsproxy; /etc/init.d/dnsproxy restart`. Отдельное обучение
-IPv6-привязок остаётся опцией.
+IPv6-привязок остаётся опцией. Чеклист общей проверки p06s:
+[ipv4-preference-verification-2026-12-12.md](ipv4-preference-verification-2026-12-12.md).
 
-**Keenetic.** Применённый путь — OpenWrt-only: он использует пакет
-`dnsproxy` и UCI. На Keenetic R2O-адаптер `SystemNdm` поддерживает только
-IPv4 (`supports_address` для IPv6 = false) и публикует A через
-`ndmc ip host`; глобального AAAA-фильтра в R2O нет. Подавляет ли NDM
-AAAA для статической A-записи, зависит от прошивки; это не проверено на
-KN-1910/KN-3810. Поэтому для Keenetic находка остаётся открытой: нужен
-полевой тест `ndmc ip host` + `nslookup -type=AAAA` либо отдельная
-NDM-политика.
+**Keenetic и общий p06s.** Проверенный DNS-путь — OpenWrt-only: он
+использует пакет `dnsproxy` и UCI. В `main` добавлен общий
+`R2O_IPV4_PREFERENCE=1`: ранний preflight отбрасывает IPv6 SYN при
+A-ответе, одинаково для OpenWrt и Keenetic. На стенде сам drop не
+подтверждён: у ПК и роутера нет глобального IPv6 (только ULA/fe80),
+поэтому прототип не был зачтён. На Keenetic R2O-адаптер `SystemNdm`
+поддерживает только IPv4 (`supports_address` для IPv6 = false) и
+публикует A через `ndmc ip host`; глобального AAAA-фильтра в R2O нет.
+Подавляет ли NDM AAAA для статической A-записи, зависит от прошивки;
+это не проверено на KN-1910/KN-3810. Для Keenetic нужен полевой тест
+`ndmc ip host` + `nslookup -type=AAAA` либо отдельная NDM-политика —
+по чеклисту p06s.
 
 <a id="ev-cls-35"></a>
 
