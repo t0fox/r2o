@@ -25760,27 +25760,6 @@ group_block_proven: false,
             } else {
                 (R2oSavedAddressRecheck::NotRequired, 0)
             };
-            if address_recheck.0 == R2oSavedAddressRecheck::Silent {
-                return DiscoveryOutcome {
-                    target,
-                    plan_text: None,
-                    detail: "перепроверка адреса: сервер снова не подтвердил нейтральные данные; триггерные пробы не запускались".into(),
-                    queue_expired: false,
-                    address_failure: true,
-                    address_recheck_acknowledged: false,
-                    address_recheck_probes: address_recheck.1,
-                    direct_clear: false,
-                    volume_recovery: false,
-budget_mark: 0,
-group_block_proven: false,
-                transferred_own_plan: false,
-                bound_plan_id: None,
-                ech_origin: None,
-                    volume_fingerprint: None,
-                    volume_box_id: None,
-                    retry_after: None,
-                };
-            }
             if address_recheck.0 == R2oSavedAddressRecheck::CoolingDown {
                 return DiscoveryOutcome {
                     target,
@@ -25804,6 +25783,11 @@ group_block_proven: false,
             }
             let mut outcome = runner_without_address_recheck(target, trigger_planned, cancel);
             outcome.address_recheck_probes = address_recheck.1;
+            // Молчание нейтрального ACK не отменяет подбор: TCP-данные могли
+            // срезать, а план с fake/desync ещё может открыть прикладной ответ.
+            if address_recheck.0 == R2oSavedAddressRecheck::Silent && outcome.plan_text.is_none() {
+                outcome.address_failure = true;
+            }
             if address_recheck.0 == R2oSavedAddressRecheck::Accepted && outcome.address_failure {
                 outcome.address_recheck_acknowledged = true;
                 outcome.retry_after = Some(R2O_DISCOVERY_INCOMPLETE_RETRY);
