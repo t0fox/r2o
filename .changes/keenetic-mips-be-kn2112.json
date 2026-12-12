@@ -1,7 +1,0 @@
-{
-  "component": "Keenetic",
-  "notes": [
-    "Установщик экспериментально распознаёт Keenetic с Entware mips-3.4_kn и mips-3.4 на MIPS32r2 Big Endian. Для Skipper DSL KN-2112 требуется проверка на реальном роутере.",
-    "Общая статическая сборка MIPS32r2 BE для OpenWrt и Keenetic использует musl mallocng. Менеджер проверяет ABI o32 и soft-float перед активацией пакета."
-  ]
-}
