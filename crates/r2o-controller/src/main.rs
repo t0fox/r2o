@@ -21429,6 +21429,7 @@ impl R2oVoiceLatestQueue {
 #[cfg(unix)]
 struct R2oVoiceDiscoveryOutcome {
     target: r2o_controller::voice_discovery::R2oVoiceTarget,
+    flow: Option<r2o_controller::voice_targets::R2oVoiceTarget>,
     started_at: std::time::Instant,
     known_prefix: bool,
     result: r2o_controller::voice_discovery::R2oDiscoverySearchResult,
@@ -21442,11 +21443,22 @@ struct R2oVoiceDiscoveryOutcome {
 #[cfg(unix)]
 fn r2o_voice_flow_has_server_replies(
     target: &r2o_controller::voice_discovery::R2oVoiceTarget,
+    client_port: Option<u16>,
 ) -> bool {
-    r2o_read_voice_targets(None).iter().any(|flow| {
+    r2o_voice_flows_have_server_replies(target, client_port, &r2o_read_voice_targets(None))
+}
+
+#[cfg(unix)]
+fn r2o_voice_flows_have_server_replies(
+    target: &r2o_controller::voice_discovery::R2oVoiceTarget,
+    client_port: Option<u16>,
+    flows: &[r2o_controller::voice_targets::R2oVoiceTarget],
+) -> bool {
+    flows.iter().any(|flow| {
         flow.server_ip == *target.server.ip()
             && flow.server_port == target.server.port()
             && flow.client_ip == target.client
+            && client_port.is_none_or(|port| flow.client_port == port)
             && flow.replied
     })
 }
@@ -21565,6 +21577,7 @@ fn голосовой_отчёт_различает_зонд_роутера_и_�
     };
     let mut outcome = R2oVoiceDiscoveryOutcome {
         target,
+        flow: None,
         started_at: now,
         known_prefix: false,
         result: R2oDiscoverySearchResult {
@@ -22004,6 +22017,7 @@ impl R2oVoiceDiscoveryWorker {
                 if r2o_outcome_sender
                     .send(R2oVoiceDiscoveryOutcome {
                         target: r2o_job.target,
+                        flow: r2o_job.flow,
                         started_at: r2o_started_at,
                         known_prefix: r2o_known_prefix,
                         result: r2o_result,
@@ -34168,7 +34182,10 @@ impl ControlClient {
                         // Активный медиапоток (голос или стрим) уже получает
                         // ответы сервера. Discovery-план для «следующего»
                         // потока здесь только ломает SRTP, поэтому не ставим.
-                        if r2o_voice_flow_has_server_replies(&r2o_target) {
+                        if r2o_voice_flow_has_server_replies(
+                            &r2o_target,
+                            r2o_outcome.flow.as_ref().map(|flow| flow.client_port),
+                        ) {
                             println!(
                                 "Discord Discovery {} -> {}:{}: поток уже получает ответы, временный план не ставится",
                                 r2o_target.client,
@@ -52373,6 +52390,7 @@ mod tests {
         outcome_sender
             .send(R2oVoiceDiscoveryOutcome {
                 target,
+                flow: None,
                 started_at: job.queued_at,
                 known_prefix: false,
                 result: R2oDiscoverySearchResult {
@@ -79683,6 +79701,39 @@ group_block_proven: false,
 
         proof.key[35..37].copy_from_slice(&50_005_u16.to_be_bytes());
         assert!(!r2o_voice_proof_matches_target(&proof, target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_flow_reply_check_is_scoped_to_the_same_client_port() {
+        use r2o_controller::voice_discovery::R2oVoiceTarget as VoiceTarget;
+        use r2o_controller::voice_targets::R2oVoiceTarget as Flow;
+        let target = VoiceTarget {
+            client: "192.0.2.10".parse().unwrap(),
+            server: "198.51.100.20:50004".parse().unwrap(),
+        };
+        let old_flow = Flow {
+            server_ip: "198.51.100.20".parse().unwrap(),
+            server_port: 50004,
+            client_ip: "192.0.2.10".parse().unwrap(),
+            client_port: 51000,
+            packets: 12,
+            replied: true,
+        };
+        assert!(!r2o_voice_flows_have_server_replies(
+            &target,
+            Some(51001),
+            &[old_flow]
+        ));
+        let same_flow = Flow {
+            client_port: 51001,
+            ..old_flow
+        };
+        assert!(r2o_voice_flows_have_server_replies(
+            &target,
+            Some(51001),
+            &[same_flow]
+        ));
     }
 
     #[cfg(unix)]
