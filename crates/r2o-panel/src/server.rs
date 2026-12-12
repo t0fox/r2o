@@ -4434,6 +4434,7 @@ pub fn parse_config(
         "TG_DEFAULT_DOMAINS",
         "R2O_PPE_DEOFFLOAD",
         "R2O_EARLY_TCP_PREFLIGHT",
+        "R2O_IPV4_PREFERENCE",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
     ];

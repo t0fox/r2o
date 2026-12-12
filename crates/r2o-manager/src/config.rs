@@ -44,6 +44,7 @@ const DEFAULT_CONFIG_KEYS: &[&str] = &[
     "TG_MTPROTO_IP",
     "R2O_PPE_DEOFFLOAD",
     "R2O_EARLY_TCP_PREFLIGHT",
+    "R2O_IPV4_PREFERENCE",
     "R2O_SOFTWARE_PATH_ENDPOINTS",
 ];
 const IMPORTABLE_KEYS: &[&str] = &[
@@ -411,7 +412,8 @@ fn validate_value(key: &str, value: &str, donor: bool) -> io::Result<()> {
         | "TG_ENABLED"
         | "TG_MTPROTO_ENABLED"
         | "R2O_PPE_DEOFFLOAD"
-        | "R2O_EARLY_TCP_PREFLIGHT" => matches!(value, "0" | "1"),
+        | "R2O_EARLY_TCP_PREFLIGHT"
+        | "R2O_IPV4_PREFERENCE" => matches!(value, "0" | "1"),
         "LOGMAX" | "LOGKEEP" => value
             .parse::<u32>()
             .is_ok_and(|bytes| (1024..=67_108_864).contains(&bytes)),
