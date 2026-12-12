@@ -195,8 +195,15 @@
           <ul class="memory-components" id="memory-components" aria-label="Память процессов R2O"></ul>
         </section>
 
-        <section class="card overview-lists">
-          <header class="card-head"><h2>База IP</h2><button type="button" class="btn" id="lists-refresh" disabled>Обновить базу IP<span class="meta-loader" id="lists-refresh-spinner" hidden aria-hidden="true"></span></button></header>
+        <section class="card overview-lists" aria-labelledby="overview-lists-title">
+          <header class="card-head">
+            <h2 id="overview-lists-title">База IP</h2>
+            <button type="button" class="btn" id="lists-refresh" disabled>Обновить базу IP<span class="meta-loader" id="lists-refresh-spinner" hidden aria-hidden="true"></span></button>
+          </header>
+          <div class="lists-sync" id="lists-refresh-sync" hidden>
+            <span id="lists-refresh-state" role="status">Обновление базы IP…</span>
+            <div class="lists-sync-track" role="progressbar" aria-label="Обновление базы IP" aria-valuetext="Выполняется"><span></span></div>
+          </div>
         </section>
 
         <div class="card overview-protection">

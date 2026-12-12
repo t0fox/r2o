@@ -809,7 +809,13 @@ main { min-width: 0; }
   display: grid; grid-template-columns: minmax(11rem, .78fr) minmax(0, 2.22fr); gap: 20px;
   margin-block: 14px; padding: 14px 16px; background: var(--surface-deep);
 }
-.overview-lists{margin-block:14px}
+.overview-lists{margin-block:14px;padding:14px 16px}
+.overview-lists .card-head{align-items:center;margin-bottom:0}
+.lists-sync{display:grid;gap:8px;margin-top:12px;color:var(--ink-2);font-size:.78rem}
+.lists-sync-track{block-size:6px;border-radius:99px;background:var(--line);overflow:hidden}
+.lists-sync-track span{display:block;inline-size:35%;block-size:100%;border-radius:inherit;background:linear-gradient(90deg,var(--bronze-deep),var(--acc));animation:lists-sync-slide 1.1s ease-in-out infinite}
+@keyframes lists-sync-slide{from{transform:translateX(-110%)}to{transform:translateX(320%)}}
+@media (prefers-reduced-motion: reduce){.lists-sync-track span{animation:none;inline-size:100%;opacity:.45}}
 .memory-summary { min-inline-size: 0; padding-inline-end: 18px; border-inline-end: 1px solid var(--line-soft); }
 .memory-summary-link { display: block; border-radius: 7px; color: var(--ink); text-decoration: none; }
 .memory-summary-link:hover .memory-head h2, .memory-summary-link:focus-visible .memory-head h2 { color: var(--acc); }

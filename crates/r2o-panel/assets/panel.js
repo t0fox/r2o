@@ -2236,6 +2236,12 @@
     b.disabled = !on || !!this.pending || s.control_state === "running";
     var p = this.$("lists-refresh-spinner");
     if (p) p.hidden = !r;
+    var sync = this.$("lists-refresh-sync");
+    if (sync) sync.hidden = !r;
+    var state = this.$("lists-refresh-state");
+    if (state) state.textContent = r ? "Обновление базы IP…" : "";
+    var card = b.closest(".overview-lists");
+    if (card) card.setAttribute("aria-busy", r ? "true" : "false");
   };
 
   var ENDPOINTS = {
