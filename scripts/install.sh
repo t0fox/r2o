@@ -666,6 +666,28 @@ verify_archive_listing() {
     EXPANDED_KB=$(((expanded_bytes + 1023) / 1024))
 }
 
+# Only the signed v5 layout can omit these bodies during direct extraction.
+# Test hard links on the target filesystem, not in the temporary directory.
+linked_install_kb() (
+    [ "$(grep -Fxc router/controller-applets "$TMP/archive-paths")" -eq 1 ] || exit 1
+    [ "$(tar -xOzf "$ARCHIVE" router/controller-applets)" = R2O-CONTROLLER-APPLETS-5 ] || exit 1
+    probe=$(mktemp -d "$STORAGE_PATH/.r2o-install.XXXXXX") || exit 1
+    trap 'rm -rf "$probe"' EXIT
+    : > "$probe/source" || exit 1
+    ln "$probe/source" "$probe/linked" 2>/dev/null || exit 1
+    awk -v suffix="-linux-$ARCH" '
+        substr($0,1,1) != "-" { next }
+        $NF == "router/controller-applets" && $3 == 25 { marker=1 }
+        $NF == "builds/r2o-controller" suffix && marker && $3 > 0 { controller=1 }
+        controller && $3 > 0 && substr($1, 2, 9) == "rwxr-xr-x" &&
+            ($NF == "builds/r2o-panel" suffix || $NF == "builds/r2o-telegram" suffix ||
+             $NF == "builds/r2o-manager" suffix || $NF == "builds/r2o-fetch" suffix ||
+             $NF == "builds/r2o-detect" suffix) { next }
+        { total += $3 }
+        END { if (!controller) exit 1; print int((total + 1023) / 1024) }
+    ' "$TMP/archive-listing"
+)
+
 run_router_install() {
     install_bundle=$1
     install_release=$2
@@ -1103,6 +1125,18 @@ elif [ "$memory_kb" -ge "$RAM_RESERVE_KB" ] && [ "$flash_kb" -ge "$flash_archive
     # Менеджер распакует подписанный архив сразу на том установки.
     ARCHIVE_IN_RAM=0
     INSTALL_FROM_ARCHIVE=1
+elif [ -n "$signed_expanded" ] && [ "$memory_kb" -ge "$RAM_RESERVE_KB" ]; then
+    # The signed unpacked length can include several controller applets.
+    # Only download into a bounded location. Recheck real sizes below.
+    INSTALL_FROM_ARCHIVE=1
+    if [ "$tmp_in_ram" -eq 1 ] && [ "$memory_kb" -ge "$ram_archive_need" ] &&
+            [ "$tmpfs_kb" -ge "$extra_archive_kb" ]; then
+        ARCHIVE_IN_RAM=1
+    elif [ "$flash_kb" -ge "$((extra_archive_kb + DEPENDENCY_RESERVE_KB))" ]; then
+        ARCHIVE_IN_RAM=0
+    else
+        die "не хватает места для подписанного архива и резерва установки"
+    fi
 else
     die "не хватает ресурсов до установки: RAM ${memory_kb} КиБ; flash ${flash_kb} КиБ; архив до ${archive_kb} КиБ, распаковка до ${expanded_bound_kb} КиБ"
 fi
@@ -1131,6 +1165,11 @@ verify_archive_listing
 # Recheck exact sizes after authentication and before unpacking or activation.
 flash_kb=$(free_kb "$STORAGE_PATH")
 exact_flash_need=$((EXPANDED_KB + DEPENDENCY_RESERVE_KB))
+if [ "$flash_kb" -lt "$exact_flash_need" ] && [ "$INSTALL_FROM_ARCHIVE" -eq 1 ] &&
+        installed_kb=$(linked_install_kb); then
+    exact_flash_need=$((installed_kb + DEPENDENCY_RESERVE_KB))
+    say "с учётом жёстких ссылок нужно $exact_flash_need КиБ flash с резервом"
+fi
 [ "$flash_kb" -ge "$exact_flash_need" ] || die "после загрузки не хватает flash под распаковку и откат: нужно $exact_flash_need КиБ, свободно $flash_kb КиБ"
 memory_kb=$(memory_available_kb)
 bootstrap_manager=builds/r2o-manager-linux-$ARCH

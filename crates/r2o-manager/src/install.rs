@@ -1,4 +1,5 @@
 mod abi;
+mod cache_tail;
 #[cfg(unix)]
 pub(crate) use abi::check_elf;
 mod rollback_archive;
@@ -190,8 +191,15 @@ fn prepare_archive_locked(
         signature,
         public_key,
         architecture,
-        true,
+        ArchiveSource::External,
     )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ArchiveSource {
+    External,
+    Download,
+    Constrained(u64),
 }
 
 pub(crate) fn prepare_download(
@@ -201,9 +209,35 @@ pub(crate) fn prepare_download(
     signature: &[u8],
     key: &[u8],
     architecture: &str,
+    expanded: Option<u64>,
 ) -> Result<PreparedRelease, InstallError> {
     let _lock = ManagerLock::acquire(root)?;
-    prepare_archive_inner(root, path, manifest, signature, key, architecture, false)
+    let run =
+        |source| prepare_archive_inner(root, path, manifest, signature, key, architecture, source);
+    let volume = space::volume(root)?;
+    // The signed expanded size is an upper bound because some binaries
+    // become hard links. Avoid an unnecessary second write on small volumes.
+    let disk_cache = path.parent() == Some(root.join("state/update-download").as_path());
+    let tight = disk_cache
+        && expanded.is_some_and(|size| {
+            volume
+                .bytes(size)
+                .saturating_add(volume.bytes(space::STAGING_HEADROOM_BYTES))
+                > volume.available
+        });
+    let budget = || space::memory().map_or(0, |memory| memory.extraction_budget());
+    if tight {
+        return run(ArchiveSource::Constrained(budget()));
+    }
+    let result = run(ArchiveSource::Download);
+    // A compressed filesystem or concurrent allocation can invalidate the estimate.
+    if matches!(&result, Err(InstallError::Io(e)) if e.kind() == io::ErrorKind::StorageFull)
+        && disk_cache
+        && let limit @ 1.. = budget()
+    {
+        return run(ArchiveSource::Constrained(limit));
+    }
+    result
 }
 
 fn prepare_archive_inner(
@@ -213,10 +247,12 @@ fn prepare_archive_inner(
     signature: &[u8],
     public_key: &[u8],
     architecture: &str,
-    external: bool,
+    source: ArchiveSource,
 ) -> Result<PreparedRelease, InstallError> {
+    let external = source == ArchiveSource::External;
     cleanup_stale_install_artifacts(root);
     let work = create_work_dir(root)?;
+    let mut tail = None;
     let result = (|| {
         let mut archive_file = open_release_archive(archive_path)?;
         let (manifest, _) = verify_release_archive(
@@ -248,7 +284,26 @@ fn prepare_archive_inner(
             .map(|slots| root.join("releases").join(slots.current).join("builds"))
             .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()));
         let mut extraction = Extraction::new(root, architecture, existing_builds, !external);
-        let reader = CheckedArchive::new(&mut archive_file, external);
+        if let ArchiveSource::Constrained(limit) = source {
+            tail = cache_tail::CacheTail::take(
+                root,
+                archive_path,
+                &manifest.assets[architecture].sha256,
+                &archive_file,
+                limit.min(space::memory().map_or(0, |memory| memory.extraction_budget())),
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("r2o-manager: оставляю архив на накопителе: {error}");
+                None
+            });
+        }
+        let suffix = tail
+            .as_ref()
+            .map_or(&[][..], |suffix| suffix.bytes.as_slice());
+        let reader = CheckedArchive::new(
+            (&mut archive_file).chain(suffix),
+            external || tail.is_some(),
+        );
         let mut decoder = extract_bundle(
             GzDecoder::new(reader),
             &bundle,
@@ -292,6 +347,11 @@ fn prepare_archive_inner(
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&work);
+        if let Some(tail) = tail
+            && let Err(error) = tail.restore()
+        {
+            eprintln!("r2o-manager: кэш сохранён частично, потребуется докачка: {error}");
+        }
     }
     result
 }
@@ -902,7 +962,8 @@ fn extract_bundle<R: Read>(
                     plan.check_write(destination, size)
                 })
                 .map_err(|error| {
-                    if error.kind() == io::ErrorKind::StorageFull {
+                    if error.kind() == io::ErrorKind::StorageFull && error.raw_os_error().is_some()
+                    {
                         plan.capacity_error(
                             destination,
                             size,
@@ -1849,8 +1910,10 @@ mod tests {
             sign_archive(tar.into_inner().unwrap().finish().unwrap());
         let download = temp.0.join("download.tar.gz");
         fs::write(&download, archive).unwrap();
-        let prepared =
-            prepare_download(&root, &download, &manifest, &signature, &key, "mipsel").unwrap();
+        let prepared = prepare_download(
+            &root, &download, &manifest, &signature, &key, "mipsel", None,
+        )
+        .unwrap();
         activate_download(&root, &prepared).unwrap();
         let controller =
             fs::metadata(active_component_path(&root, "r2o-controller").unwrap()).unwrap();
@@ -2404,6 +2467,100 @@ mod tests {
         assert_eq!(active.ino(), alias.ino());
         assert!(plan.reused > 0);
         assert!(read_install_slots(&root).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn constrained_update_restores_cache_on_cancel_and_rechecks_joined_stream() {
+        let temp = TestDir::new();
+        let root = temp.0.join("install");
+        let current = bundle(&temp.0, "old", "mipsel");
+        activate_bundle(&root, &current, "old", "mipsel").unwrap();
+        let before = read_install_slots(&root).unwrap();
+        let (archive, manifest, signature, key) = signed_archive();
+        let cache = root.join("state/update-download");
+        fs::create_dir_all(&cache).unwrap();
+        let digest = crate::to_hex(&Sha256::digest(&archive));
+        let path = cache.join(&digest);
+        fs::write(&path, &archive).unwrap();
+        let cut = archive.len() / 2;
+        let prepare = || {
+            prepare_archive_inner(
+                &root,
+                &path,
+                &manifest,
+                &signature,
+                &key,
+                "mipsel",
+                ArchiveSource::Constrained(cut as u64),
+            )
+        };
+
+        let mut bad = signature.clone();
+        bad[0] ^= 1;
+        assert!(matches!(
+            prepare_archive_inner(
+                &root,
+                &path,
+                &manifest,
+                &bad,
+                &key,
+                "mipsel",
+                ArchiveSource::Constrained(cut as u64)
+            ),
+            Err(InstallError::Verification(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), archive);
+        let cancel = root.join("state/update-cancel");
+        fs::write(&cancel, []).unwrap();
+        assert!(matches!(prepare(), Err(InstallError::Io(_))));
+        assert_eq!(fs::read(&path).unwrap(), archive);
+        assert_eq!(read_install_slots(&root).unwrap(), before);
+        fs::remove_file(cancel).unwrap();
+
+        let prepared = prepare().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), archive[..archive.len() - cut]);
+        assert_eq!(read_install_slots(&root).unwrap(), before);
+        assert_eq!(
+            fs::read(prepared.bundle.join("builds/r2o-datapath-linux-mipsel")).unwrap(),
+            b"fixture:r2o-datapath"
+        );
+        activate_download(&root, &prepared).unwrap();
+        assert_eq!(
+            read_install_slots(&root)
+                .unwrap()
+                .unwrap()
+                .previous
+                .as_deref(),
+            Some("old")
+        );
+        rollback(&root).unwrap();
+        assert_eq!(read_install_slots(&root).unwrap().unwrap().current, "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_tail_never_shortens_user_or_shared_files() {
+        let temp = TestDir::new();
+        let root = &temp.0;
+        let cache = root.join("state/update-download");
+        fs::create_dir_all(&cache).unwrap();
+        let data = b"external archive";
+        let digest = crate::to_hex(&Sha256::digest(data));
+        let path = cache.join(&digest);
+        let user = root.join("user.tar.gz");
+        fs::write(&user, data).unwrap();
+        let verified = File::open(&user).unwrap();
+        let borrow =
+            |path| cache_tail::CacheTail::take(root, path, &digest, &verified, 4096).unwrap();
+        assert!(borrow(&user).is_none());
+        fs::hard_link(&user, &path).unwrap();
+        assert!(borrow(&path).is_none());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, data).unwrap();
+        assert!(borrow(&path).is_none());
+        assert_eq!(fs::read(&user).unwrap(), data);
+        assert_eq!(fs::read(&path).unwrap(), data);
     }
 
     #[test]

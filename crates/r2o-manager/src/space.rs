@@ -84,6 +84,16 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
+    // After the download TLS buffers are gone. Keep 16 MiB for services,
+    // decompression and metadata, and never reserve more than a third of
+    // current MemAvailable or 12 MiB even on larger devices.
+    pub(crate) fn extraction_budget(self) -> u64 {
+        self.available
+            .saturating_sub(16 * MIB)
+            .min(self.available / 3)
+            .min(12 * MIB)
+    }
+
     // MemAvailable уже вычитает занятую рабочими службами память.
     // Дополнительный запас бережёт их при всплеске нагрузки, 4 МиБ
     // оставляем под TLS, проверку и потоковую распаковку.
@@ -94,7 +104,10 @@ impl Memory {
 }
 
 pub(crate) fn memory() -> Option<Memory> {
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_memory(&fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn parse_memory(text: &str) -> Option<Memory> {
     let bytes = |name: &str| {
         text.lines()
             .find_map(|line| line.strip_prefix(name))?
@@ -105,7 +118,11 @@ pub(crate) fn memory() -> Option<Memory> {
             .checked_mul(1024)
     };
     let total = bytes("MemTotal:")?;
-    let available = bytes("MemAvailable:")?.min(total);
+    // Older Keenetic kernels may not export MemAvailable. Only count free
+    // pages there, without assuming that caches are reclaimable.
+    let available = bytes("MemAvailable:")
+        .or_else(|| bytes("MemFree:"))?
+        .min(total);
     (total != 0).then_some(Memory { available, total })
 }
 
@@ -122,7 +139,7 @@ pub(crate) fn shortage(
     io::Error::new(
         io::ErrorKind::StorageFull,
         format!(
-            "мало места, этап {stage}: нужно ещё {required} байт {storage}, доступно {} байт; RAM доступно {} байт; переиспользовано {reused} байт; {reason}",
+            "мало места, этап {stage}: для операции требуется {required} байт {storage}, доступно {} байт; RAM доступно {} байт; переиспользовано {reused} байт; {reason}",
             value(available),
             value(memory().map(|memory| memory.available)),
         ),
@@ -132,6 +149,31 @@ pub(crate) fn shortage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_memory_uses_only_free_pages_when_available_is_missing() {
+        let free = "MemTotal: 131072 kB\nMemFree: 12500 kB\nCached: 64000 kB\n";
+        assert_eq!(parse_memory(free).unwrap().extraction_budget(), 0);
+        let fresh = format!("{free}MemAvailable: 24024 kB\n");
+        assert_eq!(parse_memory(&fresh).unwrap().available, 24_600_576);
+        assert!(parse_memory("MemTotal: 131072 kB").is_none());
+    }
+
+    #[test]
+    fn temporary_tail_respects_live_memory_and_ceiling() {
+        let budget = |available| {
+            Memory {
+                total: 128 * MIB,
+                available,
+            }
+            .extraction_budget()
+        };
+        assert_eq!(budget(24_600_576), 7_823_360);
+        assert!(budget(24_600_576) >= 2_621_440);
+        assert_eq!(budget(16 * MIB), 0);
+        assert_eq!(budget(96 * MIB), 12 * MIB);
+        assert_eq!(budget(27 * MIB), 9 * MIB);
+    }
 
     #[test]
     fn ram_budget_respects_current_load_on_small_devices() {

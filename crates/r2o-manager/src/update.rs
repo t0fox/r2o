@@ -515,6 +515,7 @@ fn stage_verified_download(
         &signature,
         &public_key,
         architecture,
+        manifest.assets[architecture].expanded,
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,

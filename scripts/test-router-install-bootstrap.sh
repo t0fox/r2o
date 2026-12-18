@@ -914,6 +914,34 @@ grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'low-s
 grep -Fq 'на flash будет только одна распакованная копия выпуска' "$CASE/out" ||
     fail 'single-unpack mode was not reported'
 
+new_case signed-applets-limited-flash
+# The signed length includes applets. The manager only stages the controller
+# and datapath once. The test drives the shell preflight with a mock manager.
+cp "$ROOT/router/controller-applets" "$CASE/fixtures/router/controller-applets"
+for component in controller panel telegram; do
+    binary=$CASE/fixtures/builds/r2o-$component-linux-mipsel-openwrt-musl
+    dd if=/dev/zero of="$binary" bs=1048576 count=2 2>/dev/null
+    chmod 0755 "$binary"
+done
+signed=$CASE/fixtures/r2o-mipsel-openwrt-musl.tar.gz
+tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$signed" -C "$CASE/fixtures" router builds
+signed_sha=$(sha256sum "$signed" | awk '{print $1}')
+signed_bytes=$(wc -c < "$signed" | tr -d ' ')
+signed_expanded=$(tar -tvzf "$signed" | awk '/^-/ { sum += $3 } END { print sum }')
+printf '{"release_id":"r2o-bootstrap-test","version":"1","notes":"","assets":{"mipsel-openwrt-musl":{"sha256":"%s","bytes":%s,"expanded":%s}}}\n' \
+    "$signed_sha" "$signed_bytes" "$signed_expanded" > "$CASE/fixtures/latest.json"
+openssl pkeyutl -sign -inkey "$TEMP/test-key.pem" -rawin -in "$CASE/fixtures/latest.json" \
+    -out "$CASE/fixtures/latest.json.sig"
+ready_kernel
+if TEST_TMPFS=1 TEST_TMP_FREE_KB=32768 TEST_FREE_KB=3072 run_install > "$CASE/out" 2>&1; then
+    fail 'preflight ignored the actual controller size'
+fi
+[ ! -s "$CASE/manager.log" ] || fail 'unfit controller reached activation'
+TEST_TMPFS=1 TEST_TMP_FREE_KB=32768 TEST_FREE_KB=5120 run_install > "$CASE/out" 2>&1 ||
+    { cat "$CASE/out" >&2; fail 'preflight charged controller applets as separate copies'; }
+grep -q 'с учётом жёстких ссылок' "$CASE/out" || fail 'missing hard-link budget'
+grep -qx 'install-archive r2o-bootstrap-test' "$CASE/manager.log" || fail 'applets require direct extraction'
+
 new_case signed-large-bundle-reinstall
 # Размер подписанного выпуска превышает 24 МиБ. Архив и пробные файлы
 # одновременно не помещаются в tmpfs с сохранением резерва в 8 МиБ.
