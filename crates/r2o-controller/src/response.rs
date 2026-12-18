@@ -197,12 +197,15 @@ fn not_applicable(reason: String, target: i32, control: i32, probes: usize) -> R
     }
 }
 
-fn resolve_address(host: &str, port: u16) -> Result<SocketAddr, String> {
-    let ipv6 = host.contains(':');
-    (host, port)
+fn resolve_address(target: &ProbeTarget) -> Result<SocketAddr, String> {
+    let ipv6 = target.host.contains(':');
+    (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|error| format!("не удалось разрешить адрес зонда: {error}"))?
-        .find(|address| address.is_ipv6() == ipv6 && !crate::discovery::excluded(address.ip()))
+        .find(|address| {
+            address.is_ipv6() == ipv6
+                && !crate::discovery::probe_excluded(&target.tls_name, address.ip())
+        })
         .ok_or_else(|| "для зонда не найден адрес нужного семейства IP".to_owned())
 }
 
@@ -850,9 +853,10 @@ fn dial_probe_target_mode(
         .to_socket_addrs()
         .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?;
     let mut last_failure = None;
-    for address in addresses
-        .filter(|address| address.is_ipv6() == ipv6 && !crate::discovery::excluded(address.ip()))
-    {
+    for address in addresses.filter(|address| {
+        address.is_ipv6() == ipv6
+            && !crate::discovery::probe_excluded(&target.tls_name, address.ip())
+    }) {
         if cancelled() {
             return Err(ProbeError::Local("context canceled".into()));
         }
@@ -915,14 +919,12 @@ pub(crate) fn r2o_nap(duration: Duration) {
 
 pub(crate) fn probe_tcp_control_peer(
     peer: SocketAddr,
+    tls_name: &str,
     timeout: Duration,
     mark: Option<u32>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), ProbeError> {
-    let target = ProbeTarget {
-        host: peer.ip().to_string(),
-        port: peer.port(),
-    };
+    let target = ProbeTarget::new(peer.ip().to_string(), peer.port()).with_tls_name(tls_name);
     let _ = dial_probe_target(&target, timeout, mark, cancel)?;
     Ok(())
 }
@@ -1484,8 +1486,7 @@ fn handshake(
 }
 
 fn count_handshakes(
-    host: &str,
-    port: u16,
+    target: &ProbeTarget,
     sni: &str,
     options: ResponseOptions,
     unmeasured: &mut i32,
@@ -1499,7 +1500,7 @@ fn count_handshakes(
         }
         *probes = (*probes).saturating_add(1);
         // D2O resolves every attempt and counts lookup failures as failed handshakes.
-        let Ok(address) = resolve_address(host, port) else {
+        let Ok(address) = resolve_address(target) else {
             continue;
         };
         match handshake(address, sni, options, cancel)? {
@@ -1606,9 +1607,9 @@ pub(crate) fn probe_response_cancellable(
     options.timeout = response_timeout(options.timeout);
     let mut probes = 0;
     let mut unmeasured = 0;
+    let endpoint = ProbeTarget::new(host.into(), port).with_tls_name(sni);
     let target = match count_handshakes(
-        host,
-        port,
+        &endpoint,
         sni,
         options,
         &mut unmeasured,
@@ -1629,8 +1630,7 @@ pub(crate) fn probe_response_cancellable(
     }
     let neutral = neutral_sni();
     let control = match count_handshakes(
-        host,
-        port,
+        &endpoint,
         &neutral,
         options,
         &mut unmeasured,
@@ -1945,10 +1945,8 @@ mod tcp_split_transport_tests {
             ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let target = ProbeTarget {
-                host: "127.0.0.1".into(),
-                port: listener.local_addr().unwrap().port(),
-            };
+            let target =
+                ProbeTarget::new("127.0.0.1".into(), listener.local_addr().unwrap().port());
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_nodelay(true).unwrap();
@@ -1998,10 +1996,7 @@ mod tcp_split_transport_tests {
             thread::sleep(Duration::from_millis(5_500));
             let _ = stream.write_all(b"\x16\x03\x03\x00\x02\x02\x00");
         });
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), port);
         let trigger = Trigger {
             name: "fixture".into(),
             payload: b"PING".to_vec(),
@@ -2049,10 +2044,7 @@ mod tcp_split_transport_tests {
             stream.read_to_end(&mut received).unwrap();
             received
         });
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), port);
         let trigger = Trigger {
             name: "fixture".into(),
             payload: b"ABCD".to_vec(),
@@ -2095,10 +2087,7 @@ mod tcp_split_transport_tests {
             assert_eq!(stream.read(&mut request).unwrap(), 0);
             cancelled_at.elapsed()
         });
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), port);
         let trigger = Trigger {
             name: "fixture".into(),
             payload: b"PING".to_vec(),
@@ -2129,10 +2118,7 @@ mod tcp_split_transport_tests {
         проверка_отмены_tcp_при_полной_очереди(
             |address, cancelled| {
                 probe_trigger(
-                    &ProbeTarget {
-                        host: address.ip().to_string(),
-                        port: address.port(),
-                    },
+                    &ProbeTarget::new(address.ip().to_string(), address.port()),
                     &Trigger {
                         name: "fixture".into(),
                         payload: b"PING".to_vec(),
@@ -2158,6 +2144,7 @@ mod tcp_split_transport_tests {
                 crate::classify::ProbeBackend::tcp_control_peer(
                     &mut crate::classify::TcpProbeBackend,
                     address,
+                    "",
                     Duration::from_secs(6),
                     Some(0),
                     Some(cancelled),
@@ -2211,10 +2198,7 @@ mod tcp_split_transport_tests {
             stream.read_to_end(&mut received).unwrap();
             received
         });
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), port);
         let trigger = Trigger {
             name: "fixture".into(),
             payload: b"ABCD".to_vec(),
@@ -2266,10 +2250,7 @@ mod tcp_split_transport_tests {
             thread::sleep(Duration::from_millis(4_000));
             stream.write_all(b"x").unwrap();
         });
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), port);
         let trigger = Trigger {
             name: "fixture".into(),
             payload: b"PING".to_vec(),
@@ -2306,10 +2287,7 @@ mod tcp_split_transport_tests {
             stream.read_exact(&mut request).unwrap();
             stream.write_all(b"x").unwrap();
         });
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), port);
         let trigger = Trigger {
             name: "mark-fixture".into(),
             payload: b"PING".to_vec(),
@@ -2697,10 +2675,7 @@ mod hello_ack_transport_tests {
     use std::time::Duration;
 
     fn target(listener: &TcpListener) -> ProbeTarget {
-        ProbeTarget {
-            host: "127.0.0.1".into(),
-            port: listener.local_addr().unwrap().port(),
-        }
+        ProbeTarget::new("127.0.0.1".into(), listener.local_addr().unwrap().port())
     }
 
     #[test]

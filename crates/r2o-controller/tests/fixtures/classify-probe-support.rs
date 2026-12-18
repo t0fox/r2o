@@ -86,6 +86,7 @@ pub mod response {
 
     pub fn probe_tcp_control_peer(
         _: SocketAddr,
+        _: &str,
         _: Duration,
         _: Option<u32>,
         _: Option<&AtomicBool>,

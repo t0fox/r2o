@@ -172,6 +172,16 @@ pub fn cdn_node_cluster(host: &str) -> Option<&str> {
     .then_some(cluster)
 }
 
+/// Only the automatic country list may be relaxed for a named video node.
+/// The user policy applies to every IP (including each new DNS answer).
+pub(crate) fn probe_excluded(name: &str, ip: IpAddr) -> bool {
+    if cdn_node_cluster(name).is_some() {
+        explicitly_excluded_host(name) || explicitly_excluded(ip)
+    } else {
+        excluded_host(name) || excluded(ip)
+    }
+}
+
 pub fn excluded_host(host: &str) -> bool {
     USER_CIDRS
         .get()
@@ -1119,7 +1129,6 @@ pub fn resolve_unspecified_endpoint_with<F>(
 where
     F: FnMut(&str, u16, u8) -> Result<Vec<IpAddr>, String>,
 {
-    let cdn_node = cdn_node_cluster(&target.host).is_some();
     if excluded_host(&target.host) || excluded_endpoint(&target.host) {
         return Err("Цель исключена из Discovery".into());
     }
@@ -1128,7 +1137,7 @@ where
         // классификатор с собственной причиной.
         return Ok(target.clone());
     };
-    if excluded(address.ip()) && !cdn_node {
+    if probe_excluded(&target.host, address.ip()) {
         return Err("Адрес исключён из Discovery".into());
     }
     if !address.ip().is_unspecified() {
@@ -1139,7 +1148,9 @@ where
     }
     let addresses = resolve(&target.host, address.port(), target.family)?;
     let Some(resolved) = addresses.into_iter().find(|ip| {
-        ip.is_ipv4() == (target.family == 4) && !ip.is_unspecified() && (!excluded(*ip) || cdn_node)
+        ip.is_ipv4() == (target.family == 4)
+            && !ip.is_unspecified()
+            && !probe_excluded(&target.host, *ip)
     }) else {
         return Err(format!(
             "dial tcp: {}: нет IPv{} адреса",

@@ -1032,6 +1032,23 @@ impl ProbeError {
 pub struct ProbeTarget {
     pub host: String,
     pub port: u16,
+    /// Original TLS name, independent of the control payload used in a question.
+    pub(crate) tls_name: String,
+}
+
+impl ProbeTarget {
+    pub fn new(host: String, port: u16) -> Self {
+        Self {
+            host,
+            port,
+            tls_name: String::new(),
+        }
+    }
+
+    pub fn with_tls_name(mut self, name: &str) -> Self {
+        self.tls_name = name.to_owned();
+        self
+    }
 }
 
 pub struct ProbeRequest<'a> {
@@ -1099,6 +1116,7 @@ pub trait ProbeBackend {
     fn tcp_control_peer(
         &mut self,
         _peer: SocketAddr,
+        _: &str,
         _timeout: Duration,
         _mark: Option<u32>,
         _cancel: Option<&AtomicBool>,
@@ -1205,11 +1223,12 @@ impl ProbeBackend for TcpProbeBackend {
     fn tcp_control_peer(
         &mut self,
         peer: SocketAddr,
+        tls_name: &str,
         timeout: Duration,
         mark: Option<u32>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), ProbeError> {
-        crate::response::probe_tcp_control_peer(peer, timeout, mark, cancel)
+        crate::response::probe_tcp_control_peer(peer, tls_name, timeout, mark, cancel)
     }
 
     fn raw_supported(&self) -> bool {
@@ -1722,10 +1741,7 @@ fn parse_target(target: &str) -> Result<ProbeTarget, &'static str> {
     let port = raw_port
         .parse::<u16>()
         .map_err(|_| "адрес не разобран, ожидается host:port")?;
-    Ok(ProbeTarget {
-        host: host.to_owned(),
-        port,
-    })
+    Ok(ProbeTarget::new(host.to_owned(), port))
 }
 
 /// C `stop_asked` (`detect/bridge.c:50-55`): общий флаг службы и флаг этой
@@ -1767,10 +1783,7 @@ where
             probes: 0,
         };
     }
-    let target = ProbeTarget {
-        host: ip.to_owned(),
-        port,
-    };
+    let target = ProbeTarget::new(ip.to_owned(), port);
     let repeats = if repeats == 0 { 3 } else { repeats };
     let mut result = R2oDetectAckResult::default();
     for _ in 0..repeats {
@@ -1982,6 +1995,7 @@ fn measure<B: ProbeBackend>(
                 result.probes += 1;
                 let control = backend.tcp_control_peer(
                     peer,
+                    &target.tls_name,
                     options.timeout,
                     options.mark,
                     options.cancel.as_deref(),
@@ -2013,10 +2027,8 @@ fn measure<B: ProbeBackend>(
                         terminal_transport_failure = true;
                     }
                     Ok(()) => {
-                        let retry_target = ProbeTarget {
-                            host: peer.ip().to_string(),
-                            port: peer.port(),
-                        };
+                        let retry_target = ProbeTarget::new(peer.ip().to_string(), peer.port())
+                            .with_tls_name(&target.tls_name);
                         result.probes += 1;
                         outcome = backend.probe_outcome(ProbeRequest {
                             target: &retry_target,
@@ -2230,7 +2242,7 @@ pub fn run_with_backend_progress<B: ProbeBackend>(
     let mut result = ClassifyResult::new(address, options.repeats);
 
     let target = match parse_target(address) {
-        Ok(target) => target,
+        Ok(target) => target.with_tls_name(trigger.sni()),
         Err(reason) => {
             result.reason = reason.to_owned();
             result.duration = start.elapsed();
@@ -2890,7 +2902,7 @@ pub fn run_base_with_backend_progress<B: ProbeBackend>(
     options.seed_whole = None;
     options.run_checkpoint = None;
     let target = match parse_target(address) {
-        Ok(target) => target,
+        Ok(target) => target.with_tls_name(trigger.sni()),
         Err(_) => return BaseProbe::default(),
     };
     if !options.allow_loopback
@@ -3251,6 +3263,7 @@ mod raw_connect_fallback_tests {
         fn tcp_control_peer(
             &mut self,
             peer: SocketAddr,
+            _: &str,
             timeout: Duration,
             mark: Option<u32>,
             _cancel: Option<&AtomicBool>,
@@ -3270,10 +3283,7 @@ mod raw_connect_fallback_tests {
         ClassifyOptions,
         ClassifyResult,
     ) {
-        let target = ProbeTarget {
-            host: "split.example".into(),
-            port: 443,
-        };
+        let target = ProbeTarget::new("split.example".into(), 443);
         let trigger = Trigger {
             name: "fixture".into(),
             payload: b"ABCD".to_vec(),
@@ -4414,10 +4424,7 @@ mod qtrace_tests {
             payload: vec![0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b],
             accept: super::Accept::Any,
         };
-        let target = |host: &str, port: u16| super::ProbeTarget {
-            host: host.into(),
-            port,
-        };
+        let target = |host: &str, port: u16| super::ProbeTarget::new(host.into(), port);
         // Векторы сняты с C `seed_input_of` (sched.c:2667-2673):
         // FNV-1a по байтам приветствия, IP-строке, порту, затем XOR длины.
         assert_eq!(
@@ -4610,10 +4617,7 @@ mod verdict_name_tests {
 mod progress_seen_tests {
     #[test]
     fn seeded_whole_measure_reports_zero_probes() {
-        let target = super::ProbeTarget {
-            host: "seed.example".into(),
-            port: 443,
-        };
+        let target = super::ProbeTarget::new("seed.example".into(), 443);
         let trigger = super::Trigger {
             name: "fixture".into(),
             payload: b"ABCD".to_vec(),

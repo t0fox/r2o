@@ -98,6 +98,7 @@ impl ProbeBackend for Backend {
     fn tcp_control_peer(
         &mut self,
         _: SocketAddr,
+        _: &str,
         _: Duration,
         _: Option<u32>,
         _: Option<&AtomicBool>,
@@ -370,6 +371,7 @@ impl ProbeBackend for TreeBackend {
     fn tcp_control_peer(
         &mut self,
         _: SocketAddr,
+        _: &str,
         _: Duration,
         _: Option<u32>,
         _: Option<&AtomicBool>,

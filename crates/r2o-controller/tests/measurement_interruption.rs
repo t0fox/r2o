@@ -60,10 +60,7 @@ fn run_fixture(fixture_text: &str) -> &'static str {
     let listener =
         TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind loopback listener");
     let local = listener.local_addr().unwrap();
-    let target = ProbeTarget {
-        host: local.ip().to_string(),
-        port: local.port(),
-    };
+    let target = ProbeTarget::new(local.ip().to_string(), local.port());
     let payload_bytes = fixture["payload_bytes"] as usize;
     let send_phase = fixture["send_phase"] != 0;
     let interrupt_delay_ms = fixture["interrupt_delay_ms"];

@@ -26684,10 +26684,8 @@ group_block_proven: false,
                             let mut backend = TcpProbeBackend;
                             backend
                                 .neutral_ack(
-                                    &ProbeTarget {
-                                        host: endpoint.ip().to_string(),
-                                        port: endpoint.port(),
-                                    },
+                                    &ProbeTarget::new(endpoint.ip().to_string(), endpoint.port())
+                                        .with_tls_name(&target.host),
                                     ClassifyOptions::default().timeout,
                                     mark,
                                     Some(cancel.as_ref()),

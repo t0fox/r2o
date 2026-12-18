@@ -645,7 +645,10 @@ fn resolve_target(target: &ProbeTarget) -> Result<SocketAddr, ProbeError> {
     (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?
-        .find(|address| address.is_ipv6() == ipv6)
+        .find(|address| {
+            address.is_ipv6() == ipv6
+                && !crate::discovery::probe_excluded(&target.tls_name, address.ip())
+        })
         .ok_or_else(|| ProbeError::NoRoute("classify: адрес цели не разрешился".into()))
 }
 
@@ -653,7 +656,7 @@ fn resolve_split_target(target: &ProbeTarget) -> Result<SocketAddr, ProbeError> 
     (target.host.as_str(), target.port)
         .to_socket_addrs()
         .map_err(|error| ProbeError::Local(format!("dial tcp: {error}")))?
-        .next()
+        .find(|address| !crate::discovery::probe_excluded(&target.tls_name, address.ip()))
         .ok_or_else(|| ProbeError::NoRoute("classify: адрес цели не разрешился".into()))
 }
 
@@ -4735,10 +4738,7 @@ mod tests {
     #[test]
     fn scripted_property_local_error_does_not_change_props() {
         let trigger = Trigger::tls13("probe.example").unwrap();
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port: 443,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), 443);
         let mut options = ClassifyOptions {
             repeats: 3,
             white: Some(Trigger {
@@ -4785,10 +4785,7 @@ mod tests {
     #[test]
     fn scripted_md5_local_error_keeps_md5_in_sweep() {
         let trigger = Trigger::tls13("probe.example").unwrap();
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port: 443,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), 443);
         let options = ClassifyOptions {
             repeats: 1,
             ..ClassifyOptions::default()
@@ -4828,10 +4825,7 @@ mod tests {
     #[test]
     fn scripted_property_stop_does_not_run_extra_probes() {
         let trigger = Trigger::tls13("probe.example").unwrap();
-        let target = ProbeTarget {
-            host: "127.0.0.1".into(),
-            port: 443,
-        };
+        let target = ProbeTarget::new("127.0.0.1".into(), 443);
         let mut options = ClassifyOptions {
             repeats: 1,
             ..ClassifyOptions::default()

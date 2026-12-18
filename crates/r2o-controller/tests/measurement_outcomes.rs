@@ -30,10 +30,7 @@ fn run_network(
     accept: Accept,
 ) -> (&'static str, &'static str) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback listener");
-    let target = ProbeTarget {
-        host: "127.0.0.1".into(),
-        port: listener.local_addr().unwrap().port(),
-    };
+    let target = ProbeTarget::new("127.0.0.1".into(), listener.local_addr().unwrap().port());
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept measurement probe");
         let mut received = 0;
@@ -113,10 +110,7 @@ fn measurement_response_and_local_error_branches_match() {
     let refused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let refused_port = refused.local_addr().unwrap().port();
     drop(refused);
-    let target = ProbeTarget {
-        host: "127.0.0.1".into(),
-        port: refused_port,
-    };
+    let target = ProbeTarget::new("127.0.0.1".into(), refused_port);
     let trigger = Trigger {
         name: "meas-branches".into(),
         payload: vec![0xa5; 64],
@@ -136,10 +130,7 @@ fn measurement_response_and_local_error_branches_match() {
     });
     lines.push(("connect-refused", normalize(result)));
 
-    let invalid_target = ProbeTarget {
-        host: "127.0.0.1%bad".into(),
-        port: 1,
-    };
+    let invalid_target = ProbeTarget::new("127.0.0.1%bad".into(), 1);
     let result = backend.probe_outcome(ProbeRequest {
         target: &invalid_target,
         trigger: &trigger,
@@ -156,10 +147,10 @@ fn measurement_response_and_local_error_branches_match() {
     // Живой listener нужен, чтобы connect состоялся: иначе отказ соединения
     // замаскировал бы проверку самих точек разреза.
     let cut_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let cut_target = ProbeTarget {
-        host: "127.0.0.1".into(),
-        port: cut_listener.local_addr().unwrap().port(),
-    };
+    let cut_target = ProbeTarget::new(
+        "127.0.0.1".into(),
+        cut_listener.local_addr().unwrap().port(),
+    );
     let result = backend.probe_outcome(ProbeRequest {
         target: &cut_target,
         trigger: &trigger,

@@ -39,10 +39,7 @@ fn send_timeout_is_an_experiment_error_not_a_negative_probe() {
         )
     };
     assert_eq!(set_buffer, 0, "set local server receive window");
-    let target = ProbeTarget {
-        host: "127.0.0.1".into(),
-        port: listener.local_addr().unwrap().port(),
-    };
+    let target = ProbeTarget::new("127.0.0.1".into(), listener.local_addr().unwrap().port());
     let hold_ms = fixture["server_hold_ms"];
     let _server = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept measurement");
