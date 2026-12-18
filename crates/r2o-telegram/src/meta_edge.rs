@@ -528,6 +528,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn successful_tls_without_http_remains_unconfirmed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let host = "instagram.com";
+        let (ca, leaf, key) = test_certificate(host);
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf], key)
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = TlsAcceptor::from(Arc::new(config))
+                .accept(stream)
+                .await
+                .unwrap();
+            let mut request = [0; 6];
+            tls.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"HEAD /");
+            // Keep the TLS session open until the client's HTTP deadline.
+            let mut buf = [0; 512];
+            while let Ok(1..) = tls.read(&mut buf).await {}
+        });
+        let result = MetaTls::new(Some(&ca))
+            .unwrap()
+            .check(host, address, None)
+            .await
+            .unwrap();
+        assert_eq!(result.http_status, None);
+        timeout(TOTAL_TIMEOUT, server).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(ca);
+    }
+
+    #[tokio::test]
     async fn neutral_sni_still_requires_the_requested_certificate_name() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (ca_path, leaf, key) = test_certificate("instagram.com");

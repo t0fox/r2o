@@ -5912,3 +5912,25 @@ SHA-256 рассчитан по содержимому исходного Git-о
 В контроллере добавлены `r2o_controller::discovery::cdn_node_cluster`, `explicitly_excluded*`; `DiscoveryTarget::is_excluded` и `r2o_is_ru_target` не считают узел CDN-кластера российским по одному IP, но сохраняют явные исключения пользователя; `fetch::resolve_target`, `resolve_unspecified_endpoint_with`, `bind_confirmed`, `add_confirmed_quic_binding` и очистка каталога `remove_excluded_with_ru` пропускают такие узлы; в SYN-пробе для российского IP разрешён `video_neighbor`/`video_cdn`-план уже подтверждённого узла видеосети из той же подсети /24 или /64.
 
 Полевой прогон на OpenWrt 25.12.6 (Cudy WBR3000UAX v1, сборка `r2o-20261216-yt-video-neighbor3` после обновления контроллера): новый неиндексированный узел `rr1---sn-ug5onuxaxjvh-n8v6.googlevideo.com` (`188.43.61.140`) на первом SYN получил `video_neighbor=true`, план `70aeae532e2aad5e45ed96dc6e4613e5`, ServerHello и HTTP 404 за 67 мс (TCP 18 мс, TLS 56 мс); журнал: `SYN 188.43.61.140:443: узел видеосети ... получает план несмотря на российский адрес`, `временная endpoint-проба #0 ... video_neighbor=true`, `план применён ... plan_ID=[70, ae, ...]`, `ServerHello=true`, семейная проба `elapsed_ms=91`. Ранее зависавший `rr5---sn-ug5onuxaxjvh-n8v6.googlevideo.com` (`188.43.61.144`) после сохранения привязки отвечает HTTP 404 за 69 мс. Проверки: `cargo fmt --all`, `cargo check -p r2o-controller --tests --target aarch64-unknown-linux-musl`, release-сборка контроллера; тесты компилируются, запуск aarch64/QEMU в этой среде недоступен. MIPSEL и эмуляция не проверялись.
+
+<a id="dec18-network"></a>
+### 18 декабря 2026 года. Повторные соединения и проверка DNS
+
+Исходный R2O — `64a2dac8`. При сравнении с изменениями necronicle/d2k за 14–18 декабря использованы сценарии QUIC (`7ac086cbc`, `f67ac1780`), Discord (`ae7ca1651`), RAW TCP (`3e8fa25b8`), DoH (`3866cdad3`) и Meta DNS (`e4c6b3755`, `9cccf870b`). Реализация опирается на собственные сессии, каталог и планировщики R2O.
+
+Из Zapret Wiki изучены `Blockcheck`, `zapret2_02`, `discord`, `preset_discord_media_stun`, `tspu-disable-quic-chrome`, `nextdns-doh-sni-block-october-2026` и `google-dns-8888-block-july-2026`. Для проверки разделены TCP и QUIC, ACK и данные сервера, ответ STUN и двустороннее медиа, TLS и ответ HTTP, работоспособность локального DNS и доступность конкретного upstream. Маршрут и политика резолвера сохраняются.
+
+Одинаковые тестовые сценарии запускались на исходной ревизии с добавленными тестами и на изменённом коде. Linux x86-64, Rust 1.100.1, без внешнего трафика клиента.
+
+| Сценарий | Исходный код | После правки |
+| --- | --- | --- |
+| Короткий ответ QUIC, затем простой с неизменными счётчиками | Ложное событие | Событий нет |
+| Другой SSRC при тех же IP и портах | Новый замер потерян | Начат новый замер |
+| RAW TCP, только ACK | Преждевременное подтверждение | Ожидание данных до истечения пробы |
+| RAW TCP, новое совместимое соединение | Проба потеряна | Однократный перенос с новым SEQ |
+| Meta, у одного из двух IP только TLS | Закреплены оба IP | Закреплён один IP с HTTP |
+| RAW, пустой каталог, затем повторная загрузка сохранённой привязки | Пройдено | Пройдено |
+
+Дополнительно проверены лимит расширенной проверки DoH и профиль резервного IP на подставных ответах. UDP-серверы на loopback IPv4 и IPv6 отправляли чужой ID перед корректным ответом. Для Meta локальный TLS-сервер принимал HEAD и молчал до истечения тайм-аута. В отдельной модели с заданными временами 450, 320, 70 и 90 мс выбраны два последних адреса. Эти числа заданы тестом и не измеряют скорость внешней сети.
+
+Для повторения используйте `cargo test --locked -p r2o-controller --test raw_endpoint_discovery`, фильтры `r2o_quic`, `r2o_voice`, `late_voice` в r2o-datapath, `dns_recovery` в r2o-controller и `meta_dns`, `meta_edge` в r2o-telegram. Прошли сценарии scripts/test-router-*.sh для keenetic-policy, openwrt-init, ppe-deoffload, raw-default, dns-probe-family и meta-protection. Это проверки генерации правил, адаптеров и моделей пакетов. Сценарий keenetic-controller-recovery остановлен запретом создания локального сокета. Установка правил в ядро, QEMU, проверка ARM64/MIPSEL и три полных прогона на реальных роутерах не проводились. Выводов о скорости открытия, CPU и памяти устройств нет.

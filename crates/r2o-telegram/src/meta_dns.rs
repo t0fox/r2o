@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 
 mod dnsmasq;
+mod reserve;
+type ReserveCache = std::sync::Arc<std::sync::Mutex<reserve::Reserve>>;
 use dnsmasq::DnsmasqHosts;
 
 const MAX_HOST_ADDRESSES: usize = 2;
@@ -36,7 +38,14 @@ struct ProbePolicy<'a> {
     deadline: tokio::time::Instant,
 }
 
+fn http_answer(result: &Result<Option<u16>, String>) -> bool {
+    matches!(result, Ok(Some(200..=599)))
+}
+
 pub trait MetaNetwork: Send + Sync {
+    fn response_time(&self, _host: &str, _address: IpAddr) -> Option<Duration> {
+        None
+    }
     fn includes_host(&self, _host: &str) -> bool {
         true
     }
@@ -74,6 +83,7 @@ pub struct DirectMetaNetwork {
     cert_names: std::sync::Mutex<BTreeSet<String>>,
     local_dns: std::sync::Mutex<BTreeMap<String, &'static str>>,
     saved: DnsAnswers,
+    reserve: ReserveCache,
     https_services: BTreeSet<String>,
     family_fallback_hosts: BTreeSet<String>,
     known_dns: BTreeSet<String>,
@@ -96,6 +106,7 @@ impl DirectMetaNetwork {
             cert_names: Default::default(),
             local_dns: Default::default(),
             saved: Default::default(),
+            reserve: Default::default(),
             https_services: META_HOSTS.iter().map(ToString::to_string).collect(),
             family_fallback_hosts: META_HOSTS.iter().map(ToString::to_string).collect(),
             known_dns: Default::default(),
@@ -126,7 +137,14 @@ impl DirectMetaNetwork {
                 .filter(|address| address.verified_at != 0)
                 .collect();
             addresses.sort_unstable_by_key(|address| std::cmp::Reverse(address.verified_at));
-            let mut saved = Vec::new();
+            let mut saved: Vec<_> = self
+                .reserve
+                .lock()
+                .expect("Meta reserve")
+                .candidates(host, std::time::Instant::now())
+                .into_iter()
+                .filter(|ip| self.accepts_resolver_candidate(*ip))
+                .collect();
             for address in addresses {
                 if !saved.contains(&address.ip)
                     && saved
@@ -193,6 +211,12 @@ impl DirectMetaNetwork {
 }
 
 impl MetaNetwork for DirectMetaNetwork {
+    fn response_time(&self, host: &str, address: IpAddr) -> Option<Duration> {
+        self.reserve
+            .lock()
+            .expect("Meta reserve")
+            .elapsed(host, address)
+    }
     fn includes_host(&self, host: &str) -> bool {
         self.hosts.iter().any(|name| name == host) && !self.is_alias_only(host)
     }
@@ -275,14 +299,18 @@ impl MetaNetwork for DirectMetaNetwork {
                         }
                         // Сохранённый адрес полезен при отказе DNS, но всё равно
                         // должен подтвердить сертификат исходного сервиса.
+                        let mut saved_ok = false;
                         for (address, _) in &addresses {
                             if is_meta_ip(&self.prefixes, *address)
                                 && self.verify(&host, *address).await
                             {
-                                return Some((host, addresses));
+                                saved_ok = true;
+                                break;
                             }
                         }
-                        addresses.clear();
+                        if !saved_ok {
+                            addresses.clear();
+                        }
                         let ips: Vec<_> = replies
                             .iter()
                             .flat_map(|(_, answer)| &answer.addresses)
@@ -303,10 +331,12 @@ impl MetaNetwork for DirectMetaNetwork {
                         } else {
                             "адреса вне префиксов Meta"
                         };
-                        self.local_dns
-                            .lock()
-                            .expect("поток локального DNS")
-                            .insert(host.clone(), diagnosis);
+                        if !saved_ok {
+                            self.local_dns
+                                .lock()
+                                .expect("поток локального DNS")
+                                .insert(host.clone(), diagnosis);
+                        }
                         for ip in ips.into_iter().filter(|ip| {
                             crate::cf_proxy_doh::is_usable_edge_ip(ip)
                                 && is_meta_ip(&self.prefixes, *ip)
@@ -326,6 +356,9 @@ impl MetaNetwork for DirectMetaNetwork {
                             for (ip, source) in &addresses {
                                 candidates.insert((host.clone(), *ip), (*source).into());
                             }
+                        }
+                        if saved_ok {
+                            return Some((host, addresses));
                         }
                         for (address, source) in &addresses {
                             if *source == "системный DNS" && self.verify(&host, *address).await
@@ -390,7 +423,7 @@ impl MetaNetwork for DirectMetaNetwork {
                                     self.accepts_resolver_candidate(*ip)
                                         && checks
                                             .get(&((*host).clone(), *ip))
-                                            .is_none_or(Result::is_ok)
+                                            .is_none_or(http_answer)
                                 })
                             })
                     })
@@ -441,7 +474,7 @@ impl MetaNetwork for DirectMetaNetwork {
                 .expect("поток Meta TLS")
                 .get(&(host.to_owned(), address))
             {
-                return result.is_ok();
+                return http_answer(result);
             }
             if tokio::time::Instant::now() >= self.deadline {
                 return false;
@@ -451,6 +484,7 @@ impl MetaNetwork for DirectMetaNetwork {
                 .expect("поток Meta DNS")
                 .insert(host.to_owned());
             let plan = self.meta_plan(host);
+            let started = std::time::Instant::now();
             let result = match self
                 .tls
                 .get_or_init(|| MetaTls::new(self.ca_bundle.as_deref()))
@@ -458,7 +492,6 @@ impl MetaNetwork for DirectMetaNetwork {
                 Ok(tls) => tls.verify(host, address, plan.as_deref()).await,
                 Err(error) => Err(error.clone()),
             };
-            let verified = result.is_ok();
             let result = result.map(|evidence| {
                 self.cert_names
                     .lock()
@@ -466,6 +499,15 @@ impl MetaNetwork for DirectMetaNetwork {
                     .extend(evidence.certificate_names);
                 evidence.http_status
             });
+            let verified = http_answer(&result);
+            if verified {
+                self.reserve.lock().expect("Meta reserve").note(
+                    host,
+                    address,
+                    started.elapsed(),
+                    std::time::Instant::now(),
+                );
+            }
             self.checks
                 .lock()
                 .expect("поток Meta TLS")
@@ -985,7 +1027,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
                     dead.push((host.clone(), *address));
                     append_log(
                         &self.paths.log,
-                        &format!("своя запись не прошла TLS-проверку: {host} {address}"),
+                        &format!("своя запись не прошла HTTPS-проверку: {host} {address}"),
                     );
                 }
             }
@@ -1032,7 +1074,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
             }
             let manager = &*self;
             let check_family = |ipv6| async move {
-                stream::iter(
+                let mut verified = stream::iter(
                     ips.iter()
                         .copied()
                         .filter(|ip| ip.is_ipv6() == ipv6 && is_meta_ip(&manager.meta_ranges, *ip))
@@ -1051,11 +1093,19 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
                     .await
                     .then_some(address)
                 })
-                .buffered(2)
+                .buffer_unordered(2)
                 .filter_map(std::future::ready)
-                .take(MAX_HOST_ADDRESSES)
+                .take(reserve::PER_FAMILY)
                 .collect::<Vec<_>>()
-                .await
+                .await;
+                verified.sort_by_key(|ip| {
+                    manager
+                        .network
+                        .response_time(host, *ip)
+                        .unwrap_or(Duration::MAX)
+                });
+                verified.truncate(MAX_HOST_ADDRESSES);
+                verified
             };
             let (mut verified, verified_v6) = tokio::join!(check_family(false), check_family(true));
             verified.extend(verified_v6);
@@ -1065,7 +1115,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
         }
 
         // A DNS outage does not invalidate a previously installed address that
-        // just passed its own TLS check. Keep it eligible for family fallback.
+        // just passed its own HTTPS check. Keep it eligible for family fallback.
         for (host, addresses) in retained_verified {
             if !self.network.includes_host(&host) {
                 continue;
@@ -1101,7 +1151,7 @@ impl<N: MetaNetwork, D: Ndm> MetaDnsManager<N, D> {
             }
             append_log(
                 &self.paths.log,
-                "нет адресов Meta с доступным TLS и подходящим сертификатом; остальные DNS-записи не изменены",
+                "нет адресов Meta с ответом HTTP и подходящим сертификатом; остальные DNS-записи не изменены",
             );
             return Err("нет проверенных адресов узлов Meta".into());
         }
@@ -1574,7 +1624,7 @@ fn state_lock(state: &Path) -> Result<std::fs::File, String> {
 }
 
 pub async fn refresh_from_env() -> Result<(), String> {
-    refresh_knowledge(true).await
+    refresh_knowledge(true, ReserveCache::default()).await
 }
 
 struct CheckPid {
@@ -1596,7 +1646,7 @@ fn write_check_stage(path: &Path, phase: &str, log: &Path) {
     }
 }
 
-async fn refresh_knowledge(force: bool) -> Result<(), String> {
+async fn refresh_knowledge(force: bool, reserve: ReserveCache) -> Result<(), String> {
     let paths = MetaDnsPaths::from_env();
     let (state, runtime) = state_dirs(&paths);
     let _lock = state_lock(&state)?;
@@ -1669,6 +1719,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
             network.prefixes = parse_meta_ranges(&body)?;
         }
     }
+    network.reserve = reserve;
     network.seed_knowledge(&knowledge);
     let ranges = network.prefixes.clone();
     manager.probe_attempts = 1;
@@ -1741,7 +1792,7 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
     services.extend(
         checks
             .iter()
-            .filter(|(_, check)| check.is_ok())
+            .filter(|(_, check)| http_answer(check))
             .map(|((name, _), _)| name.clone()),
     );
     for name in manager
@@ -1787,12 +1838,12 @@ async fn refresh_knowledge(force: bool) -> Result<(), String> {
                 .map(String::as_str)
                 .unwrap_or("сохранённый адрес");
             let (verified, detail) = match checks.get(&key) {
-                Some(Ok(status)) => (
-                    true,
-                    status.map_or_else(
-                        || "TLS подтверждён".to_owned(),
-                        |status| format!("TLS подтверждён · HTTP {status}"),
-                    ),
+                Some(Ok(Some(status @ 200..=599))) => {
+                    (true, format!("TLS подтверждён · HTTP {status}"))
+                }
+                Some(Ok(_)) => (
+                    false,
+                    "TLS подтверждён, итоговый HTTP-ответ не получен".to_owned(),
                 ),
                 Some(Err(error)) => (false, error.clone()),
                 None if !is_meta_ip(&manager.meta_ranges, ip) => {
@@ -1979,6 +2030,7 @@ pub async fn run_scheduler() -> Result<(), String> {
     let dnsmasq = openwrt.then(DnsmasqHosts::default);
     let mut reconcile_pins = true;
     let mut scheduler = MetaDnsScheduler::from_env();
+    let reserve = ReserveCache::default();
     let mut lists = crate::list_update::ListUpdater::from_env();
     let meta_disabled = std::env::var("R2O_META_DNS_DISABLED").as_deref() == Ok("1");
     let refresh_requested = runtime.join("meta-list-refresh.request");
@@ -2022,7 +2074,10 @@ pub async fn run_scheduler() -> Result<(), String> {
                     dnsmasq.as_ref().is_some_and(DnsmasqHosts::needs_refresh),
                     &state,
                 );
-                if let Err(error) = scheduler.tick(restore, manual_recheck).await {
+                if let Err(error) = scheduler
+                    .tick(restore, manual_recheck, reserve.clone())
+                    .await
+                {
                     append_log(&scheduler.log, &error);
                 }
             }
@@ -2089,12 +2144,17 @@ impl MetaDnsScheduler {
         }
     }
 
-    async fn tick(&mut self, restore: bool, manual: bool) -> Result<(), String> {
+    async fn tick(
+        &mut self,
+        restore: bool,
+        manual: bool,
+        reserve: ReserveCache,
+    ) -> Result<(), String> {
         if manual {
             write_attempt(&self.attempt, &Attempt::default())?;
         }
         self.tick_with_refresh(local_clock()?, restore || manual, || {
-            refresh_knowledge(true)
+            refresh_knowledge(true, reserve)
         })
         .await
     }
@@ -3223,6 +3283,65 @@ esac
         assert!(manager.ndm.mutations.is_empty());
         assert_eq!(std::fs::read_to_string(&paths.manifest).unwrap(), manifest);
         let _ = std::fs::remove_dir_all(paths.r2o_dir);
+    }
+
+    #[tokio::test]
+    async fn faster_valid_reserves_can_replace_slower_first_results() {
+        let host = "web.whatsapp.com";
+        let ips = (32..36)
+            .map(|n| IpAddr::from([57, 144, 245, n]))
+            .collect::<Vec<_>>();
+        let mut network = DirectMetaNetwork::new(None);
+        network.hosts = vec![host.to_owned()];
+        network.prefixes = parse_meta_ranges("57.144.0.0/14").unwrap();
+        network.saved.insert(host.into(), ips.clone());
+        for (&ip, ms) in ips.iter().zip([450, 320, 70, 90]) {
+            network
+                .checks
+                .lock()
+                .unwrap()
+                .insert((host.into(), ip), Ok(Some(200)));
+            network.reserve.lock().unwrap().note(
+                host,
+                ip,
+                Duration::from_millis(ms),
+                std::time::Instant::now(),
+            );
+        }
+        let paths = paths("faster-reserve");
+        let mut manager = MetaDnsManager::new(network, FakeNdm::default(), paths.clone());
+        manager.probe_attempts = 1;
+        manager.refresh().await.unwrap();
+        assert_eq!(
+            manager.ndm.records,
+            BTreeSet::from([(host.into(), ips[2]), (host.into(), ips[3])])
+        );
+        std::fs::remove_dir_all(paths.r2o_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_only_keeps_searching_until_http_answers() {
+        let host = "web.whatsapp.com";
+        let stale = "57.144.245.32".parse().unwrap();
+        let healthy = "57.144.245.33".parse().unwrap();
+        let mut network = DirectMetaNetwork::new(None);
+        network.hosts = vec![host.to_owned()];
+        network.prefixes = parse_meta_ranges("57.144.0.0/14").unwrap();
+        network.saved.insert(host.into(), vec![stale, healthy]);
+        {
+            let mut checks = network.checks.lock().unwrap();
+            checks.insert((host.into(), stale), Ok(None));
+            checks.insert((host.into(), healthy), Ok(Some(403)));
+        }
+        let paths = paths("tls-only");
+        let mut manager = MetaDnsManager::new(network, FakeNdm::default(), paths.clone());
+        manager.probe_attempts = 1;
+        manager.refresh().await.unwrap();
+        assert_eq!(
+            manager.ndm.records,
+            BTreeSet::from([(host.into(), healthy)])
+        );
+        std::fs::remove_dir_all(paths.r2o_dir).unwrap();
     }
 
     #[tokio::test]
