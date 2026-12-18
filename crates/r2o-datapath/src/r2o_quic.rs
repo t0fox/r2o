@@ -97,6 +97,7 @@ struct FlowState {
     reverse_packets: u32,
     #[cfg(target_os = "linux")]
     conntrack_hidden: bool,
+    short_reply: bool,
     #[cfg(target_os = "linux")]
     first_response_rtt: Option<Duration>,
     #[cfg(target_os = "linux")]
@@ -634,6 +635,7 @@ impl R2oQuicSessions {
                 reverse_packets: 0,
                 #[cfg(target_os = "linux")]
                 conntrack_hidden: false,
+                short_reply: false,
                 #[cfg(target_os = "linux")]
                 first_response_rtt: None,
                 #[cfg(target_os = "linux")]
@@ -689,6 +691,9 @@ impl R2oQuicSessions {
                 }
                 flow.reverse_packets = flow.reverse_packets.saturating_add(1);
             }
+            // Short header after the handshake signals progress, even for an ACK-only packet.
+            flow.short_reply |=
+                flow.last_reverse.is_some() && payload.len() >= 21 && payload[0] & 0xc0 == 0x40;
             flow.last_reverse = Some(now);
         } else {
             return;
@@ -753,7 +758,12 @@ impl R2oQuicSessions {
         let mut events = Vec::new();
         if reverse_queue_visible {
             for (key, flow) in &mut self.flows {
+                #[cfg(target_os = "linux")]
+                if flow.conntrack_hidden || flow.quic_stall_excluded {
+                    continue;
+                }
                 if flow.suspected
+                    || flow.short_reply
                     || flow.forward_after_initial == 0
                     || now.saturating_duration_since(flow.first_initial) < QUIC_SILENCE
                     || flow
@@ -852,6 +862,10 @@ impl R2oQuicSessions {
         if info.reply_packets > u64::from(flow.reverse_packets) {
             flow.conntrack_hidden = true;
         }
+        let previous = flow
+            .conntrack_mark
+            .as_ref()
+            .map(|m| m.last_original_packets);
         let reconciled = R2oConntrackBaseline::reconcile(&mut flow.conntrack_mark, sample, now);
         // Ответы могли прийти только в conntrack и не попасть в NFQUEUE.
         // Свежий счётчик сначала закрывает ложное «Initial молчит», а
@@ -867,7 +881,14 @@ impl R2oQuicSessions {
             flow.last_reverse = Some(now);
             return None;
         }
-        if !flow.conntrack_hidden {
+        // The baseline counts retries since the last reply. Elapsed time alone
+        // cannot turn a burst of ACKs followed by idle polls into a stall.
+        if previous == Some(info.original_packets)
+            || (!flow.conntrack_hidden
+                && !(flow.short_reply
+                    && info.reply_packets == u64::from(flow.reverse_packets)
+                    && info.original_packets > u64::from(flow.forward_after_initial)))
+        {
             return None;
         }
         let mark = reconciled?;
@@ -1509,6 +1530,58 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn short_reply_then_idle_does_not_trigger_silence_or_stall() {
+        let start = Instant::now();
+        let (c, s) = ([192, 0, 2, 1], [198, 51, 100, 1]);
+        let mut sessions = R2oQuicSessions::default();
+        for (i, p) in [
+            ipv4_packet(c, s, 50000, 443, INITIAL),
+            ipv4_packet(s, c, 443, 50000, INITIAL),
+            ipv4_packet(s, c, 443, 50000, &[0x40; 25]),
+            ipv4_packet(c, s, 50000, 443, &[0x40; 25]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            sessions.observe_packet(p, start + Duration::from_millis(i as u64));
+        }
+        let key = sessions.r2o_quic_stall_candidates()[0].key;
+        let mut poll = |t, n| {
+            sessions.update_r2o_quic_stall(
+                start + Duration::from_millis(t),
+                &key,
+                R2oConntrackInfo {
+                    original_packets: n,
+                    reply_packets: 2,
+                    tcp_state: None,
+                },
+            )
+        };
+        assert!(poll(100, 2).is_none());
+        assert!(poll(200, 5).is_none());
+        assert!(poll(3000, 5).is_none());
+        assert!(
+            sessions
+                .sweep(start + Duration::from_secs(3), true)
+                .is_empty()
+        );
+        assert!(
+            sessions
+                .update_r2o_quic_stall(
+                    start + Duration::from_secs(4),
+                    &key,
+                    R2oConntrackInfo {
+                        original_packets: 6,
+                        reply_packets: 2,
+                        tcp_state: None
+                    }
+                )
+                .is_some()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn quic_зависание_сверяет_скрытый_ответ_с_conntrack() {
         let start = Instant::now();
         let client = [192, 0, 2, 10];
@@ -1544,12 +1617,24 @@ mod tests {
             ),
             None
         );
+        assert!(
+            sessions
+                .update_r2o_quic_stall(
+                    start + Duration::from_millis(2500),
+                    &probe.key,
+                    R2oConntrackInfo {
+                        original_packets: 13,
+                        ..baseline
+                    }
+                )
+                .is_none()
+        );
         let event = sessions
             .update_r2o_quic_stall(
-                start + Duration::from_millis(2500),
+                start + Duration::from_millis(3500),
                 &probe.key,
                 R2oConntrackInfo {
-                    original_packets: 13,
+                    original_packets: 14,
                     ..baseline
                 },
             )

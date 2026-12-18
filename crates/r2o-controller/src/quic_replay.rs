@@ -691,6 +691,9 @@ pub fn r2o_quic_candidate_proves_selection(
 pub fn r2o_quic_trial_data_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
 ) -> R2oQuicDataVerdict {
+    if result.client_auth_refused || result.local_refusal {
+        return R2oQuicDataVerdict::NotRun;
+    }
     r2o_quic_data_judge(
         result.handshake_confirmed,
         result.status,
@@ -708,6 +711,9 @@ pub fn r2o_quic_trial_data_verdict(
 pub fn r2o_quic_trial_data_verdict_complete(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
 ) -> R2oQuicDataVerdict {
+    if result.client_auth_refused || result.local_refusal {
+        return R2oQuicDataVerdict::NotRun;
+    }
     r2o_quic_data_judge_complete(
         result.handshake_confirmed,
         result.status,
@@ -720,6 +726,9 @@ pub fn r2o_quic_trial_data_verdict_complete(
 pub fn r2o_quic_short_control_data_verdict(
     result: &crate::r2o_quic_http3::R2oQuicHttp3Result,
 ) -> R2oQuicDataVerdict {
+    if result.client_auth_refused || result.local_refusal {
+        return R2oQuicDataVerdict::NotRun;
+    }
     r2o_quic_data_judge(
         result.handshake_confirmed,
         result.status,

@@ -110,7 +110,7 @@ pub enum R2oConntrackWatchResult {
 pub(crate) struct R2oConntrackBaseline {
     pub original_packets: u64,
     pub at: Instant,
-    last_original_packets: u64,
+    pub(crate) last_original_packets: u64,
     reply_packets: u64,
     origin: R2oConntrackOrigin,
 }

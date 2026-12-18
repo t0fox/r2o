@@ -363,6 +363,7 @@ pub fn r2o_quic_http3_set_socket_mark(_socket: &UdpSocket, _mark: u32) -> std::i
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oQuicHttp3Result {
     pub local_refusal: bool,
+    pub client_auth_refused: bool,
     pub handshake_confirmed: bool,
     pub status: u16,
     pub body_bytes: u64,
@@ -385,10 +386,50 @@ pub struct R2oQuicHttp3Result {
     pub error: Option<String>,
 }
 
+// A peer TLS alert is carried in the QUIC CRYPTO_ERROR range. Local
+// certificate verification failures and timeouts are different outcomes.
+fn peer_rejected_client(error: &quinn::ConnectionError) -> bool {
+    matches!(error, quinn::ConnectionError::ConnectionClosed(close)
+        if matches!(u64::from(close.error_code), 0x12a..=0x12e | 0x130 | 0x131 | 0x174))
+}
+
+impl R2oQuicHttp3Result {
+    fn record_auth(&mut self, reason: Option<&quinn::ConnectionError>) {
+        if reason.is_some_and(peer_rejected_client) {
+            self.client_auth_refused = true;
+            self.error = Some(format!(
+                "QUIC: сервер отклонил аутентификацию клиента ({})",
+                reason.unwrap()
+            ));
+        }
+    }
+}
+
+#[test]
+fn peer_certificate_required_is_not_a_network_failure() {
+    let mut result = R2oQuicHttp3Result::default();
+    result.record_auth(Some(&quinn::ConnectionError::TimedOut));
+    assert!(!result.client_auth_refused);
+    result.record_auth(Some(&quinn::ConnectionError::ConnectionClosed(
+        quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::crypto(116),
+            frame_type: None,
+            reason: Default::default(),
+        },
+    )));
+    assert!(result.client_auth_refused);
+    result.handshake_confirmed = true;
+    assert_eq!(
+        crate::quic_replay::r2o_quic_trial_data_verdict(&result),
+        r2o_core::quic::R2oQuicDataVerdict::NotRun
+    );
+}
+
 impl Default for R2oQuicHttp3Result {
     fn default() -> Self {
         Self {
             local_refusal: false,
+            client_auth_refused: false,
             handshake_confirmed: false,
             status: 0,
             body_bytes: 0,
@@ -1491,6 +1532,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         Ok(Ok(connection)) => connection,
         Ok(Err(error)) => {
             result.lock().unwrap().error = Some(format!("QUIC-рукопожатие не завершено: {error}"));
+            result.lock().unwrap().record_auth(Some(&error));
             return result.lock().unwrap().clone();
         }
         Err(_) => {
@@ -1517,11 +1559,16 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
         Ok(Ok(client)) => client,
         Ok(Err(error)) => {
             result.lock().unwrap().error = Some(format!("не запущен HTTP/3-клиент: {error}"));
+            result
+                .lock()
+                .unwrap()
+                .record_auth(connection.close_reason().as_ref());
             return result.lock().unwrap().clone();
         }
         Err(_) => {
             let mut state = result.lock().unwrap();
             state.error = Some("истёк срок настройки HTTP/3".into());
+            state.record_auth(connection.close_reason().as_ref());
             // D2O counts the first GET attempt after QUIC connects even when
             // H3 setup cannot obtain its control stream; keep Quinn's stream limit.
             if connection.close_reason().is_none() {
@@ -1966,6 +2013,7 @@ async fn r2o_quic_http3_measure_with_wire_len_and_max_duration(
             !repeated && last_response_complete && app_complete && !state.r2o_quic_stalled;
         state.r2o_ping_probes = stall.probes_sent;
         state.r2o_ping_acks = stall.probes_acked;
+        state.record_auth(connection.close_reason().as_ref());
     }
     connection.close(quinn::VarInt::from_u32(0), "проба r2o завершена".as_bytes());
     drive_task.abort();

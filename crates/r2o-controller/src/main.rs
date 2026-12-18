@@ -10076,94 +10076,53 @@ fn r2o_quic_snapshot_server_name(snapshot: &[u8], server: std::net::SocketAddr) 
     }
 }
 
-/// C `quic_named[16]` (снимок QUIC по имени, reuse 10 минут) и
-/// `quic_multi[16]` (имя clienthello шире датаграммы, без TTL).
+/// A reusable Initial belongs to one named UDP service. Never retarget
+/// captured datagrams to another address, including another port on that IP.
 #[cfg(unix)]
 #[derive(Default)]
 struct R2oQuicNamedCache {
-    named: VecDeque<(String, u8, bool, Vec<u8>, std::time::Instant)>,
+    named: VecDeque<(String, std::net::SocketAddr, Vec<u8>, std::time::Instant)>,
     multi: VecDeque<(String, u8)>,
-    /// C `quic_shape[2]`/`quic_shape_name[2]`: последняя снятая форма QUIC
-    /// по семейству (индекс 0 — IPv4, 1 — IPv6).
-    shape: [Option<(String, Vec<u8>, std::time::Instant)>; 2],
 }
 
 #[cfg(unix)]
 impl R2oQuicNamedCache {
     fn prune(&mut self, now: std::time::Instant) {
-        self.named.retain(|(_, _, _, _, seen)| {
-            now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL
-        });
-        for slot in &mut self.shape {
-            if slot.as_ref().is_some_and(|(_, _, seen)| {
-                now.saturating_duration_since(*seen) > R2O_QUIC_NAMED_TTL
-            }) {
-                *slot = None;
-            }
-        }
+        self.named
+            .retain(|(_, _, _, seen)| now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL);
     }
 
     fn note(
         &mut self,
         name: &str,
-        family: u8,
-        ech: bool,
+        server: std::net::SocketAddr,
         snapshot: &[u8],
         now: std::time::Instant,
     ) {
         self.prune(now);
-        if let Some((_, _, _, bytes, seen)) = self
-            .named
-            .iter_mut()
-            .find(|(saved, fam, _, _, _)| saved == name && *fam == family)
-        {
-            *bytes = snapshot.to_vec();
-            *seen = now;
-            return;
-        }
+        self.named
+            .retain(|(host, addr, _, _)| host != name || *addr != server);
         if self.named.len() == R2O_QUIC_NAMED_SLOTS {
             self.named.pop_front();
         }
         self.named
-            .push_back((name.to_owned(), family, ech, snapshot.to_vec(), now));
+            .push_back((name.to_owned(), server, snapshot.to_vec(), now));
     }
 
-    #[cfg(test)]
     fn find(
         &self,
         name: &str,
-        family: u8,
+        server: std::net::SocketAddr,
         now: std::time::Instant,
-    ) -> Option<&(String, u8, bool, Vec<u8>, std::time::Instant)> {
-        self.named.iter().find(|(saved, fam, _, _, seen)| {
-            saved == name
-                && *fam == family
-                && now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL
-        })
-    }
-
-    /// C `quic_named_find`: точное имя и семейство за последние 10 минут.
-    fn find_named(&self, name: &str, family: u8, now: std::time::Instant) -> Option<Vec<u8>> {
+    ) -> Option<&[u8]> {
         self.named
             .iter()
-            .find(|(saved, fam, _, _, seen)| {
-                saved == name
-                    && *fam == family
+            .find(|(host, addr, _, seen)| {
+                host == name
+                    && *addr == server
                     && now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL
             })
-            .map(|(_, _, _, snapshot, _)| snapshot.clone())
-    }
-
-    fn note_shape(&mut self, name: &str, family: u8, snapshot: &[u8], now: std::time::Instant) {
-        self.shape[usize::from(family == 6)] = Some((name.to_owned(), snapshot.to_vec(), now));
-    }
-
-    /// C `s->quic_shape[family]` + `quic_shape_name[family]`.
-    fn last_shape(&self, family: u8) -> Option<(String, Vec<u8>)> {
-        self.shape[usize::from(family == 6)]
-            .as_ref()
-            .filter(|(_, _, seen)| seen.elapsed() <= R2O_QUIC_NAMED_TTL)
-            .map(|(name, snapshot, _)| (name.clone(), snapshot.clone()))
+            .map(|(_, _, bytes, _)| bytes.as_slice())
     }
 
     fn note_multi(&mut self, name: &str, family: u8) {
@@ -10222,17 +10181,14 @@ fn r2o_quic_named_cache() -> &'static std::sync::Mutex<R2oQuicNamedCache> {
 }
 
 #[cfg(unix)]
-fn r2o_quic_named_note(
-    name: &str,
-    family: u8,
-    ech: bool,
-    snapshot: &[u8],
-    now: std::time::Instant,
-) {
-    r2o_quic_named_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .note(name, family, ech, snapshot, now);
+fn quic_hello_server(key: &[u8; r2o_core::control::KEY_LEN]) -> Option<std::net::SocketAddr> {
+    let (a, b) = flow_socket_addresses(key, true);
+    // Legacy HELLO has no UDP direction. Leave ambiguous pairs uncached.
+    match (matches!(a.port(), 443 | 853), matches!(b.port(), 443 | 853)) {
+        (true, false) => Some(a),
+        (false, true) => Some(b),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -10241,30 +10197,6 @@ fn r2o_quic_note_multi(name: &str, family: u8) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .note_multi(name, family);
-}
-
-#[cfg(unix)]
-fn r2o_quic_named_find(name: &str, family: u8, now: std::time::Instant) -> Option<Vec<u8>> {
-    r2o_quic_named_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .find_named(name, family, now)
-}
-
-#[cfg(unix)]
-fn r2o_quic_note_shape(name: &str, family: u8, snapshot: &[u8], now: std::time::Instant) {
-    r2o_quic_named_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .note_shape(name, family, snapshot, now);
-}
-
-#[cfg(unix)]
-fn r2o_quic_last_shape(family: u8) -> Option<(String, Vec<u8>)> {
-    r2o_quic_named_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .last_shape(family)
 }
 
 #[cfg(unix)]
@@ -28136,6 +28068,7 @@ group_block_proven: false,
     /// постановку в очередь QUIC-замера) полученным target/snapshot.
     fn r2o_take_shape_wait(
         &mut self,
+        server: Option<std::net::SocketAddr>,
         name: &str,
         transport: u8,
         family: u8,
@@ -28144,7 +28077,10 @@ group_block_proven: false,
             .shape_waits
             .iter()
             .find(|(_, wait)| {
-                wait.name == name && wait.transport == transport && wait.family == family
+                wait.name == name
+                    && wait.transport == transport
+                    && wait.family == family
+                    && server.is_none_or(|addr| wait.target.endpoint.parse().ok() == Some(addr))
             })
             .map(|(key, _)| key.clone())?;
         self.shape_wait_order.retain(|saved| saved != &key);
@@ -37277,61 +37213,15 @@ impl ControlClient {
                                 })
                                 .and_then(|(name, _)| name.as_deref());
                             let family = if server.is_ipv4() { 4 } else { 6 };
-                            // C `start_search`: своё имя (quic_named, 10 мин),
-                            // затем последняя снятая форма семейства. Чужую
-                            // пачку не пересобираем — честный PROFILE.
-                            let mut shape_refused_qsn = false;
-                            let mut chosen = None;
-                            if let Some(name) = server_name {
-                                if let Some(snapshot) = r2o_quic_named_find(name, family, now) {
-                                    println!(
-                                        "по {} мерю снятой пачкой этого имени ({} байт)",
-                                        name,
-                                        snapshot.len()
-                                    );
-                                    chosen = Some(snapshot);
-                                } else if let Some((shape_name, sample)) =
-                                    r2o_quic_last_shape(family)
-                                {
-                                    if shape_name == name {
-                                        println!(
-                                            "по {} мерю последней снятой формой QUIC ({} байт)",
-                                            name,
-                                            sample.len()
-                                        );
-                                        chosen = Some(sample);
-                                    } else {
-                                        match r2o_controller::quic_replay::r2o_quic_prepare_target(
-                                            Some(&sample),
-                                            Some(name),
-                                        ) {
-                                            Some((snapshot, true)) => {
-                                                println!(
-                                                    "по {} переименовал последний QUIC-снимок ({} байт)",
-                                                    name,
-                                                    snapshot.len()
-                                                );
-                                                chosen = Some(snapshot);
-                                            }
-                                            Some((snapshot, false)) => {
-                                                println!(
-                                                    "по {} последний QUIC-снимок нельзя безопасно переименовать; использую измерительный PROFILE",
-                                                    name
-                                                );
-                                                chosen = Some(snapshot);
-                                            }
-                                            None => shape_refused_qsn = true,
-                                        }
-                                    }
-                                }
-                            }
+                            let chosen = server_name.and_then(|name| {
+                                r2o_quic_named_cache()
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .find(name, server, now)
+                                    .map(<[u8]>::to_vec)
+                            });
+                            let measured = chosen.is_some();
                             let Some(snapshot) = chosen.or_else(|| {
-                                if shape_refused_qsn {
-                                    println!(
-                                        "по {} последний QUIC-снимок — пачка чужого имени, её не переименовать; мерю собственным Initial (PROFILE)",
-                                        server_name.unwrap_or("")
-                                    );
-                                }
                                 r2o_controller::quic_replay::r2o_quic_profile_snapshot(server_name)
                             }) else {
                                 // C `start_search`: fill_hellos не собрал
@@ -37374,7 +37264,7 @@ impl ControlClient {
                                 std::io::stdout().flush()?;
                                 continue;
                             };
-                            if !shape_refused_qsn {
+                            if !measured {
                                 println!(
                                     "QUIC Discovery использует свежий профиль {}",
                                     server_name.unwrap_or("без SNI")
@@ -39132,22 +39022,15 @@ impl ControlClient {
                     // quic_multi, чтобы разрез CRYPTO не ставился клиенту.
                     let family = hello.key[0];
                     let client_name = r2o_quic_snapshot_client_name(snapshot);
-                    // C `on_shape`: последняя форма по семейству — вход для
-                    // цели без собственного снимка (quic_shape[family]).
-                    r2o_quic_note_shape(
-                        client_name.as_deref().unwrap_or(""),
-                        family,
-                        snapshot,
-                        now,
-                    );
                     match client_name {
-                        Some(name) => r2o_quic_named_note(
-                            &name,
-                            family,
-                            r2o_quic_snapshot_has_ech(snapshot),
-                            snapshot,
-                            now,
-                        ),
+                        Some(name) => {
+                            if let Some(server) = quic_hello_server(&hello.key) {
+                                r2o_quic_named_cache()
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .note(&name, server, snapshot, now);
+                            }
+                        }
                         None => {
                             if let Some(name) = hello
                                 .host
@@ -39173,7 +39056,9 @@ impl ControlClient {
                         .filter(|name| !name.is_empty());
                     let mut shape_wait = None;
                     for name in [snapshot_name.as_deref(), hello_name].into_iter().flatten() {
-                        if let Some(wait) = worker.r2o_take_shape_wait(name, 17, family) {
+                        if let Some(wait) = quic_hello_server(&hello.key).and_then(|addr| {
+                            worker.r2o_take_shape_wait(Some(addr), name, 17, family)
+                        }) {
                             shape_wait = Some(wait);
                             break;
                         }
@@ -59201,7 +59086,7 @@ mod tests {
             false,
             now
         ));
-        let taken = worker.r2o_take_shape_wait(&name, 17, 4);
+        let taken = worker.r2o_take_shape_wait(None, &name, 17, 4);
         let matched = taken.is_some();
         emit("own_quic", matched, matched, matched, false, false);
 
@@ -59221,7 +59106,7 @@ mod tests {
                 false,
                 now
             ));
-            let taken = worker.r2o_take_shape_wait(candidate, transport, family);
+            let taken = worker.r2o_take_shape_wait(None, candidate, transport, family);
             assert!(taken.is_none());
             emit(
                 label,
@@ -59231,7 +59116,7 @@ mod tests {
                 worker.shape_waits.contains_key(&key),
                 false,
             );
-            let _ = worker.r2o_take_shape_wait(&name, 17, 4);
+            let _ = worker.r2o_take_shape_wait(None, &name, 17, 4);
         }
 
         // Срок вышел: task_done без failure/плана, ожидание снято.
@@ -59558,15 +59443,16 @@ mod tests {
         };
         let now = std::time::Instant::now();
         let mut quic = super::R2oQuicNamedCache::default();
-        quic.note_shape(
+        let addr = "192.0.2.1:443".parse().unwrap();
+        quic.note(
             &target.host,
-            4,
+            addr,
             b"old",
             now - super::R2O_QUIC_NAMED_TTL - std::time::Duration::from_secs(1),
         );
-        assert!(quic.last_shape(4).is_none());
+        assert!(quic.find(&target.host, addr, now).is_none());
         quic.prune(now);
-        assert!(quic.shape[0].is_none());
+        assert!(quic.named.is_empty());
         let mut tcp = super::R2oRecentClientShapeCache::default();
         tcp.note(&target, b"old", None);
         tcp.entries[0].back_mut().unwrap().seen =
@@ -62217,18 +62103,19 @@ mod tests {
     fn quic_named_multi_state_matches_c() {
         let now = std::time::Instant::now();
         let mut cache = super::R2oQuicNamedCache::default();
-        cache.note("named.example", 4, false, b"init", now);
+        let addr = "192.0.2.1:443".parse().unwrap();
+        cache.note("named.example", addr, b"init", now);
         let mut output = String::new();
         output.push_str(&format!(
             "named_found={}\n",
-            u8::from(cache.find("named.example", 4, now).is_some())
+            u8::from(cache.find("named.example", addr, now).is_some())
         ));
-        assert!(cache.find("named.example", 4, now).is_some());
+        assert!(cache.find("named.example", addr, now).is_some());
         assert!(
             cache
                 .find(
                     "named.example",
-                    4,
+                    addr,
                     now + std::time::Duration::from_secs(600)
                 )
                 .is_some()
@@ -62238,15 +62125,25 @@ mod tests {
             cache
                 .find(
                     "named.example",
-                    4,
+                    addr,
                     now + std::time::Duration::from_secs(601)
                 )
                 .is_none()
         );
         output.push_str("named_expired=0\n");
-        assert!(cache.find("named.example", 6, now).is_none());
+        assert!(
+            cache
+                .find("named.example", "[2001:db8::1]:443".parse().unwrap(), now)
+                .is_none()
+        );
         output.push_str("named_family=0\n");
 
+        for other in ["192.0.2.2:443", "192.0.2.1:853"] {
+            let other = other.parse().unwrap();
+            assert!(cache.find("named.example", other, now).is_none());
+            cache.note("named.example", other, b"other", now);
+            assert_eq!(cache.find("named.example", addr, now), Some(&b"init"[..]));
+        }
         cache.note_multi("multi.example", 4);
         output.push_str(&format!(
             "multi_found={}\n",
