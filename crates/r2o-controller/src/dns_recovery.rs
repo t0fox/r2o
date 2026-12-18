@@ -21,9 +21,121 @@ const ROUTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(7);
 const RECHECK_INTERVAL: Duration = Duration::from_secs(90);
-const RETRY: Duration = Duration::from_secs(300);
+pub(super) const RETRY: Duration = Duration::from_secs(300);
 // При очереди один TCP-сервис уступает слот, сохраняя полный бюджет без соседей.
 const TCP_SEARCH_WITH_WAITERS: Duration = Duration::from_secs(90);
+
+/// Only an exhausted DoH network deadline counts here. An early reset,
+/// certificate error or a server DNS policy response is a different result.
+pub(super) fn doh_timeout(failure: Option<DnsHealthFailure>, elapsed: Option<u64>) -> bool {
+    failure == Some(DnsHealthFailure::Network) && elapsed.is_some_and(|ms| ms >= 3999)
+}
+
+pub(super) fn check_due(
+    service: &DnsService,
+    live: &r2o_controller::live::DnsServiceLive,
+    now: Instant,
+    last: Option<Instant>,
+) -> bool {
+    service.protocol == "doh"
+        && live.consecutive_network_failures > 0
+        && doh_timeout(live.failure, live.check_elapsed_ms)
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= RETRY)
+}
+
+fn proxy_reply(listener: SocketAddr) -> Option<r2o_controller::dns_health::PlainDnsReply> {
+    if !listener.ip().is_loopback() || listener.port() == 0 {
+        return None;
+    }
+    let socket = std::net::UdpSocket::bind(SocketAddr::new(listener.ip(), 0)).ok()?;
+    socket.connect(listener).ok()?;
+    let id = u16::from_be_bytes(random_id().ok()?[..2].try_into().ok()?);
+    r2o_controller::dns_health::probe_plain_dns_udp_on(&socket, id, Duration::from_millis(650)).ok()
+}
+
+/// Retain at most two alternatives per family and recheck the full HTTP/DNS
+/// exchange with the original SNI, path, SPKI policy, port and socket mark.
+#[derive(Default)]
+pub(super) struct Alternatives(Vec<std::net::IpAddr>);
+
+impl Alternatives {
+    pub(super) fn add(&mut self, ip: std::net::IpAddr) {
+        if !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_loopback()
+            && !self.0.contains(&ip)
+            && self
+                .0
+                .iter()
+                .filter(|a| a.is_ipv4() == ip.is_ipv4())
+                .count()
+                < 2
+        {
+            self.0.push(ip);
+        }
+    }
+
+    fn verify(
+        &self,
+        service: &DnsService,
+        mut check: impl FnMut(&DnsService, Duration) -> DnsHealthResult,
+    ) -> Option<(std::net::IpAddr, DnsHealthResult)> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        for &ip in &self.0 {
+            let budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(1000));
+            if budget.is_zero() {
+                break;
+            }
+            let mut probe = service.clone();
+            probe.host = ip.to_string();
+            let result = check(&probe, budget);
+            if result.dns_reply {
+                return Some((ip, result));
+            }
+        }
+        None
+    }
+
+    pub(super) fn recover(
+        &self,
+        service: &DnsService,
+        mark: Option<u32>,
+        resolved: &mut Option<std::net::IpAddr>,
+        result: &mut DnsHealthResult,
+    ) -> bool {
+        use r2o_controller::dns_health::PlainDnsReply;
+        let local = super::dns_inventory::doh_proxy(service).and_then(proxy_reply);
+        let available = matches!(local, Some(PlainDnsReply::Answer));
+        let alternative = self.verify(service, |probe, timeout| {
+            probe_dns_health(probe, mark, timeout)
+        });
+        let found = alternative.is_some();
+        if let Some((address, verified)) = alternative {
+            *resolved = Some(address);
+            *result = verified;
+        }
+        let status = match local {
+            Some(PlainDnsReply::Answer) => "DNS-ответ подтверждён",
+            Some(PlainDnsReply::Timeout) => "тайм-аут",
+            Some(PlainDnsReply::Rejected) => "некорректный ответ",
+            Some(PlainDnsReply::Negative(_)) => "отрицательный ответ",
+            None => "нет однозначной проверки",
+        };
+        result.reason.push_str(if found {
+            " Проверен резервный IP DoH."
+        } else {
+            " Резервный IP DoH не подтверждён."
+        });
+        if service.source.starts_with("keenetic-") {
+            result
+                .reason
+                .push_str(&format!(" Локальный прокси Keenetic — {status}."));
+        }
+        available
+    }
+}
 
 #[derive(Clone)]
 struct Request {
@@ -1120,6 +1232,94 @@ impl Recovery {
 mod tests {
     use super::*;
     use r2o_controller::live::DnsServiceLive;
+
+    #[test]
+    fn doh_timeout_limits_and_alternatives_preserve_profile() {
+        let service = r2o_core::dns_config::dns_uri_parse(
+            "https://resolver.example:8443/path",
+            Some("keenetic-system"),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let mut live = DnsServiceLive {
+            consecutive_network_failures: 1,
+            failure: Some(DnsHealthFailure::Network),
+            check_elapsed_ms: Some(4000),
+            ..Default::default()
+        };
+        assert!(check_due(&service, &live, now, None));
+        assert!(!check_due(
+            &service,
+            &live,
+            now + RETRY - Duration::from_millis(1),
+            Some(now)
+        ));
+        assert!(check_due(&service, &live, now + RETRY, Some(now)));
+        live.check_elapsed_ms = Some(20);
+        assert!(!check_due(&service, &live, now, None));
+        assert!(!doh_timeout(
+            Some(DnsHealthFailure::Certificate),
+            Some(4010)
+        ));
+        let mut pool = Alternatives::default();
+        for ip in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "192.0.2.1",
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "2001:db8::1",
+        ] {
+            pool.add(ip.parse().unwrap());
+        }
+        let mut probes = 0;
+        let (ip, _) = pool
+            .verify(&service, |probe, budget| {
+                probes += 1;
+                assert_eq!(probe.sni, service.sni);
+                assert_eq!(probe.path, service.path);
+                assert_eq!(probe.port, 8443);
+                assert!(budget <= Duration::from_secs(1));
+                DnsHealthResult {
+                    tls_handshake: true,
+                    dns_reply: probe.host.contains(':'),
+                    ..Default::default()
+                }
+            })
+            .unwrap();
+        assert_eq!(probes, 3);
+        assert!(ip.is_ipv6());
+    }
+
+    #[test]
+    fn doh_proxy_checks_dns_payload_and_id() {
+        use r2o_controller::dns_health::PlainDnsReply;
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = std::net::UdpSocket::bind(bind).unwrap();
+            let endpoint = socket.local_addr().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut buf = [0; 512];
+                let (n, peer) = socket.recv_from(&mut buf).unwrap();
+                let mut response = buf[..n].to_vec();
+                response[2] = 0x81;
+                response[3] = 0x80;
+                response[7] = 1;
+                response
+                    .extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 15, 0, 4, 192, 0, 2, 1]);
+                response[0] ^= 1;
+                socket.send_to(&response, peer).unwrap();
+                response[0] ^= 1;
+                socket.send_to(&response, peer).unwrap();
+            });
+            assert_eq!(proxy_reply(endpoint), Some(PlainDnsReply::Answer));
+            worker.join().unwrap();
+        }
+        assert_eq!(proxy_reply("192.0.2.1:53".parse().unwrap()), None);
+    }
 
     #[test]
     fn doq_recovery_refuses_a_shared_identity_with_doh3() {

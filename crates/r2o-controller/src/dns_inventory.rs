@@ -232,15 +232,8 @@ fn keenetic_resolvers() -> Option<ResolverSnapshot> {
         .first()
         .and_then(|instance| instance.listeners.first())
         .copied();
-    let mut doh_listeners = None;
-    let counts = activity::keenetic_counts(&status, &services, doqd_listener, |listener| {
-        let mut matches = doh_listeners
-            .get_or_insert_with(keenetic_doh_listeners)
-            .iter()
-            .filter(|(endpoint, _)| *endpoint == listener);
-        let (_, upstream) = matches.next()?;
-        matches.next().is_none().then(|| upstream.clone())
-    });
+    let counts =
+        activity::keenetic_counts(&status, &services, doqd_listener, unique_doh_listener());
     Some((services, active, instances, counts))
 }
 
@@ -320,6 +313,49 @@ fn keenetic_doh_listeners() -> Vec<(SocketAddr, DnsService)> {
             activity::keenetic_doh_listener(&command)
         })
         .collect()
+}
+
+fn unique_doh_listener() -> impl FnMut(SocketAddr) -> Option<DnsService> {
+    let mut listeners = None;
+    move |listener| {
+        let mut entries = listeners
+            .get_or_insert_with(keenetic_doh_listeners)
+            .iter()
+            .filter(|(addr, _)| *addr == listener);
+        let upstream = entries.next()?.1.clone();
+        entries.next().is_none().then_some(upstream)
+    }
+}
+
+/// Resolve the exact active profile. A shared or ambiguous route is not
+/// sufficient evidence for a particular upstream.
+pub(super) fn doh_proxy(service: &DnsService) -> Option<SocketAddr> {
+    if !service.source.starts_with("keenetic-") || service.protocol != "doh" {
+        return None;
+    }
+    let status = r2o_read_ndmc_status()?;
+    let services = dns_config::parse_keenetic(&status);
+    let mut routes = std::collections::BTreeSet::new();
+    activity::keenetic_routes(
+        &status,
+        &services,
+        None,
+        unique_doh_listener(),
+        |index, listener| {
+            let entry = &services[index];
+            if entry.source == service.source
+                && entry.keenetic == service.keenetic
+                && same_upstream(service, entry)
+            {
+                routes.insert(listener);
+            }
+        },
+    );
+    if routes.len() == 1 {
+        routes.pop_first()
+    } else {
+        None
+    }
 }
 
 pub(super) fn plain_bootstrap_servers() -> String {

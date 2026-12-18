@@ -6,7 +6,17 @@ pub(super) fn keenetic_counts(
     status: &str,
     services: &[DnsService],
     doqd: Option<SocketAddr>,
+    doh_listener: impl FnMut(SocketAddr) -> Option<DnsService>,
+) -> Vec<Option<u64>> {
+    keenetic_routes(status, services, doqd, doh_listener, |_, _| {})
+}
+
+pub(super) fn keenetic_routes(
+    status: &str,
+    services: &[DnsService],
+    doqd: Option<SocketAddr>,
     mut doh_listener: impl FnMut(SocketAddr) -> Option<DnsService>,
+    mut matched: impl FnMut(usize, SocketAddr),
 ) -> Vec<Option<u64>> {
     let mut counts = vec![None; services.len()];
     for proxy in status.split("proxy-status:").skip(1) {
@@ -90,6 +100,7 @@ pub(super) fn keenetic_counts(
                     service.source == source && same_upstream(service, &upstream)
                 })
             {
+                matched(index, listener);
                 add_count(&mut counts[index], sent);
             }
         }
@@ -168,6 +179,21 @@ proxy-status:
     192.0.2.10 53 99 99 0 25ms 24ms 10
   proxy-safe:
 "#;
+        let mut routes = Vec::new();
+        keenetic_routes(
+            status,
+            &services,
+            None,
+            |_| None,
+            |index, listener| routes.push((index, listener)),
+        );
+        assert_eq!(
+            routes,
+            [
+                (1, "127.0.0.1:40500".parse().unwrap()),
+                (0, "127.0.0.1:40501".parse().unwrap())
+            ]
+        );
         let doqd = Some("127.0.0.1:5454".parse().unwrap());
         assert_eq!(
             keenetic_counts(status, &services, doqd, |_| None),

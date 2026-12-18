@@ -3923,6 +3923,7 @@ type R2oDnsHealthMessage = (
     u64,
     Option<std::net::IpAddr>,
     r2o_controller::dns_health::DnsHealthResult,
+    Option<bool>,
 );
 
 #[cfg(unix)]
@@ -3931,6 +3932,7 @@ struct R2oDnsHealth {
     receiver: std::sync::mpsc::Receiver<R2oDnsHealthMessage>,
     /// Занятая ячейка T_DNS_HEALTH; C держит ровно одну сетевую DNS-пробу.
     task_slot: Option<usize>,
+    checked_doh: HashMap<u64, std::time::Instant>,
     family: Option<u8>,
 }
 
@@ -3942,6 +3944,7 @@ impl R2oDnsHealth {
             sender,
             receiver,
             task_slot: None,
+            checked_doh: HashMap::new(),
             family: None,
         }
     }
@@ -4024,6 +4027,14 @@ impl R2oDnsHealth {
                 }
             }
             let generation = live.generation;
+            let extended = dns_recovery::check_due(
+                service,
+                live,
+                std::time::Instant::now(),
+                self.checked_doh.get(&generation).copied(),
+            );
+            let prior = live.ip.parse::<std::net::IpAddr>().ok();
+            let upstream = service.clone();
             let tracked = live.activity_tracked;
             let mut probe = service.clone();
             let dns_host = service.host.clone();
@@ -4061,6 +4072,7 @@ impl R2oDnsHealth {
             std::thread::spawn(move || {
                 let mut resolved = None;
                 let mut probe = probe;
+                let mut alternatives = dns_recovery::Alternatives::default();
                 if bootstrap {
                     let system = bootstrap_dns.is_empty();
                     let servers = if system {
@@ -4072,13 +4084,14 @@ impl R2oDnsHealth {
                         DnsHealthFailure, DnsHealthResult, dns_resolved_route,
                     };
                     let mut path_failure = None;
+                    let mut primary = None;
                     let address = r2o_core::dns_config::dns_resolve_bootstrap_matching(
                         &dns_host,
                         &servers,
                         mark.unwrap_or(0),
                         family,
                         |ip| {
-                            if !tracked {
+                            if !tracked && !extended {
                                 return true;
                             }
                             if let Err(failure) =
@@ -4089,9 +4102,25 @@ impl R2oDnsHealth {
                                 }
                                 return false;
                             }
-                            true
+                            if !extended {
+                                return true;
+                            }
+                            if Some(ip) == prior {
+                                if let Some(old) = primary.replace(ip)
+                                    && old != ip
+                                    && !excluded(old)
+                                {
+                                    alternatives.add(old);
+                                }
+                            } else if primary.is_none() {
+                                primary = Some(ip);
+                            } else if primary != Some(ip) && !excluded(ip) {
+                                alternatives.add(ip);
+                            }
+                            false
                         },
-                    );
+                    )
+                    .or(primary);
                     match address {
                         Some(ip) => {
                             probe.host = ip.to_string();
@@ -4114,6 +4143,7 @@ impl R2oDnsHealth {
                                     failure: path_failure.or(Some(DnsHealthFailure::Configuration)),
                                     ..Default::default()
                                 },
+                                None,
                             ));
                             return;
                         }
@@ -4136,25 +4166,32 @@ impl R2oDnsHealth {
                             failure: Some(r2o_controller::dns_health::DnsHealthFailure::Local),
                             ..Default::default()
                         },
+                        None,
                     ));
                     return;
                 }
-                let result = r2o_controller::dns_health::probe_dns_health(
+                let mut result = r2o_controller::dns_health::probe_dns_health(
                     &probe,
                     mark,
                     std::time::Duration::from_millis(4000),
                 );
-                let _ = sender.send((slot, generation, resolved, result));
+                let proxy = (extended
+                    && prior.is_some()
+                    && probe.host.parse().ok() == prior
+                    && dns_recovery::doh_timeout(result.failure, result.elapsed_ms))
+                .then(|| alternatives.recover(&upstream, mark, &mut resolved, &mut result));
+                let _ = sender.send((slot, generation, resolved, result, proxy));
             });
             return; // одно сетевое DNS-испытание за раз
         }
     }
 
     fn poll(&mut self, state: &mut R2oDnsServices, wall_now: i64) {
-        while let Ok((slot, generation, resolved, result)) = self.receiver.try_recv() {
+        while let Ok((slot, generation, resolved, result, proxy)) = self.receiver.try_recv() {
             if self.task_slot == Some(slot) {
                 self.task_slot = None;
             }
+            let failed = !result.dns_reply;
             state.finish_health_task(
                 slot,
                 generation,
@@ -4163,6 +4200,18 @@ impl R2oDnsHealth {
                 wall_now,
                 r2o_controller::now_ms::r2o_now_ms(),
             );
+            if let Some(available) = proxy
+                && let Some(index) = state.live_generation(generation)
+            {
+                let now = std::time::Instant::now();
+                self.checked_doh
+                    .retain(|generation, _| state.live_generation(*generation).is_some());
+                self.checked_doh.insert(generation, now);
+                if failed && available {
+                    // Local availability cannot be attributed to this direct IP.
+                    state.live[index].recovery_retry_at = Some(now + dns_recovery::RETRY);
+                }
+            }
         }
     }
 }
@@ -51646,6 +51695,7 @@ mod tests {
                     reason: "DoH: получен корректный DNS-ответ".into(),
                     ..Default::default()
                 },
+                None,
             ))
             .unwrap();
         health.poll(&mut state, 2005);
@@ -51691,6 +51741,7 @@ mod tests {
                     reason: "HTTP 413".into(),
                     ..Default::default()
                 },
+                None,
             ))
             .unwrap();
         health.poll(&mut state, 2006);
