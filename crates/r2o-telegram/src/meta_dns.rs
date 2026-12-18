@@ -74,6 +74,8 @@ pub trait Ndm: Send {
 }
 
 pub struct DirectMetaNetwork {
+    #[cfg(test)]
+    offline_dns: bool,
     ca_bundle: Option<PathBuf>,
     hosts: Vec<String>,
     prefixes: Vec<(IpAddr, u8)>,
@@ -97,6 +99,8 @@ pub struct DirectMetaNetwork {
 impl DirectMetaNetwork {
     pub fn new(ca_bundle: Option<PathBuf>) -> Self {
         Self {
+            #[cfg(test)]
+            offline_dns: false,
             ca_bundle,
             hosts: META_HOSTS.iter().map(ToString::to_string).collect(),
             prefixes: Vec::new(),
@@ -244,8 +248,15 @@ impl MetaNetwork for DirectMetaNetwork {
                 .min(tokio::time::Instant::now() + RESOLVE_BUDGET - Duration::from_secs(1));
             let lookup_deadline = deadline
                 .min(tokio::time::Instant::now() + RESOLVE_BUDGET - Duration::from_secs(10));
-            let tls = doh_tls(None).ok();
-            let resolver = local_dns_resolver();
+            #[cfg(test)]
+            let live_dns = !self.offline_dns;
+            #[cfg(not(test))]
+            let live_dns = true;
+            let (tls, resolver) = if live_dns {
+                (doh_tls(None).ok(), local_dns_resolver())
+            } else {
+                (None, None)
+            };
             let mut results = self.saved.clone();
             {
                 let mut candidates = self.candidates.lock().expect("поток Meta DNS");
@@ -431,9 +442,13 @@ impl MetaNetwork for DirectMetaNetwork {
                     .cloned()
                     .collect()
             };
-            let fallback = tokio::time::timeout_at(deadline, controller_dns_fallback(&missing))
-                .await
-                .unwrap_or_default();
+            let fallback = if live_dns && !missing.is_empty() {
+                tokio::time::timeout_at(deadline, controller_dns_fallback(&missing))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             let mut candidates = self.candidates.lock().expect("поток Meta DNS");
             for (host, replies) in fallback {
                 let ips = results.entry(host.clone()).or_default();
@@ -3285,15 +3300,23 @@ esac
         let _ = std::fs::remove_dir_all(paths.r2o_dir);
     }
 
+    // These cases supply all candidates and HTTPS results. An extra address
+    // from the runner's DNS would also be eligible for verification and pinning.
+    fn offline_meta_network(host: &str) -> DirectMetaNetwork {
+        let mut network = DirectMetaNetwork::new(None);
+        network.offline_dns = true;
+        network.hosts = vec![host.to_owned()];
+        network.prefixes = parse_meta_ranges("57.144.0.0/14").unwrap();
+        network
+    }
+
     #[tokio::test]
     async fn faster_valid_reserves_can_replace_slower_first_results() {
         let host = "web.whatsapp.com";
         let ips = (32..36)
             .map(|n| IpAddr::from([57, 144, 245, n]))
             .collect::<Vec<_>>();
-        let mut network = DirectMetaNetwork::new(None);
-        network.hosts = vec![host.to_owned()];
-        network.prefixes = parse_meta_ranges("57.144.0.0/14").unwrap();
+        let mut network = offline_meta_network(host);
         network.saved.insert(host.into(), ips.clone());
         for (&ip, ms) in ips.iter().zip([450, 320, 70, 90]) {
             network
@@ -3324,9 +3347,7 @@ esac
         let host = "web.whatsapp.com";
         let stale = "57.144.245.32".parse().unwrap();
         let healthy = "57.144.245.33".parse().unwrap();
-        let mut network = DirectMetaNetwork::new(None);
-        network.hosts = vec![host.to_owned()];
-        network.prefixes = parse_meta_ranges("57.144.0.0/14").unwrap();
+        let mut network = offline_meta_network(host);
         network.saved.insert(host.into(), vec![stale, healthy]);
         {
             let mut checks = network.checks.lock().unwrap();
@@ -3374,9 +3395,7 @@ esac
             },
         ];
         knowledge.persist(&state).unwrap();
-        let mut network = DirectMetaNetwork::new(None);
-        network.hosts = vec![host.into()];
-        network.prefixes = parse_meta_ranges("57.144.0.0/14").unwrap();
+        let mut network = offline_meta_network(host);
         network.seed_knowledge(&Knowledge::load(&state));
         assert_eq!(network.saved[host], [edge]);
         // Stub the exact-host verifier's successful result for this refresh.

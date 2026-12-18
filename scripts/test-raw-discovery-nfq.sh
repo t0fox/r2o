@@ -17,13 +17,13 @@ FAMILY=$1
 SETTING=$2
 case "$FAMILY" in
     ipv4)
-        AF=4 NFT_FAMILY=ip LENGTH_MATCH='ip length'
+        AF=4 NFT_FAMILY=ip
         CLIENT_IP=203.0.113.2 SERVER_IP=198.51.100.2
         ROUTER_CLIENT=203.0.113.1 ROUTER_SERVER=198.51.100.1 PREFIX=24
         FORWARDING=net.ipv4.ip_forward
         ;;
     ipv6)
-        AF=6 NFT_FAMILY=ip6 LENGTH_MATCH='ip6 length'
+        AF=6 NFT_FAMILY=ip6
         CLIENT_IP=2001:db8:1::2 SERVER_IP=2001:db8:2::2
         ROUTER_CLIENT=2001:db8:1::1 ROUTER_SERVER=2001:db8:2::1 PREFIX=64
         FORWARDING=net.ipv6.conf.all.forwarding
@@ -137,13 +137,16 @@ table $NFT_FAMILY r2o_raw_test {
     }
 }
 EOF
-# The real peer accepts smaller wire segments and drops the unsplit request.
+# meta length includes the IP header for both families. For this 256-byte
+# fixture the split is 96 + 160. With 40..100 bytes of IP+TCP headers,
+# pure ACKs are <=100, the two segments are 136..260 and the original >=296.
+# ip6 length alone would miss the short segment with TCP timestamps (128).
 ip netns exec "$SERVER" nft -f - <<EOF
 table $NFT_FAMILY r2o_raw_peer {
     chain incoming {
         type filter hook input priority filter; policy accept;
-        tcp dport $PORT $LENGTH_MATCH > 220 counter drop
-        tcp dport $PORT $LENGTH_MATCH > 130 counter accept
+        tcp dport $PORT meta length > 260 counter drop
+        tcp dport $PORT meta length > 130 counter accept
     }
 }
 EOF
