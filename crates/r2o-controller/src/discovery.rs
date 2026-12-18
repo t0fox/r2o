@@ -498,6 +498,10 @@ fn collect_own_plans(
     let target_transport = if quic { 17 } else { 6 };
     let target_profile = target.tcp_profile();
     let address_target = std::cell::OnceCell::new();
+    // Rank only already eligible plans. Never bind a different name from this hint.
+    let cluster = (!quic && !ech_replay)
+        .then(|| cdn_node_cluster(&target.host))
+        .flatten();
     let mut ranked = Vec::<RankedOwnPlan>::new();
     let mut ranked_by_text = HashMap::new();
     let mut best_by_plan = HashMap::<&str, (u8, i32, i64)>::new();
@@ -540,7 +544,11 @@ fn collect_own_plans(
             {
                 continue;
             }
-            let tier = u8::from(binding_shape != want);
+            // Bound plan and exact TLS shape retain priority. Within a shape, check
+            // the same video cluster before popular plans from unrelated services.
+            let outside_cluster =
+                cluster.is_some_and(|label| cdn_node_cluster(&binding.target) != Some(label));
+            let tier = 2 * u8::from(binding_shape != want) + u8::from(outside_cluster);
             let best = best_by_plan.entry(binding.plan_id.as_str()).or_insert((
                 tier,
                 0,
@@ -665,6 +673,29 @@ impl<'a> OwnFirstBatches<'a> {
         seen: &[u64],
         experience: Option<&outcomes::Ranking>,
     ) -> Self {
+        Self::with_resume(
+            catalog,
+            target,
+            ech_replay,
+            bound_plan_id,
+            tried,
+            seen,
+            experience,
+            None,
+        )
+    }
+
+    /// The cursor changes order only. A timeout is not evidence against a plan.
+    pub fn with_resume(
+        catalog: &'a Catalog,
+        target: &DiscoveryTarget,
+        ech_replay: bool,
+        bound_plan_id: Option<&str>,
+        tried: &[u64],
+        seen: &[u64],
+        experience: Option<&outcomes::Ranking>,
+        resume_after: Option<u64>,
+    ) -> Self {
         let limit = OWN_PLAN_SEEN_CAP.saturating_sub(seen.len());
         if limit == 0 {
             return Self::default();
@@ -692,6 +723,17 @@ impl<'a> OwnFirstBatches<'a> {
         ranked.sort_by_key(RankedOwnPlan::rank);
         let first_reordered =
             base_first.is_some_and(|first| ranked[0].index.get(catalog).1.text != first);
+        if let Some(key) = resume_after {
+            // Keep an exact binding first even after a stalled transfer. A changed
+            // catalog without the cursor simply gets the normal ordering.
+            let fixed = ranked.partition_point(|entry| entry.lead);
+            let rest = &mut ranked[fixed..];
+            if let Some(index) = rest.iter().position(|entry| {
+                crate::r2o_fallback::tried_key(&entry.index.get(catalog).1.text) == key
+            }) {
+                rest.rotate_left(index + 1);
+            }
+        }
         let mut ranked = ranked.into_iter();
         let ready: VecDeque<_> = ranked
             .by_ref()

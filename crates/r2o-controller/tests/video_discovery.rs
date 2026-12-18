@@ -1,10 +1,11 @@
 //! Separate process: the controller loads one immutable user policy at startup.
 #![cfg(target_os = "linux")]
 
+use r2o_controller::catalog::{Binding, BoxRecord, Catalog, Plan};
 use r2o_controller::classify::{
     ClassifyOptions, TcpProbeBackend, Trigger, run_base_with_backend_progress,
 };
-use r2o_controller::discovery::{self, DiscoveryTarget};
+use r2o_controller::discovery::{self, DiscoveryTarget, OwnFirstBatches};
 use r2o_controller::response::{ResponseOptions, probe_response};
 use r2o_core::control::SHAPE_MODERN;
 use std::net::TcpListener;
@@ -117,5 +118,109 @@ fn video_target(family: u8) -> DiscoveryTarget {
         family,
         tcp_profile: 2,
         shape: SHAPE_MODERN,
+    }
+}
+
+fn candidates(catalog: &Catalog, target: &DiscoveryTarget, bound: Option<&str>) -> Vec<String> {
+    let mut batches = OwnFirstBatches::new(catalog, target, false, bound, &[], &[]);
+    let mut ids = Vec::new();
+    loop {
+        let batch = batches.next_batch();
+        if batch.is_empty() {
+            return ids;
+        }
+        ids.extend(batch.into_iter().map(|candidate| candidate.plan.id.clone()));
+    }
+}
+
+#[test]
+fn video_cold_then_warm_catalog_prefers_compatible_cluster_without_binding() {
+    for family in [4, 6] {
+        let mut target = video_target(family);
+        let mut catalog = Catalog::default();
+        assert!(candidates(&catalog, &target, None).is_empty());
+        for i in 1..=20 {
+            let id = format!("p{i}");
+            let peer = if i == 20 {
+                "r4---sn-test.peer.example"
+            } else {
+                "other.example"
+            };
+            catalog.boxes.push(BoxRecord {
+                plans: vec![Plan {
+                    id: id.clone(),
+                    proto: "tls".into(),
+                    enabled: true,
+                    successes: 21 - i,
+                    text: format!("r2o-plan 1 10\nproto tcp tls\nsplit payload_start {i}\n"),
+                    ..Default::default()
+                }],
+                bindings: vec![Binding {
+                    kind: "name".into(),
+                    target: peer.into(),
+                    plan_id: id,
+                    family,
+                    shape: SHAPE_MODERN,
+                    tcp_profile: 2,
+                    enabled: true,
+                    level: 3,
+                    transport: 6,
+                    successes: 21 - i,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        let order = candidates(&catalog, &target, None);
+        assert_eq!(order.len(), 20);
+        eprintln!(
+            "IPv{family} cluster plan position = {}",
+            order.iter().position(|v| v == "p20").unwrap() + 1
+        );
+        assert_eq!(order[0], "p20");
+        assert_eq!(candidates(&catalog, &target, Some("p4"))[0], "p4");
+        let after = r2o_controller::r2o_fallback::tried_key(&catalog.boxes[8].plans[0].text);
+        for bound in [None, Some("p4")] {
+            let mut resumed = OwnFirstBatches::with_resume(
+                &catalog,
+                &target,
+                false,
+                bound,
+                &[],
+                &[],
+                None,
+                Some(after),
+            );
+            let mut ids = Vec::new();
+            loop {
+                let batch = resumed.next_batch();
+                if batch.is_empty() {
+                    break;
+                }
+                ids.extend(
+                    batch
+                        .into_iter()
+                        .map(|candidate| candidate.plan.id.as_str()),
+                );
+            }
+            if bound.is_some() {
+                assert_eq!(&ids[..2], &["p4", "p10"]);
+            } else {
+                assert_eq!(ids[0], "p10");
+            }
+            assert_eq!(ids.len(), 20);
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), 20);
+        }
+        let binding = &mut catalog.boxes[19].bindings[0];
+        binding.family = if family == 4 { 6 } else { 4 };
+        assert!(!candidates(&catalog, &target, None).contains(&"p20".to_owned()));
+        catalog.boxes[19].bindings[0].family = family;
+        catalog.boxes[19].bindings[0].recheck_since = Some(1);
+        assert!(!candidates(&catalog, &target, None).contains(&"p20".to_owned()));
+        catalog.boxes[19].bindings[0].recheck_since = None;
+        target.host = "ordinary.example".into();
+        assert_eq!(candidates(&catalog, &target, None)[0], "p1");
     }
 }
