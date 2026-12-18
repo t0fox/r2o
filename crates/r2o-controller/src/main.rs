@@ -38610,7 +38610,7 @@ impl ControlClient {
                             r2o_note_session_result(
                                 outcomes,
                                 PlanFamily::Raw,
-                                Evidence::new(ResultKind::TransportAck, true, true),
+                                Evidence::new(ResultKind::ProtocolResponse, true, true),
                                 1,
                             );
                         }
@@ -38640,7 +38640,7 @@ impl ControlClient {
                         })();
                         match saved {
                             Ok(()) => println!(
-                                "RAW {} measurement={} execution={}: transport-ack saved",
+                                "RAW {} measurement={} execution={}: server-reply saved",
                                 sample.server(),
                                 sample.measurement,
                                 confirmed.execution

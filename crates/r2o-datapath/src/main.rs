@@ -4478,10 +4478,11 @@ mod app {
                         if let Some(udp_context) = udp_sessions.raw_context(bytes)
                             && let Some((sample, prior_reply)) = opaque.udp(bytes, udp_context, now)
                         {
-                            let mut body = [0; r2o_core::raw_flow::Sample::WIDTH + 1];
-                            body[..r2o_core::raw_flow::Sample::WIDTH]
-                                .copy_from_slice(&sample.encode());
-                            body[r2o_core::raw_flow::Sample::WIDTH] = u8::from(prior_reply);
+                            let mut body = [0; r2o_core::raw_flow::Sample::LEGACY_WIDTH + 1];
+                            body[..r2o_core::raw_flow::Sample::LEGACY_WIDTH].copy_from_slice(
+                                &sample.encode()[..r2o_core::raw_flow::Sample::LEGACY_WIDTH],
+                            );
+                            body[r2o_core::raw_flow::Sample::LEGACY_WIDTH] = u8::from(prior_reply);
                             peer.send_event(r2o_core::raw_flow::EVENT_RAW_UDP_REPEAT, &body)?;
                         }
                         let captured_ns = packet.timestamp_ns.filter(|&timestamp| {
@@ -4525,6 +4526,7 @@ mod app {
                                     let candidate = r2o_datapath::engine::decide_raw_tcp_packet(
                                         trial.plan,
                                         trial.sample.profile,
+                                        trial.sample.cut,
                                         bytes,
                                         route_maxlen,
                                     );

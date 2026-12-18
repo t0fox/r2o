@@ -126,7 +126,7 @@ impl Profile {
         out
     }
 
-    pub fn tcp_split(self, id: [u8; 16]) -> crate::plan::Plan {
+    pub fn tcp_split(self, id: [u8; 16], cut: u16) -> crate::plan::Plan {
         crate::plan::Plan {
             schema: 1,
             minexec: 1,
@@ -134,7 +134,7 @@ impl Profile {
             transport: 6,
             splits: vec![crate::plan::Split {
                 anchor: 0,
-                offset: (self.length / 2) as i16,
+                offset: cut as i16,
             }],
             ..Default::default()
         }
@@ -150,11 +150,14 @@ pub struct Sample {
     pub measurement: u64,
     pub seq: u32,
     pub profile: Profile,
+    /// Position only. No prefix, protocol label, or application data leaves the datapath.
+    pub cut: u16,
 }
 
 impl Sample {
     const HEAD: usize = KEY_LEN + 1 + 16 + 8 + 8 + 4;
-    pub const WIDTH: usize = Self::HEAD + Profile::WIDTH;
+    pub const LEGACY_WIDTH: usize = Self::HEAD + Profile::WIDTH;
+    pub const WIDTH: usize = Self::LEGACY_WIDTH + 2;
 
     pub fn encode(self) -> [u8; Self::WIDTH] {
         let mut out = [0; Self::WIDTH];
@@ -165,12 +168,14 @@ impl Sample {
         rest[17..25].copy_from_slice(&self.generation.to_be_bytes());
         rest[25..33].copy_from_slice(&self.measurement.to_be_bytes());
         rest[33..37].copy_from_slice(&self.seq.to_be_bytes());
-        rest[37..].copy_from_slice(&self.profile.encode());
+        rest[37..37 + Profile::WIDTH].copy_from_slice(&self.profile.encode());
+        out[Self::LEGACY_WIDTH..].copy_from_slice(&self.cut.to_be_bytes());
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != Self::WIDTH {
+        let legacy_udp = bytes.len() == Self::LEGACY_WIDTH && bytes[37] == 17;
+        if bytes.len() != Self::WIDTH && !legacy_udp {
             return None;
         }
         let key = bytes[..KEY_LEN].try_into().ok()?;
@@ -187,7 +192,15 @@ impl Sample {
         let generation = u64::from_be_bytes(rest[17..25].try_into().ok()?);
         let measurement = u64::from_be_bytes(rest[25..33].try_into().ok()?);
         let seq = u32::from_be_bytes(rest[33..37].try_into().ok()?);
-        let profile = Profile::decode(&bytes[Self::HEAD..])?;
+        let profile = Profile::decode(&bytes[Self::HEAD..Self::LEGACY_WIDTH])?;
+        let cut = if legacy_udp {
+            0
+        } else {
+            u16::from_be_bytes(bytes[Self::LEGACY_WIDTH..].try_into().ok()?)
+        };
+        if (key[37] == 6 && !(1..profile.length).contains(&cut)) || (key[37] == 17 && cut != 0) {
+            return None;
+        }
         if epoch == [0; 16]
             || generation == 0
             || measurement == 0
@@ -203,7 +216,23 @@ impl Sample {
             measurement,
             seq,
             profile,
+            cut,
         })
+    }
+
+    pub fn compatible_retry(self, other: Self) -> bool {
+        let client = |s: Self| {
+            let i = if s.client_is_low { 1 } else { 17 };
+            <[u8; 16]>::try_from(&s.key[i..i + 16]).unwrap()
+        };
+        self.key[37] == 6
+            && other.key[37] == 6
+            && self.epoch == other.epoch
+            && self.server() == other.server()
+            && client(self) == client(other)
+            && self.profile == other.profile
+            && self.cut == other.cut
+            && (self.key != other.key || self.generation != other.generation)
     }
 
     pub fn server(self) -> SocketAddr {
@@ -272,6 +301,7 @@ impl Trial {
 pub enum ResultKind {
     Executed = 1,
     TransportAck = 2,
+    ServerReply = 3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,6 +331,7 @@ impl Report {
         let kind = match bytes[Trial::WIDTH + 8] {
             1 => ResultKind::Executed,
             2 if trial.sample.key[37] == 6 => ResultKind::TransportAck,
+            3 if trial.sample.key[37] == 6 => ResultKind::ServerReply,
             _ => return None,
         };
         (execution != 0).then_some(Self {

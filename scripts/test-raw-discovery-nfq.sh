@@ -256,7 +256,7 @@ with socket.create_connection((host, int(port)), timeout=6) as client:
 PY_CLIENT
     if [ "$requested" = true ]; then
         await_log "$log" "RAW $endpoint_re measurement=[0-9]+: installed own=$own" "$CONTROLLER_PID"
-        await_log "$log" "RAW $endpoint_re measurement=[0-9]+ execution=[0-9]+: transport-ack saved" "$CONTROLLER_PID"
+        await_log "$log" "RAW $endpoint_re measurement=[0-9]+ execution=[0-9]+: server-reply saved" "$CONTROLLER_PID"
     fi
     # Flush the catalog and clear process state before verifying exact reuse.
     kill -TERM "$CONTROLLER_PID"
@@ -273,11 +273,11 @@ ip netns exec "$ROUTER" nft list table "$NFT_FAMILY" r2o_raw_test >"$WORK/router
 if [ "$requested" = false ]; then
     awk '/drop$/ {for (i=1;i<NF;i++) if ($i=="packets" && $(i+1)>=2) good=1} END {exit !good}' "$WORK/peer-nft.log"
     awk '/accept$/ && /packets [1-9][0-9]* bytes/ {exit 1}' "$WORK/peer-nft.log"
-    if grep -Eq 'installed own=|transport-ack saved' "$WORK/controller-false.log"; then exit 1; fi
+    if grep -Eq 'installed own=|server-reply saved' "$WORK/controller-false.log"; then exit 1; fi
 else
     awk '/drop$/   {for (i=1;i<NF;i++) if ($i=="packets" && $(i+1)>=4) good=1} END {exit !good}' "$WORK/peer-nft.log"
     awk '/accept$/ {for (i=1;i<NF;i++) if ($i=="packets" && $(i+1)>=4) good=1} END {exit !good}' "$WORK/peer-nft.log"
-    grep -hE 'installed own=|transport-ack saved' "$WORK/controller-false.log" "$WORK/controller-true.log"
+    grep -hE 'installed own=|server-reply saved' "$WORK/controller-false.log" "$WORK/controller-true.log"
 fi
 python3 - "$WORK/catalog.json" "$PORT" "$AF" "$SERVER_IP" "$SETTING" <<'PY'
 import hashlib
@@ -293,10 +293,10 @@ if sys.argv[5] in ('0', 'invalid'):
     sys.exit(0)
 assert len(bindings) == 1, bindings
 binding = bindings[0]
-expected = dict(target=sys.argv[4], transport=6, family=int(sys.argv[3]), port=int(sys.argv[2]), verified_by=8)
+expected = dict(target=sys.argv[4], transport=6, family=int(sys.argv[3]), port=int(sys.argv[2]), verified_by=9)
 assert all(binding[key] == value for key, value in expected.items()), binding
 profile = bytes.fromhex(binding['raw_profile'])
 assert profile[:2] == b'\x01\x00' and profile[2] == binding['tcp_profile']
 assert profile[3:] == hashlib.sha256(b'\x01' + bytes(range(255))).digest()
-print('RAW TCP: exact endpoint and profile persisted with transport ACK evidence')
+print('RAW TCP: exact endpoint and profile persisted with server data and ACK')
 PY

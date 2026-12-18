@@ -3010,11 +3010,12 @@ fn decide_tcp(
     tcp_actions_to_wire(packet, actions)
 }
 
-/// Only the midpoint split derived from the guarded opaque sample can reach
+/// Only the measured split derived from the guarded opaque sample can reach
 /// this entry point. TLS/HTTP and DNS continue through their existing verifiers.
 pub fn decide_raw_tcp_packet(
     plan_id: [u8; 16],
     profile: r2o_core::raw_flow::Profile,
+    cut: u16,
     packet: &[u8],
     route_maxlen: usize,
 ) -> PacketDecision {
@@ -3031,14 +3032,15 @@ pub fn decide_raw_tcp_packet(
     if payload.len() != usize::from(profile.length)
         || tcp.flags & 0x17 != 0x10
         || segment_cap == 0
-        || payload.len().div_ceil(2) > segment_cap
+        || !(1..profile.length).contains(&cut)
+        || usize::from(cut.max(profile.length - cut)) > segment_cap
     {
         return PacketDecision::Accept;
     }
     let mut input = PacketInput::new(payload, tcp.sequence);
     input.segment_cap = segment_cap;
     input.tcp_flags = Some(tcp.wire_flags);
-    let Ok(actions) = profile.tcp_split(plan_id).apply(&input) else {
+    let Ok(actions) = profile.tcp_split(plan_id, cut).apply(&input) else {
         return PacketDecision::Refused { plan_id };
     };
     tcp_actions_to_wire(packet, actions)

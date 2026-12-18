@@ -12,7 +12,8 @@ use std::time::Instant;
 
 const MAX_BINDINGS: usize = 64;
 const MAX_RECENT_MEASUREMENTS: usize = 64;
-const VERIFIED_TRANSPORT_ACK: u8 = 8;
+const LEGACY_ACK: u8 = 8;
+const VERIFIED_REPLY: u8 = 9;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -44,7 +45,7 @@ pub fn valid_binding(binding: &Binding) -> bool {
         && binding.transport == 6
         && matches!(binding.family, 4 | 6)
         && binding.port != 0
-        && binding.verified_by == VERIFIED_TRANSPORT_ACK
+        && matches!(binding.verified_by, LEGACY_ACK | VERIFIED_REPLY)
         && binding_profile(binding).is_some_and(|profile| profile.tcp == binding.tcp_profile)
         && binding.target.parse::<IpAddr>().is_ok_and(|ip| {
             ip.to_string() == binding.target
@@ -54,16 +55,17 @@ pub fn valid_binding(binding: &Binding) -> bool {
         })
 }
 
-fn plan_text(profile: Profile, id: [u8; 16]) -> String {
+fn plan_text(cut: u16, id: [u8; 16]) -> String {
     let id = hex(&id);
     format!(
         "r2o-plan 1 1\nid {id}\nproto tcp unknown\nsplit payload_start +{}\norder forward\n",
-        profile.length / 2
+        cut
     )
 }
 
 fn compatible(binding: &Binding, endpoint: SocketAddr, profile: Profile) -> bool {
     valid_binding(binding)
+        && binding.verified_by == VERIFIED_REPLY
         && binding.enabled
         && binding.level >= 3
         && binding.recheck_since.is_none()
@@ -74,7 +76,8 @@ fn compatible(binding: &Binding, endpoint: SocketAddr, profile: Profile) -> bool
 
 pub fn candidate(catalog: &Catalog, sample: Sample) -> Option<([u8; 16], bool)> {
     let endpoint = sample.server();
-    if sample.key[37] != 6
+    if !(1..sample.profile.length).contains(&sample.cut)
+        || sample.key[37] != 6
         || endpoint.port() == 0
         || endpoint.ip().is_unspecified()
         || endpoint.ip().is_multicast()
@@ -94,7 +97,7 @@ pub fn candidate(catalog: &Catalog, sample: Sample) -> Option<([u8; 16], bool)> 
                         plan.id == binding.plan_id && plan.enabled && plan.proto == "raw"
                     })?;
                     let id = from_hex(&plan.id)?;
-                    (id != [0; 16] && plan.text == plan_text(sample.profile, id))
+                    (id != [0; 16] && plan.text == plan_text(sample.cut, id))
                         .then_some((binding.confirmed, id))
                 })
         })
@@ -103,17 +106,18 @@ pub fn candidate(catalog: &Catalog, sample: Sample) -> Option<([u8; 16], bool)> 
         return Some((id, true));
     }
     let mut digest = Sha256::new();
-    digest.update(b"r2o-raw-tcp-split-v1");
+    digest.update(b"r2o-raw-tcp-split-v2");
     digest.update(sample.profile.encode());
+    digest.update(sample.cut.to_be_bytes());
     let digest = digest.finalize();
     Some((digest[..16].try_into().unwrap(), false))
 }
 
 pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result<(), String> {
     let sample = report.trial.sample;
-    if report.kind != ResultKind::TransportAck
+    if report.kind != ResultKind::ServerReply
         || report.execution == 0
-        || candidate(catalog, sample).is_none()
+        || candidate(catalog, sample).map(|p| p.0) != Some(report.trial.plan)
     {
         return Err("RAW report has no verified transport context".into());
     }
@@ -171,7 +175,7 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
         catalog,
         &box_id,
         &plan_id,
-        &plan_text(sample.profile, report.trial.plan),
+        &plan_text(sample.cut, report.trial.plan),
         "raw",
         &endpoint.ip().to_string(),
         "raw",
@@ -179,7 +183,7 @@ pub fn save_confirmed(catalog: &mut Catalog, report: Report, now: i64) -> Result
         sample.key[0],
         SHAPE_RAW_TCP,
         sample.profile.tcp,
-        VERIFIED_TRANSPORT_ACK,
+        VERIFIED_REPLY,
         crate::discovery::R2O_INPUT_CLIENT,
         now,
         endpoint.port(),
@@ -254,17 +258,23 @@ impl Trials {
 
     pub fn report(&mut self, report: Report, now: Instant) -> Option<Report> {
         self.expire(now);
-        let index = self
-            .pending
-            .iter()
-            .position(|entry| entry.trial == report.trial)?;
+        let index = self.pending.iter().position(|entry| {
+            entry.trial == report.trial
+                || (report.kind == ResultKind::Executed
+                    && entry.execution.is_none()
+                    && entry.trial.token == report.trial.token
+                    && entry.trial.plan == report.trial.plan
+                    && entry.trial.sample.measurement == report.trial.sample.measurement
+                    && entry.trial.sample.compatible_retry(report.trial.sample))
+        })?;
         let entry = &mut self.pending[index];
         match report.kind {
             ResultKind::Executed if entry.execution.is_none() => {
+                entry.trial = report.trial;
                 entry.execution = Some(report.execution);
                 None
             }
-            ResultKind::TransportAck if entry.execution == Some(report.execution) => {
+            ResultKind::ServerReply if entry.execution == Some(report.execution) => {
                 self.pending.swap_remove(index);
                 Some(report)
             }

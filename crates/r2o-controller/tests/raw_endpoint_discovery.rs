@@ -180,16 +180,24 @@ fn raw_tcp_measures_executes_and_reuses_an_atomic_endpoint_binding() {
     };
     assert_eq!(armed, trial);
     assert!(matches!(
-        decide_raw_tcp_packet(plan, sample.profile, &sent, 40 + DATA.len() / 2 - 1),
+        decide_raw_tcp_packet(
+            plan,
+            sample.profile,
+            sample.cut,
+            &sent,
+            40 + DATA.len() / 2 - 1
+        ),
         PacketDecision::Accept
     ));
     let PacketDecision::Transmit { packets, fate } =
-        decide_raw_tcp_packet(plan, sample.profile, &sent, 1400)
+        decide_raw_tcp_packet(plan, sample.profile, sample.cut, &sent, 1400)
     else {
         panic!("split did not produce wire packets")
     };
     assert_eq!(fate, r2o_core::plan::OriginalFate::Drop);
     assert_eq!(packets.len(), 2);
+    assert_eq!(sample.cut, 1);
+    assert_eq!(packets[0].packet.len(), 41);
     let rebuilt = packets
         .iter()
         .flat_map(|packet| {
@@ -245,9 +253,18 @@ fn raw_tcp_measures_executes_and_reuses_an_atomic_endpoint_binding() {
             )
             .is_none()
     );
-    let response = flow.tcp(false, 2001, ack_end, 0x10, b"");
+    assert!(
+        h.feed(&flow.tcp(false, 2001, ack_end, 0x10, b""), 3)
+            .is_none()
+    );
+    assert!(
+        h.controller
+            .report(bogus_proof, h.start + 3 * TICK)
+            .is_none()
+    );
+    let response = flow.tcp(false, 2001, ack_end, 0x18, b"ok");
     let Some(Observation::Confirmed(report)) = h.feed(&response, 3) else {
-        panic!("exact transport ACK not accepted")
+        panic!("server data with matching ACK not accepted")
     };
     let report = Report::decode(&report.encode()).unwrap();
     assert_eq!(
@@ -511,4 +528,191 @@ fn partial_tls_and_recognized_udp_keep_their_path() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn raw_retry_moves_once_and_checks_fresh_sequence() {
+    for reuse in [false, true] {
+        let mut h = Harness::new();
+        let first = Flow::default();
+        first.open(&mut h.sessions, 1000);
+        let sample = h.measure(first, 1001, 0, DATA);
+        let mut catalog = Catalog::default();
+        let (plan, own) = candidate(&catalog, sample).unwrap();
+        assert!(!own);
+        let trial = h.install(sample, plan, 1);
+        let other = Flow {
+            client: [192, 0, 2, 5],
+            ..first
+        };
+        other.open(&mut h.sessions, 1200);
+        assert!(
+            h.feed(&other.tcp(true, 1201, 2001, 0x18, DATA), 2)
+                .is_none()
+        );
+        let next = Flow {
+            source_port: if reuse { first.source_port } else { 42111 },
+            ..first
+        };
+        next.open(&mut h.sessions, 3000);
+        let Some(Observation::Attempt(actual)) = h.feed(&next.tcp(true, 3001, 2001, 0x18, DATA), 3)
+        else {
+            panic!("no transfer to new connection")
+        };
+        assert_eq!(actual.token, trial.token);
+        assert_eq!(actual.sample.seq, 3001);
+        let executed = h
+            .raw
+            .finish(actual, Some(12), h.start + 3 * TICK, captured(3) + 1)
+            .unwrap();
+        assert!(h.controller.report(executed, h.start + 3 * TICK).is_none());
+        let end = 3001 + DATA.len() as u32;
+        assert!(h.feed(&next.tcp(false, 2001, end, 0x10, b""), 4).is_none());
+        let response = next.tcp(false, 2001, end, 0x18, b"server");
+        let Some(Observation::Confirmed(report)) = h.feed(&response, 5) else {
+            panic!("no response proof")
+        };
+        let verified = h.controller.report(report, h.start + 5 * TICK).unwrap();
+        save_confirmed(&mut catalog, verified, 101).unwrap();
+        assert_eq!(candidate(&catalog, sample), Some((plan, true)));
+        assert!(h.feed(&response, 6).is_none());
+    }
+}
+
+#[test]
+fn raw_ack_without_data_does_not_confirm_or_outlive_lease() {
+    let mut h = Harness::new();
+    let flow = Flow::default();
+    flow.open(&mut h.sessions, 1000);
+    let sample = h.measure(flow, 1001, 0, DATA);
+    let trial = h.install(sample, candidate(&Catalog::default(), sample).unwrap().0, 1);
+    let sent = flow.tcp(true, 1001, 2001, 0x18, DATA);
+    assert!(matches!(h.feed(&sent, 2), Some(Observation::Attempt(_))));
+    h.raw
+        .finish(trial, Some(11), h.start + 2 * TICK, captured(2) + 1)
+        .unwrap();
+    let end = 1001 + DATA.len() as u32;
+    assert!(h.feed(&flow.tcp(false, 2001, end, 0x10, b""), 3).is_none());
+    h.controller.expire(h.start + TICK + LEASE);
+    assert_eq!(h.controller.diagnostic_counts()[0], 0);
+    assert!(
+        h.feed(&flow.tcp(false, 2001, end, 0x18, b"late"), 41)
+            .is_none()
+    );
+}
+
+#[test]
+fn raw_boundary_depends_on_header_and_rejects_invalid_wire_offsets() {
+    for prefix in [2, 3, 7] {
+        let mut h = Harness::new();
+        let flow = Flow::default();
+        flow.open(&mut h.sessions, 1000);
+        let mut data = [0x88; 45];
+        data[prefix - 2..prefix].copy_from_slice(&((45 - prefix) as u16).to_be_bytes());
+        let mut sample = h.measure(flow, 1001, 0, &data);
+        assert_eq!(sample.cut, prefix as u16);
+        assert!(!sample.encode().windows(data.len()).any(|w| w == data));
+        for cut in [0, 45, 46, u16::MAX] {
+            sample.cut = cut;
+            assert!(Sample::decode(&sample.encode()).is_none());
+            assert!(candidate(&Catalog::default(), sample).is_none());
+        }
+    }
+}
+
+#[test]
+fn raw_reply_requires_ack_of_entire_executed_range() {
+    for diff in [-1, 1] {
+        let mut h = Harness::new();
+        let flow = Flow::default();
+        flow.open(&mut h.sessions, 1000);
+        let sample = h.measure(flow, 1001, 0, DATA);
+        let trial = h.install(sample, candidate(&Catalog::default(), sample).unwrap().0, 1);
+        assert!(matches!(
+            h.feed(&flow.tcp(true, 1001, 2001, 0x18, DATA), 2),
+            Some(Observation::Attempt(_))
+        ));
+        h.raw
+            .finish(trial, Some(12), h.start + 2 * TICK, captured(2) + 1)
+            .unwrap();
+        let end = 1001 + DATA.len() as u32;
+        assert!(
+            h.feed(
+                &flow.tcp(false, 2001, end.wrapping_add_signed(diff), 0x18, b"wrong"),
+                3
+            )
+            .is_none()
+        );
+        assert!(
+            h.feed(&flow.tcp(false, 2001, end, 0x18, b"late"), 4)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn raw_ipv6_retry_splits_first_payload_and_warms_only_the_v6_endpoint() {
+    fn v6(flow: Flow, client: bool, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+        let v4 = flow.tcp(client, seq, ack, flags, data);
+        let mut bytes = vec![0; 40];
+        bytes[0] = 0x60;
+        bytes[4..6].copy_from_slice(&((v4.len() - 20) as u16).to_be_bytes());
+        bytes[6] = 6;
+        bytes[7] = 64;
+        for (start, src) in [(8, 12), (24, 16)] {
+            bytes[start..start + 4].copy_from_slice(&[0x20, 1, 0x0d, 0xb8]);
+            bytes[start + 12..start + 16].copy_from_slice(&v4[src..src + 4]);
+        }
+        bytes.extend_from_slice(&v4[20..]);
+        bytes
+    }
+    let mut h = Harness::new();
+    let mut catalog = Catalog::default();
+    let flow = Flow::default();
+    let open = |h: &mut Harness, f, seq| {
+        h.sessions
+            .r2o_observe_tcp_packet(&v6(f, true, seq, 0, 2, b""));
+        h.sessions
+            .r2o_observe_tcp_packet(&v6(f, false, 2000, seq + 1, 0x12, b""));
+    };
+    open(&mut h, flow, 1000);
+    let request = v6(flow, true, 1001, 2001, 0x18, DATA);
+    assert!(h.feed(&request, 0).is_none());
+    let Some(Observation::Measured(sample)) = h.feed(&request, 1) else {
+        panic!("no v6 sample")
+    };
+    assert!(sample.server().is_ipv6());
+    let (plan, own) = candidate(&catalog, sample).unwrap();
+    assert!(!own);
+    h.install(sample, plan, 1);
+    let next = Flow {
+        source_port: 40123,
+        ..flow
+    };
+    open(&mut h, next, 3000);
+    let retry = v6(next, true, 3001, 2001, 0x18, DATA);
+    let Some(Observation::Attempt(actual)) = h.feed(&retry, 2) else {
+        panic!("no v6 retry")
+    };
+    let PacketDecision::Transmit { packets, .. } =
+        decide_raw_tcp_packet(plan, sample.profile, sample.cut, &retry, 1280)
+    else {
+        panic!("v6 split")
+    };
+    assert_eq!(packets.len(), 2);
+    let executed = h
+        .raw
+        .finish(actual, Some(12), h.start + 2 * TICK, captured(2) + 1)
+        .unwrap();
+    assert!(h.controller.report(executed, h.start + 2 * TICK).is_none());
+    let reply = v6(next, false, 2001, 3001 + DATA.len() as u32, 0x18, b"server");
+    let Some(Observation::Confirmed(report)) = h.feed(&reply, 3) else {
+        panic!("no v6 reply")
+    };
+    let verified = h.controller.report(report, h.start + 3 * TICK).unwrap();
+    save_confirmed(&mut catalog, verified, 101).unwrap();
+    assert_eq!(candidate(&catalog, sample), Some((plan, true)));
+    flow.open(&mut h.sessions, 1000);
+    let v4 = h.measure(flow, 1001, 4, DATA);
+    assert!(!candidate(&catalog, v4).unwrap().1);
 }

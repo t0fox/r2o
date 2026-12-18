@@ -63,6 +63,7 @@ enum Stage {
     Rebase(u32),
     Measured,
     Armed(Trial, u64, u64),
+    Waiting(Trial, u64, u64),
     Sending(Trial, QueueReception),
     Executed(Trial, u64, QueueReception, u64),
 }
@@ -74,6 +75,36 @@ struct Candidate {
     expires: Instant,
     rebased: bool,
     stage: Stage,
+}
+
+impl Candidate {
+    // A close before transmission leaves only the original, non-renewable permit.
+    fn detach_unused(&mut self) -> bool {
+        if let Stage::Armed(t, b, n) = self.stage {
+            self.stage = Stage::Waiting(t, b, n);
+        }
+        matches!(self.stage, Stage::Waiting(..))
+    }
+}
+
+/// Prefer a bounded length field or a stable transition from a binary header
+/// into a printable run. Unstructured input gets a length-dependent interior
+/// cut. This is a hypothesis, never proof that a middlebox reads this prefix.
+fn boundary(payload: &[u8]) -> u16 {
+    let n = payload.len();
+    for i in 2..=n.min(12) {
+        let field = [payload[i - 2], payload[i - 1]];
+        if [u16::from_be_bytes(field), u16::from_le_bytes(field)].contains(&((n - i) as u16)) {
+            return i as u16;
+        }
+    }
+    for i in 1..=32.min(n - 4) {
+        if !payload[i - 1].is_ascii_graphic() && payload[i..i + 4].iter().all(u8::is_ascii_graphic)
+        {
+            return i as u16;
+        }
+    }
+    (n * 3 / 8) as u16
 }
 
 pub struct RawDiscovery {
@@ -106,7 +137,8 @@ impl RawDiscovery {
     }
 
     fn forget(&mut self, key: [u8; KEY_LEN]) {
-        self.active.retain(|entry| entry.sample.key != key);
+        self.active
+            .retain_mut(|entry| entry.sample.key != key || entry.detach_unused());
     }
 
     pub fn arm(&mut self, trial: Trial, now: Instant, batch: u64, at_ns: u64) -> bool {
@@ -129,7 +161,7 @@ impl RawDiscovery {
             Stage::Armed(old, ..) | Stage::Sending(old, _) | Stage::Executed(old, ..) => {
                 old == trial
             }
-            Stage::Observing | Stage::Rebase(_) => false,
+            Stage::Observing | Stage::Rebase(_) | Stage::Waiting(..) => false,
         }
     }
 
@@ -181,14 +213,18 @@ impl RawDiscovery {
             return None;
         };
         let key = context.key;
-        self.active.retain(|entry| {
-            entry.sample.key != key || entry.sample.generation == context.generation
+        self.active.retain_mut(|entry| {
+            entry.sample.key != key
+                || entry.sample.generation == context.generation
+                || entry.detach_unused()
         });
         if tcp.flags & 0x07 != 0 || context.recognized {
             self.forget(key);
             return None;
         }
-        let index = self.active.iter().position(|entry| entry.sample.key == key);
+        let index = self.active.iter().position(|entry| {
+            entry.sample.key == key && !matches!(entry.stage, Stage::Waiting(..))
+        });
         if context.reverse {
             let index = index?;
             let entry = &mut self.active[index];
@@ -204,14 +240,17 @@ impl RawDiscovery {
                 return None;
             }
             let end = i32::from(entry.sample.profile.length);
+            if acked < end && matches!(entry.stage, Stage::Executed(..)) && payload.is_empty() {
+                // A TCP stack may ACK the first piece separately.
+                return None;
+            }
             if acked < end && !entry.rebased && payload.is_empty() {
                 entry.rebased = true;
                 entry.stage = Stage::Rebase(tcp.acknowledgment);
                 return None;
             }
-            // Every positive ACK retires the old identity. A single partial
-            // ACK can start a new sample within the original range.
-            let entry = self.active.swap_remove(index);
+            // Keep the execution pending across a pure ACK. Only the exact
+            // reverse sequence carrying data can complete this attempt.
             if acked == end
                 && let Stage::Executed(trial, execution, sent_from, executed_ns) = entry.stage
             {
@@ -222,17 +261,23 @@ impl RawDiscovery {
                     || !reception.after(sent_from)
                     || !reception.kernel_ns.is_some_and(|stamp| stamp > executed_ns)
                 {
+                    self.active.swap_remove(index);
                     return Some(Observation::UnprovenAck(endpoint));
                 }
+                if payload.is_empty() {
+                    return None;
+                }
+                self.active.swap_remove(index);
                 self.recent.retain(|(address, transport, profile, _)| {
                     *address != endpoint || *transport != 6 || *profile != trial.sample.profile
                 });
                 return Some(Observation::Confirmed(Report {
                     trial,
                     execution,
-                    kind: ResultKind::TransportAck,
+                    kind: ResultKind::ServerReply,
                 }));
             }
+            self.active.swap_remove(index);
             return None;
         }
         if context.planned || tcp.flags & 0x17 != 0x10 || payload.is_empty() {
@@ -256,6 +301,7 @@ impl RawDiscovery {
                     entry.sample.measurement = self.next_measurement;
                     entry.sample.seq = next_seq;
                     entry.sample.profile = profile;
+                    entry.sample.cut = boundary(payload);
                     entry.observed = reception;
                     entry.stage = Stage::Observing;
                 }
@@ -297,7 +343,6 @@ impl RawDiscovery {
         if context.forward_seen != 1
             || context.first_seq != tcp.sequence
             || context.server_seq != tcp.acknowledgment
-            || self.active.len() + self.udp.len() >= MAX_ACTIVE
             || !opaque_tcp(payload, tcp.destination_port)
         {
             return None;
@@ -317,7 +362,32 @@ impl RawDiscovery {
             measurement: self.next_measurement,
             seq: tcp.sequence,
             profile,
+            cut: boundary(payload),
         };
+        // One permit may move to the first compatible fresh connection of the
+        // same client. Do not extend its deadline or reuse an executed trial.
+        for entry in &mut self.active {
+            if let Stage::Armed(mut trial, batch, at) | Stage::Waiting(mut trial, batch, at) =
+                entry.stage
+                && trial.sample.compatible_retry(sample)
+                && reception.batch != batch
+                && reception.after(entry.observed)
+                && reception.kernel_ns.is_some_and(|stamp| stamp > at)
+            {
+                trial.sample = Sample {
+                    measurement: trial.sample.measurement,
+                    ..sample
+                };
+                entry.sample = trial.sample;
+                entry.server_seq = tcp.acknowledgment;
+                entry.observed = reception;
+                entry.stage = Stage::Sending(trial, reception);
+                return Some(Observation::Attempt(trial));
+            }
+        }
+        if self.active.len() + self.udp.len() >= MAX_ACTIVE {
+            return None;
+        }
         self.active.push(Candidate {
             sample,
             server_seq: tcp.acknowledgment,
@@ -415,6 +485,7 @@ impl RawDiscovery {
                 measurement: self.next_measurement,
                 seq: 0,
                 profile,
+                cut: 0,
             },
             first: now,
             expires: now + LEASE,
