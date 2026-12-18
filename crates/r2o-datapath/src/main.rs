@@ -3495,6 +3495,7 @@ mod app {
                     // Для UDP сохраняем именно выбор по собранному Initial, в том числе отсутствие плана.
                     let mut udp_selected_plan = None;
                     let mut voice_discovery_packet = None;
+                    let mut new_voice_request = false;
                     let mut address_stun_replan = false;
                     let mut owned_dns_probe = false;
                     let mut decision = if let Some(bytes) = original.filter(|_| udp_admitted) {
@@ -3504,8 +3505,8 @@ mod app {
                             }
                             pending_applied.retain(|ticket, _| scheduled.has_pending(*ticket));
                             if !controller_probe {
-                                voice_discovery_packet =
-                                    voice_sessions.observe_packet_for_discovery(bytes, now);
+                                (voice_discovery_packet, new_voice_request) = voice_sessions
+                                    .observe_with_trials(bytes, now, &mut voice_trial_proofs);
                                 observe_stun_packet(
                                     &mut udp_sessions,
                                     bytes,
@@ -3761,7 +3762,11 @@ mod app {
                         // C `handle_udp`: при `saw_hello && plan_done` поток
                         // выходит ДО разбора содержимого, поэтому ни кольцо,
                         // ни снимок этой датаграммой не трогаются.
-                        let quic_second_hello_skip = udp_sessions.r2o_second_hello_skip_note(bytes);
+                        let quic_second_hello_skip = if new_voice_request {
+                            None
+                        } else {
+                            udp_sessions.r2o_second_hello_skip_note(bytes)
+                        };
                         // C `fl->quic_deny` проверяется ДО кольца, сборки
                         // имени и выбора плана: повторный Initial снятого
                         // потока не должен попадать в снимок.
@@ -3854,7 +3859,7 @@ mod app {
                         // `saw_hello` в момент проверки.
                         let voice_discovery_replan = selected_plan.transport == 17
                             && selected_plan.proto == r2o_core::plan::PROTO_VOICE
-                            && selected_plan.r2o_is_discord_discovery_only();
+                            && (new_voice_request || selected_plan.r2o_is_discord_discovery_only());
                         let quic_plan_skip_note = if quic_deny_skip
                             || address_stun_replan
                             || owned_dns_probe

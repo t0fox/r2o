@@ -596,7 +596,7 @@ fn mangle(
         }
         rules.push(chain, capture("udp", &platform.voice, &voice, ""));
         if matches.late_stun {
-            // D2K voice_late_rules: only UDP with the STUN cookie, never media.
+            // Beyond the initial window only queue control signatures.
             let cookie = if version == 4 {
                 "0>>22&0x3C@12=0x2112A442"
             } else {
@@ -605,6 +605,21 @@ fn mangle(
             let late_voice = format!("{}:", u32::from(platform.voice_window.1) + 1);
             let stun = format!("-m u32 --u32 \"{cookie}\" ");
             rules.push(chain, capture("udp", &platform.voice, &late_voice, &stun));
+            let header = if direction == "ORIGINAL" {
+                "0x00010046"
+            } else {
+                "0x00020046"
+            };
+            let signature = if version == 4 {
+                format!("0>>22&0x3C@4>>16=82&&0>>22&0x3C@8={header}")
+            } else {
+                format!("4>>8&0xFF=17&&44>>16=82&&48={header}")
+            };
+            let discovery = format!("-m u32 --u32 \"{signature}\" ");
+            rules.push(
+                chain,
+                capture("udp", &platform.voice, &late_voice, &discovery),
+            );
         }
         for flag in ["RST", "FIN"] {
             rules.push(
@@ -1420,6 +1435,39 @@ pub(super) fn clear_ppe() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_voice_requires_cookie_or_exact_discovery_header() {
+        let platform = Platform::detect().unwrap();
+        for version in [4, 6] {
+            let rules = mangle(
+                &platform,
+                version,
+                "",
+                &Default::default(),
+                &[],
+                OptionalMatches {
+                    ppe: false,
+                    late_stun: true,
+                },
+                &BTreeMap::new(),
+            );
+            for (chain, header) in [("R2O_OUT", "0x00010046"), ("R2O_IN", "0x00020046")] {
+                let selected: Vec<_> = rules.chains[chain]
+                    .iter()
+                    .filter(|r| r.contains("--u32"))
+                    .collect();
+                assert_eq!(selected.len(), 2);
+                assert!(selected.iter().all(|r| r.contains("--connbytes 5:")));
+                assert!(
+                    selected
+                        .iter()
+                        .any(|r| r.contains(header) && r.contains(">>16=82"))
+                );
+                assert!(selected.iter().any(|r| r.contains("0x2112A442")));
+            }
+        }
+    }
 
     #[test]
     fn user_exclusions_precede_dns_marks_queue_and_ppe_inside_owned_chains() {

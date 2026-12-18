@@ -260,6 +260,7 @@ fn rules(platform: &Platform, ipv6: bool) -> String {
             "@VOICE_WINDOW@",
             interval(platform.voice_window.0, platform.voice_window.1),
         ),
+        ("@LATE_VOICE@", format!("> {}", platform.voice_window.1)),
         ("@PORTS@", nft_ports(&platform.ports)),
         ("@VOICE_PORTS@", nft_ports(&platform.voice)),
         ("@HTTP_PORTS@", nft_ports(&platform.http)),
@@ -610,6 +611,18 @@ mod tests {
             interval: Duration::from_secs(60),
             ndm_dns: Mutex::new(keenetic::DnsExclusionsCache::new(Duration::from_secs(15))),
         };
+        let dual = rules(&platform, true);
+        for (signature, count) in [
+            ("@th,96,32 0x2112a442", 4),
+            ("udp length 82 @th,64,32 0x00010046", 2),
+            ("udp length 82 @th,64,32 0x00020046", 2),
+        ] {
+            assert_eq!(
+                dual.matches(&format!("packets > 4 {signature} queue"))
+                    .count(),
+                count
+            );
+        }
         let text = rules(&platform, false);
         assert!(
             text.contains("meta mark 47 ct mark set meta mark return"),

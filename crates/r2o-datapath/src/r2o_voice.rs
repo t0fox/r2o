@@ -74,6 +74,8 @@ struct FlowState {
     server: Endpoint,
     client_is_low: bool,
     voice_ssrc: Option<[u8; 4]>,
+    discovery_pending: bool,
+    stun_ids: Option<Box<std::collections::VecDeque<[u8; 12]>>>,
     discovery_observation: DiscordDiscoveryObservation,
     unanswered_since: Option<Instant>,
     last_seen: Instant,
@@ -119,7 +121,7 @@ struct PendingVoiceProof {
     inbound: RtpSequenceProgress,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum PendingVoiceProofKind {
     DiscordDiscovery { ssrc: [u8; 4] },
     StunBinding { transaction_id: [u8; 12] },
@@ -292,6 +294,7 @@ impl R2oVoiceTrialProofs {
         }
         if let Some(pending) = self.pending.get_mut(&key).filter(|pending| {
             pending.trial_id == event.trial_id
+                && pending.proof == proof
                 && pending.response_confirmed
                 && pending.stun_execution == stun_execution
         }) {
@@ -565,14 +568,51 @@ impl R2oVoiceSessions {
         let _ = self.observe_packet_for_discovery(packet, now);
     }
 
+    /// Forget the previous execution even if selection for this new request fails.
+    pub fn observe_with_trials(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        proofs: &mut R2oVoiceTrialProofs,
+    ) -> (Option<DiscordDiscoveryPacket>, bool) {
+        let mut changed = None;
+        let observation = self.observe_request(packet, now, &mut changed);
+        if let Some(key) = changed {
+            // ICE keepalives may overlap an IP Discovery trial. Only an
+            // actual new Discovery or a new flow invalidates its evidence.
+            let keep_discovery = observation.is_none()
+                && self
+                    .flows
+                    .get(&key)
+                    .is_some_and(|flow| flow.voice_ssrc.is_some())
+                && proofs.pending.get(&key).is_some_and(|p| {
+                    matches!(p.proof, PendingVoiceProofKind::DiscordDiscovery { .. })
+                });
+            if !keep_discovery {
+                proofs.pending.remove(&key);
+            }
+        }
+        (observation, changed.is_some())
+    }
+
     /// Запомнить движение потока и выделить Discord Discovery для проверки вердикта.
     pub fn observe_packet_for_discovery(
         &mut self,
         packet: &[u8],
         now: Instant,
     ) -> Option<DiscordDiscoveryPacket> {
-        let view =
-            PacketView::parse(packet).filter(|view| view.protocol == 17 && view.family == 4)?;
+        self.observe_request(packet, now, &mut None)
+    }
+
+    fn observe_request(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        changed: &mut Option<FlowKey>,
+    ) -> Option<DiscordDiscoveryPacket> {
+        let view = PacketView::parse(packet).filter(|view| {
+            view.protocol == 17 && view.family == 4 && view.fragment & 0x3fff == 0
+        })?;
         let udp = packet.get(view.l4_offset..view.total_len)?;
         if udp.len() < 8 {
             return None;
@@ -604,6 +644,8 @@ impl R2oVoiceSessions {
                 server: destination,
                 client_is_low,
                 voice_ssrc,
+                discovery_pending: voice_ssrc.is_some(),
+                stun_ids: None,
                 discovery_observation: if voice_ssrc.is_some() {
                     DiscordDiscoveryObservation::RequestSeen
                 } else {
@@ -615,12 +657,16 @@ impl R2oVoiceSessions {
                 suspected: false,
             };
             let flow = match self.flows.entry(key) {
-                Entry::Vacant(entry) if !at_capacity => entry.insert(new_flow()),
+                Entry::Vacant(entry) if !at_capacity => {
+                    *changed = Some(key);
+                    entry.insert(new_flow())
+                }
                 Entry::Occupied(entry) => {
                     let flow = entry.into_mut();
                     // Срок состояния определяется последним пакетом, даже если
                     // очередной обход таблицы ещё не успел его удалить.
                     if expired(flow) {
+                        *changed = Some(key);
                         // При повторном использовании того же SSRC поздние ответы неразличимы.
                         let reused_ssrc = voice_ssrc.is_some() && flow.voice_ssrc == voice_ssrc;
                         let mut replacement = new_flow();
@@ -630,17 +676,16 @@ impl R2oVoiceSessions {
                         }
                         *flow = replacement;
                     } else if source == flow.client && destination == flow.server {
-                        if flow.voice_ssrc != voice_ssrc {
-                            flow.discovery_observation = DiscordDiscoveryObservation::Unavailable;
+                        if voice_ssrc.is_some()
+                            && (flow.voice_ssrc != voice_ssrc || !flow.discovery_pending)
+                        {
+                            *flow = new_flow();
+                            *changed = Some(key);
+                        } else {
+                            flow.has_followup = true;
+                            flow.unanswered_since.get_or_insert(now);
+                            flow.last_seen = now;
                         }
-                        // У активного потока сохраняем первый SSRC и отметку о
-                        // ранее отправленном подозрении.
-                        if flow.voice_ssrc.is_none() {
-                            flow.voice_ssrc = voice_ssrc;
-                        }
-                        flow.has_followup = true;
-                        flow.unanswered_since.get_or_insert(now);
-                        flow.last_seen = now;
                     } else {
                         flow.discovery_observation = DiscordDiscoveryObservation::Unavailable;
                     }
@@ -648,12 +693,28 @@ impl R2oVoiceSessions {
                 }
                 Entry::Vacant(_) => return None,
             };
-            if view.fragment & 0x3fff == 0
-                && matches!(
-                    flow.discovery_observation,
-                    DiscordDiscoveryObservation::RequestSeen
-                )
-            {
+            if source != flow.client {
+                return None;
+            }
+            if voice_ssrc.is_none() {
+                let id: [u8; 12] = payload.get(8..20)?.try_into().ok()?;
+                let ids = flow
+                    .stun_ids
+                    .get_or_insert_with(|| Box::new(std::collections::VecDeque::with_capacity(4)));
+                if !ids.contains(&id) {
+                    if ids.len() == 4 {
+                        ids.pop_front();
+                    }
+                    ids.push_back(id);
+                    *changed = Some(key);
+                }
+                // Rotate IDs for reply correlation, keep the silence clock across ICE attempts.
+                return None;
+            }
+            if matches!(
+                flow.discovery_observation,
+                DiscordDiscoveryObservation::RequestSeen
+            ) {
                 return Some(DiscordDiscoveryPacket {
                     key,
                     ssrc: voice_ssrc?,
@@ -669,7 +730,26 @@ impl R2oVoiceSessions {
             flow.has_followup = true;
             flow.unanswered_since.get_or_insert(now);
         } else if source == flow.server && destination == flow.client {
+            if payload.starts_with(&[0, 2, 0, 70]) {
+                let ssrc = flow.voice_ssrc?;
+                discord_discovery_address(payload, &ssrc)?;
+            } else if payload.get(4..8) == Some(&[0x21, 0x12, 0xa4, 0x42]) {
+                let ids = flow.stun_ids.as_mut()?;
+                if !ids.iter().any(|id| {
+                    r2o_core::stun::is_binding_response_for(payload, id)
+                        || r2o_core::stun::is_binding_error_for(payload, id)
+                }) {
+                    return None;
+                }
+                ids.clear();
+                if flow.discovery_pending {
+                    return None;
+                }
+            }
+            flow.discovery_pending = false;
             flow.unanswered_since = None;
+            flow.suspected = false;
+            flow.has_followup = false;
             if let DiscordDiscoveryObservation::RequestAccepted(deadline) =
                 &mut flow.discovery_observation
             {
@@ -1043,6 +1123,78 @@ mod tests {
             sessions
                 .observe_accepted_discovery(accepted_reply, 1)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn stun_after_discovery_does_not_report_false_silence_or_lose_the_proof() {
+        let (c, s) = ([192, 0, 2, 10], [198, 51, 100, 20]);
+        let now = Instant::now();
+        let mut sessions = R2oVoiceSessions::default();
+        let mut proofs = R2oVoiceTrialProofs::default();
+        let request = packet(c, s, 50000, 50004, &discovery_request([4; 4]));
+        let (d, _) = sessions.observe_with_trials(&request, now, &mut proofs);
+        sessions.observe_accepted_discovery(d.unwrap(), 1);
+        assert!(proofs.note_applied(&request, &trial_applied(), now));
+        let mut answer = [0; 74];
+        answer[..8].copy_from_slice(&[0, 2, 0, 70, 4, 4, 4, 4]);
+        answer[8..19].copy_from_slice(b"203.0.113.7");
+        answer[72..].copy_from_slice(&50000u16.to_be_bytes());
+        let reply = packet(s, c, 50004, 50000, &answer);
+        sessions.observe_with_trials(&reply, now, &mut proofs);
+        assert!(proofs.observe_response(&reply, now).is_some());
+        for n in 1..=4 {
+            let mut body = r2o_core::stun::binding_request([n; 12]);
+            sessions.observe_with_trials(&packet(c, s, 50000, 50004, &body), now, &mut proofs);
+            body[0] = 1;
+            sessions.observe_with_trials(&packet(s, c, 50004, 50000, &body), now, &mut proofs);
+        }
+        assert!(sessions.sweep(now + VOICE_SILENCE, true).is_empty());
+        assert_eq!(proofs.pending_proof_events(now).len(), 1);
+        assert!(
+            sessions
+                .observe_with_trials(&request, now + VOICE_SILENCE, &mut proofs)
+                .1
+        );
+        assert!(proofs.pending_proof_events(now + VOICE_SILENCE).is_empty());
+    }
+
+    #[test]
+    fn rotating_stun_and_late_discovery_have_separate_attempts() {
+        let (c, s) = ([192, 0, 2, 10], [198, 51, 100, 20]);
+        let start = Instant::now();
+        let mut sessions = R2oVoiceSessions::default();
+        let mut proofs = R2oVoiceTrialProofs::default();
+        for n in 0..10u8 {
+            let req = packet(
+                c,
+                s,
+                50000,
+                50004,
+                &r2o_core::stun::binding_request([n; 12]),
+            );
+            let (_, fresh) = sessions.observe_with_trials(
+                &req,
+                start + Duration::from_millis(n as u64 * 100),
+                &mut proofs,
+            );
+            assert!(fresh);
+        }
+        let event = sessions.sweep(start + VOICE_SILENCE, true).pop().unwrap();
+        sessions.mark_suspected(&event.key);
+        let late = start + VOICE_SILENCE;
+        let req = packet(c, s, 50000, 50004, &discovery_request([4; 4]));
+        let (d, fresh) = sessions.observe_with_trials(&req, late, &mut proofs);
+        assert!(fresh);
+        sessions.observe_accepted_discovery(d.unwrap(), 1);
+        let mut stale = [0; 74];
+        stale[..8].copy_from_slice(&[0, 2, 0, 70, 1, 1, 1, 1]);
+        stale[8..19].copy_from_slice(b"203.0.113.7");
+        stale[72..].copy_from_slice(&50000u16.to_be_bytes());
+        sessions.observe_packet(&packet(s, c, 50004, 50000, &stale), late);
+        assert_eq!(
+            sessions.sweep(late + DISCOVERY_START_SILENCE, true).len(),
+            1
         );
     }
 
@@ -2261,7 +2413,7 @@ mod tests {
     }
 
     #[test]
-    fn новый_ssrc_не_сбрасывает_защёлку_подозрения_того_же_5_tuple() {
+    fn новый_ssrc_начинает_замер_на_прежних_портах() {
         let start = Instant::now();
         let client = [192, 0, 2, 10];
         let server = [198, 51, 100, 20];
@@ -2322,10 +2474,7 @@ mod tests {
         );
 
         let reconnected = sessions.sweep(start + Duration::from_millis(8_100), true);
-        assert!(
-            reconnected.is_empty(),
-            "new SSRC does not rearm a suspected D2O 5-tuple"
-        );
+        assert_eq!(reconnected.len(), 1);
     }
 
     #[test]
