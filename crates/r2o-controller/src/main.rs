@@ -82255,12 +82255,23 @@ group_block_proven: false,
     #[test]
     fn video_neighbor_and_cdn_plan_prefer_proven_plan_over_new_binding() {
         use r2o_controller::catalog::{Binding, BoxRecord, Plan};
-        let text_a = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
+        let with_id = |text: String, id: &str| {
+            text.replacen(
+                "id 00000000000000000000000000000000",
+                &format!("id {id}"),
+                1,
+            )
+        };
+        let canonical_a = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
         let id_a =
-            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_a).unwrap();
-        let text_b = r2o_controller::r2o_fallback::plan(1, SHAPE_MODERN, 0).unwrap();
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &canonical_a)
+                .unwrap();
+        let text_a = with_id(canonical_a, &id_a);
+        let canonical_b = r2o_controller::r2o_fallback::plan(1, SHAPE_MODERN, 0).unwrap();
         let id_b =
-            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_b).unwrap();
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &canonical_b)
+                .unwrap();
+        let text_b = with_id(canonical_b, &id_b);
         let plan = |id: &str, text: &str, successes: i32| Plan {
             id: id.to_owned(),
             proto: "tls".into(),
@@ -82322,12 +82333,23 @@ group_block_proven: false,
     #[test]
     fn video_network_plan_prefers_broadly_confirmed_targets() {
         use r2o_controller::catalog::{Binding, BoxRecord, Plan};
-        let text_a = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
+        let with_id = |text: String, id: &str| {
+            text.replacen(
+                "id 00000000000000000000000000000000",
+                &format!("id {id}"),
+                1,
+            )
+        };
+        let canonical_a = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
         let id_a =
-            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_a).unwrap();
-        let text_b = r2o_controller::r2o_fallback::plan(1, SHAPE_MODERN, 0).unwrap();
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &canonical_a)
+                .unwrap();
+        let text_a = with_id(canonical_a, &id_a);
+        let canonical_b = r2o_controller::r2o_fallback::plan(1, SHAPE_MODERN, 0).unwrap();
         let id_b =
-            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_b).unwrap();
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &canonical_b)
+                .unwrap();
+        let text_b = with_id(canonical_b, &id_b);
         let plan = |id: &str, text: &str| Plan {
             id: id.to_owned(),
             proto: "tls".into(),

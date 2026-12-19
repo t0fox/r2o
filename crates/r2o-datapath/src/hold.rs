@@ -2159,7 +2159,7 @@ mod tests {
             HoldOutcome::Waiting
         );
         assert_eq!(hold.r2o_next_deadline(), Some(now + HOLD_WAIT));
-        assert_eq!(hold.timeout_ms(now, 500), 100);
+        assert_eq!(hold.timeout_ms(now, 500), HOLD_WAIT.as_millis() as i32);
 
         let mut syn2 = syn.clone();
         syn2[20..22].copy_from_slice(&50001_u16.to_be_bytes());
