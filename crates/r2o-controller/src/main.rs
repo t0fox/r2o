@@ -16846,10 +16846,8 @@ fn r2o_video_network_syn_candidate(
         bindings: u32,
         successes: i64,
         confirmed: i64,
-        prepared: PreparedCandidate,
     }
-    let mut plans: std::collections::BTreeMap<[u8; 16], Evidence> =
-        std::collections::BTreeMap::new();
+    let mut plans: std::collections::BTreeMap<String, Evidence> = std::collections::BTreeMap::new();
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
@@ -16865,25 +16863,23 @@ fn r2o_video_network_syn_candidate(
             {
                 continue;
             }
-            let Some(plan) = box_record.plans.iter().find(|plan| {
+            if !box_record.plans.iter().any(|plan| {
                 plan.enabled
                     && plan.id == binding.plan_id
                     && plan.proto == "tls"
                     && plan.text.len() < 4096
-            }) else {
+            }) {
                 continue;
-            };
-            let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(SHAPE_MODERN)) else {
-                continue;
-            };
-            let entry = plans.entry(prepared.plan_id).or_insert_with(|| Evidence {
-                targets: std::collections::BTreeSet::new(),
-                strong_targets: std::collections::BTreeSet::new(),
-                bindings: 0,
-                successes: 0,
-                confirmed: 0,
-                prepared,
-            });
+            }
+            let entry = plans
+                .entry(binding.plan_id.clone())
+                .or_insert_with(|| Evidence {
+                    targets: std::collections::BTreeSet::new(),
+                    strong_targets: std::collections::BTreeSet::new(),
+                    bindings: 0,
+                    successes: 0,
+                    confirmed: 0,
+                });
             entry.bindings += 1;
             entry.successes += i64::from(binding.successes.max(0));
             entry.confirmed = entry.confirmed.max(binding.confirmed);
@@ -16894,9 +16890,9 @@ fn r2o_video_network_syn_candidate(
             entry.targets.insert(target);
         }
     }
-    plans
-        .into_values()
-        .max_by_key(|entry| {
+    let plan_id = plans
+        .into_iter()
+        .max_by_key(|(_, entry)| {
             (
                 entry.strong_targets.len(),
                 entry.targets.len(),
@@ -16904,8 +16900,43 @@ fn r2o_video_network_syn_candidate(
                 entry.successes,
                 entry.confirmed,
             )
-        })
-        .map(|entry| entry.prepared)
+        })?
+        .0;
+    // Один и тот же план подтверждается на нескольких узлах и в нескольких
+    // коробках. Компилируем его один раз и переиспользуем между SYN, чтобы
+    // установка пробы не опаздывала к первому ClientHello.
+    static PREPARED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, PreparedCandidate>>,
+    > = std::sync::OnceLock::new();
+    let prepared =
+        PREPARED.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    if let Some(candidate) = prepared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&plan_id)
+        .cloned()
+    {
+        return Some(candidate);
+    }
+    for box_record in &catalog.boxes {
+        let Some(plan) = box_record.plans.iter().find(|plan| {
+            plan.enabled && plan.id == plan_id && plan.proto == "tls" && plan.text.len() < 4096
+        }) else {
+            continue;
+        };
+        let Ok(candidate) = PreparedCandidate::prepare(&plan.text, Some(SHAPE_MODERN)) else {
+            continue;
+        };
+        let mut cache = prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(plan_id, candidate.clone());
+        return Some(candidate);
+    }
+    None
 }
 
 /// Подтверждённый план медиаузла `*.discord.media` для первого SYN: до
