@@ -16711,7 +16711,7 @@ fn r2o_video_neighbor_syn_candidate(
         return None;
     }
     let (network, prefix) = r2o_endpoint_network(server.ip());
-    let mut best: Option<((i32, i32, i64), PreparedCandidate)> = None;
+    let mut best: Option<((i32, i32, i32, i64), PreparedCandidate)> = None;
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
@@ -16743,7 +16743,12 @@ fn r2o_video_neighbor_syn_candidate(
             let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(SHAPE_MODERN)) else {
                 continue;
             };
-            let score = (binding.level, binding.successes, binding.confirmed);
+            let score = (
+                binding.level,
+                binding.successes,
+                plan.successes,
+                binding.confirmed,
+            );
             if best.as_ref().is_none_or(|(current, _)| score > *current) {
                 best = Some((score, prepared));
             }
@@ -16765,7 +16770,7 @@ fn r2o_video_cdn_syn_candidate(
     let target_shape = control::r2o_link_shape_tcp_base(target.shape);
     let target_profile = target.tcp_profile();
     let (network, prefix) = r2o_endpoint_network(r2o_endpoint_ip(&target.endpoint)?);
-    let mut best: Option<((u8, u8, u8, i32, i64), PreparedCandidate)> = None;
+    let mut best: Option<((u8, u8, u8, i32, i32, i64), PreparedCandidate)> = None;
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
@@ -16816,6 +16821,7 @@ fn r2o_video_cdn_syn_candidate(
                 u8::from(binding_cluster == target_cluster),
                 binding.level as u8,
                 binding.successes,
+                plan.successes,
                 binding.confirmed,
             );
             if best.as_ref().is_none_or(|(current, _)| score > *current) {
@@ -82243,6 +82249,73 @@ group_block_proven: false,
             super::r2o_video_neighbor_syn_candidate(&replay, "74.125.110.166:443".parse().unwrap())
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_neighbor_and_cdn_plan_prefer_proven_plan_over_new_binding() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
+        let text_a = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
+        let id_a =
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_a).unwrap();
+        let text_b = r2o_controller::r2o_fallback::plan(1, SHAPE_MODERN, 0).unwrap();
+        let id_b =
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_b).unwrap();
+        let plan = |id: &str, text: &str, successes: i32| Plan {
+            id: id.to_owned(),
+            proto: "tls".into(),
+            text: text.to_owned(),
+            added: 1,
+            successes,
+            enabled: true,
+        };
+        let binding = |plan_id: &str, confirmed: i64| Binding {
+            kind: "name".into(),
+            target: "rr1---sn-5go7yner.c.youtube.com".into(),
+            plan_id: plan_id.into(),
+            level: 2,
+            confirmed,
+            successes: 1,
+            enabled: true,
+            endpoint: "74.125.110.166:443".into(),
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+            verified_by: 1,
+            ..Binding::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![plan(&id_a, &text_a, 6), plan(&id_b, &text_b, 2)],
+                bindings: vec![binding(&id_a, 10), binding(&id_b, 20)],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let pick_id = |candidate: super::PreparedCandidate| {
+            candidate
+                .plan_id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let neighbor = super::r2o_video_neighbor_syn_candidate(
+            &catalog,
+            "74.125.110.166:443".parse().unwrap(),
+        )
+        .expect("neighbor plan");
+        assert_eq!(pick_id(neighbor), id_a);
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "r1---sn-5go7yner.googlevideo.com".into(),
+            endpoint: "74.125.110.166:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let cdn = super::r2o_video_cdn_syn_candidate(&catalog, &target).expect("cdn plan");
+        assert_eq!(pick_id(cdn), id_a);
     }
 
     #[cfg(unix)]

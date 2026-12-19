@@ -528,8 +528,16 @@ fn collect_own_plans(
                 (binding_shape == want || Some(binding_shape) == cross)
                     && binding.ech_origin.is_empty()
             };
+            // Для узла видеосети достаточно подтверждения уровня 2 по тому же
+            // кластеру (например, c.youtube.com на том же адресе): поиск
+            // должен иметь шанс проверить уже известный рабочий план, когда
+            // временная SYN-проба на новом имени не сработала.
+            let video_cluster_binding =
+                cluster.is_some_and(|label| cdn_node_cluster(&binding.target) == Some(label));
+            let level_matches = binding.level >= 3
+                || (binding.level == 2 && video_cluster_binding && binding.verified_by != 6);
             if !binding.enabled
-                || binding.level < 3
+                || !level_matches
                 || binding.recheck_since.is_some()
                 || transport != target_transport
                 || family != target.family
@@ -3367,6 +3375,64 @@ mod tests {
         }
         event.key[17..33].fill(0);
         assert!(DiscoveryTarget::from_event(&event).is_none());
+    }
+
+    #[test]
+    fn video_cluster_level2_binding_enters_own_first_for_same_cluster() {
+        let target = DiscoveryTarget {
+            host: "rr2---sn-5go7yner.googlevideo.com".into(),
+            endpoint: "74.125.110.167:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let binding = Binding {
+            kind: "name".into(),
+            target: "rr1---sn-5go7yner.c.youtube.com".into(),
+            plan_id: "00000000000000000000000000000001".into(),
+            level: 2,
+            confirmed: 1,
+            successes: 1,
+            enabled: true,
+            endpoint: "74.125.110.166:443".into(),
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+            verified_by: 1,
+            ..Binding::default()
+        };
+        let mut catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![Plan {
+                    id: "00000000000000000000000000000001".into(),
+                    proto: "tls".into(),
+                    text: "r2o-plan 1 5\nid 00000000000000000000000000000001\nproto tcp tls\nsplit payload_start +1\n".into(),
+                    added: 1,
+                    successes: 1,
+                    enabled: true,
+                }],
+                bindings: vec![binding.clone()],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        assert_eq!(
+            own_first_plans(&catalog, &target, false, None, &[], &[]).len(),
+            1
+        );
+        let mut replay = catalog.clone();
+        replay.boxes[0].bindings[0].verified_by = 6;
+        assert!(own_first_plans(&replay, &target, false, None, &[], &[]).is_empty());
+        let mut other = target.clone();
+        other.host = "rr2---sn-other1234.googlevideo.com".into();
+        assert!(own_first_plans(&catalog, &other, false, None, &[], &[]).is_empty());
+        catalog.boxes[0].bindings[0].level = 3;
+        assert_eq!(
+            own_first_plans(&catalog, &other, false, None, &[], &[]).len(),
+            1
+        );
     }
 
     #[test]
