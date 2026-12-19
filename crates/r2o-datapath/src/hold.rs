@@ -625,7 +625,11 @@ impl HoldTable {
                 controller_probe,
             );
             if let Some(index) = anchor_index {
-                self.syns[index].attempted = true;
+                // Фрагментированное приветствие (запись TLS длиннее
+                // сегмента) без SYN-якоря (SYN удержал ранний preflight):
+                // не помечаем попытку, чтобы ниже собралось составное
+                // приветствие, а не отклонялся первый обрезанный сегмент.
+                self.syns[index].attempted = !(allow_tls && incomplete_tls_head(payload));
             }
         }
         let Some(anchor_index) = anchor_index else {
