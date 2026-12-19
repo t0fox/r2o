@@ -40305,7 +40305,16 @@ impl ControlClient {
         let video_neighbor_candidate = (google || r2o_ru_ip(server.ip()))
             .then(|| r2o_video_neighbor_syn_candidate(catalog, server))
             .flatten();
-        let ru_video_bypass = r2o_ru_ip(server.ip()) && video_neighbor_candidate.is_some();
+        let video_cdn_candidate = cached_target
+            .as_ref()
+            .filter(|target| r2o_cdn_node_cluster(&target.host).is_some())
+            .and_then(|target| r2o_video_cdn_syn_candidate(catalog, target));
+        let video_network_candidate =
+            (google && video_neighbor_candidate.is_none() && video_cdn_candidate.is_none())
+                .then(|| r2o_video_network_syn_candidate(catalog, server))
+                .flatten();
+        let ru_video_bypass = r2o_ru_ip(server.ip())
+            && (video_neighbor_candidate.is_some() || video_network_candidate.is_some());
         let cdn_node_target = cached_target
             .as_ref()
             .is_some_and(|target| r2o_cdn_node_cluster(&target.host).is_some());
@@ -40360,14 +40369,6 @@ impl ControlClient {
             return false;
         }
         let host = server.to_string();
-        let video_cdn_candidate = cached_target
-            .as_ref()
-            .filter(|target| r2o_cdn_node_cluster(&target.host).is_some())
-            .and_then(|target| r2o_video_cdn_syn_candidate(catalog, target));
-        let video_network_candidate =
-            (google && video_neighbor_candidate.is_none() && video_cdn_candidate.is_none())
-                .then(|| r2o_video_network_syn_candidate(catalog, server))
-                .flatten();
         let exact_candidate = (!google)
             .then(|| {
                 cached_target
