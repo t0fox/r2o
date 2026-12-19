@@ -3096,7 +3096,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_and_revision_change_fail_open_all_held_ids() {
+    fn timeout_and_revision_change_keep_tls_hold_until_deadline() {
         let now = Instant::now();
         let mut hold = HoldTable::default();
         let _ = hold.feed(1, &tcp_packet(1000, 0x02, &[]), now, 0, true, false);
@@ -3113,15 +3113,55 @@ mod tests {
             hold.feed(4, &second, now, 4, true, false).outcome,
             HoldOutcome::Waiting
         );
+        // Смена ревизии таблицы планов не должна выбрасывать начатую сборку
+        // TLS-приветствия: она дождётся либо продолжения, либо своего дедлайна.
         assert!(
             hold.flush(now + Duration::from_millis(1), 5, false)
-                .contains(&4)
+                .is_empty()
         );
+        assert!(hold.flush(now + HOLD_WAIT, 5, false).contains(&4));
         let stats = hold.r2o_hold_stats();
         assert_eq!(stats.started, 2);
         assert_eq!(stats.released, 2);
-        assert_eq!(stats.timed_out, 1);
-        assert_eq!(stats.timed_out_packets, 1);
+        assert_eq!(stats.timed_out, 2);
+        assert_eq!(stats.timed_out_packets, 2);
+        assert_eq!(stats.plan_changed, 0);
+        assert_eq!(stats.pending, 0);
+    }
+
+    #[test]
+    fn http_hold_revision_change_fails_open_before_deadline() {
+        let now = Instant::now();
+        let mut hold = HoldTable::default();
+        let options = HoldOptions {
+            allow_http: true,
+            ..HoldOptions::default()
+        };
+        assert_eq!(
+            hold.feed_observing(1, &http_packet(1000, 0x02, &[]), now, options)
+                .outcome,
+            HoldOutcome::Pass
+        );
+        let first = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        assert_eq!(
+            hold.feed_observing(2, &http_packet(1001, 0x18, first), now, options)
+                .outcome,
+            HoldOutcome::Pass
+        );
+        let request = b"GET /after HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let sequence = 1001 + first.len() as u32;
+        assert_eq!(
+            hold.feed_observing(
+                3,
+                &http_packet(sequence, 0x18, &request[..19]),
+                now,
+                options,
+            )
+            .outcome,
+            HoldOutcome::Waiting
+        );
+        assert_eq!(hold.flush(now + Duration::from_millis(1), 1, false), [3]);
+        let stats = hold.r2o_hold_stats();
         assert_eq!(stats.plan_changed, 1);
         assert_eq!(stats.pending, 0);
     }
