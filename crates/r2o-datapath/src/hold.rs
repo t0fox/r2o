@@ -938,7 +938,7 @@ impl HoldTable {
         let slot = &self.slots[index];
         let slot_full = slot.packets.len() >= HOLD_PACKETS;
         let mismatched = slot.generation != anchor.generation
-            || slot.revision != revision
+            || (slot.kind == HoldKind::Http && slot.revision != revision)
             || slot.client != source
             || slot.acknowledgment != tcp.acknowledgment
             || tcp.flags & !0x18 != 0
@@ -1150,7 +1150,7 @@ impl HoldTable {
                     slot.revision,
                 )
             };
-            if all || now >= deadline || revision != slot_revision {
+            if all || now >= deadline || (kind == HoldKind::Http && revision != slot_revision) {
                 let pending_packets = self.slots[index].packets.len();
                 if all {
                     self.stats.dropped_all = self.stats.dropped_all.saturating_add(1);
