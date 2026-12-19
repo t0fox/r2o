@@ -3838,19 +3838,19 @@ mod app {
                                 ),
                         };
                         // Первый QUIC Initial к Google нельзя отдавать без
-                        // прогрева: без «безобидной датаграммы» перед ним
-                        // цензор запоминает SNI и молча роняет рукопожатие,
-                        // и последующие повторы уже не проходят. План
-                        // прогрева применяется сразу к первому Initial, не
-                        // дожидаясь ответа контроллера.
+                        // прогрева, а к узлам видеосети и кэшам ТТК
+                        // (188.43.x.x) QUIC не помогает: узел молчит или
+                        // режет поток, и плеер секундами ждёт отката на TCP.
+                        // Видео-QUIC сразу закрываем, чтобы клиент перешёл
+                        // на TCP, где обход и сборка ClientHello работают.
                         if selected.is_none()
                             && !controller_probe
                             && !quic_deny_skip
                             && packet_mode == RuntimeMode::Apply
                             && packet_view.as_ref().is_some_and(|view| view.protocol == 17)
-                            && let Some(payload) = packet_view
-                                .as_ref()
-                                .and_then(|view| view.udp_payload_range(bytes))
+                            && let Some(view) = packet_view.as_ref()
+                            && let Some(payload) = view
+                                .udp_payload_range(bytes)
                                 .and_then(|range| bytes.get(range))
                             && r2o_core::quic::r2o_quic_is_initial(payload)
                         {
@@ -3860,7 +3860,11 @@ mod app {
                                 .filter(|host| !host.is_empty())
                                 .map(<[u8]>::to_vec)
                                 .or_else(|| r2o_core::quic::initial_client_hello_sni(payload));
-                            if host.as_deref().is_some_and(r2o_quic_clearance_google_name) {
+                            let deny_video_quic =
+                                host.as_deref().is_some_and(r2o_quic_video_deny_name);
+                            if deny_video_quic || r2o_quic_ttk_cache_ip(view.dst.as_ip_addr()) {
+                                selected = Some(r2o_quic_ttk_deny_plan());
+                            } else if host.as_deref().is_some_and(r2o_quic_clearance_google_name) {
                                 selected = Some(r2o_quic_clearance_plan());
                             }
                         }
@@ -6305,6 +6309,42 @@ mod app {
             let (_, plan) = compiled.into_parts();
             r2o_datapath::engine::validate_runtime_plan(&plan)
                 .expect("встроенный план QUIC-прогрева должен быть допустим исполнителем");
+            plan
+        })
+    }
+
+    fn r2o_quic_video_deny_name(host: &[u8]) -> bool {
+        let Ok(host) = std::str::from_utf8(host) else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "googlevideo.com"
+            || host.ends_with(".googlevideo.com")
+            || host.ends_with(".c.youtube.com")
+    }
+
+    fn r2o_quic_ttk_cache_ip(ip: std::net::IpAddr) -> bool {
+        let std::net::IpAddr::V4(v4) = ip else {
+            return false;
+        };
+        let octets = v4.octets();
+        octets[0] == 188
+            && octets[1] == 43
+            && (octets[2] == 61
+                || (64..=69).contains(&octets[2])
+                || octets[2] == 87
+                || (126..=127).contains(&octets[2]))
+    }
+
+    fn r2o_quic_ttk_deny_plan() -> &'static Plan {
+        static PLAN: std::sync::OnceLock<Plan> = std::sync::OnceLock::new();
+        PLAN.get_or_init(|| {
+            const TEXT: &str = "r2o-plan 1 11\nid 00000000000000000000000000000002\nproto udp quic\nquicdeny 1\norder forward\n";
+            let compiled = r2o_core::plan_text::compile_plan(TEXT)
+                .expect("встроенный запрет QUIC для кэшей ТТК должен компилироваться");
+            let (_, plan) = compiled.into_parts();
+            r2o_datapath::engine::validate_runtime_plan(&plan)
+                .expect("встроенный запрет QUIC для кэшей ТТК должен быть допустим исполнителем");
             plan
         })
     }
