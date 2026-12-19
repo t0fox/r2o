@@ -2995,23 +2995,7 @@ fn decide_tcp(
         Err(error) if plan.tcp_order.is_some() && error.kind() == "mixed-input" => {
             return PacketDecision::FlowUnfit { plan_id: plan.id };
         }
-        Err(error) => {
-            eprintln!(
-                "DECIDE_TCP plan={} err_kind={} err={} len={} head={:02x?} sni_off={} sni_len={} tls13={}",
-                plan.id
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
-                error.kind(),
-                error,
-                input.payload.len(),
-                &input.payload[..input.payload.len().min(24)],
-                input.sni_off,
-                input.sni_len,
-                input.is_tls13,
-            );
-            return PacketDecision::Refused { plan_id: plan.id };
-        }
+        Err(_) => return PacketDecision::Refused { plan_id: plan.id },
     };
     if plan.tcp_order.is_some()
         && view.family == 4

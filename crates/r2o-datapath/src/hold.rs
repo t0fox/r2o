@@ -10,10 +10,10 @@ use r2o_core::packet::{PacketView, TcpSegmentView};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub const HOLD_SLOTS: usize = 16;
+pub const HOLD_SLOTS: usize = 64;
 pub const HOLD_PACKETS: usize = 8;
 pub const HOLD_PACKET_BYTES: usize = 1600;
-pub const HOLD_WAIT: Duration = Duration::from_millis(100);
+pub const HOLD_WAIT: Duration = Duration::from_millis(400);
 const HOLD_EARLY_WINDOW: u32 = 16_384;
 const SYN_TRACK_CAPACITY: usize = 1024;
 const SYN_TRACK_TTL: Duration = Duration::from_secs(120);

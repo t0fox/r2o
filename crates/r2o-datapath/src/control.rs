@@ -1358,6 +1358,11 @@ impl NamePlans {
                 && key.shape != SHAPE_HTTP
                 && !key.host.starts_with('@')
                 && entry.plan.stream_input()
+        }) || self.probes.iter().any(|(key, probe)| {
+            key.name.family == family
+                && key.name.shape != SHAPE_HTTP
+                && !key.name.host.starts_with('@')
+                && probe.plan.stream_input()
         }) || self.suffix_plans.iter().any(|(key, entry)| {
             key.transport == 6 && key.family == family && entry.plan.stream_input()
         }) || self.addr_plans.iter().any(|(key, entry)| {
