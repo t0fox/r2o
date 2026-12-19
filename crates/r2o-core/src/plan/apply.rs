@@ -982,10 +982,13 @@ fn validate_tls_input(input: &PacketInput<'_>) -> Result<(), ApplyError> {
     let handshake_len =
         (usize::from(bytes[6]) << 16) | (usize::from(bytes[7]) << 8) | usize::from(bytes[8]);
     let handshake_total = 9 + handshake_len;
-    if record_total != handshake_total || n > record_total {
+    // В одном TCP-сегменте после ClientHello может идти следующий TLS-пакет
+    // (например, 0-RTT early data при возобновлении сессии). Проверяем длины
+    // самого приветствия, а хвост оставляем в последней посылке payload.
+    if record_total != handshake_total {
         return Err(ApplyError::new(
             "tls-length",
-            "приветствие негодно: длины записи и рукопожатия не сходятся или пришло больше объявленного",
+            "приветствие негодно: длины записи и рукопожатия не сходятся",
         ));
     }
     Ok(())

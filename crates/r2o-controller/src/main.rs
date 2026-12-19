@@ -34121,6 +34121,7 @@ impl ControlClient {
         let mut quic_hello_names =
             HashMap::<[u8; r2o_core::control::KEY_LEN], (Option<String>, std::time::Instant)>::new(
             );
+        let mut quic_clearance_installed = std::collections::HashSet::<(String, u8)>::new();
         let mut ru_revision = 0;
         let mut tcp_hello_names = R2oTcpHelloCache::default();
         let mut next_shape_prune = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -39272,6 +39273,77 @@ impl ControlClient {
                     // (reuse 10 мин); обрывок с известным именем — в
                     // quic_multi, чтобы разрез CRYPTO не ставился клиенту.
                     let family = hello.key[0];
+                    // Быстрый прогрев QUIC для видеосети: без «безобидной
+                    // датаграммы» перед Initial цензор молчит, и приложение
+                    // ждёт несколько секунд вместо рукопожатия. План уже
+                    // подтверждён на других узлах и ставится сразу по имени
+                    // из первого Initial; повтор Initial получит его без
+                    // ожидания подозрения и полного перебора.
+                    if discovery.is_some()
+                        && let Some(name) = hello
+                            .host
+                            .as_deref()
+                            .and_then(|host| std::str::from_utf8(host).ok())
+                            .filter(|name| r2o_cdn_node_cluster(name).is_some())
+                        && quic_hello_server(&hello.key).is_some_and(|server| server.port() == 443)
+                    {
+                        let catalog_has_plan =
+                            discovery.as_ref().is_some_and(|(_, catalog, _, _)| {
+                                catalog.boxes.iter().any(|record| {
+                                    record.bindings.iter().any(|binding| {
+                                        binding.enabled
+                                            && binding.kind == "name"
+                                            && binding.target == name
+                                            && binding.transport == 17
+                                            && binding.family == family
+                                            && binding.shape == SHAPE_QUIC
+                                            && record.plans.iter().any(|plan| {
+                                                plan.enabled && plan.id == binding.plan_id
+                                            })
+                                    })
+                                })
+                            });
+                        let key = (name.to_owned(), family);
+                        if !catalog_has_plan && quic_clearance_installed.insert(key.clone()) {
+                            let installed = (|| -> Result<(), Box<dyn Error>> {
+                                let plan_id = random_id()?;
+                                let plan_id_hex = plan_id
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect::<String>();
+                                let plan_text = r2o_controller::quic_replay::r2o_quic_plan_text_from_state(
+                                    &r2o_controller::quic_replay::R2oQuicPlanState {
+                                        kind: Some(
+                                            r2o_controller::quic_replay::R2oQuicCandidateKind::Clearance,
+                                        ),
+                                        directives: "payload 1 00000000000000000000000000000000\nfake payload=1 poison=0 repeats=1 gap_us=0 place=before\n",
+                                        plan_id: Some(&plan_id_hex),
+                                        udplen: 0,
+                                        junk: false,
+                                        non_original: false,
+                                        frag_survives: true,
+                                    },
+                                )
+                                .map_err(|error| error.to_string())?;
+                                let compiled = compile_plan(&plan_text)?;
+                                let wire_records = r2o_compiled_plan_for_wire(compiled)?;
+                                let command =
+                                    encode_set_name(name, SHAPE_QUIC, family, &wire_records)?;
+                                self.send_command(&command, control::COMMAND_SET_NAME)
+                            })();
+                            match installed {
+                                Ok(()) => println!(
+                                    "QUIC {name}: установлен быстрый прогрев Initial для видеосети"
+                                ),
+                                Err(error) => {
+                                    quic_clearance_installed.remove(&key);
+                                    eprintln!(
+                                        "QUIC {name}: быстрый прогрев Initial не установлен: {error}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let client_name = r2o_quic_snapshot_client_name(snapshot);
                     match client_name {
                         Some(name) => {
