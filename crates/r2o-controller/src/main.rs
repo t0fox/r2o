@@ -16826,6 +16826,88 @@ fn r2o_video_cdn_syn_candidate(
     best.map(|(_, prepared)| prepared)
 }
 
+/// Лучший план, уже подтверждённый на узлах видеосети, для первого SYN к
+/// адресу Google, когда ни точной привязки, ни подтверждённого соседа по /24
+/// ещё нет. Новый узел GGC обычно обслуживается тем же классом плана, что и
+/// остальные узлы видеосети, поэтому совокупный опыт каталога позволяет
+/// поставить рабочий кандидат до ClientHello и не запускать долгий перебор.
+#[cfg(unix)]
+fn r2o_video_network_syn_candidate(
+    catalog: &Catalog,
+    server: std::net::SocketAddr,
+) -> Option<PreparedCandidate> {
+    if server.port() != 443 {
+        return None;
+    }
+    let family = if server.is_ipv4() { 4 } else { 6 };
+    struct Evidence {
+        targets: std::collections::BTreeSet<String>,
+        strong_targets: std::collections::BTreeSet<String>,
+        bindings: u32,
+        successes: i64,
+        confirmed: i64,
+        prepared: PreparedCandidate,
+    }
+    let mut plans: std::collections::BTreeMap<[u8; 16], Evidence> =
+        std::collections::BTreeMap::new();
+    for box_record in &catalog.boxes {
+        for binding in &box_record.bindings {
+            if !binding.enabled
+                || binding.kind != "name"
+                || binding.recheck_since.is_some()
+                || !binding.ech_origin.is_empty()
+                || binding.transport != 6
+                || binding.family != family
+                || (binding.port != 0 && binding.port != 443)
+                || r2o_cdn_node_cluster(&binding.target).is_none()
+                || !(binding.level >= 3
+                    || binding.level == 2 && binding.verified_by != R2O_VERBY_REPLAY_HANDSHAKE)
+            {
+                continue;
+            }
+            let Some(plan) = box_record.plans.iter().find(|plan| {
+                plan.enabled
+                    && plan.id == binding.plan_id
+                    && plan.proto == "tls"
+                    && plan.text.len() < 4096
+            }) else {
+                continue;
+            };
+            let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(SHAPE_MODERN)) else {
+                continue;
+            };
+            let entry = plans.entry(prepared.plan_id).or_insert_with(|| Evidence {
+                targets: std::collections::BTreeSet::new(),
+                strong_targets: std::collections::BTreeSet::new(),
+                bindings: 0,
+                successes: 0,
+                confirmed: 0,
+                prepared,
+            });
+            entry.bindings += 1;
+            entry.successes += i64::from(binding.successes.max(0));
+            entry.confirmed = entry.confirmed.max(binding.confirmed);
+            let target = binding.target.to_ascii_lowercase();
+            if binding.level >= 3 {
+                entry.strong_targets.insert(target.clone());
+            }
+            entry.targets.insert(target);
+        }
+    }
+    plans
+        .into_values()
+        .max_by_key(|entry| {
+            (
+                entry.strong_targets.len(),
+                entry.targets.len(),
+                entry.bindings,
+                entry.successes,
+                entry.confirmed,
+            )
+        })
+        .map(|entry| entry.prepared)
+}
+
 /// Подтверждённый план медиаузла `*.discord.media` для первого SYN: до
 /// ClientHello имя ещё неизвестно, но каталог уже содержит медиаплан того же
 /// суффикса после открытия голосового WebSocket. Подходит и для 443, если
@@ -40251,6 +40333,10 @@ impl ControlClient {
             .as_ref()
             .filter(|target| r2o_cdn_node_cluster(&target.host).is_some())
             .and_then(|target| r2o_video_cdn_syn_candidate(catalog, target));
+        let video_network_candidate =
+            (google && video_neighbor_candidate.is_none() && video_cdn_candidate.is_none())
+                .then(|| r2o_video_network_syn_candidate(catalog, server))
+                .flatten();
         let exact_candidate = (!google)
             .then(|| {
                 cached_target
@@ -40289,7 +40375,11 @@ impl ControlClient {
             (!exact_selected && sibling_candidate.is_none() && group_candidate.is_none())
                 .then(|| r2o_rtc_media_syn_candidate(catalog, event.key[0], server.port()))
                 .flatten()
-                .filter(|_| video_neighbor_candidate.is_none() && video_cdn_candidate.is_none());
+                .filter(|_| {
+                    video_neighbor_candidate.is_none()
+                        && video_cdn_candidate.is_none()
+                        && video_network_candidate.is_none()
+                });
         let group_host = cached_target.as_ref().map(|target| {
             format!(
                 "{}|{}|{}|{}",
@@ -40348,18 +40438,25 @@ impl ControlClient {
         let sibling_selected = index == R2O_SYN_SIBLING_CANDIDATE && sibling_candidate.is_some();
         let video_neighbor_selected = index == 0 && video_neighbor_candidate.is_some();
         let video_cdn_selected = index == 0 && video_cdn_candidate.is_some();
+        let video_network_selected = index == 0
+            && !video_cdn_selected
+            && !video_neighbor_selected
+            && rtc_media_candidate.is_none()
+            && video_network_candidate.is_some();
         if exact_selected && let Some(slot) = candidates.get_mut(0) {
             *slot = exact_candidate;
         } else if index == 0
             && let Some(slot) = candidates.get_mut(0)
         {
-            if video_cdn_selected && let Some(candidate) = video_cdn_candidate {
-                *slot = Some(candidate);
-            } else if let Some(candidate) = video_neighbor_candidate {
-                *slot = Some(candidate);
-            } else if let Some(candidate) = rtc_media_candidate {
-                *slot = Some(candidate);
-            }
+            *slot = if video_cdn_selected {
+                video_cdn_candidate
+            } else if video_neighbor_selected {
+                video_neighbor_candidate
+            } else if video_network_selected {
+                video_network_candidate
+            } else {
+                rtc_media_candidate
+            };
         }
         if let Some(slot) = candidates.get_mut(R2O_SYN_SIBLING_CANDIDATE) {
             *slot = sibling_candidate;
@@ -40407,7 +40504,7 @@ impl ControlClient {
         // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
         let ack = receiver.try_recv();
         println!(
-            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} video_neighbor={video_neighbor_selected} video_cdn={video_cdn_selected} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} video_neighbor={video_neighbor_selected} video_cdn={video_cdn_selected} video_network={video_network_selected} ack={ack:?}",
             client.port()
         );
         if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {
@@ -82039,6 +82136,110 @@ group_block_proven: false,
         );
         assert!(
             super::r2o_video_neighbor_syn_candidate(&replay, "74.125.110.166:443".parse().unwrap())
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_network_plan_prefers_broadly_confirmed_targets() {
+        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
+        let text_a = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
+        let id_a =
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_a).unwrap();
+        let text_b = r2o_controller::r2o_fallback::plan(1, SHAPE_MODERN, 0).unwrap();
+        let id_b =
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text_b).unwrap();
+        let plan = |id: &str, text: &str| Plan {
+            id: id.to_owned(),
+            proto: "tls".into(),
+            text: text.to_owned(),
+            added: 1,
+            successes: 3,
+            enabled: true,
+        };
+        let binding = |target: &str, endpoint: &str, plan_id: &str, level: i32| Binding {
+            kind: "name".into(),
+            target: target.into(),
+            plan_id: plan_id.into(),
+            level,
+            confirmed: 10,
+            successes: 1,
+            enabled: true,
+            endpoint: endpoint.into(),
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+            verified_by: 1,
+            ..Binding::default()
+        };
+        let bindings = vec![
+            binding(
+                "rr1---sn-aaaaaaa1.googlevideo.com",
+                "198.51.100.11:443",
+                &id_a,
+                2,
+            ),
+            binding(
+                "rr2---sn-aaaaaaa2.googlevideo.com",
+                "198.51.100.12:443",
+                &id_a,
+                3,
+            ),
+            binding(
+                "rr1---sn-bbbbbbb1.googlevideo.com",
+                "198.51.100.21:443",
+                &id_b,
+                2,
+            ),
+            binding(
+                "rr2---sn-bbbbbbb2.googlevideo.com",
+                "198.51.100.22:443",
+                &id_b,
+                2,
+            ),
+            binding(
+                "rr3---sn-bbbbbbb3.googlevideo.com",
+                "198.51.100.23:443",
+                &id_b,
+                2,
+            ),
+            binding("www.youtube.com", "198.51.100.30:443", &id_b, 3),
+        ];
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![plan(&id_a, &text_a), plan(&id_b, &text_b)],
+                bindings,
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let picked =
+            super::r2o_video_network_syn_candidate(&catalog, "203.0.113.10:443".parse().unwrap())
+                .expect("video network plan");
+        let picked_id = picked
+            .plan_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(picked_id, id_a);
+        assert!(
+            super::r2o_video_network_syn_candidate(&catalog, "203.0.113.10:8443".parse().unwrap())
+                .is_none()
+        );
+        let non_video = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![plan(&id_b, &text_b)],
+                bindings: vec![binding("www.youtube.com", "198.51.100.30:443", &id_b, 3)],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        assert!(
+            super::r2o_video_network_syn_candidate(&non_video, "203.0.113.10:443".parse().unwrap())
                 .is_none()
         );
     }
