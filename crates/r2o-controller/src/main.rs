@@ -40469,10 +40469,11 @@ impl ControlClient {
         let group_selected = index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_some();
         let sibling_selected = index == R2O_SYN_SIBLING_CANDIDATE && sibling_candidate.is_some();
         let video_neighbor_selected = index == 0 && video_neighbor_candidate.is_some();
-        let video_cdn_selected = index == 0 && video_cdn_candidate.is_some();
+        let video_cdn_selected =
+            index == 0 && !video_neighbor_selected && video_cdn_candidate.is_some();
         let video_network_selected = index == 0
-            && !video_cdn_selected
             && !video_neighbor_selected
+            && !video_cdn_selected
             && rtc_media_candidate.is_none()
             && video_network_candidate.is_some();
         if exact_selected && let Some(slot) = candidates.get_mut(0) {
@@ -40480,10 +40481,10 @@ impl ControlClient {
         } else if index == 0
             && let Some(slot) = candidates.get_mut(0)
         {
-            *slot = if video_cdn_selected {
-                video_cdn_candidate
-            } else if video_neighbor_selected {
+            *slot = if video_neighbor_selected {
                 video_neighbor_candidate
+            } else if video_cdn_selected {
+                video_cdn_candidate
             } else if video_network_selected {
                 video_network_candidate
             } else {
