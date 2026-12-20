@@ -285,7 +285,7 @@ pub fn madvise_json(stats: &MadviseStats) -> Value {
     })
 }
 
-const EVENT_CAPACITY: usize = 64;
+const EVENT_CAPACITY: usize = 128;
 const LIMIT_CAPACITY: usize = 32;
 const SAMPLE_CAPACITY: usize = 120;
 const MEMORY_HISTORY_CAPACITY: usize = 1440;
@@ -724,7 +724,9 @@ struct VoiceAdmissionSample {
     reason: VoiceAdmissionRejection,
 }
 
-const EVENT_BYTES: usize = 80 * 1024;
+// Один журнал на семейство. При средней записи до 1280 байт в него
+// помещаются все 128 событий. Память выделяется по мере поступления.
+const EVENT_BYTES: usize = 160 * 1024;
 const EVENT_LIMIT: usize = 16 * 1024;
 
 #[derive(serde::Serialize)]
@@ -1154,6 +1156,7 @@ impl Recorder {
                 },
                 "limit":limit_event_json(at,mono_ms,&counts),
                 "limit_thresholds":crate::r2o_resource_limit::limiter_thresholds(),
+                "event_capacity":EVENT_CAPACITY,
                 "events_overwritten":self.event_total.saturating_sub(self.events.len() as u64),
                 "client_http":self.client_http,
             });
@@ -2540,19 +2543,22 @@ mod tests {
             let mut r = Recorder::new(std::env::temp_dir(), std::env::temp_dir());
             r.enabled = true;
             r.record(json!({"terminal":true,"outcome":"application-refused","id":9}));
-            for id in 10..120 {
+            let last_id = 10 + EVENT_CAPACITY;
+            for id in 10..=last_id {
                 r.record(json!({"terminal":false,"id":id,"data":"a".repeat(size)}));
                 assert!(r.event_bytes <= super::EVENT_BYTES && r.events.len() <= EVENT_CAPACITY);
             }
             let rows = serde_json::to_value(&r.events).unwrap();
             assert_eq!(rows[0]["id"], 9);
-            assert_eq!(rows[r.events.len() - 1]["id"], 119);
+            assert_eq!(rows[r.events.len() - 1]["id"], last_id);
             assert_eq!(r.events.len() == EVENT_CAPACITY, size == 4);
             for _ in 0..EVENT_CAPACITY {
                 r.record(json!({"terminal":true,"outcome":"plan-found"}));
             }
             let before = r.event_bytes;
             r.record(json!({"terminal":false,"data":"x".repeat(9000)}));
+            r.record(json!({"terminal":true,"reason_detail":"x".repeat(super::EVENT_LIMIT)}));
+            assert_eq!(r.oversized_events, 1);
             assert_eq!(r.event_bytes, before);
             assert_eq!(r.events.len(), EVENT_CAPACITY);
             assert!(r.events.iter().all(|v| v.terminal));
@@ -2564,10 +2570,11 @@ mod tests {
     }
 
     #[test]
-    fn record_event_ring_and_text_limits_match_c() {
+    fn record_event_ring_wraps_and_text_limits_match_c() {
         let mut recorder = Recorder::new(std::env::temp_dir(), std::env::temp_dir());
         recorder.enabled = true;
-        for id in 1..=70 {
+        let last_id = EVENT_CAPACITY as u64 + 6;
+        for id in 1..=last_id {
             recorder.record(json!({
                 "id": id,
                 "target": "a".repeat(300),
@@ -2579,7 +2586,7 @@ mod tests {
                 "kind": "g".repeat(10),
             }));
         }
-        assert_eq!(recorder.event_total, 70);
+        assert_eq!(recorder.event_total, last_id);
         assert_eq!(recorder.events.len(), EVENT_CAPACITY);
         let decode = |event: &serde_json::value::RawValue| {
             serde_json::from_str::<serde_json::Value>(event.get()).unwrap()
@@ -2588,7 +2595,7 @@ mod tests {
 
         // C `copy` режет строки по размерам полей event (cap-1 байт).
         let last = decode(recorder.events.back().unwrap());
-        assert_eq!(last["id"], json!(70));
+        assert_eq!(last["id"], json!(last_id));
         assert_eq!(last["target"].as_str().unwrap().len(), 255);
         assert_eq!(last["protocol"].as_str().unwrap().len(), 15);
         assert_eq!(last["outcome"].as_str().unwrap().len(), 31);
@@ -2601,7 +2608,10 @@ mod tests {
         // Событие без id получает event_total; не-объект и выключенный
         // сбор игнорируются.
         recorder.record(json!({"target": "x"}));
-        assert_eq!(decode(recorder.events.back().unwrap())["id"], json!(71));
+        assert_eq!(
+            decode(recorder.events.back().unwrap())["id"],
+            json!(last_id + 1)
+        );
         assert_eq!(
             recorder.event_bytes,
             recorder
@@ -2990,7 +3000,7 @@ mod tests {
             workers_joined: 9,
             ..Counts::default()
         });
-        for id in 0..64 {
+        for id in 0..EVENT_CAPACITY {
             recorder.record(json!({"target":format!("target-{id}"),"outcome":"inconclusive"}));
         }
         recorder.record(json!({"target":"я".repeat(200),"outcome":"plan-found"}));
@@ -3002,7 +3012,8 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
         assert_eq!(report["schema"], 2);
-        assert_eq!(report["event_capacity"], 64);
+        assert_eq!(report["event_capacity"], 128);
+        assert_eq!(report["collection"]["event_byte_capacity"], 160 * 1024);
         assert_eq!(report["sample_capacity"], 120);
         assert_eq!(report["samples"][0]["bindings"], 3);
         assert_eq!(report["samples"][0]["snapshots"], 4);
@@ -3019,9 +3030,15 @@ mod tests {
         recorder.tick(Counts::default);
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join("report.json")).unwrap()).unwrap();
-        assert_eq!(report["events"].as_array().unwrap().len(), 64);
+        assert_eq!(report["events"].as_array().unwrap().len(), EVENT_CAPACITY);
         assert_eq!(report["events_overwritten"], 1);
-        assert_eq!(report["events"][63]["target"].as_str().unwrap().len(), 254);
+        assert_eq!(
+            report["events"][EVENT_CAPACITY - 1]["target"]
+                .as_str()
+                .unwrap()
+                .len(),
+            254
+        );
         let voice = &report["observation_pipeline"]["voice_admission_rejections"];
         assert_eq!(voice["total"], 1);
         assert_eq!(voice["recent"][0]["reason"], "same_current");

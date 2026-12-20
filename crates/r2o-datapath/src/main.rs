@@ -2262,7 +2262,6 @@ mod app {
                             "pending-udp": r2o_datapath::diagnostic_map_slot_bytes(&pending_udp_releases),
                         },
                         "journal_entries": flow_journal.count(),
-                        "flow_evidence": diagnostic_evidence.snapshot(&flow_journal, r2o_now_ns()),
                         "route_monitor": {
                             "default_egress": default_egress,
                             "fwmark_selectors": route_gate.r2o_rule_count(route_family),
@@ -2320,6 +2319,9 @@ mod app {
                         "route_scope_packets_skipped": route_scope.total,
                         "process_packet_skip_reasons": r2o_datapath::reason_stats::reason_snapshot(),
                     });
+                    // Перемещаем готовый снимок без повторной сборки дерева JSON в json!().
+                    health["flow_evidence"] =
+                        diagnostic_evidence.snapshot(&flow_journal, r2o_now_ns());
                     if keenetic_runtime {
                         use r2o_datapath::flow_journal::R2oFlowJournalKind;
 

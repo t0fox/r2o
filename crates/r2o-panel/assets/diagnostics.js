@@ -723,8 +723,8 @@
     prepared: "План подготовлен", executed: "План выполнен", refused: "План отклонён",
     unsent: "План не отправлен", damaged: "Ошибка исполнения плана"
   };
-  function videoObservations(report) {
-    var rows = [], sources = [], overwritten = 0, missed = 0;
+  function videoObservations(report, summaryOnly) {
+    var rows = [], count = 0, sources = [], overwritten = 0, omitted = 0, missed = 0;
     list(report.runtime && report.runtime.datapath).slice(0, 2).forEach(function (block) {
       var evidence = block && block.state && block.state.flow_evidence, video = evidence && evidence.video;
       if (!video || !Array.isArray(video.rows) || ![4, 6].includes(block.family)) return;
@@ -734,9 +734,12 @@
       sources.push(label + " · " + (fresh ? formatAge(age) : block.status === "stale" ? "журнал устарел" : "нет данных"));
       if (!fresh && block.status !== "stale") return;
       overwritten += number(video.overwritten) || 0;
+      omitted += number(video.omitted_rows) || 0;
       missed += number(video.missed_events) || 0;
-      video.rows.slice(-16).forEach(function (row) {
+      video.rows.slice(-128).forEach(function (row) {
         if (!row || !["tcp", "quic"].includes(row.transport)) return;
+        count++;
+        if (summaryOnly) return;
         // Монотонные отметки относятся к снимку своего семейства, не к часам браузера.
         var at = number(row.at_monotonic_ms);
         var elapsed = at !== null && at >= 0 && snapshot !== null && at <= snapshot && age !== null && age >= 0
@@ -756,16 +759,17 @@
       });
     });
     rows.sort(function (a, b) { return (a.age ?? Infinity) - (b.age ?? Infinity); });
-    return { rows: rows, sources: sources, overwritten: overwritten, missed: missed };
+    return { rows: rows, count: count, sources: sources, overwritten: overwritten, omitted: omitted, missed: missed };
   }
   function renderVideo(doc, report) {
-    var video = videoObservations(report), panel = doc.getElementById("diagnostic-video");
+    var panel = doc.getElementById("diagnostic-video"), video = videoObservations(report, !panel.open);
     panel.hidden = !video.sources.length;
-    setText(doc, "diagnostic-video-count", String(video.rows.length));
+    setText(doc, "diagnostic-video-count", String(video.count));
     var note = ["Возраст журнала при обновлении", video.sources.join(" / ")];
     if (video.overwritten) note.push("вытеснено записей — " + video.overwritten);
+    if (video.omitted) note.push("не вошло в снимок — " + video.omitted);
     if (video.missed) note.push("пропущено событий — " + video.missed);
-    setText(doc, "diagnostic-video-note", note.join(" · ") + ". " + (video.rows.length ?
+    setText(doc, "diagnostic-video-note", note.join(" · ") + ". " + (video.count ?
       "Ответ TLS и объём полученных данных не подтверждают запуск видео." : "Наблюдений пока нет."));
     var target = doc.getElementById("diagnostic-video-list");
     target.hidden = !video.rows.length;
@@ -890,7 +894,8 @@
       (hasMeasurements(madvise, ["successes", "failures", "requested_bytes"]) ? " madvise успешно / ошибка: " + pretty(number(madvise.successes)) + " / " + pretty(number(madvise.failures)) + "." : "");
     var latestDetail = detail && detail.latest;
     if (latestDetail && latestDetail.smaps_rollup_source === "smaps-fallback") extras += " Anonymous и Private_Dirty получены из smaps.";
-    return "Снимков: " + countWithCapacity(samples.length, report.sample_capacity) + "; завершений поиска: " + countWithCapacity(events.length, report.event_capacity) +
+    var eventCapacity = (number(report.event_capacity) || 0) + (number(report.ipv6_controller && report.ipv6_controller.event_capacity) || 0);
+    return "Снимков: " + countWithCapacity(samples.length, report.sample_capacity) + "; завершений поиска: " + countWithCapacity(events.length, eventCapacity) +
       ", без подтверждённого результата: " + failures + ". " + (rss ? "RSS контроллера: " + formatKib(rss.rss_kib) +
       (first ? " (" + ((rss.rss_kib - first.rss_kib) >= 0 ? "+" : "") + ((rss.rss_kib - first.rss_kib) / 1024).toFixed(1) + " за историю этого PID)" : "") + ". " : "") +
       "Снимков памяти: " + countWithCapacity(list(memory.samples).length, memory.capacity) + extras;
@@ -1094,6 +1099,9 @@
       });
     }
 
+    doc.getElementById("diagnostic-video").addEventListener("toggle", function () {
+      renderVideo(doc, currentReport);
+    });
     toggle.addEventListener("click", function () {
       controlCollection(enabled && !paused ? "pause" : "enable");
     });

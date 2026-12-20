@@ -21,7 +21,15 @@ fn export_includes_events_since_the_last_minute_sample() {
         let mut r = Recorder::new(dir.clone(), path.join("run"));
         r.configure_family(Some(family), family == 6);
         r.tick(Counts::default);
-        r.record(json!({"target":"node.example","outcome":"direct-clear","family":family}));
+        for id in 1..=128 {
+            r.record(json!({
+                "target":"node.example",
+                "outcome":"direct-clear",
+                "family":family,
+                "id":id,
+                "reason_detail":"x".repeat(960)
+            }));
+        }
         r
     });
     let started = Instant::now();
@@ -60,7 +68,19 @@ fn export_includes_events_since_the_last_minute_sample() {
         assert_eq!(family["status"], "ok");
         assert_eq!(family["counters"]["discovery_signals_received"], 357);
     }
-    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    let events = report["events"].as_array().unwrap();
+    assert_eq!(events.len(), 256);
+    for (family, source) in [(4, &report), (6, &report["ipv6_controller"])] {
+        assert_eq!(source["event_capacity"], 128);
+        assert_eq!(source["events_overwritten"], 0);
+        let bytes = source["collection"]["event_bytes"].as_u64().unwrap();
+        assert!((120 * 1024..=160 * 1024).contains(&bytes));
+        let ids = events
+            .iter()
+            .filter(|row| row["family"] == family)
+            .map(|row| row["id"].as_u64().unwrap());
+        assert!(ids.eq(1..=128));
+    }
     assert_eq!(report["samples"].as_array().unwrap().len(), 1);
     drop(recorders);
     fs::remove_dir_all(path).unwrap();

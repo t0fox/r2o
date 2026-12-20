@@ -245,7 +245,7 @@ async function verifyPanelInteraction(call, evaluate, press) {
         },
         report_budget: { omitted_samples: 8, omitted_memory_rows: 15 },
         runtime: {datapath: [{family: 4, status: "ok", age_ms: 1100, state: {flow_evidence: {
-          snapshot_at_monotonic_ms: 9000, video: {rows: [
+          snapshot_at_monotonic_ms: 9000, video: {omitted_rows: 5, rows: [
             {target: "<img src=x>", transport: "quic", outcome: "quic-denied", at_monotonic_ms: 2000},
             {target: "v.example", transport: "tcp", outcome: "exchange", at_monotonic_ms: 8000,
               server_hello: true, first_reply_ms: 35, observed_response_bytes: 4096}
@@ -259,6 +259,12 @@ async function verifyPanelInteraction(call, evaluate, press) {
     assert.match(await evaluate("document.querySelector('#diagnostic-primary').textContent"), /IPv4 · 500 мс/);
     assert.match(await evaluate("document.querySelector('#diagnostic-ipv6').textContent"), /IPv6 · устарел/);
     assert.match(await evaluate("document.querySelector('#diagnostic-budget').textContent"), /8.*15/);
+    assert.equal(await evaluate("document.querySelector('#diagnostic-video-count').textContent"), "2");
+    assert.match(await evaluate("document.querySelector('#diagnostic-video-note').textContent"), /не вошло в снимок — 5/);
+    assert.equal(await evaluate("document.querySelectorAll('#diagnostic-video-list li').length"), 0);
+    await evaluate("document.querySelector('#diagnostic-video').open = true");
+    await waitFor(() => evaluate("document.querySelectorAll('#diagnostic-video-list li').length === 2"),
+      "список видеосоединений строится при открытии");
     assert.equal(await evaluate("document.querySelectorAll('#diagnostic-video-list img').length"), 0);
     assert.match(await evaluate("document.querySelector('#diagnostic-video-list li').textContent"), /ServerHello.*35 мс.*КиБ/);
     assert.match(await evaluate("document.querySelector('#diagnostic-video-list li:last-child').textContent"), /<img src=x>.*QUIC отклонён/);
@@ -287,6 +293,11 @@ async function main() {
   assert.deepEqual(ownPlanTrack?.steps.map((step) => step.label), ["Очередь", "Форма", "Распознаём", "Свойства", "Планы", "Проверка", "Подтверждено"]);
   assert.equal(panelUi.trackFor("неизвестная фаза новой сборки"), null, "неизвестная фаза не выдумывает этап");
   assert.equal(diagnosticsUi.summary({ samples: [{ at: 1, processes: [], bindings: 0, plans: 0 }], events: [{ outcome: "failed" }, { outcome: "queue-expired" }, { outcome: "plan-found" }] }).includes("без подтверждённого результата: 2"), true, "диагностика считает отказ и истёкшую очередь неподтверждёнными исходами");
+  const eventHistory = { samples: [{ at: 1 }], event_capacity: 128, events: [{ family: 4 }] };
+  assert.match(diagnosticsUi.summary(eventHistory), /завершений поиска: 1 \/ 128/);
+  eventHistory.ipv6_controller = { event_capacity: 128 };
+  eventHistory.events.push({ family: 6 });
+  assert.match(diagnosticsUi.summary(eventHistory), /завершений поиска: 2 \/ 256/);
   const videoSource = (family, age_ms, status, rows) => ({family, status, age_ms,
     state: {flow_evidence: {snapshot_at_monotonic_ms: 6000, video: {rows}}}});
   const video = diagnosticsUi.videoObservations({runtime: {datapath: [
@@ -298,6 +309,13 @@ async function main() {
     "порядок учитывает возраст снимка каждого семейства, невозможная дата остаётся неизвестной");
   assert.doesNotMatch(video.rows[0].detail, /ServerHello|Получено/, "нет измерений не означает ноль байт");
   assert.equal(diagnosticsUi.videoObservations({}).rows.length, 0, "поддерживаются старые отчёты без видеожурнала");
+  const fullVideo = {runtime: {datapath: [4, 6].map(family => videoSource(family, 0, "ok",
+    Array.from({length: 129}, (_, i) => ({target: String(i), transport: "tcp", at_monotonic_ms: 5000 + i}))))}};
+  const expanded = diagnosticsUi.videoObservations(fullVideo), folded = diagnosticsUi.videoObservations(fullVideo, true);
+  assert.equal(expanded.rows.length, 256);
+  assert.equal(expanded.rows.at(-1).target, "1");
+  assert.equal(folded.count, 256);
+  assert.equal(folded.rows.length, 0, "скрытый видеожурнал не собирает подробности каждой строки");
   const datapathSnapshot = (at, ticks, rss, anonymous) => ({ at, mono_ms: at * 1000,
     processes: [{ name: "r2o-datapath", pid: 17, start_ticks: ticks, rss_kib: rss, anon_kib: anonymous,
       heap_live_bytes: 95, heap_peak_bytes: 300 }] });
@@ -1586,7 +1604,7 @@ esac
   assert.deepEqual(await evaluate("window.savedPolicies"), { mode: "exclude", ids: "@default,Office" });
   await evaluate("window.fetch = window.originalSystemFetch; delete window.originalSystemFetch; document.querySelector('#policy-refresh').click()");
   await waitFor(() => evaluate("document.querySelector('#system-policies').hidden"), "в OpenWrt блок политик скрыт");
-  assert.equal(await evaluate("(() => { const help = document.querySelector('#diagnostic-history-help'); return !!help && help.querySelector('summary')?.textContent.includes('Что сохраняется') && help.textContent.includes('120') && help.textContent.includes('64') && help.textContent.includes('домены и IP-адреса') && help.textContent.includes('никуда не отправляется'); })()"), true, "диагностика сообщает пределы истории и состав локального отчёта");
+  assert.equal(await evaluate("(() => { const help = document.querySelector('#diagnostic-history-help'); return !!help && help.querySelector('summary')?.textContent.includes('Что сохраняется') && help.textContent.includes('120') && help.textContent.includes('128 исходов') && help.textContent.includes('домены и IP-адреса') && help.textContent.includes('никуда не отправляется'); })()"), true, "диагностика сообщает пределы истории и состав локального отчёта");
   await evaluate("document.querySelector('#diagnostic-toggle').click()");
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state').dataset.enabled === 'true'"), "включение локальной диагностики");
   assert.equal(await evaluate("document.querySelector('#diagnostic-download').hidden"), true, "скачивание ждёт первого снимка контроллера");

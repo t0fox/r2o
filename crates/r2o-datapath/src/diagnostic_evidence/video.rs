@@ -6,17 +6,22 @@ use r2o_core::control::{KEY_LEN, SHAPE_ECH_TCP, SHAPE_LEGACY, SHAPE_MODERN, SHAP
 use r2o_core::packet::PacketView;
 use r2o_datapath::flow_journal::{R2oFlowJournal, R2oFlowJournalEntry};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::RandomState;
 use std::net::SocketAddr;
 
-const CAPACITY: usize = 16;
+const CAPACITY: usize = 128;
+const _: () = assert!(CAPACITY <= u8::MAX as usize + 1);
 const MAX_NAME: usize = 96;
 const MAX_GAP_MS: u64 = 240_000;
 
 #[derive(Default)]
 pub(super) struct VideoLog {
-    rows: VecDeque<Row>,
+    // У потока постоянный слот. В очереди меняют место только номера слотов.
+    // Индекс содержит только открытые строки, по одному слоту на токен.
+    rows: Vec<Row>,
+    recent: VecDeque<u8>,
+    active: HashMap<u64, u8>,
     pub(super) seen: u64,
     missed: u64,
     overwritten: u64,
@@ -36,7 +41,6 @@ struct Row {
     plan_stage: Option<&'static str>,
     outcome: &'static str,
     code: Option<u8>,
-    closed: bool,
 }
 
 impl Row {
@@ -83,7 +87,6 @@ impl Row {
             _ => return,
         };
         self.code = (entry.code != 0).then_some(entry.code);
-        self.closed = matches!(entry.kind, Kind::R2oTcpRst | Kind::R2oTcpRstAfterApp);
     }
 
     fn snapshot(&self) -> Value {
@@ -106,6 +109,26 @@ impl Row {
 }
 
 impl VideoLog {
+    fn insert(&mut self, row: Row) {
+        let token = row.token;
+        let slot = if self.rows.len() < CAPACITY {
+            self.rows.push(row);
+            (self.rows.len() - 1) as u8
+        } else {
+            let slot = self.recent.pop_front().expect("полный видеожурнал");
+            let evicted = self.rows[slot as usize].token;
+            // На той же пятёрке адресов уже мог открыться новый поток.
+            if self.active.get(&evicted) == Some(&slot) {
+                self.active.remove(&evicted);
+            }
+            self.rows[slot as usize] = row;
+            self.overwritten = self.overwritten.saturating_add(1);
+            slot
+        };
+        self.active.insert(token, slot);
+        self.recent.push_back(slot);
+    }
+
     fn consume(&mut self, journal: &R2oFlowJournal, salt: &RandomState) {
         let pending = journal.added().wrapping_sub(self.seen);
         self.seen = journal.added();
@@ -113,7 +136,7 @@ impl VideoLog {
         self.missed = self
             .missed
             .saturating_add(pending.saturating_sub(count as u64));
-        if pending == 0 || self.rows.is_empty() {
+        if pending == 0 || self.active.is_empty() {
             return;
         }
         let from = count - pending.min(count as u64) as usize;
@@ -129,16 +152,23 @@ impl VideoLog {
                 continue;
             }
             let token = flow_token(salt, &entry.key);
+            let Some(&slot) = self.active.get(&token) else {
+                continue;
+            };
+            let row = &mut self.rows[slot as usize];
             let at = entry.at_ns / 1_000_000;
-            if let Some(index) = self.rows.iter().rposition(|row| {
-                row.token == token
-                    && !row.closed
-                    && at >= row.first_ms
-                    && at.saturating_sub(row.last_ms) <= MAX_GAP_MS
-            }) {
-                let mut row = self.rows.remove(index).unwrap();
-                row.record(entry);
-                self.rows.push_back(row);
+            if at < row.first_ms || at.saturating_sub(row.last_ms) > MAX_GAP_MS {
+                continue;
+            }
+            row.record(entry);
+            if matches!(entry.kind, Kind::R2oTcpRst | Kind::R2oTcpRstAfterApp) {
+                self.active.remove(&token);
+            }
+            if self.recent.back() != Some(&slot)
+                && let Some(index) = self.recent.iter().rposition(|&id| id == slot)
+            {
+                self.recent.remove(index);
+                self.recent.push_back(slot);
             }
         }
     }
@@ -150,7 +180,12 @@ impl VideoLog {
             "overwritten": self.overwritten,
             "missed_events": self.missed,
         });
-        snapshot["rows"] = Value::Array(self.rows.iter().map(Row::snapshot).collect());
+        snapshot["rows"] = Value::Array(
+            self.recent
+                .iter()
+                .map(|&slot| self.rows[slot as usize].snapshot())
+                .collect(),
+        );
         snapshot
     }
 }
@@ -181,9 +216,7 @@ impl Evidence {
         self.video.consume(journal, salt);
         // Новый HELLO даже другого сервиса на прежней пятёрке завершает
         // сопоставление со старой записью, не стирая её из истории.
-        if let Some(row) = self.video.rows.iter_mut().rfind(|row| row.token == token) {
-            row.closed = true;
-        }
+        self.video.active.remove(&token);
         let len = usize::from(len);
         if len > MAX_NAME
             || !matches!(
@@ -211,12 +244,8 @@ impl Evidence {
                 .filter_map(|high| endpoint(key, high))
                 .find(|ip| ip.ip() == v.dst.as_ip_addr())
         });
-        if self.video.rows.len() == CAPACITY {
-            self.video.rows.pop_front();
-            self.video.overwritten = self.video.overwritten.saturating_add(1);
-        }
         let at = at_ns / 1_000_000;
-        self.video.rows.push_back(Row {
+        self.video.insert(Row {
             token,
             server,
             target: name.into(),
@@ -230,7 +259,6 @@ impl Evidence {
             plan_stage: None,
             outcome: "hello",
             code: None,
-            closed: false,
         });
         Some(token)
     }
@@ -238,14 +266,12 @@ impl Evidence {
     // Локальный отказ QUIC учитываем только после успешной выдачи NF_DROP
     // для того же Initial, в котором наблюдали имя.
     pub(crate) fn video_quic_denied(&mut self, token: u64) {
-        if let Some(row) = self
-            .video
-            .rows
-            .back_mut()
-            .filter(|r| r.token == token && !r.tcp)
+        if let Some(&slot) = self.video.active.get(&token)
+            && self.video.recent.back() == Some(&slot)
+            && !self.video.rows[slot as usize].tcp
         {
-            row.outcome = "quic-denied";
-            row.closed = true;
+            self.video.rows[slot as usize].outcome = "quic-denied";
+            self.video.active.remove(&token);
         }
     }
 }
@@ -452,6 +478,103 @@ mod tests {
     }
 
     #[test]
+    fn full_video_log_keeps_recent_replies_and_forgets_only_evicted_slots() {
+        for ipv6 in [false, true] {
+            let (view, key, body) = hello(ipv6, true, HOST);
+            let mut j = R2oFlowJournal::with_capacity(8).unwrap();
+            let mut e = Evidence::default();
+            e.set_enabled(true);
+            let port = if ipv6 { 35 } else { 33 };
+            let mut keys = Vec::new();
+            for index in 0..=CAPACITY {
+                let mut next = key;
+                next[port..port + 2].copy_from_slice(&(53001 + index as u16).to_be_bytes());
+                let mut hello = body.clone();
+                hello[..KEY_LEN].copy_from_slice(&next);
+                if index == CAPACITY {
+                    // Прогресс первой записи должен защитить её от вытеснения.
+                    j.push(R2oFlowJournalEntry {
+                        key,
+                        kind: Kind::Exchange,
+                        at_ns: index as u64 * MS,
+                        num: 2048,
+                        ..Default::default()
+                    });
+                }
+                let token = e
+                    .video_hello(&j, Some(view), index as u64 * MS, &hello)
+                    .unwrap();
+                keys.push((token, next));
+            }
+            assert_eq!(e.video.rows.len(), 128);
+            assert_eq!(e.video.recent.len(), 128);
+            assert_eq!(e.video.active.len(), 128);
+            assert!(!e.video.active.contains_key(&keys[1].0));
+            for (index, bytes) in [(1, 9999), (0, 4096)] {
+                j.push(R2oFlowJournalEntry {
+                    key: keys[index].1,
+                    kind: Kind::Exchange,
+                    at_ns: 150 * MS,
+                    num: bytes,
+                    ..Default::default()
+                });
+            }
+            let snapshot = e.snapshot(&j, 160 * MS);
+            let rows = snapshot["video"]["rows"].as_array().unwrap();
+            let latest = rows.last().unwrap();
+            assert_eq!(latest["flow"], format!("{:016x}", keys[0].0));
+            assert_eq!(latest["observed_response_bytes"], 4096);
+            assert_eq!(latest["first_reply_ms"], CAPACITY);
+            assert!(rows[CAPACITY - 2]["observed_response_bytes"].is_null());
+            assert_eq!(snapshot["video"]["overwritten"], 1);
+            let serialized = snapshot["video"].to_string();
+            assert!(!serialized.contains(&view.src.to_string()));
+            assert!(!serialized.contains("private-client-data"));
+        }
+    }
+
+    #[test]
+    fn full_video_health_snapshot_fits_with_worst_case_lookups_and_names() {
+        let mut e = Evidence::default();
+        e.set_enabled(true);
+        let max_ms = u64::MAX / MS;
+        let name = format!("{}.{}.googlevideo.com", "x".repeat(51), "y".repeat(28));
+        assert_eq!(name.len(), MAX_NAME);
+        for id in 0..CAPACITY {
+            e.video.insert(Row {
+                token: id as u64,
+                server: Some(
+                    "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+                        .parse()
+                        .unwrap(),
+                ),
+                target: name.as_str().into(),
+                tcp: true,
+                first_ms: max_ms,
+                last_ms: max_ms,
+                reply_ms: Some(max_ms),
+                server_hello: Some(false),
+                bytes: Some(u32::MAX),
+                execution_id: Some(u64::MAX),
+                plan_stage: Some("prepared"),
+                outcome: "rst-after-data",
+                code: None,
+            });
+        }
+        let video = e.video.snapshot(Some(u64::MAX));
+        let size = video.to_string().len();
+        assert!(size <= 60 * 1024);
+        let mut health = json!({"other": "x".repeat(35 * 1024), "flow_evidence": {}});
+        health["flow_evidence"]["video"] = video;
+        let total = health.to_string().len();
+        eprintln!(
+            "video rows={CAPACITY}, bytes={size}, health bytes={total}, slot bytes={}",
+            std::mem::size_of::<Row>()
+        );
+        assert!(total <= 96 * 1024);
+    }
+
+    #[test]
     fn bounded_video_rows_and_session_change() {
         use std::{fs, os::unix::fs::MetadataExt};
         let dir = std::env::temp_dir().join(format!("r2o-video-marker-{}", std::process::id()));
@@ -480,23 +603,31 @@ mod tests {
                 ..Default::default()
             });
         }
-        let snapshot = e.snapshot(&j, 100 * MS);
+        let snapshot = e.snapshot(&j, 130 * MS);
         let video = &snapshot["video"];
         assert_eq!(video["session_inode"], fs::metadata(&flag).unwrap().ino());
         assert_eq!(video["overwritten"], 1);
         assert_eq!(video["rows"].as_array().unwrap().len(), CAPACITY);
-        assert!(video.to_string().len() < 8192);
+        assert_eq!(video["capacity"], 128);
+        assert!(video.to_string().len() <= 60 * 1024);
+        assert_eq!(video["rows"][0]["first_at_monotonic_ms"], 1);
+        assert_eq!(
+            video["rows"][CAPACITY - 1]["first_at_monotonic_ms"],
+            CAPACITY
+        );
+        assert_eq!(video["rows"][CAPACITY - 1]["plan_stage"], "executed");
+        assert_eq!(e.video.active.len(), 1);
         let next = dir.join("enabled.next");
         fs::write(&next, []).unwrap();
         fs::rename(next, &flag).unwrap();
         e.sync_session(&dir, &j);
-        let after = e.snapshot(&j, 110 * MS);
+        let after = e.snapshot(&j, 140 * MS);
         assert_ne!(after["video"]["session_inode"], video["session_inode"]);
         assert_eq!(after["video"]["rows"], json!([]));
         assert_eq!(after["journal"], json!([]));
         fs::write(dir.join("paused"), []).unwrap();
         e.sync_session(&dir, &j);
-        assert!(e.snapshot(&j, 120 * MS).is_null());
+        assert!(e.snapshot(&j, 150 * MS).is_null());
         fs::remove_dir_all(dir).unwrap();
     }
 }

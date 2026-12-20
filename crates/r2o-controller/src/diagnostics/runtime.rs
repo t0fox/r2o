@@ -7,7 +7,7 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 const SLOW_INTERVAL: Duration = Duration::from_secs(60);
 const PROC_LIMIT: u64 = 128 * 1024;
+// Предел чтения runtime.json в диагностической выгрузке панели.
+const RUNTIME_MAX: u64 = 320 * 1024;
 const CPU_FIELDS: [&str; 8] = [
     "user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal",
 ];
@@ -61,7 +63,7 @@ struct Snapshot<'a> {
     resources: &'a Value,
     installation: &'a Value,
     platform: &'a Value,
-    datapath: &'a Value,
+    datapath: Value,
 }
 
 impl RuntimeSampler {
@@ -178,10 +180,10 @@ fn sample_until_stopped(
                     resources: &resources,
                     installation: &installed,
                     platform: &platform,
-                    datapath: &datapath,
+                    datapath,
                 };
                 if let Some(active) = active
-                    && publish(&dir, active, &report).is_ok()
+                    && publish(&dir, active, report).is_ok()
                 {
                     request_seen = request;
                 }
@@ -201,7 +203,53 @@ fn sample_until_stopped(
     }
 }
 
-fn publish(dir: &Path, session: (u64, u64, SystemTime), report: &Snapshot<'_>) -> io::Result<()> {
+// Обычно оба журнала входят целиком. Большой список интерфейсов или ядер
+// может исчерпать общий бюджет. Сокращаем только выгружаемую копию, оставляя
+// последнюю строку каждого семейства. Полный журнал остаётся на исполнителе.
+fn trim_video_rows(datapath: &mut Value, excess: u64) -> bool {
+    let Some(families) = datapath.as_array_mut() else {
+        return false;
+    };
+    let mut missing = excess + 32 * families.len() as u64; // счётчики omitted_rows
+    let mut changed = false;
+    let count = families.len();
+    for (index, family) in families.iter_mut().enumerate() {
+        let Some(video) = family.pointer_mut("/state/flow_evidence/video") else {
+            continue;
+        };
+        let Some(rows) = video.get_mut("rows").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let share = missing.div_ceil((count - index) as u64);
+        let mut removed = 0;
+        let mut bytes = 0;
+        for row in rows.iter().take(rows.len().saturating_sub(1)) {
+            if bytes >= share {
+                break;
+            }
+            bytes += row.to_string().len() as u64 + 1;
+            removed += 1;
+        }
+        if removed > 0 {
+            rows.drain(..removed);
+            video["omitted_rows"] = json!(
+                video["omitted_rows"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(removed as u64)
+            );
+            missing = missing.saturating_sub(bytes);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn publish(
+    dir: &Path,
+    session: (u64, u64, SystemTime),
+    mut report: Snapshot<'_>,
+) -> io::Result<()> {
     let temp = dir.join(format!("runtime.{}.new", std::process::id()));
     match fs::remove_file(&temp) {
         Ok(()) => {}
@@ -215,8 +263,19 @@ fn publish(dir: &Path, session: (u64, u64, SystemTime), report: &Snapshot<'_>) -
         .open(&temp)?;
     let result = (|| {
         let mut writer = io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, report)?;
-        writer.flush()?;
+        loop {
+            serde_json::to_writer(&mut writer, &report)?;
+            writer.flush()?;
+            let size = writer.get_ref().metadata()?.len();
+            if size <= RUNTIME_MAX {
+                break;
+            }
+            if !trim_video_rows(&mut report.datapath, size - RUNTIME_MAX) {
+                return Err(io::Error::from_raw_os_error(libc::EFBIG));
+            }
+            writer.rewind()?;
+            writer.get_ref().set_len(0)?;
+        }
         let _guard = lock_diagnostics_dir(dir)?;
         if diagnostics_session(dir) != Some(session) || dir.join("paused").is_file() {
             return Err(io::Error::other("сеанс диагностики сменился"));
@@ -579,6 +638,73 @@ mod tests {
         let restarted = sampler.collect(root, root, start + Duration::from_secs(4), 4500);
         assert_eq!(restarted["nfqueue"]["rows"][0]["sampled_peak_depth"], 2);
         assert!(restarted["nfqueue"]["rows"][0]["kernel_drops_delta"].is_null());
+    }
+
+    #[test]
+    fn full_video_journals_fit_both_families_and_yield_only_to_real_size_pressure() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = super::super::TestDir::new();
+        let root = fixture.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(root.join("enabled"))
+            .unwrap();
+        let session = diagnostics_session(root).unwrap();
+        for family in [4, 6] {
+            let video: Vec<_> = (0..128)
+                .map(|i| json!({"n":i,"content":"x".repeat(452)}))
+                .collect();
+            let health = json!({
+                "family":family, "captured_at_ms":unix_ms(),
+                "other":"x".repeat(35*1024),
+                "flow_evidence":{"video":{"session_inode":session.1, "rows":video}}
+            });
+            let body = serde_json::to_vec(&health).unwrap();
+            assert!(body.len() <= 96 * 1024);
+            fs::write(root.join(format!("datapath-health.{family}.json")), body).unwrap();
+        }
+        for resources_kib in [80, 110, 80] {
+            let resources = json!({"interfaces":"x".repeat(resources_kib*1024)});
+            let platform = json!({"test":"x".repeat(16*1024)});
+            let installation = json!({"test":"x".repeat(16*1024)});
+            let report = Snapshot {
+                schema: 2,
+                request_id: Some(42),
+                started_at_ms: 11,
+                finished_at_ms: 12,
+                collector_pid: 1,
+                collector_start_ticks: None,
+                resources: &resources,
+                platform: &platform,
+                installation: &installation,
+                datapath: datapath_status(root, root, &platform, Some(session.1)),
+            };
+            publish(root, session, report).unwrap();
+            let bytes = fs::read(root.join("runtime.json")).unwrap();
+            assert!(bytes.len() as u64 <= RUNTIME_MAX);
+            let fresh: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(fresh["request_id"], 42);
+            for row in fresh["datapath"].as_array().unwrap() {
+                let v = &row["state"]["flow_evidence"]["video"];
+                let rows = v["rows"].as_array().unwrap();
+                let omitted = v["omitted_rows"].as_u64().unwrap_or(0) as usize;
+                assert_eq!(omitted > 0, resources_kib > 80);
+                assert_eq!(rows.len() + omitted, 128);
+                assert_eq!(rows.first().unwrap()["n"], omitted);
+                assert_eq!(rows.last().unwrap()["n"], 127);
+                assert!(v.get("session_inode").is_none());
+                eprintln!(
+                    "runtime_bytes={} family={} rows={} omitted={}",
+                    bytes.len(),
+                    row["family"],
+                    rows.len(),
+                    omitted
+                );
+            }
+        }
     }
 
     #[test]

@@ -381,7 +381,7 @@ mod tests {
             json!({
                 "schema": 2,
                 "samples": vec![json!({"at": 1, "mono_ms": 0, "data": "x".repeat(3300)}); 114],
-                "events": vec![json!({"reason":"я".repeat(600)}); 60],
+                "events": vec![json!({"reason_detail":"я".repeat(630)}); super::super::EVENT_CAPACITY],
                 "limit_transitions": [], "anomalies": [],
             })
         };
@@ -507,7 +507,7 @@ mod tests {
             .push_back(serde_json::value::to_raw_value(&json!({"at": 99})).unwrap());
         recorder.memory_total = 1;
         recorder.memory_history.push_back(MemoryRow::default());
-        for _ in 0..64 {
+        for _ in 0..super::super::EVENT_CAPACITY {
             recorder.events.push_back(super::super::StoredEvent {
                 raw: serde_json::value::to_raw_value(&json!({"reason_detail":"x".repeat(1200)}))
                     .unwrap(),
@@ -533,7 +533,10 @@ mod tests {
             let pipe = &saved["observation_pipeline"];
             assert_eq!(pipe["voice_admission_rejections"]["total"], 3);
             assert_eq!(pipe["kernel_nfqueue"][0]["depth"], 1);
-            assert_eq!(saved["events"].as_array().unwrap().len(), 64);
+            assert_eq!(
+                saved["events"].as_array().unwrap().len(),
+                super::super::EVENT_CAPACITY
+            );
             assert_eq!(saved["samples"][0]["at"], 99);
             assert_eq!(
                 saved["memory_history"]["samples"].as_array().unwrap().len(),
