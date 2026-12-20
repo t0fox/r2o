@@ -77,6 +77,52 @@ fn request(dir: &Path, id: u64) -> io::Result<()> {
     result
 }
 
+// The controller publishes by rename. Only parse a large ring again when
+// the file has actually changed, never on every 60 ms poll.
+fn revision(path: &Path) -> Option<(u64, u64, SystemTime)> {
+    let meta = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((inode, meta.len(), meta.modified().ok()?))
+}
+
+fn wait_for_reports(dir: &Path, id: u64, started: Instant) -> Result<(), &'static str> {
+    let mut pending = [
+        ("runtime.json", RUNTIME_MAX, "runtime_timeout"),
+        ("report.json", REPORT_MAX, "primary_timeout"),
+        ("report6.json", REPORT_MAX, "ipv6_timeout"),
+    ]
+    .map(|(name, limit, reason)| {
+        let version = revision(&dir.join(name));
+        let done = name == "report6.json" && version.is_none();
+        (name, limit, reason, version, done)
+    });
+    request(dir, id).map_err(|_| "request_write_failed")?;
+    loop {
+        for (name, limit, _, version, done) in &mut pending {
+            if *done {
+                continue;
+            }
+            let current = revision(&dir.join(*name));
+            if current != *version {
+                *version = current;
+                *done = read(dir, name, *limit)
+                    .is_ok_and(|value| value["request_id"].as_u64() == Some(id));
+            }
+        }
+        let Some((_, _, reason, _, _)) = pending.iter().find(|row| !row.4) else {
+            return Ok(());
+        };
+        let remaining = EXPORT_WAIT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(reason);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(60)));
+    }
+}
+
 fn refresh(dir: &Path, paused: bool) -> Value {
     let started = Instant::now();
     let previous = read(dir, "runtime.json", RUNTIME_MAX).ok();
@@ -94,24 +140,11 @@ fn refresh(dir: &Path, paused: bool) -> Value {
             .is_some_and(|elapsed| elapsed < MIN_REQUEST_INTERVAL)
         {
             ("unavailable", Some("request_rate_limited"), None)
-        } else if request(dir, id).is_err() {
-            ("unavailable", Some("request_write_failed"), None)
         } else {
-            loop {
-                if read(dir, "runtime.json", RUNTIME_MAX)
-                    .is_ok_and(|value| value["request_id"].as_u64() == Some(id))
-                {
-                    break ("ok", None, Some(id));
-                }
-                let remaining = EXPORT_WAIT.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    break (
-                        "timeout",
-                        Some("collector_did_not_respond_in_time"),
-                        Some(id),
-                    );
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(60)));
+            match wait_for_reports(dir, id, started) {
+                Ok(()) => ("ok", None, Some(id)),
+                Err("request_write_failed") => ("unavailable", Some("request_write_failed"), None),
+                Err(reason) => ("timeout", Some(reason), Some(id)),
             }
         };
         result
@@ -189,7 +222,7 @@ fn controller(
             };
             json!({
                 "status":status,"reason":reason,"process_identity_confirmed":identity,
-                "source":filename,"captured_at_ms":captured,"age_ms":elapsed,
+                "source":filename,"captured_at_ms":captured,"age_ms":elapsed,"request_id":report["request_id"],
                 "family":report["family"],"pid":report["controller_pid"],
                 "start_ticks":report["controller_start_ticks"],"collection":report["collection"],
                 "counters":report["counters"],
@@ -227,10 +260,24 @@ pub(super) fn collect(dir: &Path, download: bool, paused: bool) -> Option<Value>
         }
         result["ipv6_controller"] = side;
     }
-    if download {
-        let mut runtime = read(dir, "runtime.json", RUNTIME_MAX);
-        if let Ok(data) = runtime.as_mut() {
-            let identity = process_matches(&data["collector_pid"], &data["collector_start_ticks"]);
+    let mut runtime = read(dir, "runtime.json", RUNTIME_MAX);
+    if let Ok(data) = runtime.as_mut() {
+        let identity = process_matches(&data["collector_pid"], &data["collector_start_ticks"]);
+        if let Some(families) = data["datapath"].as_array_mut() {
+            for block in families {
+                if let Some(delta) = age(&block["checked_at_ms"], now) {
+                    if let Some(age) = block["age_ms"].as_u64() {
+                        let total = age.saturating_add(delta);
+                        block["age_ms"] = json!(total);
+                        if block["status"] == "ok" && total > 15_000 {
+                            block["status"] = json!("stale");
+                            block["reason"] = json!("snapshot_too_old");
+                        }
+                    }
+                }
+            }
+        }
+        if download {
             data["process_identity_confirmed"] = json!(identity);
             data["status"] = json!(match identity {
                 Some(false) => "stale",
@@ -260,20 +307,6 @@ pub(super) fn collect(dir: &Path, download: bool, paused: bool) -> Option<Value>
                     }
                 }
             }
-            if let Some(families) = data["datapath"].as_array_mut() {
-                for block in families {
-                    if let Some(delta) = age(&block["checked_at_ms"], now) {
-                        if let Some(age) = block["age_ms"].as_u64() {
-                            let total = age.saturating_add(delta);
-                            block["age_ms"] = json!(total);
-                            if block["status"] == "ok" && total > 15_000 {
-                                block["status"] = json!("stale");
-                                block["reason"] = json!("snapshot_too_old");
-                            }
-                        }
-                    }
-                }
-            }
             if let Some(platform) = data.get("platform").filter(|block| block.is_object())
                 && let Some(pipeline) = result
                     .get_mut("observation_pipeline")
@@ -287,7 +320,29 @@ pub(super) fn collect(dir: &Path, download: bool, paused: bool) -> Option<Value>
                     "state": if platform["status"] == "unavailable" { previous } else { platform.clone() },
                 });
             }
+        } else if identity == Some(true) {
+            // The live panel only needs the video ring. Do not copy all of the
+            // detailed system report into every history response.
+            if let Some(families) = data["datapath"].as_array_mut() {
+                let rows: Vec<_> = families
+                    .iter_mut()
+                    .filter_map(|row| {
+                        let evidence = row.get_mut("state")?.get_mut("flow_evidence")?;
+                        let video = evidence.get_mut("video")?.take();
+                        let at = evidence["snapshot_at_monotonic_ms"].take();
+                        Some(json!({
+                            "family":row["family"],"status":row["status"],"age_ms":row["age_ms"],
+                            "state":{"flow_evidence":{"snapshot_at_monotonic_ms":at,"video":video}}
+                        }))
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    result["runtime"] = json!({"datapath":rows});
+                }
+            }
         }
+    }
+    if download {
         result["runtime"] =
             runtime.unwrap_or_else(|reason| json!({"status":"unavailable","reason":reason}));
     }
@@ -297,4 +352,119 @@ pub(super) fn collect(dir: &Path, download: bool, paused: bool) -> Option<Value>
         result["refresh"] = requested;
     }
     Some(result)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    fn diagnostic_dir(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("r2o-panel-{test}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("enabled"))
+            .unwrap();
+        dir
+    }
+
+    fn publish(dir: &Path, file: &str, data: Value) {
+        let next = dir.join(format!("{file}.new"));
+        fs::write(&next, data.to_string()).unwrap();
+        fs::rename(next, dir.join(file)).unwrap();
+    }
+
+    #[test]
+    fn download_requires_matching_controller_and_runtime_replies() {
+        let dir = diagnostic_dir("refresh");
+        let fixture = dir.clone();
+        publish(&dir, "report.json", json!({"captured_at":1}));
+        publish(&dir, "report6.json", json!({"captured_at":1}));
+        let worker = std::thread::spawn(move || {
+            let start = Instant::now();
+            let id = loop {
+                if let Ok(id) = fs::read_to_string(fixture.join("refresh.request")) {
+                    break id.trim().parse::<u64>().unwrap();
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            publish(&fixture, "runtime.json", json!({"request_id":id}));
+            publish(&fixture, "report.json", json!({"request_id":id-1}));
+            std::thread::sleep(Duration::from_millis(100));
+            publish(
+                &fixture,
+                "report.json",
+                json!({"request_id":id,"captured_at":unix_ms()/1000,"events":[{"at":7}]}),
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            publish(
+                &fixture,
+                "report6.json",
+                json!({"request_id":id,"captured_at":unix_ms()/1000,"events":[{"at":8}]}),
+            );
+        });
+        let result = collect(&dir, true, false).unwrap();
+        worker.join().unwrap();
+        assert_eq!(result["refresh"]["status"], "ok");
+        let id = &result["refresh"]["request_id"];
+        assert!(id.is_u64());
+        for key in ["ipv6", "primary"] {
+            assert_eq!(result["controller_reports"][key]["request_id"], *id);
+        }
+        assert_eq!(result["events"].as_array().unwrap().len(), 2);
+        assert_eq!(refresh(&dir, false)["reason"], "request_rate_limited");
+        assert_eq!(refresh(&dir, true)["reason"], "collection_paused");
+        assert_eq!(
+            wait_for_reports(&dir, 999, Instant::now() - EXPORT_WAIT),
+            Err("runtime_timeout")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_report_only_adds_video_evidence_and_checks_age() {
+        let dir = diagnostic_dir("video-age");
+        let pid = std::process::id();
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let ticks = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        publish(
+            &dir,
+            "report.json",
+            json!({"captured_at":unix_ms()/1000-99}),
+        );
+        publish(
+            &dir,
+            "runtime.json",
+            json!({
+                "collector_pid":pid,"collector_start_ticks":ticks,"installation":{"private":true},
+                "datapath":[{"family":4,"checked_at_ms":unix_ms()-16000,"age_ms":100,"status":"ok",
+                             "state":{"flow_evidence":{"snapshot_at_monotonic_ms":800,"video":{"rows":[{"target":"cdn.example"}]},"journal":[{"other":1}]}}}]
+            }),
+        );
+        let report = collect(&dir, false, false).unwrap();
+        assert_eq!(report["controller_reports"]["primary"]["status"], "stale");
+        assert!(report["runtime"]["installation"].is_null());
+        let row = &report["runtime"]["datapath"][0];
+        assert_eq!(row["status"], "stale");
+        assert!(row["state"]["flow_evidence"]["journal"].is_null());
+        assert_eq!(
+            row["state"]["flow_evidence"]["video"]["rows"][0]["target"],
+            "cdn.example"
+        );
+        assert!(!dir.join("refresh.request").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

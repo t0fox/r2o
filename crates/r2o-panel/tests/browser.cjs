@@ -213,7 +213,7 @@ async function verifyPanelInteraction(call, evaluate, press) {
     window.fetch = (url, opts) => {
       if (url === "/api/diagnostics?report") {
         diagTest.reports++;
-        return Promise.resolve(Response.json({ enabled: false, samples: [], events: [] }));
+        return Promise.resolve(Response.json(diagTest.report || { enabled: false, samples: [], events: [] }));
       }
       if (url === "/api/diagnostics?enable") {
         diagTest.origin = new Headers(opts.headers).get("X-R2O-Origin");
@@ -235,6 +235,33 @@ async function verifyPanelInteraction(call, evaluate, press) {
       document.querySelector('#diagnostic-status').textContent.includes('Управление сбором недоступно')`),
       "после перерисовки видна ошибка управления диагностикой");
     assert.equal(await evaluate("diagTest.origin === location.origin"), true);
+    await evaluate(`(() => {
+      const now = Math.floor(Date.now() / 1000);
+      diagTest.report = {
+        enabled: true, captured_at: now, exported_at_ms: now * 1000, samples: [{ at: now - 240, processes: [] }],
+        controller_reports: {
+          primary: {family: 4, age_ms: 500, status: "ok"},
+          ipv6: {family: 6, age_ms: 91000, status: "stale"}
+        },
+        report_budget: { omitted_samples: 8, omitted_memory_rows: 15 },
+        runtime: {datapath: [{family: 4, status: "ok", age_ms: 1100, state: {flow_evidence: {
+          snapshot_at_monotonic_ms: 9000, video: {rows: [
+            {target: "<img src=x>", transport: "quic", outcome: "quic-denied", at_monotonic_ms: 2000},
+            {target: "v.example", transport: "tcp", outcome: "exchange", at_monotonic_ms: 8000,
+              server_hello: true, first_reply_ms: 35, observed_response_bytes: 4096}
+          ]}
+        }}}]}
+      };
+      document.querySelector('#diagnostic-refresh').click();
+    })()`);
+    await waitFor(() => evaluate(`document.querySelector('#diagnostic-state').dataset.phase === 'ready'
+      && !document.querySelector('#diagnostic-video').hidden`), "свежий отчёт при старой последней минутной точке");
+    assert.match(await evaluate("document.querySelector('#diagnostic-primary').textContent"), /IPv4 · 500 мс/);
+    assert.match(await evaluate("document.querySelector('#diagnostic-ipv6').textContent"), /IPv6 · устарел/);
+    assert.match(await evaluate("document.querySelector('#diagnostic-budget').textContent"), /8.*15/);
+    assert.equal(await evaluate("document.querySelectorAll('#diagnostic-video-list img').length"), 0);
+    assert.match(await evaluate("document.querySelector('#diagnostic-video-list li').textContent"), /ServerHello.*35 мс.*КиБ/);
+    assert.match(await evaluate("document.querySelector('#diagnostic-video-list li:last-child').textContent"), /<img src=x>.*QUIC отклонён/);
   } finally {
     await evaluate(`window.fetch = diagTest.original; delete window.diagTest;
       document.querySelector('[data-nav=now]').click()`);
@@ -260,6 +287,17 @@ async function main() {
   assert.deepEqual(ownPlanTrack?.steps.map((step) => step.label), ["Очередь", "Форма", "Распознаём", "Свойства", "Планы", "Проверка", "Подтверждено"]);
   assert.equal(panelUi.trackFor("неизвестная фаза новой сборки"), null, "неизвестная фаза не выдумывает этап");
   assert.equal(diagnosticsUi.summary({ samples: [{ at: 1, processes: [], bindings: 0, plans: 0 }], events: [{ outcome: "failed" }, { outcome: "queue-expired" }, { outcome: "plan-found" }] }).includes("без подтверждённого результата: 2"), true, "диагностика считает отказ и истёкшую очередь неподтверждёнными исходами");
+  const videoSource = (family, age_ms, status, rows) => ({family, status, age_ms,
+    state: {flow_evidence: {snapshot_at_monotonic_ms: 6000, video: {rows}}}});
+  const video = diagnosticsUi.videoObservations({runtime: {datapath: [
+    videoSource(4, 20000, "stale", [{target:"first.example", transport:"quic", at_monotonic_ms:5800, outcome:"silent"}]),
+    videoSource(6, 2000, "ok", [{target:"other.example", transport:"tcp", at_monotonic_ms:900},
+      {target:"unknown.example", transport:"tcp", at_monotonic_ms:9000}])
+  ]}});
+  assert.deepEqual(video.rows.map(r => [r.age, r.stale]), [[7100, false], [20200, true], [null, false]],
+    "порядок учитывает возраст снимка каждого семейства, невозможная дата остаётся неизвестной");
+  assert.doesNotMatch(video.rows[0].detail, /ServerHello|Получено/, "нет измерений не означает ноль байт");
+  assert.equal(diagnosticsUi.videoObservations({}).rows.length, 0, "поддерживаются старые отчёты без видеожурнала");
   const datapathSnapshot = (at, ticks, rss, anonymous) => ({ at, mono_ms: at * 1000,
     processes: [{ name: "r2o-datapath", pid: 17, start_ticks: ticks, rss_kib: rss, anon_kib: anonymous,
       heap_live_bytes: 95, heap_peak_bytes: 300 }] });

@@ -144,9 +144,7 @@ fn sample_until_stopped(
             request_seen = None;
         }
         if active.is_some() && !dir.join("paused").is_file() {
-            let request = proc_lines(&dir.join("refresh.request"))
-                .ok()
-                .and_then(|text| text.trim().parse::<u64>().ok());
+            let request = super::refresh_request(&dir);
             let requested = request.is_some() && request != request_seen;
             let now = Instant::now();
             if requested

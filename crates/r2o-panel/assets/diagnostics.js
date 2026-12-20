@@ -693,6 +693,95 @@
     while (target.children.length > items.length) target.lastElementChild.remove();
   }
 
+  function renderReportAge(doc, report) {
+    var families = report.controller_reports || {};
+    doc.getElementById("diagnostic-families").hidden = !families.primary && !families.ipv6;
+    ["primary", "ipv6"].forEach(function (name) {
+      var badge = doc.getElementById("diagnostic-" + name), source = families[name];
+      badge.hidden = !source || (name === "ipv6" && families.primary && families.primary.family === 6);
+      if (badge.hidden) return;
+      var label = name === "ipv6" || source.family === 6 ? "IPv6" : source.family === 4 ? "IPv4" : "Основной";
+      var age = formatAge(source.age_ms);
+      badge.dataset.status = source.status;
+      badge.textContent = label + " · " + (source.status === "stale" ? "устарел · " + age :
+        source.status === "ok" && age !== "—" ? age : "нет данных");
+    });
+    var budget = report.report_budget || {}, omitted = [];
+    if (budget.omitted_samples > 0) omitted.push("общих снимков — " + budget.omitted_samples);
+    if (budget.omitted_memory_rows > 0) omitted.push("замеров памяти — " + budget.omitted_memory_rows);
+    doc.getElementById("diagnostic-budget").hidden = !omitted.length;
+    setText(doc, "diagnostic-budget", "История сокращена. Пропущено " + omitted.join(", ") + ".");
+  }
+
+  var videoOutcomes = {
+    hello: "Начало соединения", exchange: "Ответ сервера", silent: "Ответ не замечен",
+    stall: "Пауза в передаче", "repeated-hello": "Повтор приветствия",
+    "fin-retry": "Повтор после FIN", rst: "Сброс TCP", "rst-after-data": "Сброс после данных",
+    "rst-filtered": "Сброс отфильтрован", "quic-denied": "QUIC отклонён локально"
+  };
+  var videoPlans = {
+    prepared: "План подготовлен", executed: "План выполнен", refused: "План отклонён",
+    unsent: "План не отправлен", damaged: "Ошибка исполнения плана"
+  };
+  function videoObservations(report) {
+    var rows = [], sources = [], overwritten = 0, missed = 0;
+    list(report.runtime && report.runtime.datapath).slice(0, 2).forEach(function (block) {
+      var evidence = block && block.state && block.state.flow_evidence, video = evidence && evidence.video;
+      if (!video || !Array.isArray(video.rows) || ![4, 6].includes(block.family)) return;
+      var label = "IPv" + block.family;
+      var age = number(block.age_ms), snapshot = number(evidence.snapshot_at_monotonic_ms);
+      var fresh = block.status === "ok" && age !== null && age >= 0;
+      sources.push(label + " · " + (fresh ? formatAge(age) : block.status === "stale" ? "журнал устарел" : "нет данных"));
+      if (!fresh && block.status !== "stale") return;
+      overwritten += number(video.overwritten) || 0;
+      missed += number(video.missed_events) || 0;
+      video.rows.slice(-16).forEach(function (row) {
+        if (!row || !["tcp", "quic"].includes(row.transport)) return;
+        // Монотонные отметки относятся к снимку своего семейства, не к часам браузера.
+        var at = number(row.at_monotonic_ms);
+        var elapsed = at !== null && at >= 0 && snapshot !== null && at <= snapshot && age !== null && age >= 0
+          ? snapshot - at + age : null;
+        var facts = [row.transport.toUpperCase(), label];
+        if (!fresh) facts.push("устаревший снимок");
+        if (row.server) facts.push(row.server);
+        if (Object.hasOwn(videoPlans, row.plan_stage)) facts.push(videoPlans[row.plan_stage]);
+        if (Object.hasOwn(videoOutcomes, row.outcome)) facts.push(videoOutcomes[row.outcome]);
+        if (row.server_hello === true) facts.push("Получен ServerHello");
+        if (row.server_hello === false) facts.push("ServerHello не замечен");
+        if (number(row.first_reply_ms) !== null) facts.push("Первый ответ за " + formatAge(row.first_reply_ms));
+        if (number(row.observed_response_bytes) !== null) {
+          facts.push((row.transport === "tcp" ? "Получено " : "Датаграмма ") + formatBytes(row.observed_response_bytes));
+        }
+        rows.push({ target: row.target || "Без имени", age: elapsed, stale: !fresh, detail: facts.join(" · ") });
+      });
+    });
+    rows.sort(function (a, b) { return (a.age ?? Infinity) - (b.age ?? Infinity); });
+    return { rows: rows, sources: sources, overwritten: overwritten, missed: missed };
+  }
+  function renderVideo(doc, report) {
+    var video = videoObservations(report), panel = doc.getElementById("diagnostic-video");
+    panel.hidden = !video.sources.length;
+    setText(doc, "diagnostic-video-count", String(video.rows.length));
+    var note = ["Возраст журнала при обновлении", video.sources.join(" / ")];
+    if (video.overwritten) note.push("вытеснено записей — " + video.overwritten);
+    if (video.missed) note.push("пропущено событий — " + video.missed);
+    setText(doc, "diagnostic-video-note", note.join(" · ") + ". " + (video.rows.length ?
+      "Ответ TLS и объём полученных данных не подтверждают запуск видео." : "Наблюдений пока нет."));
+    var target = doc.getElementById("diagnostic-video-list");
+    target.hidden = !video.rows.length;
+    target.replaceChildren(...video.rows.map(function (row) {
+      var item = doc.createElement("li"), name = doc.createElement("strong");
+      var age = doc.createElement("span"), detail = doc.createElement("small");
+      name.textContent = row.target;
+      age.textContent = row.age === null || number(report.exported_at_ms) === null ? "—" :
+        timeLabel((report.exported_at_ms - row.age) / 1000);
+      if (row.stale) age.dataset.status = "stale";
+      detail.textContent = row.detail;
+      item.append(name, age, detail);
+      return item;
+    }));
+  }
+
   function render(report, enabled, range, size) {
     var doc = root.document, samples = list(report.samples), events = list(report.events), last = samples[samples.length - 1];
     var httpLimits = report.http_storage_limits || {};
@@ -808,7 +897,7 @@
   }
   if (typeof module === "object" && module.exports) module.exports = {
     summary: summary, memoryRows: memoryRows, processMemoryRows: processMemoryRows, rowsInRange: rowsInRange,
-    seriesEndpoints: seriesEndpoints, formatBytes: formatBytes, coverageText: coverageText
+    seriesEndpoints: seriesEndpoints, formatBytes: formatBytes, coverageText: coverageText, videoObservations: videoObservations
   };
   if (!root.document || !root.fetch) return;
   function boot() {
@@ -893,10 +982,12 @@
     function visible() { return !doc.hidden && !doc.getElementById("diagnostics").hidden; }
 
     function renderState() {
-      var last = list(currentReport.samples).at(-1), at = last ? number(last.at) : null;
+      var last = list(currentReport.samples).at(-1), at = firstDefined([currentReport.captured_at, last && last.at]);
+      var primary = currentReport.controller_reports && currentReport.controller_reports.primary;
       var interval = number(currentReport.sample_interval_ms) || 60000;
       var waiting = pendingSince && Date.now() - pendingSince < 10000;
-      var stale = at !== null && Date.now() - at * 1000 > 2 * interval;
+      var snapshotNow = number(currentReport.exported_at_ms) ?? Date.now();
+      var stale = (primary && primary.status === "stale") || (at !== null && snapshotNow - at * 1000 > 2 * interval);
       var phase = failed ? "error" : enabled === undefined ? "loading" : !enabled ? "off" : paused ? "paused"
         : at === null ? (waiting ? "pending" : "late") : stale ? "late" : "ready";
       var labels = {
@@ -953,6 +1044,8 @@
           var length = response.headers.get("Content-Length");
           reportBytes = length === null ? null : Number(length);
           currentReport = report;
+          renderReportAge(doc, report);
+          renderVideo(doc, report);
           if (!enabled) selectedAt = undefined;
           redraw();
         });
@@ -985,6 +1078,8 @@
         if (action === "clear") {
           selectedAt = undefined;
           currentReport = {};
+          renderReportAge(doc, currentReport);
+          renderVideo(doc, currentReport);
         }
         failed = false;
         redraw();

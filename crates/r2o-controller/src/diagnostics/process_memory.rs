@@ -157,10 +157,13 @@ impl ProcessCpu {
         process: Option<ProcCpuStat>,
         mono_ms: u64,
         ticks_per_second: Option<u64>,
+        advance: bool,
     ) -> Option<CpuReading> {
-        let previous = self.previous.take();
+        if advance && process.is_none() {
+            self.previous = None;
+        }
         let process = process?;
-        let previous = previous.as_ref().filter(|old| {
+        let previous = self.previous.as_ref().filter(|old| {
             old.pid == pid && old.start_ticks == process.start_ticks && old.mono_ms < mono_ms
         });
         let percent_per_tick = previous
@@ -237,7 +240,9 @@ impl ProcessCpu {
                 json!({"tid": tid, "name": name, "cpu_ticks": ticks, "cpu_pct": percent})
             }).collect()),
         };
-        self.previous = Some(window);
+        if advance {
+            self.previous = Some(window);
+        }
         Some(reading)
     }
 }
@@ -429,7 +434,8 @@ mod tests {
             .unwrap();
             let process =
                 ProcCpuStat::parse(&stat("controller", user * 2, 20, start)).map(|(_, stat)| stat);
-            cpu.sample(&base, 41, process, mono_ms, Some(100)).unwrap()
+            cpu.sample(&base, 41, process, mono_ms, Some(100), true)
+                .unwrap()
         };
         let mut cpu = ProcessCpu::default();
         let first = sample(&mut cpu, 0, 10, 1, 2);

@@ -598,6 +598,12 @@
                   <span class="diag-collection-state" id="diagnostic-state">Проверяем…</span>
                 </div>
                 <p id="diagnostic-status" class="diag-history-note" role="status">Читаем состояние сбора…</p>
+                <p id="diagnostic-families" class="diag-history-note" hidden>
+                  Возраст отчётов
+                  <span id="diagnostic-primary"></span>
+                  <span id="diagnostic-ipv6"></span>
+                </p>
+                <p id="diagnostic-budget" class="diag-history-note" hidden></p>
               </div>
             </div>
             <div class="diag-history-actions">
@@ -605,10 +611,15 @@
               <button type="button" class="btn" id="diagnostic-refresh" hidden>Обновить</button>
               <a class="btn" id="diagnostic-download" href="/api/diagnostics?download" download="r2o-diagnostics.json" hidden><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"/></svg>Скачать JSON</a>
             </div>
+            <details class="diag-video panel-disclosure" id="diagnostic-video" hidden>
+              <summary>Видеосоединения <span class="diag-collection-state" id="diagnostic-video-count"></span></summary>
+              <p class="diag-history-note" id="diagnostic-video-note"></p>
+              <ol class="diag-event-list" id="diagnostic-video-list" tabindex="0" aria-label="Последние наблюдения видеосоединений"></ol>
+            </details>
             <div class="diag-collector-footer">
               <details class="diag-history-help panel-disclosure" id="diagnostic-history-help">
                 <summary>Что сохраняется</summary>
-                <p>Роутер хранит до 120 подробных минутных снимков, до 24 часов истории памяти и до 64 исходов подбора. Отчёт содержит домены и IP-адреса и никуда не отправляется автоматически. После остановки сбора отчёт остаётся доступным для просмотра и скачивания.</p>
+                <p>Роутер хранит до 120 подробных минутных снимков, до 24 часов истории памяти и до 64 исходов подбора. При нехватке места в отчёте сокращается старая часть истории. Видеожурнал показывает последние соединения по TCP и QUIC. Отчёт содержит домены и IP-адреса и никуда не отправляется автоматически. После остановки сбора отчёт остаётся доступным для просмотра и скачивания.</p>
                 <p id="diagnostic-report-size" hidden></p>
               </details>
               <button type="button" class="btn" data-variant="ghost" id="diagnostic-clear" hidden>Очистить историю…</button>

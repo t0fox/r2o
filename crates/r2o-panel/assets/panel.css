@@ -2612,6 +2612,24 @@ main { min-width: 0; }
 .diag-collection-state[data-phase="error"] { color: var(--bad); background: var(--bad-wash); }
 .diag-history-note { color: var(--ink-2); font-size: .82rem; line-height: 1.5; }
 #diagnostic-status { margin: 4px 0 0; }
+#diagnostic-families {
+  display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin-top: 6px;
+}
+#diagnostic-families span {
+  padding: 2px 7px; background: var(--surface-deep); border-radius: 6px; font-size: .77rem;
+}
+#diagnostic-families [data-status="stale"], .diag-video [data-status="stale"] { color: var(--amber); }
+#diagnostic-budget { margin-top: 4px; }
+.diag-video { grid-column: 1 / -1; border-top: 1px solid var(--line-soft); }
+.diag-video > summary { min-height: var(--control-height); font-weight: 650; }
+.diag-video > p { padding: 4px 8px; }
+.diag-video .diag-event-list { max-height: 18rem; }
+.diag-video li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 3px 12px;
+  padding: 10px 8px; overflow-wrap: anywhere; font-size: .83rem;
+}
+.diag-video li span, .diag-video li small { color: var(--ink-2); font-size: .79rem; }
+.diag-video li small { grid-column: 1 / -1; line-height: 1.5; }
 .diag-history-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .diag-history-actions .btn { text-decoration: none; }
 #diagnostic-download { --btn-fg: var(--acc); --btn-line: var(--acc-line); }

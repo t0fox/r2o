@@ -759,6 +759,7 @@ pub struct Recorder {
     started: Instant,
     checked: Option<Instant>,
     sampled: Option<Instant>,
+    refresh_request_id: Option<u64>,
     event_total: u64,
     sample_total: u64,
     events: VecDeque<StoredEvent>,
@@ -807,6 +808,7 @@ impl Recorder {
             started: Instant::now(),
             checked: None,
             sampled: None,
+            refresh_request_id: None,
             event_total: 0,
             sample_total: 0,
             events: VecDeque::new(),
@@ -1083,6 +1085,7 @@ impl Recorder {
             self.memory_epoch = 0;
             self.first_details = HashMap::new();
             self.sampled = None;
+            self.refresh_request_id = None;
             self.collection_started_at = None;
             self.collection_active_ms = 0;
             self.session = session;
@@ -1111,15 +1114,24 @@ impl Recorder {
         if !self.enabled {
             return;
         }
-        if self
+        // Download uses the existing runtime request. Publish queued events and
+        // live counters once, without shifting or advancing the minute rings.
+        let periodic = self
             .sampled
-            .is_some_and(|last| now.saturating_duration_since(last) < SAMPLE_INTERVAL)
-        {
+            .is_none_or(|last| now.saturating_duration_since(last) >= SAMPLE_INTERVAL);
+        let requested =
+            refresh_request(&self.dir).filter(|id| Some(*id) != self.refresh_request_id);
+        if !periodic && requested.is_none() {
             return;
         }
+        if let Some(id) = requested {
+            self.refresh_request_id = Some(id);
+        }
         let counts = collect_counts();
-        self.sampled = Some(now);
-        self.sample_total = self.sample_total.saturating_add(1);
+        if periodic {
+            self.sampled = Some(now);
+            self.sample_total = self.sample_total.saturating_add(1);
+        }
         let at = unix_seconds();
         let mono_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         self.collection_started_at.get_or_insert(at);
@@ -1133,7 +1145,7 @@ impl Recorder {
             let current = json!({
                 "schema":2, "enabled":true, "secondary":true, "family":self.family,
                 "controller_pid":std::process::id(), "controller_start_ticks":ticks,
-                "captured_at":at, "collection":self.collection_json(mono_ms),
+                "captured_at":at, "request_id":self.refresh_request_id, "collection":self.collection_json(mono_ms),
                 "counters": {
                     "workers_running":counts.workers_running,"workers_live":counts.workers_live,
                     "workers_result_pending":counts.workers_result_pending,"workers_join_pending":counts.workers_join_pending,
@@ -1239,6 +1251,7 @@ impl Recorder {
                 proc_stat,
                 mono_ms,
                 self.cpu_ticks_per_second,
+                periodic,
             );
             // A restart between procfs reads invalidates the entire sample.
             if ticks.is_some() && process_memory::start_ticks(&base) != ticks {
@@ -1285,7 +1298,9 @@ impl Recorder {
                 json!(tables)
             };
             let measurement = Measurement::from_report(&process, &detail, mono_ms);
-            if let Some(anomaly) = self.process_growth[index].record(measurement, name, at) {
+            if periodic
+                && let Some(anomaly) = self.process_growth[index].record(measurement, name, at)
+            {
                 self.record_anomaly(anomaly);
             }
             let previous = self.first_details.get(name);
@@ -1326,121 +1341,110 @@ impl Recorder {
             self.memory_pid = Some(primary_pid);
             self.memory_start_ticks = primary_start_ticks;
         }
-        let field_i64 = |process: Option<&Value>, key: &str| {
-            process
-                .and_then(|process| process.get(key))
-                .and_then(|value| {
-                    value
-                        .as_i64()
-                        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                })
-        };
-        let primary_name = primary
-            .and_then(|process| process["name"].as_str())
-            .unwrap_or_default();
-        let primary_detail = details
-            .iter()
-            .find(|detail| detail["name"].as_str() == Some(primary_name))
-            .map(|detail| &detail["latest"]);
-        let detail_i64 = |key: &str| {
-            primary_detail
-                .and_then(|detail| detail.get(key))
-                .and_then(|value| {
-                    value
-                        .as_i64()
-                        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                })
-        };
-        let rollup_status = rollup_status_code(
-            primary_detail
-                .and_then(|detail| detail["smaps_rollup_status"].as_str())
-                .unwrap_or("not-read"),
-        );
-        let rollup_errno = detail_i64("smaps_rollup_errno").filter(|error| *error != 0);
-        let rollup_value = |key: &str| {
-            primary_detail
-                .and_then(|detail| detail.get("smaps_rollup"))
-                .and_then(|rollup| rollup.get(key))
-                .and_then(|value| {
-                    value
-                        .as_i64()
-                        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                })
-                .unwrap_or(-1)
-        };
-        let rollup = if rollup_status != ROLLUP_OK && rollup_value("rss_kib") < 0 {
-            None
-        } else {
-            Some(
-                [
-                    "rss_kib",
-                    "pss_kib",
-                    "anonymous_kib",
-                    "private_dirty_kib",
-                    "swap_kib",
+        if periodic {
+            let field_i64 = |process: Option<&Value>, key: &str| {
+                process
+                    .and_then(|process| process.get(key))
+                    .and_then(|value| {
+                        value
+                            .as_i64()
+                            .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+                    })
+            };
+            let primary_name = primary
+                .and_then(|process| process["name"].as_str())
+                .unwrap_or_default();
+            let primary_detail = details
+                .iter()
+                .find(|detail| detail["name"].as_str() == Some(primary_name))
+                .map(|detail| &detail["latest"]);
+            let detail_i64 = |key: &str| {
+                primary_detail
+                    .and_then(|detail| detail.get(key))
+                    .and_then(|value| {
+                        value
+                            .as_i64()
+                            .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+                    })
+            };
+            let rollup_status = rollup_status_code(
+                primary_detail
+                    .and_then(|detail| detail["smaps_rollup_status"].as_str())
+                    .unwrap_or("not-read"),
+            );
+            let rollup_errno = detail_i64("smaps_rollup_errno").filter(|error| *error != 0);
+            let rollup_value = |key: &str| {
+                primary_detail
+                    .and_then(|detail| detail.get("smaps_rollup"))
+                    .and_then(|rollup| rollup.get(key))
+                    .and_then(|value| {
+                        value
+                            .as_i64()
+                            .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+                    })
+                    .unwrap_or(-1)
+            };
+            let rollup = if rollup_status != ROLLUP_OK && rollup_value("rss_kib") < 0 {
+                None
+            } else {
+                Some(
+                    [
+                        "rss_kib",
+                        "pss_kib",
+                        "anonymous_kib",
+                        "private_dirty_kib",
+                        "swap_kib",
+                    ]
+                    .map(|key| compact_kib(rollup_value(key))),
+                )
+            };
+            let rss_kib = compact_kib(field_i64(primary, "rss_kib").unwrap_or(-1));
+            let vm_data_kib = compact_kib(field_i64(primary, "vm_data_kib").unwrap_or(-1));
+            let vm_swap_kib = compact_kib(field_i64(primary, "vm_swap_kib").unwrap_or(-1));
+            let rss_anon_kib = compact_kib(field_i64(primary, "anon_kib").unwrap_or(-1));
+            let row = MemoryRow {
+                at,
+                mono_s: mono_ms / 1000,
+                rss_kib,
+                vm_data_kib,
+                vm_swap_kib,
+                rollup_status,
+                rollup_errno: rollup_errno.and_then(|errno| i32::try_from(errno).ok()),
+                rollup,
+                rss_anon_kib,
+                bytes: [
+                    counts.catalog_bytes,
+                    counts.http_bytes,
+                    counts.snapshot_bytes,
+                    counts.tracked_tcp_bytes,
+                    counts.tracked_quic_bytes,
+                    counts.tracked_tls_bytes,
                 ]
-                .map(|key| compact_kib(rollup_value(key))),
-            )
-        };
-        let rss_kib = compact_kib(field_i64(primary, "rss_kib").unwrap_or(-1));
-        let vm_data_kib = compact_kib(field_i64(primary, "vm_data_kib").unwrap_or(-1));
-        let vm_swap_kib = compact_kib(field_i64(primary, "vm_swap_kib").unwrap_or(-1));
-        let rss_anon_kib = compact_kib(field_i64(primary, "anon_kib").unwrap_or(-1));
-        let row = MemoryRow {
-            at,
-            mono_s: mono_ms / 1000,
-            rss_kib,
-            vm_data_kib,
-            vm_swap_kib,
-            rollup_status,
-            rollup_errno: rollup_errno.and_then(|errno| i32::try_from(errno).ok()),
-            rollup,
-            rss_anon_kib,
-            bytes: [
-                counts.catalog_bytes,
-                counts.http_bytes,
-                counts.snapshot_bytes,
-                counts.tracked_tcp_bytes,
-                counts.tracked_quic_bytes,
-                counts.tracked_tls_bytes,
-            ]
-            .map(compact_bytes),
-            counts: [
-                counts.tasks as u64,
-                counts.workers_live,
-                counts.workers_result_pending,
-                counts.workers_join_pending,
-            ]
-            .map(compact_count),
-            epoch: self.memory_epoch,
-        };
-        self.memory_total = self.memory_total.saturating_add(1);
-        if self.memory_history.len() == MEMORY_HISTORY_CAPACITY {
-            self.memory_history.pop_front();
-        } else if self.memory_history.len() == self.memory_history.capacity() {
-            let remaining = MEMORY_HISTORY_CAPACITY - self.memory_history.len();
-            self.memory_history
-                .reserve_exact(remaining.min(self.memory_history.len().max(4)));
+                .map(compact_bytes),
+                counts: [
+                    counts.tasks as u64,
+                    counts.workers_live,
+                    counts.workers_result_pending,
+                    counts.workers_join_pending,
+                ]
+                .map(compact_count),
+                epoch: self.memory_epoch,
+            };
+            self.memory_total = self.memory_total.saturating_add(1);
+            if self.memory_history.len() == MEMORY_HISTORY_CAPACITY {
+                self.memory_history.pop_front();
+            } else if self.memory_history.len() == self.memory_history.capacity() {
+                let remaining = MEMORY_HISTORY_CAPACITY - self.memory_history.len();
+                self.memory_history
+                    .reserve_exact(remaining.min(self.memory_history.len().max(4)));
+            }
+            self.memory_history.push_back(row);
         }
-        self.memory_history.push_back(row);
 
-        let conntrack_count =
-            read_number(&self.proc_dir.join("sys/net/netfilter/nf_conntrack_count"));
-        let limit_age_ms = self.last_limit_change.map(|started| {
-            now.saturating_duration_since(started)
-                .as_millis()
-                .min(u64::MAX as u128) as u64
-        });
         let process_totals = evidence::process_totals(&processes);
         let datapath_identity = datapath
             .each_ref()
             .map(|(family, _, health, _, _)| datapath_identity(&self.proc_dir, *family, health));
-        let datapath_flows = datapath
-            .iter()
-            .zip(datapath_identity)
-            .filter(|((_, _, _, fresh, _), identity)| *fresh && *identity == Some(true))
-            .filter_map(|((_, _, value, _, _), _)| value["flows"].as_u64())
-            .reduce(u64::saturating_add);
         let telegram = processes.iter().find(|row| row["name"] == "r2o-telegram");
         let telegram = evidence::telegram(
             &self.health_dir,
@@ -1450,88 +1454,103 @@ impl Recorder {
                 .filter(|pid| *pid != 0),
             telegram.and_then(|row| row["start_ticks"].as_u64()),
         );
-        let [mem_total_kib, mem_available_kib] = meminfo(&self.proc_dir);
-        let sample = json!({
-            "at": at,
-            "mono_ms": mono_ms,
-            "mem_total_kib": mem_total_kib,
-            "mem_available_kib": mem_available_kib,
-            "system_conntrack": conntrack_count,
-            "datapath_flows": datapath_flows,
-            "datapath_packets_v4_v6": datapath.each_ref().into_iter().zip(datapath_identity).map(|((_, _, value, fresh, _), identity)| {
-                (*fresh && identity == Some(true)).then(|| value["nfqueue"]["packets"].as_u64()).flatten()
-            }).collect::<Vec<_>>(),
-            "primary_controller_discovery_signals_received": counts.discovery_signals_received,
-            "charged_probes":counts.charged_probes,
-            "http_records": counts.http_records,
-            "http_queued": counts.http_queued,
-            "boxes": counts.boxes,
-            "bindings": counts.bindings,
-            "plans": counts.plans,
-            "observations": counts.observations,
-            "active": counts.active,
-            "queued": counts.queued,
-            "tasks": counts.tasks,
-            "snapshots": counts.snapshots,
-            "snapshot_bytes": counts.snapshot_bytes,
-            "catalog_bytes": counts.catalog_bytes,
-            "workers_running": counts.workers_running,
-            "workers_live": counts.workers_live,
-            "workers_result_pending": counts.workers_result_pending,
-            "workers_join_pending": counts.workers_join_pending,
-            "worker_oldest_age_ms": counts.worker_oldest_age_ms,
-            "worker_oldest_type": counts.worker_oldest_type,
-            "last_measurement_age_ms": counts.last_measurement_age_ms,
-            "workers_started": counts.workers_started,
-            "workers_joined": counts.workers_joined,
-            "worker_start_failures": counts.worker_start_failures,
-            "worker_join_failures": counts.worker_join_failures,
-            "http_failures": counts.http_failures,
-            "http_bytes": counts.http_bytes,
-            "http_records_bytes": counts.http_records_bytes,
-            "http_queue_bytes": counts.http_queue_bytes,
-            "http_failure_bytes": counts.http_failure_bytes,
-            "http_failure_limit_hits": counts.http_failure_limit_hits,
-            "http_failure_record_limit_hits": counts.http_failure_record_limit_hits,
-            "http_failure_alloc_failures": counts.http_failure_alloc_failures,
-            "http_record_limit_hits": counts.http_record_limit_hits,
-            "http_record_alloc_failures": counts.http_record_alloc_failures,
-            "http_queue_limit_hits": counts.http_queue_limit_hits,
-            "http_queue_alloc_failures": counts.http_queue_alloc_failures,
-            "measurement_limit": counts.measurement_limit,
-            "measurement_slots": counts.measurement_slots,
-            "resources_valid": counts.resources_valid,
-            "cpu_valid": counts.cpu_valid,
-            "cpu_free_pct": counts.cpu_free_pct,
-            "cpu_usage_pct": counts.cpu_usage_pct,
-            "busiest_core_usage_pct": counts.busiest_core_usage_pct,
-            "scheduler_cpu_reserve_pct": counts.cpu_free_pct,
-            "scheduler_cpu_available_millicores": counts.scheduler_cpu_available_millicores,
-            "discovery_queued": counts.discovery_queued,
-            "mem_valid": counts.mem_valid,
-            "scheduler_mem_avail_kib": counts.mem_valid.then_some(counts.mem_avail_kb),
-            "scheduler_mem_total_kib": counts.mem_valid.then_some(counts.mem_total_kb),
-            "scheduler_mem_reserve_kib": counts.mem_valid.then_some(counts.mem_reserve_kb),
-            "conntrack_valid": counts.conntrack_valid,
-            "conntrack_count": counts.conntrack_valid.then_some(counts.conntrack_count),
-            "conntrack_max": counts.conntrack_valid.then_some(counts.conntrack_max),
-            "limiter_mask": counts.limiter_mask,
-            "grow_pending": counts.grow_pending,
-            "resource_sequence": counts.resource_sequence,
-            "limit_sequence": counts.limit_sequence,
-            "limit_age_ms": limit_age_ms,
-            "task_states": task_states_json(&counts),
-            "limit_reason": limit_reason_values(&counts),
-            "processes": processes,
-        });
-        let Ok(sample) = serde_json::value::to_raw_value(&sample) else {
-            self.record_write_error("serialize", 0);
-            return;
-        };
-        if self.samples.len() == SAMPLE_CAPACITY {
-            self.samples.pop_front();
+        if periodic {
+            let conntrack_count =
+                read_number(&self.proc_dir.join("sys/net/netfilter/nf_conntrack_count"));
+            let limit_age_ms = self.last_limit_change.map(|started| {
+                now.saturating_duration_since(started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            });
+            let datapath_flows = datapath
+                .iter()
+                .zip(datapath_identity)
+                .filter(|((_, _, _, fresh, _), identity)| *fresh && *identity == Some(true))
+                .filter_map(|((_, _, value, _, _), _)| value["flows"].as_u64())
+                .reduce(u64::saturating_add);
+            let [mem_total_kib, mem_available_kib] = meminfo(&self.proc_dir);
+            let sample = json!({
+                "at": at,
+                "mono_ms": mono_ms,
+                "mem_total_kib": mem_total_kib,
+                "mem_available_kib": mem_available_kib,
+                "system_conntrack": conntrack_count,
+                "datapath_flows": datapath_flows,
+                "datapath_packets_v4_v6": datapath.each_ref().into_iter().zip(datapath_identity).map(|((_, _, value, fresh, _), identity)| {
+                    (*fresh && identity == Some(true)).then(|| value["nfqueue"]["packets"].as_u64()).flatten()
+                }).collect::<Vec<_>>(),
+                "primary_controller_discovery_signals_received": counts.discovery_signals_received,
+                "charged_probes":counts.charged_probes,
+                "http_records": counts.http_records,
+                "http_queued": counts.http_queued,
+                "boxes": counts.boxes,
+                "bindings": counts.bindings,
+                "plans": counts.plans,
+                "observations": counts.observations,
+                "active": counts.active,
+                "queued": counts.queued,
+                "tasks": counts.tasks,
+                "snapshots": counts.snapshots,
+                "snapshot_bytes": counts.snapshot_bytes,
+                "catalog_bytes": counts.catalog_bytes,
+                "workers_running": counts.workers_running,
+                "workers_live": counts.workers_live,
+                "workers_result_pending": counts.workers_result_pending,
+                "workers_join_pending": counts.workers_join_pending,
+                "worker_oldest_age_ms": counts.worker_oldest_age_ms,
+                "worker_oldest_type": counts.worker_oldest_type,
+                "last_measurement_age_ms": counts.last_measurement_age_ms,
+                "workers_started": counts.workers_started,
+                "workers_joined": counts.workers_joined,
+                "worker_start_failures": counts.worker_start_failures,
+                "worker_join_failures": counts.worker_join_failures,
+                "http_failures": counts.http_failures,
+                "http_bytes": counts.http_bytes,
+                "http_records_bytes": counts.http_records_bytes,
+                "http_queue_bytes": counts.http_queue_bytes,
+                "http_failure_bytes": counts.http_failure_bytes,
+                "http_failure_limit_hits": counts.http_failure_limit_hits,
+                "http_failure_record_limit_hits": counts.http_failure_record_limit_hits,
+                "http_failure_alloc_failures": counts.http_failure_alloc_failures,
+                "http_record_limit_hits": counts.http_record_limit_hits,
+                "http_record_alloc_failures": counts.http_record_alloc_failures,
+                "http_queue_limit_hits": counts.http_queue_limit_hits,
+                "http_queue_alloc_failures": counts.http_queue_alloc_failures,
+                "measurement_limit": counts.measurement_limit,
+                "measurement_slots": counts.measurement_slots,
+                "resources_valid": counts.resources_valid,
+                "cpu_valid": counts.cpu_valid,
+                "cpu_free_pct": counts.cpu_free_pct,
+                "cpu_usage_pct": counts.cpu_usage_pct,
+                "busiest_core_usage_pct": counts.busiest_core_usage_pct,
+                "scheduler_cpu_reserve_pct": counts.cpu_free_pct,
+                "scheduler_cpu_available_millicores": counts.scheduler_cpu_available_millicores,
+                "discovery_queued": counts.discovery_queued,
+                "mem_valid": counts.mem_valid,
+                "scheduler_mem_avail_kib": counts.mem_valid.then_some(counts.mem_avail_kb),
+                "scheduler_mem_total_kib": counts.mem_valid.then_some(counts.mem_total_kb),
+                "scheduler_mem_reserve_kib": counts.mem_valid.then_some(counts.mem_reserve_kb),
+                "conntrack_valid": counts.conntrack_valid,
+                "conntrack_count": counts.conntrack_valid.then_some(counts.conntrack_count),
+                "conntrack_max": counts.conntrack_valid.then_some(counts.conntrack_max),
+                "limiter_mask": counts.limiter_mask,
+                "grow_pending": counts.grow_pending,
+                "resource_sequence": counts.resource_sequence,
+                "limit_sequence": counts.limit_sequence,
+                "limit_age_ms": limit_age_ms,
+                "task_states": task_states_json(&counts),
+                "limit_reason": limit_reason_values(&counts),
+                "processes": processes,
+            });
+            let Ok(sample) = serde_json::value::to_raw_value(&sample) else {
+                self.record_write_error("serialize", 0);
+                return;
+            };
+            if self.samples.len() == SAMPLE_CAPACITY {
+                self.samples.pop_front();
+            }
+            self.samples.push_back(sample);
         }
-        self.samples.push_back(sample);
 
         let (worker_age, worker_state, worker_reason) =
             runtime_health(&self.health_dir.join("platform-health.json"));
@@ -1565,6 +1584,7 @@ impl Recorder {
             "controller_start_ticks":primary_start_ticks.or_else(|| process_memory::start_ticks(&self.proc_dir.join("self"))),
             "family": self.family,
             "captured_at": at,
+            "request_id": self.refresh_request_id,
             "collection": self.collection_json(mono_ms),
             "limit":limit_event_json(at,mono_ms,&counts),
             "limit_thresholds":crate::r2o_resource_limit::limiter_thresholds(),
@@ -2038,6 +2058,23 @@ fn diagnostics_session(dir: &Path) -> Option<(u64, u64, SystemTime)> {
     {
         Some((0, 0, metadata.modified().ok()?))
     }
+}
+
+/// The panel renames a private regular file containing one decimal timestamp.
+fn refresh_request(dir: &Path) -> Option<u64> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(dir.join("refresh.request")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = read_bounded(file, 32).ok()?;
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
 }
 
 fn read_number(path: &Path) -> Option<u64> {
@@ -3029,6 +3066,66 @@ mod tests {
         assert_eq!(process["pid"], 321);
         assert_eq!(process["rss_kib"], 2048);
         recorder.remove_test_dir(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn download_refreshes_both_families_once_without_shifting_minute_samples() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _guard = MEMORY_TEST_LOCK.lock().unwrap();
+        let root = super::TestDir::new();
+        let dir = root.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("enabled"))
+            .unwrap();
+        let mut primary = Recorder::new(dir.into(), dir.join("run"));
+        let mut ipv6 = Recorder::new(dir.into(), dir.join("run"));
+        primary.configure_family(Some(4), false);
+        ipv6.configure_family(Some(6), true);
+        primary.tick(Counts::default);
+        ipv6.tick(Counts::default);
+        let before = primary.sampled;
+        let request = dir.join("refresh.request");
+        fs::write(&request, "1024\n").unwrap();
+        for (recorder, name) in [(&mut primary, "report.json"), (&mut ipv6, "report6.json")] {
+            recorder.record(json!({"target":"fresh.example","outcome":"direct-clear"}));
+            recorder.checked = None;
+            recorder.tick(|| Counts {
+                discovery_signals_received: 357,
+                ..Default::default()
+            });
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap();
+            assert_eq!(report["request_id"], 1024);
+            assert_eq!(report["events"][0]["target"], "fresh.example");
+            assert_eq!(report["counters"]["discovery_signals_received"], 357);
+            recorder.checked = None;
+            recorder.tick(|| panic!("the same request triggered another sample"));
+        }
+        assert_eq!(primary.sampled, before);
+        assert_eq!((primary.sample_total, primary.memory_total), (1, 1));
+        assert_eq!(
+            (primary.samples.len(), primary.memory_history.len()),
+            (1, 1)
+        );
+        fs::write(dir.join("paused"), "").unwrap();
+        fs::write(&request, "1025\n").unwrap();
+        primary.checked = None;
+        primary.tick(|| panic!("a download overrode pause"));
+        fs::remove_file(dir.join("paused")).unwrap();
+        primary.checked = None;
+        primary.sampled = Some(Instant::now() - Duration::from_secs(60));
+        primary.tick(Counts::default);
+        assert_eq!((primary.sample_total, primary.memory_total), (2, 2));
+        assert_eq!(primary.refresh_request_id, Some(1025));
+        if let Some(worker) = primary.runtime.take() {
+            worker.stop_and_join();
+        }
+        super::memory_enable(false);
     }
 
     #[cfg(unix)]
