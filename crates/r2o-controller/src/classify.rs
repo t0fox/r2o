@@ -1448,6 +1448,20 @@ pub struct SeedWhole {
     pub error: Option<String>,
 }
 
+impl SeedWhole {
+    /// A partial exchange, an unmarked probe or a local error cannot
+    /// replace any live controls on the next run.
+    pub fn all_rejected(&self) -> bool {
+        self.repeats > 1
+            && self.marked
+            && self.pass == 0
+            && self.fail == self.repeats
+            && self.errors == 0
+            && self.unproven == 0
+            && self.error.is_none()
+    }
+}
+
 /// Result of the donor's standalone whole-ClientHello question.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BaseProbe {
@@ -1704,6 +1718,7 @@ struct Tally {
     unproven: usize,
     unmarked: bool,
     mixed_early: bool,
+    rechecked: bool,
     error: Option<ProbeError>,
 }
 
@@ -1894,6 +1909,22 @@ fn measure<B: ProbeBackend>(
     result: &mut ClassifyResult,
     spec: MeasureSpec<'_>,
     progress: &mut dyn FnMut(&str, usize, usize, usize),
+) -> Tally {
+    measure_series(
+        backend, target, trigger, options, result, spec, progress, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_series<B: ProbeBackend>(
+    backend: &mut B,
+    target: &ProbeTarget,
+    trigger: &Trigger,
+    options: &ClassifyOptions,
+    result: &mut ClassifyResult,
+    spec: MeasureSpec<'_>,
+    progress: &mut dyn FnMut(&str, usize, usize, usize),
+    recheck: bool,
 ) -> Tally {
     let index = add_observation(result, spec.name, spec.cuts, spec.gap);
     if spec.name == "whole"
@@ -2101,6 +2132,22 @@ fn measure<B: ProbeBackend>(
             }
         }
         progress(spec.name, result.probes, tally.pass, tally.fail);
+        // A fresh, marked rejection is the only result that can
+        // corroborate a recent complete negative series. Otherwise keep
+        // this answer and finish all three controls as usual.
+        if recheck
+            && result.probes == 1
+            && tally.fail == 1
+            && tally.errors == 0
+            && tally.unproven == 0
+            && !tally.unmarked
+            && failures_before == 0
+            && result.rst_rule_failures_since_start() == 0
+            && !stopped(options)
+        {
+            tally.rechecked = true;
+            break;
+        }
         if stop_on_mixed
             && tally.pass > 0
             && tally.fail > 0
@@ -2899,7 +2946,7 @@ pub fn run_base_with_backend_progress<B: ProbeBackend>(
 ) -> BaseProbe {
     crate::raw_probe::flush_pending_rst_releases();
     options = configured_options(options);
-    options.seed_whole = None;
+    let previous = options.seed_whole.take();
     options.run_checkpoint = None;
     let target = match parse_target(address) {
         Ok(target) => target.with_tls_name(trigger.sni()),
@@ -2915,7 +2962,28 @@ pub fn run_base_with_backend_progress<B: ProbeBackend>(
         return BaseProbe::default();
     }
     let mut result = ClassifyResult::new(address, options.repeats);
-    let base = measure_baseline(backend, &target, trigger, &options, &mut result, progress);
+    let previous = previous.filter(|seed| {
+        seed.all_rejected()
+            && seed.repeats == options.repeats
+            && seed.input == seed_input(trigger, &target)
+    });
+    let base = measure_series(
+        backend,
+        &target,
+        trigger,
+        &options,
+        &mut result,
+        MeasureSpec::whole(&options),
+        progress,
+        previous.is_some(),
+    );
+    if base.rechecked {
+        return BaseProbe {
+            seed_whole: previous,
+            blocked: true,
+            probes: result.probes,
+        };
+    }
     let complete = base.pass.saturating_add(base.fail) >= options.repeats
         && !base.error.as_ref().is_some_and(ProbeError::is_dial_timeout);
     let seed_whole = complete.then(|| SeedWhole {
@@ -2953,6 +3021,17 @@ fn configured_options(mut options: ClassifyOptions) -> ClassifyOptions {
     options
 }
 
+impl MeasureSpec<'static> {
+    fn whole(options: &ClassifyOptions) -> Self {
+        Self {
+            name: "whole",
+            cuts: &[],
+            gap: options.write_gap,
+            until_pass: false,
+        }
+    }
+}
+
 fn measure_baseline<B: ProbeBackend>(
     backend: &mut B,
     target: &ProbeTarget,
@@ -2967,12 +3046,7 @@ fn measure_baseline<B: ProbeBackend>(
         trigger,
         options,
         result,
-        MeasureSpec {
-            name: "whole",
-            cuts: &[],
-            gap: options.write_gap,
-            until_pass: false,
-        },
+        MeasureSpec::whole(options),
         progress,
     )
 }
@@ -3739,6 +3813,67 @@ mod raw_connect_fallback_tests {
 
         assert_eq!(result.verdict, Verdict::Inconclusive);
         assert_eq!(result.probes, 9);
+    }
+
+    #[test]
+    fn recheck_requires_a_matching_marked_failure_and_one_fresh_control() {
+        let (_, _, trigger, mut opts, _) = fixture(&[], &[]);
+        opts.repeats = 3;
+        let run = |ip, trigger: &Trigger, previous: Option<super::SeedWhole>, answers: Vec<_>| {
+            let (mut backend, ..) = fixture(&answers, &[]);
+            let mut options = opts.clone();
+            options.seed_whole = previous;
+            let base = super::run_base_with_backend_progress(
+                ip,
+                trigger,
+                options,
+                &mut backend,
+                &mut |_, _, _, _| {},
+            );
+            assert_eq!(base.probes, backend.targets.len());
+            base
+        };
+        use ProbeOutcome::*;
+        for ip in ["192.0.2.1:443", "[2001:db8::1]:443"] {
+            let rejects = vec![Ok(Rejected); 3];
+            let fresh = run(ip, &trigger, None, rejects.clone());
+            assert!(fresh.blocked);
+            assert_eq!(fresh.probes, 3);
+            let seed = fresh.seed_whole.unwrap();
+            let warm = run(ip, &trigger, Some(seed.clone()), vec![Ok(Rejected)]);
+            assert_eq!(warm.probes, 1);
+            assert!(warm.blocked);
+            assert_eq!(warm.seed_whole.as_ref(), Some(&seed));
+            let mut other = trigger.clone();
+            other.payload.push(1);
+            for (endpoint, hello) in [
+                (ip, &other),
+                ("192.0.2.2:443", &trigger),
+                ("192.0.2.1:444", &trigger),
+            ] {
+                assert_eq!(
+                    run(endpoint, hello, Some(seed.clone()), rejects.clone()).probes,
+                    3
+                );
+            }
+            for first in [
+                Ok(Accepted),
+                Ok(Unproven),
+                Ok(RejectedUnmarked),
+                Err(ProbeError::Local("no route".into())),
+            ] {
+                let mut answers = rejects.clone();
+                answers[0] = first;
+                let mixed = run(ip, &trigger, Some(seed.clone()), answers);
+                assert_eq!(mixed.probes, 3);
+                let mixed = mixed.seed_whole.unwrap();
+                assert!(!mixed.all_rejected());
+                assert_eq!(run(ip, &trigger, Some(mixed), rejects.clone()).probes, 3);
+            }
+            let clear = run(ip, &trigger, Some(seed), vec![Ok(Accepted); 3]);
+            assert!(!clear.blocked);
+            assert_eq!(clear.seed_whole.unwrap().pass, 3);
+        }
     }
 
     #[test]

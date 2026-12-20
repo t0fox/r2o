@@ -636,6 +636,8 @@ pub struct OwnFirstBatches<'a> {
     ready: VecDeque<OwnFirstPlan<'a>>,
     pending: Option<PendingOwnPlans<'a>>,
     pub first_reordered: bool,
+    /// Latest compatible same-shape video confirmation in this snapshot.
+    pub cluster_confirmed: i64,
 }
 
 struct PendingOwnPlans<'a> {
@@ -704,11 +706,48 @@ impl<'a> OwnFirstBatches<'a> {
         experience: Option<&outcomes::Ranking>,
         resume_after: Option<u64>,
     ) -> Self {
+        Self::with_video_resume(
+            catalog,
+            target,
+            ech_replay,
+            bound_plan_id,
+            tried,
+            seen,
+            experience,
+            resume_after.map(|key| (key, i64::MAX)),
+        )
+    }
+
+    /// Resume after the last attempted key. A newer confirmation in the same
+    /// video cluster can overtake a cursor among less suitable candidates.
+    pub fn with_video_resume(
+        catalog: &'a Catalog,
+        target: &DiscoveryTarget,
+        ech_replay: bool,
+        bound_plan_id: Option<&str>,
+        tried: &[u64],
+        seen: &[u64],
+        experience: Option<&outcomes::Ranking>,
+        resume_after: Option<(u64, i64)>,
+    ) -> Self {
         let limit = OWN_PLAN_SEEN_CAP.saturating_sub(seen.len());
         if limit == 0 {
             return Self::default();
         }
         let mut ranked = collect_own_plans(catalog, target, ech_replay, bound_plan_id, experience);
+        let cluster_confirmed = if !ech_replay
+            && matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
+            && cdn_node_cluster(&target.host).is_some()
+        {
+            ranked
+                .iter()
+                .filter(|entry| entry.tier == 0)
+                .map(|entry| entry.confirmed)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut programs = HashSet::new();
         if !tried.is_empty() || !seen.is_empty() {
             ranked.retain(|entry| {
@@ -731,7 +770,7 @@ impl<'a> OwnFirstBatches<'a> {
         ranked.sort_by_key(RankedOwnPlan::rank);
         let first_reordered =
             base_first.is_some_and(|first| ranked[0].index.get(catalog).1.text != first);
-        if let Some(key) = resume_after {
+        if let Some((key, previous)) = resume_after {
             // Keep an exact binding first even after a stalled transfer. A changed
             // catalog without the cursor simply gets the normal ordering.
             let fixed = ranked.partition_point(|entry| entry.lead);
@@ -739,7 +778,16 @@ impl<'a> OwnFirstBatches<'a> {
             if let Some(index) = rest.iter().position(|entry| {
                 crate::r2o_fallback::tried_key(&entry.index.get(catalog).1.text) == key
             }) {
-                rest.rotate_left(index + 1);
+                // Only fresh cluster plans jump the queue. Repeating the
+                // same snapshot must still advance past already tried peers.
+                let mut fresh = 0;
+                if rest[index].tier != 0 && cluster_confirmed > previous {
+                    let peers = rest.partition_point(|entry| entry.tier == 0);
+                    let peers = &mut rest[..peers];
+                    peers.sort_by_key(|entry| entry.confirmed <= previous);
+                    fresh = peers.partition_point(|entry| entry.confirmed > previous);
+                }
+                rest[fresh..].rotate_left(index + 1 - fresh);
             }
         }
         let mut ranked = ranked.into_iter();
@@ -761,6 +809,7 @@ impl<'a> OwnFirstBatches<'a> {
             ready,
             pending: None,
             first_reordered,
+            cluster_confirmed,
         };
         if limit > 0 && ranked.len() > 0 {
             let mut remaining = Vec::with_capacity(ranked.len());
@@ -3858,6 +3907,109 @@ mod tests {
             ..Binding::default()
         });
         record.bindings.last_mut().unwrap()
+    }
+
+    #[test]
+    fn video_resume_promotes_only_fresh_compatible_peers_then_advances() {
+        use crate::r2o_fallback::tried_key;
+        for family in [4, 6] {
+            let target = DiscoveryTarget {
+                host: "rr2---sn-test.video.example".into(),
+                endpoint: if family == 4 {
+                    "192.0.2.3:443"
+                } else {
+                    "[2001:db8::3]:443"
+                }
+                .into(),
+                family,
+                tcp_profile: 2,
+                shape: SHAPE_MODERN,
+            };
+            let mut catalog = Catalog::default();
+            let mut record = BoxRecord::default();
+            for i in 0..15 {
+                let peer = save_own_candidate(&mut record, format!("candidate-{i}"), 100 - i);
+                peer.family = family;
+                peer.tcp_profile = target.tcp_profile;
+                peer.confirmed = 10;
+                match i {
+                    0 => peer.target = target.host.clone(),
+                    1 | 11.. => {
+                        peer.target = "r4---sn-test.peer.example".into();
+                        peer.level = 2;
+                        peer.verified_by = 1;
+                    }
+                    _ => {}
+                }
+            }
+            record.bindings[11].confirmed = 20;
+            record.bindings[12].confirmed = 30;
+            record.bindings[12].tcp_profile = 1;
+            record.bindings[13].confirmed = 40;
+            record.bindings[13].family = if family == 4 { 6 } else { 4 };
+            record.bindings[14].confirmed = 50;
+            record.bindings[14].recheck_since = Some(1);
+            catalog.boxes.push(record);
+            let resume = |cursor| {
+                super::OwnFirstBatches::with_video_resume(
+                    &catalog,
+                    &target,
+                    false,
+                    Some("plan-0"),
+                    &[],
+                    &[],
+                    None,
+                    cursor,
+                )
+            };
+            let after = tried_key("candidate-3");
+            let mut key_only = super::OwnFirstBatches::with_resume(
+                &catalog,
+                &target,
+                false,
+                Some("plan-0"),
+                &[],
+                &[],
+                None,
+                Some(after),
+            );
+            let first = key_only.next_batch();
+            assert_eq!(first.len(), 8);
+            assert_eq!(first[1].plan.id, "plan-4");
+            assert_eq!(key_only.next_batch()[1].plan.id, "plan-11");
+            let mut batches = resume(Some((after, 10)));
+            assert_eq!(batches.cluster_confirmed, 20);
+            let mut ids = Vec::new();
+            loop {
+                let batch = batches.next_batch();
+                if batch.is_empty() {
+                    break;
+                }
+                ids.extend(batch.into_iter().map(|plan| plan.plan.id.as_str()));
+            }
+            assert_eq!(
+                ids,
+                [
+                    "plan-0", "plan-11", "plan-4", "plan-5", "plan-6", "plan-7", "plan-8",
+                    "plan-9", "plan-10", "plan-1", "plan-2", "plan-3",
+                ]
+            );
+
+            // One non-bound attempt fits per search. Every other eligible
+            // candidate must get a turn, even across a batch boundary.
+            let mut cursor = Some((after, batches.cluster_confirmed));
+            let mut visited = std::collections::HashSet::new();
+            for _ in 1..ids.len() {
+                let mut next = resume(cursor);
+                let batch = next.next_batch();
+                assert_eq!(batch[0].plan.id, "plan-0");
+                assert!(visited.insert(batch[1].key));
+                cursor = Some((batch[1].key, next.cluster_confirmed));
+            }
+            assert_eq!(cursor, Some((after, 20)));
+            let mut stale = resume(Some((tried_key("removed"), 10)));
+            assert_eq!(stale.next_batch()[1].plan.id, "plan-1");
+        }
     }
 
     // Repeated calls to the original one-batch selector are the oracle. Tried

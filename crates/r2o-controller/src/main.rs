@@ -13518,17 +13518,18 @@ impl<'a> R2oCandidateTrialPolicy<'a> {
         }
     }
 
-    /// Leave room for classification after three full verification steps.
-    /// A fast response can still advance through multiple catalog batches.
+    /// Both windows start at the same instant, including across batches.
     fn saved_plans(
         self,
         target: &r2o_controller::discovery::DiscoveryTarget,
         now: std::time::Instant,
+        progressed: bool,
     ) -> Self {
         if !r2o_video_tls_target(target) {
             return self;
         }
-        let window = r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT * 3;
+        let window =
+            r2o_controller::fetch::R2O_VERIFY_STEP_TIMEOUT * if progressed { 9 } else { 6 };
         Self {
             deadline: self.deadline.min(now + window),
             ..self
@@ -13667,6 +13668,18 @@ struct R2oCandidateTrialEvidence {
     layered_rx_handled: bool,
     layered_rx_proven: bool,
     preparation_error: bool,
+}
+
+#[cfg(unix)]
+impl R2oCandidateTrialEvidence {
+    fn catalog_progress(self, applied: bool) -> bool {
+        applied
+            && self.transport_established
+            && !self.connect_timeout
+            && !self.preparation_error
+            && !self.local_limit
+            && self.dropped_before == self.dropped_after
+    }
 }
 
 #[cfg(unix)]
@@ -17601,7 +17614,12 @@ fn r2o_video_tls_target(target: &r2o_controller::discovery::DiscoveryTarget) -> 
 }
 
 #[cfg(unix)]
-const R2O_VIDEO_SEARCH_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+const R2O_VIDEO_SEARCH_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(unix)]
+const R2O_VIDEO_PROGRESS_LIFETIME: std::time::Duration = std::time::Duration::from_secs(180);
+#[cfg(unix)]
+// Include the longest active search and retry delay, without sliding on reuse.
+const R2O_VIDEO_BASE_RECHECK: std::time::Duration = R2O_DISCOVERY_TASK_LIFETIME;
 #[cfg(unix)]
 const R2O_DISCOVERY_BRIDGE_WAIT_MS: u32 = 2500;
 
@@ -18928,8 +18946,9 @@ fn возврат_к_классификации_сохраняет_длител�
 
 #[cfg(unix)]
 struct R2oDiscoverySearch {
-    // One catalog cursor per existing search slot, without client bytes or a new timer.
-    video_cursor: Option<(std::time::Instant, u64)>,
+    // Bound by the existing search slots. Neither field retains a ClientHello.
+    video_cursor: Option<(std::time::Instant, (u64, i64))>,
+    video_base: Option<Box<R2oVideoBase>>,
     target: r2o_controller::discovery::DiscoveryTarget,
     queued_at: std::time::Instant,
     started_at: Option<std::time::Instant>,
@@ -18964,15 +18983,35 @@ struct R2oDiscoverySearch {
 }
 
 #[cfg(unix)]
+struct R2oVideoBase {
+    expires: std::time::Instant,
+    scope: discovery_outcomes::ProbeScope,
+    timestamps: Option<bool>,
+    seed: r2o_controller::classify::SeedWhole,
+}
+
+#[cfg(unix)]
 impl R2oDiscoverySearch {
     fn set_target(&mut self, target: &r2o_controller::discovery::DiscoveryTarget) {
         if self.target != *target {
             self.video_cursor = None;
+            self.video_base = None;
             self.target = target.clone();
         }
     }
 
-    fn take_video_cursor(&mut self, now: std::time::Instant) -> Option<u64> {
+    fn take_video_base(
+        &mut self,
+        now: std::time::Instant,
+        scope: Option<discovery_outcomes::ProbeScope>,
+        timestamps: Option<bool>,
+    ) -> Option<Box<R2oVideoBase>> {
+        self.video_base.take().filter(|base| {
+            now < base.expires && Some(base.scope) == scope && base.timestamps == timestamps
+        })
+    }
+
+    fn take_video_cursor(&mut self, now: std::time::Instant) -> Option<(u64, i64)> {
         self.video_cursor
             .take()
             .filter(|(until, _)| now < *until)
@@ -19020,6 +19059,17 @@ fn r2o_ask_question_text(question: &str) -> String {
 
 #[cfg(unix)]
 impl R2oDiscoverySearches {
+    fn offer_own_batch(
+        &mut self,
+        key: &R2oDiscoveryTaskKey,
+        batch: &[r2o_controller::discovery::OwnFirstPlan<'_>],
+    ) {
+        let history = self.own_plan_history.entry(key.clone()).or_default();
+        for candidate in batch {
+            R2oOwnPlanHistory::remember(&mut history.offered, candidate.key);
+        }
+    }
+
     fn diagnostic_snapshot_count(
         &self,
         task_slots: &[Option<R2oDiscoveryTaskKey>],
@@ -19094,6 +19144,7 @@ impl R2oDiscoverySearches {
                 props: R2oPropsState::default(),
                 diagnostic_phase: None,
                 video_cursor: None,
+                video_base: None,
                 recipe_use: recipe_use::Task::default(),
             });
         if phase == "ожидает безопасного слота замера" || starting_run
@@ -19569,13 +19620,15 @@ impl R2oDiscoverySearches {
         if search.phase != phase {
             search.enter_phase(phase, std::time::Instant::now());
         }
-        // Сырой вопрос в ask_question (96 байт)
-        // и pass+fail в ask_probes. Панельный формат counters остаётся
-        // отдельным полем и в live.json не уходит.
+        // pass/fail are cumulative per question. Reports 1, 2, 3 must
+        // not become six probes. The run counter also covers TCP controls.
+        let uncounted = search
+            .ask_base
+            .saturating_add(probes)
+            .saturating_sub(search.ask_probes);
         search.ask_probes = search
             .ask_probes
-            .saturating_add(passed)
-            .saturating_add(failed);
+            .saturating_add(uncounted.min(passed.saturating_add(failed)));
         search.ask_question = r2o_ask_question_text(probe);
         search.question = format!(
             "{probe} · проверок: {}, прошло: {passed}, отказов: {failed}",
@@ -23781,6 +23834,10 @@ impl DiscoveryWorker {
             let lifetime = r2o_tls_search_lifetime(&target);
             let runner_deadline = runner_started + lifetime;
             let trial_policy = R2oCandidateTrialPolicy::until(&cancel, runner_deadline);
+            // The closures recording outcomes must see the same deadline as the verifier.
+            let active_lifetime = std::cell::Cell::new(lifetime);
+            let video_tls = r2o_video_tls_target(&target);
+            let mut catalog_progress = false;
             let recipe_task_key = r2o_discovery_task_key(&target);
             // Слот уже выдан. Резолв мог уточнить адрес той же задачи.
             let recipe_report_id = runner_searches
@@ -23964,9 +24021,11 @@ impl DiscoveryWorker {
                 })
             };
             let begin_attempt = || {
-                (learn_tls && trial_policy.active())
-                    .then(|| route_checks.sample(lookup_route))
-                    .flatten()
+                (learn_tls
+                    && !cancel.load(Ordering::Relaxed)
+                    && std::time::Instant::now() < runner_started + active_lifetime.get())
+                .then(|| route_checks.sample(lookup_route))
+                .flatten()
             };
             let probe_scope = begin_attempt();
             let target_key = || discovery_outcomes::target_key(&target);
@@ -23992,7 +24051,10 @@ impl DiscoveryWorker {
                     return None;
                 }
                 let active = !cancel.load(Ordering::Relaxed)
-                    && r2o_discovery_trial_time_available(runner_started.elapsed(), lifetime);
+                    && r2o_discovery_trial_time_available(
+                        runner_started.elapsed(),
+                        active_lifetime.get(),
+                    );
                 let elapsed = started.elapsed();
                 let kind = r2o_discovery_attempt_result(result, applied, evidence, active);
                 let scope = if matches!(
@@ -24105,7 +24167,10 @@ impl DiscoveryWorker {
                         return None;
                     }
                     let active = !cancel.load(Ordering::Relaxed)
-                        && r2o_discovery_trial_time_available(runner_started.elapsed(), lifetime);
+                        && r2o_discovery_trial_time_available(
+                            runner_started.elapsed(),
+                            active_lifetime.get(),
+                        );
                     let elapsed = started.elapsed();
                     let kind = r2o_discovery_attempt_result(result, applied, evidence, active);
                     let scope = if matches!(
@@ -24186,7 +24251,7 @@ impl DiscoveryWorker {
                 ech_config.is_some(),
                 client_hello.is_some(),
             );
-            let own_bound_plan_id = trigger_planned
+            let priority_plan = (trigger_planned || video_tls)
                 .then(|| {
                     candidate_catalog.as_deref().and_then(|catalog| {
                         r2o_controller::discovery::own_first_bound_plan_id(
@@ -24197,6 +24262,9 @@ impl DiscoveryWorker {
                     })
                 })
                 .flatten();
+            // The verification budget gate applies only to the plan of
+            // the suspect flow. A priority hint must not alter that gate.
+            let own_bound_plan_id = trigger_planned.then(|| priority_plan.clone()).flatten();
             let mut own_seen = Vec::new();
             let resume_after;
             let mut own_tried = persisted_ech_tried;
@@ -24279,11 +24347,11 @@ impl DiscoveryWorker {
                 let batches = candidate_catalog.as_deref().map_or_else(
                     r2o_controller::discovery::OwnFirstBatches::default,
                     |catalog| {
-                        r2o_controller::discovery::OwnFirstBatches::with_resume(
+                        r2o_controller::discovery::OwnFirstBatches::with_video_resume(
                             catalog,
                             &target,
                             ech_replay,
-                            own_bound_plan_id.as_deref(),
+                            priority_plan.as_deref(),
                             tried,
                             seen,
                             plan_ranking.as_ref(),
@@ -24316,25 +24384,50 @@ impl DiscoveryWorker {
                 && let Ok(trigger) =
                     r2o_discovery_trigger(&target, client_hello.as_deref(), ech_config.as_ref())
             {
-                {
+                // The direct socket may have a different policy mark. Its
+                // two lookups must not use up the verifier's route samples.
+                let direct_scope = || r2o_local_probe_scope(&target, mark);
+                let previous_scope = (video_tls
+                    && learn_tls
+                    && mark.is_some_and(|m| m != 0)
+                    && trial_policy.active())
+                .then(direct_scope)
+                .flatten();
+                let recent_base = {
                     let mut searches = runner_searches
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     searches.update(&target, "проверяем целое приветствие", 0, 0, "", "");
-                }
+                    // Register the first video batch before the first progress callback.
+                    // Another worker may confirm the same plan during the direct control.
+                    if video_tls && let Some(batch) = &first_own_batch {
+                        searches.offer_own_batch(&task_key, batch);
+                    }
+                    searches
+                        .entries
+                        .get_mut(&task_key)
+                        .filter(|search| video_tls && search.target == target)
+                        .and_then(|search| {
+                            search.take_video_base(
+                                std::time::Instant::now(),
+                                previous_scope,
+                                client_has_tcp_timestamps,
+                            )
+                        })
+                };
                 let base_options = r2o_discovery_classify_options(
                     mark,
                     client_has_tcp_timestamps,
                     target.tcp_profile(),
                     Arc::clone(&cancel),
-                    None,
+                    recent_base.as_ref().map(|base| base.seed.clone()),
                 );
                 // C `ask_settle`: старт отдельного базового прогона.
                 runner_searches
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .begin_ask_run(&target);
-                let (base, _) =
+                let (base, base_timeout) =
                     r2o_run_with_deadline(Arc::clone(&cancel), runner_deadline, |task_cancel| {
                         let mut options = base_options;
                         options.cancel = Some(task_cancel);
@@ -24358,7 +24451,34 @@ impl DiscoveryWorker {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .settle_ask(&target, base.probes);
                 seed_whole = base.seed_whole;
-                if base.blocked {
+                if let Some(scope) = previous_scope
+                    && !base_timeout
+                    && !cancel.load(Ordering::Relaxed)
+                    && let Some(seed) = seed_whole.as_ref().filter(|seed| seed.all_rejected())
+                {
+                    if direct_scope() != Some(scope) {
+                        // Never carry a stale result into the full classifier on a new path.
+                        seed_whole = None;
+                    } else if let Some(search) = runner_searches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .get_mut(&task_key)
+                        .filter(|search| search.target == target)
+                    {
+                        search.video_base = if base_probes == 1 {
+                            recent_base
+                        } else {
+                            Some(Box::new(R2oVideoBase {
+                                expires: std::time::Instant::now() + R2O_VIDEO_BASE_RECHECK,
+                                scope,
+                                timestamps: client_has_tcp_timestamps,
+                                seed: seed.clone(),
+                            }))
+                        };
+                    }
+                }
+                if base.blocked && seed_whole.is_some() {
                     let own_cached_volume_cut = r2o_discovery_cached_volume_cut(
                         &runner_volume_searches,
                         &target,
@@ -24375,13 +24495,15 @@ impl DiscoveryWorker {
                     );
                     let probe_cap = search_probe_cap;
                     let mut last_attempted = None;
-                    let saved_policy = trial_policy.saved_plans(&target, std::time::Instant::now());
+                    let saved_started = std::time::Instant::now();
+                    let mut saved_policy = trial_policy.saved_plans(&target, saved_started, false);
                     loop {
                         if !saved_policy.active()
                             || base_probes.saturating_add(own_probes) >= probe_cap
                         {
                             break;
                         }
+                        let already_offered = video_tls && first_own_batch.is_some();
                         let batch = first_own_batch.take().unwrap_or_else(|| {
                             own_batches
                                 .get_or_insert_with(|| prepare_own_batches(&own_tried, &own_seen))
@@ -24390,19 +24512,13 @@ impl DiscoveryWorker {
                         if batch.is_empty() {
                             break;
                         }
-                        {
-                            let mut searches = runner_searches
+                        if !already_offered {
+                            runner_searches
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let history = searches
-                                .own_plan_history
-                                .entry(task_key.clone())
-                                .or_default();
-                            for candidate in &batch {
-                                own_seen.push(candidate.key);
-                                R2oOwnPlanHistory::remember(&mut history.offered, candidate.key);
-                            }
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .offer_own_batch(&task_key, &batch);
                         }
+                        own_seen.extend(batch.iter().map(|candidate| candidate.key));
                         for candidate in batch {
                             if !saved_policy.active()
                                 || base_probes.saturating_add(own_probes) >= probe_cap
@@ -24484,6 +24600,15 @@ impl DiscoveryWorker {
                             );
                             if attempts > 0 {
                                 last_attempted = Some(candidate.key);
+                                if video_tls
+                                    && !catalog_progress
+                                    && saved_policy.active()
+                                    && candidate_evidence.catalog_progress(applied)
+                                {
+                                    catalog_progress = true;
+                                    saved_policy =
+                                        trial_policy.saved_plans(&target, saved_started, true);
+                                }
                             }
                             own_probes = own_probes.saturating_add(attempts);
                             let result_scope = record_attempt(
@@ -24607,8 +24732,13 @@ impl DiscoveryWorker {
                                     target: target.clone(),
                                     plan_text: Some(text.to_owned()),
                                     detail: format!(
-                                        "база не проходит: 0 из {} — подтверждён свой план коробки {}",
+                                        "база не проходит: 0 из {}{} — подтверждён свой план коробки {}",
                                         seed_whole.as_ref().map_or(0, |seed| seed.repeats),
+                                        if base_probes == 1 {
+                                            " (повторная проверка одной пробой)"
+                                        } else {
+                                            ""
+                                        },
                                         candidate.box_id
                                     ),
                                     queue_expired: false,
@@ -24668,8 +24798,15 @@ group_block_proven: false,
                             .get_mut(&task_key)
                             .filter(|search| search.target == target)
                     {
-                        search.video_cursor =
-                            Some((std::time::Instant::now() + R2O_DISCOVERY_TASK_LIFETIME, key));
+                        search.video_cursor = Some((
+                            std::time::Instant::now() + R2O_DISCOVERY_TASK_LIFETIME,
+                            (
+                                key,
+                                own_batches
+                                    .as_ref()
+                                    .map_or(0, |batch| batch.cluster_confirmed),
+                            ),
+                        ));
                     }
                     if let Some((candidate, source, queue_arm)) = early_plan
                         && !cancel.load(Ordering::Relaxed)
@@ -24818,6 +24955,14 @@ group_block_proven: false,
             }
             drop(own_batches);
             drop(first_own_batch);
+            let lifetime = if video_tls && catalog_progress {
+                R2O_VIDEO_PROGRESS_LIFETIME
+            } else {
+                lifetime
+            };
+            let runner_deadline = runner_started + lifetime;
+            active_lifetime.set(lifetime);
+            let trial_policy = R2oCandidateTrialPolicy::until(&cancel, runner_deadline);
             drop(progress);
             let progress_searches = Arc::clone(&runner_searches);
             let progress_target = target.clone();
@@ -25286,6 +25431,7 @@ group_block_proven: false,
                 &runner_searches,
                 &cancel,
                 runner_started,
+                lifetime,
                 classify_probes,
                 search_owned,
                 owned_opaque_fallback,
@@ -29569,6 +29715,10 @@ group_block_proven: false,
                     && !binding.partial
                     && self.family_client_hello(&target).is_some()
             });
+            // With a large snapshot, excluding the offered batch also
+            // exposes older plans from the next batch. Only the plan that
+            // actually received the ACK can justify restarting a video task.
+            let video_ack = acknowledged.filter(|_| r2o_video_tls_target(&target));
             let mut candidates = r2o_controller::discovery::own_first_plans(
                 catalog,
                 &target,
@@ -29577,7 +29727,7 @@ group_block_proven: false,
                 &failed,
                 &offered,
             );
-            if let Some(binding) = ech_ack {
+            if let Some(binding) = ech_ack.or(video_ack) {
                 candidates.retain(|candidate| candidate.plan_id == binding.plan_id);
             }
             if !candidates.is_empty() {
@@ -30320,6 +30470,9 @@ group_block_proven: false,
                 if outcome.direct_clear || outcome.plan_text.is_some() {
                     search.video_cursor = None;
                 }
+                if outcome.direct_clear || outcome.address_failure {
+                    search.video_base = None;
+                }
                 search.trigger_code
             });
         let preserve_direct_clear =
@@ -30972,6 +31125,7 @@ fn r2o_discovery_volume_recovery(
     live_searches: &std::sync::Mutex<R2oDiscoverySearches>,
     cancel: &AtomicBool,
     started: std::time::Instant,
+    lifetime: std::time::Duration,
     classify_probes: usize,
     search_owned: bool,
     owned_fallback: bool,
@@ -30985,7 +31139,6 @@ fn r2o_discovery_volume_recovery(
     let (probe_path, alternate_path) =
         r2o_discovery_resource_probe_paths(target, candidate_catalog, resource_memory);
     let initial_network_probe = r2o_discovery_network_whitelist_probe(candidate_catalog, false);
-    let lifetime = r2o_tls_search_lifetime(target);
     let trial_policy = R2oCandidateTrialPolicy::until(cancel, started + lifetime);
     let mut probe_counts = r2o_controller::r2o_fallback::ProbeCounts {
         raw: classify_probes,
@@ -50344,6 +50497,7 @@ mod tests {
                     props: crate::R2oPropsState::default(),
                     diagnostic_phase: None,
                     video_cursor: None,
+                    video_base: None,
                     recipe_use: Default::default(),
                 },
             );
@@ -50470,6 +50624,7 @@ mod tests {
                     props: crate::R2oPropsState::default(),
                     diagnostic_phase: None,
                     video_cursor: None,
+                    video_base: None,
                     recipe_use: Default::default(),
                 },
             );
@@ -50740,6 +50895,7 @@ mod tests {
                     props: crate::R2oPropsState::default(),
                     diagnostic_phase: None,
                     video_cursor: None,
+                    video_base: None,
                     recipe_use: Default::default(),
                 },
             );
@@ -51636,6 +51792,7 @@ mod tests {
             props: crate::R2oPropsState::default(),
             diagnostic_phase: None,
             video_cursor: None,
+            video_base: None,
             recipe_use: Default::default(),
         };
         assert_eq!(
@@ -53517,7 +53674,31 @@ mod tests {
             cancels.insert(tcp_key.clone(), Arc::clone(&tcp_cancel));
             cancels.insert(quic_key, Arc::clone(&quic_cancel));
         }
-        let catalog = Catalog {
+        let catalog = yield_test_catalog();
+        worker.r2o_yield_asking_to_own_plan(&catalog, None);
+        assert!(tcp_cancel.load(Ordering::Relaxed));
+        assert!(!quic_cancel.load(Ordering::Relaxed));
+        assert!(worker.catalog_refreshes.lock().unwrap().remove(&tcp_key));
+        tcp_cancel.store(false, Ordering::Relaxed);
+        worker.r2o_yield_asking_to_own_plan(&catalog, None);
+        assert!(!tcp_cancel.load(Ordering::Relaxed));
+
+        let mut updated = catalog;
+        let record = &mut updated.boxes[0];
+        let mut plan = record.plans[0].clone();
+        plan.id = "second-plan".into();
+        plan.text = plan.text.replace("sni_middle +0", "sni_middle +1");
+        let mut binding = record.bindings[0].clone();
+        binding.plan_id = plan.id.clone();
+        record.plans.push(plan);
+        record.bindings.push(binding);
+        worker.r2o_yield_asking_to_own_plan(&updated, None);
+        assert!(tcp_cancel.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    fn yield_test_catalog() -> Catalog {
+        Catalog {
             boxes: vec![BoxRecord {
                 plans: vec![r2o_controller::catalog::Plan {
                     id: "plan-yield".into(),
@@ -53541,26 +53722,89 @@ mod tests {
                 ..BoxRecord::default()
             }],
             ..Catalog::default()
-        };
-        worker.r2o_yield_asking_to_own_plan(&catalog, None);
-        assert!(tcp_cancel.load(Ordering::Relaxed));
-        assert!(!quic_cancel.load(Ordering::Relaxed));
-        assert!(worker.catalog_refreshes.lock().unwrap().remove(&tcp_key));
-        tcp_cancel.store(false, Ordering::Relaxed);
-        worker.r2o_yield_asking_to_own_plan(&catalog, None);
-        assert!(!tcp_cancel.load(Ordering::Relaxed));
+        }
+    }
 
-        let mut updated = catalog;
-        let record = &mut updated.boxes[0];
-        let mut plan = record.plans[0].clone();
-        plan.id = "second-plan".into();
-        plan.text = plan.text.replace("sni_middle +0", "sni_middle +1");
-        let mut binding = record.bindings[0].clone();
-        binding.plan_id = plan.id.clone();
-        record.plans.push(plan);
-        record.bindings.push(binding);
-        worker.r2o_yield_asking_to_own_plan(&updated, None);
-        assert!(tcp_cancel.load(Ordering::Relaxed));
+    #[cfg(unix)]
+    #[test]
+    fn video_asking_ignores_duplicate_ack_but_yields_to_new_candidate() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let catalog = yield_test_catalog();
+        let video = r2o_controller::discovery::DiscoveryTarget {
+            host: "rr1---sn-test.video.example".into(),
+            tcp_profile: 0,
+            endpoint: "198.51.100.80:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let key = super::r2o_discovery_task_key(&video);
+        let video_cancel = Arc::new(AtomicBool::new(false));
+        worker.active.insert(key.clone(), video.clone());
+        worker
+            .active_cancels
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::clone(&video_cancel));
+        fn select<'a>(
+            snapshot: &'a Catalog,
+            video: &r2o_controller::discovery::DiscoveryTarget,
+        ) -> Vec<r2o_controller::discovery::OwnFirstPlan<'a>> {
+            r2o_controller::discovery::OwnFirstBatches::new(snapshot, video, false, None, &[], &[])
+                .next_batch()
+        }
+        assert!(select(&Catalog::default(), &video).is_empty());
+        let mut large = catalog;
+        let record = &mut large.boxes[0];
+        for i in 1..=12 {
+            let mut plan = record.plans[0].clone();
+            plan.id = format!("other-{i}");
+            plan.text = plan
+                .text
+                .replace("sni_middle +0", &format!("sni_middle +{i}"));
+            let mut binding = record.bindings[0].clone();
+            binding.plan_id = plan.id.clone();
+            record.plans.push(plan);
+            record.bindings.push(binding);
+        }
+        let batch = select(&large, &video);
+        assert_eq!(batch.len(), 8);
+        let confirmation = super::CatalogConfirmation {
+            target: video.clone(),
+            plan_id: batch[0].plan.id.clone(),
+            wire_id: [0; 16],
+            scoped: false,
+            partial: false,
+            confirmed_at: std::time::Instant::now(),
+        };
+        {
+            let mut searches = worker.searches.lock().unwrap();
+            searches.update(&video, "проверяем целое приветствие", 0, 0, "", "");
+            searches.offer_own_batch(&key, &batch);
+            for n in 1..=3 {
+                searches.update_probe_progress(&video, "whole", n, 0, n);
+            }
+            assert_eq!(searches.entries[&key].ask_probes, 3);
+        }
+        worker.r2o_yield_asking_to_own_plan(&large, Some(&confirmation));
+        assert!(!video_cancel.load(Ordering::Relaxed));
+        let mut new_plan = large.boxes[0].plans[0].clone();
+        new_plan.id = "newly-verified".into();
+        new_plan.text = new_plan.text.replace("sni_middle +0", "sni_middle -1");
+        let mut binding = large.boxes[0].bindings[0].clone();
+        binding.plan_id = new_plan.id.clone();
+        binding.target = "rr2---sn-test.video.example".into();
+        binding.confirmed = 100;
+        let new_ack = super::CatalogConfirmation {
+            plan_id: new_plan.id.clone(),
+            ..confirmation
+        };
+        large.boxes[0].plans.push(new_plan);
+        large.boxes[0].bindings.push(binding);
+        worker.r2o_yield_asking_to_own_plan(&large, Some(&new_ack));
+        assert!(video_cancel.load(Ordering::Relaxed));
     }
 
     #[cfg(unix)]
@@ -56397,6 +56641,7 @@ mod tests {
                     props: crate::R2oPropsState::default(),
                     diagnostic_phase: None,
                     video_cursor: None,
+                    video_base: None,
                     recipe_use: Default::default(),
                 },
             );
@@ -68291,17 +68536,19 @@ mod tests {
             for shape in [SHAPE_MODERN, SHAPE_LEGACY] {
                 target.shape = shape;
                 let lifetime = super::r2o_tls_search_lifetime(&target);
-                assert_eq!(lifetime, Duration::from_secs(60));
+                assert_eq!(lifetime, Duration::from_secs(120));
                 let task = super::R2oCandidateTrialPolicy::until(&cancel, now + lifetime);
-                let warm = task.saved_plans(&target, now + Duration::from_secs(7));
-                assert_eq!(warm.deadline, now + Duration::from_secs(22));
+                let warm = task.saved_plans(&target, now + Duration::from_secs(7), false);
+                assert_eq!(warm.deadline, now + Duration::from_secs(37));
+                let extended = task.saved_plans(&target, now + Duration::from_secs(7), true);
+                assert_eq!(extended.deadline, now + Duration::from_secs(52));
                 assert_eq!(
-                    task.saved_plans(&target, now + Duration::from_secs(58))
+                    task.saved_plans(&target, now + Duration::from_secs(118), true)
                         .deadline,
                     task.deadline
                 );
                 assert!(!super::r2o_discovery_trial_time_available(
-                    Duration::from_millis(103_170),
+                    Duration::from_millis(120_170),
                     lifetime
                 ));
             }
@@ -68320,8 +68567,124 @@ mod tests {
                 super::r2o_tls_search_lifetime(&target),
                 super::R2O_DISCOVERY_TASK_LIFETIME
             );
-            assert_eq!(ordinary.saved_plans(&target, now).deadline, deadline);
+            assert_eq!(ordinary.saved_plans(&target, now, true).deadline, deadline);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_budget_needs_execution_and_transport_without_local_losses() {
+        use super::R2oCandidateTrialEvidence as Evidence;
+        let ok = Evidence {
+            transport_established: true,
+            ..Default::default()
+        };
+        assert!(ok.catalog_progress(true));
+        assert!(!ok.catalog_progress(false));
+        for evidence in [
+            Evidence::default(),
+            Evidence {
+                local_limit: true,
+                ..ok
+            },
+            Evidence {
+                dropped_after: 1,
+                ..ok
+            },
+            Evidence {
+                connect_timeout: true,
+                ..ok
+            },
+            Evidence {
+                preparation_error: true,
+                ..ok
+            },
+        ] {
+            assert!(!evidence.catalog_progress(true));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_negative_control_expires_and_cannot_move_across_endpoints_or_routes() {
+        let now = std::time::Instant::now();
+        let mut target = DiscoveryTarget {
+            host: "rr2---sn-test.video.example".into(),
+            endpoint: "192.0.2.1:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let key = super::r2o_discovery_task_key(&target);
+        let scope = super::discovery_outcomes::ProbeScope {
+            path: [7; 16],
+            family: 4,
+            shape: SHAPE_MODERN,
+            profile: 2,
+            port: 443,
+        };
+        let make = || {
+            Some(Box::new(super::R2oVideoBase {
+                expires: now + super::R2O_VIDEO_BASE_RECHECK,
+                scope,
+                timestamps: Some(true),
+                seed: r2o_controller::classify::SeedWhole {
+                    input: 7,
+                    repeats: 3,
+                    fail: 3,
+                    pass: 0,
+                    marked: true,
+                    errors: 0,
+                    unproven: 0,
+                    error: None,
+                },
+            }))
+        };
+        let mut searches = super::R2oDiscoverySearches::default();
+        searches.update(&target, "проверяем целое приветствие", 0, 0, "", "");
+        searches.begin_ask_run(&target);
+        for n in 1..=3 {
+            searches.update_probe_progress(&target, "whole", n, 0, n);
+        }
+        let search = searches.entries.get_mut(&key).unwrap();
+        assert_eq!(search.ask_probes, 3);
+        for (t, route, timestamps, expected) in [
+            (now, Some(scope), Some(true), true),
+            (
+                now + super::R2O_VIDEO_PROGRESS_LIFETIME + std::time::Duration::from_secs(15),
+                Some(scope),
+                Some(true),
+                true,
+            ),
+            (
+                now + super::R2O_VIDEO_BASE_RECHECK,
+                Some(scope),
+                Some(true),
+                false,
+            ),
+            (now, None, Some(true), false),
+            (now, Some(scope), None, false),
+            (
+                now,
+                Some(super::discovery_outcomes::ProbeScope {
+                    path: [8; 16],
+                    ..scope
+                }),
+                Some(true),
+                false,
+            ),
+        ] {
+            search.video_base = make();
+            assert_eq!(
+                search.take_video_base(t, route, timestamps).is_some(),
+                expected
+            );
+            assert!(search.video_base.is_none());
+        }
+        search.video_base = make();
+        target.endpoint = "192.0.2.2:443".into();
+        search.set_target(&target);
+        assert!(search.video_base.is_none());
     }
 
     #[cfg(unix)]
@@ -68338,11 +68701,11 @@ mod tests {
         let key = super::r2o_discovery_task_key(&target);
         let mut searches = super::R2oDiscoverySearches::default();
         searches.update(&target, "проверяем свои планы", 0, 0, "", "");
-        let cursor = Some((now + super::R2O_DISCOVERY_TASK_LIFETIME, 42));
+        let cursor = Some((now + super::R2O_DISCOVERY_TASK_LIFETIME, (42, 123)));
         searches.entries.get_mut(&key).unwrap().video_cursor = cursor;
         searches.update(&target, "распознаём поведение", 0, 0, "", "");
         let search = searches.entries.get_mut(&key).unwrap();
-        assert_eq!(search.take_video_cursor(now), Some(42));
+        assert_eq!(search.take_video_cursor(now), Some((42, 123)));
         assert_eq!(search.take_video_cursor(now), None);
         search.video_cursor = cursor;
         assert_eq!(
@@ -68515,6 +68878,7 @@ mod tests {
                 &Mutex::new(Default::default()),
                 &cancel,
                 now,
+                super::r2o_tls_search_lifetime(&target),
                 raw,
                 false,
                 false,
