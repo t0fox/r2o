@@ -810,7 +810,7 @@ main { min-width: 0; }
    Meta Quest использует знак Meta из своего логотипа. */
 .meta-mark {
   width: 25px; height: 25px;
-  background: url("/assets/meta-marks.png") 0 center / 600% 100% no-repeat;
+  background: url("/assets/meta-marks.webp") 0 center / 600% 100% no-repeat;
 }
 .meta-mark-instagram { background-position-x: 20%; }
 .meta-mark-whatsapp { background-position-x: 40%; }

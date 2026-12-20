@@ -514,7 +514,7 @@ fn panel_asset(config: &Config, request: &Request<'_>) -> Response {
     // Only serve names in the allowlist. Fonts use flat URLs too.
     const ASSETS: &[(&str, &[&str])] = &[
         ("image/svg+xml", &["favicon.svg", "refresh-mask.svg"]),
-        ("image/png", &["meta-marks.png"]),
+        ("image/webp", &["meta-marks.webp"]),
         (
             "text/css; charset=utf-8",
             &["panel.css", "supporter-gallery.css"],

@@ -1298,7 +1298,15 @@ esac
   const metaLabel = "[data-family=instagram] .meta-family-head";
   assert.equal(await evaluate("document.querySelectorAll('#meta-protection [role=switch]').length"), 8);
   assert.equal(await evaluate("document.querySelectorAll('#meta-protection-families .meta-mark').length"), 6);
-  assert.equal(await evaluate("fetch('/assets/meta-marks.png').then(r => r.ok && r.headers.get('Content-Type') === 'image/png')"), true);
+  assert.deepEqual(await evaluate(`(async () => {
+    const url = getComputedStyle(document.querySelector("#meta-protection-families .meta-mark")).backgroundImage;
+    const match = url.match(/^url\\("([^"]+)"\\)$/);
+    const response = await fetch(match[1]);
+    const image = await createImageBitmap(await response.blob());
+    const result = [response.status, response.headers.get("Content-Type"), image.width, image.height];
+    image.close();
+    return result;
+  })()`), [200, "image/webp", 384, 64]);
   assert.match(await evaluate(`document.querySelector('${metaLabel}').textContent`), /TLS частично 5\/6/);
   await call("Page.bringToFront");
   await evaluate(`document.querySelector('${metaLabel}').focus()`);

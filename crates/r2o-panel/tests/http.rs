@@ -1335,6 +1335,7 @@ fn embedded_static_assets_are_an_explicit_extension_without_asset_dir() {
         ("manrope-latin.woff2", 200),
         ("panel.css", 200),
         ("favicon.svg", 200),
+        ("meta-marks.webp", 200),
         ("fonts/manrope-latin.woff2", 404),
         ("keendns-login.html", 404),
         ("nested/panel.js", 404),

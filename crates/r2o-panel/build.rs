@@ -148,7 +148,7 @@ fn main() -> io::Result<()> {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo передаёт OUT_DIR"));
     let mut assets = Vec::new();
     for (directory, extensions) in [
-        ("assets", &["html", "css", "js", "svg", "png"][..]),
+        ("assets", &["html", "css", "js", "svg", "webp"][..]),
         ("assets/fonts", &["woff2"][..]),
     ] {
         for entry in fs::read_dir(directory)? {
