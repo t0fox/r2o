@@ -17063,6 +17063,23 @@ struct DiscoveryOutcome {
     retry_after: Option<std::time::Duration>,
 }
 
+#[cfg(unix)]
+impl DiscoveryOutcome {
+    fn application_refused(&self) -> bool {
+        !self.queue_expired
+            && self.plan_text.is_none()
+            && !self.direct_clear
+            && matches!(
+                self.direct_http,
+                Some(DirectHttp {
+                    status: 400..=599,
+                    complete: true,
+                    kind: HttpDisposition::ApplicationRefused,
+                })
+            )
+    }
+}
+
 /// Метаданные последнего классификатора для production group_record:
 /// C `task.vol.rx_direct_complete` и `task.asked_shape`. Ключ — цель, потому
 /// что worker и main loop разделены каналом исходов.
@@ -17627,6 +17644,8 @@ const R2O_DISCOVERY_ECH_RR_CAPACITY: usize = 256;
 #[cfg(unix)]
 const R2O_DISCOVERY_RX_LADDER_BATCH: usize = 8;
 const R2O_ECH_RX_LADDER_BATCH: usize = R2O_DISCOVERY_RX_LADDER_BATCH;
+#[cfg(unix)]
+const R2O_HTTP_REFUSAL_PAUSE: &str = "пауза после полного HTTP-ответа с отказом сервера";
 #[cfg(unix)]
 const R2O_DISCOVERY_FAILURE_RETRY: std::time::Duration = std::time::Duration::from_secs(45);
 #[cfg(unix)]
@@ -20278,15 +20297,24 @@ impl R2oDiscoveryCooldownKey {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R2oCooldownCause {
+    Ordinary,
+    LateRstOnly,
+    HttpRefused,
+}
+
+#[cfg(unix)]
 struct R2oDiscoveryCooldownEntry {
     key: R2oDiscoveryCooldownKey,
     expires_at: std::time::Instant,
-    late_rst_only: bool,
+    cause: R2oCooldownCause,
 }
 
 #[cfg(unix)]
 struct R2oDiscoveryCooldownRing {
     slots: Vec<Option<R2oDiscoveryCooldownEntry>>,
+    http_refusal_suppressed: u64,
 }
 
 #[cfg(unix)]
@@ -20294,36 +20322,39 @@ impl Default for R2oDiscoveryCooldownRing {
     fn default() -> Self {
         Self {
             slots: (0..R2O_DISCOVERY_COOLDOWN_CAPACITY).map(|_| None).collect(),
+            http_refusal_suppressed: 0,
         }
     }
 }
 
 #[cfg(unix)]
 impl R2oDiscoveryCooldownRing {
+    #[cfg(test)]
     fn record(
         &mut self,
         key: R2oDiscoveryCooldownKey,
         expires_at: std::time::Instant,
         now: std::time::Instant,
     ) -> Option<R2oDiscoveryCooldownKey> {
-        self.record_with_late_rst_only(key, expires_at, now, false)
+        self.record_with_cause(key, expires_at, now, R2oCooldownCause::Ordinary)
     }
 
+    #[cfg(test)]
     fn record_late_rst_only(
         &mut self,
         key: R2oDiscoveryCooldownKey,
         expires_at: std::time::Instant,
         now: std::time::Instant,
     ) -> Option<R2oDiscoveryCooldownKey> {
-        self.record_with_late_rst_only(key, expires_at, now, true)
+        self.record_with_cause(key, expires_at, now, R2oCooldownCause::LateRstOnly)
     }
 
-    fn record_with_late_rst_only(
+    fn record_with_cause(
         &mut self,
         key: R2oDiscoveryCooldownKey,
         expires_at: std::time::Instant,
         now: std::time::Instant,
-        late_rst_only: bool,
+        cause: R2oCooldownCause,
     ) -> Option<R2oDiscoveryCooldownKey> {
         if let Some(entry) = self
             .slots
@@ -20332,14 +20363,14 @@ impl R2oDiscoveryCooldownRing {
             .find(|entry| entry.key == key)
         {
             entry.expires_at = expires_at;
-            entry.late_rst_only = late_rst_only;
+            entry.cause = cause;
             return None;
         }
         if let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(R2oDiscoveryCooldownEntry {
                 key,
                 expires_at,
-                late_rst_only,
+                cause,
             });
             return None;
         }
@@ -20365,7 +20396,7 @@ impl R2oDiscoveryCooldownRing {
             .replace(R2oDiscoveryCooldownEntry {
                 key,
                 expires_at,
-                late_rst_only,
+                cause,
             })
             .map(|entry| entry.key)
     }
@@ -20378,9 +20409,32 @@ impl R2oDiscoveryCooldownRing {
         self.slots
             .iter()
             .flatten()
-            .find(|entry| entry.key == R2oDiscoveryCooldownKey::Endpoint(failure_key.clone()))
+            .find(|entry| matches!(&entry.key, R2oDiscoveryCooldownKey::Endpoint(key) if key == failure_key))
             .filter(|entry| entry.expires_at > now)
-            .map(|entry| (entry.expires_at, entry.late_rst_only))
+            .map(|entry| (entry.expires_at, entry.cause == R2oCooldownCause::LateRstOnly))
+    }
+
+    // Same scope as r2o_discovery_failure_key, without allocating a name or
+    // endpoint on every observed ClientHello. Shape and trigger are not keys.
+    fn http_refusal_until(
+        &self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        self.slots.iter().flatten().find_map(|entry| {
+            if entry.cause != R2oCooldownCause::HttpRefused || entry.expires_at <= now {
+                return None;
+            }
+            let R2oDiscoveryCooldownKey::Endpoint((host, transport, family, endpoint)) = &entry.key
+            else {
+                return None;
+            };
+            (*family == target.family
+                && *transport == r2o_discovery_transport(target)
+                && host == &target.host
+                && endpoint == &target.endpoint)
+                .then_some(entry.expires_at)
+        })
     }
 
     fn remove(&mut self, key: &R2oDiscoveryCooldownKey) {
@@ -27628,6 +27682,10 @@ group_block_proven: false,
                 } else {
                     "установка плана не подтверждена"
                 };
+            } else if let Some(until) = self.cooldown_ring.http_refusal_until(target, now) {
+                reason = R2O_HTTP_REFUSAL_PAUSE;
+                let left = until.saturating_duration_since(now);
+                cooldown_seconds_left = Some(left.as_secs() + u64::from(left.subsec_nanos() > 0));
             } else if let Some(binding) = catalog
                 .boxes
                 .iter()
@@ -27741,12 +27799,18 @@ group_block_proven: false,
         let submitted = if let Some(active) = self.active.get(&task) {
             active == &key.target
         } else {
-            // A paired positive supersedes an earlier reset-only observation.
+            // A measured transfer cut is stronger evidence than a previous
+            // reset or a complete rejection of the controller's test GET.
             let endpoint = r2o_discovery_failure_key(&key.target);
+            let now = std::time::Instant::now();
             if self
                 .cooldown_ring
-                .endpoint_state(&endpoint, std::time::Instant::now())
+                .endpoint_state(&endpoint, now)
                 .is_some_and(|(_, late_only)| late_only)
+                || self
+                    .cooldown_ring
+                    .http_refusal_until(&key.target, now)
+                    .is_some()
             {
                 self.cooldown_ring
                     .remove(&R2oDiscoveryCooldownKey::Endpoint(endpoint));
@@ -27797,13 +27861,29 @@ group_block_proven: false,
             .is_some_and(|until| *until > now)
     }
 
+    // A confirmed failure normally resets ordinary backoff. Repeating the
+    // same rejected GET after a different TCP symptom yields no new evidence.
+    fn r2o_http_retry_blocked(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.cooldown_ring.http_refusal_until(target, now).is_none() {
+            return false;
+        }
+        let count = &mut self.cooldown_ring.http_refusal_suppressed;
+        *count = count.saturating_add(1);
+        self.admission_block = AdmissionBlock::Other(R2O_HTTP_REFUSAL_PAUSE);
+        true
+    }
+
     fn r2o_record_discovery_cooldown(
         &mut self,
         key: R2oDiscoveryCooldownKey,
         expires_at: std::time::Instant,
         now: std::time::Instant,
     ) -> bool {
-        self.r2o_record_discovery_cooldown_state(key, expires_at, now, false)
+        self.r2o_record_discovery_cooldown_state(key, expires_at, now, R2oCooldownCause::Ordinary)
     }
 
     fn r2o_record_discovery_cooldown_state(
@@ -27811,7 +27891,7 @@ group_block_proven: false,
         key: R2oDiscoveryCooldownKey,
         expires_at: std::time::Instant,
         now: std::time::Instant,
-        late_rst_only: bool,
+        cause: R2oCooldownCause,
     ) -> bool {
         if let R2oDiscoveryCooldownKey::Endpoint(failure_key) = &key {
             let challenge_key = (failure_key.0.clone(), failure_key.1, failure_key.2);
@@ -27823,12 +27903,9 @@ group_block_proven: false,
                 return false;
             }
         }
-        let evicted = if late_rst_only {
-            self.cooldown_ring
-                .record_late_rst_only(key, expires_at, now)
-        } else {
-            self.cooldown_ring.record(key, expires_at, now)
-        };
+        let evicted = self
+            .cooldown_ring
+            .record_with_cause(key, expires_at, now, cause);
         if let Some(evicted) = evicted {
             match evicted {
                 R2oDiscoveryCooldownKey::Endpoint(failure_key) => {
@@ -27904,7 +27981,9 @@ group_block_proven: false,
         {
             return Some(R2oSuspectAdmissionBlock::DeadAddress);
         }
-        if self.r2o_discovery_challenge_active(target, now) {
+        if self.r2o_discovery_challenge_active(target, now)
+            || self.r2o_http_retry_blocked(target, now)
+        {
             return Some(R2oSuspectAdmissionBlock::Cooldown);
         }
         let failure_key = r2o_discovery_failure_key(target);
@@ -28544,6 +28623,9 @@ group_block_proven: false,
             self.admission_block = AdmissionBlock::Other("пауза после проверки доступа");
             return false;
         }
+        if self.r2o_http_retry_blocked(target, now) {
+            return false;
+        }
         if r2o_discovery_late_trigger(trigger_code) && self.r2o_late_trigger_blocked(target, now) {
             self.admission_block = AdmissionBlock::Other("пауза для позднего сигнала");
             return false;
@@ -29100,6 +29182,9 @@ group_block_proven: false,
         trigger_planned: bool,
         trigger_code: Option<u8>,
     ) -> bool {
+        if self.r2o_http_retry_blocked(&target, std::time::Instant::now()) {
+            return false;
+        }
         if !self.active.contains_key(&r2o_discovery_task_key(&target)) {
             let task_key = r2o_discovery_task_key(&target);
             self.seen.remove(&target);
@@ -29212,6 +29297,9 @@ group_block_proven: false,
         trigger_planned: bool,
         trigger_code: Option<u8>,
     ) -> bool {
+        if self.r2o_http_retry_blocked(&target, std::time::Instant::now()) {
+            return false;
+        }
         if self.active.contains_key(&r2o_discovery_task_key(&target)) {
             return self.queue_with_planned_and_trigger(target, trigger_planned, trigger_code);
         }
@@ -29307,7 +29395,7 @@ group_block_proven: false,
             R2oDiscoveryCooldownKey::Endpoint(failure_key.clone()),
             now + R2O_DISCOVERY_LATE_RST_COOLDOWN,
             now,
-            true,
+            R2oCooldownCause::LateRstOnly,
         ) {
             self.failed_at.insert(failure_key.clone(), now);
             self.failed_retry_after
@@ -29730,6 +29818,18 @@ group_block_proven: false,
                 }
             }
         }
+        // The snapshot may have raced a finished probe. Keep the complete
+        // response for this endpoint instead of discarding it for a reask.
+        if outcome.application_refused()
+            && self
+                .pending_rechecks
+                .get(&task_key)
+                .is_some_and(|(next, _, _)| next.endpoint == outcome.target.endpoint)
+        {
+            self.pending_rechecks.remove(&task_key);
+            self.cooldown_ring.http_refusal_suppressed =
+                self.cooldown_ring.http_refusal_suppressed.saturating_add(1);
+        }
         if self.pending_rechecks.contains_key(&task_key) {
             self.r2o_carry_proven_rx_for_snapshot(&outcome.target, &task_key);
         }
@@ -29779,7 +29879,7 @@ group_block_proven: false,
             self.r2o_schedule_pending_rechecks();
             return None;
         }
-        if self.r2o_recheck_changed_client_shape(&work) {
+        if !outcome.application_refused() && self.r2o_recheck_changed_client_shape(&work) {
             self.r2o_carry_proven_rx_for_snapshot(&outcome.target, &task_key);
             discard_discovery_attempt(&outcome.target);
             if self.active.get(&task_key) == Some(&outcome.target) {
@@ -30042,7 +30142,10 @@ group_block_proven: false,
             };
             let client_hello_key = r2o_discovery_task_key(&target);
             self.completed.remove(&task_key);
-            if self.r2o_discovery_challenge_active(&target, std::time::Instant::now()) {
+            let now = std::time::Instant::now();
+            if self.r2o_discovery_challenge_active(&target, now)
+                || self.r2o_http_retry_blocked(&target, now)
+            {
                 self.volume_searches
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -30344,10 +30447,16 @@ group_block_proven: false,
                         retry_after.as_secs()
                     );
                 }
-                if self.r2o_record_discovery_cooldown(
+                let cause = if outcome.application_refused() {
+                    R2oCooldownCause::HttpRefused
+                } else {
+                    R2oCooldownCause::Ordinary
+                };
+                if self.r2o_record_discovery_cooldown_state(
                     R2oDiscoveryCooldownKey::Endpoint(failure_key.clone()),
                     failed_at + retry_after,
                     failed_at,
+                    cause,
                 ) {
                     self.failed_at.insert(failure_key.clone(), failed_at);
                     self.failed_retry_after
@@ -34595,6 +34704,7 @@ impl ControlClient {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             components.discovery_suspects = Some(searches.suspect_events);
+                            components.discovery_http_refusal_suppressed = Some(worker.cooldown_ring.http_refusal_suppressed);
                             components.discovery_confirmations = Some(searches.confirms);
                             components.discovery_client_unfit = Some(searches.client_unfit);
                             if !searches.recipe_use.is_empty() {
@@ -37602,6 +37712,11 @@ impl ControlClient {
                             // задержку ответа в полный обрыв до следующего
                             // подтверждения. Привязку снимает только
                             // доказанный отказ (RX-проверка/RST-после-APPLIED).
+                            if discovery.as_mut().is_some_and(|(worker, _, _, _)| {
+                                worker.r2o_http_retry_blocked(&target, std::time::Instant::now())
+                            }) {
+                                continue;
+                            }
                             let mark = discovery.as_ref().and_then(|(_, _, _, mark)| *mark);
                             let ranking =
                                 r2o_outcomes_ranking(outcome_stats.as_ref(), &target, mark);
@@ -37731,6 +37846,8 @@ impl ControlClient {
                                         "семейная проверка для {} уже выполняется",
                                         target.host
                                     );
+                                } else if worker.r2o_http_retry_blocked(&target, now) {
+                                    continue;
                                 } else {
                                     let candidates =
                                         matching_sibling_recovery_candidates(catalog, &target);
@@ -37971,6 +38088,9 @@ impl ControlClient {
                                         catalog, &target,
                                     );
                             if event.planned {
+                                if worker.r2o_http_retry_blocked(&target, now) {
+                                    continue;
+                                }
                                 let family_queued = if !has_solution {
                                     let candidates =
                                         matching_sibling_recovery_candidates(catalog, &target);
@@ -39524,7 +39644,9 @@ impl ControlClient {
                             sibling
                         };
                         candidates.truncate(1);
-                        if !candidates.is_empty() {
+                        if !candidates.is_empty()
+                            && !worker.r2o_http_retry_blocked(&target, std::time::Instant::now())
+                        {
                             let client_hello = if r2o_is_ech_shape(target.shape) {
                                 worker.family_client_hello_or_capture(&target, || {
                                     self.r2o_capture_client_shape(&target).ok().flatten()
@@ -41448,6 +41570,9 @@ impl ControlClient {
         worker: &mut DiscoveryWorker,
         target: r2o_controller::discovery::DiscoveryTarget,
     ) -> bool {
+        if worker.r2o_http_retry_blocked(&target, std::time::Instant::now()) {
+            return false;
+        }
         let captured = matches!(target.shape, SHAPE_MODERN | SHAPE_LEGACY)
             && !worker.is_active(&target)
             && worker.family_client_hello(&target).is_none()
@@ -41504,6 +41629,9 @@ impl ControlClient {
                 target.host
             );
             worker.admission_block = AdmissionBlock::Other("служебное имя");
+            return false;
+        }
+        if worker.r2o_http_retry_blocked(&target, std::time::Instant::now()) {
             return false;
         }
         // Сначала прямой HTTPS, и только при его отказе — замер.
@@ -60660,7 +60788,7 @@ mod tests {
                 *slot = Some(super::R2oDiscoveryCooldownEntry {
                     key,
                     expires_at,
-                    late_rst_only: false,
+                    cause: super::R2oCooldownCause::Ordinary,
                 });
             }
         }
@@ -68947,6 +69075,188 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn prepare_http_refusal(
+        worker: &mut super::DiscoveryWorker,
+        target: &DiscoveryTarget,
+        status: u16,
+        trigger: u8,
+    ) -> super::DiscoveryOutcome {
+        assert!(worker.queue_with_planned_and_trigger(target.clone(), false, Some(trigger)));
+        worker.jobs.0.lock().unwrap().entries.clear();
+        let mut first = r2o_test_fetch_result();
+        first.status = status;
+        first.application_verified = false;
+        first.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
+        let mut outcome = super::r2o_own_first_exhausted_outcome(target.clone());
+        outcome.direct_clear = true;
+        super::r2o_discovery_settle_direct_http(
+            &mut outcome,
+            Some(&r2o_controller::fetch::R2oFetchVolumeRxResult {
+                first: Some(first),
+                ..Default::default()
+            }),
+        );
+        outcome
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_refusal_survives_confirmed_failure_retries() {
+        // Eight intervals from the two exports of the same history. Exercise
+        // the forced path explicitly; the original logs don't record the caller.
+        let mut requeued = 0;
+        for (status, seconds, before, after, shape) in [
+            (404, 182, 2, 2, SHAPE_MODERN),
+            (403, 14, 2, 0, SHAPE_MODERN),
+            (400, 45, 0, 0, SHAPE_LEGACY),
+            (404, 28, 0, 0, SHAPE_MODERN),
+            (400, 586, 0, 2, SHAPE_MODERN),
+            (400, 14, 2, 0, SHAPE_MODERN),
+            (400, 12, 0, 1, SHAPE_MODERN),
+            (403, 56, 0, 0, SHAPE_MODERN),
+        ] {
+            let mut worker = r2o_test_discovery_worker_without_threads();
+            let mut target = DiscoveryTarget {
+                host: "refusal.example".into(),
+                endpoint: "192.0.2.31:443".into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+                tcp_profile: 0,
+            };
+            let outcome = prepare_http_refusal(&mut worker, &target, status, before);
+            worker.r2o_complete_outcome(outcome);
+            let age = std::time::Duration::from_secs(seconds);
+            let key = super::r2o_discovery_failure_key(&target);
+            *worker.failed_at.get_mut(&key).unwrap() -= age;
+            worker
+                .cooldown_ring
+                .slots
+                .iter_mut()
+                .flatten()
+                .next()
+                .unwrap()
+                .expires_at -= age;
+            target.shape = shape;
+            requeued += usize::from(
+                worker.queue_after_confirmed_failure_with_planned_and_trigger(
+                    target,
+                    true,
+                    Some(after),
+                ),
+            );
+        }
+        assert_eq!(requeued, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_refusal_has_endpoint_scope_and_a_fixed_deadline() {
+        use std::time::Duration;
+
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let target = DiscoveryTarget {
+            host: "refusal6.example".into(),
+            endpoint: "[2001:db8::1]:443".into(),
+            family: 6,
+            tcp_profile: 0,
+            shape: SHAPE_MODERN,
+        };
+        let outcome = prepare_http_refusal(&mut worker, &target, 503, 2);
+        worker.r2o_complete_outcome(outcome);
+        let key = super::r2o_discovery_failure_key(&target);
+        let at = worker.failed_at[&key];
+        let until = at + Duration::from_secs(600);
+        let hello = r2o_controller::classify::Trigger::tls13(&target.host)
+            .unwrap()
+            .payload;
+        assert!(
+            !worker.queue_client_snapshot_after_confirmed_failure_with_planned_and_trigger(
+                target.clone(),
+                hello,
+                Some(true),
+                true,
+                Some(1),
+            )
+        );
+        assert_eq!(
+            worker.admission_block.reason(),
+            super::R2O_HTTP_REFUSAL_PAUSE
+        );
+        assert!(worker.client_hellos.lock().unwrap().is_empty());
+        assert_eq!(worker.failed_at[&key], at);
+        assert!(worker.r2o_http_retry_blocked(&target, until - Duration::from_millis(1)));
+        assert!(!worker.r2o_http_retry_blocked(&target, until));
+        assert_eq!(worker.cooldown_ring.http_refusal_suppressed, 2);
+
+        for other in [
+            DiscoveryTarget {
+                endpoint: "[2001:db8::1]:8443".into(),
+                ..target.clone()
+            },
+            DiscoveryTarget {
+                host: "neighbor.example".into(),
+                ..target.clone()
+            },
+            DiscoveryTarget {
+                shape: super::SHAPE_QUIC,
+                ..target.clone()
+            },
+            DiscoveryTarget {
+                family: 4,
+                endpoint: "192.0.2.3:443".into(),
+                ..target.clone()
+            },
+        ] {
+            assert!(!worker.r2o_http_retry_blocked(&other, at));
+        }
+        let mut next = target;
+        next.endpoint = "[2001:db8::2]:443".into();
+        assert!(worker.queue_after_confirmed_failure(next));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_refusal_racing_a_snapshot_keeps_the_result_and_allows_proven_rx() {
+        let target = DiscoveryTarget {
+            host: "refusal-race.example".into(),
+            endpoint: "192.0.2.44:443".into(),
+            family: 4,
+            tcp_profile: 0,
+            shape: SHAPE_MODERN,
+        };
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let outcome = prepare_http_refusal(&mut worker, &target, 403, 2);
+        let key = super::r2o_discovery_task_key(&target);
+        worker
+            .pending_rechecks
+            .insert(key, (target.clone(), Some(vec![1]), false));
+        let (sender, receiver) = super::r2o_discovery_outcome_channel(1);
+        worker.outcomes = receiver;
+        assert!(sender.send(super::R2oDiscoveryWorkOutcome {
+            requested_target: target.clone(),
+            outcome,
+            trigger_planned: false,
+        }));
+        assert!(worker.try_outcome().unwrap().application_refused());
+        assert!(worker.pending_rechecks.is_empty());
+        assert!(!worker.is_active(&target));
+        assert!(!worker.queue_after_confirmed_failure(target.clone()));
+
+        // submit_late_rx is called only after independent volume evidence.
+        let late = super::R2oLateRxKey {
+            target: target.clone(),
+            client: "192.0.2.3".parse().unwrap(),
+            signal: r2o_controller::r2o_late_rx::LateRxSignal::Reset,
+            planned: false,
+            wire_len: None,
+            mark: 0,
+            route: Some([1; 16]),
+        };
+        assert!(worker.submit_late_rx(&late));
+        assert!(worker.is_active(&target));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn complete_404_has_one_terminal_and_preserves_probe_evidence() {
         let target = DiscoveryTarget {
@@ -69670,6 +69980,10 @@ group_block_proven: false,
             );
             assert!(!outcome.direct_clear && outcome.plan_text.is_none());
             assert_eq!(outcome.direct_http.unwrap().kind, expected);
+            assert_eq!(
+                outcome.application_refused(),
+                expected == ApplicationRefused
+            );
             assert!(!outcome.detail.contains("полный HTTP-ответ не подтверждён"));
             assert!(outcome.detail.contains(&status.to_string()));
             assert_eq!(
@@ -76196,7 +76510,9 @@ group_block_proven: false,
         for mode in 0..4 {
             let target = DiscoveryTarget {
                 tcp_profile: 0,
-                host: "owner.example.com".into(),
+                // Trigger ownership is process-wide. Other shape tests drop
+                // workers for owner.example.com while this reask is pending.
+                host: "phase.example.com".into(),
                 endpoint: "198.51.100.2:443".into(),
                 family: 4,
                 shape: SHAPE_MODERN,

@@ -42,6 +42,7 @@ pub struct Components {
     pub catalog_dirty: Option<bool>,
     pub snapshot_payload_bytes: Option<u64>,
     pub discovery_suspects: Option<u64>,
+    pub discovery_http_refusal_suppressed: Option<u64>,
     pub discovery_confirmations: Option<u64>,
     pub discovery_client_unfit: Option<u64>,
     pub discovery_probe_outcomes: Option<crate::discovery::outcomes::Diagnostics>,
