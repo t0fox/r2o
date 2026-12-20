@@ -1,5 +1,7 @@
 //! Короткая выборка локальных доказательств из существующих событий и решений.
 
+mod video;
+
 use r2o_core::control::KEY_LEN;
 use r2o_core::packet::PacketView;
 use r2o_datapath::flow_journal::{R2oFlowJournal, R2oFlowJournalKind as Kind};
@@ -27,12 +29,31 @@ struct RouteSample {
 #[derive(Default)]
 pub(super) struct Evidence {
     session: Option<RandomState>,
+    marker: Option<(u64, u64, std::time::SystemTime)>,
+    start: u64,
+    video: video::VideoLog,
     routes: VecDeque<RouteSample>,
     remaining: u8,
 }
 
 impl Evidence {
-    pub(super) fn set_enabled(&mut self, enabled: bool) {
+    // «Очистить историю» атомарно заменяет enabled, не снимая флага сбора.
+    pub(super) fn sync_session(&mut self, dir: &std::path::Path, journal: &R2oFlowJournal) {
+        use std::os::unix::fs::MetadataExt;
+        let marker = std::fs::symlink_metadata(dir.join("enabled"))
+            .ok()
+            .filter(|file| file.is_file() && !dir.join("paused").is_file())
+            .and_then(|file| Some((file.dev(), file.ino(), file.modified().ok()?)));
+        if marker != self.marker {
+            self.set_enabled(false);
+            self.set_enabled(marker.is_some());
+            self.marker = marker;
+            self.start = journal.added();
+            self.video.seen = self.start;
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
         match (enabled, self.session.is_some()) {
             (true, false) => {
                 self.session = Some(RandomState::new());
@@ -104,6 +125,7 @@ impl Evidence {
     }
 
     pub(super) fn snapshot(&mut self, journal: &R2oFlowJournal, now_ns: u64) -> Value {
+        self.update_video(journal);
         let Some(salt) = &self.session else {
             return Value::Null;
         };
@@ -126,7 +148,11 @@ impl Evidence {
             })
             .collect::<Vec<_>>();
         let mut journal_rows = Vec::with_capacity(JOURNAL_ROWS);
-        for index in (0..journal.count()).rev() {
+        let fresh = journal
+            .added()
+            .saturating_sub(self.start)
+            .min(journal.count() as u64);
+        for index in (0..journal.count()).rev().take(fresh as usize) {
             let Some(row) = journal.get(index) else {
                 continue;
             };
@@ -176,14 +202,17 @@ impl Evidence {
             }
         }
         journal_rows.reverse();
-        json!({
-            "route_decisions": route_decisions,
-            "journal": journal_rows,
+        let mut snapshot = json!({
             "journal_overwritten": journal.dropped(),
             "snapshot_at_monotonic_ms": now_ns / 1_000_000,
             "coverage": "bounded-sample",
             "route_sample_budget_exhausted": route_budget_exhausted,
-        })
+        });
+        // Передаём строки по владению, без второй копии JSON на роутере.
+        snapshot["route_decisions"] = Value::Array(route_decisions);
+        snapshot["journal"] = Value::Array(journal_rows);
+        snapshot["video"] = self.video.snapshot(self.marker.map(|(_, ino, _)| ino));
+        snapshot
     }
 }
 

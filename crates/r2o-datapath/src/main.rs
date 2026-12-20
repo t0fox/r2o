@@ -2213,8 +2213,7 @@ mod app {
                 && now >= next_diagnostics
             {
                 next_diagnostics = now + Duration::from_secs(5);
-                diagnostic_evidence
-                    .set_enabled(dir.join("enabled").is_file() && !dir.join("paused").is_file());
+                diagnostic_evidence.sync_session(dir, &flow_journal);
                 if diagnostic_evidence.enabled() {
                     let stats = socket.stats();
                     let udp_stats = udp_sessions.stats();
@@ -3492,6 +3491,7 @@ mod app {
                     let mut redirect_candidate = None;
                     let mut http80_log_candidate = None;
                     let mut udp_quic_deny = false;
+                    let mut video_quic_flow = None;
                     // Для UDP сохраняем именно выбор по собранному Initial, в том числе отсутствие плана.
                     let mut udp_selected_plan = None;
                     let mut voice_discovery_packet = None;
@@ -3991,10 +3991,12 @@ mod app {
                             if hello.r2o_first_hello
                                 && let Some(body) = hello.event_body()
                             {
-                                send_hello_event(
+                                video_quic_flow = send_hello_event(
                                     &mut control,
                                     &mut r2o_snapshot_control,
                                     &mut flow_journal,
+                                    &mut diagnostic_evidence,
+                                    packet_view,
                                     r2o_now_ns(),
                                     &body,
                                     None,
@@ -4155,6 +4157,8 @@ mod app {
                                         &mut control,
                                         &mut r2o_snapshot_control,
                                         &mut flow_journal,
+                                        &mut diagnostic_evidence,
+                                        packet_view,
                                         r2o_now_ns(),
                                         &hello.event_body(),
                                         hello.shape_event_body(),
@@ -4280,6 +4284,8 @@ mod app {
                                         &mut control,
                                         &mut r2o_snapshot_control,
                                         &mut flow_journal,
+                                        &mut diagnostic_evidence,
+                                        packet_view,
                                         r2o_now_ns(),
                                         &hello.event_body(),
                                         hello.shape_event_body(),
@@ -4383,6 +4389,8 @@ mod app {
                                         &mut control,
                                         &mut r2o_snapshot_control,
                                         &mut flow_journal,
+                                        &mut diagnostic_evidence,
+                                        packet_view,
                                         r2o_now_ns(),
                                         &hello.event_body(),
                                         hello.shape_event_body(),
@@ -4882,6 +4890,9 @@ mod app {
                                 } else {
                                     send_verdicts(&mut socket, delivery_ids, NF_DROP, true)?;
                                     udp_head_verdict = NF_DROP;
+                                }
+                                if udp_quic_deny && let Some(flow) = video_quic_flow {
+                                    diagnostic_evidence.video_quic_denied(flow);
                                 }
                             }
                             PacketDecision::Replace(replacement) => {
@@ -5415,6 +5426,7 @@ mod app {
                     signal.event.event_body(&mut [0; ClientTlsEvent::MAX_LEN]),
                 );
             }
+            diagnostic_evidence.update_video(&flow_journal);
             if let Some(control) = control.as_mut() {
                 if control.is_connected() {
                     send_journal_updates(control, &flow_journal, &mut journal_seen)?;
@@ -6313,7 +6325,7 @@ mod app {
         })
     }
 
-    fn r2o_quic_video_deny_name(host: &[u8]) -> bool {
+    pub(super) fn r2o_quic_video_deny_name(host: &[u8]) -> bool {
         let Ok(host) = std::str::from_utf8(host) else {
             return false;
         };
@@ -6393,10 +6405,13 @@ mod app {
         control: &mut Option<ControlServer>,
         r2o_snapshot_control: &mut Option<ControlServer>,
         flow_journal: &mut R2oFlowJournal,
+        evidence: &mut Evidence,
+        view: Option<r2o_core::packet::PacketView>,
         at_ns: u64,
         body: &[u8],
         client_shape: Option<Vec<u8>>,
-    ) {
+    ) -> Option<u64> {
+        let video_flow = evidence.video_hello(flow_journal, view, at_ns, body);
         flow_journal.record_control_event(at_ns, EVENT_HELLO, body);
         if client_shape.is_some()
             && let Some(key) = body
@@ -6430,6 +6445,7 @@ mod app {
                 eprintln!("r2o-datapath: событие ClientHello не отправлено: {error}");
             }
         }
+        video_flow
     }
 
     /// C `http80_log` (`d2kd.c:717-728`): строка на каждую узнанную вставку
@@ -10831,6 +10847,8 @@ mod app {
                 &mut control,
                 &mut snapshot,
                 &mut flow_journal,
+                &mut super::Evidence::default(),
+                None,
                 42,
                 &body,
                 Some(client_shape),

@@ -169,7 +169,7 @@ fn sample_until_stopped(
                     installed["collected_at_ms"] = json!(unix_ms());
                     installed["source"] = json!("active release and /proc/<pid>/exe");
                 }
-                let datapath = datapath_status(&proc, &health, &platform);
+                let datapath = datapath_status(&proc, &health, &platform, active.map(|key| key.1));
                 let report = Snapshot {
                     schema: 2,
                     request_id: request,
@@ -231,11 +231,30 @@ fn publish(dir: &Path, session: (u64, u64, SystemTime), report: &Snapshot<'_>) -
     result
 }
 
-fn datapath_status(proc: &Path, health: &Path, platform: &Value) -> Value {
+fn datapath_status(
+    proc: &Path,
+    health: &Path,
+    platform: &Value,
+    session_inode: Option<u64>,
+) -> Value {
     let at = unix_ms();
     let rows = [4, 6].map(|family| {
         let source = format!("datapath-health.{family}.json");
-        let (file_age, state, reason) = runtime_health(&health.join(&source));
+        let (file_age, mut state, reason) = runtime_health(&health.join(&source));
+        // A report may be exported before the next datapath heartbeat after
+        // clearing diagnostics. Never return video rows from the old session.
+        if let Some(evidence) = state
+            .get_mut("flow_evidence")
+            .and_then(Value::as_object_mut)
+            && let Some(video) = evidence.get_mut("video")
+        {
+            let inode = video
+                .as_object_mut()
+                .and_then(|row| row.remove("session_inode"));
+            if session_inode.is_none() || inode.and_then(|id| id.as_u64()) != session_inode {
+                evidence.remove("video");
+            }
+        }
         let captured = state["captured_at_ms"].as_u64();
         let identity = datapath_identity(proc, family, &state);
         let age = match captured {
@@ -576,13 +595,19 @@ mod tests {
         )
         .unwrap();
         let snapshot = json!({"family":4,"pid":123,"start_ticks":42,"captured_at_ms":unix_ms(),
-            "route_monitor":{"fixture":"x".repeat(20 * 1024)}});
+            "route_monitor":{"fixture":"x".repeat(20 * 1024)},
+            "flow_evidence":{"video":{"session_inode":42,"rows":[{"target":"cdn.example"}]}}});
         fs::write(
             root.join("datapath-health.4.json"),
             serde_json::to_vec(&snapshot).unwrap(),
         )
         .unwrap();
-        let report = datapath_status(root, root, &Value::Null);
+        let report = datapath_status(root, root, &Value::Null, Some(42));
+        let video = &report[0]["state"]["flow_evidence"]["video"];
+        assert_eq!(video["rows"][0]["target"], "cdn.example");
+        assert!(video.get("session_inode").is_none());
+        let next = datapath_status(root, root, &Value::Null, Some(43));
+        assert!(next[0]["state"]["flow_evidence"].get("video").is_none());
         assert_eq!(report[0]["status"], "ok");
         assert_eq!(report[1]["reason"], "missing");
     }
