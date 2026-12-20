@@ -4,12 +4,13 @@ use super::{
     MEMORY_HISTORY_CAPACITY, MEMORY_HISTORY_FIELDS, REPORT_MAX, Recorder, SAMPLE_INTERVAL,
 };
 use serde::Serialize;
-use serde::ser::{SerializeSeq, SerializeTuple};
+use serde::ser::{SerializeMap, SerializeSeq, SerializeTuple};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufWriter, Seek, Write};
+use std::io::{BufWriter, Write};
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct MemoryRow {
     pub(super) at: u64,
     pub(super) mono_s: u64,
@@ -78,14 +79,68 @@ struct History<'a> {
     samples: Rows<'a>,
 }
 
+struct Samples<'a>(&'a Recorder, usize);
+
+impl Serialize for Samples<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.samples.iter().skip(self.1))
+    }
+}
+
+#[derive(Serialize)]
+struct ReportBudget {
+    max_bytes: usize,
+    omitted_samples: usize,
+    omitted_memory_rows: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_sections: Option<[&'static str; 2]>,
+}
+
+struct Header<'a> {
+    value: &'a Value,
+    compact: bool,
+}
+
+impl Serialize for Header<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(fields) = self.value.as_object().filter(|_| self.compact) else {
+            return self.value.serialize(serializer);
+        };
+        #[derive(Serialize)]
+        struct Local<'a> {
+            kernel_nfqueue: &'a Value,
+            voice_admission_rejections: &'a Value,
+        }
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            if key == "observation_pipeline" {
+                map.serialize_entry(
+                    key,
+                    &Local {
+                        kernel_nfqueue: &value["kernel_nfqueue"],
+                        voice_admission_rejections: &value["voice_admission_rejections"],
+                    },
+                )?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 struct ReportView<'a> {
     #[serde(flatten)]
-    current: &'a Value,
+    current: Header<'a>,
     anomalies: &'a std::collections::VecDeque<Value>,
     events: &'a std::collections::VecDeque<super::StoredEvent>,
     limit_transitions: &'a std::collections::VecDeque<Value>,
-    samples: &'a std::collections::VecDeque<Box<serde_json::value::RawValue>>,
+    samples: Samples<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    samples_overwritten: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_budget: Option<ReportBudget>,
     memory_history: History<'a>,
     memory_history_overwritten: u64,
 }
@@ -99,56 +154,112 @@ impl<'a> Report<'a> {
     pub(super) fn new(recorder: &'a Recorder, current: Value) -> Self {
         Self { recorder, current }
     }
-}
 
-pub(super) trait SerializeReport {
-    fn write_to(&self, writer: impl Write, skip: usize) -> serde_json::Result<()>;
-}
-
-impl SerializeReport for Report<'_> {
-    fn write_to(&self, writer: impl Write, skip: usize) -> serde_json::Result<()> {
+    fn view(&self, sample_skip: usize, memory_skip: usize, compact: bool) -> ReportView<'_> {
         let recorder = self.recorder;
         let base = recorder
             .memory_history
             .front()
             .map(|row| (row.at, row.mono_s));
-        serde_json::to_writer(
-            writer,
-            &ReportView {
-                current: &self.current,
-                anomalies: &recorder.anomalies,
-                events: &recorder.events,
-                limit_transitions: &recorder.limits,
-                samples: &recorder.samples,
-                memory_history: History {
-                    capacity: MEMORY_HISTORY_CAPACITY,
-                    sample_interval_ms: SAMPLE_INTERVAL.as_millis(),
-                    time_base: base.map_or([None; 2], |(at, mono_s)| [Some(at), Some(mono_s)]),
-                    smaps_rollup_status_codes: [
-                        "not-read",
-                        "unavailable",
-                        "ok",
-                        "parse-error",
-                        "unsupported",
-                    ],
-                    fields: MEMORY_HISTORY_FIELDS,
-                    samples: Rows {
-                        recorder,
-                        skip,
-                        base: base.unwrap_or_default(),
-                    },
-                },
-                memory_history_overwritten: recorder
-                    .memory_total
-                    .saturating_sub((recorder.memory_history.len() - skip) as u64),
+        ReportView {
+            current: Header {
+                value: &self.current,
+                compact,
             },
-        )
+            anomalies: &recorder.anomalies,
+            events: &recorder.events,
+            limit_transitions: &recorder.limits,
+            samples: Samples(recorder, sample_skip),
+            samples_overwritten: (!recorder.secondary).then(|| {
+                recorder
+                    .sample_total
+                    .saturating_sub((recorder.samples.len() - sample_skip) as u64)
+            }),
+            report_budget: (!recorder.secondary).then_some(ReportBudget {
+                max_bytes: REPORT_MAX,
+                omitted_samples: sample_skip,
+                omitted_memory_rows: memory_skip,
+                omitted_sections: compact.then_some([
+                    "observation_pipeline.families",
+                    "observation_pipeline.firewall",
+                ]),
+            }),
+            memory_history: History {
+                capacity: MEMORY_HISTORY_CAPACITY,
+                sample_interval_ms: SAMPLE_INTERVAL.as_millis(),
+                time_base: base.map_or([None; 2], |(at, mono_s)| [Some(at), Some(mono_s)]),
+                smaps_rollup_status_codes: [
+                    "not-read",
+                    "unavailable",
+                    "ok",
+                    "parse-error",
+                    "unsupported",
+                ],
+                fields: MEMORY_HISTORY_FIELDS,
+                samples: Rows {
+                    recorder,
+                    skip: memory_skip,
+                    base: base.unwrap_or_default(),
+                },
+            },
+            memory_history_overwritten: recorder
+                .memory_total
+                .saturating_sub((recorder.memory_history.len() - memory_skip) as u64),
+        }
+    }
+
+    fn bounded_view(&self) -> serde_json::Result<ReportView<'_>> {
+        let samples = &self.recorder.samples;
+        let memory = &self.recorder.memory_history;
+        let mut sample_skip = samples.len().saturating_sub(1);
+        let mut memory_skip = memory.len().saturating_sub(1);
+        let mut latest = self.view(sample_skip, memory_skip, false);
+        if self.recorder.secondary {
+            return Ok(latest);
+        }
+        // Резервируем весь журнал и самые свежие точки. У добавляемых строк
+        // учитываем запятые. Числа пропусков в заголовке могут только уменьшиться.
+        let mut required = serialized_size(&latest)?;
+        // Два снимка datapath и снимок firewall могут занять до 3 × 96 КиБ.
+        // При нехватке места даже для одной точки оставляем их экспорт runtime.
+        if required > REPORT_MAX && self.current["observation_pipeline"].is_object() {
+            latest = self.view(sample_skip, memory_skip, true);
+            required = serialized_size(&latest)?;
+        }
+        let mut space = REPORT_MAX.saturating_sub(required);
+        for sample in samples.iter().rev().skip(1) {
+            let size = sample.get().len() + 1;
+            if size > space {
+                break;
+            }
+            space -= size;
+            sample_skip -= 1;
+        }
+        for row in memory.iter().rev().skip(1) {
+            let size = serialized_size(&RelativeRow(row, latest.memory_history.samples.base))? + 1;
+            if size > space {
+                break;
+            }
+            space -= size;
+            memory_skip -= 1;
+        }
+        Ok(self.view(sample_skip, memory_skip, latest.current.compact))
+    }
+}
+
+pub(super) trait SerializeReport {
+    fn write_to(&self, writer: impl Write) -> serde_json::Result<()>;
+}
+
+impl SerializeReport for Report<'_> {
+    fn write_to(&self, writer: impl Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, &self.bounded_view()?)
     }
 }
 
 #[cfg(test)]
 impl SerializeReport for Value {
-    fn write_to(&self, writer: impl Write, _skip: usize) -> serde_json::Result<()> {
+    fn write_to(&self, writer: impl Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, self)
     }
 }
@@ -173,47 +284,37 @@ impl<W: Write> Write for BoundedWriter<W> {
     }
 }
 
+fn serialized_size(value: &impl Serialize) -> serde_json::Result<usize> {
+    let mut counter = BoundedWriter {
+        writer: std::io::sink(),
+        size: 0,
+    };
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.size)
+}
+
 pub(super) fn write_bounded(
     file: &mut File,
     report: &impl SerializeReport,
-    memory_rows: usize,
 ) -> Result<(), (&'static str, i32)> {
     let io_error = |err: std::io::Error| ("flush-close", err.raw_os_error().unwrap_or(0));
     let mut writer = BoundedWriter {
         writer: BufWriter::with_capacity(16 * 1024, file),
         size: 0,
     };
-    let mut skip = 0;
-    loop {
-        report
-            .write_to(&mut writer, skip)
-            .map_err(|err| match err.io_error_kind() {
-                Some(_) => (
-                    "flush-close",
-                    std::io::Error::from(err).raw_os_error().unwrap_or(0),
-                ),
-                None => ("serialize", 0),
-            })?;
-        if writer.size <= REPORT_MAX {
-            writer.flush().map_err(io_error)?;
-            if skip != 0 {
-                writer
-                    .writer
-                    .get_mut()
-                    .set_len(writer.size as u64)
-                    .map_err(io_error)?;
-            }
-            return Ok(());
-        }
-        // Сохраняем прежний порядок вытеснения и базу времени опубликованных строк.
-        let trim = ((writer.size - REPORT_MAX) / 96 + 1).min(memory_rows.saturating_sub(skip + 1));
-        if trim == 0 {
-            return Err(("size-limit", libc::EFBIG));
-        }
-        skip += trim;
-        writer.writer.rewind().map_err(io_error)?;
-        writer.size = 0;
+    report
+        .write_to(&mut writer)
+        .map_err(|err| match err.io_error_kind() {
+            Some(_) => (
+                "flush-close",
+                std::io::Error::from(err).raw_os_error().unwrap_or(0),
+            ),
+            None => ("serialize", 0),
+        })?;
+    if writer.size > REPORT_MAX {
+        return Err(("size-limit", libc::EFBIG));
     }
+    writer.flush().map_err(io_error)
 }
 
 #[cfg(test)]
@@ -236,15 +337,9 @@ mod tests {
                 at: 9_000 + 60 * index,
                 mono_s: 60 * index,
                 rss_kib: Some(8192),
-                vm_data_kib: None,
-                vm_swap_kib: None,
                 rollup_status: 4,
-                rollup_errno: None,
-                rollup: None,
-                rss_anon_kib: None,
-                bytes: [None; 6],
-                counts: [0; 4],
                 epoch: 1,
+                ..Default::default()
             });
         }
         recorder.memory_total = 520;
@@ -254,7 +349,7 @@ mod tests {
                 "schema": 1, "other": "x".repeat(REPORT_MAX - 4000),
             }),
         );
-        write_bounded(&mut file, &report, recorder.memory_history.len()).unwrap();
+        write_bounded(&mut file, &report).unwrap();
         let bytes = fs::read(&name).unwrap();
         assert!(bytes.len() <= REPORT_MAX);
         let report: Value = serde_json::from_slice(&bytes).unwrap();
@@ -267,5 +362,191 @@ mod tests {
         assert_eq!(report["other"].as_str().unwrap().len(), REPORT_MAX - 4000);
         drop(file);
         fs::remove_file(name).unwrap();
+    }
+
+    // R2O_DIAGNOSTIC_REPLAY задаёт локальный экспорт панели. В CI воспроизводим
+    // ту же ситуацию на обезличенных данных. В обоих случаях дополняем кольцо
+    // повторами последней точки с новым временем, сохраняя исходные события.
+    #[cfg(unix)]
+    #[test]
+    fn full_sample_ring_keeps_publishing_after_memory_is_trimmed() {
+        use super::super::{SAMPLE_CAPACITY, StoredEvent};
+        use serde_json::value::to_raw_value;
+        use std::io::Seek;
+        use std::os::unix::fs::OpenOptionsExt;
+        let export = std::env::var_os("R2O_DIAGNOSTIC_REPLAY");
+        let mut current: Value = if let Some(path) = &export {
+            serde_json::from_reader(File::open(path).unwrap()).unwrap()
+        } else {
+            json!({
+                "schema": 2,
+                "samples": vec![json!({"at": 1, "mono_ms": 0, "data": "x".repeat(3300)}); 114],
+                "events": vec![json!({"reason":"я".repeat(600)}); 60],
+                "limit_transitions": [], "anomalies": [],
+            })
+        };
+        // Панель подменяет firewall и добавляет несколько отдельных снимков.
+        // Удаляем их даже для нижней оценки размера исходного report.json.
+        let obj = current.as_object_mut().unwrap();
+        for key in [
+            "runtime",
+            "controller_reports",
+            "ipv6_controller",
+            "exported_at_ms",
+            "refresh",
+            "telegram_sessions",
+            "memory_history",
+            "samples_overwritten",
+            "memory_history_overwritten",
+            "report_budget",
+        ] {
+            obj.remove(key);
+        }
+        if let Some(pipeline) = obj.get_mut("observation_pipeline") {
+            pipeline.as_object_mut().unwrap().remove("firewall");
+        }
+        let name = std::env::temp_dir().join(format!("r2o-diag-roll-{}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&name)
+            .unwrap();
+        fs::remove_file(&name).unwrap();
+        let mut recorder = Recorder::new(name.clone(), name);
+        recorder.secondary = false;
+        recorder.limits = serde_json::from_value(obj.remove("limit_transitions").unwrap()).unwrap();
+        recorder.anomalies = serde_json::from_value(obj.remove("anomalies").unwrap()).unwrap();
+        let events = obj.remove("events").unwrap();
+        for event in events.as_array().unwrap() {
+            recorder.events.push_back(StoredEvent {
+                raw: to_raw_value(event).unwrap(),
+                terminal: true,
+            });
+        }
+        let samples = obj.remove("samples").unwrap();
+        let source = samples.as_array().unwrap();
+        let mut latest = source.last().unwrap().clone();
+        let mut too_large = 0;
+        let mut published = 0;
+        let end = SAMPLE_CAPACITY + if export.is_some() { 120 } else { 3 };
+        for n in 1..=end {
+            if n > source.len() {
+                latest["at"] = json!(latest["at"].as_u64().unwrap() + 60);
+                latest["mono_ms"] = json!(latest["mono_ms"].as_u64().unwrap() + 60_000);
+            }
+            let point = source.get(n - 1).unwrap_or(&latest);
+            if recorder.samples.len() == SAMPLE_CAPACITY {
+                recorder.samples.pop_front();
+            }
+            recorder.samples.push_back(to_raw_value(point).unwrap());
+            recorder.memory_history.push_back(MemoryRow {
+                at: point["at"].as_u64().unwrap(),
+                mono_s: point["mono_ms"].as_u64().unwrap() / 1000,
+                ..Default::default()
+            });
+            if n < source.len() {
+                continue;
+            }
+            current["captured_at"] = point["at"].clone();
+            recorder.sample_total = n as u64;
+            recorder.memory_total = n as u64;
+            let report = Report::new(&recorder, current);
+            // Даже удалив ВСЕ строки памяти, старая схема обязана была
+            // сериализовать каждый подробный снимок и журнал целиком.
+            let mut floor = report.view(0, n, false);
+            floor.report_budget = None;
+            let old_bytes = serialized_size(&floor).unwrap();
+            if old_bytes > REPORT_MAX {
+                too_large += 1;
+            }
+            file.rewind().unwrap();
+            file.set_len(0).unwrap();
+            write_bounded(&mut file, &report).unwrap();
+            let size = file.metadata().unwrap().len() as usize;
+            assert!(size <= REPORT_MAX);
+            file.rewind().unwrap();
+            let saved: Value = serde_json::from_reader(&file).unwrap();
+            let kept = saved["samples"].as_array().unwrap();
+            let rows = saved["memory_history"]["samples"].as_array().unwrap();
+            assert_eq!(saved["captured_at"], point["at"]);
+            assert!(kept.last() == Some(point));
+            assert!(saved["events"] == events);
+            assert_eq!(saved["samples_overwritten"], n - kept.len());
+            assert_eq!(saved["memory_history_overwritten"], n - rows.len());
+            assert_eq!(
+                saved["report_budget"]["omitted_samples"],
+                recorder.samples.len() - kept.len()
+            );
+            assert_eq!(
+                rows.last().unwrap()[0],
+                point["at"].as_u64().unwrap() - recorder.memory_history.front().unwrap().at
+            );
+            if n == SAMPLE_CAPACITY || n == end || (too_large == 1 && old_bytes > REPORT_MAX) {
+                eprintln!(
+                    "points={n} old_min_bytes={old_bytes} size={size} samples={} memory={}",
+                    kept.len(),
+                    rows.len()
+                );
+            }
+            current = report.current;
+            published += 1;
+        }
+        eprintln!("published={published} old_over_limit={too_large}");
+        assert!(too_large > 0);
+    }
+
+    #[test]
+    fn oversized_header_omits_only_runtime_duplicates() {
+        let mut recorder = Recorder::new(Default::default(), Default::default());
+        recorder.secondary = false;
+        recorder.sample_total = 1;
+        recorder
+            .samples
+            .push_back(serde_json::value::to_raw_value(&json!({"at": 99})).unwrap());
+        recorder.memory_total = 1;
+        recorder.memory_history.push_back(MemoryRow::default());
+        for _ in 0..64 {
+            recorder.events.push_back(super::super::StoredEvent {
+                raw: serde_json::value::to_raw_value(&json!({"reason_detail":"x".repeat(1200)}))
+                    .unwrap(),
+                terminal: true,
+            });
+        }
+        recorder.limits = vec![json!({"data":"x".repeat(1150)}); 32].into();
+        let mut current = json!({
+            "runtime_evidence":{"meta_verification":"x".repeat(62*1024)},
+            "observation_pipeline":{
+                "families": ["x".repeat(95*1024), "y".repeat(95*1024)],
+                "firewall": "z".repeat(95*1024),
+                "kernel_nfqueue": [{"depth":1}],
+                "voice_admission_rejections":{"total":3}
+            }
+        });
+        for compact in [true, false] {
+            let report = Report::new(&recorder, current);
+            let mut bytes = Vec::new();
+            report.write_to(&mut bytes).unwrap();
+            assert!(bytes.len() <= REPORT_MAX);
+            let saved: Value = serde_json::from_slice(&bytes).unwrap();
+            let pipe = &saved["observation_pipeline"];
+            assert_eq!(pipe["voice_admission_rejections"]["total"], 3);
+            assert_eq!(pipe["kernel_nfqueue"][0]["depth"], 1);
+            assert_eq!(saved["events"].as_array().unwrap().len(), 64);
+            assert_eq!(saved["samples"][0]["at"], 99);
+            assert_eq!(
+                saved["memory_history"]["samples"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(
+                saved["report_budget"]["omitted_sections"].is_array(),
+                compact
+            );
+            assert_eq!(pipe.get("families").is_none(), compact);
+            assert_eq!(pipe.get("firewall").is_none(), compact);
+            current = report.current;
+            current["observation_pipeline"]["firewall"] = json!({"active_marker":true});
+        }
     }
 }

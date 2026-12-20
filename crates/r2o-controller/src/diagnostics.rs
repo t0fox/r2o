@@ -1146,7 +1146,7 @@ impl Recorder {
                 "client_http":self.client_http,
             });
             let report = Report::new(self, current);
-            if let Err((stage, errno)) = self.publish_report(&report, 0) {
+            if let Err((stage, errno)) = self.publish_report(&report) {
                 self.record_write_error(stage, errno);
             }
             return;
@@ -1586,7 +1586,6 @@ impl Recorder {
             "memory_history_interval_ms": SAMPLE_INTERVAL.as_millis(),
             "events_overwritten": self.event_total.saturating_sub(self.events.len() as u64),
             "limit_transitions_overwritten": self.limit_total.saturating_sub(self.limits.len() as u64),
-            "samples_overwritten": self.sample_total.saturating_sub(self.samples.len() as u64),
             "http_storage_limits": {
                 "records_bytes": counts.http_records_limit_bytes,
                 "queue_bytes": counts.http_queue_limit_bytes,
@@ -1656,7 +1655,7 @@ impl Recorder {
             },
         });
         let report = Report::new(self, current);
-        if let Err(error) = self.publish_report(&report, self.memory_history.len()) {
+        if let Err(error) = self.publish_report(&report) {
             self.record_write_error(error.0, error.1);
         }
     }
@@ -1714,7 +1713,7 @@ impl Recorder {
 
     #[cfg(test)]
     fn write_report(&mut self, report: &Value) {
-        if let Err(error) = self.publish_report(report, 0) {
+        if let Err(error) = self.publish_report(report) {
             self.record_write_error(error.0, error.1);
         }
     }
@@ -1722,7 +1721,6 @@ impl Recorder {
     fn publish_report(
         &self,
         report: &impl report::SerializeReport,
-        memory_rows: usize,
     ) -> Result<(), (&'static str, i32)> {
         let error = |stage, err: std::io::Error| (stage, err.raw_os_error().unwrap_or(0));
         if !ensure_diagnostics_dir(&self.dir, true) {
@@ -1753,7 +1751,7 @@ impl Recorder {
             options.mode(0o600);
         }
         let mut file = options.open(&tmp).map_err(|err| error("open-temp", err))?;
-        let result = report::write_bounded(&mut file, report, memory_rows)
+        let result = report::write_bounded(&mut file, report)
             .and_then(|()| file.sync_all().map_err(|err| error("flush-close", err)));
         drop(file);
         if result.is_err()
