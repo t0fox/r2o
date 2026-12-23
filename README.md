@@ -565,7 +565,13 @@ R2O распространяется по [GNU Affero General Public License в�
 **С доступом, впрочем, поможем разобраться.** Опишите, что пошло не так, и укажите модель роутера, версию прошивки и версию R2O. По возможности приложите диагностику из панели, предварительно удалив личные данные.
 
 <p align="center">
-  <a href="https://t.me/zapret2keenetic/87698"><img src="https://img.shields.io/badge/Telegram-087DB7?style=flat-square&amp;logo=telegram&amp;logoColor=white" height="26" alt="Обсудить R2O в Telegram"></a>
+  <a href="https://t.me/+3Z_PN28BdjJhNzBi"><img src="https://img.shields.io/badge/Telegram-087DB7?style=flat-square&amp;logo=telegram&amp;logoColor=white" height="26" alt="Обсудить R2O в Telegram"></a>
   &nbsp;
   <a href="https://github.com/t0fox/r2o/issues/new"><img src="https://img.shields.io/badge/GitHub%20Issues-24292F?style=flat-square&amp;logo=github&amp;logoColor=white" height="26" alt="Сообщить об ошибке в GitHub Issues"></a>
 </p>
+
+## Благодарности
+
+R2O вырос из идей и наработок проекта [D2K](https://github.com/necronicle/d2k) и сегодня развивается как самостоятельная платформа на Rust.
+
+Благодарим автора D2K, [Necronicle](https://github.com/necronicle), за первоначальную идею и заложенную основу.
