@@ -6274,6 +6274,17 @@ mod tests {
         bytes.extend_from_slice(&[0x00, 0x10, 0x00, 0x03, 0x00, 0x01, marker]);
         bytes
     }
+    fn stream_input_tls_records(id: [u8; 16]) -> Vec<u8> {
+        let mut bytes = plan_header(5, 4);
+        bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
+        bytes.extend_from_slice(&id);
+        bytes.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 0x06, 0x01]);
+        bytes.extend_from_slice(&[
+            0x01, 0x09, 0x00, 0x01, 0x01, // wire detect-tcp-v1
+            0x01, 0x0a, 0x00, 0x00, // input_tls
+        ]);
+        bytes
+    }
     fn set_name_with_records(host: &str, shape: u8, family: u8, records: &[u8]) -> Frame {
         let mut body = vec![host.len() as u8];
         body.extend_from_slice(host.as_bytes());
@@ -7658,8 +7669,12 @@ mod tests {
         };
         for fail_at in 1..=3 {
             let mut plans = NamePlans::default();
-            let old_command =
-                encode_set_addr(old_address, SHAPE_MODERN, &tls_plan_records([0x66; 16])).unwrap();
+            let old_command = encode_set_addr(
+                old_address,
+                SHAPE_MODERN,
+                &stream_input_tls_records([0x66; 16]),
+            )
+            .unwrap();
             assert!(
                 plans
                     .handle(&control::read_frame(&mut std::io::Cursor::new(old_command)).unwrap())
@@ -7677,7 +7692,7 @@ mod tests {
             let new_command = encode_set_addr(
                 IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
                 SHAPE_MODERN,
-                &tls_plan_records([0x67; 16]),
+                &stream_input_tls_records([0x67; 16]),
             )
             .unwrap();
             queue_reserve_failures(fail_at);

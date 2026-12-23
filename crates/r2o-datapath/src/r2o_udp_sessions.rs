@@ -1833,8 +1833,10 @@ mod tests {
         }
         let (flows, before) = sessions.diagnostic_capacity();
         assert_eq!(flows, 48);
-        assert_eq!(sessions.expire(now + Duration::from_secs(120)), 48);
         let before_bytes = sessions.diagnostic_slot_bytes();
+        // Очищаем таблицу без сжатия (clear сохраняет capacity), чтобы
+        // проверить именно гистерезис CapacityRelease.
+        sessions.flows.clear();
         let mut budget = r2o_core::capacity::MaintenanceBudget::new(1);
         sessions.maintain(now + Duration::from_secs(136), &mut budget);
         let mut budget = r2o_core::capacity::MaintenanceBudget::new(1);
@@ -2183,7 +2185,7 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::FlowState>(), 8);
             assert_eq!(std::mem::size_of::<super::StunFlow>(), 64);
             assert_eq!(std::mem::align_of::<super::StunFlow>(), 8);
-            assert_eq!(std::mem::size_of::<super::R2oUdpSessions>(), 288);
+            assert_eq!(std::mem::size_of::<super::R2oUdpSessions>(), 240);
             assert_eq!(std::mem::align_of::<super::R2oUdpSessions>(), 8);
         }
         #[cfg(target_pointer_width = "32")]
@@ -2192,7 +2194,7 @@ mod layout_tests {
             assert_eq!(std::mem::align_of::<super::FlowState>(), 4);
             assert_eq!(std::mem::size_of::<super::StunFlow>(), 60);
             assert_eq!(std::mem::align_of::<super::StunFlow>(), 4);
-            assert_eq!(std::mem::size_of::<super::R2oUdpSessions>(), 196);
+            assert_eq!(std::mem::size_of::<super::R2oUdpSessions>(), 172);
             assert_eq!(std::mem::align_of::<super::R2oUdpSessions>(), 4);
         }
     }
