@@ -33,7 +33,7 @@ opt-level = 3
 
 [profile.panel-compact]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 
 # В панели нет обработки пакетов. Общие парсеры здесь тоже собираем на размер.
 [profile.panel-compact.package.r2o-core]

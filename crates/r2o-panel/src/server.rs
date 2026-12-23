@@ -1074,29 +1074,14 @@ struct LiveFileStamp {
 }
 
 #[derive(Clone)]
-struct CachedLiveStatus {
+struct CachedLiveJson {
     stamp: LiveFileStamp,
     value: Arc<Value>,
-    revision: Option<String>,
-    boxes_revision: Option<String>,
 }
 
-#[derive(Clone)]
-struct CachedLiveBoxes {
-    stamp: LiveFileStamp,
-    boxes_revision: Option<String>,
-    boxes: Arc<Vec<Value>>,
-}
-
-#[derive(Default)]
-struct LiveFileCache {
-    status: HashMap<PathBuf, CachedLiveStatus>,
-    catalog: HashMap<PathBuf, CachedLiveBoxes>,
-}
-
-fn live_file_cache() -> &'static Mutex<LiveFileCache> {
-    static CACHE: OnceLock<Mutex<LiveFileCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LiveFileCache::default()))
+fn live_json_cache() -> &'static Mutex<HashMap<PathBuf, CachedLiveJson>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLiveJson>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn live_split_catalog_path(path: &Path) -> PathBuf {
@@ -1107,115 +1092,49 @@ fn live_split_status_path(path: &Path) -> PathBuf {
     path.with_extension("status.json")
 }
 
-fn read_live_stamped(path: &Path, limit: usize) -> Option<(Vec<u8>, LiveFileStamp)> {
-    let (bytes, metadata) = read_regular_file_with_metadata(path, limit).ok()?;
-    Some((
-        bytes,
-        LiveFileStamp {
-            modified: metadata.modified().ok(),
-            len: metadata.len(),
-        },
-    ))
-}
-
-fn read_split_status(path: &Path) -> Option<CachedLiveStatus> {
-    let status_path = live_split_status_path(path);
-    let catalog_path = live_split_catalog_path(path);
-    if !catalog_path.is_file() {
-        return None;
-    }
-    let (bytes, stamp) = read_live_stamped(&status_path, LIVE_STATUS_MAX)?;
+fn read_live_json(path: &Path) -> Option<(LiveFileStamp, Arc<Value>)> {
+    let (bytes, metadata) = read_regular_file_with_metadata(path, LIVE_STATUS_MAX).ok()?;
+    let stamp = LiveFileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    };
     {
-        let cache = live_file_cache()
+        let cache = live_json_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.status.get(&status_path)
+        if let Some(cached) = cache.get(path)
             && cached.stamp == stamp
-            && cached.revision.is_some()
         {
-            return Some(cached.clone());
+            return Some((stamp, Arc::clone(&cached.value)));
         }
     }
-    let mut value: Value = serde_json::from_slice(&bytes).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
     if !value.is_object() {
         return None;
     }
-    let revision = value
-        .get("revision")
-        .and_then(Value::as_str)
-        .map(str::to_owned)?;
-    let boxes_revision = value
-        .get("boxes_revision")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(object) = value.as_object_mut() {
-        for key in ["schema", "revision", "boxes_revision"] {
-            object.remove(key);
-        }
-        object.entry("boxes").or_insert(Value::Null);
-    }
-    let cached = CachedLiveStatus {
-        stamp,
-        value: Arc::new(value),
-        revision: Some(revision),
-        boxes_revision,
-    };
-    let mut cache = live_file_cache()
+    let value = Arc::new(value);
+    let mut cache = live_json_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.status.len() >= 64 {
-        cache.status.clear();
+    if cache.len() >= 96 {
+        cache.clear();
     }
-    cache.status.insert(status_path, cached.clone());
-    Some(cached)
+    cache.insert(
+        path.to_path_buf(),
+        CachedLiveJson {
+            stamp: stamp.clone(),
+            value: Arc::clone(&value),
+        },
+    );
+    Some((stamp, value))
 }
 
-fn read_split_boxes(path: &Path) -> Option<CachedLiveBoxes> {
-    let catalog_path = live_split_catalog_path(path);
-    let (bytes, stamp) = read_live_stamped(&catalog_path, LIVE_STATUS_MAX)?;
-    {
-        let cache = live_file_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.catalog.get(&catalog_path)
-            && cached.stamp == stamp
-        {
-            return Some(cached.clone());
-        }
-    }
-    let mut value: Value = serde_json::from_slice(&bytes).ok()?;
-    let object = value.as_object_mut()?;
-    let boxes_revision = object
-        .get("boxes_revision")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let boxes = match object.remove("boxes")? {
-        Value::Array(boxes) => boxes,
-        _ => return None,
-    };
-    let cached = CachedLiveBoxes {
-        stamp,
-        boxes_revision,
-        boxes: Arc::new(boxes),
-    };
-    let mut cache = live_file_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.catalog.len() >= 32 {
-        cache.catalog.clear();
-    }
-    cache.catalog.insert(catalog_path, cached.clone());
-    Some(cached)
-}
-
-fn load_split_boxes(path: &Path, expected_boxes_revision: Option<&str>) -> Option<Arc<Vec<Value>>> {
-    let cached = read_split_boxes(path)?;
-    if expected_boxes_revision.is_some()
-        && cached.boxes_revision.as_deref() != expected_boxes_revision
-    {
+fn load_split_boxes(path: &Path, expected: Option<&str>) -> Option<Vec<Value>> {
+    let (_, catalog) = read_live_json(&live_split_catalog_path(path))?;
+    if expected.is_some() && catalog.get("boxes_revision").and_then(Value::as_str) != expected {
         return None;
     }
-    Some(cached.boxes)
+    Some(catalog.get("boxes")?.as_array()?.clone())
 }
 
 struct LoadedLive {
@@ -1227,24 +1146,42 @@ struct LoadedLive {
 }
 
 fn load_live_snapshot(path: &Path) -> Option<LoadedLive> {
-    if let Some(status) = read_split_status(path) {
+    let status_path = live_split_status_path(path);
+    let catalog_path = live_split_catalog_path(path);
+    if catalog_path.is_file()
+        && let Some((stamp, status)) = read_live_json(&status_path)
+        && let Some(revision) = status
+            .get("revision")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
         let legacy_mtime = fs::metadata(path)
             .ok()
             .and_then(|metadata| metadata.modified().ok());
-        let split_is_current = match (legacy_mtime, status.stamp.modified) {
+        let split_is_current = match (legacy_mtime, stamp.modified) {
             (Some(legacy), Some(split)) => split >= legacy,
             _ => true,
         };
         if split_is_current {
-            let mtime = status
-                .stamp
+            let boxes_revision = status
+                .get("boxes_revision")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut value = (*status).clone();
+            if let Some(object) = value.as_object_mut() {
+                for key in ["schema", "revision", "boxes_revision"] {
+                    object.remove(key);
+                }
+                object.entry("boxes").or_insert(Value::Null);
+            }
+            let mtime = stamp
                 .modified
                 .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs());
             return Some(LoadedLive {
-                value: (*status.value).clone(),
-                revision: status.revision,
-                boxes_revision: status.boxes_revision,
+                value,
+                revision: Some(revision),
+                boxes_revision,
                 mtime,
                 split: true,
             });
@@ -1337,7 +1274,7 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                     if extra_split && extra_value.get("boxes").is_none_or(Value::is_null) {
                         if let Some(boxes) = load_split_boxes(path, extra_boxes_revision.as_deref())
                         {
-                            extra_value["boxes"] = Value::Array((*boxes).clone());
+                            extra_value["boxes"] = Value::Array(boxes);
                         } else {
                             live_revision = None;
                         }
@@ -1390,7 +1327,7 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                     && let Some(boxes) =
                         load_split_boxes(&config.live_path, primary_boxes_revision.as_deref())
                 {
-                    object.insert("boxes".into(), Value::Array((*boxes).clone()));
+                    object.insert("boxes".into(), Value::Array(boxes));
                 }
                 if unchanged {
                     for key in ["boxes", "groups"] {
