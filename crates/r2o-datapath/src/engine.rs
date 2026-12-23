@@ -1,6 +1,6 @@
 use crate::capture::{CAPTURE_WINDOW, CaptureResult, CaptureStats, CaptureTable};
 use r2o_core::capacity::{
-    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_slab_map, target_capacity,
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_slab_map, target_capacity_vec,
 };
 use r2o_core::control::{
     KEY_LEN, R2oTcpFinRetryEvent, R2oTcpRstAfterAppEvent, R2oTcpSilenceEvent, R2oTcpStallEvent,
@@ -445,12 +445,12 @@ struct TrackedTcpPacket {
 /// Ограниченное состояние потока для runtime-защит и очистки соединений.
 /// Очередь уже сжата до цели, допустимой для её длины.
 fn event_queue_at_target<T>(queue: &VecDeque<T>, policy: CapacityPolicy) -> bool {
-    queue.capacity() <= target_capacity(queue.len(), policy)
+    queue.capacity() <= target_capacity_vec(queue.len(), policy)
 }
 
 /// Сжать очередь событий до цели с запасом, не опускаясь ниже резерва.
 fn shrink_event_queue<T>(queue: &mut VecDeque<T>, policy: CapacityPolicy) {
-    let target = target_capacity(queue.len(), policy);
+    let target = target_capacity_vec(queue.len(), policy);
     if target < queue.capacity() {
         queue.shrink_to(target);
     }

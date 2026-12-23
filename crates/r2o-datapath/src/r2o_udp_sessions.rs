@@ -5,12 +5,11 @@ use crate::netlink::{
 use crate::r2o_quic::R2oUdpExchangeEvent;
 use r2o_core::addr::Address;
 use r2o_core::capacity::{
-    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_slab_map, maintain_vec_deque,
+    CapacityPolicy, CapacityRelease, MaintenanceBudget, maintain_hash_map, maintain_vec_deque,
 };
 use r2o_core::control::{KEY_LEN, R2oUdpSuspectEvent};
 use r2o_core::packet::PacketView;
-use r2o_core::slab_map::SlabMap;
-use std::collections::{TryReserveError, VecDeque};
+use std::collections::{HashMap, TryReserveError, VecDeque};
 use std::time::{Duration, Instant};
 
 const UDP_IDLE: Duration = Duration::from_secs(120);
@@ -162,7 +161,10 @@ pub struct R2oUdpTableStats {
 
 /// Ограниченное состояние всех корректных UDP-кортежей datapath.
 pub struct R2oUdpSessions {
-    flows: SlabMap<R2oUdpFlowKey, FlowState>,
+    // Замеры stage43_slab_bench для значения 40 байт: HashMap экономит до 10%
+    // памяти на типичной ёмкости, дешевле при удалении/заполнении и не делает
+    // лишний переход по массиву слотов на каждом пакете.
+    flows: HashMap<R2oUdpFlowKey, FlowState>,
     raw_generation: u64,
     udp_exchange_events: VecDeque<R2oUdpExchangeEvent>,
     flows_release: CapacityRelease,
@@ -184,12 +186,19 @@ impl R2oUdpSessions {
     }
 
     pub fn diagnostic_slot_bytes(&self) -> usize {
-        self.flows.allocated_bytes()
+        if self.flows.capacity() == 0 {
+            return 0;
+        }
+        // std HashMap — это hashbrown: корзины степени двойки и байт контроля.
+        self.flows
+            .capacity()
+            .next_power_of_two()
+            .saturating_mul(std::mem::size_of::<(R2oUdpFlowKey, FlowState)>().saturating_add(1))
     }
 
     /// Адаптивно освободить избыточную ёмкость UDP-таблиц после пиков.
     pub fn maintain(&mut self, now: Instant, budget: &mut MaintenanceBudget) {
-        maintain_slab_map(
+        maintain_hash_map(
             &mut self.flows,
             &mut self.flows_release,
             now,
@@ -212,7 +221,7 @@ impl R2oUdpSessions {
     /// Создать таблицу UDP-потоков заданного размера с проверкой выделения памяти.
     pub fn with_capacity(flow_capacity: R2oFlowCapacity) -> Result<Self, TryReserveError> {
         Ok(Self {
-            flows: SlabMap::new(),
+            flows: HashMap::new(),
             raw_generation: 0,
             udp_exchange_events: VecDeque::new(),
             flows_release: CapacityRelease::default(),
@@ -1804,12 +1813,39 @@ mod tests {
         let capacity = R2oFlowCapacity::from_requested(64).unwrap();
         let mut sessions = R2oUdpSessions::with_capacity(capacity).unwrap();
         assert_eq!(sessions.diagnostic_capacity(), (0, 0));
+        assert_eq!(sessions.diagnostic_slot_bytes(), 0);
         assert_eq!(sessions.udp_exchange_events.capacity(), 0);
         let now = Instant::now();
         assert!(sessions.observe_packet(&r2o_udp_packet(1000), now));
         assert_eq!(sessions.diagnostic_capacity().0, 1);
         assert!(sessions.diagnostic_capacity().1 < capacity.slots());
+        assert!(sessions.diagnostic_slot_bytes() > 0);
         assert!(sessions.udp_exchange_events.capacity() < capacity.limit());
+    }
+
+    #[test]
+    fn udp_hashmap_возвращает_ёмкость_после_пика_через_гистерезис() {
+        let capacity = R2oFlowCapacity::from_requested(64).unwrap();
+        let mut sessions = R2oUdpSessions::with_capacity(capacity).unwrap();
+        let now = Instant::now();
+        for port in 1000..1048 {
+            assert!(sessions.observe_packet(&r2o_udp_packet(port), now));
+        }
+        let (flows, before) = sessions.diagnostic_capacity();
+        assert_eq!(flows, 48);
+        assert_eq!(sessions.expire(now + Duration::from_secs(120)), 48);
+        let before_bytes = sessions.diagnostic_slot_bytes();
+        let mut budget = r2o_core::capacity::MaintenanceBudget::new(1);
+        sessions.maintain(now + Duration::from_secs(136), &mut budget);
+        let mut budget = r2o_core::capacity::MaintenanceBudget::new(1);
+        sessions.maintain(now + Duration::from_secs(152), &mut budget);
+        let (flows, after) = sessions.diagnostic_capacity();
+        assert_eq!(flows, 0);
+        assert!(
+            after < before && after <= 32,
+            "HashMap не вернул ёмкость: {before} -> {after}"
+        );
+        assert!(sessions.diagnostic_slot_bytes() < before_bytes);
     }
 
     #[test]

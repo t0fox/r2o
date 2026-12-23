@@ -125,10 +125,11 @@ where
         if wanted > u32::MAX as usize {
             return Err(oom());
         }
-        // Плавный рост снижает пиковую копию при массовом создании потоков.
+        // Плавный рост 1.25 снижает пиковую копию и остаточный запас слотов
+        // по сравнению с шагом 1.33, не учащая перераспределения как при 2x.
         let target = wanted
             .max(INITIAL_SLOT_GROWTH)
-            .max(len.saturating_add(len / 3).saturating_add(1))
+            .max(len.saturating_add(len / 4).saturating_add(4))
             .min(u32::MAX as usize);
         self.slots.try_reserve_exact(target.saturating_sub(len))?;
         Ok(())
@@ -413,8 +414,16 @@ where
     /// значения получают новые поколения, поэтому старые токены становятся
     /// недействительными.
     pub fn try_compact(&mut self, min_capacity: usize) -> bool {
+        self.try_compact_with_targets(min_capacity, min_capacity)
+    }
+
+    /// Сжать индекс и массив слотов до разных целей: HashMap округляет ёмкость
+    /// до 7/8 степени двойки, а слотам такой запас не нужен.
+    pub fn try_compact_with_targets(&mut self, index_target: usize, slot_target: usize) -> bool {
         let len_usize = self.len as usize;
-        if len_usize == 0 && min_capacity == 0 {
+        let index_target = index_target.max(len_usize);
+        let slot_target = slot_target.max(len_usize);
+        if len_usize == 0 && index_target == 0 && slot_target == 0 {
             self.index = HashMap::new();
             self.slots = Vec::new();
             self.free = None;
@@ -422,23 +431,22 @@ where
             // таблицы старые токены совпали бы с первыми новыми слотами.
             return true;
         }
-        let target = min_capacity.max(len_usize);
-        if target > u32::MAX as usize {
+        if index_target > u32::MAX as usize || slot_target > u32::MAX as usize {
             return false;
         }
-        if self.slots.capacity() <= target
-            && self.index.capacity() <= target
+        if self.slots.capacity() <= slot_target
+            && self.index.capacity() <= index_target
             && self.free.is_none()
             && self.slots.len() == len_usize
         {
             return true;
         }
         let mut new_slots = Vec::new();
-        if new_slots.try_reserve_exact(target).is_err() {
+        if new_slots.try_reserve_exact(slot_target).is_err() {
             return false;
         }
         let mut new_index = HashMap::new();
-        if new_index.try_reserve(target).is_err() {
+        if new_index.try_reserve(index_target).is_err() {
             return false;
         }
         let Self {
