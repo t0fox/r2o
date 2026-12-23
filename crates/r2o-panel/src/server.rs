@@ -1175,20 +1175,6 @@ fn metadata_fingerprint(metadata: Option<&fs::Metadata>) -> u64 {
     value.max(1)
 }
 
-fn live_path_stamp(path: &Path) -> u64 {
-    let fingerprint = |file: &Path| {
-        metadata_fingerprint(
-            open_regular_file(file, LIVE_STATUS_MAX)
-                .ok()
-                .map(|(_, metadata)| metadata)
-                .as_ref(),
-        )
-    };
-    fingerprint(path).rotate_left(17)
-        ^ fingerprint(&live_split_catalog_path(path)).rotate_left(7)
-        ^ fingerprint(&live_split_status_path(path))
-}
-
 struct SplitCatalog {
     revision: String,
     boxes_revision: String,
@@ -1198,7 +1184,7 @@ struct SplitCatalog {
 }
 
 struct SplitStatus {
-    value: Value,
+    dynamic: Arc<Value>,
     revision: String,
     boxes_revision: String,
     targets: u64,
@@ -1206,8 +1192,8 @@ struct SplitStatus {
 }
 
 struct LegacyLive {
-    value: Value,
-    boxes: Option<Value>,
+    dynamic: Arc<Value>,
+    boxes: Option<Arc<Value>>,
     revision: Option<String>,
 }
 
@@ -1240,8 +1226,42 @@ struct LiveSnapshot {
     weight: usize,
 }
 
-struct CachedLivePath {
+struct CachedLiveComponent<T> {
     stamp: u64,
+    content_hash: u64,
+    byte_len: usize,
+    modified: Option<SystemTime>,
+    value: Option<Arc<T>>,
+}
+
+impl<T> Default for CachedLiveComponent<T> {
+    fn default() -> Self {
+        Self {
+            stamp: 0,
+            content_hash: 0,
+            byte_len: 0,
+            modified: None,
+            value: None,
+        }
+    }
+}
+
+impl<T> Clone for CachedLiveComponent<T> {
+    fn clone(&self) -> Self {
+        Self {
+            stamp: self.stamp,
+            content_hash: self.content_hash,
+            byte_len: self.byte_len,
+            modified: self.modified,
+            value: self.value.clone(),
+        }
+    }
+}
+
+struct CachedLivePath {
+    catalog: CachedLiveComponent<SplitCatalog>,
+    status: CachedLiveComponent<SplitStatus>,
+    legacy: CachedLiveComponent<LegacyLive>,
     snapshot: Option<Arc<LiveSnapshot>>,
     last_good: Option<Arc<LiveSnapshot>>,
     weight: usize,
@@ -1349,7 +1369,7 @@ fn parse_split_status(raw: &[u8]) -> Option<SplitStatus> {
         }
     }
     Some(SplitStatus {
-        value,
+        dynamic: Arc::new(value),
         revision,
         boxes_revision,
         targets,
@@ -1371,8 +1391,8 @@ fn parse_legacy_live(raw: &[u8]) -> Option<LegacyLive> {
     };
     normalize_dns_profiles(&mut value);
     Some(LegacyLive {
-        value,
-        boxes,
+        dynamic: Arc::new(value),
+        boxes: boxes.map(Arc::new),
         revision,
     })
 }
@@ -1383,114 +1403,208 @@ fn live_mtime(modified: Option<SystemTime>) -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
-fn try_load_split_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
-    let catalog_path = live_split_catalog_path(path);
-    let status_path = live_split_status_path(path);
-    for attempt in 0..2 {
-        let Ok((status_bytes, status_metadata, _)) = read_open_file(&status_path, LIVE_STATUS_MAX)
-        else {
-            return None;
-        };
-        let catalog_bytes = read_regular_file(&catalog_path, LIVE_STATUS_MAX).ok()?;
-        let (Some(catalog), Some(status)) = (
-            parse_split_catalog(&catalog_bytes),
-            parse_split_status(&status_bytes),
-        ) else {
-            return None;
-        };
-        let consistent = catalog.revision == status.revision
-            && catalog.boxes_revision == status.boxes_revision
-            && catalog.targets == status.targets
-            && (!is_hex16_revision(&status.revision)
-                || !is_hex16_revision(&status.boxes_revision)
-                || live_revision_with_groups(catalog.boxes_state, &status.groups_raw)
-                    == status.revision);
-        if consistent {
-            let weight = catalog_bytes
-                .len()
-                .saturating_add(status_bytes.len().saturating_mul(2))
-                .saturating_add(512);
-            return Some(Arc::new(LiveSnapshot {
-                dynamic: Arc::new(status.value),
-                boxes: BoxesFragment::Raw(catalog.boxes),
-                include_boxes: true,
-                revision: Some(status.revision),
-                modified: status_metadata.modified().ok(),
-                weight,
-            }));
-        }
-        if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-    None
+struct LivePathStamps {
+    catalog: u64,
+    status: u64,
+    legacy: u64,
 }
 
-fn try_load_legacy_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
-    let (raw, metadata, _) = read_open_file(path, LIVE_STATUS_MAX).ok()?;
-    let legacy = parse_legacy_live(&raw)?;
-    let (boxes, include_boxes) = match legacy.boxes {
-        Some(boxes) => (BoxesFragment::Owned(Arc::new(boxes)), true),
-        None => (BoxesFragment::Null, false),
+fn live_file_stamp(path: &Path) -> u64 {
+    metadata_fingerprint(
+        open_regular_file(path, LIVE_STATUS_MAX)
+            .ok()
+            .map(|(_, metadata)| metadata)
+            .as_ref(),
+    )
+}
+
+fn live_path_stamps(path: &Path) -> LivePathStamps {
+    LivePathStamps {
+        catalog: live_file_stamp(&live_split_catalog_path(path)),
+        status: live_file_stamp(&live_split_status_path(path)),
+        legacy: live_file_stamp(path),
+    }
+}
+
+fn refresh_live_component<T>(
+    path: &Path,
+    current_stamp: u64,
+    cached: &CachedLiveComponent<T>,
+    parse: fn(&[u8]) -> Option<T>,
+) -> CachedLiveComponent<T> {
+    // В Windows метаданные файла имеют грубое разрешение по времени и не
+    // содержат inode/ctime, поэтому быстрый путь по штампу там может не
+    // заметить перезапись того же размера. Проверяем содержимое хэшем:
+    // неизменённый каталог всё равно не разбирается повторно.
+    if !cfg!(windows) && current_stamp != 0 && cached.stamp == current_stamp {
+        return cached.clone();
+    }
+    let Ok((bytes, metadata, _)) = read_open_file(path, LIVE_STATUS_MAX) else {
+        return CachedLiveComponent::default();
     };
-    let weight = raw.len().saturating_mul(2).saturating_add(512);
+    let stamp = metadata_fingerprint(Some(&metadata));
+    let content_hash = live_fnv_update(LIVE_FNV_OFFSET, &bytes);
+    let modified = metadata.modified().ok();
+    if cached.content_hash == content_hash && cached.byte_len == bytes.len() {
+        // Файл переписан или тронут без изменения содержимого: разбор не нужен.
+        return CachedLiveComponent {
+            stamp,
+            content_hash,
+            byte_len: bytes.len(),
+            modified,
+            value: cached.value.clone(),
+        };
+    }
+    CachedLiveComponent {
+        stamp,
+        content_hash,
+        byte_len: bytes.len(),
+        modified,
+        value: parse(&bytes).map(Arc::new),
+    }
+}
+
+fn split_snapshot_from_components(
+    catalog: &CachedLiveComponent<SplitCatalog>,
+    status: &CachedLiveComponent<SplitStatus>,
+) -> Option<Arc<LiveSnapshot>> {
+    let (Some(catalog_value), Some(status_value)) =
+        (catalog.value.as_deref(), status.value.as_deref())
+    else {
+        return None;
+    };
+    let consistent = catalog_value.revision == status_value.revision
+        && catalog_value.boxes_revision == status_value.boxes_revision
+        && catalog_value.targets == status_value.targets
+        && (!is_hex16_revision(&status_value.revision)
+            || !is_hex16_revision(&status_value.boxes_revision)
+            || live_revision_with_groups(catalog_value.boxes_state, &status_value.groups_raw)
+                == status_value.revision);
+    if !consistent {
+        return None;
+    }
+    let weight = catalog
+        .byte_len
+        .saturating_add(status.byte_len.saturating_mul(2))
+        .saturating_add(512);
     Some(Arc::new(LiveSnapshot {
-        dynamic: Arc::new(legacy.value),
-        boxes,
-        include_boxes,
-        revision: legacy.revision,
-        modified: metadata.modified().ok(),
+        dynamic: Arc::clone(&status_value.dynamic),
+        boxes: BoxesFragment::Raw(Arc::clone(&catalog_value.boxes)),
+        include_boxes: true,
+        revision: Some(status_value.revision.clone()),
+        modified: status.modified,
         weight,
     }))
 }
 
-fn load_live_snapshot_uncached(
-    path: &Path,
+fn legacy_snapshot_from_component(
+    legacy: &CachedLiveComponent<LegacyLive>,
+) -> Option<Arc<LiveSnapshot>> {
+    let value = legacy.value.as_deref()?;
+    let (boxes, include_boxes) = match &value.boxes {
+        Some(boxes) => (BoxesFragment::Owned(Arc::clone(boxes)), true),
+        None => (BoxesFragment::Null, false),
+    };
+    let weight = legacy.byte_len.saturating_mul(2).saturating_add(512);
+    Some(Arc::new(LiveSnapshot {
+        dynamic: Arc::clone(&value.dynamic),
+        boxes,
+        include_boxes,
+        revision: value.revision.clone(),
+        modified: legacy.modified,
+        weight,
+    }))
+}
+
+fn resolve_live_components(
+    catalog: &CachedLiveComponent<SplitCatalog>,
+    status: &CachedLiveComponent<SplitStatus>,
+    legacy: &CachedLiveComponent<LegacyLive>,
     last_good: Option<Arc<LiveSnapshot>>,
 ) -> (Option<Arc<LiveSnapshot>>, Option<Arc<LiveSnapshot>>) {
-    let legacy_modified = fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok());
-    let split = try_load_split_snapshot(path);
-    if let Some(snapshot) = &split {
-        let legacy_newer = matches!(
-            (legacy_modified, snapshot.modified),
-            (Some(legacy), Some(status)) if legacy > status
-        );
-        if !legacy_newer {
-            return (Some(Arc::clone(snapshot)), Some(Arc::clone(snapshot)));
+    let split = split_snapshot_from_components(catalog, status);
+    let legacy_snapshot = legacy_snapshot_from_component(legacy);
+    match (split, legacy_snapshot) {
+        (Some(split), Some(legacy_snapshot)) => {
+            let same_revision =
+                legacy_snapshot.revision.is_some() && legacy_snapshot.revision == split.revision;
+            let legacy_newer = matches!(
+                (legacy_snapshot.modified, split.modified),
+                (Some(legacy_modified), Some(split_modified)) if legacy_modified > split_modified
+            );
+            if same_revision || !legacy_newer {
+                (Some(Arc::clone(&split)), Some(split))
+            } else {
+                (Some(legacy_snapshot), Some(split))
+            }
         }
+        (Some(split), None) => (Some(Arc::clone(&split)), Some(split)),
+        (None, Some(legacy_snapshot)) => (Some(legacy_snapshot), last_good),
+        (None, None) => (last_good.clone(), last_good),
     }
-    if let Some(legacy) = try_load_legacy_snapshot(path) {
-        return (Some(legacy), split.or(last_good));
+}
+
+fn live_snapshot_weight(
+    snapshot: Option<&Arc<LiveSnapshot>>,
+    last_good: Option<&Arc<LiveSnapshot>>,
+) -> usize {
+    match (snapshot, last_good) {
+        (Some(snapshot), Some(last_good)) if Arc::ptr_eq(snapshot, last_good) => snapshot.weight,
+        (Some(snapshot), Some(last_good)) => snapshot.weight.saturating_add(last_good.weight),
+        (Some(snapshot), None) => snapshot.weight,
+        (None, Some(last_good)) => last_good.weight,
+        (None, None) => 0,
     }
-    if let Some(snapshot) = split {
-        return (Some(Arc::clone(&snapshot)), Some(snapshot));
-    }
-    (last_good.clone(), last_good)
 }
 
 fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
-    let stamp = live_path_stamp(path);
-    let last_good = {
+    let stamps = live_path_stamps(path);
+    let (cached_catalog, cached_status, cached_legacy, last_good) = {
         let mut cache = live_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let tick = cache.next_tick();
-        if let Some(entry) = cache.paths.get_mut(path)
-            && entry.stamp == stamp
-        {
-            entry.tick = tick;
-            return entry.snapshot.clone();
+        match cache.paths.get_mut(path) {
+            Some(entry) => {
+                if !cfg!(windows)
+                    && entry.catalog.stamp == stamps.catalog
+                    && entry.status.stamp == stamps.status
+                    && entry.legacy.stamp == stamps.legacy
+                {
+                    entry.tick = tick;
+                    return entry.snapshot.clone();
+                }
+                entry.tick = tick;
+                (
+                    entry.catalog.clone(),
+                    entry.status.clone(),
+                    entry.legacy.clone(),
+                    entry.last_good.clone(),
+                )
+            }
+            None => (
+                CachedLiveComponent::default(),
+                CachedLiveComponent::default(),
+                CachedLiveComponent::default(),
+                None,
+            ),
         }
-        cache
-            .paths
-            .get(path)
-            .and_then(|entry| entry.last_good.clone())
     };
-    let (snapshot, last_good) = load_live_snapshot_uncached(path, last_good);
-    let weight = snapshot.as_ref().map_or(0, |value| value.weight)
-        + last_good.as_ref().map_or(0, |value| value.weight);
+    let catalog = refresh_live_component(
+        &live_split_catalog_path(path),
+        stamps.catalog,
+        &cached_catalog,
+        parse_split_catalog,
+    );
+    let status = refresh_live_component(
+        &live_split_status_path(path),
+        stamps.status,
+        &cached_status,
+        parse_split_status,
+    );
+    let legacy = refresh_live_component(path, stamps.legacy, &cached_legacy, parse_legacy_live);
+    let (snapshot, last_good) = resolve_live_components(&catalog, &status, &legacy, last_good);
+    let weight = live_snapshot_weight(snapshot.as_ref(), last_good.as_ref());
     let mut cache = live_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1498,7 +1612,9 @@ fn load_live_snapshot(path: &Path) -> Option<Arc<LiveSnapshot>> {
     cache.insert_path(
         path.to_path_buf(),
         CachedLivePath {
-            stamp,
+            catalog,
+            status,
+            legacy,
             snapshot: snapshot.clone(),
             last_good,
             weight,
@@ -5822,6 +5938,159 @@ mod http_tests {
     }
 
     #[test]
+    fn live_cache_keeps_static_catalog_on_touch_and_separates_dynamic_status() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-split-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let boxes = json!([{"id": "stable"}]);
+        let groups = json!([]);
+        let revision = write_consistent_split(&live, &boxes, &json!([{"target": "one"}]));
+        let boxes_revision = format!(
+            "{:016x}",
+            live_fnv_update(LIVE_FNV_OFFSET, &serde_json::to_vec(&boxes).unwrap())
+        );
+
+        let first = super::load_live_snapshot(&live).unwrap();
+        let super::BoxesFragment::Raw(first_raw) = &first.boxes else {
+            panic!("ожидался RawValue каталога");
+        };
+        let first_raw = Arc::clone(first_raw);
+
+        // Touch статического каталога меняет метаданные, но не содержимое.
+        let catalog_path = super::live_split_catalog_path(&live);
+        let file = OpenOptions::new().write(true).open(&catalog_path).unwrap();
+        file.set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+        drop(file);
+        let after_touch = super::load_live_snapshot(&live).unwrap();
+        let super::BoxesFragment::Raw(touched_raw) = &after_touch.boxes else {
+            panic!("ожидался RawValue каталога");
+        };
+        assert!(
+            Arc::ptr_eq(&first_raw, touched_raw),
+            "touch неизменённого каталога не должен вызывать повторный разбор"
+        );
+
+        // Меняется только динамический статус: каталог остаётся тем же.
+        fs::write(
+            super::live_split_status_path(&live),
+            split_status_body(
+                &groups,
+                &revision,
+                &boxes_revision,
+                &json!([{"target": "two"}]),
+            ),
+        )
+        .unwrap();
+        let after_status = super::load_live_snapshot(&live).unwrap();
+        let super::BoxesFragment::Raw(status_raw) = &after_status.boxes else {
+            panic!("ожидался RawValue каталога");
+        };
+        assert!(Arc::ptr_eq(&first_raw, status_raw));
+        assert_eq!(after_status.dynamic["searches"][0]["target"], "two");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_prefers_consistent_split_when_revisions_match_even_if_legacy_newer() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-pref-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        let boxes = json!([{"id": "split"}]);
+        let groups = json!([]);
+        let revision = write_consistent_split(&live, &boxes, &json!([]));
+        let legacy = format!(
+            r#"{{"linked":true,"boxes":{},"groups":{},"targets":1,"searches":[]}}"#,
+            serde_json::to_string(&boxes).unwrap(),
+            serde_json::to_string(&groups).unwrap()
+        );
+        fs::write(&live, &legacy).unwrap();
+        assert_eq!(
+            super::catalog_revision(legacy.as_bytes()).as_deref(),
+            Some(revision.as_str())
+        );
+        let file = OpenOptions::new().write(true).open(&live).unwrap();
+        file.set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(10)),
+        )
+        .unwrap();
+        drop(file);
+
+        let snapshot = super::load_live_snapshot(&live).unwrap();
+        assert!(
+            matches!(snapshot.boxes, super::BoxesFragment::Raw(_)),
+            "при совпадающих ревизиях должен выбираться согласованный split-снимок"
+        );
+        assert_eq!(snapshot.revision.as_deref(), Some(revision.as_str()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_cache_weight_does_not_count_shared_snapshot_twice() {
+        let snapshot = Arc::new(LiveSnapshot {
+            dynamic: Arc::new(json!({})),
+            boxes: BoxesFragment::Null,
+            include_boxes: false,
+            revision: Some("shared".into()),
+            modified: None,
+            weight: 1024,
+        });
+        assert_eq!(
+            super::live_snapshot_weight(Some(&snapshot), Some(&snapshot)),
+            1024
+        );
+        assert_eq!(super::live_snapshot_weight(Some(&snapshot), None), 1024);
+        let other = Arc::new(LiveSnapshot {
+            dynamic: Arc::new(json!({})),
+            boxes: BoxesFragment::Null,
+            include_boxes: false,
+            revision: None,
+            modified: None,
+            weight: 2048,
+        });
+        assert_eq!(
+            super::live_snapshot_weight(Some(&snapshot), Some(&other)),
+            3072
+        );
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("r2o-live-weight-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let live = root.join("live4.json");
+        write_consistent_split(&live, &json!([]), &json!([]));
+        let loaded = super::load_live_snapshot(&live).unwrap();
+        {
+            let cache = super::live_cache().lock().unwrap();
+            let entry = cache.paths.get(&live).unwrap();
+            assert_eq!(entry.weight, loaded.weight);
+            assert!(
+                entry
+                    .last_good
+                    .as_ref()
+                    .is_some_and(|last_good| Arc::ptr_eq(last_good, &loaded)),
+                "согласованный split хранит одно поколение в snapshot и last_good"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn split_catalog_keeps_raw_boxes_and_cache_is_bounded() {
         let raw_boxes = r#"{ "id": "raw", "nested": [1, 2] }"#;
         let raw = format!(
@@ -5853,7 +6122,9 @@ mod http_tests {
             cache.insert_path(
                 PathBuf::from(format!("raw-{index}.json")),
                 CachedLivePath {
-                    stamp: index as u64,
+                    catalog: CachedLiveComponent::default(),
+                    status: CachedLiveComponent::default(),
+                    legacy: CachedLiveComponent::default(),
                     snapshot: Some(Arc::clone(&snapshot)),
                     last_good: None,
                     weight: 1024,
@@ -5870,7 +6141,9 @@ mod http_tests {
             weighted.insert_path(
                 PathBuf::from(format!("big-{index}.json")),
                 CachedLivePath {
-                    stamp: index as u64,
+                    catalog: CachedLiveComponent::default(),
+                    status: CachedLiveComponent::default(),
+                    legacy: CachedLiveComponent::default(),
                     snapshot: Some(Arc::clone(&snapshot)),
                     last_good: None,
                     weight: 1024 * 1024,

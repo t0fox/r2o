@@ -108,12 +108,6 @@ impl CfDomainPool {
             .rate_limits
             .lock()
             .expect("повреждена блокировка ограничения частоты Cloudflare");
-        while let Some((_, state)) = rate_limits.peek_lru() {
-            if now.saturating_duration_since(state.until) < RATE_LIMIT_HISTORY {
-                break;
-            }
-            rate_limits.pop_lru();
-        }
         let (key, mut state) = rate_limits.pop_entry(domain).unwrap_or_else(|| {
             (
                 domain.to_string(),
@@ -123,6 +117,18 @@ impl CfDomainPool {
                 },
             )
         });
+        // Порядок LRU не совпадает с порядком истечения из-за разного backoff:
+        // срок истории проверяется именно у обновляемого домена.
+        if now.saturating_duration_since(state.until) >= RATE_LIMIT_HISTORY {
+            state = RateLimitState {
+                failures: 0,
+                until: now,
+            };
+        }
+        if rate_limits.len() >= RATE_LIMIT_CAPACITY {
+            rate_limits
+                .retain(|_, state| now.saturating_duration_since(state.until) < RATE_LIMIT_HISTORY);
+        }
         state.failures = state.failures.saturating_add(1);
         let exponent = u32::from(state.failures.saturating_sub(1).min(3));
         let seconds = (45_u64.saturating_mul(1 << exponent)).min(300);
@@ -347,10 +353,11 @@ fn write_cache_atomically(path: &Path, fetched_at: u64, domains: &[String]) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{CfDomainPool, RATE_LIMIT_CAPACITY};
+    use super::{CfDomainPool, RATE_LIMIT_CAPACITY, RATE_LIMIT_HISTORY, RateLimitState};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     static NEXT_TEST_PATH: AtomicUsize = AtomicUsize::new(0);
 
@@ -554,5 +561,64 @@ mod tests {
         pool.mark_rate_limited("fresh.example.org");
         assert_eq!(pool.rate_limits.lock().unwrap().len(), RATE_LIMIT_CAPACITY);
         assert!(pool.is_rate_limited("fresh.example.org"));
+    }
+
+    #[test]
+    fn история_429_проверяет_срок_обновляемого_дома_независимо_от_lru() {
+        let pool = CfDomainPool::new(Vec::new(), true, cache_path());
+        let now = Instant::now();
+        pool.mark_rate_limited("fresh-front.example.co.uk");
+        pool.mark_rate_limited("stale.example.co.uk");
+        {
+            let mut cache = pool.rate_limits.lock().unwrap();
+            let stale = cache
+                .peek_mut("stale.example.co.uk")
+                .expect("запись должна существовать");
+            stale.until = now - RATE_LIMIT_HISTORY - Duration::from_secs(1);
+        }
+        pool.mark_rate_limited("stale.example.co.uk");
+        let cache = pool.rate_limits.lock().unwrap();
+        let state = cache.peek("stale.example.co.uk").unwrap();
+        assert_eq!(
+            state.failures, 1,
+            "истёкшая история не должна увеличивать backoff"
+        );
+        assert!(state.until <= now + Duration::from_secs(46));
+    }
+
+    #[test]
+    fn история_429_при_заполнении_удаляет_просроченные_записи_не_по_порядку_lru() {
+        let pool = CfDomainPool::new(Vec::new(), true, cache_path());
+        let now = Instant::now();
+        {
+            let mut cache = pool.rate_limits.lock().unwrap();
+            cache.put(
+                "fresh-front.example.co.uk".to_string(),
+                RateLimitState {
+                    failures: 1,
+                    until: now + Duration::from_secs(45),
+                },
+            );
+            for index in 0..RATE_LIMIT_CAPACITY - 1 {
+                cache.put(
+                    format!("expired-{index}.example.co.uk"),
+                    RateLimitState {
+                        failures: 1,
+                        until: now - RATE_LIMIT_HISTORY - Duration::from_secs(1),
+                    },
+                );
+            }
+            assert_eq!(cache.len(), RATE_LIMIT_CAPACITY);
+        }
+        pool.mark_rate_limited("new.example.co.uk");
+        let cache = pool.rate_limits.lock().unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains("fresh-front.example.co.uk"));
+        assert!(cache.contains("new.example.co.uk"));
+        assert!(
+            !cache
+                .iter()
+                .any(|(domain, _)| domain.starts_with("expired-"))
+        );
     }
 }
