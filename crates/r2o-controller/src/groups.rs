@@ -313,8 +313,19 @@ pub(crate) fn forget_failures(
     dropped
 }
 
-pub(crate) fn expire_failures(state: &mut DomainState, now: i64, max_age: i64) -> usize {
+pub(crate) fn has_expired_failures(state: &DomainState, now: i64, max_age: i64) -> bool {
     if max_age <= 0 || now < max_age || state.observations.len() > MAX_OBSERVATIONS {
+        return false;
+    }
+    let cutoff = now - max_age;
+    state
+        .observations
+        .iter()
+        .any(|observation| observation.evidence & PLAN_FAILED != 0 && observation.at < cutoff)
+}
+
+pub(crate) fn expire_failures(state: &mut DomainState, now: i64, max_age: i64) -> usize {
+    if !has_expired_failures(state, now, max_age) {
         return 0;
     }
     let cutoff = now - max_age;

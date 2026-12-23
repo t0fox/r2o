@@ -846,6 +846,12 @@ impl serde::Serialize for StoredProcess {
     }
 }
 
+impl StoredSample {
+    fn r2o_serialized_size(&self) -> usize {
+        self.serialized_size
+    }
+}
+
 #[cfg(test)]
 impl StoredProcess {
     fn test_empty(name: &'static str) -> Self {
@@ -936,6 +942,7 @@ impl StoredSample {
             processes: std::array::from_fn(|index| {
                 StoredProcess::test_empty(PROCESS_SPECS[index].name)
             }),
+            serialized_size: 0,
         }
     }
 
@@ -1040,6 +1047,7 @@ impl StoredSample {
                         |process| StoredProcess::from_value(PROCESS_SPECS[index].name, process),
                     )
             }),
+            serialized_size: 0,
         }
     }
 }
@@ -1114,6 +1122,8 @@ struct StoredSample {
     limit_sequence: u64,
     limit_age_ms: StoredOptionalU64,
     processes: [StoredProcess; PROCESS_SPECS.len()],
+    /// Кеш длины JSON-представления; в самом JSON не попадает.
+    serialized_size: usize,
 }
 
 impl serde::Serialize for StoredSample {
@@ -1240,6 +1250,7 @@ pub struct Recorder {
     voice_rejections: VecDeque<VoiceAdmissionSample>,
     client_http: VecDeque<Value>,
     samples: VecDeque<StoredSample>,
+    samples_encoded_bytes: usize,
     limit_total: u64,
     limits: VecDeque<Value>,
     last_counts: Option<Counts>,
@@ -1289,6 +1300,7 @@ impl Recorder {
             voice_rejections: VecDeque::new(),
             client_http: VecDeque::new(),
             samples: VecDeque::new(),
+            samples_encoded_bytes: 0,
             limit_total: 0,
             limits: VecDeque::new(),
             last_counts: None,
@@ -1513,6 +1525,24 @@ impl Recorder {
         }));
     }
 
+    /// Добавить минутный сэмпл в кольцо, один раз измерив его JSON-размер.
+    fn r2o_push_sample(&mut self, mut sample: StoredSample) -> bool {
+        let Ok(serialized_size) = report::serialized_size(&sample) else {
+            return false;
+        };
+        sample.serialized_size = serialized_size;
+        if self.samples.len() == SAMPLE_CAPACITY
+            && let Some(old) = self.samples.pop_front()
+        {
+            self.samples_encoded_bytes = self
+                .samples_encoded_bytes
+                .saturating_sub(old.serialized_size);
+        }
+        self.samples_encoded_bytes = self.samples_encoded_bytes.saturating_add(serialized_size);
+        self.samples.push_back(sample);
+        true
+    }
+
     pub fn tick(&mut self, collect_counts: impl FnOnce() -> Counts) {
         let now = Instant::now();
         if self
@@ -1536,6 +1566,7 @@ impl Recorder {
             self.oversized_events = 0;
             self.client_http = VecDeque::new();
             self.samples = VecDeque::new();
+            self.samples_encoded_bytes = 0;
             self.limits = VecDeque::new();
             self.memory_history = VecDeque::new();
             self.anomalies = VecDeque::new();
@@ -2034,11 +2065,12 @@ impl Recorder {
                 limit_sequence: counts.limit_sequence,
                 limit_age_ms: StoredOptionalU64::from_option(limit_age_ms),
                 processes: sample_processes,
+                serialized_size: 0,
             };
-            if self.samples.len() == SAMPLE_CAPACITY {
-                self.samples.pop_front();
+            if !self.r2o_push_sample(sample) {
+                self.record_write_error("serialize", 0);
+                return;
             }
-            self.samples.push_back(sample);
         }
 
         let (worker_age, worker_state, worker_reason) =
@@ -2158,11 +2190,8 @@ impl Recorder {
                 "meta_verification": state.and_then(evidence::meta_result),
                 "client_http": self.client_http,
                 "collector_storage": {
-                    "compacted_sample_bytes": self
-                        .samples
-                        .iter()
-                        .map(|sample| report::serialized_size(sample).unwrap_or(0))
-                        .sum::<usize>(),
+                    "compacted_sample_bytes": self.samples_encoded_bytes,
+                    "compacted_sample_memory_bytes": self.samples.capacity() * size_of::<StoredSample>(),
                     "memory_history_capacity_bytes": self.memory_history.capacity() * size_of::<MemoryRow>(),
                 },
             },
@@ -3705,6 +3734,29 @@ mod tests {
             super::report::serialized_size(&sample).unwrap(),
             serde_json::to_string(&sample).unwrap().len()
         );
+    }
+
+    #[test]
+    fn compact_sample_size_cache_tracks_ring_bytes() {
+        use super::StoredSample;
+
+        let mut recorder = Recorder::new(Default::default(), Default::default());
+        for index in 0..(super::SAMPLE_CAPACITY + 1) {
+            assert!(recorder.r2o_push_sample(StoredSample::test_default(1 + index as u64, 0)));
+        }
+        assert_eq!(recorder.samples.len(), super::SAMPLE_CAPACITY);
+        let cached = recorder
+            .samples
+            .iter()
+            .map(StoredSample::r2o_serialized_size)
+            .sum::<usize>();
+        assert_eq!(recorder.samples_encoded_bytes, cached);
+        for sample in &recorder.samples {
+            assert_eq!(
+                sample.r2o_serialized_size(),
+                super::report::serialized_size(sample).unwrap()
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

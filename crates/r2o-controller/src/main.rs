@@ -3021,6 +3021,43 @@ fn r2o_install_http_plans(client: &mut ControlClient, catalog_path: &Path) {
 }
 
 #[cfg(unix)]
+fn r2o_unique_catalog_usage(catalogs: &[&Arc<Catalog>]) -> (usize, u64) {
+    let mut seen: Vec<*const Catalog> = Vec::with_capacity(catalogs.len());
+    let mut bytes = 0_u64;
+    for catalog in catalogs {
+        let pointer = Arc::as_ptr(catalog);
+        if seen.contains(&pointer) {
+            continue;
+        }
+        seen.push(pointer);
+        bytes = bytes.saturating_add(catalog.memory_bytes());
+    }
+    (seen.len(), bytes)
+}
+
+#[cfg(unix)]
+fn r2o_expire_catalog_failures<C: R2oCatalogTarget + ?Sized>(
+    catalog: &mut C,
+    now: i64,
+    max_age: i64,
+) -> usize {
+    let expired = catalog
+        .r2o_catalog()
+        .domain_state
+        .as_ref()
+        .is_some_and(|state| state.has_expired_failures(now, max_age));
+    if !expired {
+        return 0;
+    }
+    let catalog = catalog.r2o_catalog_mut();
+    catalog
+        .domain_state
+        .as_mut()
+        .map(|state| state.expire_failures(now, max_age))
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
 fn persist_catalog_update(
     catalog: &Catalog,
     path: &Path,
@@ -15838,7 +15875,7 @@ struct HttpSearchWorker {
     records: Arc<std::sync::Mutex<HttpSearchRecordCache>>,
     cancel: Arc<AtomicBool>,
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
-    diagnostic_seq: Arc<std::sync::atomic::AtomicU64>,
+    diagnostic_seq: Arc<R2oAtomicU64>,
     idle_timeout: std::time::Duration,
     thread: Option<JoinHandle<()>>,
 }
@@ -15865,7 +15902,7 @@ impl HttpSearchWorker {
             records,
             cancel: Arc::new(AtomicBool::new(false)),
             measurement_gate,
-            diagnostic_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            diagnostic_seq: Arc::new(R2oAtomicU64::new(0)),
             idle_timeout: R2O_ON_DEMAND_WORKER_IDLE,
             thread: None,
         }
@@ -35409,12 +35446,7 @@ impl ControlClient {
                 if groups_expire_due {
                     groups_expired_at = Some(std::time::Instant::now());
                     if let Some((_, catalog, _, _)) = &mut discovery {
-                        let catalog = catalog.r2o_catalog_mut();
-                        let dropped = catalog
-                            .domain_state
-                            .as_mut()
-                            .map(|state| state.expire_failures(dns_wall_now, 7 * 86400))
-                            .unwrap_or(0);
+                        let dropped = r2o_expire_catalog_failures(catalog, dns_wall_now, 7 * 86400);
                         if dropped > 0 {
                             pending_catalog_sync = Some(CatalogSyncRequest::Rebuild);
                             println!("семейства: убраны отказы узлов старше 7 суток ({dropped})");
@@ -35561,6 +35593,21 @@ impl ControlClient {
                             components.catalog_snapshot_owners = Some(owners);
                             components.catalog_generation = Some(persistence.generation);
                             components.catalog_dirty = Some(persistence.dirty);
+                            let mut catalogs = Vec::with_capacity(5);
+                            if let Some((_, catalog, _, _)) = &discovery {
+                                catalogs.push(catalog);
+                            }
+                            if let Some((catalog, _)) = &live_catalog {
+                                catalogs.push(catalog);
+                            }
+                            if let Some((catalog, _)) = &early_tcp_catalog {
+                                catalogs.push(catalog);
+                            }
+                            catalogs.push(&persistence.base_catalog);
+                            catalogs.push(&current);
+                            let (instances, bytes) = r2o_unique_catalog_usage(&catalogs);
+                            components.catalog_unique_instances = Some(instances);
+                            components.catalog_unique_bytes = Some(bytes);
                         }
                         if let Some((worker, _, _, _)) = &discovery {
                             let searches = worker
@@ -75691,6 +75738,70 @@ group_block_proven: false,
         assert_eq!(ipv4.boxes[0].bindings[0].recheck_since, Some(123));
         assert_eq!(ipv6.boxes[0].bindings[0].recheck_since, None);
         assert_eq!(ipv6.boxes[0].updated, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_обслуживание_каталога_не_копирует_arc_без_устаревших_записей() {
+        use r2o_controller::catalog::{DomainObservation, DomainState, GroupKey};
+
+        let observation = |at| DomainObservation {
+            name: "example.com".into(),
+            plan_id: "plan".into(),
+            key: GroupKey {
+                transport: 6,
+                family: 4,
+                shape: 1,
+                ..GroupKey::default()
+            },
+            evidence: 4,
+            at,
+            ..DomainObservation::default()
+        };
+        let catalog = Catalog {
+            domain_state: Some(DomainState {
+                observations: vec![observation(900)],
+                ..DomainState::default()
+            }),
+            ..Catalog::default()
+        };
+        let shared = Arc::new(catalog);
+        let mut ipv4 = Arc::clone(&shared);
+        let ipv6 = Arc::clone(&shared);
+        assert_eq!(super::r2o_expire_catalog_failures(&mut ipv4, 1000, 500), 0);
+        assert!(Arc::ptr_eq(&ipv4, &ipv6));
+        assert!(Arc::ptr_eq(&ipv4, &shared));
+
+        let old_catalog = Catalog {
+            domain_state: Some(DomainState {
+                observations: vec![observation(100)],
+                ..DomainState::default()
+            }),
+            ..Catalog::default()
+        };
+        let old_shared = Arc::new(old_catalog);
+        let mut family = Arc::clone(&old_shared);
+        assert_eq!(
+            super::r2o_expire_catalog_failures(&mut family, 1000, 500),
+            1
+        );
+        assert!(!Arc::ptr_eq(&family, &old_shared));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2o_метрика_уникальных_экземпляров_каталога_учитывает_arc_ptr() {
+        let shared = Arc::new(Catalog::default());
+        let other = Arc::new(Catalog::default());
+        let expected = shared.memory_bytes().saturating_add(other.memory_bytes());
+        assert_eq!(
+            super::r2o_unique_catalog_usage(&[&shared, &shared, &other]),
+            (2, expected)
+        );
+        assert_eq!(
+            super::r2o_unique_catalog_usage(&[&shared, &shared]),
+            (1, shared.memory_bytes())
+        );
     }
 
     #[cfg(unix)]

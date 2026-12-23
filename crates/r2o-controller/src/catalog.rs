@@ -626,6 +626,11 @@ impl DomainState {
     pub fn expire_failures(&mut self, now: i64, max_age: i64) -> usize {
         crate::groups::expire_failures(self, now, max_age)
     }
+
+    /// Есть ли записи, которые удалит `expire_failures`, без изменения состояния.
+    pub fn has_expired_failures(&self, now: i64, max_age: i64) -> bool {
+        crate::groups::has_expired_failures(self, now, max_age)
+    }
 }
 
 impl Catalog {

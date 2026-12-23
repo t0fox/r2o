@@ -38,6 +38,9 @@ pub struct Components {
     pub catalog_snapshot_bytes: Option<u64>,
     pub catalog_snapshot_copies: Option<usize>,
     pub catalog_snapshot_owners: Option<usize>,
+    /// Уникальные экземпляры Arc<Catalog> всех рабочих ссылок, без повторов.
+    pub catalog_unique_instances: Option<usize>,
+    pub catalog_unique_bytes: Option<u64>,
     pub catalog_generation: Option<u64>,
     pub catalog_dirty: Option<bool>,
     pub snapshot_payload_bytes: Option<u64>,

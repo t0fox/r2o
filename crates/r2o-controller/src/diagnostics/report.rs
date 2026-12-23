@@ -211,24 +211,39 @@ impl<'a> Report<'a> {
     fn bounded_view(&self) -> serde_json::Result<ReportView<'_>> {
         let samples = &self.recorder.samples;
         let memory = &self.recorder.memory_history;
-        let mut sample_skip = samples.len().saturating_sub(1);
+        let sample_count = samples.len();
+        let mut sample_skip = sample_count.saturating_sub(1);
         let mut memory_skip = memory.len().saturating_sub(1);
-        let mut latest = self.view(sample_skip, memory_skip, false);
         if self.recorder.secondary {
-            return Ok(latest);
+            return Ok(self.view(sample_skip, memory_skip, false));
         }
-        // Резервируем весь журнал и самые свежие точки. У добавляемых строк
-        // учитываем запятые. Числа пропусков в заголовке могут только уменьшиться.
-        let mut required = serialized_size(&latest)?;
+        // Резервируем весь журнал и самые свежие точки. Размеры сэмплов уже
+        // посчитаны при попадании в кольцо, поэтому базовая оценка идёт без
+        // повторной сериализации сэмплов. Числа пропусков в заголовке могут
+        // только уменьшиться.
+        let mut latest = self.view(sample_count, memory_skip, false);
+        let sample_size = |sample: &super::StoredSample| -> serde_json::Result<usize> {
+            let size = sample.r2o_serialized_size();
+            if size != 0 {
+                Ok(size)
+            } else {
+                serialized_size(sample)
+            }
+        };
+        let latest_sample_bytes = match samples.back() {
+            Some(sample) => sample_size(sample)?,
+            None => 0,
+        };
+        let mut required = serialized_size(&latest)?.saturating_add(latest_sample_bytes);
         // Два снимка datapath и снимок firewall могут занять до 3 × 96 КиБ.
         // При нехватке места даже для одной точки оставляем их экспорт runtime.
         if required > REPORT_MAX && self.current["observation_pipeline"].is_object() {
-            latest = self.view(sample_skip, memory_skip, true);
-            required = serialized_size(&latest)?;
+            latest = self.view(sample_count, memory_skip, true);
+            required = serialized_size(&latest)?.saturating_add(latest_sample_bytes);
         }
         let mut space = REPORT_MAX.saturating_sub(required);
         for sample in samples.iter().rev().skip(1) {
-            let size = serialized_size(sample)? + 1;
+            let size = sample_size(sample)?.saturating_add(1);
             if size > space {
                 break;
             }
@@ -440,14 +455,9 @@ mod tests {
                 latest["mono_ms"] = json!(latest["mono_ms"].as_u64().unwrap() + 60_000);
             }
             let point = source.get(n - 1).unwrap_or(&latest);
-            if recorder.samples.len() == SAMPLE_CAPACITY {
-                recorder.samples.pop_front();
-            }
-            recorder
-                .samples
-                .push_back(super::super::StoredSample::from_test_value(
-                    point, n as u64, 0,
-                ));
+            recorder.r2o_push_sample(super::super::StoredSample::from_test_value(
+                point, n as u64, 0,
+            ));
             recorder.memory_history.push_back(MemoryRow {
                 at: point["at"].as_u64().unwrap(),
                 mono_s: point["mono_ms"].as_u64().unwrap() / 1000,
@@ -509,9 +519,7 @@ mod tests {
         let mut recorder = Recorder::new(Default::default(), Default::default());
         recorder.secondary = false;
         recorder.sample_total = 1;
-        recorder
-            .samples
-            .push_back(super::super::StoredSample::test_default(99, 0));
+        recorder.r2o_push_sample(super::super::StoredSample::test_default(99, 0));
         recorder.memory_total = 1;
         recorder.memory_history.push_back(MemoryRow::default());
         for _ in 0..super::super::EVENT_CAPACITY {
