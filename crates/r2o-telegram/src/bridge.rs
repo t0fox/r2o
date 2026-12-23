@@ -396,15 +396,13 @@ pub(crate) async fn bridge_transparent_ws(
 
             let (mut decrypt, mut encrypt) = transparent::direct_stream_ciphers(&init);
             let mut splitter = (framing == WsFraming::Packets).then(|| MsgSplitter::new(proto));
-            let mut buffer = if splitter.is_some() {
-                vec![0u8; RELAY_BUF_SIZE]
-            } else {
-                Vec::new()
-            };
+            // Буфер переиспользуется на всё время моста и уже учтён в резерве
+            // RELAY_BUF_SIZE выше; WSS-сообщению отдаётся только точная копия
+            // прочитанных байт, чтобы маленький пакет не запрашивал 16 КиБ.
+            let mut buffer = vec![0u8; RELAY_BUF_SIZE];
             loop {
                 if splitter.is_none() {
-                    let mut frame = Vec::with_capacity(RELAY_BUF_SIZE);
-                    let length = match client_read.read_buf(&mut frame).await {
+                    let length = match client_read.read(&mut buffer).await {
                         Ok(0) => break,
                         Err(error) => {
                             return UploadEnd::Aborted(format!(
@@ -428,6 +426,7 @@ pub(crate) async fn bridge_transparent_ws(
                     if let Some(progress) = progress {
                         progress.sent();
                     }
+                    let frame = buffer[..length].to_vec();
                     if let Err(error) = send_application_frame(
                         &ws_write,
                         &response_state,
